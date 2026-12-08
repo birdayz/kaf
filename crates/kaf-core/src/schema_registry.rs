@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kaf_codec::registry::{RegistryAuth, RegistryClient, RegistryConfig, RegistryTls};
+use kaf_codec::registry::{OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryTls};
 use kaf_codec::{EncoderOptions, SubjectStrategy};
 
 use crate::profile::{Profile, ProfileError};
@@ -73,9 +73,30 @@ impl Profile {
                 }
             }
             Some("oauth") => {
-                return Err(invalid(
-                    "schema-registry.auth oauth (client credentials) is not implemented yet; use bearer with a token, or basic".into(),
-                ));
+                let need = |v: &Option<String>, key: &str| {
+                    v.as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "schema-registry.auth oauth needs schema-registry.{key}"
+                            ))
+                        })
+                };
+                let token_url = need(&block.token_url, "token-url")?;
+                if !token_url.starts_with("http://") && !token_url.starts_with("https://") {
+                    return Err(invalid(format!(
+                        "schema-registry.token-url {token_url:?} must start with http:// or https://"
+                    )));
+                }
+                RegistryAuth::OAuth(OAuthConfig {
+                    token_url,
+                    client_id: need(&block.client_id, "client-id")?,
+                    client_secret: secret(&need(&block.client_secret, "client-secret")?)?,
+                    scope: block.scope.clone().filter(|s| !s.is_empty()),
+                    logical_cluster: block.logical_cluster.clone(),
+                    identity_pool: block.identity_pool.clone(),
+                })
             }
             Some(other) => {
                 return Err(invalid(format!(
@@ -186,9 +207,42 @@ mod tests {
     }
 
     #[test]
+    fn oauth_client_credentials() {
+        let p = profile(
+            "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'https://sr',
+              schema-registry: {auth: oauth, client-id: cid, client-secret: 'env:KAF_TEST_SURELY_UNSET_SR', token-url: 'https://idp/token',
+                                scope: 'sr', logical-cluster: lsrc-1, identity-pool: pool-1}}]",
+            &Overrides::default(),
+        );
+        // Secret references are resolved when the config is built.
+        assert!(p.schema_registry_config().is_err());
+        let p = profile(
+            "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'https://sr',
+              schema-registry: {auth: oauth, client-id: cid, client-secret: s3, token-url: 'https://idp/token',
+                                scope: 'sr', logical-cluster: lsrc-1, identity-pool: pool-1}}]",
+            &Overrides::default(),
+        );
+        let cfg = p.schema_registry_config().unwrap().unwrap();
+        match cfg.auth {
+            RegistryAuth::OAuth(o) => {
+                assert_eq!(
+                    (o.client_id.as_str(), o.client_secret.as_str()),
+                    ("cid", "s3")
+                );
+                assert_eq!(o.token_url, "https://idp/token");
+                assert_eq!(o.scope.as_deref(), Some("sr"));
+                assert_eq!(o.identity_pool.as_deref(), Some("pool-1"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!format!("{:?}", RegistryAuth::None).contains("s3"));
+    }
+
+    #[test]
     fn invalid_auth_settings() {
         for yaml in [
             "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'http://sr', schema-registry: {auth: oauth}}]",
+            "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'http://sr', schema-registry: {auth: oauth, client-id: c, client-secret: s, token-url: 'ftp://t'}}]",
             "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'http://sr', schema-registry: {auth: bearer}}]",
             "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'http://sr', schema-registry: {auth: magic}}]",
             "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'http://sr', schema-registry: {auth: basic}}]",

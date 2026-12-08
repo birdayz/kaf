@@ -3,7 +3,7 @@
 mod highlight;
 mod transfer;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use kaf_core::codec::registry::{
 use kaf_core::codec::subject::{
     DEFAULT_CONTEXT, Subject, SubjectVersion, Version, glob_match, normalize_context,
 };
+use kaf_core::codec::wire::SchemaId;
 use kaf_core::codec::{CodecError, Compiled};
 use serde::Serialize;
 use serde_json::Value;
@@ -169,8 +170,14 @@ enum SchemaCmd {
     },
     /// List schema contexts
     Contexts,
-    /// Subjects named after a topic (TopicName and TopicRecordName strategies)
-    ForTopic { topic: String },
+    /// Subjects a topic uses: those of the schemas its records carry (sampled)
+    /// plus subjects named after it
+    ForTopic {
+        topic: String,
+        /// Records to sample from the end of the topic (0: names only)
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        sample: u64,
+    },
     /// Export subjects with all versions to a directory (one JSON file per version)
     Export {
         dir: PathBuf,
@@ -264,7 +271,7 @@ pub async fn run(ctx: &Ctx, args: SchemaArgs) -> anyhow::Result<()> {
             dry_run,
         } => delete(&sr, &subject, permanent, dry_run).await,
         SchemaCmd::Contexts => contexts(&sr).await,
-        SchemaCmd::ForTopic { topic } => for_topic(&sr, &topic).await,
+        SchemaCmd::ForTopic { topic, sample } => for_topic(&sr, &topic, sample).await,
         SchemaCmd::Export {
             dir,
             pattern,
@@ -1368,45 +1375,187 @@ struct TopicSubject {
     version: i32,
     id: i32,
     schema_type: SchemaType,
+    /// Records of the sample that use this schema (null: found by name only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records: Option<u64>,
+    /// How it was found: `sample` (used by sampled records) or `name`.
+    found_by: &'static str,
 }
 
-async fn for_topic(sr: &Sr<'_>, topic: &str) -> anyhow::Result<()> {
-    let names = sr.reg.subjects(sr.context.as_deref(), false).await?;
-    let mut matches: Vec<(String, &'static str, &'static str)> = Vec::new();
+/// Where a schema ID of a sampled record was found.
+type Seen = BTreeMap<(&'static str, SchemaId), u64>;
+
+/// Reads the last `n` offsets of every partition and counts the schema IDs
+/// of keys and values (headers and prefixes), without decoding anything.
+async fn sample_ids(ctx: &Ctx, topic: &str, n: u64) -> anyhow::Result<(Seen, u64)> {
+    use kaf_core::client::{ConsumeOptions, StartOffset};
+    use kaf_core::codec::wire;
+    let client = ctx.connect().await?;
+    let mut stream = client
+        .consume(&ConsumeOptions {
+            topic: topic.to_string(),
+            partitions: None,
+            start: StartOffset::Tail(i64::try_from(n).unwrap_or(i64::MAX)),
+            follow: false,
+            read_committed: false,
+        })
+        .await?;
+    let mut seen = Seen::new();
+    let mut records = 0u64;
+    'read: while let Some(batch) = stream.next_batch().await? {
+        for r in batch {
+            records += 1;
+            let headers: Vec<(&str, Option<&[u8]>)> = r
+                .headers
+                .iter()
+                .map(|h| (h.key.as_str(), h.value.as_deref()))
+                .collect();
+            for (role, bytes, is_key) in [("key", &r.key, true), ("value", &r.value, false)] {
+                if let Some(b) = bytes
+                    && let wire::Prefix::Registry(f) = wire::find_frame(&headers, b, is_key)
+                {
+                    *seen.entry((role, f.id)).or_default() += 1;
+                }
+            }
+            if records >= n {
+                break 'read;
+            }
+        }
+    }
+    let _ = stream.close().await;
+    Ok((seen, records))
+}
+
+async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> {
+    let reg = &sr.reg;
+    let strategy_of = |bare: &str, role: &str| -> &'static str {
+        if bare == format!("{topic}-{role}") {
+            "topic"
+        } else if bare.starts_with(&format!("{topic}-")) {
+            "topic-record"
+        } else {
+            "record"
+        }
+    };
+    let mut rows: Vec<TopicSubject> = Vec::new();
+
+    // 1. Subjects of the schemas the records actually use.
+    let mut sampled = 0;
+    if sample > 0 {
+        match sample_ids(sr.ctx, topic, sample).await {
+            Ok((seen, n)) => {
+                sampled = n;
+                for ((role, id), count) in seen {
+                    let (context, versions) = match id {
+                        SchemaId::Id(i) => {
+                            let ctx = sr.id_context();
+                            match reg.subjects_for_id(&ctx, i).await {
+                                Ok(v) if !v.is_empty() => (ctx, v),
+                                _ => (
+                                    DEFAULT_CONTEXT.to_string(),
+                                    reg.subjects_for_id(DEFAULT_CONTEXT, i)
+                                        .await
+                                        .unwrap_or_default(),
+                                ),
+                            }
+                        }
+                        SchemaId::Guid(_) => (DEFAULT_CONTEXT.to_string(), Vec::new()),
+                    };
+                    let _ = context;
+                    let (id_num, schema_type) = match id {
+                        SchemaId::Id(i) => (
+                            i,
+                            reg.schema_by_id_any_context(i)
+                                .await
+                                .ok()
+                                .map(|(_, s)| s.schema_type),
+                        ),
+                        SchemaId::Guid(g) => match reg.schema_by_guid(g).await {
+                            Ok(s) => (s.id.unwrap_or(0), Some(s.schema_type)),
+                            Err(_) => (0, None),
+                        },
+                    };
+                    // Subjects named after the topic win over other subjects sharing the schema.
+                    let named: Vec<&SubjectVersionRef> = versions
+                        .iter()
+                        .filter(|v| {
+                            Subject::parse(&v.subject, None)
+                                .name
+                                .starts_with(&format!("{topic}-"))
+                        })
+                        .collect();
+                    let chosen: Vec<&SubjectVersionRef> = if named.is_empty() {
+                        versions.iter().collect()
+                    } else {
+                        named
+                    };
+                    if chosen.is_empty() {
+                        eprintln!(
+                            "warning: records of {topic} use schema {id} but no subject has it"
+                        );
+                    }
+                    for v in chosen {
+                        let bare = Subject::parse(&v.subject, None).name;
+                        rows.push(TopicSubject {
+                            strategy: strategy_of(&bare, role),
+                            subject: v.subject.clone(),
+                            role,
+                            version: v.version,
+                            id: id_num,
+                            schema_type: schema_type.unwrap_or_default(),
+                            records: Some(count),
+                            found_by: "sample",
+                        });
+                    }
+                }
+            }
+            Err(e) => eprintln!(
+                "warning: cannot sample records of {topic} ({e:#}); showing subjects found by name only"
+            ),
+        }
+    }
+
+    // 2. Subjects named after the topic that the sample did not show.
+    let names = reg.subjects(sr.context.as_deref(), false).await?;
+    let mut by_name: Vec<(String, &'static str)> = Vec::new();
     for n in names {
         let bare = Subject::parse(&n, None).name;
         if bare == format!("{topic}-key") {
-            matches.push((n, "key", "topic"));
+            by_name.push((n, "key"));
         } else if bare == format!("{topic}-value") {
-            matches.push((n, "value", "topic"));
+            by_name.push((n, "value"));
         } else if bare.starts_with(&format!("{topic}-")) {
-            matches.push((n, "record", "topic-record"));
+            by_name.push((n, "record"));
         }
     }
-    matches.sort();
-    let reg = &sr.reg;
-    let rows: Vec<TopicSubject> = stream::iter(matches)
-        .map(|(n, role, strategy)| async move {
-            let v = reg
-                .version(&Subject::parse(&n, None), Version::Latest, false)
-                .await?;
-            Ok::<_, RegistryError>(TopicSubject {
-                subject: n,
-                role,
-                strategy,
-                version: v.version,
-                id: v.id,
-                schema_type: v.schema_type,
-            })
-        })
-        .buffered(CONCURRENCY)
-        .try_collect()
-        .await?;
+    by_name.sort();
+    for (n, role) in by_name {
+        if rows.iter().any(|r| r.subject == n) {
+            continue;
+        }
+        let bare = Subject::parse(&n, None).name;
+        let v = reg
+            .version(&Subject::parse(&n, None), Version::Latest, false)
+            .await?;
+        rows.push(TopicSubject {
+            strategy: strategy_of(&bare, role),
+            subject: n,
+            role,
+            version: v.version,
+            id: v.id,
+            schema_type: v.schema_type,
+            records: None,
+            found_by: "name",
+        });
+    }
+    rows.sort_by(|a, b| (a.role, &a.subject, a.version).cmp(&(b.role, &b.subject, b.version)));
+
     if rows.is_empty() && is_human(sr.out()) {
         if std::io::stderr().is_terminal() {
             eprintln!(
-                "No subjects named after topic {topic} ({topic}-key, {topic}-value, {topic}-<record>). \
-                 Subjects of the record name strategy can't be found by name."
+                "No subjects found for topic {topic}: {} record{} sampled, none registry-framed, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
+                sampled,
+                if sampled == 1 { "" } else { "s" }
             );
         }
         return Ok(());
@@ -1417,7 +1566,9 @@ async fn for_topic(sr: &Sr<'_>, topic: &str) -> anyhow::Result<()> {
         Column::left("TYPE"),
         Column::right("VERSION"),
         Column::right("ID"),
-        Column::left("STRATEGY").priority(1),
+        Column::right("RECORDS"),
+        Column::left("FOUND BY").priority(1),
+        Column::left("STRATEGY").priority(2),
     ]);
     for r in &rows {
         t.row(vec![
@@ -1426,6 +1577,11 @@ async fn for_topic(sr: &Sr<'_>, topic: &str) -> anyhow::Result<()> {
             Cell::text(r.schema_type.as_str()).style(type_style(r.schema_type)),
             Cell::int(r.version.into()),
             Cell::int(r.id.into()),
+            match r.records {
+                Some(n) => Cell::int(n as i64),
+                None => Cell::text("").human("-").style(Style::Muted),
+            },
+            Cell::text(r.found_by).style(Style::Muted),
             Cell::text(r.strategy).style(Style::Muted),
         ]);
     }
