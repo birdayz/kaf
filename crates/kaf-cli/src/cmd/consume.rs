@@ -18,6 +18,48 @@ use crate::Ctx;
 use crate::cmd::codec_args::{DecodeArgs, print_warnings};
 use crate::record_out::{RecordFormat, RecordWriter, parse_delimiter, parse_template};
 
+/// How records are printed: shared by `consume`, `query` and `group peek`.
+#[derive(Args, Clone, Default)]
+pub struct OutputArgs {
+    /// kcat-style output: %t topic, %p partition, %o offset, %k key, %s value,
+    /// %T timestamp (ms), %h headers, %K/%S key/value length, \n \t \0
+    #[arg(long = "format", value_name = "FMT")]
+    template: Option<String>,
+    /// Separate records with NUL (for value, raw, hex, base64)
+    #[arg(short = '0', conflicts_with = "delimiter")]
+    nul: bool,
+    /// Record separator for value, raw, hex, base64 [default: \n]
+    #[arg(long, value_name = "SEP")]
+    delimiter: Option<String>,
+    /// With -o jsonl: never embed JSON, keep bytes exact
+    #[arg(long)]
+    exact: bool,
+    /// Same as -o raw (kaf 0.2)
+    #[arg(long, hide = true)]
+    raw: bool,
+}
+
+impl OutputArgs {
+    /// The record format and delimiter selected by `-o` and these flags.
+    pub(crate) fn resolve(&self, ctx: &Ctx) -> anyhow::Result<(RecordFormat, Vec<u8>)> {
+        let format = if let Some(t) = &self.template {
+            RecordFormat::Template(parse_template(t)?)
+        } else if self.raw && ctx.out.format.is_none() {
+            RecordFormat::Raw
+        } else {
+            RecordFormat::from_output(ctx.out.format, ctx.out.tty)?
+        };
+        let delimiter = if self.nul {
+            vec![0]
+        } else {
+            self.delimiter
+                .as_deref()
+                .map_or_else(|| b"\n".to_vec(), parse_delimiter)
+        };
+        Ok((format, delimiter))
+    }
+}
+
 #[derive(Args)]
 pub struct ConsumeArgs {
     topic: String,
@@ -57,22 +99,8 @@ pub struct ConsumeArgs {
     read_committed: bool,
     #[command(flatten)]
     filter: FilterArgs,
-    /// kcat-style output: %t topic, %p partition, %o offset, %k key, %s value,
-    /// %T timestamp (ms), %h headers, %K/%S key/value length, \n \t \0
-    #[arg(long = "format", value_name = "FMT")]
-    template: Option<String>,
-    /// Separate records with NUL (for value, raw, hex, base64)
-    #[arg(short = '0', conflicts_with = "delimiter")]
-    nul: bool,
-    /// Record separator for value, raw, hex, base64 [default: \n]
-    #[arg(long, value_name = "SEP")]
-    delimiter: Option<String>,
-    /// With -o jsonl: never embed JSON, keep bytes exact
-    #[arg(long)]
-    exact: bool,
-    /// Same as -o raw (kaf 0.2)
-    #[arg(long, hide = true)]
-    raw: bool,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(flatten)]
     decode: DecodeArgs,
 }
@@ -141,11 +169,7 @@ pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
                 all_partitions: a.all_partitions,
                 partitioner: a.partitioner,
             },
-            template: None,
-            nul: false,
-            delimiter: None,
-            exact: false,
-            raw: false,
+            output: OutputArgs::default(),
             decode: a.decode,
         },
     )
@@ -157,17 +181,19 @@ pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
 pub async fn print_peek(
     ctx: &Ctx,
     mut stream: RecordStream,
+    output: OutputArgs,
     decoder: &DecoderChain,
     codec: &Decoder,
 ) -> anyhow::Result<u64> {
-    let format = RecordFormat::from_output(ctx.out.format, ctx.out.tty)?;
-    let writer = RecordWriter::new(format, b"\n".to_vec(), false, &ctx.out);
+    let (format, delimiter) = output.resolve(ctx)?;
+    let writer = RecordWriter::new(format, delimiter, output.exact, &ctx.out);
     let filter = RecordFilter {
         key: None,
         headers: Vec::new(),
         grep: None,
     };
-    let a = ConsumeArgs::peek();
+    let mut a = ConsumeArgs::peek();
+    a.output = output;
     let printed = run(&mut stream, &writer, &filter, &a, decoder, codec).await;
     let closed = stream.close().await;
     let printed = printed?;
@@ -196,31 +222,14 @@ impl ConsumeArgs {
                 all_partitions: false,
                 partitioner: None,
             },
-            template: None,
-            nul: false,
-            delimiter: None,
-            exact: false,
-            raw: false,
+            output: OutputArgs::default(),
             decode: DecodeArgs::default(),
         }
     }
 }
 
 pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
-    let format = if let Some(t) = &a.template {
-        RecordFormat::Template(parse_template(t)?)
-    } else if a.raw && ctx.out.format.is_none() {
-        RecordFormat::Raw
-    } else {
-        RecordFormat::from_output(ctx.out.format, ctx.out.tty)?
-    };
-    let delimiter = if a.nul {
-        vec![0]
-    } else {
-        a.delimiter
-            .as_deref()
-            .map_or_else(|| b"\n".to_vec(), parse_delimiter)
-    };
+    let (format, delimiter) = a.output.resolve(ctx)?;
     let filter = RecordFilter {
         key: a.filter.key.as_ref().map(|k| k.as_bytes().to_vec()),
         headers: a
@@ -330,7 +339,7 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
         );
     }
 
-    let writer = RecordWriter::new(format, delimiter, a.exact, &ctx.out);
+    let writer = RecordWriter::new(format, delimiter, a.output.exact, &ctx.out);
     let result = run(&mut stream, &writer, &filter, &a, &decoder, &codec).await;
     print_warnings(&codec);
     let closed = stream.close().await;
@@ -356,7 +365,7 @@ async fn run(
     decoder: &DecoderChain,
     codec: &Decoder,
 ) -> anyhow::Result<u64> {
-    let decodes = writer.format.decodes() && !a.exact;
+    let decodes = writer.format.decodes() && !a.output.exact;
     let mut w = io::BufWriter::new(io::stdout());
     let mut printed = 0u64;
     let mut per_partition: BTreeMap<i32, u64> = BTreeMap::new();
