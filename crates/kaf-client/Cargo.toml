@@ -10,11 +10,12 @@ publish = false
 default = []
 # AWS_MSK_IAM with the AWS SDK default credential chain and named profiles.
 # Without it, MSK IAM reads static credentials from AWS_* environment variables.
-aws = ["krafka/aws-msk", "dep:aws-config", "dep:aws-credential-types"]
+aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-http-client"]
 
 [dependencies]
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
 jiff.workspace = true
