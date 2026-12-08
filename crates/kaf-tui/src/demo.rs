@@ -434,9 +434,16 @@ impl Demo {
             let uncommitted = g.name == "analytics" && s.name == "sessions" && *p == 0;
             let lag = total.map(|l| (l as f64 * weight(s, *p) / weight_sum).round() as i64);
             let (committed, lag) = if uncommitted {
-                (None, Some(end - log_start))
+                (None, lag)
             } else {
                 (lag.map(|l| (end - l).max(log_start)), lag)
+            };
+            // Retention removed most of the never-committed partition, so its
+            // lag (from the log start, audit G5) stays plausible.
+            let log_start = if uncommitted {
+                end - lag.unwrap_or(0)
+            } else {
+                log_start
             };
             offsets.push(GroupOffsetRow {
                 topic: s.name.into(),
@@ -487,6 +494,14 @@ impl Demo {
         Ok((from..total.min(from + 500))
             .map(|n| record(s, n, rate))
             .collect())
+    }
+
+    /// Restarts the demo tail (seek).
+    pub fn reset_cursor(&self, topic: &str) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(topic);
     }
 
     /// Everything the list views need at demo time `t`, as a session delivers
@@ -571,7 +586,7 @@ fn spec(name: &str) -> Result<&'static TopicSpec, Failure> {
 fn not_found(what: &str, name: &str) -> Failure {
     Failure::error(
         format!("{what} {name} not found"),
-        vec![format!("It may have been deleted; press esc to go back.")],
+        vec!["It may have been deleted; press esc to go back.".to_string()],
     )
 }
 
@@ -684,7 +699,7 @@ fn record(s: &TopicSpec, n: u64, per_sec: f64) -> RecordRow {
             r#"{{"order_id":"ord-{n}","customer_id":"{key}","amount":{amount},"currency":"EUR","items":[{{"sku":"sku-{}","qty":{}}}],"express":{},"coupon":null}}"#,
             h % 900 + 100,
             h % 3 + 1,
-            h % 4 == 0
+            h.is_multiple_of(4)
         ),
         "payments" | "payments.dlq" => format!(
             r#"{{"payment_id":"pay-{n}","order_id":"ord-{}","amount":{amount},"method":"{}","status":"{}"}}"#,
@@ -692,7 +707,7 @@ fn record(s: &TopicSpec, n: u64, per_sec: f64) -> RecordRow {
             ["card", "sepa", "paypal"][(h % 3) as usize],
             ["authorized", "captured", "declined"][(h % 7 / 3) as usize]
         ),
-        "customers" if h % 9 == 0 => {
+        "customers" if h.is_multiple_of(9) => {
             return RecordRow {
                 partition,
                 offset,
@@ -705,7 +720,7 @@ fn record(s: &TopicSpec, n: u64, per_sec: f64) -> RecordRow {
         _ => format!(
             r#"{{"id":{n},"type":"{}","customer_id":"{key}","ok":{},"score":{},"tags":["{}"]}}"#,
             ["created", "updated", "viewed", "deleted"][(h % 4) as usize],
-            h % 5 != 0,
+            !h.is_multiple_of(5),
             (h % 1000) as f64 / 1000.0,
             s.name
         ),

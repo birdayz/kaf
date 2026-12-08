@@ -1,0 +1,53 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Nodes 6    Clusters 5                              │
+├───────────────────────────────────────────────────────────────────── 1 of 3 ─┤
+│   NAME               PARTS  REPL  RECORDS      SIZE  TREND       IN/S        │
+│ ▌ orders                12     3    97.4M   104 GiB  ███▇▆▅▄▄▃▂   716        │
+│   orders.retry           3     3    46.4k  50.9 MiB  ▄▁▄▁▄▄▁▄▁▄     1        │
+│   inventory.updates     12     3    35.9M  17.4 GiB  ▂▄▅▆▇█████   326        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ / ord▏                                                        3 of 23 topics │
+╰─ enter apply · esc clear · ↑↓ move ───────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-19 #57606a Reset; 20-28 #9a6700 Reset; 29-31 #cfd4dc Reset; 32-40 #57606a Reset; 41-43 #cfd4dc Reset; 44-54 #9a6700 Reset REVERSED; 55-63 #cfd4dc Reset; 64-69 #1f2328 Reset; 70-78 #57606a Reset; 79-79 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #3556d6 Reset UNDERLINED; 8-10 #57606a Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-32 #57606a Reset; 33-34 #8c959f Reset; 35-38 #1f2328 Reset; 39-46 #57606a Reset; 47-48 #8c959f Reset; 49-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 2: 0-70 #cfd4dc Reset; 71-76 #57606a Reset; 77-79 #cfd4dc Reset;
+ 3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-7 #57606a Reset BOLD; 8-22 #1f2328 Reset; 23-27 #57606a Reset BOLD; 28-29 #1f2328 Reset; 30-33 #57606a Reset BOLD; 34-35 #1f2328 Reset; 36-42 #57606a Reset BOLD; 43-48 #1f2328 Reset; 49-52 #57606a Reset BOLD; 53-54 #1f2328 Reset; 55-59 #57606a Reset BOLD; 60-66 #1f2328 Reset; 67-70 #57606a Reset BOLD; 71-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 4: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-3 #1f2328 #e2e9ff; 4-6 #3556d6 #e2e9ff BOLD; 7-32 #1f2328 #e2e9ff; 33-33 #57606a #e2e9ff; 34-45 #1f2328 #e2e9ff; 46-52 #57606a #e2e9ff; 53-54 #1f2328 #e2e9ff; 55-64 #1f86c4 #e2e9ff; 65-77 #1f2328 #e2e9ff; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 5: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-6 #3556d6 Reset BOLD; 7-32 #1f2328 Reset; 33-33 #57606a Reset; 34-44 #1f2328 Reset; 45-52 #57606a Reset; 53-54 #1f2328 Reset; 55-64 #1f86c4 Reset; 65-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 6: 0-0 #cfd4dc Reset; 1-9 #1f2328 Reset; 10-11 #3556d6 Reset BOLD; 12-15 #1f2328 Reset; 16-16 #3556d6 Reset BOLD; 17-32 #1f2328 Reset; 33-33 #9a6700 Reset; 34-44 #1f2328 Reset; 45-52 #57606a Reset; 53-54 #1f2328 Reset; 55-64 #1f86c4 Reset; 65-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 7: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 8: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 9: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+10: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+11: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+12: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+13: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+14: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+15: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+16: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+17: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+18: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+19: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+20: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+21: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-3 #3556d6 Reset; 4-6 #1f2328 Reset; 7-7 #3556d6 Reset; 8-63 #1f2328 Reset; 64-77 #57606a Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+23: 0-2 #cfd4dc Reset; 3-7 #1f2328 Reset BOLD; 8-13 #57606a Reset; 14-16 #8c959f Reset; 17-19 #1f2328 Reset BOLD; 20-25 #57606a Reset; 26-28 #8c959f Reset; 29-30 #1f2328 Reset BOLD; 31-35 #57606a Reset; 36-62 #cfd4dc Reset; 63-63 #1f2328 Reset BOLD; 64-68 #57606a Reset; 69-71 #8c959f Reset; 72-72 #1f2328 Reset BOLD; 73-78 #57606a Reset; 79-79 #cfd4dc Reset;

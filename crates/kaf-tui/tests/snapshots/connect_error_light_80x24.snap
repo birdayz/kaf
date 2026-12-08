@@ -1,0 +1,53 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · read-only ─ disconnected ─  DEMO DATA  ──── ctrl-k palette ╮
+│ Topics    Groups    Nodes    Clusters 5                                      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                          ✗  Can't connect to prod-eu                         │
+│                                                                              │
+│               network error: Connection refused (os error 111)               │
+│                                                                              │
+│                           → Is a broker running at                           │
+│               pkc-4r087.eu-central-1.aws.confluent.cloud:9092?               │
+│               → Run `kaf doctor` for a step-by-step diagnosis.               │
+│                                                                              │
+│                      r retry · 4 choose another cluster                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰─ enter open · m messages · / filter · s sort · i internal ── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-16 #cf222e Reset; 17-19 #57606a Reset; 20-28 #9a6700 Reset; 29-31 #cfd4dc Reset; 32-43 #57606a Reset; 44-46 #cfd4dc Reset; 47-57 #9a6700 Reset REVERSED; 58-63 #cfd4dc Reset; 64-69 #1f2328 Reset; 70-78 #57606a Reset; 79-79 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #3556d6 Reset UNDERLINED; 8-11 #1f2328 Reset; 12-17 #57606a Reset; 18-21 #1f2328 Reset; 22-26 #57606a Reset; 27-30 #1f2328 Reset; 31-38 #57606a Reset; 39-40 #8c959f Reset; 41-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 2: 0-79 #cfd4dc Reset;
+ 3: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 4: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 5: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 6: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 7: 0-0 #cfd4dc Reset; 1-26 #1f2328 Reset; 27-27 #cf222e Reset; 28-29 #1f2328 Reset; 30-53 #1f2328 Reset BOLD; 54-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 8: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 9: 0-0 #cfd4dc Reset; 1-15 #1f2328 Reset; 16-63 #57606a Reset; 64-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+10: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+11: 0-0 #cfd4dc Reset; 1-27 #1f2328 Reset; 28-29 #3556d6 Reset; 30-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+12: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+13: 0-0 #cfd4dc Reset; 1-15 #1f2328 Reset; 16-17 #3556d6 Reset; 18-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+14: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+15: 0-0 #cfd4dc Reset; 1-22 #1f2328 Reset; 23-23 #3556d6 Reset; 24-29 #57606a Reset; 30-32 #8c959f Reset; 33-33 #3556d6 Reset; 34-56 #57606a Reset; 57-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+16: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+17: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+18: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+19: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+20: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+21: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+23: 0-2 #cfd4dc Reset; 3-7 #1f2328 Reset BOLD; 8-12 #57606a Reset; 13-15 #8c959f Reset; 16-16 #1f2328 Reset BOLD; 17-25 #57606a Reset; 26-28 #8c959f Reset; 29-29 #1f2328 Reset BOLD; 30-36 #57606a Reset; 37-39 #8c959f Reset; 40-40 #1f2328 Reset BOLD; 41-45 #57606a Reset; 46-48 #8c959f Reset; 49-49 #1f2328 Reset BOLD; 50-58 #57606a Reset; 59-62 #cfd4dc Reset; 63-63 #1f2328 Reset BOLD; 64-68 #57606a Reset; 69-71 #8c959f Reset; 72-72 #1f2328 Reset BOLD; 73-78 #57606a Reset; 79-79 #cfd4dc Reset;

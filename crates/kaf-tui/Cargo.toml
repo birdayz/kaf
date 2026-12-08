@@ -21,6 +21,7 @@ unicode-width.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

@@ -251,6 +251,10 @@ pub struct Messages {
     /// Width of the detail pane as a percentage of the body.
     pub split: u16,
     pub received: u64,
+    /// Seek prompt input while it is open.
+    pub seek: Option<String>,
+    /// Where the stream started, for the header.
+    pub from: String,
 }
 
 pub struct Init {
@@ -397,20 +401,29 @@ impl App {
                 self.groups.set(r, now);
             }
             Update::Topic(name, r) => {
-                if let Some((n, l)) = &mut self.topic {
-                    if *n == name {
-                        l.set(r, now);
-                    }
+                if let Some((n, l)) = &mut self.topic
+                    && *n == name
+                {
+                    l.set(r, now);
                 }
             }
             Update::Group(name, r) => {
-                if let Some((n, l)) = &mut self.group {
-                    if *n == name {
-                        l.set(r, now);
-                    }
+                if let Some((n, l)) = &mut self.group
+                    && *n == name
+                {
+                    l.set(r, now);
                 }
             }
             Update::Records(topic, r) => self.on_records(&topic, r),
+            Update::RecordsReset(topic) => {
+                if let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) {
+                    m.records.clear();
+                    m.received = 0;
+                    m.error = None;
+                    m.follow = true;
+                    self.lists.remove(&ListId::Records);
+                }
+            }
             Update::Probe(name, reach) => {
                 self.reach.insert(name, reach);
             }
@@ -734,6 +747,8 @@ impl App {
                         detail: true,
                         split: 45,
                         received: 0,
+                        seek: None,
+                        from: "newest".into(),
                     });
                     self.lists.remove(&ListId::Records);
                 }
@@ -930,10 +945,15 @@ impl App {
             }
             None => {}
         }
-        if let Some(id) = self.current_list() {
-            if self.list_ref(id).is_some_and(|l| l.editing) {
-                return self.filter_key(id, key);
-            }
+        if self.messages.as_ref().is_some_and(|m| m.seek.is_some())
+            && matches!(self.page(), Page::Messages(_))
+        {
+            return self.seek_key(key);
+        }
+        if let Some(id) = self.current_list()
+            && self.list_ref(id).is_some_and(|l| l.editing)
+        {
+            return self.filter_key(id, key);
         }
         if ctrl {
             return match key.code {
@@ -953,11 +973,11 @@ impl App {
                 self.run(Action::Tab(t))
             }
             KeyCode::Esc => {
-                if let Some(id) = self.current_list() {
-                    if self.list_ref(id).is_some_and(|l| !l.filter.is_empty()) {
-                        self.list(id).filter.clear();
-                        return Vec::new();
-                    }
+                if let Some(id) = self.current_list()
+                    && self.list_ref(id).is_some_and(|l| !l.filter.is_empty())
+                {
+                    self.list(id).filter.clear();
+                    return Vec::new();
                 }
                 self.back()
             }
@@ -991,6 +1011,12 @@ impl App {
             },
             KeyCode::Char('i') if self.page() == &Page::Tab(Tab::Topics) => {
                 self.run(Action::ToggleInternal)
+            }
+            KeyCode::Char('s') if matches!(self.page(), Page::Messages(_)) => {
+                if let Some(m) = &mut self.messages {
+                    m.seek = Some(String::new());
+                }
+                Vec::new()
             }
             KeyCode::Char('s') => {
                 if let Some(id) = self.current_list() {
@@ -1042,6 +1068,45 @@ impl App {
             KeyCode::Char('>') => self.resize_split(5),
             _ => Vec::new(),
         }
+    }
+
+    fn seek_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(m) = self.messages.as_mut() else {
+            return Vec::new();
+        };
+        let Some(input) = m.seek.as_mut() else {
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Esc => m.seek = None,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            KeyCode::Enter => {
+                let text = input.trim().to_string();
+                m.seek = None;
+                if text.is_empty() {
+                    return Vec::new();
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                return match kaf_core::record::offset::parse_start_offset(&text, now_ms) {
+                    Ok(start) => {
+                        m.from = text.clone();
+                        self.toast(ToastKind::Info, format!("Reading from {text}"));
+                        vec![Effect::Request(Request::Seek(start))]
+                    }
+                    Err(e) => {
+                        self.toast(ToastKind::Error, e.to_string());
+                        Vec::new()
+                    }
+                };
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn resize_split(&mut self, delta: i16) -> Vec<Effect> {
@@ -1321,10 +1386,10 @@ impl App {
             Some(Hit::Row(id, pos)) => {
                 let items = self.items(id);
                 self.select_pos(id, &items, pos);
-                if id == ListId::Records {
-                    if let Some(m) = &mut self.messages {
-                        m.follow = false;
-                    }
+                if id == ListId::Records
+                    && let Some(m) = &mut self.messages
+                {
+                    m.follow = false;
                 }
                 if double { self.activate() } else { Vec::new() }
             }
@@ -1342,10 +1407,15 @@ impl App {
         if let Some(Overlay::Palette(_)) = self.overlay {
             return vec![("enter", "run"), ("↑↓", "select"), ("esc", "close")];
         }
-        if let Some(id) = self.current_list() {
-            if self.list_ref(id).is_some_and(|l| l.editing) {
-                return vec![("enter", "apply"), ("esc", "clear"), ("↑↓", "move")];
-            }
+        if self.messages.as_ref().is_some_and(|m| m.seek.is_some())
+            && matches!(self.page(), Page::Messages(_))
+        {
+            return vec![("enter", "seek"), ("esc", "cancel")];
+        }
+        if let Some(id) = self.current_list()
+            && self.list_ref(id).is_some_and(|l| l.editing)
+        {
+            return vec![("enter", "apply"), ("esc", "clear"), ("↑↓", "move")];
         }
         match self.page() {
             Page::Tab(Tab::Topics) => vec![
@@ -1382,6 +1452,7 @@ impl App {
             ],
             Page::Messages(_) => vec![
                 ("f", "follow"),
+                ("s", "seek"),
                 ("enter", "details"),
                 ("/", "filter"),
                 ("y", "copy value"),

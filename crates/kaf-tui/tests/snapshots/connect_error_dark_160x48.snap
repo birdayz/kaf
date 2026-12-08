@@ -1,0 +1,101 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · confluent · read-only ─ disconnected ─  DEMO DATA  ──────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
+│ Topics    Groups    Nodes    Clusters 5                                                                                                                      │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                  ✗  Can't connect to prod-eu                                                                 │
+│                                                                                                                                                              │
+│                                                       network error: Connection refused (os error 111)                                                       │
+│                                                                                                                                                              │
+│                                                                   → Is a broker running at                                                                   │
+│                                                       pkc-4r087.eu-central-1.aws.confluent.cloud:9092?                                                       │
+│                                                       → Run `kaf doctor` for a step-by-step diagnosis.                                                       │
+│                                                                                                                                                              │
+│                                                              r retry · 4 choose another cluster                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+╰─ enter open · m messages · / filter · s sort · i internal · y copy ───────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-16 #f2727f Reset; 17-31 #8b94a5 Reset; 32-40 #e8c06f Reset; 41-43 #343a46 Reset; 44-55 #8b94a5 Reset; 56-58 #343a46 Reset; 59-69 #e8c06f Reset REVERSED; 70-143 #343a46 Reset; 144-149 #dce1ea Reset; 150-158 #8b94a5 Reset; 159-159 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-11 #dce1ea Reset; 12-17 #8b94a5 Reset; 18-21 #dce1ea Reset; 22-26 #8b94a5 Reset; 27-30 #dce1ea Reset; 31-38 #8b94a5 Reset; 39-40 #5a6270 Reset; 41-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 2: 0-159 #343a46 Reset;
+ 3: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 4: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 5: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 6: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 7: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 8: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 9: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+10: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+11: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+12: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+13: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+14: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+15: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+16: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+17: 0-0 #343a46 Reset; 1-66 #dce1ea Reset; 67-67 #f2727f Reset; 68-69 #dce1ea Reset; 70-93 #dce1ea Reset BOLD; 94-158 #dce1ea Reset; 159-159 #343a46 Reset;
+18: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+19: 0-0 #343a46 Reset; 1-55 #dce1ea Reset; 56-103 #8b94a5 Reset; 104-158 #dce1ea Reset; 159-159 #343a46 Reset;
+20: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+21: 0-0 #343a46 Reset; 1-67 #dce1ea Reset; 68-69 #7c9cff Reset; 70-158 #dce1ea Reset; 159-159 #343a46 Reset;
+22: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+23: 0-0 #343a46 Reset; 1-55 #dce1ea Reset; 56-57 #7c9cff Reset; 58-158 #dce1ea Reset; 159-159 #343a46 Reset;
+24: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+25: 0-0 #343a46 Reset; 1-62 #dce1ea Reset; 63-63 #7c9cff Reset; 64-69 #8b94a5 Reset; 70-72 #5a6270 Reset; 73-73 #7c9cff Reset; 74-96 #8b94a5 Reset; 97-158 #dce1ea Reset; 159-159 #343a46 Reset;
+26: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+27: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+28: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+29: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+30: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+31: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+32: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+33: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+34: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+35: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+36: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+37: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+38: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+39: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+40: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+41: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+42: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+43: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+44: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+45: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+46: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+47: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-25 #8b94a5 Reset; 26-28 #5a6270 Reset; 29-29 #dce1ea Reset BOLD; 30-36 #8b94a5 Reset; 37-39 #5a6270 Reset; 40-40 #dce1ea Reset BOLD; 41-45 #8b94a5 Reset; 46-48 #5a6270 Reset; 49-49 #dce1ea Reset BOLD; 50-58 #8b94a5 Reset; 59-61 #5a6270 Reset; 62-62 #dce1ea Reset BOLD; 63-67 #8b94a5 Reset; 68-142 #343a46 Reset; 143-143 #dce1ea Reset BOLD; 144-148 #8b94a5 Reset; 149-151 #5a6270 Reset; 152-152 #dce1ea Reset BOLD; 153-158 #8b94a5 Reset; 159-159 #343a46 Reset;

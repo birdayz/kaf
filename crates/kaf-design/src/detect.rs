@@ -25,10 +25,8 @@ pub fn color_depth_from(get: impl Fn(&str) -> Option<String>) -> ColorDepth {
     if term == "dumb" {
         return ColorDepth::None;
     }
-    if let Some(ct) = set("COLORTERM") {
-        if matches!(ct.as_str(), "truecolor" | "24bit") {
-            return ColorDepth::TrueColor;
-        }
+    if set("COLORTERM").is_some_and(|ct| matches!(ct.as_str(), "truecolor" | "24bit")) {
+        return ColorDepth::TrueColor;
     }
     if ["truecolor", "24bit", "direct"]
         .iter()

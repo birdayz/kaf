@@ -7,7 +7,7 @@ use kaf_core::client::{self, Client, LagBasis};
 
 use crate::model::{
     ConfigRow, ConsumerRow, GroupDetail, GroupOffsetRow, GroupRow, GroupState, MemberRow, NodeRow,
-    NodesView, PartitionRow, TopicDetail, TopicRow,
+    NodesView, PartitionRow, RecordRow, TopicDetail, TopicRow,
 };
 
 /// Concurrent ListOffsets fan-out for topic watermarks.
@@ -241,8 +241,52 @@ pub async fn group(c: &Client, name: &str) -> client::Result<GroupDetail> {
     })
 }
 
+/// Text for the browser; binary keys/values show a hex preview instead of
+/// mangled characters (RFC 0009: bytes are never mangled).
+fn text(b: Option<&[u8]>) -> Option<String> {
+    let b = b?;
+    Some(match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let head = &b[..b.len().min(24)];
+            let hex: Vec<String> = head.iter().map(|x| format!("{x:02x}")).collect();
+            format!(
+                "⟨binary, {} B⟩ {}{}",
+                b.len(),
+                hex.join(" "),
+                if b.len() > head.len() { " …" } else { "" }
+            )
+        }
+    })
+}
+
+pub fn record(r: client::records::ConsumedRecord) -> RecordRow {
+    RecordRow {
+        partition: r.partition,
+        offset: r.offset,
+        timestamp_ms: r.timestamp,
+        key: text(r.key.as_deref()),
+        value: text(r.value.as_deref()),
+        headers: r
+            .headers
+            .into_iter()
+            .map(|h| (h.key, text(h.value.as_deref())))
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn binary_is_previewed_not_mangled() {
+        assert_eq!(super::text(Some(b"hi")).as_deref(), Some("hi"));
+        assert_eq!(
+            super::text(Some(&[0xff, 0x00])).as_deref(),
+            Some("⟨binary, 2 B⟩ ff 00")
+        );
+        assert_eq!(super::text(None), None);
+    }
+
     #[test]
     fn group_kinds() {
         assert_eq!(super::kind("classic", Some("connect")), "connect");

@@ -140,7 +140,7 @@ fn border_line(
     let lw = Line::from(left.clone()).width() as u16;
     let rw = Line::from(right.clone()).width() as u16;
     buf.set_line(x0, y, &Line::from(left), max);
-    if lw + rw + 1 <= max {
+    if lw + rw < max {
         buf.set_line(area.right() - 1 - rw, y, &Line::from(right), rw);
     }
     let _ = s;

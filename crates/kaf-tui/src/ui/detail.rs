@@ -3,8 +3,8 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Sparkline, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use super::lists::{draw_table, lag_style, state_cell};
@@ -154,7 +154,8 @@ pub fn topic(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
                 "In",
                 Span::styled(format!("{}/s ", fmt::rate(r)), s.text()),
             );
-            stats.push(Span::styled(fmt::sparkline(&t.rate_history, 16), s.data(0)));
+            let n = t.rate_history.len().min(16);
+            stats.push(Span::styled(fmt::sparkline(&t.rate_history, n), s.data(0)));
         }
     }
     if let Some(d) = detail.as_ref().and_then(|d| d.data.as_ref()) {
@@ -451,6 +452,45 @@ fn human_config(name: &str, v: &str) -> String {
     v.to_string()
 }
 
+/// A filled area chart of `values` stretched over `area`, scaled to the
+/// series' range (with headroom below the minimum) so trends stay visible on
+/// large absolute values. Eighth blocks give sub-cell height.
+pub fn area_chart(buf: &mut Buffer, area: Rect, values: &[f64], style: Style, baseline: Style) {
+    const PARTS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    if values.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let hi = values.iter().copied().fold(f64::MIN, f64::max);
+    let lo_raw = values.iter().copied().fold(f64::MAX, f64::min);
+    let lo = (lo_raw - (hi - lo_raw) * 0.15).max(0.0);
+    let span = (hi - lo).max(f64::EPSILON);
+    let w = usize::from(area.width);
+    let levels = f64::from(area.height) * 8.0;
+    for col in 0..w {
+        // Nearest sample for this column (stretched, oldest on the left).
+        let i = if w == 1 {
+            values.len() - 1
+        } else {
+            col * (values.len() - 1) / (w - 1)
+        };
+        let v = values[i];
+        let filled = if hi <= 0.0 {
+            0.0
+        } else {
+            ((v - lo) / span * levels).round().max(1.0)
+        };
+        for row in 0..area.height {
+            let n = (filled - f64::from(row) * 8.0).clamp(0.0, 8.0) as usize;
+            let (x, y) = (area.x + col as u16, area.bottom() - 1 - row);
+            if n > 0 {
+                buf.set_string(x, y, PARTS[n], style);
+            } else if row == 0 {
+                buf.set_string(x, y, "▁", baseline);
+            }
+        }
+    }
+}
+
 // ---- Group ----
 
 pub fn group(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
@@ -563,25 +603,18 @@ pub fn group(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
             &max_label,
             s.subtle(),
         );
-        let data: Vec<u64> = d.lag_history.iter().map(|v| v.max(0.0) as u64).collect();
-        let w = usize::from(body.width);
-        let tail = &data[data.len().saturating_sub(w)..];
         let style = if total > 0 {
             lag_style(&s, total)
         } else {
             s.success()
         };
-        let chart = Rect::new(
-            body.x + body.width.saturating_sub(tail.len() as u16),
-            y + 1,
-            (tail.len() as u16).min(body.width),
-            chart_h,
+        area_chart(
+            buf,
+            Rect::new(body.x, y + 1, body.width, chart_h),
+            &d.lag_history,
+            style,
+            s.border(),
         );
-        Sparkline::default()
-            .data(tail)
-            .max(max.max(1.0) as u64)
-            .style(style)
-            .render(chart, buf);
         y += chart_h + 2;
     }
 

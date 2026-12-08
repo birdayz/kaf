@@ -1,0 +1,101 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Nodes 6    Clusters 5                                                                                                              │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 23 ─┤
+│   NAME                     PARTS  REPL  RECORDS      SIZE  TREND        IN/S                                                                                 │
+│ ▌ audit.log                   24     3     1.1B   599 GiB  █▇▆▅▄▃▃▂▂▂   5.9k                                                                                 │
+│   cdc.public.accounts          6     3     4.9M   6.3 GiB  ▂▂▂▂▃▄▅▆▇█     49                                                                                 │
+│   cdc.public.transactions     12     3     114M   175 GiB  ████▇▇▆▅▃▂    755                                                                                 │
+│   clickstream                 48     3     2.6B   998 GiB  ████▇▅▄▃▂▂   9.0k                                                                                 │
+│   connect-configs              1     3     2.6k   2.3 MiB  ▁▁▁▁▁▁▁▁▁▁      0                                                                                 │
+│   connect-offsets             25     3    23.2k   4.0 MiB  ▁▁▁▁▁▁▁▄▁▁      0                                                                                 │
+│   customers                    6     3     464k   929 MiB  ███▂█▂▂█▂▂      2                                                                                 │
+│   email.outbox                 3     3     4.1M╭ Keyboard shortcuts ────────────────────────────────────────╮                                                │
+│   fraud.alerts                 3     3     290k│ This view                                                  │                                                │
+│   inventory.updates           12     3    35.9M│        enter  open                                         │                                                │
+│   ledger.entries              12     3    30.1M│            m  messages                                     │                                                │
+│   metrics.raw                 32     2     1.7B│            /  filter                                       │                                                │
+│   notifications                6     3    24.3M│            s  sort                                         │                                                │
+│   orders                      12     3    97.4M│            i  internal                                     │                                                │
+│   orders.retry                 3     3    46.4k│            y  copy                                         │                                                │
+│   payments                     6     3    13.9M│                                                            │                                                │
+│   payments.dlq                 3     3      416│ Everywhere                                                 │                                                │
+│   pricing.changes              6     3     2.1M│       ↑↓ j k  move                                         │                                                │
+│   recommendations.v2           6     3    15.1M│          g G  first / last                                 │                                                │
+│   search.index                12     3     168M│ ctrl-d ctrl-u  half page down / up                         │                                                │
+│   sessions                    24     3     649M│        enter  open                                         │                                                │
+│   shipments                    6     3     8.7M│          esc  back, or clear the filter                    │                                                │
+│   _schemas                     1     3     1.8k│      1 2 3 4  topics, groups, nodes, clusters              │                                                │
+│                                                │     : ctrl-k  command palette                              │                                                │
+│                                                │            /  filter (fuzzy)                               │                                                │
+│                                                │            r  refresh now                                  │                                                │
+│                                                │            y  copy (OSC 52, works over SSH)                │                                                │
+│                                                │            T  toggle dark / light theme                    │                                                │
+│                                                │     q ctrl-c  quit                                         │                                                │
+│                                                │                                                            │                                                │
+│                                                │ Mouse: click to select, double-click to open, wheel to scr │                                                │
+│                                                ╰───────────────────────────────────────────────── esc close ╯                                                │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│   audit.log  ·  24 partitions  ·  RF 3  ·  ≈1,054,956,678 records  ·  643,523,573,580 bytes  ·  5860.0 records/s                                             │
+╰─ enter open · m messages · / filter · s sort · i internal · y copy ───────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-31 #57606a Reset; 32-40 #9a6700 Reset; 41-43 #cfd4dc Reset; 44-52 #57606a Reset; 53-55 #cfd4dc Reset; 56-66 #9a6700 Reset REVERSED; 67-143 #cfd4dc Reset; 144-149 #1f2328 Reset; 150-158 #57606a Reset; 159-159 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #3556d6 Reset UNDERLINED; 8-10 #57606a Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-32 #57606a Reset; 33-34 #8c959f Reset; 35-38 #1f2328 Reset; 39-46 #57606a Reset; 47-48 #8c959f Reset; 49-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 2: 0-149 #cfd4dc Reset; 150-156 #57606a Reset; 157-159 #cfd4dc Reset;
+ 3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-7 #57606a Reset BOLD; 8-28 #1f2328 Reset; 29-33 #57606a Reset BOLD; 34-35 #1f2328 Reset; 36-39 #57606a Reset BOLD; 40-41 #1f2328 Reset; 42-48 #57606a Reset BOLD; 49-54 #1f2328 Reset; 55-58 #57606a Reset BOLD; 59-60 #1f2328 Reset; 61-65 #57606a Reset BOLD; 66-73 #1f2328 Reset; 74-77 #57606a Reset BOLD; 78-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 4: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-38 #1f2328 #e2e9ff; 39-39 #57606a #e2e9ff; 40-51 #1f2328 #e2e9ff; 52-58 #57606a #e2e9ff; 59-60 #1f2328 #e2e9ff; 61-70 #1f86c4 #e2e9ff; 71-157 #1f2328 #e2e9ff; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 5: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-60 #1f2328 Reset; 61-70 #1f86c4 Reset; 71-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 6: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-60 #1f2328 Reset; 61-70 #1f86c4 Reset; 71-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 7: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-60 #1f2328 Reset; 61-70 #1f86c4 Reset; 71-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 8: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-60 #1f2328 Reset; 61-70 #8c959f Reset; 71-76 #1f2328 Reset; 77-77 #57606a Reset; 78-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 9: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-60 #1f2328 Reset; 61-70 #8c959f Reset; 71-76 #1f2328 Reset; 77-77 #57606a Reset; 78-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+10: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-60 #1f2328 Reset; 61-70 #1f86c4 Reset; 71-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+11: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-50 #3556d6 #eef0f4; 51-68 #1f2328 #eef0f4 BOLD; 69-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+12: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-59 #57606a #eef0f4 BOLD; 60-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+13: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #9a6700 Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+14: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+15: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+16: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+17: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+18: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+19: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+20: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-60 #57606a #eef0f4 BOLD; 61-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+21: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+23: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-63 #3556d6 #eef0f4; 64-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+24: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+25: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+26: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+27: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+28: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+29: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+30: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+31: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+32: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-62 #3556d6 #eef0f4; 63-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+33: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+34: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-49 #3556d6 #eef0f4; 50-50 #1f2328 #eef0f4; 51-108 #57606a #eef0f4; 109-109 #1f2328 #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+35: 0-0 #cfd4dc Reset; 1-48 #1f2328 Reset; 49-102 #3556d6 #eef0f4; 103-109 #57606a #eef0f4; 110-110 #3556d6 #eef0f4; 111-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+36: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+37: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+38: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+39: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+40: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+41: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+42: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+43: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+44: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+45: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+46: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-12 #1f2328 Reset BOLD; 13-17 #8c959f Reset; 18-30 #57606a Reset; 31-35 #8c959f Reset; 36-39 #57606a Reset; 40-44 #8c959f Reset; 45-66 #57606a Reset; 67-71 #8c959f Reset; 72-92 #57606a Reset; 93-97 #8c959f Reset; 98-113 #57606a Reset; 114-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+47: 0-2 #cfd4dc Reset; 3-7 #1f2328 Reset BOLD; 8-12 #57606a Reset; 13-15 #8c959f Reset; 16-16 #1f2328 Reset BOLD; 17-25 #57606a Reset; 26-28 #8c959f Reset; 29-29 #1f2328 Reset BOLD; 30-36 #57606a Reset; 37-39 #8c959f Reset; 40-40 #1f2328 Reset BOLD; 41-45 #57606a Reset; 46-48 #8c959f Reset; 49-49 #1f2328 Reset BOLD; 50-58 #57606a Reset; 59-61 #8c959f Reset; 62-62 #1f2328 Reset BOLD; 63-67 #57606a Reset; 68-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;

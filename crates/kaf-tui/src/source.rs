@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use kaf_core::browse::{History, Rates};
 use kaf_core::client::{self, Client};
 use kaf_core::profile::Profile;
+use kaf_core::record::StartOffset;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -27,6 +28,8 @@ pub enum Request {
     Refresh,
     /// The detail the user is looking at; it is polled more often.
     Focus(Focus),
+    /// Restart the message browser's stream at this position.
+    Seek(StartOffset),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -55,6 +58,9 @@ pub enum Update {
     Group(String, Result<GroupDetail, Failure>),
     /// New records for the message browser (appended).
     Records(String, Result<Vec<RecordRow>, Failure>),
+    /// The message stream restarted (seek): drop what was shown. Ordered
+    /// after every batch of the previous stream.
+    RecordsReset(String),
     /// Reachability of a configured cluster (not tied to a session).
     Probe(String, Reach),
 }
@@ -131,6 +137,7 @@ async fn run(
                         None => return,
                         Some(Request::Refresh) => break,
                         Some(Request::Focus(f)) => focus = f,
+                        Some(Request::Seek(_)) => {}
                     }
                 }
             }
@@ -144,10 +151,27 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut force = true;
+    // Live message browser: a follow-mode consume task, not polling.
+    let mut tail: Option<JoinHandle<()>> = None;
+    let mut tailing: Option<String> = None;
 
     loop {
+        let streaming = matches!((&backend, &focus), (Backend::Live(_), Focus::Messages(_)));
+        let want_tail = match (&backend, &focus) {
+            (Backend::Live(_), Focus::Messages(t)) => Some(t.clone()),
+            _ => None,
+        };
+        if want_tail != tailing {
+            if let Some(h) = tail.take() {
+                h.abort();
+            }
+            if let (Backend::Live(c), Some(t)) = (&backend, &want_tail) {
+                tail = Some(spawn_tail(c.clone(), t.clone(), None, epoch, out.clone()));
+            }
+            tailing = want_tail;
+        }
         let mut wanted = vec![Resource::Topics, Resource::Nodes, Resource::Groups];
-        if focus != Focus::None {
+        if focus != Focus::None && !streaming {
             wanted.push(Resource::Detail(focus.clone()));
         }
         let now = Instant::now();
@@ -183,9 +207,78 @@ async fn run(
                         focus = f;
                     }
                 }
+                Some(Request::Seek(start)) => {
+                    if let Focus::Messages(t) = &focus {
+                        if let Some(h) = tail.take() {
+                            h.abort();
+                        }
+                        send(Update::RecordsReset(t.clone()));
+                        match &backend {
+                            Backend::Live(c) => {
+                                tail = Some(spawn_tail(c.clone(), t.clone(), Some(start), epoch, out.clone()));
+                            }
+                            Backend::Demo(d) => d.reset_cursor(t),
+                        }
+                    }
+                }
             },
         }
     }
+}
+
+/// Records kept when opening the message browser: the newest ~500 across
+/// partitions (RFC 0003 "Messages").
+const TAIL_RECORDS: i64 = 500;
+
+/// Streams `topic` in follow mode into the UI until aborted.
+fn spawn_tail(
+    c: Arc<Client>,
+    topic: String,
+    start: Option<StartOffset>,
+    epoch: u64,
+    out: UnboundedSender<Envelope>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let send = |u: Update| {
+            let _ = out.send(Envelope { epoch, update: u });
+        };
+        let bootstrap = c.spec().bootstrap.join(",");
+        let start = match start {
+            Some(s) => s,
+            None => {
+                let parts = c.partition_count(&topic).await.unwrap_or(1).max(1);
+                StartOffset::Tail((TAIL_RECORDS / i64::from(parts)).max(1))
+            }
+        };
+        let opts = client::records::ConsumeOptions {
+            topic: topic.clone(),
+            partitions: None,
+            start,
+            follow: true,
+            read_committed: false,
+        };
+        let mut stream = match c.consume(&opts).await {
+            Ok(s) => s,
+            Err(e) => {
+                send(Update::Records(topic, Err(failure(&e, &bootstrap))));
+                return;
+            }
+        };
+        loop {
+            match stream.next_batch().await {
+                Ok(Some(batch)) if batch.is_empty() => {}
+                Ok(Some(batch)) => send(Update::Records(
+                    topic.clone(),
+                    Ok(batch.into_iter().map(live::record).collect()),
+                )),
+                Ok(None) => break,
+                Err(e) => {
+                    send(Update::Records(topic.clone(), Err(failure(&e, &bootstrap))));
+                    break;
+                }
+            }
+        }
+    })
 }
 
 fn interval(b: &Backend, r: &Resource) -> Duration {
@@ -261,7 +354,7 @@ pub fn failure(e: &client::Error, bootstrap: &str) -> Failure {
             "The cluster did not answer in time; check network and VPN.".into(),
             "Run `kaf doctor` for a step-by-step diagnosis.".into(),
         ],
-        E::Broker { code, .. } if matches!(code, 29..=31) => {
+        E::Broker { code: 29..=31, .. } => {
             vec!["The credentials lack a permission (ACL) for this operation.".into()]
         }
         E::Config(_) => vec!["Fix the cluster in ~/.kaf/config.".into()],

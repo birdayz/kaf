@@ -31,10 +31,10 @@ inquire.workspace = true
 futures.workspace = true
 kaf-core.workspace = true
 kaf-doctor.workspace = true
-regex.workspace = true
-kaf-mcp = { workspace = true, optional = true }
 kaf-k8s.workspace = true
+kaf-mcp = { workspace = true, optional = true }
 kaf-tui = { workspace = true, optional = true }
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
