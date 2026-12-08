@@ -11,6 +11,8 @@ mod cluster;
 mod error;
 mod groups;
 mod probes;
+pub mod produce;
+pub mod records;
 mod spec;
 mod topics;
 mod types;
@@ -31,12 +33,21 @@ pub use topics::{
 };
 pub use types::{BrokerInfo, ClusterInfo, TopicSummary};
 
+pub use bytes::Bytes;
+pub use produce::{
+    Acks, Compression, Delivered, PendingDelivery, ProduceRecord, Producer, ProducerOptions,
+    RecordPartitioner,
+};
+pub use records::{
+    ConsumeOptions, ConsumedRecord, GroupConsumeOptions, Header, PartitionOffsets, PartitionRange,
+    RecordStream, StartOffset, TimestampType,
+};
+
 /// A connection to one Kafka cluster. Cheap to share by reference.
 ///
 /// Operations are grouped by area in submodules (`cluster`, `topics`, ...),
 /// each adding an `impl Client` block.
 pub struct Client {
-    #[allow(dead_code, reason = "used by produce/consume")]
     pub(crate) kafka: krafka::Kafka,
     pub(crate) admin: AdminClient,
     pub(crate) spec: ConnectSpec,

@@ -1,0 +1,359 @@
+//! `kaf consume` and `kaf query` (RFC 0002, RFC 0006 "Key-routed lookups",
+//! RFC 0009 "Records").
+
+use std::collections::BTreeMap;
+use std::io::{self, IsTerminal, Write};
+
+use clap::Args;
+use kaf_core::client::{ConsumeOptions, GroupConsumeOptions, RecordStream, StartOffset};
+use kaf_core::record::decode::DecoderChain;
+use kaf_core::record::filter::{HeaderFilter, RecordFilter};
+use kaf_core::record::format::DecodedRecord;
+use kaf_core::record::offset::parse_start_offset;
+use kaf_core::record::partitioner::Strategy;
+use kaf_core::time::now_ms;
+
+use crate::Ctx;
+use crate::record_out::{RecordFormat, RecordWriter, parse_delimiter, parse_template};
+
+#[derive(Args)]
+pub struct ConsumeArgs {
+    topic: String,
+    /// Where to start: oldest|earliest, newest|latest, an offset, a time
+    /// (RFC 3339, @EPOCH_MS) or a relative time (-1h, -15m)
+    #[arg(long, value_name = "WHERE", allow_hyphen_values = true)]
+    offset: Option<String>,
+    /// Keep reading new records until interrupted
+    #[arg(short = 'f', long)]
+    follow: bool,
+    /// Start at the last N offsets of each partition
+    #[arg(short = 'n', long, value_name = "N", conflicts_with = "offset")]
+    tail: Option<u32>,
+    /// Stop each partition after N records
+    #[arg(short = 'l', long = "limit-messages", value_name = "N")]
+    limit_messages: Option<u64>,
+    /// Stop after N records in total
+    #[arg(long, value_name = "N")]
+    max_messages: Option<u64>,
+    /// Partitions to read (comma separated or repeated)
+    #[arg(
+        short = 'p',
+        long = "partitions",
+        visible_alias = "partition",
+        value_delimiter = ',',
+        value_name = "P"
+    )]
+    partitions: Vec<i32>,
+    /// Consume as a member of this consumer group
+    #[arg(short = 'g', long, value_name = "GROUP")]
+    group: Option<String>,
+    /// Commit the group's offsets for records read (with -g)
+    #[arg(long, requires = "group")]
+    commit: bool,
+    /// Skip records of aborted transactions; stop at the last stable offset
+    #[arg(long)]
+    read_committed: bool,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// kcat-style output: %t topic, %p partition, %o offset, %k key, %s value,
+    /// %T timestamp (ms), %h headers, %K/%S key/value length, \n \t \0
+    #[arg(long = "format", value_name = "FMT")]
+    template: Option<String>,
+    /// Separate records with NUL (for value, raw, hex, base64)
+    #[arg(short = '0', conflicts_with = "delimiter")]
+    nul: bool,
+    /// Record separator for value, raw, hex, base64 [default: \n]
+    #[arg(long, value_name = "SEP")]
+    delimiter: Option<String>,
+    /// With -o jsonl: never embed JSON, keep bytes exact
+    #[arg(long)]
+    exact: bool,
+    /// Same as -o raw (kaf 0.2)
+    #[arg(long, hide = true)]
+    raw: bool,
+}
+
+#[derive(Args)]
+struct FilterArgs {
+    /// Only records with this header (KEY:VALUE, or KEY for presence; repeatable, all must match)
+    #[arg(long = "header", value_name = "KEY:VALUE")]
+    headers: Vec<String>,
+    /// Only records with this key; reads only the key's partition unless
+    /// --all-partitions or -p
+    #[arg(short = 'k', long)]
+    key: Option<String>,
+    /// Only records whose value matches this regex
+    #[arg(long, value_name = "REGEX")]
+    grep: Option<String>,
+    /// With --key: scan every partition instead of the key's
+    #[arg(long, requires = "key")]
+    all_partitions: bool,
+    /// Partitioner that routes --key (default: the cluster's, else java)
+    #[arg(long, value_name = "NAME")]
+    partitioner: Option<Strategy>,
+}
+
+#[derive(Args)]
+pub struct QueryArgs {
+    topic: String,
+    /// Key to look up
+    #[arg(short = 'k', long, required = true)]
+    key: String,
+    /// Only records whose value matches this regex
+    #[arg(long, value_name = "REGEX")]
+    grep: Option<String>,
+    /// Scan every partition instead of the key's
+    #[arg(long)]
+    all_partitions: bool,
+    /// Partitioner that routes the key (default: the cluster's, else java)
+    #[arg(long, value_name = "NAME")]
+    partitioner: Option<Strategy>,
+    /// Skip records of aborted transactions
+    #[arg(long)]
+    read_committed: bool,
+}
+
+pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
+    // `query` is `consume --key` with C1 termination (audit C2).
+    consume(
+        ctx,
+        ConsumeArgs {
+            topic: a.topic,
+            offset: None,
+            follow: false,
+            tail: None,
+            limit_messages: None,
+            max_messages: None,
+            partitions: Vec::new(),
+            group: None,
+            commit: false,
+            read_committed: a.read_committed,
+            filter: FilterArgs {
+                headers: Vec::new(),
+                key: Some(a.key),
+                grep: a.grep,
+                all_partitions: a.all_partitions,
+                partitioner: a.partitioner,
+            },
+            template: None,
+            nul: false,
+            delimiter: None,
+            exact: false,
+            raw: false,
+        },
+    )
+    .await
+}
+
+pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
+    let format = if let Some(t) = &a.template {
+        RecordFormat::Template(parse_template(t)?)
+    } else if a.raw && ctx.out.format.is_none() {
+        RecordFormat::Raw
+    } else {
+        RecordFormat::from_output(ctx.out.format, ctx.out.tty)?
+    };
+    let delimiter = if a.nul {
+        vec![0]
+    } else {
+        a.delimiter
+            .as_deref()
+            .map_or_else(|| b"\n".to_vec(), parse_delimiter)
+    };
+    let filter = RecordFilter {
+        key: a.filter.key.as_ref().map(|k| k.as_bytes().to_vec()),
+        headers: a
+            .filter
+            .headers
+            .iter()
+            .map(|h| HeaderFilter::parse(h))
+            .collect::<Result<_, _>>()?,
+        grep: a
+            .filter
+            .grep
+            .as_deref()
+            .map(RecordFilter::grep)
+            .transpose()?,
+    };
+    let start = match (a.tail, &a.offset) {
+        (Some(n), _) => StartOffset::Tail(n.into()),
+        (None, Some(o)) => parse_start_offset(o, now_ms())?,
+        (None, None) => StartOffset::Earliest,
+    };
+    let diag = io::stderr().is_terminal();
+
+    let client = ctx.connect().await?;
+    let mut partitions = (!a.partitions.is_empty()).then(|| a.partitions.clone());
+    let mut routed = None;
+    if let Some(key) = &a.filter.key
+        && partitions.is_none()
+        && !a.filter.all_partitions
+        && a.group.is_none()
+    {
+        let strategy = match a.filter.partitioner {
+            Some(s) => s,
+            None => match &ctx.profile()?.cluster.partitioner {
+                Some(p) => p.parse()?,
+                None => Strategy::default(),
+            },
+        };
+        let n = client.partition_count(&a.topic).await?;
+        if let Some(p) = strategy.partition_for_key(key.as_bytes(), n) {
+            partitions = Some(vec![p]);
+            routed = Some((p, strategy));
+        }
+    }
+
+    let mut stream = match &a.group {
+        Some(group) => {
+            if !a.partitions.is_empty() {
+                anyhow::bail!("-p cannot be combined with -g: the group assigns partitions");
+            }
+            let reset = match start {
+                StartOffset::Earliest | StartOffset::Latest => start,
+                _ => anyhow::bail!(
+                    "with -g, records start at the group's committed offsets; --offset only accepts oldest or newest (for partitions without a commit). Move the group with `kaf group commit`"
+                ),
+            };
+            // audit C5: joining a live group rebalances its consumers.
+            if a.commit {
+                crate::cmd::topic::ensure_writable(ctx)?;
+            }
+            let members = client.group_member_count(group).await?;
+            if members > 0 {
+                let question = format!(
+                    "Group {group:?} has {members} active member{}; joining triggers a rebalance and takes partitions away from them. Join anyway?",
+                    if members == 1 { "" } else { "s" }
+                );
+                if !crate::confirm::confirm(&question, ctx.yes)
+                    .map_err(|e| anyhow::anyhow!("group {group:?} has active members: {e}"))?
+                {
+                    anyhow::bail!("not joining group {group:?}");
+                }
+            }
+            if !a.commit && diag {
+                eprintln!(
+                    "note: consuming as group {group:?} without --commit; the group's offsets will not move"
+                );
+            }
+            client
+                .consume_group(&GroupConsumeOptions {
+                    group: group.clone(),
+                    topic: a.topic.clone(),
+                    reset,
+                    follow: a.follow,
+                    read_committed: a.read_committed,
+                })
+                .await?
+        }
+        None => {
+            client
+                .consume(&ConsumeOptions {
+                    topic: a.topic.clone(),
+                    partitions,
+                    start,
+                    follow: a.follow,
+                    read_committed: a.read_committed,
+                })
+                .await?
+        }
+    };
+    if let Some((p, strategy)) = routed
+        && diag
+        && format == RecordFormat::Pretty
+    {
+        eprintln!(
+            "Reading partition {p} only, where the {strategy} partitioner puts this key; --all-partitions scans all."
+        );
+    }
+
+    let writer = RecordWriter::new(format, delimiter, a.exact, &ctx.out);
+    let result = run(&mut stream, &writer, &filter, &a).await;
+    let closed = stream.close().await;
+    let printed = result?;
+    closed?;
+    if printed == 0 && diag && !a.follow {
+        match routed {
+            Some((p, strategy)) => eprintln!(
+                "No matching records in partition {p} ({strategy} partitioner). If the key was written by another client or before the partition count changed, try --all-partitions or --partitioner."
+            ),
+            None => eprintln!("No records."),
+        }
+    }
+    Ok(())
+}
+
+/// Reads until the end snapshot, a limit, or Ctrl-C; returns records printed.
+async fn run(
+    stream: &mut RecordStream,
+    writer: &RecordWriter<'_>,
+    filter: &RecordFilter,
+    a: &ConsumeArgs,
+) -> anyhow::Result<u64> {
+    let decoder = DecoderChain::default();
+    let decodes = writer.format.decodes() && !a.exact;
+    let mut w = io::BufWriter::new(io::stdout());
+    let mut printed = 0u64;
+    let mut per_partition: BTreeMap<i32, u64> = BTreeMap::new();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    'outer: loop {
+        let batch = tokio::select! {
+            b = stream.next_batch() => b?,
+            _ = &mut ctrl_c => break,
+        };
+        let Some(batch) = batch else { break };
+        // Next offset per partition, for --commit.
+        let mut consumed: BTreeMap<i32, i64> = BTreeMap::new();
+        let mut finished = Vec::new();
+        for rec in batch {
+            let p = rec.partition;
+            let count = per_partition.entry(p).or_default();
+            if a.limit_messages.is_some_and(|l| *count >= l) {
+                continue;
+            }
+            consumed.insert(p, rec.offset + 1);
+            let d = if decodes {
+                DecodedRecord::decode(rec, &decoder).await
+            } else {
+                DecodedRecord::plain(rec)
+            };
+            if !filter.matches(&d.record, d.value.as_ref().map(|v| v.json.get())) {
+                continue;
+            }
+            writer.write(&mut w, &d)?;
+            *count += 1;
+            printed += 1;
+            if a.limit_messages.is_some_and(|l| *count >= l) {
+                finished.push(p);
+            }
+            if a.max_messages.is_some_and(|m| printed >= m) {
+                w.flush()?;
+                commit(stream, a, &consumed).await?;
+                break 'outer;
+            }
+        }
+        w.flush()?;
+        commit(stream, a, &consumed).await?;
+        for p in finished {
+            stream.finish_partition(p).await;
+        }
+    }
+    w.flush()?;
+    Ok(printed)
+}
+
+async fn commit(
+    stream: &RecordStream,
+    a: &ConsumeArgs,
+    consumed: &BTreeMap<i32, i64>,
+) -> anyhow::Result<()> {
+    if a.commit && !consumed.is_empty() {
+        let offsets: Vec<(i32, i64)> = consumed.iter().map(|(&p, &o)| (p, o)).collect();
+        stream
+            .commit(&offsets)
+            .await
+            .map_err(|e| anyhow::anyhow!("committing offsets of group: {e}"))?;
+    }
+    Ok(())
+}
