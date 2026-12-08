@@ -22,7 +22,7 @@ pub const MAGIC_V1: u8 = 0x01;
 pub const GLUE_HEADER_VERSION: u8 = 0x03;
 
 /// How a schema is identified in the registry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SchemaId {
     /// Numeric ID, unique per context.
     Id(i32),

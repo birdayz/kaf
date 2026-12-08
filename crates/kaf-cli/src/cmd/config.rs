@@ -168,8 +168,10 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
                 if let Some(Credentials { password, .. }) = &mut cl.schema_registry_credentials {
                     redact(password);
                 }
-                if let Some(token) = cl.schema_registry.as_mut().and_then(|s| s.token.as_mut()) {
-                    redact(token);
+                if let Some(sr) = cl.schema_registry.as_mut() {
+                    for v in [&mut sr.token, &mut sr.client_secret].into_iter().flatten() {
+                        redact(v);
+                    }
                 }
             }
             print!("{}", serde_yaml_ng::to_string(&c)?);

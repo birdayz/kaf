@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::avro::AvroJson;
 use crate::compiled::Compiled;
+use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
 use crate::registry::{RegistryClient, SchemaType, SubjectVersionRef};
@@ -146,6 +147,9 @@ pub struct SchemaRef {
     /// Protobuf message full name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_type: Option<String>,
+    /// Paths of fields shown as `<encrypted>` (data-contract encryption rules).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub encrypted: Vec<String>,
 }
 
 /// A decoded key or value.
@@ -158,6 +162,9 @@ pub struct Decoded {
 /// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
 type SubjectLookup = Option<Vec<SubjectVersionRef>>;
 
+/// A decoded payload: JSON, Protobuf message type, paths shown as `<encrypted>`.
+type Decoding = (Json, Option<String>, Vec<String>);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SchemaKey {
     Id(i32),
@@ -167,6 +174,8 @@ enum SchemaKey {
 #[derive(Debug)]
 struct Entry {
     compiled: Compiled,
+    /// Encryption rules of the schema (RFC 0005 "Data contracts").
+    contract: Option<Contract>,
     context: String,
     id: Option<i32>,
     guid: Option<String>,
@@ -324,13 +333,14 @@ impl Decoder {
                                 )));
                             }
                             match self.decode_with(&entry, frame.payload) {
-                                Ok((value, message_type)) => {
+                                Ok((value, message_type, encrypted)) => {
                                     let schema = self.schema_ref(
                                         &entry,
                                         &frame,
                                         topic,
                                         is_key,
                                         message_type,
+                                        encrypted,
                                     );
                                     return Ok(Some(Decoded {
                                         value,
@@ -397,6 +407,7 @@ impl Decoder {
                             context: None,
                             source: SchemaSource::Local,
                             message_type: Some(desc.full_name().to_string()),
+                            encrypted: Vec::new(),
                         }),
                     }));
                 }
@@ -449,6 +460,7 @@ impl Decoder {
                             context: None,
                             source: SchemaSource::Local,
                             message_type: Some(desc.full_name().to_string()),
+                            encrypted: Vec::new(),
                         }),
                     })
                 })
@@ -502,31 +514,72 @@ impl Decoder {
             SchemaId::Id(i) => (Some(i), schema.guid.clone()),
             SchemaId::Guid(g) => (schema.id, Some(g.to_string())),
         };
+        let contract = if schema.rule_set.is_some() {
+            let refs = reg.resolve_references(&schema.references, &context).await?;
+            let texts: Vec<&str> = refs.iter().map(|r| r.info.schema.as_str()).collect();
+            match &compiled {
+                Compiled::Protobuf(p) => Contract::of_protobuf(&schema, p.file().parent_pool()),
+                _ => Contract::of(&schema, &texts),
+            }
+        } else {
+            None
+        };
+        if let Some(c) = &contract {
+            self.warn_once(
+                format!("encrypted {id}"),
+                format!(
+                    "schema {id} has data-contract encryption rules ({}); {} shown as {ENCRYPTED}, kaf does not decrypt",
+                    if c.payload { "whole payload".to_string() } else { c.fields.join(", ") },
+                    if c.payload { "values are" } else { "those fields are" },
+                ),
+            );
+        }
         Ok(Entry {
             compiled,
+            contract,
             context,
             id: num,
             guid,
         })
     }
 
-    fn decode_with(&self, entry: &Entry, payload: &[u8]) -> Result<(Json, Option<String>), String> {
-        match &entry.compiled {
-            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None)),
+    fn decode_with(&self, entry: &Entry, payload: &[u8]) -> Result<Decoding, String> {
+        if let Some(c) = entry.contract.as_ref().filter(|c| c.payload) {
+            // Ciphertext: nothing to decode.
+            let mut v = Json::Null;
+            let encrypted = c.mask(&mut v);
+            let message_type = match &entry.compiled {
+                Compiled::Protobuf(p) => wire::read_message_indexes(payload)
+                    .ok()
+                    .and_then(|(i, _)| p.message_for_indexes(&i).ok())
+                    .map(|m| m.full_name().to_string()),
+                _ => None,
+            };
+            return Ok((v, message_type, encrypted));
+        }
+        let (mut value, message_type) = match &entry.compiled {
+            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None))?,
             Compiled::Protobuf(p) => {
                 let (indexes, rest) =
                     wire::read_message_indexes(payload).map_err(|e| e.to_string())?;
                 let desc = p.message_for_indexes(&indexes)?;
-                protobuf::decode(&desc, rest).map(|v| (v, Some(desc.full_name().to_string())))
+                protobuf::decode(&desc, rest).map(|v| (v, Some(desc.full_name().to_string())))?
             }
             Compiled::Json(j) => {
                 let v = json_schema::decode(payload)?;
+                // Validate the ciphertext as written: it is what the schema describes.
                 if self.opts.validate {
                     j.validate(&v)?;
                 }
-                Ok((v, None))
+                (v, None)
             }
-        }
+        };
+        let encrypted = match (&entry.contract, &message_type) {
+            (Some(c), Some(m)) => c.mask_message(&mut value, m),
+            (Some(c), None) => c.mask(&mut value),
+            _ => Vec::new(),
+        };
+        Ok((value, message_type, encrypted))
     }
 
     async fn load_subjects(&self, entry: &Entry) {
@@ -548,6 +601,7 @@ impl Decoder {
         topic: &str,
         is_key: bool,
         message_type: Option<String>,
+        encrypted: Vec<String>,
     ) -> SchemaRef {
         let mut r = SchemaRef {
             format: entry.compiled.schema_type(),
@@ -558,6 +612,7 @@ impl Decoder {
             context: Some(entry.context.clone()),
             source: frame.source.into(),
             message_type,
+            encrypted,
         };
         let refs = entry.id.and_then(|id| {
             lock(&self.subjects)

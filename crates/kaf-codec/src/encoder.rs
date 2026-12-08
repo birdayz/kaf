@@ -431,6 +431,7 @@ impl Encoder {
             context: Some(context),
             source,
             message_type: message.as_ref().map(|(m, _)| m.full_name().to_string()),
+            encrypted: Vec::new(),
         };
         Ok(EncodeSchema {
             compiled: Arc::new(compiled),

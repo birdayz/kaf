@@ -197,14 +197,27 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   hex/base64 renderings are `-o hex|base64` (RFC 0009). Explicit formats report
   failures as warnings (once per message) and show the bytes raw, since the record
   decode hook (`ValueDecoder`) cannot fail a record.
-- **Bearer auth** reads `schema-registry.token`; `auth: oauth` (client credentials)
-  is not implemented yet and fails with a clear error.
+- **Bearer auth** reads `schema-registry.token`. **`auth: oauth`** is the OAuth 2.0
+  client credentials grant: `schema-registry.client-id`, `client-secret` (secret
+  reference allowed), `token-url` and optional `scope`, plus `logical-cluster` and
+  `identity-pool` for Confluent Cloud. The token is fetched on first use, cached
+  until a minute before `expires_in` and refetched once after a 401.
 - **Pipes.** Without `-o`, piped `kaf schema describe`/`get` print only the schema
   text as registered (`kaf schema describe s > s.avsc`); `-o json|yaml` gives the
   full object. `kaf schema compat`/`mode` print the bare level.
-- **`for-topic`** matches subjects by naming convention only (`<topic>-key|value`,
-  `<topic>-<record>`); sampling records for record-name-strategy subjects is
-  not done yet.
+- **`for-topic`** samples the last `--sample N` records (default 100, 0 = skip),
+  maps the schema IDs of their keys and values to subjects (preferring subjects named
+  after the topic when an ID is shared) and adds subjects named after the topic that
+  the sample did not show. `found_by` says which (`sample` with a record count, or
+  `name`), so record-name-strategy subjects are found too.
+- **Encryption rules.** Schemas whose rule set has enabled `ENCRYPT` rules show the
+  fields they cover as `<encrypted>`; the covered fields are those tagged with the
+  rule's tags (`confluent:tags` on Avro/JSON Schema fields,
+  `(confluent.field_meta).tags` on Protobuf fields, or `metadata.tags` entries keyed
+  `full.Record.name.field`). `ENCRYPT_PAYLOAD` shows the whole value as
+  `<encrypted>`. `value_schema.encrypted` lists the paths, one warning is printed per
+  schema, and `produce` refuses to re-encode records with encrypted fields (use
+  `consume --exact` to copy the bytes). kaf never decrypts.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
   version, id, guid, type, schema, references, metadata, rule set). **`import`**
   registers versions references-first and rewrites reference versions to the

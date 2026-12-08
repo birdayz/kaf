@@ -47,6 +47,21 @@ pub enum RegistryAuth {
         logical_cluster: Option<String>,
         identity_pool: Option<String>,
     },
+    /// OAuth 2.0 client credentials: tokens are fetched from the token endpoint,
+    /// cached until shortly before they expire and refreshed on a 401.
+    OAuth(OAuthConfig),
+}
+
+/// OAuth client credentials settings (Confluent Cloud, Keycloak, Okta, ...).
+#[derive(Clone)]
+pub struct OAuthConfig {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scope: Option<String>,
+    /// Confluent Cloud headers `target-sr-cluster` / `Confluent-Identity-Pool-Id`.
+    pub logical_cluster: Option<String>,
+    pub identity_pool: Option<String>,
 }
 
 impl fmt::Debug for RegistryAuth {
@@ -56,6 +71,7 @@ impl fmt::Debug for RegistryAuth {
             RegistryAuth::None => f.write_str("None"),
             RegistryAuth::Basic { username, .. } => write!(f, "Basic({username}, ***)"),
             RegistryAuth::Bearer { .. } => f.write_str("Bearer(***)"),
+            RegistryAuth::OAuth(o) => write!(f, "OAuth({}, ***)", o.client_id),
         }
     }
 }
@@ -136,6 +152,10 @@ pub enum RegistryError {
         "cannot reach schema registry at {url}: {message}; check schema-registry-url and that the registry is running"
     )]
     Transport { url: String, message: String },
+    #[error(
+        "cannot get an OAuth token from {url}: {message}; check client-id, client-secret and token-url in the schema-registry config"
+    )]
+    OAuth { url: String, message: String },
     #[error("unexpected response from schema registry at {url}: {message}")]
     InvalidResponse { url: String, message: String },
     #[error(
@@ -205,6 +225,7 @@ pub struct RegistryClient {
     http: reqwest::Client,
     bases: Vec<Url>,
     auth: RegistryAuth,
+    token: tokio::sync::Mutex<Option<CachedToken>>,
     retries: u32,
     context: String,
     by_id: Mutex<HashMap<(String, i32), Arc<Schema>>>,
@@ -309,6 +330,7 @@ impl RegistryClient {
             http,
             bases,
             auth: config.auth,
+            token: tokio::sync::Mutex::new(None),
             retries: config.retries,
             context: normalize_context(&config.context),
             by_id: Mutex::default(),
@@ -768,6 +790,7 @@ impl RegistryClient {
         body: Option<&Value>,
     ) -> Result<T, RegistryError> {
         let mut attempt: u32 = 0;
+        let mut token_refreshed = false;
         loop {
             let base = &self.bases[attempt as usize % self.bases.len()];
             let mut url = base.clone();
@@ -802,6 +825,16 @@ impl RegistryClient {
                     }
                     r
                 }
+                RegistryAuth::OAuth(o) => {
+                    let mut r = req.bearer_auth(self.oauth_token(o).await?);
+                    if let Some(lc) = &o.logical_cluster {
+                        r = r.header("target-sr-cluster", lc);
+                    }
+                    if let Some(p) = &o.identity_pool {
+                        r = r.header("Confluent-Identity-Pool-Id", p);
+                    }
+                    r
+                }
             };
             if let Some(b) = body {
                 req = req
@@ -829,6 +862,15 @@ impl RegistryClient {
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok());
+                    if status == StatusCode::UNAUTHORIZED
+                        && matches!(self.auth, RegistryAuth::OAuth(_))
+                        && !token_refreshed
+                    {
+                        // The token may have been revoked or expired early.
+                        token_refreshed = true;
+                        *self.token.lock().await = None;
+                        continue;
+                    }
                     if can_retry && retryable(status) {
                         backoff(attempt, retry_after).await;
                         attempt += 1;
@@ -850,6 +892,84 @@ impl RegistryClient {
                 }
             }
         }
+    }
+}
+
+/// An OAuth access token and when to stop using it.
+struct CachedToken {
+    token: String,
+    refresh_at: std::time::Instant,
+}
+
+impl RegistryClient {
+    /// A valid access token, fetched from the token endpoint when needed. The
+    /// lock is held across the fetch so concurrent requests share one.
+    async fn oauth_token(&self, o: &OAuthConfig) -> Result<String, RegistryError> {
+        let mut cached = self.token.lock().await;
+        if let Some(c) = cached.as_ref()
+            && std::time::Instant::now() < c.refresh_at
+        {
+            return Ok(c.token.clone());
+        }
+        let fail = |message: String| RegistryError::OAuth {
+            url: o
+                .token_url
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            message,
+        };
+        let mut form = Url::parse("http://form.invalid/").map_err(|e| fail(e.to_string()))?;
+        {
+            let mut q = form.query_pairs_mut();
+            q.append_pair("grant_type", "client_credentials")
+                .append_pair("client_id", &o.client_id)
+                .append_pair("client_secret", &o.client_secret);
+            if let Some(s) = &o.scope {
+                q.append_pair("scope", s);
+            }
+        }
+        let resp = self
+            .http
+            .post(&o.token_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form.query().unwrap_or_default().to_string())
+            .send()
+            .await
+            .map_err(|e| fail(error_chain(&e)))?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| fail(error_chain(&e)))?;
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let detail = json
+                .get("error_description")
+                .or_else(|| json.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| snippet(&bytes));
+            return Err(fail(format!("HTTP {}: {detail}", status.as_u16())));
+        }
+        let token = json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("the response has no access_token".into()))?
+            .to_string();
+        let lifetime = json
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(300);
+        // Refresh a minute early (or at 80% for short-lived tokens).
+        let margin = 60.min(lifetime / 5);
+        *cached = Some(CachedToken {
+            token: token.clone(),
+            refresh_at: std::time::Instant::now() + Duration::from_secs(lifetime - margin),
+        });
+        Ok(token)
     }
 }
 

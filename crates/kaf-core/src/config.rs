@@ -188,6 +188,20 @@ pub struct SchemaRegistry {
     /// Static bearer token for `auth: bearer` (secret reference allowed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// OAuth client credentials (`auth: oauth`): client ID, secret (secret
+    /// reference allowed), token endpoint and optional scope.
+    #[serde(rename = "client-id", default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(
+        rename = "client-secret",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_secret: Option<String>,
+    #[serde(rename = "token-url", default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Confluent Cloud logical cluster (`target-sr-cluster` header).
     #[serde(
         rename = "logical-cluster",

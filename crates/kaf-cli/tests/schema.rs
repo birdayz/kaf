@@ -339,3 +339,39 @@ fn msgpack_and_listing() {
         b"",
     );
 }
+
+#[test]
+fn for_topic_finds_record_strategy_subjects_by_sampling() {
+    let Some(e) = env() else { return };
+    let topic = e.topic("fortopic");
+    let record_subject = unique("shop.Event");
+    // A unique schema, so no subject of another run shares its ID.
+    let rec = format!("Event{}", unique("r").replace('-', ""));
+    let f = e.file(
+        "ev.avsc",
+        &format!(r#"{{"type":"record","name":"{rec}","namespace":"shop","fields":[{{"name":"n","type":"int"}}]}}"#),
+    );
+    e.ok(&["schema", "register", &record_subject, "-f", &f], b"");
+    e.ok(
+        &["produce", &topic, "--value-schema", &record_subject],
+        b"{\"n\":1}\n{\"n\":2}\n",
+    );
+    // Not named after the topic: only sampling finds it.
+    let by_name = e.ok(
+        &["schema", "for-topic", &topic, "--sample", "0", "-o", "json"],
+        b"",
+    );
+    assert_eq!(by_name.trim(), "[]");
+    let rows: Vec<Value> =
+        serde_json::from_str(&e.ok(&["schema", "for-topic", &topic, "-o", "json"], b"")).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["subject"], record_subject.as_str());
+    assert_eq!(rows[0]["role"], "value");
+    assert_eq!(rows[0]["strategy"], "record");
+    assert_eq!(rows[0]["records"], 2);
+    assert_eq!(rows[0]["found_by"], "sample");
+    e.ok(
+        &["schema", "delete", &record_subject, "--permanent", "-y"],
+        b"",
+    );
+}

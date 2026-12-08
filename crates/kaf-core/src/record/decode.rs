@@ -38,6 +38,9 @@ pub struct SchemaInfo {
     /// Protobuf message full name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_type: Option<String>,
+    /// Paths of fields shown as `<encrypted>` (data-contract encryption rules).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub encrypted: Vec<String>,
 }
 
 /// A decoded key or value: a JSON document plus where it came from.
