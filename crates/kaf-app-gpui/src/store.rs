@@ -1,0 +1,294 @@
+//! Record buffer and filters. Stand-in for `kaf-core::browse` (RFC 0003
+//! "Shared browse model"), which does not exist yet.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Sentinel length for a null key/value.
+pub const NULL: u32 = u32::MAX;
+
+/// Metadata of one record; bytes live in the batch's arena.
+#[derive(Clone, Debug)]
+pub struct RecMeta {
+    pub timestamp: i64,
+    pub offset: i64,
+    pub partition: i32,
+    pub key_off: u32,
+    pub key_len: u32,
+    pub val_off: u32,
+    pub val_len: u32,
+    pub headers: Option<Box<[(String, String)]>>,
+}
+
+/// Records as produced by a source: one arena plus metadata. Moved into the
+/// store as is (no copy on the UI thread).
+pub struct Batch {
+    pub arena: Vec<u8>,
+    pub recs: Vec<RecMeta>,
+}
+
+impl Batch {
+    pub fn with_capacity(records: usize, bytes: usize) -> Self {
+        Self {
+            arena: Vec::with_capacity(bytes),
+            recs: Vec::with_capacity(records),
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        timestamp: i64,
+        partition: i32,
+        offset: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: Option<Box<[(String, String)]>>,
+    ) {
+        let mut put = |b: Option<&[u8]>| match b {
+            None => (0, NULL),
+            Some(b) => {
+                let off = self.arena.len() as u32;
+                self.arena.extend_from_slice(b);
+                (off, b.len() as u32)
+            }
+        };
+        let (key_off, key_len) = put(key);
+        let (val_off, val_len) = put(value);
+        self.recs.push(RecMeta {
+            timestamp,
+            offset,
+            partition,
+            key_off,
+            key_len,
+            val_off,
+            val_len,
+            headers,
+        });
+    }
+}
+
+struct Chunk {
+    arena: Arc<Vec<u8>>,
+    first: usize,
+}
+
+#[derive(Default)]
+pub struct Store {
+    recs: Vec<RecMeta>,
+    /// Chunk index per record would cost 4 bytes each; chunks are found by
+    /// binary search on `first` instead.
+    chunks: Vec<Chunk>,
+    pub bytes: usize,
+}
+
+pub struct RecRef<'a> {
+    pub meta: &'a RecMeta,
+    pub key: Option<&'a [u8]>,
+    pub value: Option<&'a [u8]>,
+}
+
+impl Store {
+    pub fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    pub fn append(&mut self, batch: Batch) {
+        if batch.recs.is_empty() {
+            return;
+        }
+        self.bytes += batch.arena.len();
+        self.chunks.push(Chunk {
+            arena: Arc::new(batch.arena),
+            first: self.recs.len(),
+        });
+        self.recs.extend(batch.recs);
+    }
+
+    pub fn get(&self, ix: usize) -> Option<RecRef<'_>> {
+        let meta = self.recs.get(ix)?;
+        let ci = self.chunks.partition_point(|c| c.first <= ix) - 1;
+        let arena = &self.chunks[ci].arena;
+        let slice = |off: u32, len: u32| {
+            (len != NULL).then(|| &arena[off as usize..off as usize + len as usize])
+        };
+        Some(RecRef {
+            meta,
+            key: slice(meta.key_off, meta.key_len),
+            value: slice(meta.val_off, meta.val_len),
+        })
+    }
+
+    /// Approximate heap use of the buffer.
+    pub fn heap_bytes(&self) -> usize {
+        self.bytes + self.recs.capacity() * std::mem::size_of::<RecMeta>()
+    }
+}
+
+/// Incremental substring filter over key and value (smart case). Runs within a
+/// time budget per frame so the UI never blocks on 1M records.
+pub struct Filter {
+    re: Option<regex::bytes::Regex>,
+    pub scanned: usize,
+    pub matches: Vec<u32>,
+}
+
+impl Filter {
+    pub fn new(query: &str) -> Self {
+        let q = query.trim();
+        let re = (!q.is_empty()).then(|| {
+            regex::bytes::RegexBuilder::new(&regex::escape(q))
+                .case_insensitive(!q.chars().any(char::is_uppercase))
+                .build()
+                .expect("escaped literal")
+        });
+        Self {
+            re,
+            scanned: 0,
+            matches: Vec::new(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.re.is_some()
+    }
+
+    pub fn regex(&self) -> Option<&regex::bytes::Regex> {
+        self.re.as_ref()
+    }
+
+    /// Scans more records; returns true when it caught up with the store.
+    pub fn advance(&mut self, store: &Store, budget: Duration) -> bool {
+        let Some(re) = &self.re else {
+            self.scanned = store.len();
+            return true;
+        };
+        let deadline = Instant::now() + budget;
+        while self.scanned < store.len() {
+            let end = (self.scanned + 4096).min(store.len());
+            for ix in self.scanned..end {
+                let r = store.get(ix).expect("in range");
+                if r.key.is_some_and(|k| re.is_match(k)) || r.value.is_some_and(|v| re.is_match(v))
+                {
+                    self.matches.push(ix as u32);
+                }
+            }
+            self.scanned = end;
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        self.scanned == store.len()
+    }
+}
+
+/// Fuzzy match (subsequence, bonuses for word starts and runs). Returns a
+/// score and the matched byte positions. Case-insensitive, ASCII-fast.
+pub fn fuzzy(needle: &str, hay: &str) -> Option<(i32, Vec<usize>)> {
+    if needle.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let hb = hay.as_bytes();
+    let mut positions = Vec::with_capacity(needle.len());
+    let mut score = 0i32;
+    let mut hi = 0;
+    let mut prev: Option<usize> = None;
+    for nc in needle.chars() {
+        let nc = nc.to_ascii_lowercase();
+        let mut found = None;
+        while hi < hb.len() {
+            if (hb[hi] as char).to_ascii_lowercase() == nc {
+                found = Some(hi);
+                hi += 1;
+                break;
+            }
+            hi += 1;
+        }
+        let p = found?;
+        let word_start = p == 0 || matches!(hb[p - 1], b'.' | b'-' | b'_' | b'/' | b' ');
+        score += 1;
+        if word_start {
+            score += 8;
+        }
+        if prev == Some(p.wrapping_sub(1)) {
+            score += 5;
+        } else if let Some(pp) = prev {
+            score -= ((p - pp) as i32).min(6);
+        }
+        prev = Some(p);
+        positions.push(p);
+    }
+    if positions.first() == Some(&0) {
+        score += 6;
+    }
+    score -= (hay.len() as i32) / 8;
+    Some((score, positions))
+}
+
+/// Human count: 950, 12.3k, 1.2M.
+pub fn human_count(n: u64) -> String {
+    match n {
+        0..=9_999 => n.to_string(),
+        10_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_roundtrip_and_filter() {
+        let mut s = Store::default();
+        let mut b = Batch::with_capacity(2, 64);
+        b.push(1, 0, 0, Some(b"k1"), Some(b"hello"), None);
+        b.push(2, 1, 0, None, Some(b"World"), None);
+        s.append(b);
+        let mut b = Batch::with_capacity(1, 64);
+        b.push(3, 0, 1, Some(b"k3"), None, None);
+        s.append(b);
+        assert_eq!(s.get(1).unwrap().value, Some(&b"World"[..]));
+        assert_eq!(s.get(2).unwrap().key, Some(&b"k3"[..]));
+        assert!(s.get(2).unwrap().value.is_none());
+        let mut f = Filter::new("world");
+        assert!(f.advance(&s, Duration::from_secs(1)));
+        assert_eq!(f.matches, [1]);
+        let mut f = Filter::new("World");
+        f.advance(&s, Duration::from_secs(1));
+        assert_eq!(f.matches, [1]);
+        let mut f = Filter::new("WORLD");
+        f.advance(&s, Duration::from_secs(1));
+        assert!(f.matches.is_empty());
+    }
+
+    #[test]
+    fn fuzzy_prefers_word_starts() {
+        let (a, _) = fuzzy("oc", "orders.created").unwrap();
+        let (b, _) = fuzzy("oc", "toccata").unwrap();
+        assert!(a > b);
+        assert!(fuzzy("xyz", "orders").is_none());
+    }
+
+    #[test]
+    fn humanizes() {
+        assert_eq!(human_count(1_234_567), "1.2M");
+        assert_eq!(human_count(12_345), "12.3k");
+        assert_eq!(human_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
+}
