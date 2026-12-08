@@ -38,6 +38,10 @@ pub enum Request {
     Mutate(Mutation),
     /// Preview an offset reset; the plan comes back as [`Update::ResetPlan`].
     PlanReset(ResetSpec),
+    /// The topics in view (plus a margin). On big clusters only these get
+    /// watermarks (records, throughput); the list is refetched when the set
+    /// gains a topic that has none yet.
+    Marks(Vec<String>),
 }
 
 /// Where the message stream starts and which partitions it reads.
@@ -200,6 +204,10 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut force = true;
+    // Topics whose watermarks the UI wants (see `Request::Marks`), and the
+    // set the last topic fetch used.
+    let marks: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let mut fetched_marks: HashSet<String> = HashSet::new();
     // Live message browser: a follow-mode consume task, not polling.
     let mut tail: Option<JoinHandle<()>> = None;
     let mut tailing: Option<String> = None;
@@ -231,15 +239,20 @@ async fn run(
         let now = Instant::now();
         for r in wanted {
             let due = force
-                || last
-                    .get(&r)
-                    .is_none_or(|t| now.duration_since(*t) >= interval(&backend, &r));
+                || last.get(&r).is_none_or(|t| {
+                    now.duration_since(*t) >= interval(&backend, &r) * slowdown(&state, &r)
+                });
             if due && !inflight.contains(&r) {
                 inflight.insert(r.clone());
                 last.insert(r.clone(), now);
                 let (b, tx) = (backend.clone(), done_tx.clone());
+                if r == Resource::Topics {
+                    fetched_marks = marks.lock().map(|m| m.clone()).unwrap_or_default();
+                }
+                let marks = Arc::clone(&marks);
                 tokio::spawn(async move {
-                    let update = fetch(&b, &r).await;
+                    let wanted = marks.lock().map(|m| m.clone()).unwrap_or_default();
+                    let update = fetch(&b, &r, &wanted).await;
                     let _ = tx.send(Done {
                         resource: Some(r),
                         update,
@@ -262,6 +275,20 @@ async fn run(
             req = rx.recv() => match req {
                 None => return,
                 Some(Request::Refresh) => force = true,
+                Some(Request::Marks(names)) => {
+                    let names: HashSet<String> = names.into_iter().collect();
+                    // Scrolled onto topics without watermarks: refetch now
+                    // (the in-flight guard keeps this to one fetch at a time).
+                    if matches!(backend, Backend::Live(_))
+                        && state.topics_total > live::MAX_WATERMARK_TOPICS
+                        && !names.is_subset(&fetched_marks)
+                    {
+                        last.remove(&Resource::Topics);
+                    }
+                    if let Ok(mut m) = marks.lock() {
+                        *m = names;
+                    }
+                }
                 Some(Request::Focus(f)) => {
                     if f != focus {
                         last.remove(&Resource::Detail(f.clone()));
@@ -378,6 +405,18 @@ fn spawn_tail(
     })
 }
 
+/// Big group lists cost one OffsetFetch per group per poll: poll them less
+/// often (every 30 s above [`BIG_GROUP_LIST`] groups instead of every 5 s).
+fn slowdown(state: &Derived, r: &Resource) -> u32 {
+    if *r == Resource::Groups && state.groups_total > BIG_GROUP_LIST {
+        6
+    } else {
+        1
+    }
+}
+
+const BIG_GROUP_LIST: usize = 500;
+
 fn interval(b: &Backend, r: &Resource) -> Duration {
     let secs = match (b, r) {
         (Backend::Demo(_), Resource::Detail(Focus::Messages(_))) => 0.4,
@@ -480,19 +519,19 @@ pub fn failure(e: &client::Error, bootstrap: &str) -> Failure {
     Failure::error(e.to_string(), hints)
 }
 
-async fn fetch(b: &Backend, r: &Resource) -> Update {
+async fn fetch(b: &Backend, r: &Resource, marks: &HashSet<String>) -> Update {
     match b {
-        Backend::Live(l) => fetch_live(l, r).await,
+        Backend::Live(l) => fetch_live(l, r, marks).await,
         Backend::Demo(d) => fetch_demo(d, r),
     }
 }
 
-async fn fetch_live(l: &Live, r: &Resource) -> Update {
+async fn fetch_live(l: &Live, r: &Resource, marks: &HashSet<String>) -> Update {
     let c = &l.client;
     let bootstrap = c.spec().bootstrap.join(",");
     let err = |e: client::Error| failure(&e, &bootstrap);
     match r {
-        Resource::Topics => Update::Topics(live::topics(c).await.map_err(err)),
+        Resource::Topics => Update::Topics(live::topics(c, marks).await.map_err(err)),
         Resource::Nodes => Update::Nodes(live::nodes(c).await.map_err(err)),
         Resource::Groups => Update::Groups(live::groups(c).await.map_err(err)),
         Resource::Detail(Focus::Topic(t)) => {
@@ -554,6 +593,10 @@ struct Derived {
     lag: HashMap<String, History>,
     topics_warm: bool,
     groups_warm: bool,
+    /// Rows in the last topic list.
+    topics_total: usize,
+    /// Rows in the last group list.
+    groups_total: usize,
 }
 
 const HISTORY: usize = 60;
@@ -563,6 +606,7 @@ impl Derived {
         let now = Instant::now();
         match u {
             Update::Topics(Ok(mut rows)) => {
+                self.topics_total = rows.len();
                 let rates = self.rates.get_or_insert_with(|| Rates::new(HISTORY));
                 if let (Backend::Demo(d), false) = (backend, self.topics_warm) {
                     self.topics_warm = true;
@@ -591,6 +635,7 @@ impl Derived {
                 Update::Topics(Ok(rows))
             }
             Update::Groups(Ok(mut rows)) => {
+                self.groups_total = rows.len();
                 if let (Backend::Demo(d), false) = (backend, self.groups_warm) {
                     self.groups_warm = true;
                     for back in (1..=40u32).rev() {

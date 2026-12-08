@@ -259,6 +259,9 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
             })?;
             last_draw = Instant::now();
             dirty = false;
+            if let (Some(s), Some(r)) = (&session, app.take_marks()) {
+                s.send(r);
+            }
         }
         let wait = frame.saturating_sub(last_draw.elapsed());
         let effects = tokio::select! {

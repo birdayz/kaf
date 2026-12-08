@@ -184,7 +184,17 @@ pub struct DescribeGroupArgs {
     /// Only offsets of these topics (default: all topics the group has offsets for).
     #[serde(default)]
     pub topics: Option<Vec<String>>,
+    /// Partition offsets per page (default 200, max 1000). Groups can span
+    /// thousands of partitions; page with next_cursor.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// next_cursor from a previous call, to get the next page of offsets.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
+
+/// Members listed per call; `members_total` has the real number.
+const MAX_MEMBERS: usize = 100;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DescribeGroupOutput {
@@ -197,10 +207,19 @@ pub struct DescribeGroupOutput {
     pub protocol_type: Option<String>,
     /// Partition assignment strategy, e.g. range, cooperative-sticky, uniform.
     pub assignor: Option<String>,
+    /// At most 100; see members_total.
     pub members: Vec<Member>,
-    /// Per partition, ordered by topic and partition.
+    pub members_total: usize,
+    /// Per partition, ordered by topic and partition: one page, see next_cursor.
     pub offsets: Vec<PartitionOffset>,
-    /// Sum of partition lags, against the last stable offset.
+    /// Partitions the group has offsets for or is assigned.
+    pub offsets_total: usize,
+    /// True when more offsets follow; pass next_cursor as cursor to get them.
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+    /// Partitions with lag, over all pages.
+    pub lagging_partitions: usize,
+    /// Sum of partition lags over all pages, against the last stable offset.
     pub total_lag: i64,
 }
 
@@ -245,14 +264,22 @@ impl Output for DescribeGroupOutput {
             .filter(|o| o.lag.is_some_and(|l| l > 0))
             .max_by_key(|o| o.lag);
         format!(
-            "group {} is {} with {} member{}, total lag {} over {} partition{}{}",
+            "group {} is {} with {} member{}, total lag {} over {} partition{}{}{}",
             self.group,
             self.state,
-            self.members.len(),
-            plural(self.members.len()),
+            self.members_total,
+            plural(self.members_total),
             self.total_lag,
-            self.offsets.len(),
-            plural(self.offsets.len()),
+            self.offsets_total,
+            plural(self.offsets_total),
+            if self.truncated {
+                format!(
+                    ", showing {} (more: pass next_cursor as cursor)",
+                    self.offsets.len()
+                )
+            } else {
+                String::new()
+            },
             worst
                 .map(|o| format!(
                     "; most behind: {}/{} ({})",
@@ -280,6 +307,12 @@ pub async fn describe_group(
         )
         .await
         .map_err(err)?;
+    let (offsets, next_cursor) = page_offsets(
+        lag.partitions,
+        args.cursor.as_deref(),
+        util::limit(args.limit, 200, 1000),
+    );
+    let members_total = d.members.len();
     Ok(DescribeGroupOutput {
         cluster: c.name.clone(),
         group: d.name,
@@ -287,9 +320,11 @@ pub async fn describe_group(
         group_type: d.group_type,
         protocol_type: d.protocol_type,
         assignor: d.assignor,
+        members_total,
         members: d
             .members
             .into_iter()
+            .take(MAX_MEMBERS)
             .map(|m| Member {
                 member_id: m.member_id,
                 instance_id: m.instance_id,
@@ -306,8 +341,12 @@ pub async fn describe_group(
             })
             .collect(),
         total_lag: lag.total_lag,
-        offsets: lag
-            .partitions
+        offsets_total: offsets.total,
+        lagging_partitions: offsets.lagging,
+        truncated: next_cursor.is_some(),
+        next_cursor,
+        offsets: offsets
+            .items
             .into_iter()
             .map(|p| PartitionOffset {
                 topic: p.topic,
@@ -322,6 +361,55 @@ pub async fn describe_group(
             })
             .collect(),
     })
+}
+
+/// One page of partition offsets plus totals over all pages.
+struct OffsetPage {
+    items: Vec<kaf_core::client::PartitionLag>,
+    total: usize,
+    lagging: usize,
+}
+
+/// Cursor of a partition offset: `topic:partition` (topic names have no colon).
+fn offset_cursor(topic: &str, partition: i32) -> String {
+    format!("{topic}:{partition}")
+}
+
+fn parse_offset_cursor(cursor: &str) -> Option<(&str, i32)> {
+    let (t, p) = cursor.rsplit_once(':')?;
+    Some((t, p.parse().ok()?))
+}
+
+/// Pages `partitions` (sorted by topic, partition) after `cursor`.
+fn page_offsets(
+    partitions: Vec<kaf_core::client::PartitionLag>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> (OffsetPage, Option<String>) {
+    let total = partitions.len();
+    let lagging = partitions
+        .iter()
+        .filter(|p| p.lag.is_some_and(|l| l > 0))
+        .count();
+    let after = cursor.and_then(parse_offset_cursor);
+    let mut items: Vec<_> = partitions
+        .into_iter()
+        .filter(|p| after.is_none_or(|(t, n)| (p.topic.as_str(), p.partition) > (t, n)))
+        .collect();
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|p| offset_cursor(&p.topic, p.partition))
+    } else {
+        None
+    };
+    (
+        OffsetPage {
+            items,
+            total,
+            lagging,
+        },
+        next_cursor,
+    )
 }
 
 // ------------------------------------------------------- reset_group_offsets
@@ -686,6 +774,43 @@ pub async fn delete_group_offsets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lag(topic: &str, partition: i32, lag: i64) -> kaf_core::client::PartitionLag {
+        kaf_core::client::PartitionLag {
+            topic: topic.into(),
+            partition,
+            committed: Some(0),
+            metadata: None,
+            log_start: Some(0),
+            high_watermark: Some(lag),
+            last_stable: Some(lag),
+            lag: Some(lag),
+            member_id: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn offsets_page_through_thousands_of_partitions() {
+        let all: Vec<_> = (0..13_000)
+            .map(|i| lag(&format!("t{:02}", i / 1000), i % 1000, i64::from(i % 2)))
+            .collect();
+        let (mut seen, mut cursor, mut pages) = (0, None::<String>, 0);
+        loop {
+            let (page, next) = page_offsets(all.clone(), cursor.as_deref(), 1000);
+            assert_eq!(page.total, 13_000);
+            assert_eq!(page.lagging, 6500, "totals cover every page");
+            seen += page.items.len();
+            pages += 1;
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!((seen, pages), (13_000, 13));
+        assert_eq!(parse_offset_cursor("a.b-c:12"), Some(("a.b-c", 12)));
+        assert_eq!(parse_offset_cursor("nope"), None);
+    }
 
     #[test]
     fn reset_targets() {

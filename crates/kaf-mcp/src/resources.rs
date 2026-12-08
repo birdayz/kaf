@@ -74,6 +74,8 @@ pub async fn read(ctx: &Ctx, uri: &str) -> Result<ReadResourceResult, ErrorData>
                     cluster: Some(cluster.to_string()),
                     topic: topic.to_string(),
                     include_default_configs: false,
+                    limit: None,
+                    cursor: None,
                 },
             )
             .await,
@@ -85,6 +87,8 @@ pub async fn read(ctx: &Ctx, uri: &str) -> Result<ReadResourceResult, ErrorData>
                     cluster: Some(cluster.to_string()),
                     group: group.to_string(),
                     topics: None,
+                    limit: None,
+                    cursor: None,
                 },
             )
             .await,

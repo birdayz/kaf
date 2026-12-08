@@ -586,10 +586,15 @@ impl Client {
         let descriptions = self
             .describe_listed(&listed.iter().map(|g| (*g).clone()).collect::<Vec<_>>())
             .await?;
-        // Built up front so the future stays Send (see groups_lag).
+        // Built up front so the future stays Send (see groups_lag). Fetch
+        // everything each group has committed instead of naming the topic's
+        // partitions: with thousands of groups and a 2000-partition topic the
+        // named request is 5000 x 2000 entries to encode, decode and keep
+        // (28 s and 2 GB on the scale fixture); a group's own commits are
+        // few. `rows.retain` below narrows to the topic.
         let fetches: Vec<_> = names
             .iter()
-            .map(|g| self.fetch_committed(g, Some(&partitions)))
+            .map(|g| self.fetch_committed(g, None))
             .collect();
         let committed: Vec<_> = stream::iter(fetches)
             .buffered(FETCH_CONCURRENCY)
@@ -788,8 +793,10 @@ impl Client {
         for (t, p) in tps {
             by_topic.entry(t).or_default().push(p);
         }
-        for (topic, partitions) in by_topic {
-            let count = self.partitions_of(topic).await?;
+        let names: Vec<&str> = by_topic.keys().copied().collect();
+        let counts = self.partition_counts(&names).await?;
+        for ((topic, partitions), count) in by_topic.into_iter().zip(counts) {
+            let count = count?;
             if let Some(bad) = partitions.iter().find(|&&p| p < 0 || p >= count) {
                 return Err(Error::Config(format!(
                     "topic {topic} has {count} partition{} (0..{}); partition {bad} does not exist",

@@ -1,8 +1,7 @@
 //! Live data: kaf-client results mapped to view models.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use futures::{StreamExt, stream};
 use kaf_core::client::{self, Client, LagBasis};
 
 use kaf_core::client::produce::{ProduceRecord, ProducerOptions};
@@ -21,29 +20,43 @@ use crate::mutate::{ConfigEdit, Mutation, PlanRow, PlanView, ResetSpec};
 use crate::source::failure;
 use std::sync::{Arc, Mutex};
 
-/// Concurrent ListOffsets fan-out for topic watermarks.
-const CONCURRENCY: usize = 32;
-/// Above this many topics the list skips watermarks (records, throughput) to
-/// stay cheap on big clusters; topic detail still shows them.
-pub const MAX_WATERMARK_TOPICS: usize = 2000;
+/// Up to this many topics, every topic gets watermarks on each poll (a few
+/// batched ListOffsets requests). Above it only the topics in view do.
+pub const MAX_WATERMARK_TOPICS: usize = 500;
+/// Topics given watermarks before the UI has said which are in view.
+const INITIAL_WATERMARK_TOPICS: usize = 100;
 
-pub async fn topics(c: &Client) -> client::Result<Vec<TopicRow>> {
+/// The topic list. Watermarks (records, throughput) are fetched for every
+/// topic on small clusters and, above [`MAX_WATERMARK_TOPICS`], only for the
+/// topics in `wanted` (the visible rows plus a margin, RFC 0010 "Huge
+/// datasets"); the rest show only metadata.
+pub async fn topics(c: &Client, wanted: &HashSet<String>) -> client::Result<Vec<TopicRow>> {
     let list = c.list_topics(true).await?;
-    let with_marks = list.len() <= MAX_WATERMARK_TOPICS;
-    let marks: HashMap<String, (u64, u64)> = if with_marks {
-        let wanted: Vec<(String, i32)> = list
-            .iter()
+    let all = list.len() <= MAX_WATERMARK_TOPICS;
+    let want: Vec<(String, i32)> = if all {
+        list.iter()
             .map(|t| (t.name.clone(), t.partitions))
-            .collect();
-        let found: Vec<Option<(String, (u64, u64))>> = stream::iter(wanted)
-            .map(|(name, n)| watermark_sums(c, name, n))
-            .buffer_unordered(CONCURRENCY)
             .collect()
-            .await;
-        found.into_iter().flatten().collect()
+    } else if wanted.is_empty() {
+        list.iter()
+            .take(INITIAL_WATERMARK_TOPICS)
+            .map(|t| (t.name.clone(), t.partitions))
+            .collect()
     } else {
-        HashMap::new()
+        list.iter()
+            .filter(|t| wanted.contains(&t.name))
+            .map(|t| (t.name.clone(), t.partitions))
+            .collect()
     };
+    // Unreadable watermarks (no permission, offline leader) just leave the
+    // columns empty; the list itself still shows.
+    let marks: HashMap<String, (u64, u64)> = c
+        .topic_watermark_sums(&want)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(t, w)| (t, (w.low.max(0) as u64, w.high.max(0) as u64)))
+        .collect();
     Ok(list
         .into_iter()
         .map(|t| {
@@ -60,20 +73,6 @@ pub async fn topics(c: &Client) -> client::Result<Vec<TopicRow>> {
             }
         })
         .collect())
-}
-
-/// Summed (low, high) watermarks; `None` if any partition can't be read.
-async fn watermark_sums(c: &Client, name: String, partitions: i32) -> Option<(String, (u64, u64))> {
-    let ids: Vec<i32> = (0..partitions).collect();
-    let m = c.watermarks(&name, &ids).await.ok()?;
-    let mut low = 0u64;
-    let mut high = 0u64;
-    for w in m.values() {
-        let w = w.as_ref().ok()?;
-        low += w.low.max(0) as u64;
-        high += w.high.max(0) as u64;
-    }
-    Some((name, (low, high)))
 }
 
 pub async fn nodes(c: &Client) -> client::Result<NodesView> {
