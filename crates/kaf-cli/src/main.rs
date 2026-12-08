@@ -7,10 +7,12 @@ mod record_out;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use kaf_core::config::{Config, ConfigPath};
 use kaf_core::profile::{Overrides, Profile};
+use kaf_core::via::Route;
 
 use crate::output::{ColorChoice, Format, Out};
 
@@ -132,8 +134,8 @@ pub struct Ctx {
     pub out: Out,
     /// `-y/--yes`: skip confirmation prompts.
     pub yes: bool,
-    /// Started tunnels (RFC 0007); they live as long as the command.
-    pub routes: std::sync::Mutex<Vec<kaf_core::via::Route>>,
+    /// Started tunnels (RFC 0007), one per `via`; they live as long as the command.
+    pub routes: std::sync::Mutex<std::collections::HashMap<String, Arc<Route>>>,
 }
 
 impl Ctx {
@@ -145,33 +147,62 @@ impl Ctx {
         self.connect_profile(&self.profile()?).await
     }
 
+    /// The tunnel of `profile`'s `via`, started on first use and shared by
+    /// everything in this command (Kafka connections and Schema Registry).
+    /// Starting does no network I/O; the first connection (or
+    /// [`Route::ready`]) loads the kubeconfig.
+    pub fn route(&self, profile: &Profile) -> anyhow::Result<Option<Arc<Route>>> {
+        let Some(via) = profile.via()? else {
+            return Ok(None);
+        };
+        let mut routes = self
+            .routes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tunnel registry poisoned"))?;
+        if let Some(r) = routes.get(&via.to_string()) {
+            return Ok(Some(r.clone()));
+        }
+        let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot set up via {via} for {}: {e}",
+                profile.display_name()
+            )
+        })?);
+        routes.insert(via.to_string(), route.clone());
+        Ok(Some(route))
+    }
+
+    /// The Schema Registry client of the selected cluster, through its
+    /// tunnel if it has one; `None` when no registry is configured.
+    pub fn registry(&self) -> anyhow::Result<Option<Arc<kaf_core::codec::RegistryClient>>> {
+        let profile = self.profile()?;
+        let route = self.route(&profile)?;
+        Ok(profile.schema_registry_via(route.as_deref())?)
+    }
+
     /// Connects to `profile`, through its `via` tunnel if it has one.
     pub async fn connect_profile(
         &self,
         profile: &Profile,
     ) -> anyhow::Result<kaf_core::client::Client> {
         let mut spec = profile.connect_spec()?;
-        let route = match profile.via()? {
-            Some(via) => Some(kaf_core::via::start(&via).await.map_err(|e| {
+        let route = self.route(profile)?;
+        if let Some(r) = &route {
+            r.ready().await.map_err(|e| {
                 anyhow::anyhow!(
-                    "cannot set up via {via} for {}: {e}",
+                    "cannot set up via {} for {}: {e}",
+                    profile.cluster.via.as_deref().unwrap_or_default(),
                     profile.display_name()
                 )
-            })?),
-            None => None,
-        };
-        spec.proxy = route.as_ref().and_then(kaf_core::via::Route::proxy);
+            })?;
+        }
+        spec.proxy = route.as_ref().and_then(|r| r.proxy());
         let result = kaf_core::client::Client::connect(&spec).await;
         let path = route
             .as_ref()
             .map(|r| format!(" through {}", r.description()))
             .unwrap_or_default();
-        let tunnel_error = route.as_ref().and_then(kaf_core::via::Route::last_error);
-        if let Some(r) = route
-            && let Ok(mut routes) = self.routes.lock()
-        {
-            routes.push(r);
-        }
+        let tunnel_error = route.as_ref().and_then(|r| r.last_error());
         result.map_err(|e| {
             let mut msg = format!(
                 "cannot connect to {} ({}){path}: {e}",

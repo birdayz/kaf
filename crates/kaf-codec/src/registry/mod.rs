@@ -81,6 +81,9 @@ impl fmt::Debug for RegistryAuth {
 #[derive(Clone, Debug, Default)]
 pub struct RegistryTls {
     pub ca_file: Option<PathBuf>,
+    /// CA bundle held in memory (e.g. from a `k8s-secret:` reference); added
+    /// next to `ca_file`.
+    pub ca_pem: Option<Vec<u8>>,
     pub cert_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
     pub insecure: bool,
@@ -280,6 +283,13 @@ impl RegistryClient {
             std::fs::read(p)
                 .map_err(|e| RegistryError::Config(format!("cannot read {}: {e}", p.display())))
         };
+        if let Some(pem) = &config.tls.ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|e| RegistryError::Config(format!("invalid CA certificate: {e}")))?;
+            for c in certs {
+                builder = builder.add_root_certificate(c);
+            }
+        }
         if let Some(ca) = &config.tls.ca_file {
             let certs = reqwest::Certificate::from_pem_bundle(&read(ca)?).map_err(|e| {
                 RegistryError::Config(format!("invalid CA file {}: {e}", ca.display()))

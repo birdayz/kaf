@@ -102,7 +102,7 @@ impl DecodeArgs {
         let (value, value_json) = side(value_format)?;
         let (key, key_json) = side(self.key_format.as_deref())?;
         let local_protos = load_protos(&self.proto_include, &self.proto_exclude)?;
-        let registry = ctx.profile()?.schema_registry()?;
+        let registry = ctx.registry()?;
         let decoder = Arc::new(Decoder::new(
             registry,
             DecoderOptions {
@@ -206,7 +206,7 @@ pub struct EncodeArgs {
 impl EncodeArgs {
     pub async fn build(&self, ctx: &Ctx, topic: &str) -> anyhow::Result<RecordEncoder> {
         let profile = ctx.profile()?;
-        let registry = profile.schema_registry()?;
+        let registry = ctx.registry()?;
         let mut options = profile.encoder_options()?;
         if let Some(s) = self.subject_strategy {
             options.strategy = s;

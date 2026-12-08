@@ -226,7 +226,7 @@ impl Sr<'_> {
 
 fn connect<'a>(ctx: &'a Ctx, context: Option<&str>) -> anyhow::Result<Sr<'a>> {
     let profile = ctx.profile()?;
-    let reg = profile.schema_registry()?.ok_or_else(|| {
+    let reg = ctx.registry()?.ok_or_else(|| {
         anyhow!(
             "no schema registry configured for cluster {}; set schema-registry-url in the config or pass --schema-registry URL",
             profile.display_name()
