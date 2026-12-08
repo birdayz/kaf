@@ -1,6 +1,6 @@
 # RFC 0010: Record cache and huge datasets
 
-- Status: Draft
+- Status: Implemented (see "Implementation notes" for what differs from this draft)
 - Created: 2026-12-08
 - Depends on: RFC 0003 (browse model), RFC 0009
 
@@ -210,3 +210,100 @@ How this is implemented (and verified by `tests/scale`, numbers in
 1. Default budget (2 GiB) and default-on scope.
 2. Cache decoded (Schema Registry) values on disk too, or memory only (proposed)?
 3. Offline browsing mode (no broker) for cached data: 2.x?
+
+## Implementation notes
+
+What was built, and where it departs from the draft above (each departure has a
+reason; the code references this section).
+
+**Crates.** `kaf-cache` (storage engine, no Kafka), `kaf-core::cache`
+(`CachedTopic`, windows, search, `ViewWindow`, `RecordSource`, settings),
+`kaf-client` additions (`topic_identity`, `cluster_id`, `epoch_end_offsets`,
+`next_batch_with_epochs`, `positions`, `plan_consume`/`open_stream`). The only `unsafe`
+is in `kaf-cache/src/mmap.rs` (one `Mmap::map` call with a written safety
+argument). The workspace's `unsafe_code = "forbid"` cannot be lowered per
+module, so `kaf-cache` declares its own lints (`unsafe_code = "deny"`, same
+clippy set) instead of `workspace = true`.
+
+**Segment format.** As specified, plus a CRC-32 trailer per frame (point reads
+verify it, scans skip it) so a torn or rotted record is a cache miss instead of
+wrong data. `.oix` entries are `(rel offset u32, position u32)`; `.tix` entries
+`(running max timestamp, offset)`; the key index stores `(hash32, rel offset)`,
+appended unsorted while a segment is written and sorted (atomic rename) when it
+rolls. Hits are always verified against the frame, so index collisions or stale
+entries cost time, never correctness.
+
+**Crash safety without truncation.** Files are never truncated or modified in
+place (that is what makes `mmap` safe): writers append data, then indexes, and
+publish by atomically replacing `extents.idx`. Bytes beyond what the extents
+vouch for are ignored. A writer only appends to a segment whose every byte is a
+valid frame and whose last record lies inside the extent it continues;
+otherwise it starts a new segment whose base is the **start of the range being
+written** (so a stale record from an abandoned tail can never shadow it) and
+removes unreferenced segments inside that range. Tested by killing writer
+processes (`SIGKILL`) at random points.
+
+**Isolation levels (deviation).** The Kafka client library behind `kaf-client`
+does not expose aborted-transaction ranges, control batches or producer IDs, so
+"store read_uncommitted plus abort markers and derive both views" is not
+possible. Instead the cache keeps one store per isolation level
+(`<partition>/` and `<partition>/committed/`), each holding exactly what a
+consumer at that level returned, with its own extents. Frames keep the
+`producer_id`/flags fields (written as unknown) for a later change.
+
+**Validation.** Per session and partition, before the first read, the newest
+cached leader epoch is checked with `OffsetForLeaderEpoch`; extents from the
+divergence point (or from the first offset of an epoch the broker no longer
+knows) are dropped. Failures to validate keep the cache (the broker may not
+support the API), as the cache never fails a read. Tested against a real
+broker with a fake epoch history.
+
+**Compaction (deviation).** Instead of re-validating and marking records "not
+on the broker", a topic with `cleanup.policy=compact` forgets its coverage at
+the first access of each session and refetches. That keeps views identical to
+the broker at the cost of cross-session reuse for compacted topics; diffing an
+extent against the broker is future work.
+
+**Topics without a topic ID (Kafka < 2.8; deviation).** Not cached (no
+`<name>@<probe>` directories): without an ID a recreated topic cannot be told
+apart safely.
+
+**Eviction.** LRU by whole segment. Access times live in memory
+(`Seg::last_access`), are merged into a per-store `access.json` when a handle
+is dropped, and fall back to the segment's mtime. Eviction runs after writes
+(at most every `min(max(budget/16, 1 MiB), 64 MiB)` written), brings the cache
+to 90% of the budget, forgets the evicted segment's coverage and unlinks its
+files; stores locked by a writer are skipped.
+
+**Settings.** `cache.max-size` (bytes or `2GiB`) and `cache.dir` in the config,
+`cache: false` per cluster, env `KAF_CACHE_MAX`, `KAF_CACHE_DIR`, `KAF_CACHE`, and the
+global `--cache auto|on|off`. `auto` is on for `query`, `group peek` and `consume`
+to a terminal, off for `consume` into a pipe and for `-f`. A cluster with
+`cache: false` never touches the disk. Per-cluster budgets and the `kaf config
+add` prompt are not implemented.
+
+**Front ends.**
+
+- CLI: `consume`/`query`/`group peek` read through `RecordSource` (cache-first,
+  missing ranges fetched in chunks and written through). A cached read visits
+  partitions one after another rather than in poll order; `query -k` answers cached
+  ranges from the key index. `kaf cache ls|clear|warm`.
+- MCP: `consume` and `get_record` go through the cache and report
+  `"source": "cache" | "broker"`.
+- Browse model: `kaf_core::cache::ViewWindow` is the virtual window (scroll,
+  jump to offset/time/scrollbar fraction, find next/previous over the whole
+  topic, merged-by-time or single partition) with a decoded-row LRU
+  (`RowCache`). The TUI message browser reads its initial tail and seeks
+  through the cache, writes the live tail through, and pages older history in
+  when the selection reaches the top row (`Request::Older`). It still holds
+  decoded rows in its `RecordBuffer` (default capacity 100k, not just a
+  viewport) and its `/` find still searches the buffer; moving the TUI to
+  `ViewWindow` completely (and the app) is open work.
+- Search (`CachedTopic::search`): cached ranges are scanned in place (key
+  index, `memmem` with a window prefilter, regex or predicate), uncached ranges are
+  fetched in 50k-offset chunks and matched on the fly; matches and progress stream out
+  per partition, 4 partitions at a time.
+
+**Open issues.** See the report in the change that introduced this section:
+compacted topics refetch per session; `read_committed` is a separate store; the
+TUI is only partly virtualized; no per-cluster budgets; no offline mode.
