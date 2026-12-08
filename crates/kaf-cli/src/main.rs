@@ -64,6 +64,14 @@ struct Cli {
     #[arg(long, global = true)]
     no_headers: bool,
 
+    /// Select and order table columns, e.g. name,partitions (see -o wide for all)
+    #[arg(long, global = true, value_delimiter = ',', value_name = "NAMES")]
+    columns: Vec<String>,
+
+    /// Sort tables by a column; prefix with - for descending
+    #[arg(long, global = true, value_name = "COLUMN", allow_hyphen_values = true)]
+    sort: Option<String>,
+
     /// When to use colors
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
@@ -346,7 +354,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             via: cli.via,
             schema_registry: cli.schema_registry,
         },
-        out: Out::new(cli.output, cli.no_headers, cli.color),
+        out: Out::new(cli.output, cli.no_headers, cli.color).with_arrange(cli.columns, cli.sort),
         yes: cli.yes,
         kube_context: cli.kube_context.clone(),
         kube_namespace: cli.kube_namespace.clone(),
