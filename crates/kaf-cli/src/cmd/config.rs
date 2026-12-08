@@ -168,6 +168,9 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
                 if let Some(Credentials { password, .. }) = &mut cl.schema_registry_credentials {
                     redact(password);
                 }
+                if let Some(token) = cl.schema_registry.as_mut().and_then(|s| s.token.as_mut()) {
+                    redact(token);
+                }
             }
             print!("{}", serde_yaml_ng::to_string(&c)?);
             Ok(())

@@ -111,6 +111,10 @@ pub struct InputRecord {
     /// Whether the input set the key (null included), so `-k` overrides
     /// only when given.
     pub has_key: bool,
+    /// `key_schema` / `value_schema` of jsonl input (RFC 0005): produce
+    /// re-encodes the JSON key/value with that schema.
+    pub key_schema: Option<super::decode::SchemaInfo>,
+    pub value_schema: Option<super::decode::SchemaInfo>,
 }
 
 /// Parses one unit. `key_separator` (`-K`) applies to `Lines`, `Hex` and
@@ -157,6 +161,7 @@ pub fn parse_unit(
                     ..Default::default()
                 },
                 has_key: key_separator.is_some(),
+                ..Default::default()
             })
         }
     }
@@ -245,6 +250,14 @@ pub fn parse_record_object(unit: &[u8], line: u64) -> Result<InputRecord, Record
             }
         }),
     };
+    let schema = |k: &str| -> Result<Option<super::decode::SchemaInfo>, RecordError> {
+        match get(k) {
+            None | Some("null") => Ok(None),
+            Some(raw) => serde_json::from_str(raw)
+                .map(Some)
+                .map_err(|e| err(format!("{k}: {e}"))),
+        }
+    };
     Ok(InputRecord {
         record: ProduceRecord {
             key,
@@ -254,6 +267,8 @@ pub fn parse_record_object(unit: &[u8], line: u64) -> Result<InputRecord, Record
             timestamp,
         },
         has_key,
+        key_schema: schema("key_schema")?,
+        value_schema: schema("value_schema")?,
     })
 }
 

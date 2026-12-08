@@ -14,8 +14,10 @@ use serde_json::value::RawValue;
 use super::Header;
 use super::json;
 
-/// Schema information of a decoded key or value (RFC 0005 "Decoding").
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+/// Schema information of a decoded key or value (RFC 0005 "Decoding"). Read
+/// back from jsonl input, so produce can re-encode with the same schema.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SchemaInfo {
     /// `avro`, `protobuf`, `json`, `msgpack`, ...
     pub format: String,
@@ -29,9 +31,13 @@ pub struct SchemaInfo {
     pub version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
-    /// Where the schema ID was found: `header`, `prefix-v0`, `prefix-v1`.
+    /// Where the schema ID was found: `header`, `prefix-v0`, `prefix-v1`
+    /// (`local` for local .proto files).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Protobuf message full name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_type: Option<String>,
 }
 
 /// A decoded key or value: a JSON document plus where it came from.

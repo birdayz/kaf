@@ -28,6 +28,8 @@ pub struct Overrides {
     pub brokers: Option<Vec<String>>,
     /// `--via`: replaces the cluster's tunnel (`direct` disables it).
     pub via: Option<String>,
+    /// Schema Registry URL (`--schema-registry` / `KAF_SCHEMA_REGISTRY`).
+    pub schema_registry: Option<String>,
 }
 
 /// The cluster selected for this invocation.
@@ -71,6 +73,9 @@ impl Profile {
         }
         if let Some(v) = &o.via {
             profile.cluster.via = Some(v.clone());
+        }
+        if let Some(url) = &o.schema_registry {
+            profile.cluster.schema_registry_url = url.clone();
         }
         Ok(profile)
     }

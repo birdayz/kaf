@@ -6,7 +6,7 @@ use std::io::{self, IsTerminal, Write};
 
 use clap::{Args, ValueEnum};
 use kaf_core::client::{
-    Acks, Bytes, Compression, Delivered, Header, PendingDelivery, ProduceRecord, ProducerOptions,
+    Acks, Bytes, Compression, Delivered, Header, PendingDelivery, ProducerOptions,
 };
 use kaf_core::record::input::{InputFormat, InputRecord, Split, Units, parse_unit};
 use kaf_core::record::partitioner::Strategy;
@@ -17,7 +17,9 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::Ctx;
+use crate::cmd::codec_args::EncodeArgs;
 use crate::output::Format;
+use kaf_core::record_codec::RecordEncoder;
 
 #[derive(Args)]
 pub struct ProduceArgs {
@@ -79,6 +81,8 @@ pub struct ProduceArgs {
     /// uuid(), now(), now_ms(), rand_int(a, b), env("NAME")
     #[arg(long)]
     template: bool,
+    #[command(flatten)]
+    encode: EncodeArgs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -143,7 +147,7 @@ impl Recipe {
         line: u64,
         unit: &[u8],
         repeat: u64,
-    ) -> Result<Vec<ProduceRecord>, RecordError> {
+    ) -> Result<Vec<InputRecord>, RecordError> {
         let mut out = Vec::with_capacity(repeat.min(1024) as usize);
         let mut parsed: Option<InputRecord> = None;
         for i in 0..repeat {
@@ -179,10 +183,11 @@ impl Recipe {
     }
 
     /// Flags override the input (RFC 0009).
-    fn apply(&self, input: InputRecord, line: u64) -> Result<ProduceRecord, RecordError> {
-        let mut r = input.record;
+    fn apply(&self, mut input: InputRecord, line: u64) -> Result<InputRecord, RecordError> {
+        let mut r = std::mem::take(&mut input.record);
         if let Some(k) = &self.key {
             r.key = k.clone();
+            input.key_schema = None; // the input's key schema described another key
         } else if !input.has_key {
             r.key = None; // audit P1: no -k means a null key
         }
@@ -212,7 +217,8 @@ impl Recipe {
                 ),
             });
         }
-        Ok(r)
+        input.record = r;
+        Ok(input)
     }
 }
 
@@ -283,6 +289,8 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
         },
     };
 
+    // Resolve schemas before connecting: typos and missing subjects fail fast.
+    let encoder = a.encode.build(ctx, &a.topic).await?;
     let client = ctx.connect().await?;
     let producer = client
         .producer(&ProducerOptions {
@@ -350,7 +358,7 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
     };
 
     let mut stats = Stats::default();
-    let outcome = pipeline(&producer, &a, &recipe, rx, per_record, &mut stats).await;
+    let outcome = pipeline(&producer, &a, &recipe, &encoder, rx, per_record, &mut stats).await;
     let closed = producer.close().await;
     if diag {
         stats.summary(&a.topic);
@@ -457,6 +465,7 @@ async fn pipeline(
     producer: &kaf_core::client::Producer,
     a: &ProduceArgs,
     recipe: &Recipe,
+    encoder: &RecordEncoder,
     mut rx: mpsc::Receiver<Result<(u64, Vec<u8>), RecordError>>,
     per_record: bool,
     stats: &mut Stats,
@@ -557,7 +566,24 @@ async fn pipeline(
                         continue;
                     }
                 };
-                for r in records {
+                for input in records {
+                    let mut r = input.record;
+                    if let Err(e) = encoder
+                        .encode(
+                            &a.topic,
+                            &mut r,
+                            input.key_schema.as_ref(),
+                            input.value_schema.as_ref(),
+                        )
+                        .await
+                    {
+                        if let Err(e) = fail(line, e.into(), &mut out, stats) {
+                            first_error.get_or_insert(e);
+                            input_done = true;
+                            break;
+                        }
+                        continue;
+                    }
                     match producer.enqueue(&a.topic, r).await {
                         Ok(d) => queue.push_back((line, d)),
                         Err(e) => {

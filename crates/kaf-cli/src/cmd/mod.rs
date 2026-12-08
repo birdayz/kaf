@@ -1,4 +1,5 @@
 pub mod cluster;
+pub mod codec_args;
 pub mod config;
 pub mod consume;
 pub mod doctor;
@@ -7,4 +8,5 @@ pub mod k8s;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod produce;
+pub mod schema;
 pub mod topic;

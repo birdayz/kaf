@@ -103,6 +103,13 @@ pub struct Cluster {
     /// AWS settings for `AWS_MSK_IAM`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws: Option<Aws>,
+    /// Schema Registry settings beyond the kaf 0.2 URL/credentials (RFC 0005).
+    #[serde(
+        rename = "schema-registry",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub schema_registry: Option<SchemaRegistry>,
 
     #[serde(flatten)]
     pub extra: Mapping,
@@ -163,6 +170,47 @@ pub struct Tls {
     pub clientkeyfile: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub insecure: bool,
+    #[serde(flatten)]
+    pub extra: Mapping,
+}
+
+/// The optional `schema-registry:` block of a cluster (RFC 0005). URL and basic
+/// credentials stay in the kaf 0.2 keys `schema-registry-url` and
+/// `schema-registry-credentials`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SchemaRegistry {
+    /// Schema context for ID lookups and unqualified subjects (e.g. `.billing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// `basic` (default with credentials) | `bearer` | `oauth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    /// Static bearer token for `auth: bearer` (secret reference allowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Confluent Cloud logical cluster (`target-sr-cluster` header).
+    #[serde(
+        rename = "logical-cluster",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub logical_cluster: Option<String>,
+    /// Confluent Cloud identity pool (`Confluent-Identity-Pool-Id` header).
+    #[serde(
+        rename = "identity-pool",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Tls>,
+    /// Subject naming strategy for produce: topic | record | topic-record.
+    #[serde(
+        rename = "subject-strategy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subject_strategy: Option<String>,
     #[serde(flatten)]
     pub extra: Mapping,
 }
@@ -389,6 +437,14 @@ clusters:
   schema-registry-credentials:
     username: su
     password: sp
+  schema-registry:
+    context: .billing
+    auth: bearer
+    token: env:SR_TOKEN
+    logical-cluster: lsrc-abc
+    tls: {cafile: /sr-ca.pem}
+    subject-strategy: topic-record
+    future-sr-key: 1
   some-future-key: {nested: 1}
 "#;
         let c = Config::parse(text).unwrap();
@@ -411,6 +467,12 @@ clusters:
             p.schema_registry_credentials.as_ref().unwrap().username,
             "su"
         );
+        let sr = p.schema_registry.as_ref().unwrap();
+        assert_eq!(sr.context.as_deref(), Some(".billing"));
+        assert_eq!(sr.logical_cluster.as_deref(), Some("lsrc-abc"));
+        assert_eq!(sr.tls.as_ref().unwrap().cafile, "/sr-ca.pem");
+        assert_eq!(sr.subject_strategy.as_deref(), Some("topic-record"));
+        assert!(sr.extra.contains_key("future-sr-key"));
     }
 
     #[test]
