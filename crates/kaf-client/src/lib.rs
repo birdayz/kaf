@@ -6,6 +6,7 @@
 
 mod cluster;
 mod error;
+mod probes;
 mod spec;
 mod topics;
 mod types;

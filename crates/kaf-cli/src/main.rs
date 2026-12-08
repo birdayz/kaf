@@ -81,6 +81,8 @@ enum Command {
     /// Create, describe and manage topics
     #[command(subcommand)]
     Topic(cmd::topic::TopicCmd),
+    /// Diagnose connectivity to the cluster step by step
+    Doctor(cmd::doctor::DoctorArgs),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -166,6 +168,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Command::Node(c) => cmd::cluster::run(&ctx, c).await,
             Command::Topics(a) => cmd::topic::list(&ctx, a).await,
             Command::Topic(c) => cmd::topic::run(&ctx, c).await,
+            Command::Doctor(a) => cmd::doctor::run(&ctx, a).await,
             Command::Completion { .. } => unreachable!(),
         }
     })

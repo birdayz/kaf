@@ -1,0 +1,2 @@
+Test certificates for kaf-doctor integration tests (not secret).
+ca.pem: test CA. server.pem/server-key.pem: CN=localhost, SAN DNS:localhost, signed by ca.pem, valid 100 years.
