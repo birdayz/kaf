@@ -99,3 +99,42 @@ visible rows only above 500 topics (`Request::Marks`).
   local broker; slower brokers were not tried.
 - `consume` of a record over 1 MB prints it whole by design (`-o raw` is a straight copy);
   only the TUI and MCP truncate previews.
+
+## Record cache
+
+Measured with `crates/kaf-core/examples/cache_scale.rs` (release build) against the
+local single-broker Kafka 4.1 (`localhost:9092`) on the dev machine while it was in
+use for other things (so treat as ballpark). Topic: 24,000,000 records over 12
+partitions, key `user-N` (100k distinct), ~75-byte JSON values (1.87 GB on the broker,
+`retention.ms=-1`). Produced at ~450–520k records/s. Deleted afterwards, with the cache.
+
+| What (RFC 0010 goal)                                  | Result                                              |
+|-------------------------------------------------------|-----------------------------------------------------|
+| Cold window: 40 rows at a random offset, fetched (<200 ms) | p50 4.6 ms, p95 6.2 ms (2048-offset chunk, local broker) |
+| Warm everything (12 parallel streams)                 | 24.0M records in 24 s ≈ 983k records/s              |
+| Cache size                                            | 2.78 GiB, 125 B/record (frame overhead ~50 B + key/value + indexes) |
+| Warm window: 40 rows at a random offset (<16 ms)      | p50 0.20 ms, p99 0.42 ms, max 0.61 ms               |
+| Merged (time-ordered) jump to a random time (<50 ms)  | p50 18 ms, p99 33 ms (12 partitions, timestamp indexes) |
+| Scrollbar jump, merged                                | p50 20 ms, p99 34 ms                                |
+| Merged scroll by 20 rows                              | p50 4.3 ms, p99 5.7 ms                              |
+| Key lookup via key index, all 12 partitions (<10 ms per partition) | p50 19 ms, p95 22 ms total (≈1.6 ms per partition; 240 hits per key) |
+| Value search, substring (≥1 GB/s per core)            | 9.4 GB/s on one core (memmem window prefilter)      |
+| Value search, regex                                   | 2.3 GB/s on one core                                |
+| Value search, substring, 12 partitions in parallel    | 22 GB/s (2.78 GB in 0.12 s; data in the page cache)  |
+| Process memory (RSS) after warming and browsing       | 85 MiB (includes mapped pages touched; the record data is the OS page cache's, not the heap's) |
+
+Notes and caveats:
+
+- All "warm" numbers are with the cache files in the OS page cache (they had just been
+  written). Reading after a reboot is limited by the disk; not measured.
+- Jump/scroll times of the *merged* view are dominated by reading n records from each of
+  the 12 partitions (it merges per-partition lists); a single-partition window is the
+  0.2 ms row.
+- The cold number is for a local broker; remote clusters add their round trip.
+- The TUI itself was not measured at this size: its message browser keeps decoded rows in a
+  100k-row buffer (see RFC 0010 "Implementation notes"), so its memory is bounded by that
+  capacity, not by the topic, but it is not a viewport-sized window yet.
+- The correctness tests against real brokers (recreate, DeleteRecords, transactions,
+  simulated truncation via a fake epoch history, compaction, windows, search) are in
+  `crates/kaf-core/tests/cache_live.rs`; the storage engine's randomized model tests,
+  multi-process and SIGKILL tests are in `crates/kaf-cache/tests/`.
