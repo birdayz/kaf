@@ -1251,7 +1251,8 @@ expression: tools
         "topic",
         "records",
         "positions",
-        "truncated"
+        "truncated",
+        "warnings"
       ],
       "$defs": {
         "Record": {
@@ -1308,6 +1309,9 @@ expression: tools
                 }
               ]
             },
+            "key_schema": {
+              "description": "Schema Registry info when the key was decoded with a registered schema."
+            },
             "value_bytes": {
               "description": "Size of the value in bytes before truncation.",
               "type": "integer",
@@ -1332,6 +1336,7 @@ expression: tools
             "key_encoding",
             "value",
             "value_encoding",
+            "key_schema",
             "value_bytes",
             "value_truncated",
             "value_schema"
@@ -1427,6 +1432,13 @@ expression: tools
         "truncated": {
           "description": "True when the limit or the time budget stopped reading before the end.",
           "type": "boolean"
+        },
+        "warnings": {
+          "description": "Decoding problems, e.g. schemas the registry doesn't know; such values\nare returned undecoded.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -1478,7 +1490,8 @@ expression: tools
       "required": [
         "cluster",
         "topic",
-        "record"
+        "record",
+        "warnings"
       ],
       "$defs": {
         "Record": {
@@ -1535,6 +1548,9 @@ expression: tools
                 }
               ]
             },
+            "key_schema": {
+              "description": "Schema Registry info when the key was decoded with a registered schema."
+            },
             "value_bytes": {
               "description": "Size of the value in bytes before truncation.",
               "type": "integer",
@@ -1559,6 +1575,7 @@ expression: tools
             "key_encoding",
             "value",
             "value_encoding",
+            "key_schema",
             "value_bytes",
             "value_truncated",
             "value_schema"
@@ -1613,6 +1630,13 @@ expression: tools
         },
         "record": {
           "$ref": "#/$defs/Record"
+        },
+        "warnings": {
+          "description": "Decoding problems, e.g. a schema the registry doesn't know.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -1640,6 +1664,14 @@ expression: tools
         },
         "filter": {
           "description": "Subject filter: a glob with * and ?, or plain text matching any part.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "context": {
+          "description": "Only subjects of this schema context (default: the configured context,\nor what the registry lists).",
           "type": [
             "string",
             "null"
@@ -1681,19 +1713,32 @@ expression: tools
               "format": "int32"
             },
             "schema_type": {
-              "description": "AVRO, PROTOBUF or JSON.",
+              "description": "avro, protobuf or json.",
               "type": "string"
             },
             "id": {
               "type": "integer",
               "format": "int32"
+            },
+            "guid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "references": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
             }
           },
           "required": [
             "subject",
             "latest_version",
             "schema_type",
-            "id"
+            "id",
+            "guid",
+            "references"
           ]
         }
       },
@@ -1737,24 +1782,36 @@ expression: tools
     "title": "Get schema",
     "description": "Get a schema from the Schema Registry by subject and version (default latest): schema text, type, ID and references.",
     "inputSchema": {
-      "additionalProperties": false,
-      "required": [
-        "subject"
-      ],
-      "type": "object",
       "properties": {
-        "version": {
-          "description": "Version number or \"latest\" (default).",
+        "id": {
+          "description": "Look a schema up by its registry ID (as found in record payloads)\ninstead of by subject.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "minimum": 1,
+          "default": null
+        },
+        "subject": {
+          "description": "Subject name (see list_schemas). Give this or id.",
           "type": [
             "string",
             "null"
           ],
           "default": null
         },
-        "subject": {
-          "type": "string"
+        "version": {
+          "description": "Version number or \"latest\" (default), with subject.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
-      }
+      },
+      "additionalProperties": false,
+      "type": "object"
     },
     "outputSchema": {
       "required": [
@@ -1762,15 +1819,22 @@ expression: tools
         "subject",
         "version",
         "id",
+        "guid",
         "schema_type",
         "schema",
-        "references"
+        "references",
+        "metadata",
+        "rule_set",
+        "versions",
+        "used_by"
       ],
       "$defs": {
         "SchemaReference": {
+          "description": "A reference from a schema to another subject version (imports, named types).",
           "type": "object",
           "properties": {
             "name": {
+              "description": "Import name: Protobuf file name, Avro full name or JSON Schema URL.",
               "type": "string"
             },
             "subject": {
@@ -1781,8 +1845,25 @@ expression: tools
               "format": "int32"
             }
           },
+          "additionalProperties": false,
           "required": [
             "name",
+            "subject",
+            "version"
+          ]
+        },
+        "SubjectVersionRef": {
+          "type": "object",
+          "properties": {
+            "subject": {
+              "type": "string"
+            },
+            "version": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "required": [
             "subject",
             "version"
           ]
@@ -1794,21 +1875,39 @@ expression: tools
           "type": "string"
         },
         "subject": {
-          "type": "string"
+          "description": "Null when looked up by id.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "version": {
-          "type": "integer",
+          "description": "Null when looked up by id.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "int32"
         },
         "id": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "int32"
         },
+        "guid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "schema_type": {
+          "description": "avro, protobuf or json.",
           "type": "string"
         },
         "schema": {
-          "description": "The schema text (Avro JSON, .proto source or JSON Schema).",
+          "description": "The schema text as registered: Avro JSON, .proto source or JSON Schema.",
           "type": "string"
         },
         "references": {
@@ -1816,11 +1915,160 @@ expression: tools
           "items": {
             "$ref": "#/$defs/SchemaReference"
           }
+        },
+        "metadata": {
+          "description": "Data contract metadata, if any."
+        },
+        "rule_set": {
+          "description": "Data contract rules, if any (shown, never executed)."
+        },
+        "versions": {
+          "description": "With subject: all active versions of the subject.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "used_by": {
+          "description": "With id: the subject versions using this schema.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubjectVersionRef"
+          }
         }
       }
     },
     "annotations": {
       "title": "Get schema",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "check_compatibility",
+    "title": "Check schema compatibility",
+    "description": "Check whether a new schema is compatible with a version of a subject (default: latest) under the subject's compatibility level. Returns the registry's reasons when it is not. Changes nothing.",
+    "inputSchema": {
+      "required": [
+        "subject",
+        "schema"
+      ],
+      "$defs": {
+        "SchemaKind": {
+          "description": "Schema format.",
+          "type": "string",
+          "enum": [
+            "avro",
+            "protobuf",
+            "json"
+          ]
+        },
+        "SchemaReference": {
+          "description": "A reference from a schema to another subject version (imports, named types).",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Import name: Protobuf file name, Avro full name or JSON Schema URL.",
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "version": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "subject",
+            "version"
+          ]
+        }
+      },
+      "type": "object",
+      "properties": {
+        "normalize": {
+          "description": "Normalize the schema before checking.",
+          "type": "boolean",
+          "default": false
+        },
+        "subject": {
+          "type": "string"
+        },
+        "schema": {
+          "description": "The new schema text (Avro JSON, .proto source or JSON Schema).",
+          "type": "string"
+        },
+        "schema_type": {
+          "description": "Format of schema (default avro).",
+          "$ref": "#/$defs/SchemaKind"
+        },
+        "references": {
+          "description": "Schemas this one refers to.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SchemaReference"
+          },
+          "default": []
+        },
+        "version": {
+          "description": "Version to check against: a number or \"latest\" (default). The subject's\ncompatibility level decides which versions matter.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "properties": {
+        "cluster": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "against": {
+          "description": "The version checked against (\"latest\" or a number).",
+          "type": "string"
+        },
+        "compatible": {
+          "type": "boolean"
+        },
+        "messages": {
+          "description": "Why the schema is incompatible, when the registry says.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "level": {
+          "description": "The subject's compatibility level (BACKWARD, FULL, NONE, ...), if readable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cluster",
+        "subject",
+        "against",
+        "compatible",
+        "messages",
+        "level"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Check schema compatibility",
       "readOnlyHint": true,
       "destructiveHint": false,
       "idempotentHint": true,
@@ -2033,7 +2281,15 @@ expression: tools
           "maxItems": 100
         },
         "schema": {
-          "description": "Encode values with this Schema Registry subject (\"subject\" or\n\"subject@version\"); values are then JSON documents.",
+          "description": "Encode values with a registered schema: \"SUBJECT\", \"SUBJECT@VERSION\",\n\"id:N\", \"guid:UUID\" or \"auto\" (the latest version of the subject the\ncluster's naming strategy gives for this topic). Values must then be JSON\ndocuments matching the schema.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_schema": {
+          "description": "Like schema, for keys.",
           "type": [
             "string",
             "null"
@@ -2469,6 +2725,158 @@ expression: tools
     }
   },
   {
+    "name": "register_schema",
+    "title": "Register schema",
+    "description": "Register a schema as a new version of a subject. Registering an identical schema returns the existing version. The registry rejects schemas incompatible with the subject's compatibility level. With dry_run, reports whether it exists already and whether it would be compatible, and registers nothing.",
+    "inputSchema": {
+      "required": [
+        "subject",
+        "schema"
+      ],
+      "$defs": {
+        "SchemaKind": {
+          "description": "Schema format.",
+          "type": "string",
+          "enum": [
+            "avro",
+            "protobuf",
+            "json"
+          ]
+        },
+        "SchemaReference": {
+          "description": "A reference from a schema to another subject version (imports, named types).",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Import name: Protobuf file name, Avro full name or JSON Schema URL.",
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "version": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "subject",
+            "version"
+          ]
+        }
+      },
+      "type": "object",
+      "properties": {
+        "dry_run": {
+          "description": "Only report whether it exists already and whether it is compatible;\nregister nothing.",
+          "type": "boolean",
+          "default": false
+        },
+        "subject": {
+          "type": "string"
+        },
+        "schema": {
+          "description": "The schema text (Avro JSON, .proto source or JSON Schema).",
+          "type": "string"
+        },
+        "schema_type": {
+          "description": "Format of schema (default avro).",
+          "$ref": "#/$defs/SchemaKind"
+        },
+        "references": {
+          "description": "Schemas this one refers to.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SchemaReference"
+          },
+          "default": []
+        },
+        "normalize": {
+          "description": "Normalize the schema before registering.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "properties": {
+        "cluster": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "id": {
+          "description": "Null for dry runs of new schemas.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "guid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "already_registered": {
+          "description": "The identical schema was registered before; nothing changed.",
+          "type": "boolean"
+        },
+        "compatible": {
+          "description": "For dry runs: the compatibility check against the latest version\n(null for new subjects or already registered schemas).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "registered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cluster",
+        "subject",
+        "id",
+        "version",
+        "guid",
+        "already_registered",
+        "compatible",
+        "messages",
+        "dry_run",
+        "registered"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Register schema",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "delete_topic",
     "title": "Delete topic",
     "description": "Delete a topic and all its records. Irreversible. dry_run defaults to true and returns what would be deleted; call again with dry_run=false to delete.",
@@ -2821,6 +3229,84 @@ expression: tools
     },
     "annotations": {
       "title": "Delete consumer group offsets",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_schema",
+    "title": "Delete schema",
+    "description": "Delete a subject, or one version of it, from the Schema Registry. Soft by default (recoverable); permanent=true removes it for good and breaks decoding of records written with those schema IDs. dry_run defaults to true and lists the versions that would be deleted.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "required": [
+        "subject"
+      ],
+      "type": "object",
+      "properties": {
+        "dry_run": {
+          "description": "Only report what would be deleted. Set to false to delete.",
+          "type": "boolean",
+          "default": true
+        },
+        "subject": {
+          "type": "string"
+        },
+        "version": {
+          "description": "Delete only this version (a number or \"latest\"). Default: all versions\nof the subject.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "permanent": {
+          "description": "Remove for good. Without it the delete is soft: the versions can still\nbe read with deleted=true and the subject's IDs keep decoding records.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "outputSchema": {
+      "properties": {
+        "cluster": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "versions": {
+          "description": "The versions deleted (or that would be).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "permanent": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cluster",
+        "subject",
+        "versions",
+        "permanent",
+        "dry_run",
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Delete schema",
       "readOnlyHint": false,
       "destructiveHint": true,
       "idempotentHint": true,

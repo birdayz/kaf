@@ -1,14 +1,96 @@
-//! Schema Registry tools.
+//! Schema Registry tools (RFC 0005 "Front ends").
 
+use std::collections::BTreeSet;
+
+use futures::stream::{self, StreamExt};
+use kaf_core::codec::SchemaType;
+use kaf_core::codec::registry::{NewSchema, Reference, RegistryClient};
+use kaf_core::codec::{Subject, Version};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::cluster::plural;
-use super::{Ctx, Output};
+use super::{Ctx, Output, yes};
 use crate::access::Tier;
 use crate::error::{ErrorKind, ToolError};
-use crate::scope::ScopedCluster;
 use crate::util;
+
+/// Concurrent registry requests per call.
+const CONCURRENCY: usize = 8;
+
+/// Schema format.
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SchemaKind {
+    #[default]
+    Avro,
+    Protobuf,
+    Json,
+}
+
+impl From<SchemaKind> for SchemaType {
+    fn from(k: SchemaKind) -> Self {
+        match k {
+            SchemaKind::Avro => Self::Avro,
+            SchemaKind::Protobuf => Self::Protobuf,
+            SchemaKind::Json => Self::Json,
+        }
+    }
+}
+
+/// A reference from a schema to another subject version (imports, named types).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaReference {
+    /// Import name: Protobuf file name, Avro full name or JSON Schema URL.
+    pub name: String,
+    pub subject: String,
+    pub version: i32,
+}
+
+impl From<Reference> for SchemaReference {
+    fn from(r: Reference) -> Self {
+        Self {
+            name: r.name,
+            subject: r.subject,
+            version: r.version,
+        }
+    }
+}
+
+fn new_schema(kind: SchemaKind, text: String, refs: Vec<SchemaReference>) -> NewSchema {
+    NewSchema {
+        schema_type: kind.into(),
+        schema: text,
+        references: refs
+            .into_iter()
+            .map(|r| Reference {
+                name: r.name,
+                subject: r.subject,
+                version: r.version,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn subject(reg: &RegistryClient, s: &str) -> Result<Subject, ToolError> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(ToolError::invalid("subject must not be empty"));
+    }
+    Ok(Subject::parse(s, Some(reg.context())))
+}
+
+fn version(v: Option<&str>) -> Result<Version, ToolError> {
+    v.map_or(Ok(Version::Latest), |v| {
+        v.parse()
+            .map_err(|e: String| ToolError::invalid(e).hint("use a version number or \"latest\""))
+    })
+}
+
+// ---------------------------------------------------------------- list_schemas
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +101,10 @@ pub struct ListSchemasArgs {
     /// Subject filter: a glob with * and ?, or plain text matching any part.
     #[serde(default)]
     pub filter: Option<String>,
+    /// Only subjects of this schema context (default: the configured context,
+    /// or what the registry lists).
+    #[serde(default)]
+    pub context: Option<String>,
     /// Maximum subjects to return (default 200, max 1000).
     #[serde(default)]
     #[schemars(range(min = 1, max = 1000))]
@@ -41,42 +127,108 @@ pub struct ListSchemasOutput {
 pub struct SubjectEntry {
     pub subject: String,
     pub latest_version: i32,
-    /// AVRO, PROTOBUF or JSON.
+    /// avro, protobuf or json.
     pub schema_type: String,
     pub id: i32,
+    pub guid: Option<String>,
+    pub references: usize,
 }
 
 impl Output for ListSchemasOutput {
     fn summary(&self) -> String {
+        let names: Vec<&str> = self
+            .subjects
+            .iter()
+            .take(10)
+            .map(|s| s.subject.as_str())
+            .collect();
         format!(
-            "{} subject{} in the Schema Registry of {}",
+            "{} subject{} in the Schema Registry of {}{}{}",
             self.total,
             plural(self.total),
-            self.cluster
+            self.cluster,
+            if self.truncated {
+                format!(
+                    ", showing {} (more: pass next_cursor as cursor)",
+                    self.subjects.len()
+                )
+            } else {
+                String::new()
+            },
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ": {}{}",
+                    names.join(", "),
+                    if self.subjects.len() > names.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                )
+            }
         )
     }
-}
-
-fn registry(c: &ScopedCluster) -> Result<(), ToolError> {
-    if c.profile.cluster.schema_registry_url.is_empty() {
-        return Err(ToolError::new(
-            ErrorKind::NotFound,
-            format!("cluster {} has no Schema Registry configured", c.name),
-        )
-        .hint("the user can set schema-registry-url for this cluster in the kaf config"));
-    }
-    Ok(())
 }
 
 pub async fn list_schemas(
     ctx: &Ctx,
     args: ListSchemasArgs,
 ) -> Result<ListSchemasOutput, ToolError> {
-    let _limit = util::limit(args.limit, 200, 1000);
-    registry(ctx.cluster(args.cluster.as_deref(), Tier::Read)?)?;
-    // Adapter: kaf-codec registry client: list subjects with latest version.
-    Err(ToolError::unavailable("list_schemas", "kaf schemas"))
+    let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
+    let err = |e| ToolError::from_registry(e, &c.name);
+    let mut names = reg
+        .subjects(args.context.as_deref(), false)
+        .await
+        .map_err(err)?;
+    names.sort();
+    names.dedup();
+    if let Some(f) = args.filter.as_deref().filter(|f| !f.is_empty()) {
+        names.retain(|n| util::matches_filter(f, n));
+    }
+    let page = util::paginate(
+        names,
+        |n| n,
+        args.cursor.as_deref(),
+        util::limit(args.limit, 200, 1000),
+    );
+    // Futures are built before streaming them so the call stays Send.
+    let parsed: Vec<Subject> = page.items.iter().map(|n| Subject::parse(n, None)).collect();
+    let lookups: Vec<_> = parsed
+        .iter()
+        .map(|s| reg.version(s, Version::Latest, false))
+        .collect();
+    let found = stream::iter(lookups)
+        .buffered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut subjects = Vec::with_capacity(found.len());
+    for (name, r) in page.items.into_iter().zip(found) {
+        match r {
+            Ok(v) => subjects.push(SubjectEntry {
+                subject: name,
+                latest_version: v.version,
+                schema_type: v.schema_type.as_str().to_string(),
+                id: v.id,
+                guid: v.guid.clone(),
+                references: v.references.len(),
+            }),
+            // Deleted between listing and lookup.
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(err(e)),
+        }
+    }
+    Ok(ListSchemasOutput {
+        cluster: c.name.clone(),
+        subjects,
+        total: page.total,
+        truncated: page.next_cursor.is_some(),
+        next_cursor: page.next_cursor,
+    })
 }
+
+// ------------------------------------------------------------------ get_schema
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -84,49 +236,524 @@ pub struct GetSchemaArgs {
     /// Cluster name (see list_clusters). Default: the server's default cluster.
     #[serde(default)]
     pub cluster: Option<String>,
-    pub subject: String,
-    /// Version number or "latest" (default).
+    /// Subject name (see list_schemas). Give this or id.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Version number or "latest" (default), with subject.
     #[serde(default)]
     pub version: Option<String>,
+    /// Look a schema up by its registry ID (as found in record payloads)
+    /// instead of by subject.
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub id: Option<i32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GetSchemaOutput {
     pub cluster: String,
-    pub subject: String,
-    pub version: i32,
-    pub id: i32,
+    /// Null when looked up by id.
+    pub subject: Option<String>,
+    /// Null when looked up by id.
+    pub version: Option<i32>,
+    pub id: Option<i32>,
+    pub guid: Option<String>,
+    /// avro, protobuf or json.
     pub schema_type: String,
-    /// The schema text (Avro JSON, .proto source or JSON Schema).
+    /// The schema text as registered: Avro JSON, .proto source or JSON Schema.
     pub schema: String,
     pub references: Vec<SchemaReference>,
+    /// Data contract metadata, if any.
+    pub metadata: Option<Value>,
+    /// Data contract rules, if any (shown, never executed).
+    pub rule_set: Option<Value>,
+    /// With subject: all active versions of the subject.
+    pub versions: Vec<i32>,
+    /// With id: the subject versions using this schema.
+    pub used_by: Vec<SubjectVersionRef>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct SchemaReference {
-    pub name: String,
+pub struct SubjectVersionRef {
     pub subject: String,
     pub version: i32,
 }
 
 impl Output for GetSchemaOutput {
     fn summary(&self) -> String {
+        let what = match (&self.subject, self.version) {
+            (Some(s), Some(v)) => format!("{s} version {v}"),
+            _ => format!("schema {}", self.id.unwrap_or_default()),
+        };
         format!(
-            "{} version {} ({}, id {})",
-            self.subject, self.version, self.schema_type, self.id
+            "{what} ({}, id {}, {} bytes, {} reference{})",
+            self.schema_type,
+            self.id.unwrap_or_default(),
+            self.schema.len(),
+            self.references.len(),
+            plural(self.references.len())
         )
     }
 }
 
 pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutput, ToolError> {
-    if let Some(v) = args.version.as_deref()
-        && v != "latest"
-        && v.parse::<u32>().is_err()
-    {
-        return Err(ToolError::invalid(format!("invalid version {v:?}"))
-            .hint("use a version number or \"latest\""));
+    match (&args.subject, args.id) {
+        (None, None) => {
+            return Err(
+                ToolError::invalid("pass subject or id").hint("call list_schemas to find subjects")
+            );
+        }
+        (Some(_), Some(_)) => return Err(ToolError::invalid("pass subject or id, not both")),
+        _ => {}
     }
-    registry(ctx.cluster(args.cluster.as_deref(), Tier::Read)?)?;
-    // Adapter: kaf-codec registry client: get subject version.
-    Err(ToolError::unavailable("get_schema", "kaf schema describe"))
+    if args.id.is_some() && args.version.is_some() {
+        return Err(ToolError::invalid("version only goes with subject"));
+    }
+    let ver = version(args.version.as_deref())?;
+    let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
+    let err = |e| ToolError::from_registry(e, &c.name);
+    if let Some(id) = args.id {
+        let (context, s) = reg.schema_by_id_any_context(id).await.map_err(err)?;
+        let used_by = reg
+            .subjects_for_id(&context, id)
+            .await
+            .map(|v| {
+                v.into_iter()
+                    .map(|r| SubjectVersionRef {
+                        subject: r.subject,
+                        version: r.version,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(GetSchemaOutput {
+            cluster: c.name.clone(),
+            subject: None,
+            version: None,
+            id: Some(id),
+            guid: s.guid.clone(),
+            schema_type: s.schema_type.as_str().to_string(),
+            schema: s.schema.clone(),
+            references: s.references.iter().cloned().map(Into::into).collect(),
+            metadata: s.metadata.clone(),
+            rule_set: s.rule_set.clone(),
+            versions: Vec::new(),
+            used_by,
+        });
+    }
+    let subject = subject(&reg, args.subject.as_deref().unwrap_or_default())?;
+    let (info, versions) = tokio::join!(
+        reg.version(&subject, ver, false),
+        reg.versions(&subject, false)
+    );
+    let info = info.map_err(err)?;
+    Ok(GetSchemaOutput {
+        cluster: c.name.clone(),
+        subject: Some(info.subject.clone()),
+        version: Some(info.version),
+        id: Some(info.id),
+        guid: info.guid.clone(),
+        schema_type: info.schema_type.as_str().to_string(),
+        schema: info.schema.clone(),
+        references: info.references.iter().cloned().map(Into::into).collect(),
+        metadata: info.metadata.clone(),
+        rule_set: info.rule_set.clone(),
+        versions: versions.unwrap_or_default(),
+        used_by: Vec::new(),
+    })
+}
+
+// ----------------------------------------------------------- check_compatibility
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckCompatibilityArgs {
+    /// Cluster name (see list_clusters). Default: the server's default cluster.
+    #[serde(default)]
+    pub cluster: Option<String>,
+    pub subject: String,
+    /// The new schema text (Avro JSON, .proto source or JSON Schema).
+    pub schema: String,
+    /// Format of schema (default avro).
+    #[serde(default)]
+    pub schema_type: SchemaKind,
+    /// Schemas this one refers to.
+    #[serde(default)]
+    pub references: Vec<SchemaReference>,
+    /// Version to check against: a number or "latest" (default). The subject's
+    /// compatibility level decides which versions matter.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Normalize the schema before checking.
+    #[serde(default)]
+    pub normalize: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckCompatibilityOutput {
+    pub cluster: String,
+    pub subject: String,
+    /// The version checked against ("latest" or a number).
+    pub against: String,
+    pub compatible: bool,
+    /// Why the schema is incompatible, when the registry says.
+    pub messages: Vec<String>,
+    /// The subject's compatibility level (BACKWARD, FULL, NONE, ...), if readable.
+    pub level: Option<String>,
+}
+
+impl Output for CheckCompatibilityOutput {
+    fn summary(&self) -> String {
+        let level = self
+            .level
+            .as_deref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
+        if self.compatible {
+            format!("compatible with {}@{}{level}", self.subject, self.against)
+        } else {
+            format!(
+                "NOT compatible with {}@{}{level}: {}",
+                self.subject,
+                self.against,
+                if self.messages.is_empty() {
+                    "no details from the registry".to_string()
+                } else {
+                    self.messages.join("; ")
+                }
+            )
+        }
+    }
+}
+
+pub async fn check_compatibility(
+    ctx: &Ctx,
+    args: CheckCompatibilityArgs,
+) -> Result<CheckCompatibilityOutput, ToolError> {
+    let ver = version(args.version.as_deref())?;
+    let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
+    let err = |e| ToolError::from_registry(e, &c.name);
+    let subject = subject(&reg, &args.subject)?;
+    let schema = new_schema(args.schema_type, args.schema, args.references);
+    let (check, level) = tokio::join!(
+        reg.check_compatibility(&subject, ver, &schema, args.normalize),
+        reg.compatibility_level(Some(&subject), true)
+    );
+    let check = check.map_err(|e| {
+        let new_subject = e.error_code() == Some(40401);
+        let t = err(e);
+        if new_subject {
+            t.hint("the subject has no versions yet, so there is nothing to be incompatible with; register_schema creates it")
+        } else {
+            t
+        }
+    })?;
+    Ok(CheckCompatibilityOutput {
+        cluster: c.name.clone(),
+        subject: subject.qualified(),
+        against: ver.to_string(),
+        compatible: check.is_compatible,
+        messages: check.messages,
+        level: level.ok(),
+    })
+}
+
+// ------------------------------------------------------------- register_schema
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterSchemaArgs {
+    /// Cluster name (see list_clusters). Default: the server's default cluster.
+    #[serde(default)]
+    pub cluster: Option<String>,
+    pub subject: String,
+    /// The schema text (Avro JSON, .proto source or JSON Schema).
+    pub schema: String,
+    /// Format of schema (default avro).
+    #[serde(default)]
+    pub schema_type: SchemaKind,
+    /// Schemas this one refers to.
+    #[serde(default)]
+    pub references: Vec<SchemaReference>,
+    /// Normalize the schema before registering.
+    #[serde(default)]
+    pub normalize: bool,
+    /// Only report whether it exists already and whether it is compatible;
+    /// register nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RegisterSchemaOutput {
+    pub cluster: String,
+    pub subject: String,
+    /// Null for dry runs of new schemas.
+    pub id: Option<i32>,
+    pub version: Option<i32>,
+    pub guid: Option<String>,
+    /// The identical schema was registered before; nothing changed.
+    pub already_registered: bool,
+    /// For dry runs: the compatibility check against the latest version
+    /// (null for new subjects or already registered schemas).
+    pub compatible: Option<bool>,
+    pub messages: Vec<String>,
+    pub dry_run: bool,
+    pub registered: bool,
+}
+
+impl Output for RegisterSchemaOutput {
+    fn summary(&self) -> String {
+        let at = match (self.version, self.id) {
+            (Some(v), Some(id)) => format!(" as {}@{v} (id {id})", self.subject),
+            _ => String::new(),
+        };
+        if self.already_registered {
+            format!("already registered{at}")
+        } else if self.registered {
+            format!("registered{at}")
+        } else {
+            match self.compatible {
+                Some(false) => format!(
+                    "dry run: would be rejected, incompatible with {}: {}",
+                    self.subject,
+                    self.messages.join("; ")
+                ),
+                Some(true) => format!("dry run: new version of {}, compatible", self.subject),
+                None => format!("dry run: would create subject {}", self.subject),
+            }
+        }
+    }
+}
+
+pub async fn register_schema(
+    ctx: &Ctx,
+    args: RegisterSchemaArgs,
+) -> Result<RegisterSchemaOutput, ToolError> {
+    let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Write)?;
+    let err = |e| ToolError::from_registry(e, &c.name);
+    let subject = subject(&reg, &args.subject)?;
+    let schema = new_schema(args.schema_type, args.schema, args.references);
+    let mut out = RegisterSchemaOutput {
+        cluster: c.name.clone(),
+        subject: subject.qualified(),
+        id: None,
+        version: None,
+        guid: None,
+        already_registered: false,
+        compatible: None,
+        messages: Vec::new(),
+        dry_run: args.dry_run,
+        registered: false,
+    };
+    match reg.lookup(&subject, &schema, args.normalize).await {
+        Ok(found) => {
+            out.already_registered = true;
+            out.id = Some(found.id);
+            out.version = Some(found.version);
+            out.guid = found.guid;
+            return Ok(out);
+        }
+        // Subject or schema unknown: it will be new.
+        Err(e) if e.is_not_found() => {}
+        Err(e) => return Err(err(e)),
+    }
+    if args.dry_run {
+        match reg
+            .check_compatibility(&subject, Version::Latest, &schema, args.normalize)
+            .await
+        {
+            Ok(check) => {
+                out.compatible = Some(check.is_compatible);
+                out.messages = check.messages;
+            }
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(err(e)),
+        }
+        return Ok(out);
+    }
+    let r = reg
+        .register(&subject, &schema, args.normalize)
+        .await
+        .map_err(err)?;
+    let version = match r.version {
+        Some(v) => Some(v),
+        None => reg
+            .lookup(&subject, &schema, args.normalize)
+            .await
+            .ok()
+            .map(|i| i.version),
+    };
+    out.id = Some(r.id);
+    out.version = version;
+    out.guid = r.guid;
+    out.registered = true;
+    Ok(out)
+}
+
+// --------------------------------------------------------------- delete_schema
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSchemaArgs {
+    /// Cluster name (see list_clusters). Default: the server's default cluster.
+    #[serde(default)]
+    pub cluster: Option<String>,
+    pub subject: String,
+    /// Delete only this version (a number or "latest"). Default: all versions
+    /// of the subject.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Remove for good. Without it the delete is soft: the versions can still
+    /// be read with deleted=true and the subject's IDs keep decoding records.
+    #[serde(default)]
+    pub permanent: bool,
+    /// Only report what would be deleted. Set to false to delete.
+    #[serde(default = "yes")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeleteSchemaOutput {
+    pub cluster: String,
+    pub subject: String,
+    /// The versions deleted (or that would be).
+    pub versions: Vec<i32>,
+    pub permanent: bool,
+    pub dry_run: bool,
+    pub deleted: bool,
+}
+
+impl Output for DeleteSchemaOutput {
+    fn summary(&self) -> String {
+        let list: Vec<String> = self.versions.iter().map(i32::to_string).collect();
+        format!(
+            "{} {} {} version{} {}{}",
+            if self.deleted {
+                "deleted"
+            } else {
+                "would delete"
+            },
+            if self.permanent {
+                "permanently"
+            } else {
+                "(soft)"
+            },
+            self.subject,
+            plural(self.versions.len()),
+            list.join(", "),
+            if self.dry_run {
+                "; call again with dry_run=false to delete"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+pub async fn delete_schema(
+    ctx: &Ctx,
+    args: DeleteSchemaArgs,
+) -> Result<DeleteSchemaOutput, ToolError> {
+    let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Admin)?;
+    let err = |e| ToolError::from_registry(e, &c.name);
+    let subject = subject(&reg, &args.subject)?;
+    let all = reg.versions(&subject, true).await.map_err(err)?;
+    let active: BTreeSet<i32> = match reg.versions(&subject, false).await {
+        Ok(v) => v.into_iter().collect(),
+        Err(e) if e.is_not_found() => BTreeSet::new(),
+        Err(e) => return Err(err(e)),
+    };
+    let explicit = args.version.is_some();
+    let targets: Vec<i32> = if explicit {
+        let v = match version(args.version.as_deref())? {
+            Version::Number(n) => n,
+            Version::Latest => *active.iter().next_back().ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("subject {} has no active versions", subject.qualified()),
+                )
+            })?,
+        };
+        if !all.contains(&v) {
+            return Err(ToolError::new(
+                ErrorKind::NotFound,
+                format!("subject {} has no version {v}", subject.qualified()),
+            )
+            .hint("call get_schema to see the versions"));
+        }
+        if !args.permanent && !active.contains(&v) {
+            return Err(ToolError::invalid(format!(
+                "{}@{v} is already soft-deleted",
+                subject.qualified()
+            ))
+            .hint("pass permanent=true to remove it for good"));
+        }
+        vec![v]
+    } else if args.permanent {
+        all.clone()
+    } else if active.is_empty() {
+        return Err(ToolError::invalid(format!(
+            "subject {} is already soft-deleted",
+            subject.qualified()
+        ))
+        .hint("pass permanent=true to remove it for good"));
+    } else {
+        active.iter().copied().collect()
+    };
+    if !args.dry_run {
+        // The registry only deletes permanently what is soft-deleted already.
+        if explicit {
+            let v = Version::Number(targets[0]);
+            if args.permanent && active.contains(&targets[0]) {
+                reg.delete_version(&subject, v, false).await.map_err(err)?;
+            }
+            reg.delete_version(&subject, v, args.permanent)
+                .await
+                .map_err(err)?;
+        } else {
+            if args.permanent && !active.is_empty() {
+                reg.delete_subject(&subject, false).await.map_err(err)?;
+            }
+            reg.delete_subject(&subject, args.permanent)
+                .await
+                .map_err(err)?;
+        }
+    }
+    Ok(DeleteSchemaOutput {
+        cluster: c.name.clone(),
+        subject: subject.qualified(),
+        versions: targets,
+        permanent: args.permanent,
+        dry_run: args.dry_run,
+        deleted: !args.dry_run,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_parse() {
+        assert_eq!(version(None).unwrap(), Version::Latest);
+        assert_eq!(version(Some("latest")).unwrap(), Version::Latest);
+        assert_eq!(version(Some("3")).unwrap(), Version::Number(3));
+        assert!(version(Some("0")).unwrap_err().hint.is_some());
+        assert!(version(Some("x")).is_err());
+    }
+
+    #[test]
+    fn schema_kinds() {
+        let a: CheckCompatibilityArgs =
+            serde_json::from_str(r#"{"subject": "s", "schema": "{}", "schema_type": "protobuf"}"#)
+                .unwrap();
+        assert_eq!(SchemaType::from(a.schema_type), SchemaType::Protobuf);
+        assert!(
+            serde_json::from_str::<CheckCompatibilityArgs>(
+                r#"{"subject": "s", "schema": "{}", "schema_type": "thrift"}"#
+            )
+            .is_err()
+        );
+    }
 }

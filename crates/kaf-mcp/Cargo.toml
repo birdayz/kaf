@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 dirs.workspace = true
+futures.workspace = true
 kaf-core.workspace = true
 kaf-doctor.workspace = true
 rmcp.workspace = true

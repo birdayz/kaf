@@ -1,13 +1,15 @@
 //! consume, get_record, produce.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kaf_core::client::{
     Acks, Client, ConsumeOptions, PendingDelivery, ProduceRecord as ClientRecord, ProducerOptions,
     RecordStream,
 };
-use kaf_core::record::decode::{Decoded, DecoderChain};
+use kaf_core::codec::{Decoder, DecoderOptions, SchemaSelector};
+use kaf_core::record::decode::{Decoded, DecoderChain, JsonDecoder};
 use kaf_core::record::filter::{HeaderFilter as CoreHeaderFilter, RecordFilter};
 use kaf_core::record::format::{DecodedRecord, field};
 use kaf_core::record::offset::parse_start_offset;
@@ -16,6 +18,7 @@ use kaf_core::record::{
     Bytes, Encoding as CoreEncoding, Header as CoreHeader, StartOffset, TimestampType, b64_decode,
     b64_encode,
 };
+use kaf_core::record_codec::{EncodeSettings, RecordEncoder, SchemaDecoder};
 use kaf_core::time::{format_utc, now_ms};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -47,6 +50,8 @@ pub struct Record {
     pub value: Value,
     /// Null when the value is null.
     pub value_encoding: Option<Encoding>,
+    /// Schema Registry info when the key was decoded with a registered schema.
+    pub key_schema: Option<Value>,
     /// Size of the value in bytes before truncation.
     pub value_bytes: usize,
     /// The value was cut to max_value_bytes; use get_record for all of it.
@@ -157,6 +162,12 @@ fn to_record(d: &DecodedRecord, exact: bool, max_value: usize) -> Record {
         key_encoding,
         value,
         value_encoding,
+        key_schema: d
+            .key
+            .as_ref()
+            .and_then(|k| k.schema.as_ref())
+            .filter(|_| !exact)
+            .and_then(|s| serde_json::to_value(s).ok()),
         value_bytes: r.value.as_ref().map_or(0, Bytes::len),
         value_truncated,
         value_schema: d
@@ -198,6 +209,49 @@ fn strategy(c: &ScopedCluster) -> Result<Strategy, ToolError> {
                 .hint("the kaf config names an unknown partitioner; ask the user to fix it")
         }),
         None => Ok(Strategy::default()),
+    }
+}
+
+/// How keys and values are decoded: JSON, plus the cluster's Schema Registry
+/// (Avro, Protobuf, JSON Schema in all ID placements) when it has one.
+struct Decoding {
+    chain: DecoderChain,
+    decoder: Option<Arc<Decoder>>,
+}
+
+impl Decoding {
+    fn new(ctx: &Ctx, c: &ScopedCluster) -> Result<Self, ToolError> {
+        let Some(registry) = ctx.registry_of(c)? else {
+            return Ok(Self {
+                chain: DecoderChain::default(),
+                decoder: None,
+            });
+        };
+        let decoder = Arc::new(
+            Decoder::new(
+                Some(registry),
+                DecoderOptions {
+                    resolve_subjects: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| ToolError::from_codec(e, &c.name))?,
+        );
+        Ok(Self {
+            chain: DecoderChain(vec![
+                Box::new(SchemaDecoder(decoder.clone())),
+                Box::new(JsonDecoder),
+            ]),
+            decoder: Some(decoder),
+        })
+    }
+
+    /// Decoder problems seen so far (unknown schema IDs, registry errors).
+    fn warnings(&self) -> Vec<String> {
+        self.decoder
+            .as_ref()
+            .map(|d| d.take_warnings())
+            .unwrap_or_default()
     }
 }
 
@@ -259,6 +313,9 @@ pub struct ConsumeOutput {
     pub positions: Vec<Position>,
     /// True when the limit or the time budget stopped reading before the end.
     pub truncated: bool,
+    /// Decoding problems, e.g. schemas the registry doesn't know; such values
+    /// are returned undecoded.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -319,6 +376,7 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
     let exact = args.decode == Some(false);
     let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Read).await?;
     let err = |e| ToolError::from_client(e, &c.name);
+    let decoding = Decoding::new(ctx, c)?;
     let mut partitions = args.partitions.clone();
     if let (Some(key), None) = (&args.key, &partitions) {
         let n = client.partition_count(&args.topic).await.map_err(err)?;
@@ -336,7 +394,15 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         })
         .await
         .map_err(err)?;
-    let read = read_records(&mut stream, &filter, exact, max_value, limit).await;
+    let read = read_records(
+        &mut stream,
+        &filter,
+        &decoding.chain,
+        exact,
+        max_value,
+        limit,
+    )
+    .await;
     // Closing releases connections; a failure here doesn't lose the result.
     let _ = stream.close().await;
     let (records, next, truncated) = read.map_err(err)?;
@@ -354,6 +420,7 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         records,
         positions,
         truncated,
+        warnings: decoding.warnings(),
     })
 }
 
@@ -363,11 +430,11 @@ type Positions = BTreeMap<i32, (i64, Option<i64>)>;
 async fn read_records(
     stream: &mut RecordStream,
     filter: &RecordFilter,
+    decoder: &DecoderChain,
     exact: bool,
     max_value: usize,
     limit: usize,
 ) -> Result<(Vec<Record>, Positions, bool), kaf_core::client::Error> {
-    let decoder = DecoderChain::default();
     let mut next: Positions = stream
         .ranges()
         .iter()
@@ -389,7 +456,11 @@ async fn read_records(
             let d = if exact {
                 DecodedRecord::plain(rec)
             } else {
-                DecodedRecord::decode(rec, &decoder).await
+                // Decoding may fetch schemas from the registry: stay in budget.
+                match tokio::time::timeout_at(deadline, DecodedRecord::decode(rec, decoder)).await {
+                    Ok(d) => d,
+                    Err(_) => return Ok((out, next, true)),
+                }
             };
             if !filter.matches(&d.record, d.value.as_ref().map(|v| v.json.get())) {
                 continue;
@@ -426,6 +497,8 @@ pub struct GetRecordOutput {
     pub cluster: String,
     pub topic: String,
     pub record: Record,
+    /// Decoding problems, e.g. a schema the registry doesn't know.
+    pub warnings: Vec<String>,
 }
 
 impl Output for GetRecordOutput {
@@ -479,15 +552,17 @@ pub async fn get_record(ctx: &Ctx, args: GetRecordArgs) -> Result<GetRecordOutpu
         }
     };
     let exact = args.decode == Some(false);
+    let decoding = Decoding::new(ctx, c)?;
     let d = if exact {
         DecodedRecord::plain(rec)
     } else {
-        DecodedRecord::decode(rec, &DecoderChain::default()).await
+        DecodedRecord::decode(rec, &decoding.chain).await
     };
     Ok(GetRecordOutput {
         cluster: c.name.clone(),
         topic: args.topic,
         record: to_record(&d, exact, usize::MAX),
+        warnings: decoding.warnings(),
     })
 }
 
@@ -551,10 +626,15 @@ pub struct ProduceArgs {
     /// 1 to 100 records.
     #[schemars(length(min = 1, max = 100))]
     pub records: Vec<ProduceRecord>,
-    /// Encode values with this Schema Registry subject ("subject" or
-    /// "subject@version"); values are then JSON documents.
+    /// Encode values with a registered schema: "SUBJECT", "SUBJECT@VERSION",
+    /// "id:N", "guid:UUID" or "auto" (the latest version of the subject the
+    /// cluster's naming strategy gives for this topic). Values must then be JSON
+    /// documents matching the schema.
     #[serde(default)]
     pub schema: Option<String>,
+    /// Like schema, for keys.
+    #[serde(default)]
+    pub key_schema: Option<String>,
     /// Validate and return the target partitions without writing.
     #[serde(default)]
     pub dry_run: bool,
@@ -661,13 +741,19 @@ pub async fn produce(ctx: &Ctx, args: ProduceArgs) -> Result<ProduceOutput, Tool
         return Err(ToolError::invalid("encoding json is not valid for produce")
             .hint("JSON documents are utf8 text; pass them as strings"));
     }
-    if args.schema.is_some() {
-        return Err(ToolError::unavailable(
-            "produce with schema",
-            "kaf produce --value-schema",
-        ));
+    let schema_in_use = args.schema.is_some() || args.key_schema.is_some();
+    if schema_in_use
+        && args
+            .records
+            .iter()
+            .any(|r| r.encoding == Some(Encoding::Base64))
+    {
+        return Err(
+            ToolError::invalid("base64 records cannot be encoded with a schema")
+                .hint("with schema or key_schema, send JSON documents as utf8 text"),
+        );
     }
-    let mut records = Vec::with_capacity(args.records.len());
+    let mut records: Vec<ClientRecord> = Vec::with_capacity(args.records.len());
     for (i, r) in args.records.iter().enumerate() {
         let enc = r.encoding.unwrap_or(Encoding::Utf8);
         records.push(ClientRecord {
@@ -698,6 +784,53 @@ pub async fn produce(ctx: &Ctx, args: ProduceArgs) -> Result<ProduceOutput, Tool
     let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Write).await?;
     let err = |e| ToolError::from_client(e, &c.name);
     let strategy = strategy(c)?;
+    if schema_in_use {
+        let options = c.profile.encoder_options().map_err(|e| {
+            ToolError::invalid(format!("cluster {}: {e}", c.name))
+                .hint("the Schema Registry settings in the kaf config are invalid; ask the user")
+        })?;
+        let selector = |s: &Option<String>| {
+            s.as_deref()
+                .map(|s| {
+                    SchemaSelector::parse(s, options.context.as_deref()).map_err(|e| {
+                        ToolError::invalid(e).hint(
+                            "use SUBJECT, SUBJECT@VERSION, id:N, guid:UUID or auto (see list_schemas)",
+                        )
+                    })
+                })
+                .transpose()
+        };
+        let (value_schema, key_schema) = (selector(&args.schema)?, selector(&args.key_schema)?);
+        let registry = ctx.registry_of(c)?.ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::NotFound,
+                format!("cluster {} has no Schema Registry configured", c.name),
+            )
+            .hint("the user can set schema-registry-url for this cluster in the kaf config")
+        })?;
+        let encoder = RecordEncoder::new(
+            Some(registry),
+            &args.topic,
+            EncodeSettings {
+                key_schema,
+                value_schema,
+                options,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| ToolError::from_codec(e, &c.name))?;
+        for (i, r) in records.iter_mut().enumerate() {
+            encoder
+                .encode(&args.topic, r, None, None)
+                .await
+                .map_err(|e| {
+                    let mut t = ToolError::from_codec(e, &c.name);
+                    t.message = format!("records[{i}]: {}", t.message);
+                    t
+                })?;
+        }
+    }
     let n = client.partition_count(&args.topic).await.map_err(err)?;
     if let Some(p) = records.iter().filter_map(|r| r.partition).find(|&p| p >= n) {
         return Err(ToolError::invalid(format!(

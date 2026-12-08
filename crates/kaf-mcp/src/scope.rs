@@ -17,6 +17,10 @@ pub struct Selection {
     pub clusters: Vec<String>,
     /// `--all-clusters`.
     pub all_clusters: bool,
+    /// `--via URL`: replaces the tunnel of every cluster in scope (RFC 0007).
+    pub via: Option<String>,
+    /// `--schema-registry URL`: replaces the registry of the (single) cluster.
+    pub schema_registry: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +33,9 @@ pub enum ScopeError {
     NoClusters,
     #[error("default cluster {0:?} (-c) is not in --clusters")]
     DefaultNotInScope(String),
-    #[error("--brokers only works with a single cluster, not with --clusters/--all-clusters")]
+    #[error(
+        "--brokers and --schema-registry only work with a single cluster, not with --clusters/--all-clusters"
+    )]
     BrokersWithMany,
 }
 
@@ -57,7 +63,7 @@ pub const LOCAL: &str = "local";
 impl Scope {
     pub fn build(config: &Config, sel: &Selection, server: Tier) -> Result<Self, ScopeError> {
         let many = sel.all_clusters || !sel.clusters.is_empty();
-        if many && sel.brokers.is_some() {
+        if many && (sel.brokers.is_some() || sel.schema_registry.is_some()) {
             return Err(ScopeError::BrokersWithMany);
         }
         let scoped = |profile: Profile| -> Result<ScopedCluster, ScopeError> {
@@ -81,6 +87,7 @@ impl Scope {
                 config,
                 &Overrides {
                     cluster: Some(name.to_string()),
+                    via: sel.via.clone(),
                     ..Default::default()
                 },
             )
@@ -92,7 +99,8 @@ impl Scope {
                 &Overrides {
                     cluster: sel.cluster.clone(),
                     brokers: sel.brokers.clone(),
-                    ..Default::default()
+                    via: sel.via.clone(),
+                    schema_registry: sel.schema_registry.clone(),
                 },
             )?;
             return Ok(Self {
@@ -217,6 +225,60 @@ clusters:
         assert_eq!(s.names(), ["dev"]);
         assert!(!s.is_multi());
         assert_eq!(s.max_tier(), Tier::Admin);
+    }
+
+    #[test]
+    fn via_and_registry_overrides_apply() {
+        let via = "socks5://127.0.0.1:1080";
+        let s = Scope::build(
+            &cfg(),
+            &Selection {
+                via: Some(via.into()),
+                schema_registry: Some("http://sr:8081".into()),
+                ..sel()
+            },
+            Tier::Read,
+        )
+        .unwrap();
+        let p = &s.default_cluster().profile;
+        assert_eq!(p.via().unwrap().unwrap().to_string(), via);
+        assert_eq!(p.cluster.schema_registry_url, "http://sr:8081");
+
+        let s = Scope::build(
+            &cfg(),
+            &Selection {
+                all_clusters: true,
+                via: Some(via.into()),
+                ..sel()
+            },
+            Tier::Read,
+        )
+        .unwrap();
+        assert!(
+            s.clusters()
+                .iter()
+                .all(|c| c.profile.via().unwrap().is_some())
+        );
+        let e = Scope::build(
+            &cfg(),
+            &Selection {
+                all_clusters: true,
+                schema_registry: Some("http://sr".into()),
+                ..sel()
+            },
+            Tier::Read,
+        );
+        assert!(matches!(e, Err(ScopeError::BrokersWithMany)));
+        let bad = Scope::build(
+            &cfg(),
+            &Selection {
+                via: Some("carrier-pigeon://x".into()),
+                ..sel()
+            },
+            Tier::Read,
+        )
+        .unwrap();
+        assert!(bad.default_cluster().profile.via().is_err());
     }
 
     #[test]

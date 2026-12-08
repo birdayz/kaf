@@ -106,6 +106,8 @@ fn server(ctx: &Ctx, a: ServeArgs) -> anyhow::Result<KafServer> {
         brokers: ctx.overrides.brokers.clone(),
         clusters: a.clusters,
         all_clusters: a.all_clusters,
+        via: ctx.overrides.via.clone(),
+        schema_registry: ctx.overrides.schema_registry.clone(),
     };
     let opts = Options {
         tier: Some(Tier::from_flags(a.allow_write, a.allow_admin)),
@@ -262,6 +264,12 @@ fn launch_args(ctx: &Ctx, a: &ServeArgs) -> anyhow::Result<Vec<String>> {
     }
     if let Some(b) = &ctx.overrides.brokers {
         args.extend(["-b".into(), b.join(",")]);
+    }
+    if let Some(v) = &ctx.overrides.via {
+        args.extend(["--via".into(), v.clone()]);
+    }
+    if let Some(u) = &ctx.overrides.schema_registry {
+        args.extend(["--schema-registry".into(), u.clone()]);
     }
     if !a.clusters.is_empty() {
         args.extend(["--clusters".into(), a.clusters.join(",")]);
