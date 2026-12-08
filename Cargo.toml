@@ -24,7 +24,7 @@ clap_complete = "4.6"
 crc32fast = "1.5"
 dirs = "7"
 futures = "0.3"
-inquire = "0.9"
+inquire = { version = "0.9", features = ["editor"] }
 # Pure-Rust Secret Service (zbus on its own executor), macOS Keychain, Windows Credential Manager.
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 krafka = { version = "=0.33.1", features = ["native-tls-roots", "oauth-oidc"] }

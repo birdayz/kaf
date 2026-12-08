@@ -3,6 +3,7 @@
 //! prints, prompts or exits.
 
 pub mod config;
+pub mod onboarding;
 pub mod partition;
 pub mod profile;
 pub mod secret;

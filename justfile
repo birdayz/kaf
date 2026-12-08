@@ -14,8 +14,12 @@ up:
 up-redpanda:
     docker compose --profile redpanda up -d
 
+# Start Kafka with SASL (PLAIN, SCRAM) on localhost:9094, user kaf / kaf-secret
+up-sasl:
+    docker compose --profile sasl up -d --wait
+
 down:
-    docker compose --profile redpanda down
+    docker compose --profile redpanda --profile sasl down
 
 install:
     cargo install --path crates/kaf-cli --locked
