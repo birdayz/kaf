@@ -62,14 +62,14 @@ Legend: **=** same behavior, **Δ** intentional change (documented in migration 
 |---------|-------|-|-------|
 | `topics`, `topic ls\|list` | same | = | adds `-o`, `--internal`, name filter arg (glob) |
 | `topic describe T` | same | Δ | adds size (DescribeLogDirs), low watermarks, approximate record count, consumer groups with lag; `--all-configs` shows defaults (audit T6) |
-| `topic create T -p -r --compact` | same | = | adds repeatable `--config k=v`; `-r` defaults to broker default (`-1`) instead of 1 |
-| `topic delete T` | same | Δ | confirms on TTY (`-y` skips); accepts several topics / globs with preview |
+| `topic create T -p -r --compact` | same | = | adds repeatable `--topic-config k=v` (split on the first `=`; `--config` is taken by the global config-file flag); `-p` and `-r` default to the broker defaults (`-1`) instead of 1; `--dry-run` (validate only) |
+| `topic delete T` | same | Δ | confirms on TTY (`-y` skips); accepts several topics / globs with preview; `--dry-run`. Globs never match internal topics |
 | `topic add-config T K V` | same | Δ | IncrementalAlterConfigs SET; 0.2 reset all other configs (audit T1) |
 | `topic rm-config T A,B` | same | Δ | IncrementalAlterConfigs DELETE (audit T2) |
-| `topic set-config T k=v,...` | same | Δ | also repeatable `k=v` args; values may contain `,` and `=` (audit T3) |
-| `topic update T -p N --partition-assignments` | same | = | |
+| `topic set-config T k=v,...` | same | Δ | also repeatable `k=v` args; values may contain `,` and `=` (audit T3). Rule: each pair splits on its first `=`; a comma starts a new pair only if followed by `name=` (`[A-Za-z0-9._-]+=`), otherwise it belongs to the value. Values containing `,name=` need `add-config` |
+| `topic update T -p N --partition-assignments` | same | = | with `-p`: one replica list per new partition; without: one per existing partition (reassignment). krafka 0.33 cannot send assignments in CreatePartitions, so new partitions are created and then reassigned (they are empty, no data moves) |
 | `topic lag T` | same | Δ | includes groups with committed offsets but no active members; shows state |
-| | `topic truncate T [--before OFFSET\|TIME]` | + | DeleteRecords, with plan preview |
+| | `topic truncate T [--before OFFSET\|TIME]` | + | DeleteRecords, with plan preview; `--before` takes an offset (plain integers are always offsets; partitions ending below it are emptied), RFC 3339, relative (`-1h`) or `end` (default); `-p` limits partitions; `--dry-run` |
 | | `topic partition-for T KEY`, `topic partition-check T` | + | RFC 0006 |
 
 ### Consume / produce / query
