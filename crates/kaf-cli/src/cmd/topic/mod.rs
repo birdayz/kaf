@@ -117,7 +117,7 @@ pub async fn list(ctx: &Ctx, args: ListArgs) -> anyhow::Result<()> {
 }
 
 /// Fails early for clusters marked `read-only: true` (RFC 0002).
-fn ensure_writable(ctx: &Ctx) -> anyhow::Result<()> {
+pub(crate) fn ensure_writable(ctx: &Ctx) -> anyhow::Result<()> {
     let p = ctx.profile()?;
     if p.cluster.read_only {
         anyhow::bail!(

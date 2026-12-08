@@ -238,6 +238,7 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
             f.name()
         ),
     };
+    crate::cmd::topic::ensure_writable(ctx)?;
     if a.repeat == 0 {
         anyhow::bail!("--repeat must be at least 1");
     }

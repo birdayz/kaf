@@ -216,12 +216,20 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
                 ),
             };
             // audit C5: joining a live group rebalances its consumers.
+            if a.commit {
+                crate::cmd::topic::ensure_writable(ctx)?;
+            }
             let members = client.group_member_count(group).await?;
-            if members > 0 && !ctx.yes {
-                anyhow::bail!(
-                    "group {group:?} has {members} active member{}; joining it triggers a rebalance and takes partitions away from them. Pass --yes to join anyway, or consume without -g",
+            if members > 0 {
+                let question = format!(
+                    "Group {group:?} has {members} active member{}; joining triggers a rebalance and takes partitions away from them. Join anyway?",
                     if members == 1 { "" } else { "s" }
                 );
+                if !crate::confirm::confirm(&question, ctx.yes)
+                    .map_err(|e| anyhow::anyhow!("group {group:?} has active members: {e}"))?
+                {
+                    anyhow::bail!("not joining group {group:?}");
+                }
             }
             if !a.commit && diag {
                 eprintln!(
