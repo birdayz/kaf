@@ -68,7 +68,8 @@ async fn create(kafka: &krafka::Kafka, topics: Vec<NewTopic>) -> Res<()> {
         for (name, r) in res {
             if let Err(e) = r {
                 let s = e.to_string();
-                if !s.contains("already exists") && !s.contains("TOPIC_ALREADY_EXISTS") {
+                let s_lc = s.to_lowercase();
+                if !s_lc.contains("already exist") && !s_lc.contains("topicalreadyexists") {
                     return Err(format!("create {name}: {s}").into());
                 }
             }

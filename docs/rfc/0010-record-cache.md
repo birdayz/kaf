@@ -172,6 +172,28 @@ The same bar applies elsewhere; these are verified by scale tests:
 - Large records (up to `max.message.bytes`, e.g. 10 MB): previews truncated, detail
   view lazy, no quadratic rendering.
 
+How this is implemented (and verified by `tests/scale`, numbers in
+`docs/performance.md` "Scale"):
+
+- **Watermarks in lists.** `Client::topic_watermark_sums` puts the partitions of many
+  topics into a few large ListOffsets requests (the engine splits them per leader),
+  at most four in flight. The TUI topic list fetches watermarks for every topic up to
+  500 topics; above that only for the rows in view ±100 (the whole list when the
+  filter leaves ≤ 300). The view tells the session which topics those are
+  (`Request::Marks`) and the list refetches when the set gains a topic, so scrolling
+  fills in records and throughput within one poll without a fan-out storm. (This
+  replaces the earlier "no watermarks above 2000 topics" cut-off.)
+- **Group lists.** `topic lag`/`topic describe` fetch each group's own commits instead
+  of naming every partition of the topic for every group; the TUI polls group lists
+  above 500 groups every 30 s instead of 5 s.
+- **MCP.** `list_topics`, `list_groups`, `list_schemas`, `describe_topic` (partitions) and
+  `describe_group` (partition offsets) are paginated (`limit`/`cursor`); lists nested in
+  a response are capped (100 groups by lag, 100 members) with totals over everything.
+  `get_record` takes `max_value_bytes`. Responses stay under the 1 MiB cap.
+- **Views.** The topic list builds only the visible rows (like the message list). Other
+  lists build all rows; a frame of 5000 groups / 13 000 group offsets is measured in a
+  test and must stay under a second even in a debug build.
+
 ## Testing
 
 - Unit/property tests: frame codec, indexes, extent merging, eviction, concurrent

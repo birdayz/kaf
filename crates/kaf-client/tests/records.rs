@@ -231,7 +231,7 @@ async fn produce_preserves_nulls_empties_headers_and_timestamps() {
 #[tokio::test]
 async fn finishing_a_partition_does_not_stall_the_others() {
     let Some(b) = brokers() else { return };
-    let (client, _kafka, topic) = setup(&b, "finish", 3).await;
+    let (client, _kafka, topic, _cleanup) = setup(&b, "finish", 3).await;
     let p = client.producer(&ProducerOptions::default()).await.unwrap();
     let mut pending = Vec::new();
     for i in 0..2400 {
