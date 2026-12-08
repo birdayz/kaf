@@ -28,5 +28,8 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 
 Guides: [kubectl plugin and Krew packaging](krew.md).
 
+Migration: [kaf 0.2 → kaf 2 compatibility](compat-0.2.md) — every 0.2 command, alias and flag
+with its status, generated and verified by `crates/kaf-cli/tests/compat_0_2.rs`.
+
 Background: [kaf 0.2 audit](kaf-0.2-audit.md) — every known bug and protocol issue in
 the Go implementation, with the RFC that resolves it.
