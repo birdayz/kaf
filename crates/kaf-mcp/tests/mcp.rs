@@ -365,6 +365,27 @@ async fn connections_go_through_via() {
         .expect("the proxy was used")
         .unwrap();
     assert_eq!(host, "kafka.invalid");
+
+    // The Schema Registry goes through the same tunnel.
+    let sel = Selection {
+        brokers: Some(vec!["kafka.invalid:9092".into()]),
+        via: Some(format!("socks5://{addr}")),
+        schema_registry: Some("http://registry.invalid:8081".into()),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Read).await;
+    let r = call(&c, "list_schemas", json!({})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    let mut hosts = Vec::new();
+    while let Ok(Some(h)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv()).await
+    {
+        hosts.push(h);
+        if hosts.iter().any(|h| h == "registry.invalid") {
+            break;
+        }
+    }
+    assert!(hosts.iter().any(|h| h == "registry.invalid"), "{hosts:?}");
     let sel = Selection {
         via: Some("carrier-pigeon://x".into()),
         ..Default::default()
@@ -528,23 +549,16 @@ async fn topic_tools_against_broker() {
     )
     .await);
     assert_eq!(s["applied"], true);
-    // Kafka applies config changes asynchronously: poll until the describe
-    // reflects them (up to 5 s) before asserting.
-    let mut names: Vec<String> = Vec::new();
-    for _ in 0..50 {
-        let d = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
-        names = d["configs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["source"] == "topic")
-            .map(|c| c["name"].as_str().unwrap().to_string())
-            .collect();
-        if names == ["cleanup.policy"] {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    // alter_topic_config waits until the change is visible, so a describe
+    // right after it sees it.
+    let d = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    let names: Vec<&str> = d["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["source"] == "topic")
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["cleanup.policy"], "incremental: audit T1/T2");
 
     let s = ok(&call(&c, "partition_for", json!({"topic": topic, "key": "k"})).await);

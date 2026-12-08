@@ -14,6 +14,7 @@ mod records;
 mod schemas;
 mod topics;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -98,8 +99,10 @@ pub(crate) struct Ctx {
     pub scope: Scope,
     clients: Vec<OnceCell<Arc<Client>>>,
     registries: Vec<OnceLock<Option<Arc<RegistryClient>>>>,
-    /// Started tunnels (RFC 0007); they live as long as the server.
-    routes: Mutex<Vec<Route>>,
+    /// Tunnels (RFC 0007) by `via`, shared by the clusters using the same
+    /// one and by the Kafka and Schema Registry clients; they live as long
+    /// as the server.
+    routes: Mutex<HashMap<String, Arc<Route>>>,
 }
 
 impl Ctx {
@@ -109,7 +112,7 @@ impl Ctx {
             scope,
             clients: (0..n).map(|_| OnceCell::new()).collect(),
             registries: (0..n).map(|_| OnceLock::new()).collect(),
-            routes: Mutex::new(Vec::new()),
+            routes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -144,25 +147,19 @@ impl Ctx {
             .profile
             .connect_spec()
             .map_err(|e| config_error(e.to_string()))?;
-        let via = c.profile.via().map_err(|e| config_error(e.to_string()))?;
-        let route = match via {
-            Some(via) => Some(kaf_core::via::start(&via).await.map_err(|e| {
+        let route = self.route(c)?;
+        if let Some(r) = &route {
+            r.ready().await.map_err(|e| {
                 ToolError::new(
                     ErrorKind::Connection,
-                    format!("cluster {}: cannot set up via {via}: {e}", c.name),
+                    format!("cluster {}: cannot set up the tunnel: {e}", c.name),
                 )
                 .hint("check the tunnel target (kube context, ssh host, proxy) and credentials; ask the user")
-            })?),
-            None => None,
-        };
-        spec.proxy = route.as_ref().and_then(Route::proxy);
-        let result = Client::connect(&spec).await;
-        let tunnel_error = route.as_ref().and_then(Route::last_error);
-        if let Some(r) = route
-            && let Ok(mut routes) = self.routes.lock()
-        {
-            routes.push(r);
+            })?;
         }
+        spec.proxy = route.as_ref().and_then(|r| r.proxy());
+        let result = Client::connect(&spec).await;
+        let tunnel_error = route.as_ref().and_then(|r| r.last_error());
         result.map(Arc::new).map_err(|e| {
             let mut err = ToolError::from_client(e, &c.name);
             if let Some(t) = tunnel_error {
@@ -170,6 +167,33 @@ impl Ctx {
             }
             err
         })
+    }
+
+    /// The cluster's tunnel, started (lazily: no network I/O) on first use.
+    fn route(&self, c: &ScopedCluster) -> Result<Option<Arc<Route>>, ToolError> {
+        let config_error = |what: String| {
+            ToolError::invalid(format!("cluster {}: {what}", c.name))
+                .hint("the kaf config for this cluster is invalid; ask the user to fix it")
+        };
+        let Some(via) = c.profile.via().map_err(|e| config_error(e.to_string()))? else {
+            return Ok(None);
+        };
+        let mut routes = self
+            .routes
+            .lock()
+            .map_err(|_| ToolError::new(ErrorKind::Internal, "tunnel registry poisoned"))?;
+        if let Some(r) = routes.get(&via.to_string()) {
+            return Ok(Some(r.clone()));
+        }
+        let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Connection,
+                format!("cluster {}: cannot set up via {via}: {e}", c.name),
+            )
+            .hint("check the tunnel target (kube context, ssh host, proxy) and credentials; ask the user")
+        })?);
+        routes.insert(via.to_string(), route.clone());
+        Ok(Some(route))
     }
 
     /// The Schema Registry of `c`, or `None` when it has none. The client (and
@@ -184,10 +208,15 @@ impl Ctx {
         if let Some(r) = self.registries[idx].get() {
             return Ok(r.clone());
         }
-        let r = c.profile.schema_registry().map_err(|e| {
-            ToolError::invalid(format!("cluster {}: {e}", c.name))
-                .hint("the Schema Registry settings in the kaf config are invalid; ask the user")
-        })?;
+        let route = self.route(c)?;
+        let r = c
+            .profile
+            .schema_registry_via(route.as_deref())
+            .map_err(|e| {
+                ToolError::invalid(format!("cluster {}: {e}", c.name)).hint(
+                    "the Schema Registry settings in the kaf config are invalid; ask the user",
+                )
+            })?;
         Ok(self.registries[idx].get_or_init(|| r).clone())
     }
 
