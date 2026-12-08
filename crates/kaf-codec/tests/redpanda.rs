@@ -36,7 +36,8 @@ fn unique(name: &str) -> String {
 type Headers = Vec<(String, Option<Vec<u8>>)>;
 
 async fn cleanup(reg: &RegistryClient, subjects: &[Subject]) {
-    for s in subjects.iter().rev() {
+    // Referencing subjects first: a referenced subject can't be deleted.
+    for s in subjects {
         let _ = reg.delete_subject(s, false).await;
         let _ = reg.delete_subject(s, true).await;
     }
