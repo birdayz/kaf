@@ -1,0 +1,452 @@
+//! The kaf config file (`~/.kaf/config`).
+//!
+//! Reads every kaf 0.2 config unchanged. Unknown keys are preserved on write, so
+//! files stay readable by kaf 0.2 as long as no new-only features are used.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Mapping;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot determine the home directory; use --config or KAF_CONFIG")]
+    NoHome,
+    #[error("config file {path} does not exist")]
+    NotFound { path: PathBuf },
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: serde_yaml_ng::Error,
+    },
+    #[error("cannot write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("cluster {0:?} not found in config")]
+    UnknownCluster(String),
+    #[error("cluster {0:?} already exists")]
+    DuplicateCluster(String),
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(
+        rename = "current-cluster",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub current_cluster: String,
+    #[serde(default)]
+    pub clusters: Vec<Cluster>,
+    /// Unknown keys, preserved on write (e.g. kaf 0.2's `clusteroverride`).
+    #[serde(flatten)]
+    pub extra: Mapping,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Cluster {
+    pub name: String,
+    /// kaf 0.2 broker version pin. Ignored: versions are negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub brokers: Vec<String>,
+    #[serde(rename = "SASL", default, skip_serializing_if = "Option::is_none")]
+    pub sasl: Option<Sasl>,
+    #[serde(rename = "TLS", default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Tls>,
+    #[serde(
+        rename = "security-protocol",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub security_protocol: String,
+    #[serde(
+        rename = "schema-registry-url",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub schema_registry_url: String,
+    #[serde(
+        rename = "schema-registry-credentials",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub schema_registry_credentials: Option<Credentials>,
+
+    // New in kaf 2 (all optional).
+    /// confluent | redpanda | msk | eventhubs | generic
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Refuse mutating operations against this cluster.
+    #[serde(
+        rename = "read-only",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub read_only: bool,
+    /// Default partitioner for produce and key lookups (RFC 0006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioner: Option<String>,
+    /// Tunnel for broker connections (RFC 0007).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+
+    #[serde(flatten)]
+    pub extra: Mapping,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Sasl {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mechanism: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(rename = "clientID", default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    #[serde(
+        rename = "clientSecret",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub client_secret: String,
+    #[serde(rename = "tokenURL", default, skip_serializing_if = "String::is_empty")]
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// SASL handshake version of kaf 0.2. Ignored: negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i16>,
+    #[serde(flatten)]
+    pub extra: Mapping,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Tls {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cafile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clientfile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clientkeyfile: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure: bool,
+    #[serde(flatten)]
+    pub extra: Mapping,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Credentials {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// Where the config lives and whether it must already exist.
+#[derive(Debug, Clone)]
+pub struct ConfigPath {
+    pub path: PathBuf,
+    /// True when given explicitly (--config / KAF_CONFIG): a missing file is an
+    /// error instead of an empty config (kaf 0.2 audit S6).
+    pub explicit: bool,
+}
+
+impl ConfigPath {
+    pub fn resolve(explicit: Option<PathBuf>) -> Result<Self, ConfigError> {
+        match explicit {
+            Some(path) => Ok(Self {
+                path,
+                explicit: true,
+            }),
+            None => {
+                let home = dirs::home_dir().ok_or(ConfigError::NoHome)?;
+                Ok(Self {
+                    path: home.join(".kaf").join("config"),
+                    explicit: false,
+                })
+            }
+        }
+    }
+}
+
+impl Config {
+    /// Loads the config. A missing default config yields an empty config.
+    pub fn load(at: &ConfigPath) -> Result<Self, ConfigError> {
+        let path = &at.path;
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !at.explicit => {
+                return Ok(Self::default());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ConfigError::NotFound { path: path.clone() });
+            }
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
+        Self::parse(&text).map_err(|source| ConfigError::Parse {
+            path: path.clone(),
+            source,
+        })
+    }
+
+    pub fn parse(text: &str) -> Result<Self, serde_yaml_ng::Error> {
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_yaml_ng::from_str(text)
+    }
+
+    /// Writes the config atomically to the same path it was loaded from, with
+    /// owner-only permissions (kaf 0.2 audit S5, S6).
+    pub fn save(&self, at: &ConfigPath) -> Result<(), ConfigError> {
+        let path = &at.path;
+        let err = |source| ConfigError::Write {
+            path: path.clone(),
+            source,
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        if !dir.exists() {
+            create_private_dir(dir).map_err(err)?;
+        }
+        let text = serde_yaml_ng::to_string(self).map_err(|e| err(std::io::Error::other(e)))?;
+        let mut tmp = tempfile_in(dir).map_err(err)?;
+        tmp.1.write_all(text.as_bytes()).map_err(err)?;
+        tmp.1.sync_all().map_err(err)?;
+        drop(tmp.1);
+        fs::rename(&tmp.0, path).map_err(err)?;
+        Ok(())
+    }
+
+    pub fn cluster(&self, name: &str) -> Option<&Cluster> {
+        self.clusters.iter().find(|c| c.name == name)
+    }
+
+    pub fn add_cluster(&mut self, cluster: Cluster) -> Result<(), ConfigError> {
+        if self.cluster(&cluster.name).is_some() {
+            return Err(ConfigError::DuplicateCluster(cluster.name));
+        }
+        self.clusters.push(cluster);
+        Ok(())
+    }
+
+    pub fn remove_cluster(&mut self, name: &str) -> Result<Cluster, ConfigError> {
+        let pos = self
+            .clusters
+            .iter()
+            .position(|c| c.name == name)
+            .ok_or_else(|| ConfigError::UnknownCluster(name.to_string()))?;
+        if self.current_cluster == name {
+            self.current_cluster.clear();
+        }
+        Ok(self.clusters.remove(pos))
+    }
+
+    pub fn use_cluster(&mut self, name: &str) -> Result<(), ConfigError> {
+        if self.cluster(name).is_none() {
+            return Err(ConfigError::UnknownCluster(name.to_string()));
+        }
+        self.current_cluster = name.to_string();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+fn tempfile_in(dir: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    for i in 0..100u32 {
+        let p = dir.join(format!(".config.tmp.{}.{i}", std::process::id()));
+        match opts.open(&p) {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("could not create temporary file"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn examples() -> Vec<(String, String)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
+            .map(|p| (p.display().to_string(), fs::read_to_string(&p).unwrap()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn parses_all_kaf_0_2_examples() {
+        let ex = examples();
+        assert!(ex.len() >= 10, "examples missing");
+        for (path, text) in ex {
+            let c = Config::parse(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(!c.clusters.is_empty(), "{path}");
+            assert!(!c.clusters[0].brokers.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn round_trip_preserves_fields_and_unknown_keys() {
+        let text = r#"
+current-cluster: prod
+clusteroverride: ""
+clusters:
+- name: prod
+  version: "1.0.0"
+  brokers: [a:9092, b:9092]
+  SASL:
+    mechanism: SCRAM-SHA-512
+    username: u
+    password: p
+    clientID: cid
+    tokenURL: https://t
+    scopes: [s1]
+    version: 1
+  TLS:
+    cafile: /ca.pem
+    insecure: true
+  security-protocol: SASL_SSL
+  schema-registry-url: https://sr
+  schema-registry-credentials:
+    username: su
+    password: sp
+  some-future-key: {nested: 1}
+"#;
+        let c = Config::parse(text).unwrap();
+        let again = Config::parse(&serde_yaml_ng::to_string(&c).unwrap()).unwrap();
+        let p = again.cluster("prod").unwrap();
+        assert_eq!(again.current_cluster, "prod");
+        assert!(again.extra.contains_key("clusteroverride"));
+        assert!(p.extra.contains_key("some-future-key"));
+        let sasl = p.sasl.as_ref().unwrap();
+        assert_eq!(
+            (
+                sasl.mechanism.as_str(),
+                sasl.client_id.as_str(),
+                sasl.version
+            ),
+            ("SCRAM-SHA-512", "cid", Some(1))
+        );
+        assert_eq!(p.tls.as_ref().unwrap().cafile, "/ca.pem");
+        assert_eq!(
+            p.schema_registry_credentials.as_ref().unwrap().username,
+            "su"
+        );
+    }
+
+    #[test]
+    fn explicit_missing_config_is_an_error_default_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        let explicit = ConfigPath {
+            path: missing.clone(),
+            explicit: true,
+        };
+        assert!(matches!(
+            Config::load(&explicit),
+            Err(ConfigError::NotFound { .. })
+        ));
+        let default = ConfigPath {
+            path: missing,
+            explicit: false,
+        };
+        assert!(Config::load(&default).unwrap().clusters.is_empty());
+    }
+
+    #[test]
+    fn save_writes_to_given_path_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = ConfigPath {
+            path: dir.path().join("sub/config"),
+            explicit: true,
+        };
+        let mut c = Config::default();
+        c.add_cluster(Cluster {
+            name: "local".into(),
+            brokers: vec!["localhost:9092".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        c.use_cluster("local").unwrap();
+        c.save(&at).unwrap();
+        let back = Config::load(&at).unwrap();
+        assert_eq!(back.current_cluster, "local");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&at.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let dmode = fs::metadata(at.path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dmode, 0o700);
+        }
+    }
+
+    #[test]
+    fn cluster_management() {
+        let mut c = Config::default();
+        c.add_cluster(Cluster {
+            name: "a".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            c.add_cluster(Cluster {
+                name: "a".into(),
+                ..Default::default()
+            }),
+            Err(ConfigError::DuplicateCluster(_))
+        ));
+        assert!(c.use_cluster("b").is_err());
+        c.use_cluster("a").unwrap();
+        c.remove_cluster("a").unwrap();
+        assert!(c.current_cluster.is_empty());
+    }
+}

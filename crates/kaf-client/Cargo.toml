@@ -1,0 +1,18 @@
+[package]
+name = "kaf-client"
+description = "kaf's facade over the Kafka client engine (krafka). No krafka types leave this crate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+krafka.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

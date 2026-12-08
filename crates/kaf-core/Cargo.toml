@@ -1,0 +1,22 @@
+[package]
+name = "kaf-core"
+description = "kaf configuration, cluster profiles and operations shared by all front ends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+crc32fast.workspace = true
+dirs.workspace = true
+kaf-client.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+krafka.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

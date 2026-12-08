@@ -1,0 +1,164 @@
+//! `kaf`: Kafka CLI inspired by kubectl & docker.
+
+mod cmd;
+mod output;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use kaf_core::config::{Config, ConfigPath};
+use kaf_core::profile::{Overrides, Profile};
+
+use crate::output::{ColorChoice, Format, Out};
+
+#[derive(Parser)]
+#[command(
+    name = "kaf",
+    version,
+    about = "Kafka CLI inspired by kubectl & docker",
+    propagate_version = true
+)]
+struct Cli {
+    /// Config file [default: ~/.kaf/config]
+    #[arg(long, global = true, env = "KAF_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Use this cluster from the config for one invocation
+    #[arg(
+        short = 'c',
+        long,
+        global = true,
+        env = "KAF_CLUSTER",
+        value_name = "NAME"
+    )]
+    cluster: Option<String>,
+
+    /// Bootstrap brokers, overriding the selected cluster's
+    #[arg(
+        short = 'b',
+        long,
+        global = true,
+        env = "KAF_BROKERS",
+        value_delimiter = ',',
+        value_name = "HOST:PORT"
+    )]
+    brokers: Option<Vec<String>>,
+
+    /// Output format [default: table]
+    #[arg(short = 'o', long, global = true, value_enum)]
+    output: Option<Format>,
+
+    /// Omit the header row of tables
+    #[arg(long, global = true)]
+    no_headers: bool,
+
+    /// When to use colors
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Manage kaf configuration and clusters
+    #[command(subcommand)]
+    Config(cmd::config::ConfigCmd),
+    /// List brokers
+    Nodes,
+    /// Inspect brokers
+    #[command(subcommand)]
+    Node(cmd::cluster::NodeCmd),
+    /// List topics
+    Topics(cmd::topic::ListArgs),
+    /// Create, describe and manage topics
+    #[command(subcommand)]
+    Topic(cmd::topic::TopicCmd),
+    /// Generate shell completions
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+}
+
+/// Everything a command needs.
+pub struct Ctx {
+    pub config_path: ConfigPath,
+    pub config: Config,
+    pub overrides: Overrides,
+    pub out: Out,
+}
+
+impl Ctx {
+    pub fn profile(&self) -> anyhow::Result<Profile> {
+        Ok(Profile::select(&self.config, &self.overrides)?)
+    }
+
+    pub async fn connect(&self) -> anyhow::Result<kaf_core::client::Client> {
+        let profile = self.profile()?;
+        let spec = profile.connect_spec()?;
+        kaf_core::client::Client::connect(&spec).await.map_err(|e| {
+            anyhow::anyhow!(
+                "cannot connect to {} ({}): {e}",
+                profile.display_name(),
+                spec.bootstrap.join(",")
+            )
+        })
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                return ExitCode::SUCCESS;
+            }
+            let color = std::io::IsTerminal::is_terminal(&std::io::stderr())
+                && std::env::var_os("NO_COLOR").is_none();
+            let label = if color {
+                "\x1b[1;31merror:\x1b[0m"
+            } else {
+                "error:"
+            };
+            eprintln!("{label} {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Command::Completion { shell } = cli.command {
+        clap_complete::generate(shell, &mut Cli::command(), "kaf", &mut std::io::stdout());
+        return Ok(());
+    }
+    let config_path = ConfigPath::resolve(cli.config)?;
+    let config = Config::load(&config_path)?;
+    let mut ctx = Ctx {
+        config_path,
+        config,
+        overrides: Overrides {
+            cluster: cli.cluster,
+            brokers: cli.brokers,
+        },
+        out: Out::new(cli.output, cli.no_headers, cli.color),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        match cli.command {
+            Command::Config(c) => cmd::config::run(&mut ctx, c),
+            Command::Nodes => cmd::cluster::nodes(&ctx).await,
+            Command::Node(c) => cmd::cluster::run(&ctx, c).await,
+            Command::Topics(a) => cmd::topic::list(&ctx, a).await,
+            Command::Topic(c) => cmd::topic::run(&ctx, c).await,
+            Command::Completion { .. } => unreachable!(),
+        }
+    })
+}

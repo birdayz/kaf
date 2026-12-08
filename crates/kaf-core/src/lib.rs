@@ -1,0 +1,10 @@
+//! Shared core of kaf: configuration, cluster profiles, partitioning and
+//! operations. Front ends (CLI, TUI, app, MCP) call into this crate; nothing here
+//! prints, prompts or exits.
+
+pub mod config;
+pub mod partition;
+pub mod profile;
+pub mod secret;
+
+pub use kaf_client as client;

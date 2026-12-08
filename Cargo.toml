@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/birdayz/kaf"
+
+[workspace.dependencies]
+kaf-client = { path = "crates/kaf-client" }
+kaf-core = { path = "crates/kaf-core" }
+
+anyhow = "1"
+unicode-width = "0.2"
+bytes = "1"
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.6"
+crc32fast = "1.5"
+dirs = "7"
+futures = "0.3"
+krafka = { version = "=0.33.1", features = ["native-tls-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tempfile = "3"
+terminal_size = "0.4"
+thiserror = "2"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
