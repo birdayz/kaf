@@ -5,6 +5,7 @@
 //! re-exported from the crate root.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use krafka::admin::{
@@ -42,6 +43,9 @@ fn batch_by_partitions(topics: &[(String, i32)], max: usize) -> Vec<Vec<(String,
     }
     batches
 }
+
+/// A listing may reuse a fetch of all topics made this recently.
+const FRESH_METADATA: Duration = Duration::from_secs(1);
 
 /// How long a timestamp lookup may retry on brokers without MaxTimestamp.
 const LEGACY_TIMESTAMP_LOOKUP: Duration = Duration::from_secs(3);
@@ -244,11 +248,16 @@ impl Client {
     /// Topics with partition and replica counts, ordered by name. Uses metadata
     /// only, so it needs no DescribeConfigs permission (kaf 0.2 audit T5).
     pub async fn list_topics(&self, include_internal: bool) -> Result<Vec<TopicSummary>> {
-        let names = self
-            .admin
-            .list_topics(ListTopicsOptions::default().include_internal(include_internal))
-            .await
-            .map_err(Error::from_krafka)?;
+        let options = ListTopicsOptions::default().include_internal(include_internal);
+        // Right after connect the metadata is as current as a new fetch, and a
+        // new fetch waits 100 ms for krafka's backoff: reuse it, unless this
+        // client changed the topics since.
+        let names = if self.topics_changed.swap(false, Ordering::Relaxed) {
+            self.admin.list_topics(options).await
+        } else {
+            self.admin.list_topics_recent(options, FRESH_METADATA).await
+        }
+        .map_err(Error::from_krafka)?;
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -822,6 +831,9 @@ impl Client {
     /// Creates one topic. With `validate_only` the broker checks the request
     /// without creating anything.
     pub async fn create_topic(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
+        if !validate_only {
+            self.topics_changed.store(true, Ordering::Relaxed);
+        }
         match self.create_topic_once(spec, validate_only).await {
             // Brokers before Kafka 2.4 (KIP-464) reject -1 ("use the broker
             // default"): look the defaults up and ask for them explicitly.
@@ -905,14 +917,56 @@ impl Client {
         }
     }
 
+    /// Waits (briefly, best effort) until the brokers' metadata no longer has
+    /// `topics`. The controller commits before the brokers have applied a
+    /// change, so without this a `kaf topics` right after `kaf topic delete`
+    /// could still show the topic (kaf used to hide that race behind a 100 ms
+    /// metadata backoff; `create_topic_and_wait` covers creation).
+    async fn wait_until_gone(&self, mut topics: Vec<String>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(described) = self
+                .admin
+                .describe_topics(topics.iter(), DescribeTopicsOptions::default())
+                .await
+            {
+                topics.retain(|t| matches!(described.get(t), Some(Ok(_))));
+            }
+            if topics.is_empty() || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Like [`wait_until_gone`](Self::wait_until_gone), for a topic that
+    /// should now have `total` partitions.
+    async fn wait_for_partition_count(&self, topic: &str, total: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready = self
+                .admin
+                .describe_topics([topic], DescribeTopicsOptions::default())
+                .await
+                .is_ok_and(
+                    |m| matches!(m.get(topic), Some(Ok(t)) if t.partitions.len() as i32 >= total),
+                );
+            if ready || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Deletes topics. Returns a result per topic, in the given order.
     pub async fn delete_topics(&self, names: &[String]) -> Result<Vec<(String, Result<()>)>> {
+        self.topics_changed.store(true, Ordering::Relaxed);
         let mut res = self
             .admin
             .delete_topics(names, DeleteTopicsOptions::default())
             .await
             .map_err(Error::from_krafka)?;
-        Ok(names
+        let results: Vec<(String, Result<()>)> = names
             .iter()
             .map(|n| {
                 let r = match res.remove(n) {
@@ -921,7 +975,14 @@ impl Client {
                 };
                 (n.clone(), r)
             })
-            .collect())
+            .collect();
+        let deleted: Vec<String> = results
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n.clone())
+            .collect();
+        self.wait_until_gone(deleted).await;
+        Ok(results)
     }
 
     /// Applies incremental config changes to a topic (IncrementalAlterConfigs).
@@ -992,12 +1053,13 @@ impl Client {
                 )));
             }
         }
-        let Some(assignments) = assignments else {
-            return Ok(());
-        };
         if validate_only {
             return Ok(());
         }
+        self.wait_for_partition_count(topic, total).await;
+        let Some(assignments) = assignments else {
+            return Ok(());
+        };
         let targets: Vec<(i32, Vec<i32>)> = assignments
             .iter()
             .enumerate()

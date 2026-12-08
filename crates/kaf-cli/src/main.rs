@@ -20,6 +20,12 @@ use kaf_core::via::Route;
 
 use crate::output::{ColorChoice, Format, Out};
 
+/// musl's allocator makes every per-record allocation several times slower
+/// than glibc's; the static release binaries are musl builds.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "kaf",

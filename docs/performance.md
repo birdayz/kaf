@@ -138,3 +138,200 @@ Notes and caveats:
   simulated truncation via a fake epoch history, compaction, windows, search) are in
   `crates/kaf-core/tests/cache_live.rs`; the storage engine's randomized model tests,
   multi-process and SIGKILL tests are in `crates/kaf-cache/tests/`.
+
+## Startup, throughput and footprint
+
+RFC 0001 principle 6: startup under 20 ms, `kaf topics` on a local broker under 100 ms, one
+static binary. This page has the measurements (before and after the perf work), what changed,
+and how to reproduce them.
+
+### Summary
+
+| | before | after |
+|---|---|---|
+| `kaf --version` | 2.9 ms | 2.9 ms (static musl build: 3.7 ms) |
+| `kaf topics` (local broker, 20 topics) | **110 ms** | **6 ms** |
+| `kaf topic describe` / `kaf groups` | 9.7 / 6.7 ms | 9.6 / 6.3 ms |
+| consume 1M small records, `-o value` | 709k rec/s | 1.04M rec/s |
+| produce 100k x 10 KB records | 6.0k rec/s (60 MB/s) | 51k rec/s (510 MB/s) |
+| release binary (stripped) | 47.4 MB | 32.5 MB (static musl: 33.3 MB) |
+| peak RSS, consuming | 18 MB | 17 MB (static musl: 31 MB) |
+
+### Method
+
+- Machine: AMD Ryzen 9 3900X, Linux 7.2, **shared and busy** (load average 8 to 10 while
+  measuring; the user was gaming). Absolute numbers are therefore pessimistic and noisy; all
+  tables compare binaries measured back to back, as the median of 40 runs (startup), 5 runs
+  (consume) or 3 runs (produce).
+- Broker: Apache Kafka 4.1.1 in Docker on `localhost`, a private single-node instance with 20
+  topics (the shared development broker has 10k topics from parallel test runs, which would
+  measure the broker). One partition, `acks=all`, no compression.
+- Data: `small`: 1,000,000 JSON lines of ~97 bytes; `large`: 100,000 lines of 10 KB (base64).
+- "before": release build of `rust-rewrite` at 4b5fd0f (glibc). "after": this branch, glibc build
+  (same code as the musl one except the allocator) and the static musl build that releases ship.
+- kcat 1.7.1 is the `edenhill/kcat` Docker image on the host network, writing to /dev/null through
+  the container's stdout, so it carries Docker's pipe overhead; treat its numbers as an upper
+  bound on kcat's time.
+- Startup includes the ~1 ms it takes the harness to fork and exec.
+
+### Startup (median ms, 40 runs)
+
+| command | before | after | after, static musl |
+|---|---|---|---|
+| `kaf --version` | 2.9 | 2.9 | 3.7 |
+| `kaf --help` | 3.0 | 3.1 | 3.3 |
+| `kaf config get-clusters` (no network) | 3.5 | 3.2 | 3.7 |
+| `kaf topics` | 109.6 | 6.4 | 6.1 |
+| `kaf topic describe T` | 9.7 | 9.6 | 9.0 |
+| `kaf groups` | 6.7 | 6.3 | 5.7 |
+
+Startup was never the problem: no config parsing, secret resolution, TLS setup or runtime work
+happens before the command needs it (`strace` of `kaf --version`: ld.so, one `/proc/self/maps`
+read from Rust's stack guard setup, nothing else). Most of the 3 ms is the kernel mapping a
+32 MB position-independent binary and applying its relocations.
+
+**`kaf topics` took 110 ms because of a 100 ms sleep.** krafka's metadata writer spaces fetches
+by a 100 ms backoff. `Kafka::connect` already fetches every topic, and `AdminClient::list_topics`
+forces a second fetch, which waits out the backoff. The fix reuses connect's fetch when it is less
+than a second old (`vendor/krafka`, one additive method, see `vendor/krafka/PATCHES.md`;
+`kaf-client` uses it unless the client itself changed topics, so reads see own writes).
+
+That sleep had hidden a real race: a controller commits `CreateTopics`, `DeleteTopics` and
+`CreatePartitions` before the brokers have applied them, so `kaf topic create T && kaf topics`
+missed T in 8 to 20 % of runs once the sleep was gone (measured: 25 runs, 2 and 5 misses).
+`create_topic_and_wait` (added meanwhile for the same reason) covers creation; `delete_topics` and
+`create_partitions` now wait (up to 3 s, polling every 10 ms) until the brokers' metadata shows
+the change. 0 misses in 140 create/delete runs on two brokers; tests
+`new_client_lists_a_just_created_topic`, `new_client_does_not_list_a_just_deleted_topic` and
+`list_after_create_sees_the_new_topic`.
+
+### Throughput
+
+Consume, to /dev/null, wall time, median of 5. Records/s and MB/s from the data set sizes
+(1M records = 96.8 MB; 100k records = 1000 MB).
+
+| data | format | before | after | after, static musl | kcat |
+|---|---|---|---|---|---|
+| small | `-o value` | 1.41 s, 709k/s, 69 MB/s | 0.96 s, 1.04M/s, 101 MB/s | 1.15 s, 870k/s, 84 MB/s | 7.5 s, 133k/s, 13 MB/s |
+| small | `-o jsonl` | 2.07 s, 483k/s, 47 MB/s | 1.61 s, 621k/s, 60 MB/s | 1.88 s, 532k/s, 51 MB/s | |
+| small | `-o raw` | 0.44 s, 2.27M/s, 220 MB/s | 0.41 s, 2.44M/s, 236 MB/s | 0.44 s | |
+| large | `-o value` | 1.91 s, 52k/s, 524 MB/s | 1.77 s, 56k/s, 565 MB/s | 1.92 s, 52k/s, 521 MB/s | 8.6 s, 11.6k/s, 116 MB/s |
+| large | `-o jsonl` | 2.49 s, 40k/s, 402 MB/s | 2.47 s, 40k/s, 405 MB/s | 2.54 s, 39k/s, 394 MB/s | |
+| large | `-o raw` | 1.78 s, 56k/s, 562 MB/s | 1.79 s | 1.72 s | |
+
+With large records kaf waits for the broker and Docker's loopback (CPU time is ~1 s of the ~1.8 s);
+the small-record numbers are CPU bound. Without `-o raw` kaf parses JSON values (validation, compact
+form) and, for `jsonl`, builds the record object; `-o raw` shows the transport ceiling.
+
+Produce (stdin to the broker, `acks=all` with idempotence, 1 partition), wall time, median of 3
+(kcat: 4 runs; its large-record time varied between 5.6 and 12.7 s with the machine's load):
+
+| data | before | after | after, static musl | kcat |
+|---|---|---|---|---|
+| small (1M records) | 2.86 s, 350k/s, 34 MB/s | 1.67 s, 600k/s, 58 MB/s | 1.96 s, 510k/s, 49 MB/s | 2.35 s, 425k/s, 41 MB/s |
+| large (100k records) | 16.5 s, 6.0k/s, 60 MB/s | 1.96 s, 51k/s, 510 MB/s | 2.13 s, 47k/s, 470 MB/s | 9.4 s, 10.6k/s, 106 MB/s |
+
+What changed:
+
+- **Producer batch size 16 KiB to 512 KiB.** 16 KiB is Java's default and fits 150-byte records,
+  but a 10 KB record then is a batch and a request of its own (one `Produce` round trip per
+  1.6 records). 512 KiB stays under the brokers' default `message.max.bytes` of ~1 MiB.
+- **JSON detection of record values** (`record::json::parse_compact`, run on every key and value
+  by `-o value` and `-o jsonl`). It validated, minified character by character and validated the
+  result again. Now it validates once, scans bytes for whitespace outside strings, and copies the
+  validated text when there is none (the usual case for machine-written JSON). 617 ns to 293 ns
+  for a 100-byte record; decoding a record 1.06 us to 0.62 us (`cargo bench -p kaf-core`).
+- The decode hook no longer allocates two boxed futures per key and value when no decoder needs
+  the network (`ValueDecoder::needs_prepare`).
+- **Static musl builds use mimalloc.** The release binaries are static musl builds, and musl's
+  allocator doubles consume CPU time (`-o jsonl` of the small set: 3.2 s CPU with musl's malloc,
+  1.9 s with mimalloc, 1.6 s with glibc). `mimalloc` is a dependency of `kaf` for
+  `target_env = "musl"` only; it compiles with the same `musl-gcc` that ring needs. Its cost
+  is memory, see below.
+
+Already fine and left alone: output is written through a `BufWriter` (flushed per fetched
+batch), records are not re-serialized for `-o value|raw`, and the consume pipeline streams
+(peak RSS does not grow with the topic size).
+
+### Memory (peak RSS, MB)
+
+| | before | after | after, static musl |
+|---|---|---|---|
+| `kaf --version` | 11.0 | 11.4 | 14.9 |
+| `kaf topics` | 14.6 | 14.1 | 21.2 |
+| consume 1M small, `-o value` | 18.3 | 17.4 | 30.7 |
+| consume 100k large, `-o value` | 17.4 | 16.4 | 22.6 |
+| produce 1M small | 20.3 | 17.4 | 51.0 |
+| produce 100k large | 63.0 | 61.4 | 87.2 |
+
+The producer buffers up to 32 MiB (krafka's `buffer_memory`). mimalloc keeps freed pages around
+per thread: about +10 to +30 MB for twice the speed on musl. If that matters more than speed
+for a deployment, drop the `global_allocator` in `crates/kaf-cli/src/main.rs`.
+
+### Binary size
+
+Stripped x86_64 Linux binary with all features (`aws`, `keyring`, `mcp`, `tui`):
+
+| step | size |
+|---|---|
+| before (glibc, `opt-level=3`, thin LTO) | 47.4 MB |
+| no aws-lc-rs (see below) | 44.4 MB |
+| `panic = "abort"` (no unwind tables, landing pads) | 38.1 MB |
+| dependencies at `opt-level = "s"`, whole workspace at 3 (tried) | 29.8 MB, but 8 % slower `-o value`, 40 % slower `-o jsonl` |
+| **dependencies at `"s"`, the record path at 3 (shipped)** | **32.5 MB**, no measurable slowdown |
+| static musl build (same profile, `strip` run by hand) | 33.3 MB |
+
+Where the bytes are (symbol sizes of an unstripped build, attributed to the first path segment;
+LTO inlining blurs the lines, `kaf-*` includes what was inlined into it): `core`/`alloc`/`std`/`hashbrown`
+generics 5.1 MB, kaf crates 3.8, krafka 3.3 (generated protocol structs), codecs (Avro, protobuf,
+JSON Schema, MiniJinja, YAML) 2.2, AWS SDK 1.4, HTTP stack (hyper, h2, reqwest, tower) 1.2,
+serde 0.9, tokio and futures 0.9, D-Bus keyring (zbus) 0.8, TLS (rustls, ring) 0.6, MCP 0.6,
+kube + k8s-openapi 0.5, clap 0.2. `.text` is 29.8 MB of the 32.5 MB; `.rodata` 2.4 MB. gpui is
+not part of kaf.
+
+- **ring and aws-lc-rs.** Everything in kaf uses rustls on ring, except that krafka's `aws-msk`
+  feature turns on aws-config's `default-https-client`, which is rustls on **aws-lc-rs** (1.6 MB
+  of C and assembly, a second crypto stack next to ring). kaf only uses the SDK's
+  credential chain, so `kaf-client`'s `aws` feature no longer enables `krafka/aws-msk` and gives
+  the SDK an HTTP client on ring (`aws-smithy-http-client` with `rustls-ring`). `cargo tree -i
+  aws-lc-rs` is now empty. Unverified: an actual SSO or STS call over the new client (the SDK
+  config builds in a unit test; there is no AWS account here).
+- **panic = "abort".** The TUI's panic hook (which restores the terminal) still runs before the
+  abort. The MCP server loses its (already unreported) per-task panic isolation: a panicking tool
+  call now ends the server, which the client sees as a disconnect, instead of an unanswered
+  request. Tests use the unwinding `test` profile.
+- Left alone: duplicate versions of small crates (`cargo tree -d`: rand x3, base64 x2, sha2 x2, ...,
+  about 0.3 MB in total), reqwest (the Schema Registry client), kube (Kubernetes discovery and
+  tunnels), zbus (the keyring). Each is behind a cargo feature or used by a core feature; making
+  `kube` and the registry client lazy would need feature flags per subsystem, which is a product
+  decision more than a perf one. A `--no-default-features` build (no aws, keyring, mcp, tui) is the
+  small variant.
+- `strip = true` does **not** strip symbols from the musl build with this toolchain (rustc 1.99
+  links with lld and only passes `--strip-debug`): cargo's output is 45.7 MB and `strip` makes it
+  33.3 MB. Release packaging should run `strip` (or `-C link-arg=-s`) for the musl targets.
+
+### Reproducing
+
+```sh
+cargo build --release -p kaf                               # glibc
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl -p kaf
+
+# start a broker (docker compose up -d kafka), then, at low priority:
+KAF=target/release/kaf
+nice -n 19 ionice -c3 scripts/bench.py startup    --kaf $KAF --topic some-topic
+nice -n 19 ionice -c3 scripts/bench.py throughput --kaf $KAF            # --small/--large/--no-kcat
+nice -n 19 ionice -c3 scripts/bench.py memory     --kaf $KAF --topic some-topic
+scripts/bench.py size --kaf $KAF
+
+cargo bench -p kaf-core                                    # criterion: record hot paths
+cargo build --profile release-sym -p kaf                   # release with symbols, for perf(1) and nm
+```
+
+`just bench startup|throughput|memory|size` runs the same scripts at low priority.
+`scripts/bench.py throughput` needs the `edenhill/kcat:1.7.1` image for the kcat rows (`--no-kcat`
+skips them) and creates and deletes topics prefixed `perf-bench-`. Point `--brokers` (or `KAF_BROKERS`)
+at a quiet private broker; on a shared one the topic count and other clients dominate `kaf topics`.
+
+Profiling a run: `perf record -F 1999 target/release-sym/kaf consume T --offset oldest -o value`;
+for the small set, JSON validation (serde_json) is the top item, then krafka's record batch
+decoding, then allocation.

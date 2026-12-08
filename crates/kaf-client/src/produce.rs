@@ -43,6 +43,9 @@ pub trait RecordPartitioner: Send + Sync {
     fn partition(&self, key: Option<&[u8]>, partitions: i32) -> i32;
 }
 
+/// Producer batch size in bytes.
+const BATCH_SIZE: usize = 512 * 1024;
+
 /// Producer settings. Defaults: idempotent, `acks=all`, no compression, the
 /// engine's Java-compatible partitioner (murmur2 for keys, KIP-794 sticky for
 /// keyless records).
@@ -149,6 +152,10 @@ impl Client {
                 Acks::All => KAcks::All,
             })
             .idempotent(opts.acks == Acks::All)
+            // Pipes feed large volumes: with the Java default of 16 KiB a 10 KB
+            // record is a batch (and a request) of its own. 512 KiB stays below
+            // the brokers' default message.max.bytes of ~1 MiB.
+            .batch_size(BATCH_SIZE)
             .compression(match opts.compression {
                 Compression::None => krafka::Compression::None,
                 Compression::Gzip => krafka::Compression::Gzip,

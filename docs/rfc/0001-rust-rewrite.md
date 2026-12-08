@@ -64,6 +64,7 @@ These are requirements, not aspirations. Reviews should reject changes that viol
    command supports `-o table|json|yaml` (plus `json-each-row` for records).
 6. **Fast.** Startup under 20 ms; `kaf topics` on a local broker under 100 ms.
    Single static binary, no runtime dependencies, no JVM, no C toolchain to build.
+   Measurements, the release profile and how to reproduce them: [performance](../performance.md).
 7. **Safe by default.** Destructive operations confirm on a TTY, support
    `--dry-run` where meaningful, and never print secrets.
 8. **Slick.** The TUI and the native app are best in class in look, feel and speed

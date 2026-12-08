@@ -408,3 +408,104 @@ async fn create_and_wait_lists_the_topic_immediately() {
             .any(|t| t.name == ghost.name)
     );
 }
+
+/// A topic created through this client is listed right away, although
+/// `connect` fetched the cluster metadata a moment ago: `list_topics` reuses
+/// that fetch only while it is current (perf: avoids the 100 ms metadata
+/// backoff of krafka), never across our own writes.
+#[tokio::test]
+async fn list_after_create_sees_the_new_topic() {
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let name = guard.topic(unique("list-fresh"));
+    c.create_topic_and_wait(
+        &NewTopicSpec {
+            name: name.clone(),
+            partitions: 1,
+            replication_factor: 1,
+            configs: Vec::new(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let listed = c.list_topics(false).await.unwrap();
+    assert!(listed.iter().any(|t| t.name == name), "{name} not listed");
+}
+
+/// `kaf topic create` followed by `kaf topics` is two processes: a new client
+/// connecting right after `create_topic_and_wait` must list the topic.
+#[tokio::test]
+async fn new_client_lists_a_just_created_topic() {
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let brokers = std::env::var("KAF_TEST_BROKERS").unwrap_or_default();
+    for i in 0..5 {
+        let name = guard.topic(unique(&format!("visible{i}")));
+        c.create_topic_and_wait(
+            &NewTopicSpec {
+                name: name.clone(),
+                partitions: 1,
+                replication_factor: 1,
+                configs: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let spec = ConnectSpec {
+            bootstrap: brokers.split(',').map(str::to_string).collect(),
+            client_id: "kaf-test".into(),
+            security_protocol: SecurityProtocol::Plaintext,
+            tls: None,
+            sasl: None,
+            timeout: Duration::from_secs(30),
+            proxy: None,
+        };
+        let fresh = Client::connect(&spec).await.unwrap();
+        let listed = fresh.list_topics(false).await.unwrap();
+        assert!(listed.iter().any(|t| t.name == name), "{name} missing");
+    }
+}
+
+/// `delete_topics` returns once the brokers' metadata no longer lists the
+/// topics, so a new client connecting right after does not see them.
+#[tokio::test]
+async fn new_client_does_not_list_a_just_deleted_topic() {
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let brokers = std::env::var("KAF_TEST_BROKERS").unwrap_or_default();
+    for i in 0..5 {
+        let name = guard.topic(unique(&format!("gone{i}")));
+        c.create_topic_and_wait(
+            &NewTopicSpec {
+                name: name.clone(),
+                partitions: 1,
+                replication_factor: 1,
+                configs: Vec::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        c.delete_topics(std::slice::from_ref(&name)).await.unwrap();
+        let spec = ConnectSpec {
+            bootstrap: brokers.split(',').map(str::to_string).collect(),
+            client_id: "kaf-test".into(),
+            security_protocol: SecurityProtocol::Plaintext,
+            tls: None,
+            sasl: None,
+            timeout: Duration::from_secs(30),
+            proxy: None,
+        };
+        let fresh = Client::connect(&spec).await.unwrap();
+        let listed = fresh.list_topics(false).await.unwrap();
+        assert!(
+            !listed.iter().any(|t| t.name == name),
+            "{name} still listed"
+        );
+    }
+}

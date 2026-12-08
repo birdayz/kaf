@@ -57,6 +57,9 @@ pub struct Client {
     pub(crate) kafka: krafka::Kafka,
     pub(crate) admin: AdminClient,
     pub(crate) spec: ConnectSpec,
+    /// Set when this client created or deleted topics, so the next listing
+    /// fetches the cluster metadata again instead of reusing connect's.
+    pub(crate) topics_changed: std::sync::atomic::AtomicBool,
 }
 
 impl Client {
@@ -80,6 +83,7 @@ impl Client {
             kafka,
             admin,
             spec: spec.clone(),
+            topics_changed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

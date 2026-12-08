@@ -39,9 +39,14 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 kaf-testkit.workspace = true
 krafka.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "records"
+harness = false
 
 [lints]
 workspace = true

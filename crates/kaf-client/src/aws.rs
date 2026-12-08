@@ -19,7 +19,13 @@ const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(300);
 /// kaf 0.2, temporary credentials (SSO, assumed roles, IMDS) are refreshed, so
 /// long sessions survive token expiry (audit S4).
 pub(crate) async fn msk_iam_auth(a: &AwsIamSpec) -> Result<AuthConfig> {
-    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+    // The SDK's default HTTPS client is rustls on aws-lc-rs; kaf uses ring everywhere.
+    let http = aws_smithy_http_client::Builder::new()
+        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
+            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+        ))
+        .build_https();
+    let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(http);
     if let Some(p) = &a.profile {
         loader = loader.profile_name(p);
     }
@@ -94,5 +100,21 @@ impl CachedCredentials {
             out = out.with_session_token(t);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SDK config loads with the ring-based HTTP client (no aws-lc-rs in
+    /// the binary) and an explicit region needs no network.
+    #[tokio::test]
+    async fn msk_iam_auth_builds_with_explicit_region() {
+        let spec = AwsIamSpec {
+            profile: None,
+            region: Some("eu-central-1".into()),
+        };
+        assert!(msk_iam_auth(&spec).await.is_ok());
     }
 }

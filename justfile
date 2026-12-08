@@ -30,5 +30,13 @@ assets:
 docker:
     docker build -t kaf:dev .
 
+# End-to-end benchmarks against a local broker (see docs/performance.md)
+bench what="startup" *args:
+    nice -n 19 ionice -c3 scripts/bench.py {{what}} {{args}}
+
+# Micro benchmarks of the record hot paths
+bench-micro:
+    cargo bench -p kaf-core
+
 install:
     cargo install --path crates/kaf-cli --locked

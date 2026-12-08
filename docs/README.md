@@ -28,7 +28,8 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Draft |
 
 Guides: [migrating from kaf 0.2](migrating-from-0.2.md),
-[kubectl plugin and Krew packaging](krew.md), [releasing](releasing.md).
+[kubectl plugin and Krew packaging](krew.md), [releasing](releasing.md),
+[performance and footprint](performance.md) (numbers, release profile, benchmarks).
 
 Migration: [kaf 0.2 → kaf 2 compatibility](compat-0.2.md) — every 0.2 command, alias and flag
 with its status, generated and verified by `crates/kaf-cli/tests/compat_0_2.rs`.

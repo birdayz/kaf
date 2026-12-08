@@ -73,6 +73,12 @@ pub trait ValueDecoder: Send + Sync {
         is_key: bool,
     ) -> Option<Decoded>;
 
+    /// Whether [`prepare`](Self::prepare) does anything. Hot paths skip the
+    /// boxed future per key and value when it does not.
+    fn needs_prepare(&self) -> bool {
+        true
+    }
+
     /// Called (and awaited) before [`decode`](Self::decode) for every key and
     /// value, so decoders that need network lookups (Schema Registry) can
     /// fetch and cache what `decode` will need. Default: nothing.
@@ -92,6 +98,10 @@ pub trait ValueDecoder: Send + Sync {
 pub struct JsonDecoder;
 
 impl ValueDecoder for JsonDecoder {
+    fn needs_prepare(&self) -> bool {
+        false
+    }
+
     fn decode(&self, _: &str, _: &[Header], bytes: &[u8], _: bool) -> Option<Decoded> {
         json::parse_compact(bytes).map(|json| Decoded { json, schema: None })
     }
@@ -107,6 +117,10 @@ impl Default for DecoderChain {
 }
 
 impl ValueDecoder for DecoderChain {
+    fn needs_prepare(&self) -> bool {
+        self.0.iter().any(|d| d.needs_prepare())
+    }
+
     fn decode(
         &self,
         topic: &str,
@@ -150,6 +164,19 @@ mod tests {
         );
         assert!(d.decode("t", &[], b"hello", false).is_none());
         assert!(d.decode("t", &[], b"", false).is_none());
+    }
+
+    #[test]
+    fn json_chain_needs_no_prepare() {
+        assert!(!DecoderChain::default().needs_prepare());
+        struct Network;
+        impl ValueDecoder for Network {
+            fn decode(&self, _: &str, _: &[Header], _: &[u8], _: bool) -> Option<Decoded> {
+                None
+            }
+        }
+        // Decoders that fetch schemas keep their prepare step by default.
+        assert!(DecoderChain(vec![Box::new(JsonDecoder), Box::new(Network)]).needs_prepare());
     }
 
     #[test]
