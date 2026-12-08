@@ -6,6 +6,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kaf_codec::registry::RegistryConfig;
 use kaf_core::client::{Client, ConnectSpec, Error as ClientError, SecurityProtocol};
 use kaf_core::profile::Profile;
 use kaf_core::via::{self, Via};
@@ -13,6 +14,8 @@ use kafka_protocol::messages::{ApiVersionsRequest, MetadataRequest};
 use kafka_protocol::protocol::StrBytes;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
+
+mod registry;
 
 use crate::hints::{self, ApiFailure, ListenerFailure, TcpFailure, TlsFailure};
 use crate::report::{
@@ -81,6 +84,8 @@ fn settings(profile: &Profile, spec: Option<&ConnectSpec>) -> Settings {
 
 struct Ctx {
     spec: ConnectSpec,
+    /// Schema Registry settings (`None`: no registry configured; `Err`: invalid).
+    registry: Option<Result<RegistryConfig, String>>,
     tls: Option<Arc<TlsSetup>>,
     provider: Option<Provider>,
     targets: Vec<Target>,
@@ -127,6 +132,10 @@ impl Runner<'_> {
         if let Ok(Some(via)) = profile.via() {
             return self.run_tunneled(&mut ctx, &via).await;
         }
+        if !self.opts.kafka {
+            self.registry(&ctx, None).await;
+            return;
+        }
         let mut first: Option<Session> = None;
         for target in &ctx.targets {
             if let Some(s) = self.bootstrap(&ctx, target).await
@@ -152,6 +161,7 @@ impl Runner<'_> {
         if self.opts.probes {
             self.probes(&ctx, &client).await;
         }
+        self.registry(&ctx, None).await;
     }
 
     fn config(&mut self, profile: &Profile, spec: Option<&ConnectSpec>) -> Option<Ctx> {
@@ -243,8 +253,13 @@ impl Runner<'_> {
         let mut step = p.with_status(status, parts.join(" · ")).maybe_hint(hint);
         step.details = details;
         self.record(step);
+        let registry = profile
+            .schema_registry_config()
+            .map_err(|e| e.to_string())
+            .transpose();
         Some(Ctx {
             spec,
+            registry,
             tls,
             provider,
             targets,
@@ -736,6 +751,10 @@ impl Runner<'_> {
             return;
         }
         ctx.spec.proxy = route.proxy();
+        if !self.opts.kafka {
+            self.registry(ctx, route.proxy()).await;
+            return;
+        }
         let Some(client) = self.client(ctx).await else {
             return;
         };
@@ -743,6 +762,7 @@ impl Runner<'_> {
         if self.opts.probes {
             self.probes(ctx, &client).await;
         }
+        self.registry(ctx, route.proxy()).await;
         drop(route);
     }
 

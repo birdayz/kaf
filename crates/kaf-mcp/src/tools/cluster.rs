@@ -7,7 +7,7 @@ use kaf_doctor::Status as DoctorStatus;
 
 use super::{Ctx, Output};
 use crate::access::Tier;
-use crate::error::{ErrorKind, ToolError};
+use crate::error::ToolError;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -260,19 +260,9 @@ pub async fn diagnose(ctx: &Ctx, args: DiagnoseArgs) -> Result<DiagnoseOutput, T
     let options = kaf_doctor::Options {
         timeout: STEP_TIMEOUT,
         probes: true,
+        ..kaf_doctor::Options::default()
     };
-    // The doctor's future is not Send (raw protocol I/O behind trait objects),
-    // so it runs on its own single-threaded runtime.
-    let profile = c.profile.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map(|rt| rt.block_on(kaf_doctor::diagnose(&profile, &options, &mut ())))
-    })
-    .await
-    .map_err(|e| ToolError::new(ErrorKind::Internal, format!("diagnose crashed: {e}")))?
-    .map_err(|e| ToolError::new(ErrorKind::Internal, format!("cannot start diagnose: {e}")))?;
+    let report = kaf_doctor::diagnose(&c.profile, &options, &mut ()).await;
     Ok(DiagnoseOutput {
         cluster: c.name.clone(),
         status: report.status.into(),

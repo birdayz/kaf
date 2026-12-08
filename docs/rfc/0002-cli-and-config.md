@@ -361,6 +361,16 @@ Amended 2026-12 (implementation):
 - When SASL is not configured and the Metadata request is dropped, doctor probes the
   listener with SaslHandshake to say "this listener requires SASL (mechanisms...)".
 - Permission probes only warn; they never fail the run.
+- Schema Registry (added 2026-12): when the cluster has a `schema-registry-url`, doctor
+  appends **Registry net** (DNS → TCP → TLS to the registry, with the certificate chain
+  for https) and **Registry** (through `kaf-codec`'s client: global mode, subject count,
+  contexts, whether the GUID endpoint exists, schema types, and the configured context).
+  Registry failures fail the run; an unknown configured context only warns. With a
+  `via` tunnel the raw registry checks are skipped and the API check goes through the
+  tunnel's SOCKS5 proxy (`RegistryConfig::proxy`). `--no-registry` skips these steps,
+  `--registry-only` runs only them.
+- `diagnose` is `Send` (`Observer: Send + Sync`), so it can be spawned on a multi-threaded
+  runtime (the MCP server does).
 - Flags: `--no-probes`, `--step-timeout DURATION` (per network step, default 10s;
   not `--timeout`, which is reserved for the global flag). Exit code 1 when a check
   fails. Live spinner view on a terminal, one table row per step in pipes

@@ -70,6 +70,24 @@ pub struct RegistryTls {
     pub insecure: bool,
 }
 
+/// A SOCKS5 proxy (e.g. kaf's tunnel, RFC 0007) the registry is reached
+/// through. Host names are resolved by the proxy.
+#[derive(Clone)]
+pub struct RegistryProxy {
+    /// `host:port`.
+    pub address: String,
+    pub credentials: Option<(String, String)>,
+}
+
+impl fmt::Debug for RegistryProxy {
+    // Never print secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryProxy")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Everything needed to talk to a registry.
 #[derive(Clone, Debug)]
 pub struct RegistryConfig {
@@ -81,6 +99,8 @@ pub struct RegistryConfig {
     pub retries: u32,
     /// Context used for schema ID lookups first (then the default context).
     pub context: String,
+    /// Reach the registry through this SOCKS5 proxy.
+    pub proxy: Option<RegistryProxy>,
 }
 
 impl RegistryConfig {
@@ -97,6 +117,7 @@ impl RegistryConfig {
             timeout: DEFAULT_TIMEOUT,
             retries: DEFAULT_RETRIES,
             context: DEFAULT_CONTEXT.to_string(),
+            proxy: None,
         }
     }
 }
@@ -269,6 +290,17 @@ impl RegistryClient {
         }
         if config.tls.insecure {
             builder = builder.danger_accept_invalid_certs(true);
+        }
+        if let Some(p) = &config.proxy {
+            // SOCKS5 credentials travel in the URL's userinfo.
+            let userinfo = p
+                .credentials
+                .as_ref()
+                .map(|(u, pw)| format!("{}:{}@", percent_encode(u), percent_encode(pw)))
+                .unwrap_or_default();
+            let proxy = reqwest::Proxy::all(format!("socks5h://{userinfo}{}", p.address))
+                .map_err(|e| RegistryError::Config(format!("invalid proxy {}: {e}", p.address)))?;
+            builder = builder.proxy(proxy);
         }
         let http = builder
             .build()
@@ -932,6 +964,19 @@ fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
         cur = c.source();
     }
     s
+}
+
+/// Percent-encodes everything but unreserved characters (RFC 3986).
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

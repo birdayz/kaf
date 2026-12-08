@@ -23,7 +23,7 @@ use std::time::Duration;
 
 pub use report::{
     ApiRange, BrokerAddr, BrokerApis, CertInfo, Check, FeatureLevel, Flavor, ListenerCheck,
-    MetadataInfo, Report, Settings, Status, Step, StepData, TlsInfo, TlsSettings,
+    MetadataInfo, RegistryInfo, Report, Settings, Status, Step, StepData, TlsInfo, TlsSettings,
 };
 pub use run::diagnose;
 
@@ -34,6 +34,10 @@ pub struct Options {
     pub timeout: Duration,
     /// Run the permission probes (describe topics, list groups).
     pub probes: bool,
+    /// Check the Schema Registry when the cluster has one configured.
+    pub registry: bool,
+    /// Run the Kafka checks. Off (with `registry`) checks only the registry.
+    pub kafka: bool,
 }
 
 impl Default for Options {
@@ -41,12 +45,16 @@ impl Default for Options {
         Self {
             timeout: Duration::from_secs(10),
             probes: true,
+            registry: true,
+            kafka: true,
         }
     }
 }
 
 /// Receives progress while doctor runs, e.g. to render steps live.
-pub trait Observer {
+///
+/// `Send + Sync` so that [`diagnose`] can run on a multi-threaded runtime.
+pub trait Observer: Send + Sync {
     /// A step started.
     fn started(&mut self, _check: Check, _target: Option<&str>) {}
     /// A step finished.

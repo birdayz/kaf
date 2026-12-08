@@ -35,6 +35,8 @@ pub enum Check {
     Client,
     DescribeTopics,
     ListGroups,
+    RegistryNet,
+    Registry,
 }
 
 impl Check {
@@ -54,6 +56,8 @@ impl Check {
             Self::Client => "kaf client",
             Self::DescribeTopics => "Topics",
             Self::ListGroups => "Groups",
+            Self::RegistryNet => "Registry net",
+            Self::Registry => "Registry",
         }
     }
 
@@ -73,6 +77,8 @@ impl Check {
             Self::Client => "client",
             Self::DescribeTopics => "describe_topics",
             Self::ListGroups => "list_groups",
+            Self::RegistryNet => "registry_net",
+            Self::Registry => "registry",
         }
     }
 }
@@ -179,6 +185,31 @@ pub enum StepData {
     Metadata(MetadataInfo),
     Listeners { brokers: Vec<ListenerCheck> },
     Count { count: usize },
+    Registry(RegistryInfo),
+}
+
+/// What the Schema Registry told us.
+#[derive(Clone, Debug, Serialize)]
+pub struct RegistryInfo {
+    /// Base URL without credentials.
+    pub url: String,
+    /// Global mode (READWRITE, READONLY, IMPORT), if the registry has the endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Subjects visible to the configured credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjects: Option<usize>,
+    /// Contexts; `None` when the registry has no contexts endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contexts: Option<Vec<String>>,
+    /// Context kaf uses for schema ID lookups.
+    pub context: String,
+    /// Whether `GET /schemas/guids/{guid}` exists (GUID schema IDs, RFC 0005).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guid_support: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub schema_types: Vec<String>,
+    pub auth: String,
 }
 
 #[derive(Clone, Debug, Serialize)]

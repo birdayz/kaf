@@ -2630,7 +2630,9 @@ dependencies = [
  "bytes",
  "getrandom 0.3.4",
  "hmac 0.13.0",
+ "kaf-codec",
  "kaf-core",
+ "kaf-tunnel",
  "kafka-protocol",
  "pbkdf2",
  "rustls",
@@ -2642,6 +2644,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "uuid",
  "x509-parser",
 ]
 
