@@ -1,4 +1,5 @@
 pub mod cluster;
+pub mod codec_args;
 pub mod config;
 pub mod consume;
 pub mod doctor;

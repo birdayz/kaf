@@ -2235,6 +2235,7 @@ dependencies = [
  "keyring",
  "krafka",
  "minijinja",
+ "prost-reflect",
  "regex",
  "serde",
  "serde_json",

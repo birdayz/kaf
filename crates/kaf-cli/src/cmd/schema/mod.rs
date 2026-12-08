@@ -696,7 +696,7 @@ async fn load_schema(sr: &Sr<'_>, a: &SchemaFileArgs) -> anyhow::Result<NewSchem
     }
 }
 
-fn infer_type(path: &Path, text: &str) -> anyhow::Result<SchemaType> {
+pub(crate) fn infer_type(path: &Path, text: &str) -> anyhow::Result<SchemaType> {
     match path
         .extension()
         .and_then(|e| e.to_str())

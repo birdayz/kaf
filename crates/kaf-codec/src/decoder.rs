@@ -239,6 +239,48 @@ impl Decoder {
         K: AsRef<str>,
         V: AsRef<[u8]>,
     {
+        self.prepare(headers, bytes, is_key).await;
+        self.decode_prepared(topic, headers, bytes, is_key)
+    }
+
+    /// Fetches and compiles (and caches) what [`decode_prepared`] needs for this
+    /// key/value: the schema of its registry frame and its subject. Failures are
+    /// cached too and reported by `decode_prepared`.
+    ///
+    /// [`decode_prepared`]: Self::decode_prepared
+    pub async fn prepare<K, V>(&self, headers: &[(K, Option<V>)], bytes: &[u8], is_key: bool)
+    where
+        K: AsRef<str>,
+        V: AsRef<[u8]>,
+    {
+        let mode = if is_key {
+            self.opts.key
+        } else {
+            self.opts.value
+        };
+        if matches!(mode, DecodeAs::Raw | DecodeAs::Msgpack) || self.registry.is_none() {
+            return;
+        }
+        if let Prefix::Registry(frame) = wire::find_frame(headers, bytes, is_key)
+            && let Ok(entry) = self.entry(frame.id).await
+        {
+            self.load_subjects(&entry).await;
+        }
+    }
+
+    /// Decodes with what [`prepare`](Self::prepare) cached, without I/O. A frame
+    /// whose schema was not prepared counts as a failed lookup.
+    pub fn decode_prepared<K, V>(
+        &self,
+        topic: &str,
+        headers: &[(K, Option<V>)],
+        bytes: &[u8],
+        is_key: bool,
+    ) -> Result<Option<Decoded>, CodecError>
+    where
+        K: AsRef<str>,
+        V: AsRef<[u8]>,
+    {
         let mode = if is_key {
             self.opts.key
         } else {
@@ -269,7 +311,7 @@ impl Decoder {
         match wire::find_frame(headers, bytes, is_key) {
             Prefix::Registry(frame) => {
                 match &self.registry {
-                    Some(_) => match self.entry(frame.id).await {
+                    Some(_) => match self.cached_entry(frame.id) {
                         Ok(entry) => {
                             if let Some(want) = mode.expected()
                                 && want != entry.compiled.schema_type()
@@ -283,9 +325,13 @@ impl Decoder {
                             }
                             match self.decode_with(&entry, frame.payload) {
                                 Ok((value, message_type)) => {
-                                    let schema = self
-                                        .schema_ref(&entry, &frame, topic, is_key, message_type)
-                                        .await;
+                                    let schema = self.schema_ref(
+                                        &entry,
+                                        &frame,
+                                        topic,
+                                        is_key,
+                                        message_type,
+                                    );
                                     return Ok(Some(Decoded {
                                         value,
                                         schema: Some(schema),
@@ -416,11 +462,17 @@ impl Decoder {
         Ok(None)
     }
 
+    fn cached_entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
+        lock(&self.entries)
+            .get(&schema_key(id))
+            .cloned()
+            .unwrap_or_else(
+                || Err("schema was not loaded (Decoder::prepare was not called)".into()),
+            )
+    }
+
     async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
-        let key = match id {
-            SchemaId::Id(i) => SchemaKey::Id(i),
-            SchemaId::Guid(g) => SchemaKey::Guid(g),
-        };
+        let key = schema_key(id);
         if let Some(hit) = lock(&self.entries).get(&key) {
             return hit.clone();
         }
@@ -477,7 +529,19 @@ impl Decoder {
         }
     }
 
-    async fn schema_ref(
+    async fn load_subjects(&self, entry: &Entry) {
+        if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
+        {
+            let key = (entry.context.clone(), id);
+            if lock(&self.subjects).contains_key(&key) {
+                return;
+            }
+            let fetched = reg.subjects_for_id(&entry.context, id).await.ok();
+            lock(&self.subjects).insert(key, fetched);
+        }
+    }
+
+    fn schema_ref(
         &self,
         entry: &Entry,
         frame: &Frame<'_>,
@@ -495,32 +559,31 @@ impl Decoder {
             source: frame.source.into(),
             message_type,
         };
-        if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
-        {
-            let key = (entry.context.clone(), id);
-            let cached = lock(&self.subjects).get(&key).cloned();
-            let refs = match cached {
-                Some(r) => r,
-                None => {
-                    let fetched = reg.subjects_for_id(&entry.context, id).await.ok();
-                    lock(&self.subjects).insert(key, fetched.clone());
-                    fetched
-                }
-            };
-            if let Some(refs) = refs {
-                let want = format!("{topic}-{}", if is_key { "key" } else { "value" });
-                let pick = refs
-                    .iter()
-                    .filter(|v| Subject::parse(&v.subject, None).name == want)
-                    .max_by_key(|v| v.version)
-                    .or_else(|| refs.first());
-                if let Some(p) = pick {
-                    r.subject = Some(p.subject.clone());
-                    r.version = Some(p.version);
-                }
+        let refs = entry.id.and_then(|id| {
+            lock(&self.subjects)
+                .get(&(entry.context.clone(), id))
+                .cloned()
+                .flatten()
+        });
+        if let Some(refs) = refs {
+            let want = format!("{topic}-{}", if is_key { "key" } else { "value" });
+            let pick = refs
+                .iter()
+                .filter(|v| Subject::parse(&v.subject, None).name == want)
+                .max_by_key(|v| v.version)
+                .or_else(|| refs.first());
+            if let Some(p) = pick {
+                r.subject = Some(p.subject.clone());
+                r.version = Some(p.version);
             }
         }
         r
+    }
+
+    /// Records a problem to report once (e.g. errors of explicit formats when the
+    /// caller can only fall back to raw rendering).
+    pub fn report(&self, message: String) {
+        self.warn_once(message.clone(), message);
     }
 
     fn warn_once(&self, key: String, message: String) {
@@ -528,6 +591,13 @@ impl Decoder {
             tracing::warn!("{message}");
             lock(&self.warnings).push(message);
         }
+    }
+}
+
+fn schema_key(id: SchemaId) -> SchemaKey {
+    match id {
+        SchemaId::Id(i) => SchemaKey::Id(i),
+        SchemaId::Guid(g) => SchemaKey::Guid(g),
     }
 }
 

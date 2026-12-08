@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Write};
 
 use clap::Args;
 use kaf_core::client::{ConsumeOptions, GroupConsumeOptions, RecordStream, StartOffset};
+use kaf_core::codec::Decoder;
 use kaf_core::record::decode::DecoderChain;
 use kaf_core::record::filter::{HeaderFilter, RecordFilter};
 use kaf_core::record::format::DecodedRecord;
@@ -14,6 +15,7 @@ use kaf_core::record::partitioner::Strategy;
 use kaf_core::time::now_ms;
 
 use crate::Ctx;
+use crate::cmd::codec_args::{DecodeArgs, print_warnings};
 use crate::record_out::{RecordFormat, RecordWriter, parse_delimiter, parse_template};
 
 #[derive(Args)]
@@ -71,6 +73,8 @@ pub struct ConsumeArgs {
     /// Same as -o raw (kaf 0.2)
     #[arg(long, hide = true)]
     raw: bool,
+    #[command(flatten)]
+    decode: DecodeArgs,
 }
 
 #[derive(Args)]
@@ -111,6 +115,8 @@ pub struct QueryArgs {
     /// Skip records of aborted transactions
     #[arg(long)]
     read_committed: bool,
+    #[command(flatten)]
+    decode: DecodeArgs,
 }
 
 pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
@@ -140,6 +146,7 @@ pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
             delimiter: None,
             exact: false,
             raw: false,
+            decode: a.decode,
         },
     )
     .await
@@ -181,6 +188,8 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
         (None, None) => StartOffset::Earliest,
     };
     let diag = io::stderr().is_terminal();
+    // Before connecting: bad .proto files or proto types fail fast.
+    let (decoder, codec) = a.decode.build(ctx)?;
 
     let client = ctx.connect().await?;
     let mut partitions = (!a.partitions.is_empty()).then(|| a.partitions.clone());
@@ -268,7 +277,8 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     }
 
     let writer = RecordWriter::new(format, delimiter, a.exact, &ctx.out);
-    let result = run(&mut stream, &writer, &filter, &a).await;
+    let result = run(&mut stream, &writer, &filter, &a, &decoder, &codec).await;
+    print_warnings(&codec);
     let closed = stream.close().await;
     let printed = result?;
     closed?;
@@ -289,8 +299,9 @@ async fn run(
     writer: &RecordWriter<'_>,
     filter: &RecordFilter,
     a: &ConsumeArgs,
+    decoder: &DecoderChain,
+    codec: &Decoder,
 ) -> anyhow::Result<u64> {
-    let decoder = DecoderChain::default();
     let decodes = writer.format.decodes() && !a.exact;
     let mut w = io::BufWriter::new(io::stdout());
     let mut printed = 0u64;
@@ -314,7 +325,7 @@ async fn run(
             }
             consumed.insert(p, rec.offset + 1);
             let d = if decodes {
-                DecodedRecord::decode(rec, &decoder).await
+                DecodedRecord::decode(rec, decoder).await
             } else {
                 DecodedRecord::plain(rec)
             };
@@ -334,6 +345,7 @@ async fn run(
             }
         }
         w.flush()?;
+        print_warnings(codec);
         commit(stream, a, &consumed).await?;
         for p in finished {
             stream.finish_partition(p).await;

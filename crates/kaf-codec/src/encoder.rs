@@ -121,7 +121,7 @@ impl FromStr for SubjectStrategy {
 }
 
 /// Where the schema ID goes (`--schema-id-in`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IdPlacement {
     /// `0x00` + int32 ID: works with every consumer.
     #[default]

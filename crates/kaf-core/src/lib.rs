@@ -7,6 +7,7 @@ pub mod onboarding;
 pub mod partition;
 pub mod profile;
 pub mod record;
+pub mod record_codec;
 pub mod schema_registry;
 pub mod secret;
 pub mod time;

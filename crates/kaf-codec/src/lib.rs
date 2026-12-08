@@ -25,6 +25,7 @@ pub use encoder::{
     EncodeSchema, Encoded, Encoder, EncoderOptions, IdPlacement, SchemaSelector, SubjectStrategy,
 };
 pub use error::CodecError;
+pub use prost_reflect;
 pub use protobuf::LocalProtos;
 pub use registry::{
     RegistryAuth, RegistryClient, RegistryConfig, RegistryError, RegistryTls, SchemaType,
