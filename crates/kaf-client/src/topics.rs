@@ -215,6 +215,29 @@ impl Client {
         Ok(topics)
     }
 
+    /// Partition counts of several topics with one metadata request (a
+    /// request per topic costs a round trip each: 5000 topics at 50 ms is
+    /// four minutes). One result per input topic, in order; unknown topics
+    /// are `TopicNotFound`.
+    pub async fn partition_counts(&self, topics: &[&str]) -> Result<Vec<Result<i32>>> {
+        if topics.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut described = self
+            .admin
+            .describe_topics(topics.iter().copied(), DescribeTopicsOptions::default())
+            .await
+            .map_err(Error::from_krafka)?;
+        Ok(topics
+            .iter()
+            .map(|&name| match described.remove(name) {
+                Some(Ok(t)) => Ok(t.partitions.len() as i32),
+                Some(Err(e)) => Err(topic_error(name, e)),
+                None => Err(Error::TopicNotFound(name.to_string())),
+            })
+            .collect())
+    }
+
     /// Number of partitions of `topic`.
     pub async fn partition_count(&self, topic: &str) -> Result<i32> {
         Ok(self.describe_partitions(topic).await?.len() as i32)

@@ -559,6 +559,16 @@ impl RecordStream {
         if self.follow {
             return;
         }
+        // One snapshot of the assignment per poll: asking per partition
+        // cloned it P times and searched it linearly, O(P^2) per poll
+        // (2000 partitions: partition-check took 7 s).
+        let assigned: std::collections::HashSet<i32> = self
+            .consumer
+            .assignment()
+            .await
+            .get(&self.topic)
+            .map(|ps| ps.iter().copied().collect())
+            .unwrap_or_default();
         let mut finished = Vec::new();
         for (&p, s) in &self.partitions {
             if s.done {
@@ -567,7 +577,8 @@ impl RecordStream {
             let Some(end) = s.end else { continue };
             // The position moves past control records and aborted batches,
             // so this terminates where "saw offset end-1" would hang (C1).
-            if let Some(pos) = position_if_assigned(&self.consumer, &self.topic, p).await
+            if assigned.contains(&p)
+                && let Some(pos) = self.consumer.position(&self.topic, p).await
                 && pos >= end
             {
                 finished.push(p);
@@ -577,18 +588,4 @@ impl RecordStream {
             self.finish_partition(p).await;
         }
     }
-}
-
-/// The consumer's position in `partition`, if it owns it (a group member
-/// may not).
-async fn position_if_assigned(consumer: &Consumer, topic: &str, partition: i32) -> Option<i64> {
-    let assigned = consumer
-        .assignment()
-        .await
-        .get(topic)
-        .is_some_and(|ps| ps.contains(&partition));
-    if !assigned {
-        return None;
-    }
-    consumer.position(topic, partition).await
 }

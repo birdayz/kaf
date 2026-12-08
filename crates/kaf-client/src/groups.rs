@@ -793,8 +793,10 @@ impl Client {
         for (t, p) in tps {
             by_topic.entry(t).or_default().push(p);
         }
-        for (topic, partitions) in by_topic {
-            let count = self.partitions_of(topic).await?;
+        let names: Vec<&str> = by_topic.keys().copied().collect();
+        let counts = self.partition_counts(&names).await?;
+        for ((topic, partitions), count) in by_topic.into_iter().zip(counts) {
+            let count = count?;
             if let Some(bad) = partitions.iter().find(|&&p| p < 0 || p >= count) {
                 return Err(Error::Config(format!(
                     "topic {topic} has {count} partition{} (0..{}); partition {bad} does not exist",
