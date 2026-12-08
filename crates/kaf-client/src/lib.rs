@@ -17,6 +17,9 @@ use krafka::auth::{AuthConfig, TlsConfig};
 
 pub use error::{Error, Result};
 pub use spec::{ConnectSpec, SaslSpec, SecurityProtocol, TlsSpec};
+pub use topics::{
+    ConfigChange, ConfigSource, NewTopicSpec, PartitionDetail, TopicConfig, TopicDetail, Watermarks,
+};
 pub use types::{BrokerInfo, ClusterInfo, TopicSummary};
 
 /// A connection to one Kafka cluster. Cheap to share by reference.
