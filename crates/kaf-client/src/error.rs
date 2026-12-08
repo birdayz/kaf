@@ -56,7 +56,61 @@ impl Error {
             }),
             K::Network(io) => Self::Network(io.to_string()),
             K::Timeout { operation } => Self::Timeout(operation),
+            K::Protocol {
+                kind: krafka::error::ProtocolErrorKind::UnknownApiVersion,
+                message,
+            } => Self::Other(unsupported_message(&message)),
             other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+/// Kafka release that introduced (the versions krafka needs of) an API, for
+/// "needs Kafka X.Y+" errors. Measured against docs/broker-compat.md.
+const API_SINCE: &[(&str, &str)] = &[
+    ("DescribeCluster", "2.8"),
+    ("JoinGroup", "2.2"),
+    ("SyncGroup", "2.3"),
+    ("Heartbeat", "2.3"),
+    ("LeaveGroup", "2.3"),
+    ("DescribeTopicPartitions", "3.7"),
+    ("ConsumerGroupDescribe", "4.0"),
+    ("ConsumerGroupHeartbeat", "4.0"),
+    ("OffsetDelete", "2.4"),
+    ("AlterPartitionReassignments", "2.4"),
+    ("ListPartitionReassignments", "2.4"),
+    ("IncrementalAlterConfigs", "2.3"),
+    ("ElectLeaders", "2.2"),
+    ("DeleteRecords", "0.11"),
+    ("DescribeLogDirs", "1.0"),
+    ("CreatePartitions", "1.0"),
+    ("DeleteGroups", "1.1"),
+    ("DescribeProducers", "2.8"),
+    ("ListTransactions", "3.0"),
+    ("DescribeTransactions", "3.0"),
+    ("ListOffsets", "3.0"),
+];
+
+/// A readable form of krafka's "broker X supports no Y version in v0..=vN" /
+/// "Z needs ListOffsets vN, the broker negotiated vM": name the missing API
+/// and the Kafka release that has it.
+fn unsupported_message(raw: &str) -> String {
+    let after = |marker: &str| {
+        raw.split_once(marker)
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+    };
+    let api = after("supports no ")
+        .or_else(|| after(" needs "))
+        .or_else(|| after("does not support "));
+    let Some(api) = api else {
+        return format!("the broker does not support this request: {raw}");
+    };
+    match API_SINCE.iter().find(|(name, _)| *name == api) {
+        Some((_, since)) => format!(
+            "the broker does not support the {api} API (needs Kafka {since}+ or a newer Redpanda); {raw}"
+        ),
+        None => {
+            format!("the broker does not support the {api} API in a version kaf can use; {raw}")
         }
     }
 }
@@ -81,6 +135,21 @@ impl fmt::Display for crate::SecurityProtocol {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unsupported_api_names_the_kafka_release() {
+        let m = super::unsupported_message(
+            "broker localhost:9196 supports no DeleteRecords version in v0..=v2",
+        );
+        assert!(m.contains("DeleteRecords API (needs Kafka 0.11+"), "{m}");
+        let m = super::unsupported_message(
+            "MaxTimestamp needs ListOffsets v7, the broker negotiated v5",
+        );
+        assert!(m.contains("MaxTimestamp"), "{m}");
+        let m = super::unsupported_message("broker does not support JoinGroup v4-v9");
+        assert!(m.contains("JoinGroup API (needs Kafka 2.2+"), "{m}");
+        assert!(super::unsupported_message("garbled").contains("garbled"));
+    }
+
     #[test]
     fn snake() {
         assert_eq!(

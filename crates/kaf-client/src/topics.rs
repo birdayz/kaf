@@ -5,6 +5,7 @@
 //! re-exported from the crate root.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use krafka::admin::{
     AlterPartitionReassignmentsOptions, ConfigEntry, ConfigOp, ConfigResource,
@@ -41,6 +42,9 @@ fn batch_by_partitions(topics: &[(String, i32)], max: usize) -> Vec<Vec<(String,
     }
     batches
 }
+
+/// How long a timestamp lookup may retry on brokers without MaxTimestamp.
+const LEGACY_TIMESTAMP_LOOKUP: Duration = Duration::from_secs(3);
 
 /// Full description of one topic (`kaf topic describe`).
 #[derive(Clone, Debug, Serialize)]
@@ -524,9 +528,11 @@ impl Client {
             }
         }
         let max = self
-            .list_offsets_raw(topic, &non_empty, OffsetSpec::MaxTimestamp)
+            .list_offsets_raw(topic, &non_empty, OffsetSpec::MaxTimestamp, None)
             .await?;
         let mut lookup = Vec::new();
+        // Brokers before Kafka 3.0 cannot answer MaxTimestamp (ListOffsets v7).
+        let mut lookup_legacy = Vec::new();
         for p in non_empty {
             match max.get(&p) {
                 Some(Ok((_, Some(max_ts)))) if *max_ts < timestamp_ms => {
@@ -534,13 +540,27 @@ impl Client {
                         out.insert(p, Ok(w.high));
                     }
                 }
-                // Older brokers (no MaxTimestamp) fall back to the plain lookup.
+                // Older brokers (no MaxTimestamp) fall back to the plain lookup,
+                // which krafka retries on "no such offset" until its deadline.
+                Some(Err(_)) => lookup_legacy.push(p),
                 _ => lookup.push(p),
             }
         }
         let mut at = self
-            .list_offsets_raw(topic, &lookup, OffsetSpec::Timestamp(timestamp_ms))
+            .list_offsets_raw(topic, &lookup, OffsetSpec::Timestamp(timestamp_ms), None)
             .await?;
+        // Bounded: a timestamp past the end of a partition would otherwise take
+        // the whole operation timeout; its last error is "no such offset".
+        at.extend(
+            self.list_offsets_raw(
+                topic,
+                &lookup_legacy,
+                OffsetSpec::Timestamp(timestamp_ms),
+                Some(LEGACY_TIMESTAMP_LOOKUP),
+            )
+            .await?,
+        );
+        lookup.extend(lookup_legacy);
         for p in lookup {
             let r = match at.remove(&p) {
                 Some(Ok((o, _))) => Ok(o),
@@ -566,7 +586,7 @@ impl Client {
         spec: OffsetSpec,
     ) -> Result<HashMap<i32, Result<i64>>> {
         Ok(self
-            .list_offsets_raw(topic, partitions, spec)
+            .list_offsets_raw(topic, partitions, spec, None)
             .await?
             .into_iter()
             .map(|(p, r)| (p, r.map(|(o, _)| o).map_err(Error::from_krafka)))
@@ -578,9 +598,14 @@ impl Client {
         topic: &str,
         partitions: &[i32],
         spec: OffsetSpec,
+        timeout: Option<Duration>,
     ) -> Result<HashMap<i32, std::result::Result<(i64, Option<i64>), KrafkaError>>> {
         if partitions.is_empty() {
             return Ok(HashMap::new());
+        }
+        let mut options = ListOffsetsOptions::default();
+        if let Some(t) = timeout {
+            options = options.timeout(t);
         }
         let res = self
             .admin
@@ -588,7 +613,7 @@ impl Client {
                 partitions
                     .iter()
                     .map(|&p| (TopicPartition::new(topic, p), spec)),
-                ListOffsetsOptions::default(),
+                options,
             )
             .await
             .map_err(Error::from_krafka)?;
@@ -662,6 +687,67 @@ impl Client {
     /// Creates one topic. With `validate_only` the broker checks the request
     /// without creating anything.
     pub async fn create_topic(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
+        match self.create_topic_once(spec, validate_only).await {
+            // Brokers before Kafka 2.4 (KIP-464) reject -1 ("use the broker
+            // default"): look the defaults up and ask for them explicitly.
+            Err(Error::Broker { code: 37 | 38, .. })
+                if spec.partitions < 1 || spec.replication_factor < 1 =>
+            {
+                let (partitions, replicas) = self.broker_topic_defaults().await?;
+                let spec = NewTopicSpec {
+                    partitions: if spec.partitions < 1 {
+                        partitions
+                    } else {
+                        spec.partitions
+                    },
+                    replication_factor: if spec.replication_factor < 1 {
+                        replicas
+                    } else {
+                        spec.replication_factor
+                    },
+                    ..spec.clone()
+                };
+                self.create_topic_once(&spec, validate_only).await
+            }
+            r => r,
+        }
+    }
+
+    /// `num.partitions` and `default.replication.factor` of the first broker.
+    async fn broker_topic_defaults(&self) -> Result<(i32, i16)> {
+        let broker = self
+            .describe_cluster()
+            .await?
+            .brokers
+            .first()
+            .map(|b| b.id)
+            .ok_or_else(|| Error::Other("the cluster reports no brokers".into()))?;
+        let resource = ConfigResource::broker(broker);
+        let mut res = self
+            .admin
+            .describe_configs([resource.clone()], DescribeConfigsOptions::default())
+            .await
+            .map_err(Error::from_krafka)?;
+        let entries = res
+            .remove(&resource)
+            .ok_or_else(|| Error::Other(format!("no configs returned for broker {broker}")))?
+            .map_err(Error::from_krafka)?;
+        let get = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.value.as_deref())
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        let partitions = get("num.partitions").unwrap_or(1);
+        let replicas = get("default.replication.factor").unwrap_or(1);
+        Ok((
+            i32::try_from(partitions).unwrap_or(1),
+            i16::try_from(replicas).unwrap_or(1),
+        ))
+    }
+
+    async fn create_topic_once(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
         let mut topic = NewTopic::new(&spec.name, spec.partitions, spec.replication_factor)
             .map_err(|e| Error::Config(e.to_string()))?;
         for (k, v) in &spec.configs {

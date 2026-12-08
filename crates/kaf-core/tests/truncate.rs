@@ -87,6 +87,16 @@ async fn truncate_plan_and_apply() {
     assert_eq!(w[&0].as_ref().unwrap().low, 0);
 
     let results = apply_truncate(&c, &plan).await.unwrap();
+    if results[0]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("does not support the DeleteRecords API"))
+    {
+        // Redpanda before 23.2 has no DeleteRecords.
+        eprintln!("skipped: broker lacks DeleteRecords");
+        c.delete_topics(&[topic]).await.unwrap();
+        return;
+    }
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].low_watermark, Some(6), "{results:?}");
     let d = c.describe_topic(&topic).await.unwrap();

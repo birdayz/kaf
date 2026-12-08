@@ -230,6 +230,17 @@ Using krafka through the facade, verify against real clusters:
 5. Startup cost and binary size (`ring` needs a C compiler; `aws-msk` pulls
    `aws-lc-sys`/CMake — check static musl and Windows builds in CI).
 
+**Outcome of item 2 (2026-12-08, see [broker-compat.md](../broker-compat.md)):** kaf was run
+against Apache Kafka 2.1, 2.3, 2.4, 2.8, 3.0, 3.4, 3.6, 3.7 and Redpanda 23.1 and 23.3
+(integration suites plus a smoke test of every CLI command). krafka needs no fork: from
+Kafka 2.4 everything works, 2.2–2.3 lose `group delete-offsets` (and 2.3's LeaveGroup is
+unreliable), 2.1 also loses `consume -g` and topic config changes. Defects found were
+kaf's own and are fixed in kaf: DescribeCluster fallback to Metadata (Redpanda ≤ 23.3,
+Kafka < 2.8), `-1` partition/replica defaults before 2.4, a 30 s timestamp lookup past
+the log end before 3.0, `kaf doctor` against brokers before 2.4, and "needs Kafka X.Y+"
+messages for missing APIs. Three krafka issues are drafted in
+`docs/upstream/` (timestamp lookup retry, DescribeCluster fallback, default RF).
+
 Exit: if any of 1–4 fails in a way we can't fix upstream within the spike, switch to
 our own client on `kafka-protocol` (scope recorded in the appendix below).
 
@@ -319,7 +330,11 @@ start any time after M1 since they need only list/consume operations.
    fallback. rdkafka is out (decided 2026-12-08).
 2. Single `kaf` binary with TUI+MCP built in (proposed), or separate binaries?
 3. Keep `~/.kaf/config` only, or also honor `$XDG_CONFIG_HOME/kaf/config.yaml`?
-4. Minimum supported broker: Kafka 2.1+ (proposed; same baseline as the Apache Kafka
-   4.x Java clients, KIP-896) or older?
+4. Minimum supported broker: **Kafka 2.4+ (decided 2026-12-08, measured)**. The proposed
+   2.1 baseline (KIP-896, the Java clients' floor) is not reachable with krafka, which
+   speaks JoinGroup v4+ (2.2), IncrementalAlterConfigs (2.3) and OffsetDelete (2.4); on
+   2.1–2.3 kaf degrades with explicit "needs Kafka X.Y+" errors rather than failing
+   obscurely. Redpanda 23.2+ in full (23.1 lacks DeleteRecords). See
+   [broker-compat.md](../broker-compat.md).
 5. Do we publish `kaf-client` to crates.io eventually?
 6. License stays Apache-2.0 (assumed).

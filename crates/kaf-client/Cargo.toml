@@ -19,7 +19,7 @@ bytes.workspace = true
 futures.workspace = true
 jiff.workspace = true
 # zstd: `kaf produce --compression zstd` (RFC 0006).
-krafka = { workspace = true, features = ["zstd"] }
+krafka = { workspace = true, features = ["zstd", "internal"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -395,8 +395,12 @@ async fn lag_with_open_transaction() {
         .unwrap();
     let p = &committed.partitions[0];
     assert!(p.open_transaction(), "{p:?}");
-    assert_eq!(p.last_stable, Some(PER_PARTITION));
-    assert_eq!(p.lag, Some(0));
+    // Redpanda 23.x writes a fence batch (one offset) when a transaction begins.
+    assert!(
+        matches!(p.last_stable, Some(l) if (PER_PARTITION..=PER_PARTITION + 1).contains(&l)),
+        "{p:?}"
+    );
+    assert!(matches!(p.lag, Some(0 | 1)), "{p:?}");
     let uncommitted = f
         .client
         .group_lag(&d, &[], LagBasis::HighWatermark)
