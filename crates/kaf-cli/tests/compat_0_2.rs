@@ -1058,8 +1058,17 @@ fn topic_lifecycle() {
     );
     g.topics.push(t.clone());
     // topics / topic ls / topic list, with and without headers
+    // KRaft brokers update their metadata cache asynchronously after
+    // CreateTopics: wait (bounded) until the new topic is listed.
     for args in [&["topics"][..], &["topic", "ls"], &["topic", "list"]] {
-        let out = sb.ok(args, b"");
+        let mut out = String::new();
+        for _ in 0..50 {
+            out = sb.ok(args, b"");
+            if out.contains(&t) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         assert!(
             out.contains(&t) && out.lines().next().unwrap_or_default().contains("NAME"),
             "{args:?}"
