@@ -22,6 +22,7 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0004](rfc/0004-mcp-server.md) | Integrated MCP server | Draft |
 | [0005](rfc/0005-schema-registry.md) | Schema Registry (Confluent, Redpanda; GUIDs, header IDs, contexts) | Draft |
 | [0006](rfc/0006-partitioning-and-produce.md) | Partitioning and produce semantics | Draft |
+| [0007](rfc/0007-api-server-kubernetes.md) | kaf API (ConnectRPC), `kaf serve` and Kubernetes | Draft |
 
 Background: [kaf 0.2 audit](kaf-0.2-audit.md) — every known bug and protocol issue in
 the Go implementation, with the RFC that resolves it.
