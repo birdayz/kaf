@@ -1476,3 +1476,253 @@ fn capitalize(s: &str) -> String {
         None => String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use kaf_design::{ColorDepth, ThemeKind};
+    use ratatui::buffer::Buffer;
+
+    use super::*;
+    use crate::demo::{Demo, T0};
+    use crate::model::TopicRow;
+
+    fn app() -> App {
+        let mut a = App::new(Init {
+            styles: Styles::new(ThemeKind::Dark, ColorDepth::TrueColor),
+            demo: true,
+            clusters: Demo::clusters(),
+            cluster: "prod-eu".into(),
+            now: Instant::now(),
+        });
+        for u in Demo::new().updates_at(T0) {
+            a.apply(Envelope {
+                epoch: 1,
+                update: u,
+            });
+        }
+        a
+    }
+
+    fn key(a: &mut App, code: KeyCode) -> Vec<Effect> {
+        a.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn typed(a: &mut App, s: &str) {
+        for c in s.chars() {
+            key(a, KeyCode::Char(c));
+        }
+    }
+
+    fn selected_topic(a: &mut App) -> String {
+        let i = a.selected(ListId::Topics).unwrap();
+        a.key(ListId::Topics, i).unwrap()
+    }
+
+    #[test]
+    fn selection_follows_the_item_across_refreshes() {
+        let mut a = app();
+        typed(&mut a, "jjj");
+        let before = selected_topic(&mut a);
+        let mut rows = a.topics.data.clone().unwrap();
+        rows.insert(
+            0,
+            TopicRow {
+                name: "aaa.new".into(),
+                ..TopicRow::default()
+            },
+        );
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Topics(Ok(rows)),
+        });
+        assert_eq!(selected_topic(&mut a), before);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_data_and_says_so() {
+        let mut a = app();
+        let err = Failure::error("network error", vec![]);
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Topics(Err(err)),
+        });
+        assert!(a.topics.data.is_some());
+        assert_eq!(a.toasts.len(), 1);
+    }
+
+    #[test]
+    fn switching_clusters_drops_stale_updates() {
+        let mut a = app();
+        let effects = a.run(Action::Switch("staging".into()));
+        assert_eq!(
+            effects,
+            vec![Effect::Switch {
+                cluster: "staging".into(),
+                epoch: 2
+            }]
+        );
+        assert!(a.topics.data.is_none());
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Topics(Ok(vec![TopicRow::default()])),
+        });
+        assert!(
+            a.topics.data.is_none(),
+            "epoch 1 belongs to the old cluster"
+        );
+        a.apply(Envelope {
+            epoch: 0,
+            update: Update::Probe("staging".into(), Reach::Tunneled),
+        });
+        assert_eq!(
+            a.reach.get("staging"),
+            Some(&Reach::Tunneled),
+            "probes are cluster-independent"
+        );
+    }
+
+    #[test]
+    fn filter_then_open_then_back() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('/'));
+        typed(&mut a, "paydlq");
+        assert_eq!(a.items(ListId::Topics).len(), 1);
+        key(&mut a, KeyCode::Enter); // apply filter
+        let effects = key(&mut a, KeyCode::Enter); // open
+        assert_eq!(a.page(), &Page::Topic("payments.dlq".into()));
+        assert_eq!(
+            effects,
+            vec![Effect::Request(Request::Focus(Focus::Topic(
+                "payments.dlq".into()
+            )))]
+        );
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.page(), &Page::Tab(Tab::Topics));
+        key(&mut a, KeyCode::Esc); // clears the filter, stays
+        assert!(a.list_ref(ListId::Topics).unwrap().filter.is_empty());
+        assert_eq!(a.page(), &Page::Tab(Tab::Topics));
+    }
+
+    #[test]
+    fn internal_topics_are_hidden_until_toggled() {
+        let mut a = app();
+        let visible = a.items(ListId::Topics).len();
+        key(&mut a, KeyCode::Char('i'));
+        assert_eq!(a.items(ListId::Topics).len(), visible + 2);
+    }
+
+    #[test]
+    fn sort_by_throughput() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('s'));
+        key(&mut a, KeyCode::Char('s'));
+        let items = a.items(ListId::Topics);
+        let rates: Vec<f64> = items
+            .iter()
+            .map(|it| {
+                a.topics.data.as_ref().unwrap()[it.index]
+                    .rate
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        assert!(rates.windows(2).all(|w| w[0] >= w[1]), "{rates:?}");
+    }
+
+    #[test]
+    fn palette_fuzzy_runs_commands() {
+        let mut a = app();
+        a.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        typed(&mut a, "grp billing");
+        let effects = key(&mut a, KeyCode::Enter);
+        assert!(a.overlay.is_none());
+        assert_eq!(a.page(), &Page::Group("billing".into()));
+        assert!(
+            effects.contains(&Effect::Request(Request::Focus(Focus::Group(
+                "billing".into()
+            ))))
+        );
+    }
+
+    #[test]
+    fn help_closes_on_esc_and_q_does_not_quit_from_it() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('?'));
+        assert!(matches!(a.overlay, Some(Overlay::Help)));
+        assert!(key(&mut a, KeyCode::Char('q')).is_empty());
+        assert!(a.overlay.is_none());
+        assert_eq!(key(&mut a, KeyCode::Char('q')), vec![Effect::Quit]);
+    }
+
+    #[test]
+    fn copy_uses_osc52_effect() {
+        let mut a = app();
+        let e = key(&mut a, KeyCode::Char('y'));
+        assert_eq!(e, vec![Effect::Copy("audit.log".into())]);
+    }
+
+    #[test]
+    fn double_click_opens_a_row() {
+        let mut a = app();
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        crate::ui::render(&mut a, area, &mut buf);
+        let (rect, _) = a
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Row(ListId::Topics, 2))
+            .cloned()
+            .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 3,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.on_mouse(click);
+        assert_eq!(a.list_ref(ListId::Topics).unwrap().table.selected, 2);
+        a.on_mouse(click);
+        assert!(matches!(a.page(), Page::Topic(_)));
+    }
+
+    #[test]
+    fn seek_prompt_parses_positions() {
+        let mut a = app();
+        a.run(Action::Messages("orders".into()));
+        key(&mut a, KeyCode::Char('s'));
+        typed(&mut a, "oldest");
+        let e = key(&mut a, KeyCode::Enter);
+        assert_eq!(
+            e,
+            vec![Effect::Request(Request::Seek(
+                kaf_core::record::StartOffset::Earliest
+            ))]
+        );
+        key(&mut a, KeyCode::Char('s'));
+        typed(&mut a, "yesterday-ish");
+        assert!(key(&mut a, KeyCode::Enter).is_empty());
+        assert!(
+            a.toasts.iter().any(|t| t.kind == ToastKind::Error),
+            "bad input explains itself"
+        );
+    }
+
+    #[test]
+    fn records_are_bounded_and_follow_the_tail() {
+        let mut a = app();
+        a.run(Action::Messages("orders".into()));
+        for i in 0..40 {
+            // orders tails at 6 records/s: 50 s = 300 new records per batch.
+            let rows = Demo::records_at("orders", T0 + f64::from(i) * 50.0, 300);
+            a.apply(Envelope {
+                epoch: 1,
+                update: Update::Records("orders".into(), Ok(rows)),
+            });
+        }
+        let m = a.messages.as_ref().unwrap();
+        assert_eq!(m.records.len(), MAX_RECORDS);
+        assert_eq!(m.received, 12_000);
+        let last = a.selected(ListId::Records).unwrap();
+        assert_eq!(last, MAX_RECORDS - 1, "follow keeps the newest selected");
+    }
+}

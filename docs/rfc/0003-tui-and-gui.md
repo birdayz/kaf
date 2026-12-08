@@ -37,8 +37,16 @@ These are release blockers, measured in CI or in a review checklist:
 
 ## Design system (`docs/design/`)
 
-Single source of truth in `docs/design/tokens.toml`, compiled into Rust constants
-for TUI and app (`kaf-design` crate). Changes to tokens are reviewed like API changes.
+Single source of truth: Rust constants in the `kaf-design` crate
+(`crates/kaf-design/src/tokens.rs`), used by TUI and app. Changes to tokens are
+reviewed like API changes.
+
+> Amended 2026-12-08: the tokens are Rust constants rather than
+> `docs/design/tokens.toml` compiled by a build script. Constants are type-checked,
+> need no build step or TOML dependency, and are verified by unit tests (every
+> text role meets WCAG AA contrast on `bg`, `surface`, `surface-raised` and
+> `selection` in both themes; the data palette is distinct). A TOML/JSON export for
+> designers can be generated from them if needed.
 
 - **Color.** Semantic roles, not raw colors: `bg`, `surface`, `surface-raised`,
   `border`, `text`, `text-muted`, `accent`, `selection`, `success`, `warning`,
@@ -46,6 +54,12 @@ for TUI and app (`kaf-design` crate). Changes to tokens are reviewed like API ch
   partitions/series) and syntax colors (JSON keys, strings, numbers, booleans, null).
   Dark and light themes, both designed (not inverted). Per-cluster accent color
   (e.g. prod = red) shown in the title bar/header to prevent mistakes.
+  *Amended 2026-12-08:* an extra role `text-subtle` (placeholders, separators,
+  skeletons) sits below `text-muted`. The accent comes from an optional `color:`
+  key on the cluster in `~/.kaf/config` (`red`, `orange`, `yellow`, `green`,
+  `blue`, `cyan`, `purple`, `gray`; mapped to theme tokens so it works in both
+  themes); without it, cluster names containing the word `prod`, `production`,
+  `prd` or `live` are shown in `danger`.
 - **Terminal mapping.** Truecolor when available (`COLORTERM`), else nearest 256,
   else a hand-picked 16-color mapping per role. Dark/light auto-detected by querying
   the terminal background (OSC 11), overridable.
@@ -138,6 +152,47 @@ ratatui + crossterm, in the `kaf` binary (feature `tui`).
 
 Snapshot tests of styled buffers (`TestBackend`, colors included) per view and
 theme; `vhs` tapes rendered in CI to GIFs for review and the README.
+
+### Implementation notes (2026-12-08)
+
+What `kaf ui` (crate `kaf-tui`, feature `tui`) does today, and where it differs
+from the plan above:
+
+- **Architecture.** One background *session* per cluster on a tokio runtime polls
+  topics, groups, nodes and the focused detail and sends snapshots over a channel,
+  tagged with an epoch so results from a previous cluster are dropped. The UI loop
+  owns pure state (`App`: input → effects, no I/O), coalesces updates and redraws
+  only when something changed, at most 60 fps, inside synchronized-output updates.
+  Views render plain view models (`kaf_tui::model`), never client types.
+- **Live data.** Topics (with records and throughput from summed high-watermark
+  deltas; watermarks are skipped above 2,000 topics), topic detail (partitions with
+  watermarks, sizes, skew, configs, consuming groups), groups with lag and lag trend,
+  group detail (per-partition offsets and lag, members, lag chart), nodes, and a
+  message browser on a follow-mode consume stream (newest ~500 records across
+  partitions, bounded to 10,000 in the view, seek with the `consume --offset`
+  syntax: `oldest`, `newest`, an offset, a timestamp or `-15m`).
+  `kaf ui --demo` shows clearly marked sample data for review.
+- **Clusters view reachability** is a plain TCP connect to the first broker (3 s
+  timeout): it needs no credentials and never runs `cmd:` secret commands.
+  Tunneled clusters (`via:`) are not probed. Switching clusters in the TUI does
+  not change `current-cluster` in the config.
+- **Theme.** `--theme auto|dark|light` (env `KAF_THEME`). `auto` asks the terminal
+  with OSC 11 followed by DA1 (stops as soon as the DA1 answer arrives, 250 ms
+  timeout), then `COLORFGBG`, then dark. Color depth from `NO_COLOR`, `TERM`,
+  `COLORTERM` and known terminals; 256 colors use the nearest cube/gray-ramp entry
+  (never the user-themed 0–15), 16 colors a hand-picked mapping per role, no color
+  uses bold/dim/reverse.
+- **Keys.** `1`–`4` switch Topics/Groups/Nodes/Clusters; `s` cycles sorting in
+  lists and opens *seek* in Messages; `i` toggles internal topics (hidden by
+  default); `m` opens messages; `T` toggles the theme; `<`/`>` (or dragging the
+  divider) resize the record pane; `d` toggles it.
+- **Not yet:** mutations (`p`, `c`, `d`, `o`, `x`), Schemas view, partition
+  picker (`P`), export (`e`), `n`/`N` match navigation, JSON folding, OSC 8 links,
+  Nerd Font icons, per-node leadership counts on live clusters. The record buffer
+  lives in the TUI rather than `kaf-core::browse` (only `Rates` and `History`
+  are there so far). No hi-fi mocks in `docs/design/` yet; instead
+  `cargo run -p kaf-tui --example screens -- out.html` renders every screen in both
+  themes at 80×24 and 160×48 for review.
 
 ## Native app
 
