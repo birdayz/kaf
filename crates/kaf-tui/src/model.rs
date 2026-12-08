@@ -239,6 +239,38 @@ pub struct RecordRow {
     pub key: Option<String>,
     pub value: Option<String>,
     pub headers: Vec<(String, Option<String>)>,
+    /// Schema Registry info of the decoded key / value, if any.
+    pub key_schema: Option<SchemaChip>,
+    pub value_schema: Option<SchemaChip>,
+}
+
+/// The schema a key or value was decoded with ("schema chip").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchemaChip {
+    /// `avro`, `protobuf`, `json`, `msgpack`.
+    pub format: String,
+    pub id: Option<i64>,
+    pub subject: Option<String>,
+    pub version: Option<i32>,
+}
+
+impl SchemaChip {
+    /// `avro #42` for tables.
+    pub fn short(&self) -> String {
+        match self.id {
+            Some(id) => format!("{} #{id}", self.format),
+            None => self.format.clone(),
+        }
+    }
+
+    /// `orders-value v3` for the record pane.
+    pub fn subject_version(&self) -> Option<String> {
+        let s = self.subject.as_ref()?;
+        Some(match self.version {
+            Some(v) => format!("{s} v{v}"),
+            None => s.clone(),
+        })
+    }
 }
 
 /// State of the session's connection, shown in the header.
@@ -261,6 +293,8 @@ pub struct Failure {
 pub enum FailureKind {
     /// Something went wrong (network, auth, broker error).
     Error,
+    /// A feature that needs configuration (e.g. a Schema Registry).
+    NotConfigured,
     /// This build can't provide the data yet; not an error of the cluster.
     Unavailable,
 }
@@ -274,6 +308,14 @@ impl Failure {
         }
     }
 
+    pub fn not_configured(message: impl Into<String>, hints: Vec<String>) -> Self {
+        Self {
+            kind: FailureKind::NotConfigured,
+            message: message.into(),
+            hints,
+        }
+    }
+
     pub fn unavailable(what: &str) -> Self {
         Self {
             kind: FailureKind::Unavailable,
@@ -281,4 +323,33 @@ impl Failure {
             hints: vec!["Run `kaf ui --demo` to preview this view with sample data.".into()],
         }
     }
+}
+
+/// Schema Registry subjects (Schemas view).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchemasView {
+    pub url: String,
+    pub subjects: Vec<String>,
+    /// Global compatibility level and mode.
+    pub compatibility: Option<String>,
+    pub mode: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubjectDetail {
+    pub name: String,
+    pub compatibility: Option<String>,
+    pub mode: Option<String>,
+    /// Oldest first.
+    pub versions: Vec<SchemaVersion>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchemaVersion {
+    pub version: i32,
+    pub id: i32,
+    /// `avro`, `protobuf`, `json`.
+    pub format: String,
+    pub schema: String,
+    pub references: usize,
 }

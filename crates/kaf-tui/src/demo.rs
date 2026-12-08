@@ -9,12 +9,16 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use kaf_core::browse::{History, Rates};
+use kaf_core::record::decode::{JsonDecoder, SchemaInfo, ValueDecoder};
+use kaf_core::record::format::DecodedRecord;
+use kaf_core::record::{Bytes, Header, Record, TimestampType};
 
 use crate::model::{
     ClusterRow, ConfigRow, ConnState, ConsumerRow, Failure, GroupDetail, GroupOffsetRow, GroupRow,
-    GroupState, MemberRow, NodeRow, NodesView, PartitionRow, Reach, RecordRow, TopicDetail,
-    TopicRow,
+    GroupState, MemberRow, NodeRow, NodesView, PartitionRow, Reach, SchemaVersion, SchemasView,
+    SubjectDetail, TopicDetail, TopicRow,
 };
+use crate::mutate::{PlanRow, PlanView, ResetSpec};
 use crate::source::Update;
 
 /// Demo time at start: an hour in, so offsets look established.
@@ -107,6 +111,61 @@ const TOPICS: &[TopicSpec] = &[
         internal: true,
         compact: true,
         ..topic("__transaction_state", 50, 3.0, 150)
+    },
+];
+
+struct SubjectSpec {
+    name: &'static str,
+    format: &'static str,
+    compat: &'static str,
+    first_id: i32,
+    versions: &'static [&'static str],
+}
+
+const ORDERS_V1: &str = r#"{"type":"record","name":"Order","namespace":"com.acme.orders","fields":[{"name":"order_id","type":"string"},{"name":"customer_id","type":"string"},{"name":"amount","type":"double"},{"name":"currency","type":"string"}]}"#;
+const ORDERS_V2: &str = r#"{"type":"record","name":"Order","namespace":"com.acme.orders","fields":[{"name":"order_id","type":"string"},{"name":"customer_id","type":"string"},{"name":"amount","type":"double"},{"name":"currency","type":"string"},{"name":"items","type":{"type":"array","items":{"type":"record","name":"Item","fields":[{"name":"sku","type":"string"},{"name":"qty","type":"int"}]}}}]}"#;
+const ORDERS_V3: &str = r#"{"type":"record","name":"Order","namespace":"com.acme.orders","fields":[{"name":"order_id","type":"string"},{"name":"customer_id","type":"string"},{"name":"amount","type":"double"},{"name":"currency","type":"string","default":"EUR"},{"name":"items","type":{"type":"array","items":{"type":"record","name":"Item","fields":[{"name":"sku","type":"string"},{"name":"qty","type":"int"}]}}},{"name":"express","type":"boolean","default":false},{"name":"coupon","type":["null","string"],"default":null}]}"#;
+const PAYMENT_V1: &str = "syntax = \"proto3\";\npackage com.acme.payments;\n\nmessage Payment {\n  string payment_id = 1;\n  string order_id = 2;\n  double amount = 3;\n  string method = 4;\n}\n";
+const PAYMENT_V2: &str = "syntax = \"proto3\";\npackage com.acme.payments;\n\nimport \"google/protobuf/timestamp.proto\";\n\nmessage Payment {\n  string payment_id = 1;\n  string order_id = 2;\n  double amount = 3;\n  string method = 4;\n  Status status = 5;\n  google.protobuf.Timestamp captured_at = 6;\n\n  enum Status {\n    UNKNOWN = 0;\n    AUTHORIZED = 1;\n    CAPTURED = 2;\n    DECLINED = 3;\n  }\n}\n";
+const CUSTOMER_V1: &str = r##"{"$schema":"http://json-schema.org/draft-07/schema#","title":"Customer","type":"object","required":["id","email"],"properties":{"id":{"type":"string"},"email":{"type":"string","format":"email"},"tier":{"type":"string","enum":["free","pro"]}}}"##;
+const STRING_KEY: &str = r#""string""#;
+const EVENT_V1: &str = r#"{"type":"record","name":"Event","namespace":"com.acme.web","fields":[{"name":"id","type":"long"},{"name":"type","type":"string"},{"name":"customer_id","type":"string"}]}"#;
+
+const SUBJECTS: &[SubjectSpec] = &[
+    SubjectSpec {
+        name: "clickstream-value",
+        format: "avro",
+        compat: "BACKWARD",
+        first_id: 101,
+        versions: &[EVENT_V1],
+    },
+    SubjectSpec {
+        name: "customers-value",
+        format: "json",
+        compat: "FULL",
+        first_id: 61,
+        versions: &[CUSTOMER_V1],
+    },
+    SubjectSpec {
+        name: "orders-key",
+        format: "avro",
+        compat: "BACKWARD",
+        first_id: 12,
+        versions: &[STRING_KEY],
+    },
+    SubjectSpec {
+        name: "orders-value",
+        format: "avro",
+        compat: "BACKWARD",
+        first_id: 42,
+        versions: &[ORDERS_V1, ORDERS_V2, ORDERS_V3],
+    },
+    SubjectSpec {
+        name: "payments-value",
+        format: "protobuf",
+        compat: "FORWARD_TRANSITIVE",
+        first_id: 77,
+        versions: &[PAYMENT_V1, PAYMENT_V2],
     },
 ];
 
@@ -476,7 +535,7 @@ impl Demo {
 
     /// Records produced since the previous call for `topic` (the last 150 on
     /// the first call), as a live tail would deliver them.
-    pub fn records_until(&self, topic: &str, t: f64) -> Result<Vec<RecordRow>, Failure> {
+    pub fn records_until(&self, topic: &str, t: f64) -> Result<Vec<DecodedRecord>, Failure> {
         let s = spec(topic)?;
         let per_sec = if s.rate <= 0.0 {
             0.0
@@ -494,6 +553,88 @@ impl Demo {
         Ok((from..total.min(from + 500))
             .map(|n| record(s, n, rate))
             .collect())
+    }
+
+    pub fn schemas(&self) -> SchemasView {
+        let mut subjects: Vec<String> = SUBJECTS.iter().map(|s| s.name.to_string()).collect();
+        subjects.sort();
+        SchemasView {
+            url: "https://psrc-4r087.eu-central-1.aws.confluent.cloud".into(),
+            subjects,
+            compatibility: Some("BACKWARD".into()),
+            mode: Some("READWRITE".into()),
+        }
+    }
+
+    pub fn subject(&self, name: &str) -> Result<SubjectDetail, Failure> {
+        let s = SUBJECTS
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| not_found("subject", name))?;
+        Ok(SubjectDetail {
+            name: s.name.into(),
+            compatibility: Some(s.compat.into()),
+            mode: Some("READWRITE".into()),
+            versions: s
+                .versions
+                .iter()
+                .enumerate()
+                .map(|(i, text)| SchemaVersion {
+                    version: i as i32 + 1,
+                    id: s.first_id + i as i32 * 7,
+                    format: s.format.into(),
+                    schema: (*text).into(),
+                    references: 0,
+                })
+                .collect(),
+        })
+    }
+
+    /// The offset reset preview for `spec`, from the demo group's offsets.
+    pub fn plan_reset(&self, spec: &ResetSpec) -> Result<PlanView, Failure> {
+        let g = self.group_at(&spec.group, self.now())?;
+        if !g.members.is_empty() {
+            return Err(Failure::error(
+                format!("group {} has {} active members", g.name, g.members.len()),
+                vec!["Stop the group's consumers first: offsets can only be reset while the group is empty.".into()],
+            ));
+        }
+        let to = spec.to.trim().to_ascii_lowercase();
+        let rows = spec
+            .partitions
+            .iter()
+            .filter_map(|(t, p)| {
+                let o = g
+                    .offsets
+                    .iter()
+                    .find(|o| &o.topic == t && o.partition == *p)?;
+                let (new, clamped) = match to.as_str() {
+                    "earliest" | "oldest" => (o.log_start, false),
+                    "latest" | "newest" => (o.end, false),
+                    n => match n.parse::<i64>() {
+                        Ok(v) => (v.clamp(o.log_start, o.end), v < o.log_start || v > o.end),
+                        // Timestamps: pretend a tenth of the log is older.
+                        Err(_) => (o.log_start + (o.end - o.log_start) / 10, false),
+                    },
+                };
+                Some(PlanRow {
+                    topic: t.clone(),
+                    partition: *p,
+                    current: o.committed,
+                    new,
+                    delta: o.committed.map(|c| new - c),
+                    log_start: o.log_start,
+                    end: o.end,
+                    clamped,
+                })
+            })
+            .collect();
+        Ok(PlanView {
+            group: spec.group.clone(),
+            to: spec.to.clone(),
+            state: Some(g.state.label().to_string()),
+            rows,
+        })
     }
 
     /// Restarts the demo tail (seek).
@@ -564,7 +705,7 @@ impl Demo {
 
     /// The first `n` records of the live tail at time `t`, without moving
     /// the cursor (for tests).
-    pub fn records_at(topic: &str, t: f64, n: u64) -> Vec<RecordRow> {
+    pub fn records_at(topic: &str, t: f64, n: u64) -> Vec<DecodedRecord> {
         let Ok(s) = spec(topic) else {
             return Vec::new();
         };
@@ -687,55 +828,75 @@ const CUSTOMERS: [&str; 8] = [
     "cus-0042", "cus-1187", "cus-0007", "cus-2210", "cus-0815", "cus-3141", "cus-1999", "cus-0404",
 ];
 
-fn record(s: &TopicSpec, n: u64, per_sec: f64) -> RecordRow {
+/// A demo record: real bytes, decoded like a live one (JSON) plus, on the
+/// `orders` topic, the schema chip a registry-backed decode would add.
+fn record(s: &TopicSpec, n: u64, per_sec: f64) -> DecodedRecord {
     let h = hash(&format!("{}{n}", s.name));
     let key = CUSTOMERS[(h % CUSTOMERS.len() as u64) as usize];
     let partition = (hash(key) % s.partitions.max(1) as u64) as i32;
     let ts = EPOCH_MS + (n as f64 / per_sec * 1000.0) as i64;
     let offset = 1_204_000 + (n / s.partitions.max(1) as u64) as i64;
     let amount = (h % 50_000) as f64 / 100.0;
-    let value = match s.name {
-        "orders" | "orders.retry" => format!(
-            r#"{{"order_id":"ord-{n}","customer_id":"{key}","amount":{amount},"currency":"EUR","items":[{{"sku":"sku-{}","qty":{}}}],"express":{},"coupon":null}}"#,
+    let value: Option<String> = match s.name {
+        "orders" | "orders.retry" => Some(format!(
+            r#"{{"order_id":"ord-{n}","customer_id":"{key}","amount":{amount},"currency":"EUR","items":[{{"sku":"sku-{}","qty":{}}}],"express":{},"coupon":null,"shipping":{{"method":"dhl","address":{{"city":"Berlin","zip":"10115"}}}}}}"#,
             h % 900 + 100,
             h % 3 + 1,
             h.is_multiple_of(4)
-        ),
-        "payments" | "payments.dlq" => format!(
+        )),
+        "payments" | "payments.dlq" => Some(format!(
             r#"{{"payment_id":"pay-{n}","order_id":"ord-{}","amount":{amount},"method":"{}","status":"{}"}}"#,
             n.saturating_sub(3),
             ["card", "sepa", "paypal"][(h % 3) as usize],
             ["authorized", "captured", "declined"][(h % 7 / 3) as usize]
-        ),
-        "customers" if h.is_multiple_of(9) => {
-            return RecordRow {
-                partition,
-                offset,
-                timestamp_ms: ts,
-                key: Some(key.into()),
-                value: None,
-                headers: Vec::new(),
-            };
-        }
-        _ => format!(
+        )),
+        "customers" if h.is_multiple_of(9) => None,
+        _ => Some(format!(
             r#"{{"id":{n},"type":"{}","customer_id":"{key}","ok":{},"score":{},"tags":["{}"]}}"#,
             ["created", "updated", "viewed", "deleted"][(h % 4) as usize],
             !h.is_multiple_of(5),
             (h % 1000) as f64 / 1000.0,
             s.name
-        ),
+        )),
     };
-    RecordRow {
+    let headers = if value.is_some() {
+        vec![
+            Header::new("trace-id", Some(Bytes::from(format!("{h:016x}")))),
+            Header::new("source", Some(Bytes::from_static(b"checkout-api"))),
+        ]
+    } else {
+        Vec::new()
+    };
+    let record = Record {
+        topic: s.name.to_string(),
         partition,
         offset,
-        timestamp_ms: ts,
-        key: Some(key.into()),
-        value: Some(value),
-        headers: vec![
-            ("trace-id".into(), Some(format!("{h:016x}"))),
-            ("source".into(), Some("checkout-api".into())),
-        ],
+        timestamp: ts,
+        timestamp_type: TimestampType::Create,
+        headers,
+        key: Some(Bytes::from(key)),
+        value: value.map(Bytes::from),
+    };
+    let mut decoded = DecodedRecord {
+        key: JsonDecoder.decode(s.name, &[], key.as_bytes(), true),
+        value: record
+            .value
+            .as_deref()
+            .and_then(|v| JsonDecoder.decode(s.name, &[], v, false)),
+        record,
+    };
+    if s.name == "orders"
+        && let Some(v) = &mut decoded.value
+    {
+        v.schema = Some(SchemaInfo {
+            format: "avro".into(),
+            id: Some(42),
+            subject: Some("orders-value".into()),
+            version: Some(3),
+            ..SchemaInfo::default()
+        });
     }
+    decoded
 }
 
 /// FNV-1a, for stable pseudo-random choices.
@@ -799,7 +960,7 @@ mod tests {
         assert!(!next.is_empty() && next.len() <= 13);
         assert!(d.records_until("nope", T0).is_err());
         let json: serde_json::Value =
-            serde_json::from_str(first[0].value.as_deref().unwrap()).unwrap();
+            serde_json::from_slice(first[0].record.value.as_deref().unwrap()).unwrap();
         assert!(json.get("order_id").is_some());
     }
 }

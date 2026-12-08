@@ -3,7 +3,7 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                   │
 ├──────────────────────────────────────────────────────────────────── 1 of 23 ─┤
 │   NAME                     PARTS  REPL  RECORDS      SIZE   IN/S             │
 │ ▌ audi╭ Command palette ─────────────────────────────────────────────╮     ┃ │
@@ -24,11 +24,11 @@ expression: snap
 │   payments                     6     3    13.9M  12.0 GiB    184           │ │
 │   payments.dlq                 3     3      416   528 KiB      0           │ │
 │                                                                              │
-│   audit.log  ·  24 partitions  ·  RF 3  ·  ≈1,054,956,678 records  ·  643,52 │
+│   audit.log  ·  24 partitions  ·  RF 3  ·  ≈1,054,956,678 records            │
 ╰─ enter run · ↑↓ select · esc close ───────────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-19 #57606a Reset; 20-28 #9a6700 Reset; 29-31 #cfd4dc Reset; 32-40 #57606a Reset; 41-43 #cfd4dc Reset; 44-54 #9a6700 Reset REVERSED; 55-63 #cfd4dc Reset; 64-69 #1f2328 Reset; 70-78 #57606a Reset; 79-79 #cfd4dc Reset;
- 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #3556d6 Reset UNDERLINED; 8-10 #57606a Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-32 #57606a Reset; 33-34 #8c959f Reset; 35-38 #1f2328 Reset; 39-46 #57606a Reset; 47-48 #8c959f Reset; 49-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #3556d6 Reset UNDERLINED; 8-10 #57606a Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-34 #57606a Reset; 35-38 #1f2328 Reset; 39-43 #57606a Reset; 44-45 #8c959f Reset; 46-49 #1f2328 Reset; 50-57 #57606a Reset; 58-59 #8c959f Reset; 60-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
  2: 0-69 #cfd4dc Reset; 70-76 #57606a Reset; 77-79 #cfd4dc Reset;
  3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-7 #57606a Reset BOLD; 8-28 #1f2328 Reset; 29-33 #57606a Reset BOLD; 34-35 #1f2328 Reset; 36-39 #57606a Reset BOLD; 40-41 #1f2328 Reset; 42-48 #57606a Reset BOLD; 49-54 #1f2328 Reset; 55-58 #57606a Reset BOLD; 59-61 #1f2328 Reset; 62-65 #57606a Reset BOLD; 66-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
  4: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-7 #1f2328 #e2e9ff; 8-9 #3556d6 #eef0f4; 10-24 #57606a #eef0f4; 25-71 #3556d6 #eef0f4; 72-76 #1f2328 #e2e9ff; 77-77 #57606a Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
@@ -49,5 +49,5 @@ expression: snap
 19: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-50 #1f2328 Reset; 51-58 #57606a Reset; 59-76 #1f2328 Reset; 77-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
 20: 0-0 #cfd4dc Reset; 1-38 #1f2328 Reset; 39-39 #57606a Reset; 40-51 #1f2328 Reset; 52-58 #57606a Reset; 59-64 #1f2328 Reset; 65-65 #57606a Reset; 66-76 #1f2328 Reset; 77-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
 21: 0-0 #cfd4dc Reset; 1-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
-22: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-12 #1f2328 Reset BOLD; 13-17 #8c959f Reset; 18-30 #57606a Reset; 31-35 #8c959f Reset; 36-39 #57606a Reset; 40-44 #8c959f Reset; 45-66 #57606a Reset; 67-71 #8c959f Reset; 72-77 #57606a Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-12 #1f2328 Reset BOLD; 13-17 #8c959f Reset; 18-30 #57606a Reset; 31-35 #8c959f Reset; 36-39 #57606a Reset; 40-44 #8c959f Reset; 45-66 #57606a Reset; 67-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
 23: 0-2 #cfd4dc Reset; 3-7 #1f2328 Reset BOLD; 8-11 #57606a Reset; 12-14 #8c959f Reset; 15-16 #1f2328 Reset BOLD; 17-23 #57606a Reset; 24-26 #8c959f Reset; 27-29 #1f2328 Reset BOLD; 30-35 #57606a Reset; 36-62 #cfd4dc Reset; 63-63 #1f2328 Reset BOLD; 64-68 #57606a Reset; 69-71 #8c959f Reset; 72-72 #1f2328 Reset BOLD; 73-78 #57606a Reset; 79-79 #cfd4dc Reset;

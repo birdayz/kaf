@@ -6,6 +6,169 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::time::Instant;
 
+use crate::record::format::DecodedRecord;
+
+/// How many records a [`RecordBuffer`] keeps by default (RFC 0003).
+pub const DEFAULT_RECORD_CAPACITY: usize = 100_000;
+
+/// Where new records go in a [`RecordBuffer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordOrder {
+    /// Arrival order: what a live tail shows; cheap.
+    #[default]
+    Arrival,
+    /// Sorted by record timestamp across partitions (ties keep arrival
+    /// order), so a multi-partition topic reads chronologically.
+    Timestamp,
+}
+
+/// Bounded buffer of the records a front end shows, with stable identities.
+///
+/// Fed by background fetch tasks; the oldest records are dropped when it is
+/// full. Every record gets a **sequence number** that never changes and is
+/// never reused, so selections, bookmarks and "load older" survive drops and
+/// sorted insertions. Indexes (`0..len`) are positions in the current order.
+#[derive(Debug)]
+pub struct RecordBuffer {
+    items: VecDeque<(u64, DecodedRecord)>,
+    capacity: usize,
+    order: RecordOrder,
+    next_seq: u64,
+    received: u64,
+    dropped: u64,
+    version: u64,
+}
+
+impl Default for RecordBuffer {
+    fn default() -> Self {
+        Self::new(DEFAULT_RECORD_CAPACITY, RecordOrder::Arrival)
+    }
+}
+
+impl RecordBuffer {
+    pub fn new(capacity: usize, order: RecordOrder) -> Self {
+        Self {
+            items: VecDeque::new(),
+            capacity: capacity.max(1),
+            order,
+            next_seq: 0,
+            received: 0,
+            dropped: 0,
+            version: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn order(&self) -> RecordOrder {
+        self.order
+    }
+
+    /// Total records ever pushed (since the last [`clear`](Self::clear)).
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Records dropped because the buffer was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Changes whenever the contents change; lets views cache derived lists.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn get(&self, index: usize) -> Option<&DecodedRecord> {
+        self.items.get(index).map(|(_, r)| r)
+    }
+
+    /// Stable sequence number of the record at `index`.
+    pub fn seq(&self, index: usize) -> Option<u64> {
+        self.items.get(index).map(|(s, _)| *s)
+    }
+
+    /// Current position of the record with sequence number `seq`.
+    pub fn index_of(&self, seq: u64) -> Option<usize> {
+        // Arrival order keeps sequence numbers ascending; timestamp order may
+        // not, so search linearly from the end (recent records are likeliest).
+        if self.order == RecordOrder::Arrival {
+            let first = self.items.front()?.0;
+            let i = usize::try_from(seq.checked_sub(first)?).ok()?;
+            return (self.items.get(i)?.0 == seq).then_some(i);
+        }
+        self.items.iter().rposition(|(s, _)| *s == seq)
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DecodedRecord> {
+        self.items.iter().map(|(_, r)| r)
+    }
+
+    /// Switches the order. Going to `Timestamp` sorts what is there.
+    pub fn set_order(&mut self, order: RecordOrder) {
+        if self.order == order {
+            return;
+        }
+        self.order = order;
+        if order == RecordOrder::Timestamp {
+            self.items
+                .make_contiguous()
+                .sort_by_key(|(seq, r)| (r.record.timestamp, *seq));
+        } else {
+            self.items.make_contiguous().sort_by_key(|(seq, _)| *seq);
+        }
+        self.version += 1;
+    }
+
+    /// Adds records; returns how many old records were dropped from the front.
+    pub fn extend(&mut self, records: impl IntoIterator<Item = DecodedRecord>) -> usize {
+        let mut changed = false;
+        for r in records {
+            changed = true;
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.received += 1;
+            match self.order {
+                RecordOrder::Arrival => self.items.push_back((seq, r)),
+                RecordOrder::Timestamp => {
+                    let ts = r.record.timestamp;
+                    // After every record with a timestamp <= ts (stable).
+                    let at = self
+                        .items
+                        .partition_point(|(_, x)| x.record.timestamp <= ts);
+                    self.items.insert(at, (seq, r));
+                }
+            }
+        }
+        let excess = self.items.len().saturating_sub(self.capacity);
+        if excess > 0 {
+            self.items.drain(..excess);
+            self.dropped += excess as u64;
+        }
+        if changed {
+            self.version += 1;
+        }
+        excess
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.received = 0;
+        self.dropped = 0;
+        self.version += 1;
+    }
+}
+
 /// A bounded series of samples, oldest first.
 #[derive(Clone, Debug, Default)]
 pub struct History {
@@ -124,6 +287,69 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::record::Record;
+
+    fn rec(partition: i32, offset: i64, ts: i64) -> DecodedRecord {
+        DecodedRecord::plain(Record {
+            topic: "t".into(),
+            partition,
+            offset,
+            timestamp: ts,
+            timestamp_type: Default::default(),
+            headers: Vec::new(),
+            key: None,
+            value: None,
+        })
+    }
+
+    #[test]
+    fn buffer_drops_oldest_and_keeps_stable_seqs() {
+        let mut b = RecordBuffer::new(3, RecordOrder::Arrival);
+        assert_eq!(b.extend((0..2).map(|i| rec(0, i, i))), 0);
+        let seq1 = b.seq(1).unwrap();
+        assert_eq!(b.extend((2..5).map(|i| rec(0, i, i))), 2);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.dropped(), 2);
+        assert_eq!(b.received(), 5);
+        assert_eq!(b.get(0).unwrap().record.offset, 2);
+        assert_eq!(b.index_of(seq1), None, "dropped records are gone");
+        let seq4 = b.seq(2).unwrap();
+        assert_eq!(b.index_of(seq4), Some(2));
+    }
+
+    #[test]
+    fn timestamp_order_merges_partitions_stably() {
+        let mut b = RecordBuffer::new(100, RecordOrder::Timestamp);
+        b.extend([rec(0, 0, 30), rec(0, 1, 50)]);
+        b.extend([rec(1, 0, 10), rec(1, 1, 30), rec(1, 2, 60)]);
+        let got: Vec<(i32, i64)> = b
+            .iter()
+            .map(|r| (r.record.partition, r.record.timestamp))
+            .collect();
+        assert_eq!(
+            got,
+            [(1, 10), (0, 30), (1, 30), (0, 50), (1, 60)],
+            "ties keep arrival order"
+        );
+        let seq = b.seq(3).unwrap();
+        b.extend([rec(2, 0, 5)]);
+        assert_eq!(b.index_of(seq), Some(4), "seq survives insertion before it");
+    }
+
+    #[test]
+    fn switching_order_resorts_and_bumps_version() {
+        let mut b = RecordBuffer::new(10, RecordOrder::Arrival);
+        b.extend([rec(0, 0, 20), rec(1, 0, 10)]);
+        let v = b.version();
+        b.set_order(RecordOrder::Timestamp);
+        assert!(b.version() > v);
+        assert_eq!(b.get(0).unwrap().record.timestamp, 10);
+        b.set_order(RecordOrder::Arrival);
+        assert_eq!(b.get(0).unwrap().record.timestamp, 20);
+        b.clear();
+        assert!(b.is_empty());
+        assert_eq!(b.received(), 0);
+    }
 
     #[test]
     fn history_is_bounded() {

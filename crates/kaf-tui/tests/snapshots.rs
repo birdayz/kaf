@@ -8,8 +8,10 @@
 
 use kaf_design::{ColorDepth, ThemeKind};
 use kaf_tui::screens;
+use kaf_tui::theme::{IconSet, Styles};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::{Buffer, CellWidth};
 
 fn render(name: &str, kind: ThemeKind, depth: ColorDepth, w: u16, h: u16) -> String {
     let mut app = screens::build(name, kind, depth);
@@ -57,6 +59,88 @@ fn monochrome_and_ansi16() {
             );
         }
     });
+}
+
+fn render_styles(name: &str, styles: Styles, w: u16, h: u16) -> Buffer {
+    let mut app = screens::build_with(name, styles);
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+    for _ in 0..2 {
+        term.draw(|f| {
+            let area = f.area();
+            kaf_tui::ui::render(&mut app, area, f.buffer_mut());
+        })
+        .expect("draw");
+    }
+    term.backend().buffer().clone()
+}
+
+/// `ui.icons: ascii` leaves only ASCII on screen (RFC 0003 "Iconography").
+#[test]
+fn ascii_icons_use_only_ascii() {
+    let styles = Styles::new(ThemeKind::Dark, ColorDepth::TrueColor).with_icons(IconSet::Ascii);
+    let mut settings = insta::Settings::clone_current();
+    settings.set_prepend_module_to_snapshot(false);
+    settings.bind(|| {
+        for name in ["topics", "group", "messages", "subject_diff", "form_delete"] {
+            let buf = render_styles(name, styles, 100, 30);
+            let text = screens::snapshot_text(&buf);
+            let screen = text.split("--- styles").next().unwrap_or_default();
+            if let Some(bad) = screen.chars().find(|c| !c.is_ascii() && *c != '\n') {
+                // Only user data may be non-ASCII; the demo has none.
+                panic!("{name}: non-ASCII {bad:?} in ASCII mode\n{screen}");
+            }
+            insta::assert_snapshot!(format!("{name}_ascii_100x30"), screen);
+        }
+    });
+}
+
+/// Nerd Font glyphs are opt-in and only change icons, never the layout.
+#[test]
+fn nerd_icons_add_tab_glyphs() {
+    let styles = Styles::new(ThemeKind::Dark, ColorDepth::TrueColor).with_icons(IconSet::Nerd);
+    let buf = render_styles("topics", styles, 120, 30);
+    let text = screens::snapshot_text(&buf);
+    assert!(
+        text.contains('\u{f1c0}') && text.contains('\u{f233}'),
+        "{text}"
+    );
+    let plain = render_styles(
+        "topics",
+        Styles::new(ThemeKind::Dark, ColorDepth::TrueColor),
+        120,
+        30,
+    );
+    assert!(!screens::snapshot_text(&plain).contains('\u{f1c0}'));
+}
+
+/// OSC 8 links wrap the cells of a region and keep their width (so the frame
+/// diff stays correct).
+#[test]
+fn hyperlinks_wrap_cells_when_enabled() {
+    let styles = Styles::new(ThemeKind::Dark, ColorDepth::TrueColor);
+    let mut app = screens::build_with("clusters", styles);
+    app.links_enabled = true;
+    let area = ratatui::layout::Rect::new(0, 0, 130, 30);
+    let mut buf = Buffer::empty(area);
+    kaf_tui::ui::render(&mut app, area, &mut buf);
+    let linked: Vec<_> = buf
+        .content()
+        .iter()
+        .filter(|c| c.symbol().starts_with("\x1b]8;;https://"))
+        .collect();
+    assert!(
+        !linked.is_empty(),
+        "the console link of the selected cluster"
+    );
+    assert!(
+        linked
+            .iter()
+            .all(|c| c.symbol().ends_with("\x1b]8;;\x1b\\"))
+    );
+    assert!(
+        linked.iter().all(|c| c.cell_width() == 1),
+        "forced width keeps ratatui's diff aligned"
+    );
 }
 
 #[test]

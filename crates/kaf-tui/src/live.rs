@@ -5,10 +5,21 @@ use std::collections::{BTreeSet, HashMap};
 use futures::{StreamExt, stream};
 use kaf_core::client::{self, Client, LagBasis};
 
+use kaf_core::client::produce::{ProduceRecord, ProducerOptions};
+use kaf_core::codec::registry::RegistryError;
+use kaf_core::codec::{Decoder, DecoderOptions, RegistryClient, Subject, Version};
+use kaf_core::record::decode::{DecoderChain, JsonDecoder};
+use kaf_core::record::{Bytes, Header};
+use kaf_core::record_codec::SchemaDecoder;
+
 use crate::model::{
-    ConfigRow, ConsumerRow, GroupDetail, GroupOffsetRow, GroupRow, GroupState, MemberRow, NodeRow,
-    NodesView, PartitionRow, RecordRow, TopicDetail, TopicRow,
+    ConfigRow, ConsumerRow, Failure, GroupDetail, GroupOffsetRow, GroupRow, GroupState, MemberRow,
+    NodeRow, NodesView, PartitionRow, SchemaVersion, SchemasView, SubjectDetail, TopicDetail,
+    TopicRow,
 };
+use crate::mutate::{ConfigEdit, Mutation, PlanRow, PlanView, ResetSpec};
+use crate::source::failure;
+use std::sync::{Arc, Mutex};
 
 /// Concurrent ListOffsets fan-out for topic watermarks.
 const CONCURRENCY: usize = 32;
@@ -241,51 +252,293 @@ pub async fn group(c: &Client, name: &str) -> client::Result<GroupDetail> {
     })
 }
 
-/// Text for the browser; binary keys/values show a hex preview instead of
-/// mangled characters (RFC 0009: bytes are never mangled).
-fn text(b: Option<&[u8]>) -> Option<String> {
-    let b = b?;
-    Some(match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let head = &b[..b.len().min(24)];
-            let hex: Vec<String> = head.iter().map(|x| format!("{x:02x}")).collect();
-            format!(
-                "⟨binary, {} B⟩ {}{}",
-                b.len(),
-                hex.join(" "),
-                if b.len() > head.len() { " …" } else { "" }
-            )
-        }
+// ---- records ----
+
+/// How message keys and values are decoded: with the Schema Registry when one
+/// is configured (the first decoder that recognizes a value wins), else JSON.
+pub fn decoder(registry: Option<Arc<RegistryClient>>) -> DecoderChain {
+    let Some(registry) = registry else {
+        return DecoderChain::default();
+    };
+    match Decoder::new(Some(registry), DecoderOptions::default()) {
+        Ok(d) => DecoderChain(vec![
+            Box::new(SchemaDecoder(Arc::new(d))),
+            Box::new(JsonDecoder),
+        ]),
+        Err(_) => DecoderChain::default(),
+    }
+}
+
+// ---- Schema Registry ----
+
+fn registry_failure(e: &RegistryError, registry: &RegistryClient) -> Failure {
+    let url = registry.url();
+    let hints = if e.is_auth() {
+        vec![
+            "Check schema-registry-credentials of this cluster.".into(),
+            "Run `kaf doctor` to see which step fails.".into(),
+        ]
+    } else if e.is_not_found() {
+        vec![format!(
+            "Is {url} a Schema Registry? Check schema-registry-url."
+        )]
+    } else {
+        vec![
+            format!("Is the Schema Registry at {url} reachable?"),
+            "Check schema-registry-url and credentials in ~/.kaf/config.".into(),
+        ]
+    };
+    Failure::error(e.to_string(), hints)
+}
+
+fn no_registry(error: Option<&str>) -> Failure {
+    match error {
+        Some(e) => Failure::error(
+            format!("Schema Registry config is invalid: {e}"),
+            vec!["Fix schema-registry in ~/.kaf/config.".into()],
+        ),
+        None => Failure::not_configured(
+            "This cluster has no Schema Registry configured.",
+            vec![
+                "Add schema-registry-url to the cluster in ~/.kaf/config.".into(),
+                "Confluent Cloud and Redpanda Cloud: `kaf config add` sets it up.".into(),
+            ],
+        ),
+    }
+}
+
+pub async fn schemas(
+    registry: Option<&RegistryClient>,
+    error: Option<&str>,
+) -> Result<SchemasView, Failure> {
+    let r = registry.ok_or_else(|| no_registry(error))?;
+    let mut subjects = r
+        .subjects(None, false)
+        .await
+        .map_err(|e| registry_failure(&e, r))?;
+    subjects.sort();
+    Ok(SchemasView {
+        url: r.url(),
+        subjects,
+        compatibility: r.compatibility_level(None, true).await.ok(),
+        mode: r.mode(None, true).await.ok(),
     })
 }
 
-pub fn record(r: client::records::ConsumedRecord) -> RecordRow {
-    RecordRow {
-        partition: r.partition,
-        offset: r.offset,
-        timestamp_ms: r.timestamp,
-        key: text(r.key.as_deref()),
-        value: text(r.value.as_deref()),
-        headers: r
-            .headers
-            .into_iter()
-            .map(|h| (h.key, text(h.value.as_deref())))
-            .collect(),
+/// Versions loaded per subject (newest); older ones stay in the registry.
+const MAX_VERSIONS: usize = 40;
+
+pub async fn subject(
+    registry: Option<&RegistryClient>,
+    error: Option<&str>,
+    name: &str,
+) -> Result<SubjectDetail, Failure> {
+    let r = registry.ok_or_else(|| no_registry(error))?;
+    let subject = Subject::parse(name, None);
+    let fail = |e: RegistryError| registry_failure(&e, r);
+    let mut numbers = r.versions(&subject, false).await.map_err(fail)?;
+    numbers.sort_unstable();
+    let skip = numbers.len().saturating_sub(MAX_VERSIONS);
+    let mut versions = Vec::with_capacity(numbers.len() - skip);
+    for n in &numbers[skip..] {
+        let v = r
+            .version(&subject, Version::Number(*n), false)
+            .await
+            .map_err(fail)?;
+        versions.push(SchemaVersion {
+            version: v.version,
+            id: v.id,
+            format: v.schema_type.as_str().to_string(),
+            schema: v.schema.clone(),
+            references: v.references.len(),
+        });
     }
+    Ok(SubjectDetail {
+        name: name.to_string(),
+        compatibility: r.compatibility_level(Some(&subject), true).await.ok(),
+        mode: r.mode(Some(&subject), true).await.ok(),
+        versions,
+    })
+}
+
+// ---- mutations ----
+
+fn bytes(s: &str) -> Bytes {
+    Bytes::copy_from_slice(s.as_bytes())
+}
+
+pub async fn mutate(
+    c: &Client,
+    plan: &Mutex<Option<client::OffsetPlan>>,
+    m: Mutation,
+) -> Result<String, Failure> {
+    let bootstrap = c.spec().bootstrap.join(",");
+    let err = |e: client::Error| failure(&e, &bootstrap);
+    match m {
+        Mutation::Produce(p) => {
+            let producer = c.producer(&ProducerOptions::default()).await.map_err(err)?;
+            let record = ProduceRecord {
+                key: p.key.as_deref().map(bytes),
+                value: p.value.as_deref().map(bytes),
+                headers: p
+                    .headers
+                    .iter()
+                    .map(|(k, v)| Header::new(k.clone(), v.as_deref().map(bytes)))
+                    .collect(),
+                partition: p.partition,
+                ..ProduceRecord::default()
+            };
+            let delivered = async { producer.enqueue(&p.topic, record).await?.await }.await;
+            let _ = producer.close().await;
+            let d = delivered.map_err(err)?;
+            Ok(if d.offset >= 0 {
+                format!("Produced to {} [{}] @ {}", p.topic, d.partition, d.offset)
+            } else {
+                format!("Produced to {} [{}]", p.topic, d.partition)
+            })
+        }
+        Mutation::CreateTopic(t) => {
+            c.create_topic(
+                &client::NewTopicSpec {
+                    name: t.name.clone(),
+                    partitions: t.partitions.unwrap_or(-1),
+                    replication_factor: t.replication_factor.unwrap_or(-1),
+                    configs: t.configs,
+                },
+                false,
+            )
+            .await
+            .map_err(err)?;
+            Ok(format!("Created topic {}", t.name))
+        }
+        Mutation::DeleteTopic(name) => {
+            let results = c
+                .delete_topics(std::slice::from_ref(&name))
+                .await
+                .map_err(err)?;
+            for (_, r) in results {
+                r.map_err(err)?;
+            }
+            Ok(format!("Deleted topic {name}"))
+        }
+        Mutation::AlterConfig { topic, edit } => {
+            let change = match &edit {
+                ConfigEdit::Set { name, value } => client::ConfigChange::Set {
+                    name: name.clone(),
+                    value: value.clone(),
+                },
+                ConfigEdit::Reset { name } => client::ConfigChange::Delete { name: name.clone() },
+            };
+            c.alter_topic_configs(&topic, &[change], false)
+                .await
+                .map_err(err)?;
+            Ok(match edit {
+                ConfigEdit::Set { name, value } => format!("Set {name}={value} on {topic}"),
+                ConfigEdit::Reset { name } => format!("Reset {name} on {topic}"),
+            })
+        }
+        Mutation::ApplyReset => {
+            let p = plan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| {
+                    Failure::error(
+                        "There is no offset plan to apply.",
+                        vec!["Preview the reset again with o.".into()],
+                    )
+                })?;
+            let outcomes = c.apply_offset_commit(&p).await.map_err(err)?;
+            let failed: Vec<String> = outcomes
+                .iter()
+                .filter_map(|o| {
+                    o.error
+                        .as_ref()
+                        .map(|e| format!("{}/{}: {e}", o.topic, o.partition))
+                })
+                .collect();
+            if failed.is_empty() {
+                Ok(format!(
+                    "Reset {} partition{} of {}",
+                    outcomes.len(),
+                    if outcomes.len() == 1 { "" } else { "s" },
+                    p.group
+                ))
+            } else {
+                Err(Failure::error(
+                    format!(
+                        "{} of {} partitions failed: {}",
+                        failed.len(),
+                        outcomes.len(),
+                        failed[0]
+                    ),
+                    vec!["Run `kaf group describe` to see where the group is now.".into()],
+                ))
+            }
+        }
+    }
+}
+
+/// What the demo backend says it did (it changes nothing).
+pub fn describe_demo(m: &Mutation) -> String {
+    match m {
+        Mutation::Produce(p) => format!("Produced to {} [0] @ 1,204,992 (demo)", p.topic),
+        Mutation::CreateTopic(t) => format!("Created topic {} (demo)", t.name),
+        Mutation::DeleteTopic(n) => format!("Deleted topic {n} (demo)"),
+        Mutation::AlterConfig { topic, edit } => {
+            format!("Changed {} on {topic} (demo)", edit.name())
+        }
+        Mutation::ApplyReset => "Offsets reset (demo)".into(),
+    }
+}
+
+pub async fn plan_reset(
+    c: &Client,
+    pending: &Mutex<Option<client::OffsetPlan>>,
+    spec: ResetSpec,
+) -> Result<PlanView, Failure> {
+    let bootstrap = c.spec().bootstrap.join(",");
+    let err = |e: client::Error| failure(&e, &bootstrap);
+    let target: client::OffsetTarget = spec.to.parse().map_err(err)?;
+    let targets: Vec<(String, i32, client::OffsetTarget)> = spec
+        .partitions
+        .iter()
+        .map(|(t, p)| (t.clone(), *p, target))
+        .collect();
+    let plan = c.plan_offset_commit(&spec.group, &targets).await.map_err(|e| {
+        let mut f = failure(&e, &bootstrap);
+        if e.to_string().contains("member") {
+            f.hints = vec!["Stop the group's consumers first: offsets can only be reset while the group is empty.".into()];
+        }
+        f
+    })?;
+    let view = PlanView {
+        group: spec.group,
+        to: spec.to,
+        state: plan.state.clone(),
+        rows: plan
+            .offsets
+            .iter()
+            .map(|o| PlanRow {
+                topic: o.topic.clone(),
+                partition: o.partition,
+                current: o.current,
+                new: o.new,
+                delta: o.delta,
+                log_start: o.log_start,
+                end: o.end,
+                clamped: o.clamped,
+            })
+            .collect(),
+    };
+    *pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
+    Ok(view)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn binary_is_previewed_not_mangled() {
-        assert_eq!(super::text(Some(b"hi")).as_deref(), Some("hi"));
-        assert_eq!(
-            super::text(Some(&[0xff, 0x00])).as_deref(),
-            Some("⟨binary, 2 B⟩ ff 00")
-        );
-        assert_eq!(super::text(None), None);
-    }
 
     #[test]
     fn group_kinds() {

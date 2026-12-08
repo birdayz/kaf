@@ -3,7 +3,7 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ⠋ prod-eu · confluent · read-only ─ connecting… ─  DEMO DATA  ───────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
-│ Topics    Groups    Nodes    Clusters 5                                                                                                                      │
+│ Topics    Groups    Schemas    Nodes    Clusters 5                                                                                                           │
 ├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │   ⠋ Loading topics…                                                                                                                                          │
 │                                                                                                                                                              │
@@ -49,10 +49,10 @@ expression: snap
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
-╰─ enter open · m messages · / filter · s sort · i internal · y copy ───────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+╰─ enter open · m messages · / filter · s sort · i internal · read-only changes disabled ───────────────────────────────────────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #e8c06f Reset; 10-16 #f2727f Reset; 17-31 #8b94a5 Reset; 32-40 #e8c06f Reset; 41-43 #343a46 Reset; 44-54 #8b94a5 Reset; 55-57 #343a46 Reset; 58-68 #e8c06f Reset REVERSED; 69-143 #343a46 Reset; 144-149 #dce1ea Reset; 150-158 #8b94a5 Reset; 159-159 #343a46 Reset;
- 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-11 #dce1ea Reset; 12-17 #8b94a5 Reset; 18-21 #dce1ea Reset; 22-26 #8b94a5 Reset; 27-30 #dce1ea Reset; 31-38 #8b94a5 Reset; 39-40 #5a6270 Reset; 41-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-11 #dce1ea Reset; 12-17 #8b94a5 Reset; 18-21 #dce1ea Reset; 22-28 #8b94a5 Reset; 29-32 #dce1ea Reset; 33-37 #8b94a5 Reset; 38-41 #dce1ea Reset; 42-49 #8b94a5 Reset; 50-51 #5a6270 Reset; 52-158 #dce1ea Reset; 159-159 #343a46 Reset;
  2: 0-159 #343a46 Reset;
  3: 0-0 #343a46 Reset; 1-3 #dce1ea Reset; 4-4 #7c9cff Reset; 5-20 #8b94a5 Reset; 21-158 #dce1ea Reset; 159-159 #343a46 Reset;
  4: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
@@ -98,4 +98,4 @@ expression: snap
 44: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
 45: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
 46: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
-47: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-25 #8b94a5 Reset; 26-28 #5a6270 Reset; 29-29 #dce1ea Reset BOLD; 30-36 #8b94a5 Reset; 37-39 #5a6270 Reset; 40-40 #dce1ea Reset BOLD; 41-45 #8b94a5 Reset; 46-48 #5a6270 Reset; 49-49 #dce1ea Reset BOLD; 50-58 #8b94a5 Reset; 59-61 #5a6270 Reset; 62-62 #dce1ea Reset BOLD; 63-67 #8b94a5 Reset; 68-142 #343a46 Reset; 143-143 #dce1ea Reset BOLD; 144-148 #8b94a5 Reset; 149-151 #5a6270 Reset; 152-152 #dce1ea Reset BOLD; 153-158 #8b94a5 Reset; 159-159 #343a46 Reset;
+47: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-25 #8b94a5 Reset; 26-28 #5a6270 Reset; 29-29 #dce1ea Reset BOLD; 30-36 #8b94a5 Reset; 37-39 #5a6270 Reset; 40-40 #dce1ea Reset BOLD; 41-45 #8b94a5 Reset; 46-48 #5a6270 Reset; 49-49 #dce1ea Reset BOLD; 50-58 #8b94a5 Reset; 59-61 #5a6270 Reset; 62-70 #dce1ea Reset BOLD; 71-87 #8b94a5 Reset; 88-142 #343a46 Reset; 143-143 #dce1ea Reset BOLD; 144-148 #8b94a5 Reset; 149-151 #5a6270 Reset; 152-152 #dce1ea Reset BOLD; 153-158 #8b94a5 Reset; 159-159 #343a46 Reset;

@@ -3,17 +3,17 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                   │
 ├──────────────────────────────────────────────────────────────────── 1 of 10 ─┤
 │   NAME                     STATE          MEMBERS      LAG ↓  TREND          │
-│ ▌ analytics                ● Empty              0  1,303,692  ▂▃▃▄▅▅▆▇▇█     │
+│ ▌ analytics                ● Empty              0  1,303,692  ▂▃▃▄▄▅▅▆▆▇     │
 │   recommendations-trainer  ● Empty              0      9,120  ▄▄▄▄▄▄▄▄▄▄     │
-│   connect-s3-sink          ● Stable             3      3,891  ▂▃▅▆▇▇████     │
-│   search-indexer           ● Rebalancing        6      2,626  ▃▂▂▂▂▃▄▅▇█     │
-│   inventory-sync           ● Rebalancing        3      1,023  ▇██▇▅▃▂▃▄▇     │
-│   fraud-detector           ● Stable             4         58  ▅▃▂▂▂▃▄▅▇█     │
-│   billing                  ● Stable             3          9  ████▇▆▆▄▃▂     │
-│   email-sender             ● Stable             2          7  ▆▃▁▁▁▂▄▇██     │
+│   connect-s3-sink          ● Stable             3      3,891  ▂▃▄▅▆▆▇▇▇▇     │
+│   search-indexer           ● Rebalancing        6      2,626  ▃▂▂▂▂▃▄▅▆▇     │
+│   inventory-sync           ● Rebalancing        3      1,023  ▆▇▇▆▄▃▂▃▄▆     │
+│   fraud-detector           ● Stable             4         58  ▄▃▂▂▂▃▃▅▆▇     │
+│   billing                  ● Stable             3          9  ▇▇▇▇▆▆▅▄▃▂     │
+│   email-sender             ● Stable             2          7  ▅▃▁▁▁▂▄▆▇▇     │
 │   ledger-writer            ● Stable             2          0  ▁▁▁▁▁▁▁▁▁▁     │
 │   legacy-reporting         ● Dead               0          —                 │
 │                                                                              │
@@ -28,7 +28,7 @@ expression: snap
 ╰─ enter open · / filter · s sort · y copy ─────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-19 #8b94a5 Reset; 20-28 #e8c06f Reset; 29-31 #343a46 Reset; 32-40 #8b94a5 Reset; 41-43 #343a46 Reset; 44-54 #e8c06f Reset REVERSED; 55-63 #343a46 Reset; 64-69 #dce1ea Reset; 70-78 #8b94a5 Reset; 79-79 #343a46 Reset;
- 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #7c9cff Reset UNDERLINED; 21-23 #8b94a5 Reset; 24-27 #dce1ea Reset; 28-32 #8b94a5 Reset; 33-34 #5a6270 Reset; 35-38 #dce1ea Reset; 39-46 #8b94a5 Reset; 47-48 #5a6270 Reset; 49-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #7c9cff Reset UNDERLINED; 21-23 #8b94a5 Reset; 24-27 #dce1ea Reset; 28-34 #8b94a5 Reset; 35-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-45 #5a6270 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-78 #dce1ea Reset; 79-79 #343a46 Reset;
  2: 0-69 #343a46 Reset; 70-76 #8b94a5 Reset; 77-79 #343a46 Reset;
  3: 0-0 #343a46 Reset; 1-3 #dce1ea Reset; 4-7 #8b94a5 Reset BOLD; 8-28 #dce1ea Reset; 29-33 #8b94a5 Reset BOLD; 34-43 #dce1ea Reset; 44-50 #8b94a5 Reset BOLD; 51-56 #dce1ea Reset; 57-59 #8b94a5 Reset BOLD; 60-61 #7c9cff Reset; 62-63 #dce1ea Reset; 64-68 #8b94a5 Reset BOLD; 69-78 #dce1ea Reset; 79-79 #343a46 Reset;
  4: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #7c9cff #232c45; 3-28 #dce1ea #232c45; 29-35 #8b94a5 #232c45; 36-49 #dce1ea #232c45; 50-50 #8b94a5 #232c45; 51-52 #dce1ea #232c45; 53-61 #f2727f #232c45; 62-63 #dce1ea #232c45; 64-73 #56b4e9 #232c45; 74-77 #dce1ea #232c45; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;

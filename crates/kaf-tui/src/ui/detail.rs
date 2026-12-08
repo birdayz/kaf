@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::lists::{draw_table, lag_style, state_cell};
+use super::lists::{draw_table, lag_bar_style, lag_style, state_cell};
 use super::table::{Column, Row, cell, highlighted};
 use super::{empty_state, failure_state, key_line, loading, status_line};
 use crate::app::{App, Hit, Item, ListId};
@@ -416,7 +416,7 @@ pub fn topic(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
                             cell(fmt::grouped(c.lag), lag_style(&s, c.lag)),
                             cell(
                                 fmt::bar(c.lag as f64 / max as f64, 12),
-                                lag_style(&s, c.lag),
+                                lag_bar_style(&s, c.lag),
                             ),
                         ])
                     })
@@ -689,7 +689,10 @@ pub fn group(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
                         ),
                         lag_style(&s, lag),
                     ),
-                    cell(fmt::bar(lag as f64 / max as f64, 10), lag_style(&s, lag)),
+                    cell(
+                        fmt::bar(lag as f64 / max as f64, 10),
+                        lag_bar_style(&s, lag),
+                    ),
                     o.member
                         .clone()
                         .map_or_else(|| cell("unassigned", s.subtle()), |m| cell(m, s.muted())),

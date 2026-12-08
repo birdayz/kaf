@@ -32,12 +32,30 @@ pub const NAMES: &[&str] = &[
     "topic_consumers",
     "topic_unavailable",
     "messages",
+    "messages_fold",
+    "messages_find",
+    "schemas",
+    "schemas_unconfigured",
+    "subject",
+    "subject_diff",
+    "form_produce",
+    "form_produce_invalid",
+    "form_create",
+    "form_delete",
+    "form_error",
+    "plan",
+    "partitions",
+    "read_only",
     "palette",
     "help",
 ];
 
 fn key(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn key_effects(app: &mut App, code: KeyCode) -> Vec<crate::app::Effect> {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
 fn typed(app: &mut App, s: &str) {
@@ -53,16 +71,25 @@ fn apply(app: &mut App, u: Update) {
 
 /// Builds the app for screen `name`.
 pub fn build(name: &str, kind: ThemeKind, depth: ColorDepth) -> App {
+    build_with(name, Styles::new(kind, depth))
+}
+
+/// Like [`build`] with explicit styles (icon sets).
+pub fn build_with(name: &str, styles: Styles) -> App {
     let now = Instant::now();
     let demo = Demo::new();
     let mut app = App::new(Init {
-        styles: Styles::new(kind, depth),
+        styles,
         demo: true,
         clusters: Demo::clusters(),
         cluster: Demo::current_cluster().into(),
         now,
     });
     let loaded = !matches!(name, "topics_loading" | "connect_error" | "topics_empty");
+    // Mutation screens need a cluster that allows changes.
+    if name.starts_with("form_") || matches!(name, "plan") {
+        app.cluster = "staging".into();
+    }
     if loaded {
         for u in demo.updates_at(T0) {
             apply(&mut app, u);
@@ -159,6 +186,136 @@ pub fn build(name: &str, kind: ThemeKind, depth: ColorDepth) -> App {
             key(&mut app, KeyCode::Up);
             key(&mut app, KeyCode::Up);
         }
+        "messages_fold" | "messages_find" => {
+            app.run(Action::Messages("orders".into()));
+            apply(
+                &mut app,
+                Update::Records("orders".into(), Ok(Demo::records_at("orders", T0, 60))),
+            );
+            key(&mut app, KeyCode::Up);
+            key(&mut app, KeyCode::Up);
+            if name == "messages_fold" {
+                key(&mut app, KeyCode::Tab);
+                key(&mut app, KeyCode::Down);
+                key(&mut app, KeyCode::Down);
+                key(&mut app, KeyCode::Down);
+                key(&mut app, KeyCode::Down);
+                key(&mut app, KeyCode::Down);
+                key(&mut app, KeyCode::Enter);
+                // Fold the shipping object too.
+                for _ in 0..4 {
+                    key(&mut app, KeyCode::Down);
+                }
+                key(&mut app, KeyCode::Enter);
+            } else {
+                key(&mut app, KeyCode::Char('/'));
+                typed(&mut app, "cus-0042");
+                key(&mut app, KeyCode::Enter);
+                key(&mut app, KeyCode::Char('n'));
+            }
+        }
+        "schemas" | "schemas_unconfigured" => {
+            app.run(Action::Tab(crate::app::Tab::Schemas));
+            if name == "schemas" {
+                apply(&mut app, Update::Schemas(Ok(demo.schemas())));
+                key(&mut app, KeyCode::Down);
+            } else {
+                apply(
+                    &mut app,
+                    Update::Schemas(Err(Failure::not_configured(
+                        "This cluster has no Schema Registry configured.",
+                        vec![
+                            "Add schema-registry-url to the cluster in ~/.kaf/config.".into(),
+                            "Confluent Cloud and Redpanda Cloud: `kaf config add` sets it up."
+                                .into(),
+                        ],
+                    ))),
+                );
+            }
+        }
+        "subject" | "subject_diff" => {
+            app.run(Action::OpenSubject("orders-value".into()));
+            apply(
+                &mut app,
+                Update::Subject("orders-value".into(), demo.subject("orders-value")),
+            );
+            if name == "subject_diff" {
+                key(&mut app, KeyCode::Char('d'));
+            }
+        }
+        "form_produce" => {
+            app.run(Action::Messages("orders".into()));
+            apply(
+                &mut app,
+                Update::Records("orders".into(), Ok(Demo::records_at("orders", T0, 60))),
+            );
+            key(&mut app, KeyCode::Char('c'));
+        }
+        "form_produce_invalid" => {
+            app.run(Action::Messages("payments".into()));
+            key(&mut app, KeyCode::Char('p'));
+            typed(&mut app, "{\"id\": 7,");
+        }
+        "form_create" => {
+            key(&mut app, KeyCode::Char('c'));
+            typed(&mut app, "tui.shipments");
+            key(&mut app, KeyCode::Tab);
+            typed(&mut app, "6");
+        }
+        "form_delete" => {
+            key(&mut app, KeyCode::Char('d'));
+            typed(&mut app, "audit.lo");
+        }
+        "form_error" => {
+            key(&mut app, KeyCode::Char('c'));
+            typed(&mut app, "orders");
+            app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            apply(
+                &mut app,
+                Update::Mutated {
+                    verb: "create topic orders".into(),
+                    result: Err(Failure::error(
+                        "TOPIC_ALREADY_EXISTS: Topic 'orders' already exists.",
+                        vec!["Pick another name, or open the existing topic from Topics.".into()],
+                    )),
+                },
+            );
+        }
+        "plan" => {
+            let g = "recommendations-trainer";
+            app.run(Action::OpenGroup(g.into()));
+            apply(
+                &mut app,
+                Update::Group(g.into(), demo.group_with_history(g, T0)),
+            );
+            key(&mut app, KeyCode::Char('o'));
+            typed(&mut app, "-1h");
+            let e = key_effects(&mut app, KeyCode::Enter);
+            if let Some(crate::source::Request::PlanReset(spec)) =
+                e.into_iter().find_map(|e| match e {
+                    crate::app::Effect::Request(r) => Some(r),
+                    _ => None,
+                })
+            {
+                apply(&mut app, Update::ResetPlan(demo.plan_reset(&spec)));
+            }
+        }
+        "partitions" => {
+            app.run(Action::Messages("orders".into()));
+            apply(
+                &mut app,
+                Update::Records("orders".into(), Ok(Demo::records_at("orders", T0, 30))),
+            );
+            key(&mut app, KeyCode::Char('P'));
+            key(&mut app, KeyCode::Char('a'));
+            key(&mut app, KeyCode::Char(' '));
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Char(' '));
+        }
+        "read_only" => {
+            key(&mut app, KeyCode::Char('d'));
+        }
         "palette" => {
             app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
             typed(&mut app, "pay");
@@ -168,7 +325,7 @@ pub fn build(name: &str, kind: ThemeKind, depth: ColorDepth) -> App {
         }
         _ => {}
     }
-    if name != "nodes" {
+    if !matches!(name, "nodes" | "read_only") {
         app.toasts.clear();
     }
     if name == "clusters" {

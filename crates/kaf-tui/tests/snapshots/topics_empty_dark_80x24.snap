@@ -3,7 +3,7 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ● prod-eu · read-only ─ 1 broker ─  DEMO DATA  ──────── ctrl-k palette ╮
-│ Topics 0    Groups    Nodes    Clusters 5                                    │
+│ Topics 0    Groups    Schemas    Nodes    Clusters 5                         │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │                                                                              │
 │                                                                              │
@@ -28,7 +28,7 @@ expression: snap
 ╰─ enter open · m messages · / filter · s sort · i internal ── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-19 #8b94a5 Reset; 20-28 #e8c06f Reset; 29-31 #343a46 Reset; 32-39 #8b94a5 Reset; 40-42 #343a46 Reset; 43-53 #e8c06f Reset REVERSED; 54-63 #343a46 Reset; 64-69 #dce1ea Reset; 70-78 #8b94a5 Reset; 79-79 #343a46 Reset;
- 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-9 #8b94a5 Reset; 10-13 #dce1ea Reset; 14-19 #8b94a5 Reset; 20-23 #dce1ea Reset; 24-28 #8b94a5 Reset; 29-32 #dce1ea Reset; 33-40 #8b94a5 Reset; 41-42 #5a6270 Reset; 43-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-9 #8b94a5 Reset; 10-13 #dce1ea Reset; 14-19 #8b94a5 Reset; 20-23 #dce1ea Reset; 24-30 #8b94a5 Reset; 31-34 #dce1ea Reset; 35-39 #8b94a5 Reset; 40-43 #dce1ea Reset; 44-51 #8b94a5 Reset; 52-53 #5a6270 Reset; 54-78 #dce1ea Reset; 79-79 #343a46 Reset;
  2: 0-79 #343a46 Reset;
  3: 0-0 #343a46 Reset; 1-78 #dce1ea Reset; 79-79 #343a46 Reset;
  4: 0-0 #343a46 Reset; 1-78 #dce1ea Reset; 79-79 #343a46 Reset;

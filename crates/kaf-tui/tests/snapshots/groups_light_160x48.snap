@@ -3,17 +3,17 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                                                                                                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                                                                                   │
 ├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 10 ─┤
 │   NAME                     STATE                  TYPE      MEMBERS  TOPICS      LAG ↓  TREND                                                                │
-│ ▌ analytics                ● Empty                consumer        0       2  1,303,692  ▂▃▃▄▅▅▆▇▇█                                                           │
+│ ▌ analytics                ● Empty                consumer        0       2  1,303,692  ▂▃▃▄▄▅▅▆▆▇                                                           │
 │   recommendations-trainer  ● Empty                consumer        0       1      9,120  ▄▄▄▄▄▄▄▄▄▄                                                           │
-│   connect-s3-sink          ● Stable               connect         3       1      3,891  ▂▃▅▆▇▇████                                                           │
-│   search-indexer           ● PreparingRebalance   consumer        6       1      2,626  ▃▂▂▂▂▃▄▅▇█                                                           │
-│   inventory-sync           ● CompletingRebalance  consumer        3       1      1,023  ▇██▇▅▃▂▃▄▇                                                           │
-│   fraud-detector           ● Stable               consumer        4       3         58  ▅▃▂▂▂▃▄▅▇█                                                           │
-│   billing                  ● Stable               consumer        3       2          9  ████▇▆▆▄▃▂                                                           │
-│   email-sender             ● Stable               classic         2       2          7  ▆▃▁▁▁▂▄▇██                                                           │
+│   connect-s3-sink          ● Stable               connect         3       1      3,891  ▂▃▄▅▆▆▇▇▇▇                                                           │
+│   search-indexer           ● PreparingRebalance   consumer        6       1      2,626  ▃▂▂▂▂▃▄▅▆▇                                                           │
+│   inventory-sync           ● CompletingRebalance  consumer        3       1      1,023  ▆▇▇▆▄▃▂▃▄▆                                                           │
+│   fraud-detector           ● Stable               consumer        4       3         58  ▄▃▂▂▂▃▃▅▆▇                                                           │
+│   billing                  ● Stable               consumer        3       2          9  ▇▇▇▇▆▆▅▄▃▂                                                           │
+│   email-sender             ● Stable               classic         2       2          7  ▅▃▁▁▁▂▄▆▇▇                                                           │
 │   ledger-writer            ● Stable               consumer        2       2          0  ▁▁▁▁▁▁▁▁▁▁                                                           │
 │   legacy-reporting         ● Dead                 classic         0       0          —                                                                       │
 │                                                                                                                                                              │
@@ -52,7 +52,7 @@ expression: snap
 ╰─ enter open · / filter · s sort · y copy ─────────────────────────────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-31 #57606a Reset; 32-40 #9a6700 Reset; 41-43 #cfd4dc Reset; 44-52 #57606a Reset; 53-55 #cfd4dc Reset; 56-66 #9a6700 Reset REVERSED; 67-143 #cfd4dc Reset; 144-149 #1f2328 Reset; 150-158 #57606a Reset; 159-159 #cfd4dc Reset;
- 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-14 #1f2328 Reset; 15-20 #3556d6 Reset UNDERLINED; 21-23 #57606a Reset; 24-27 #1f2328 Reset; 28-32 #57606a Reset; 33-34 #8c959f Reset; 35-38 #1f2328 Reset; 39-46 #57606a Reset; 47-48 #8c959f Reset; 49-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-14 #1f2328 Reset; 15-20 #3556d6 Reset UNDERLINED; 21-23 #57606a Reset; 24-27 #1f2328 Reset; 28-34 #57606a Reset; 35-38 #1f2328 Reset; 39-43 #57606a Reset; 44-45 #8c959f Reset; 46-49 #1f2328 Reset; 50-57 #57606a Reset; 58-59 #8c959f Reset; 60-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
  2: 0-149 #cfd4dc Reset; 150-156 #57606a Reset; 157-159 #cfd4dc Reset;
  3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-7 #57606a Reset BOLD; 8-28 #1f2328 Reset; 29-33 #57606a Reset BOLD; 34-51 #1f2328 Reset; 52-55 #57606a Reset BOLD; 56-61 #1f2328 Reset; 62-68 #57606a Reset BOLD; 69-70 #1f2328 Reset; 71-76 #57606a Reset BOLD; 77-82 #1f2328 Reset; 83-85 #57606a Reset BOLD; 86-87 #3556d6 Reset; 88-89 #1f2328 Reset; 90-94 #57606a Reset BOLD; 95-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
  4: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-28 #1f2328 #e2e9ff; 29-35 #57606a #e2e9ff; 36-51 #1f2328 #e2e9ff; 52-59 #57606a #e2e9ff; 60-67 #1f2328 #e2e9ff; 68-68 #57606a #e2e9ff; 69-75 #1f2328 #e2e9ff; 76-76 #57606a #e2e9ff; 77-78 #1f2328 #e2e9ff; 79-87 #cf222e #e2e9ff; 88-89 #1f2328 #e2e9ff; 90-99 #1f86c4 #e2e9ff; 100-157 #1f2328 #e2e9ff; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;

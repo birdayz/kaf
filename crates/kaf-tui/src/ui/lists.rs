@@ -35,12 +35,27 @@ pub fn draw_table(
     area: Rect,
     buf: &mut Buffer,
 ) {
+    draw_table_window(app, id, columns, rows, None, area, buf);
+}
+
+/// Like [`draw_table`] for long lists: `rows` are only the visible ones,
+/// starting at `window.0` of `window.1` in total.
+pub fn draw_table_window(
+    app: &mut App,
+    id: ListId,
+    columns: &[Column],
+    rows: &[Row],
+    window: Option<(usize, usize)>,
+    area: Rect,
+    buf: &mut Buffer,
+) {
     let s = app.styles;
     let mouse = app.mouse;
     let mut state = app.list(id).table;
     let layout = TableView {
         columns,
         rows,
+        window,
         mouse,
         focused: true,
     }
@@ -87,6 +102,17 @@ pub fn lag_style(s: &Styles, lag: i64) -> Style {
     match lag {
         ..=0 => s.muted(),
         1..=9_999 => s.text(),
+        10_000..=999_999 => s.warning(),
+        _ => s.danger(),
+    }
+}
+
+/// Color of a lag bar: a data hue normally (text color would be a solid
+/// black block in the light theme), warning and danger by size.
+pub fn lag_bar_style(s: &Styles, lag: i64) -> Style {
+    match lag {
+        ..=0 => s.subtle(),
+        1..=9_999 => s.data(0),
         10_000..=999_999 => s.warning(),
         _ => s.danger(),
     }
@@ -631,6 +657,7 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
         })
         .collect();
     draw_table(app, ListId::Clusters, &columns, &rows, table_area, buf);
+    let mut link = None;
     let detail = app
         .selected(ListId::Clusters)
         .and_then(|i| data.get(i))
@@ -641,8 +668,26 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
             if c.name == app.cluster {
                 spans.push(Span::styled("  ·  connected", s.accent()));
             }
+            // Cloud console, where the provider and address give it away (OSC 8).
+            if let Some(url) = crate::links::console_url(c.provider.as_deref(), &c.brokers) {
+                spans.push(Span::styled("  ·  console ", s.muted()));
+                let x = status.x + 2 + Line::from(spans.clone()).width() as u16;
+                let w = (url.chars().count() as u16).min(status.right().saturating_sub(x));
+                link = Some((Rect::new(x, status.y, w, 1), url.clone()));
+                spans.push(Span::styled(
+                    url,
+                    s.info().add_modifier(ratatui::style::Modifier::UNDERLINED),
+                ));
+            }
             Line::from(spans)
         })
         .unwrap_or_default();
     status_line(app, ListId::Clusters, status, buf, detail);
+    // Only when the status line shows the detail, not the filter prompt.
+    let filtering = app
+        .list_ref(ListId::Clusters)
+        .is_some_and(|l| l.editing || !l.filter.is_empty());
+    if let (Some(link), false) = (link, filtering) {
+        app.links.push(link);
+    }
 }

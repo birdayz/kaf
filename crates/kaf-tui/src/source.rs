@@ -3,13 +3,15 @@
 //! [`Request`]s and renders whatever [`Update`]s have arrived.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kaf_core::browse::{History, Rates};
 use kaf_core::client::{self, Client};
+use kaf_core::codec::RegistryClient;
 use kaf_core::profile::Profile;
 use kaf_core::record::StartOffset;
+use kaf_core::record::format::DecodedRecord;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -17,9 +19,10 @@ use tokio::task::JoinHandle;
 use crate::demo::Demo;
 use crate::live;
 use crate::model::{
-    ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, RecordRow,
-    TopicDetail, TopicRow,
+    ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, SchemasView,
+    SubjectDetail, TopicDetail, TopicRow,
 };
+use crate::mutate::{Mutation, PlanView, ResetSpec};
 
 /// What the UI asks the session for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +31,22 @@ pub enum Request {
     Refresh,
     /// The detail the user is looking at; it is polled more often.
     Focus(Focus),
-    /// Restart the message browser's stream at this position.
-    Seek(StartOffset),
+    /// (Re)start the message browser's stream.
+    Stream(StreamSpec),
+    /// Change something on the cluster; the result comes back as
+    /// [`Update::Mutated`].
+    Mutate(Mutation),
+    /// Preview an offset reset; the plan comes back as [`Update::ResetPlan`].
+    PlanReset(ResetSpec),
+}
+
+/// Where the message stream starts and which partitions it reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamSpec {
+    /// `None`: the newest records (the default tail).
+    pub start: Option<StartOffset>,
+    /// `None`: all partitions.
+    pub partitions: Option<Vec<i32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +55,8 @@ pub enum Focus {
     Topic(String),
     Group(String),
     Messages(String),
+    Schemas,
+    Subject(String),
 }
 
 /// A message from a session, tagged with the session's epoch so results from
@@ -56,13 +75,24 @@ pub enum Update {
     Groups(Result<Vec<GroupRow>, Failure>),
     Topic(String, Result<TopicDetail, Failure>),
     Group(String, Result<GroupDetail, Failure>),
+    Schemas(Result<SchemasView, Failure>),
+    Subject(String, Result<SubjectDetail, Failure>),
     /// New records for the message browser (appended).
-    Records(String, Result<Vec<RecordRow>, Failure>),
-    /// The message stream restarted (seek): drop what was shown. Ordered
-    /// after every batch of the previous stream.
+    Records(String, Result<Vec<DecodedRecord>, Failure>),
+    /// The message stream restarted: drop what was shown. Ordered after every
+    /// batch of the previous stream.
     RecordsReset(String),
+    /// Result of a [`Mutation`]: a success message for a toast, or why not.
+    Mutated {
+        verb: String,
+        result: Result<String, Failure>,
+    },
+    /// The offset reset the user is about to confirm.
+    ResetPlan(Result<PlanView, Failure>),
     /// Reachability of a configured cluster (not tied to a session).
     Probe(String, Reach),
+    /// Result of writing an export file: (path, records) or why not.
+    Exported(Result<(String, usize), String>),
 }
 
 /// Where a session gets its data.
@@ -104,10 +134,29 @@ enum Resource {
     Detail(Focus),
 }
 
+/// A live cluster: the Kafka client, the optional Schema Registry and the
+/// offset plan awaiting confirmation.
+#[derive(Clone)]
+struct Live {
+    client: Arc<Client>,
+    registry: Option<Arc<RegistryClient>>,
+    /// Why the registry could not be set up (bad config), shown in Schemas.
+    registry_error: Option<String>,
+    plan: Arc<Mutex<Option<client::OffsetPlan>>>,
+}
+
 #[derive(Clone)]
 enum Backend {
-    Live(Arc<Client>),
+    Live(Live),
     Demo(Arc<Demo>),
+}
+
+/// Finished background work: the data, and whether it changed the cluster
+/// (so lists should refetch right away).
+struct Done {
+    resource: Option<Resource>,
+    update: Update,
+    refresh: bool,
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -137,7 +186,7 @@ async fn run(
                         None => return,
                         Some(Request::Refresh) => break,
                         Some(Request::Focus(f)) => focus = f,
-                        Some(Request::Seek(_)) => {}
+                        Some(_) => {}
                     }
                 }
             }
@@ -145,7 +194,7 @@ async fn run(
     };
 
     let mut state = Derived::default();
-    let (done_tx, mut done_rx) = unbounded_channel::<(Resource, Update)>();
+    let (done_tx, mut done_rx) = unbounded_channel::<Done>();
     let mut inflight: HashSet<Resource> = HashSet::new();
     let mut last: HashMap<Resource, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -156,7 +205,6 @@ async fn run(
     let mut tailing: Option<String> = None;
 
     loop {
-        let streaming = matches!((&backend, &focus), (Backend::Live(_), Focus::Messages(_)));
         let want_tail = match (&backend, &focus) {
             (Backend::Live(_), Focus::Messages(t)) => Some(t.clone()),
             _ => None,
@@ -165,13 +213,19 @@ async fn run(
             if let Some(h) = tail.take() {
                 h.abort();
             }
-            if let (Backend::Live(c), Some(t)) = (&backend, &want_tail) {
-                tail = Some(spawn_tail(c.clone(), t.clone(), None, epoch, out.clone()));
+            if let (Backend::Live(l), Some(t)) = (&backend, &want_tail) {
+                tail = Some(spawn_tail(
+                    l.clone(),
+                    t.clone(),
+                    StreamSpec::default(),
+                    epoch,
+                    out.clone(),
+                ));
             }
-            tailing = want_tail;
+            tailing = want_tail.clone();
         }
         let mut wanted = vec![Resource::Topics, Resource::Nodes, Resource::Groups];
-        if focus != Focus::None && !streaming {
+        if focus != Focus::None && want_tail.is_none() {
             wanted.push(Resource::Detail(focus.clone()));
         }
         let now = Instant::now();
@@ -185,8 +239,12 @@ async fn run(
                 last.insert(r.clone(), now);
                 let (b, tx) = (backend.clone(), done_tx.clone());
                 tokio::spawn(async move {
-                    let u = fetch(&b, &r).await;
-                    let _ = tx.send((r, u));
+                    let update = fetch(&b, &r).await;
+                    let _ = tx.send(Done {
+                        resource: Some(r),
+                        update,
+                        refresh: false,
+                    });
                 });
             }
         }
@@ -194,9 +252,12 @@ async fn run(
 
         tokio::select! {
             _ = tick.tick() => {}
-            Some((r, u)) = done_rx.recv() => {
-                inflight.remove(&r);
-                send(state.enrich(&backend, u));
+            Some(done) = done_rx.recv() => {
+                if let Some(r) = &done.resource {
+                    inflight.remove(r);
+                }
+                force |= done.refresh;
+                send(state.enrich(&backend, done.update));
             }
             req = rx.recv() => match req {
                 None => return,
@@ -204,22 +265,49 @@ async fn run(
                 Some(Request::Focus(f)) => {
                     if f != focus {
                         last.remove(&Resource::Detail(f.clone()));
+                        if let (Backend::Demo(d), Focus::Messages(t)) = (&backend, &f) {
+                            d.reset_cursor(t);
+                        }
                         focus = f;
                     }
                 }
-                Some(Request::Seek(start)) => {
+                Some(Request::Stream(spec)) => {
                     if let Focus::Messages(t) = &focus {
                         if let Some(h) = tail.take() {
                             h.abort();
                         }
                         send(Update::RecordsReset(t.clone()));
                         match &backend {
-                            Backend::Live(c) => {
-                                tail = Some(spawn_tail(c.clone(), t.clone(), Some(start), epoch, out.clone()));
+                            Backend::Live(l) => {
+                                tail = Some(spawn_tail(l.clone(), t.clone(), spec, epoch, out.clone()));
                             }
                             Backend::Demo(d) => d.reset_cursor(t),
                         }
                     }
+                }
+                Some(Request::Mutate(m)) => {
+                    let (b, tx) = (backend.clone(), done_tx.clone());
+                    tokio::spawn(async move {
+                        let verb = m.verb();
+                        let result = mutate(&b, m).await;
+                        let refresh = result.is_ok();
+                        let _ = tx.send(Done {
+                            resource: None,
+                            update: Update::Mutated { verb, result },
+                            refresh,
+                        });
+                    });
+                }
+                Some(Request::PlanReset(spec)) => {
+                    let (b, tx) = (backend.clone(), done_tx.clone());
+                    tokio::spawn(async move {
+                        let plan = plan_reset(&b, spec).await;
+                        let _ = tx.send(Done {
+                            resource: None,
+                            update: Update::ResetPlan(plan),
+                            refresh: false,
+                        });
+                    });
                 }
             },
         }
@@ -230,11 +318,12 @@ async fn run(
 /// partitions (RFC 0003 "Messages").
 const TAIL_RECORDS: i64 = 500;
 
-/// Streams `topic` in follow mode into the UI until aborted.
+/// Streams `topic` in follow mode into the UI until aborted, decoding with
+/// the Schema Registry when one is configured.
 fn spawn_tail(
-    c: Arc<Client>,
+    l: Live,
     topic: String,
-    start: Option<StartOffset>,
+    spec: StreamSpec,
     epoch: u64,
     out: UnboundedSender<Envelope>,
 ) -> JoinHandle<()> {
@@ -242,17 +331,19 @@ fn spawn_tail(
         let send = |u: Update| {
             let _ = out.send(Envelope { epoch, update: u });
         };
+        let c = &l.client;
         let bootstrap = c.spec().bootstrap.join(",");
-        let start = match start {
-            Some(s) => s,
-            None => {
-                let parts = c.partition_count(&topic).await.unwrap_or(1).max(1);
-                StartOffset::Tail((TAIL_RECORDS / i64::from(parts)).max(1))
-            }
+        let decoder = live::decoder(l.registry.clone());
+        let parts = match &spec.partitions {
+            Some(p) => p.len() as i64,
+            None => i64::from(c.partition_count(&topic).await.unwrap_or(1).max(1)),
         };
+        let start = spec
+            .start
+            .unwrap_or(StartOffset::Tail((TAIL_RECORDS / parts.max(1)).max(1)));
         let opts = client::records::ConsumeOptions {
             topic: topic.clone(),
-            partitions: None,
+            partitions: spec.partitions.clone(),
             start,
             follow: true,
             read_committed: false,
@@ -267,10 +358,13 @@ fn spawn_tail(
         loop {
             match stream.next_batch().await {
                 Ok(Some(batch)) if batch.is_empty() => {}
-                Ok(Some(batch)) => send(Update::Records(
-                    topic.clone(),
-                    Ok(batch.into_iter().map(live::record).collect()),
-                )),
+                Ok(Some(batch)) => {
+                    let mut out = Vec::with_capacity(batch.len());
+                    for r in batch {
+                        out.push(DecodedRecord::decode(r, &decoder).await);
+                    }
+                    send(Update::Records(topic.clone(), Ok(out)));
+                }
                 Ok(None) => break,
                 Err(e) => {
                     send(Update::Records(topic.clone(), Err(failure(&e, &bootstrap))));
@@ -286,6 +380,7 @@ fn interval(b: &Backend, r: &Resource) -> Duration {
         (Backend::Demo(_), Resource::Detail(Focus::Messages(_))) => 0.4,
         (Backend::Demo(_), Resource::Nodes) => 5.0,
         (Backend::Demo(_), _) => 1.0,
+        (Backend::Live(_), Resource::Detail(Focus::Schemas | Focus::Subject(_))) => 10.0,
         (Backend::Live(_), Resource::Detail(_)) => 3.0,
         (Backend::Live(_), Resource::Topics | Resource::Groups) => 5.0,
         (Backend::Live(_), _) => 15.0,
@@ -304,15 +399,26 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
             let profile = profile.clone();
             // Resolving secrets may run commands (`cmd:` secrets): keep it off
             // the async workers.
-            let spec = tokio::task::spawn_blocking(move || profile.connect_spec())
-                .await
-                .map_err(|e| Failure::error(e.to_string(), vec![]))?
-                .map_err(|e| {
-                    Failure::error(
-                        e.to_string(),
-                        vec!["Fix the cluster in ~/.kaf/config, or pick another one in Clusters (4).".into()],
-                    )
-                })?;
+            let (spec, registry) = tokio::task::spawn_blocking(move || {
+                let spec = profile.connect_spec()?;
+                let registry = profile.schema_registry().map_err(|e| e.to_string());
+                Ok::<_, kaf_core::profile::ProfileError>((spec, registry))
+            })
+            .await
+            .map_err(|e| Failure::error(e.to_string(), vec![]))?
+            .map_err(|e| {
+                Failure::error(
+                    e.to_string(),
+                    vec![
+                        "Fix the cluster in ~/.kaf/config, or pick another one in Clusters (5)."
+                            .into(),
+                    ],
+                )
+            })?;
+            let (registry, registry_error) = match registry {
+                Ok(r) => (r, None),
+                Err(e) => (None, Some(e)),
+            };
             let bootstrap = spec.bootstrap.join(",");
             let connected = tokio::time::timeout(CONNECT_TIMEOUT, async {
                 let c = Client::connect(&spec).await?;
@@ -321,7 +427,15 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
             })
             .await;
             match connected {
-                Ok(Ok((c, n))) => Ok((Backend::Live(Arc::new(c)), n)),
+                Ok(Ok((c, n))) => Ok((
+                    Backend::Live(Live {
+                        client: Arc::new(c),
+                        registry,
+                        registry_error,
+                        plan: Arc::default(),
+                    }),
+                    n,
+                )),
                 Ok(Err(e)) => Err(failure(&e, &bootstrap)),
                 Err(_) => Err(Failure::error(
                     format!(
@@ -365,12 +479,13 @@ pub fn failure(e: &client::Error, bootstrap: &str) -> Failure {
 
 async fn fetch(b: &Backend, r: &Resource) -> Update {
     match b {
-        Backend::Live(c) => fetch_live(c, r).await,
+        Backend::Live(l) => fetch_live(l, r).await,
         Backend::Demo(d) => fetch_demo(d, r),
     }
 }
 
-async fn fetch_live(c: &Client, r: &Resource) -> Update {
+async fn fetch_live(l: &Live, r: &Resource) -> Update {
+    let c = &l.client;
     let bootstrap = c.spec().bootstrap.join(",");
     let err = |e: client::Error| failure(&e, &bootstrap);
     match r {
@@ -383,11 +498,15 @@ async fn fetch_live(c: &Client, r: &Resource) -> Update {
         Resource::Detail(Focus::Group(g)) => {
             Update::Group(g.clone(), live::group(c, g).await.map_err(err))
         }
-        // Consume streams are not in kaf-client yet; the view is ready (see `model::RecordRow`).
-        Resource::Detail(Focus::Messages(t)) => {
-            Update::Records(t.clone(), Err(Failure::unavailable("Messages")))
+        Resource::Detail(Focus::Schemas) => {
+            Update::Schemas(live::schemas(l.registry.as_deref(), l.registry_error.as_deref()).await)
         }
-        Resource::Detail(Focus::None) => Update::Topics(Ok(Vec::new())),
+        Resource::Detail(Focus::Subject(s)) => Update::Subject(
+            s.clone(),
+            live::subject(l.registry.as_deref(), l.registry_error.as_deref(), s).await,
+        ),
+        // Messages stream through `spawn_tail`, not polling.
+        Resource::Detail(Focus::Messages(_) | Focus::None) => Update::Topics(Ok(Vec::new())),
     }
 }
 
@@ -400,7 +519,27 @@ fn fetch_demo(d: &Demo, r: &Resource) -> Update {
         Resource::Detail(Focus::Topic(n)) => Update::Topic(n.clone(), d.topic_at(n, t)),
         Resource::Detail(Focus::Group(n)) => Update::Group(n.clone(), d.group_at(n, t)),
         Resource::Detail(Focus::Messages(n)) => Update::Records(n.clone(), d.records_until(n, t)),
+        Resource::Detail(Focus::Schemas) => Update::Schemas(Ok(d.schemas())),
+        Resource::Detail(Focus::Subject(s)) => Update::Subject(s.clone(), d.subject(s)),
         Resource::Detail(Focus::None) => Update::Topics(Ok(Vec::new())),
+    }
+}
+
+async fn mutate(b: &Backend, m: Mutation) -> Result<String, Failure> {
+    match b {
+        Backend::Live(l) => live::mutate(l.client.as_ref(), &l.plan, m).await,
+        // Demo data is read-only; confirm what would have happened.
+        Backend::Demo(_) => {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(live::describe_demo(&m))
+        }
+    }
+}
+
+async fn plan_reset(b: &Backend, spec: ResetSpec) -> Result<PlanView, Failure> {
+    match b {
+        Backend::Live(l) => live::plan_reset(l.client.as_ref(), &l.plan, spec).await,
+        Backend::Demo(d) => d.plan_reset(&spec),
     }
 }
 

@@ -2698,6 +2698,7 @@ dependencies = [
  "nucleo-matcher",
  "ratatui",
  "serde_json",
+ "similar",
  "tokio",
  "unicode-width 0.2.3",
 ]

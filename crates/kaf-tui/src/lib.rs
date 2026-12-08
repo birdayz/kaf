@@ -9,15 +9,22 @@
 pub mod app;
 pub mod demo;
 pub mod fmt;
+pub mod fold;
+pub mod form;
 pub mod fuzzy;
+pub mod links;
 mod live;
 pub mod model;
+pub mod mutate;
+pub mod records;
 #[doc(hidden)]
 pub mod screens;
 pub mod source;
 pub mod term;
 pub mod theme;
 pub mod ui;
+
+pub use theme::IconSet;
 
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
@@ -46,6 +53,8 @@ pub enum ThemeChoice {
 pub struct Options {
     pub config: Config,
     pub overrides: Overrides,
+    /// `--icons`; otherwise `KAF_ICONS`, then `ui.icons` in the config.
+    pub icons: Option<theme::IconSet>,
     /// Sample data instead of a cluster, for reviewing views kaf-client cannot
     /// feed yet.
     pub demo: bool,
@@ -70,7 +79,47 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("cannot start the async runtime")?;
-    rt.block_on(event_loop(opts, Styles::new(kind, depth)))
+    let icons = icon_set(
+        opts.icons,
+        std::env::var("KAF_ICONS").ok().as_deref(),
+        &opts.config,
+    );
+    rt.block_on(event_loop(opts, Styles::new(kind, depth).with_icons(icons)))
+}
+
+/// Icon set: flag, then environment, then `ui.icons` in the config file, then
+/// Unicode. An invalid value falls back to Unicode rather than failing.
+pub fn icon_set(
+    flag: Option<theme::IconSet>,
+    env: Option<&str>,
+    config: &Config,
+) -> theme::IconSet {
+    if let Some(i) = flag {
+        return i;
+    }
+    let from_config = || {
+        config
+            .extra
+            .get("ui")
+            .and_then(|ui| ui.get("icons"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    env.map(str::to_string)
+        .filter(|v| !v.is_empty())
+        .or_else(from_config)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_default()
+}
+
+/// OSC 8 hyperlinks unless the terminal can't show them or the user opted
+/// out with `KAF_HYPERLINKS=0`.
+fn hyperlinks_enabled() -> bool {
+    if std::env::var("KAF_HYPERLINKS").is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "never"))
+    {
+        return false;
+    }
+    !matches!(std::env::var("TERM").as_deref(), Ok("dumb" | "linux"))
 }
 
 /// Clusters from the config, as the Clusters view shows them.
@@ -180,6 +229,7 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
         cluster,
         now,
     });
+    app.links_enabled = hyperlinks_enabled();
     let mut session = match first {
         Ok((_, target)) => Some(Session::spawn(&rt, target, app.epoch, tx.clone())),
         Err(f) => {
@@ -215,18 +265,23 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
             ev = events.next() => match ev {
                 Some(Ok(Event::Key(k))) => { app.tick(Instant::now()); dirty = true; app.on_key(k) }
                 Some(Ok(Event::Mouse(m))) => { app.tick(Instant::now()); dirty = true; app.on_mouse(m) }
+                Some(Ok(Event::Paste(text))) => {
+                    app.on_paste(&text);
+                    dirty = true;
+                    Vec::new()
+                }
                 Some(Ok(Event::Resize(..))) => { dirty = true; Vec::new() }
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(e)) => return Err(e).context("cannot read terminal input"),
                 None => break,
             },
             Some(env) = rx.recv() => {
-                app.apply(env);
+                let mut effects = app.apply(env);
                 while let Ok(env) = rx.try_recv() {
-                    app.apply(env);
+                    effects.extend(app.apply(env));
                 }
                 dirty = true;
-                Vec::new()
+                effects
             }
             _ = tick.tick() => {
                 dirty |= app.tick(Instant::now());
@@ -258,6 +313,16 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
                         Err(f) => app.conn = ConnState::Failed(f),
                     }
                 }
+                Effect::Export { topic, text, count } => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let result = export(&topic, text, count).await;
+                        let _ = tx.send(source::Envelope {
+                            epoch: 0,
+                            update: source::Update::Exported(result),
+                        });
+                    });
+                }
                 Effect::Copy(text) => {
                     if let Err(e) = term.copy(&text) {
                         app.toast(app::ToastKind::Error, format!("Copy failed: {e}"));
@@ -270,6 +335,36 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
 }
 
 use crate::term::Term;
+
+/// Writes exported records to `kaf-TOPIC-YYYYMMDD-HHMMSS.jsonl` in the working
+/// directory; returns the path.
+async fn export(topic: &str, text: String, count: usize) -> Result<(String, usize), String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let stamp: String = fmt::utc(now_ms)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(14)
+        .collect();
+    let safe: String = topic
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = format!("kaf-{safe}-{}-{}.jsonl", &stamp[..8], &stamp[8..]);
+    tokio::fs::write(&name, text)
+        .await
+        .map_err(|e| format!("{e} (writing {name} in the current directory)"))?;
+    let path =
+        std::env::current_dir().map_or(name.clone(), |d| d.join(&name).display().to_string());
+    Ok((path, count))
+}
 
 /// For tests and screenshots: a theme regardless of the terminal.
 pub fn styles(kind: ThemeKind, depth: ColorDepth) -> Styles {

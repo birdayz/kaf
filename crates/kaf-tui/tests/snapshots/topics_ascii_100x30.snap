@@ -1,0 +1,34 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: screen
+---
++ kaf - * prod-eu . confluent . read-only - 6 brokers -  DEMO DATA  --------------- ctrl-k palette +
+| Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                       |
++---------------------------------------------------------------------------------------- 4 of 23 -+
+|   NAME                     PARTS  REPL  RECORDS      SIZE  TREND        IN/S                     |
+|   audit.log                   24     3     1.1B   599 GiB  #+===--...   5.9k                     |
+|   cdc.public.accounts          6     3     4.9M   6.3 GiB  ....--==+#     49                     |
+|   cdc.public.transactions     12     3     114M   175 GiB  #####+==-.    755                     |
+| | clickstream                 48     3     2.6B   998 GiB  ####+==-..   9.0k                     |
+|   connect-configs              1     3     2.6k   2.3 MiB  __________      0                     |
+|   connect-offsets             25     3    23.2k   4.0 MiB  _______=__      0                     |
+|   customers                    6     3     464k   929 MiB  ###.#..#..      2                     |
+|   email.outbox                 3     3     4.1M  14.4 GiB  ##++==--..     23                     |
+|   fraud.alerts                 3     3     290k   210 MiB  ##.#######      3                     |
+|   inventory.updates           12     3    35.9M  17.4 GiB  .-=++#####    326                     |
+|   ledger.entries              12     3    30.1M  24.7 GiB  #+==-.....    208                     |
+|   metrics.raw                 32     2     1.7B   389 GiB  ++++###+=.  15.5k                     |
+|   notifications                6     3    24.3M  14.5 GiB  ##++===--.    197                     |
+|   orders                      12     3    97.4M   104 GiB  ###++==--.    716                     |
+|   orders.retry                 3     3    46.4k  50.9 MiB  =_=_==_=_=      1                     |
+|   payments                     6     3    13.9M  12.0 GiB  .-==++####    184                     |
+|   payments.dlq                 3     3      416   528 KiB  __________      0                     |
+|   pricing.changes              6     3     2.1M   597 MiB  .#........     21                     |
+|   recommendations.v2           6     3    15.1M  36.5 GiB  #####++=-.    105                     |
+|   search.index                12     3     168M   485 GiB  ==-...-==#   2.1k                     |
+|   sessions                    24     3     649M   212 GiB  .-==++####   4.5k                     |
+|   shipments                    6     3     8.7M   8.3 GiB  =#====.===     83                     |
+|   _schemas                     1     3     1.8k   3.0 MiB  __________      0                     |
+|                                                                                                  |
+|   clickstream  .  48 partitions  .  RF 3  .  ~2,550,293,091 records  .  1,071,123,098,220 bytes  |
++- enter open . m messages . / filter . s sort . i internal ---------------------- ? help . q quit +

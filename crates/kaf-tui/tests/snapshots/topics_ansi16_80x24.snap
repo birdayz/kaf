@@ -3,7 +3,7 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: "render(name, ThemeKind::Dark, ColorDepth::Ansi16, 80, 24)"
 ---
 ╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                   │
 ├──────────────────────────────────────────────────────────────────── 4 of 23 ─┤
 │   NAME                     PARTS  REPL  RECORDS      SIZE   IN/S             │
 │   audit.log                   24     3     1.1B   599 GiB   5.9k           ┃ │
@@ -24,11 +24,11 @@ expression: "render(name, ThemeKind::Dark, ColorDepth::Ansi16, 80, 24)"
 │   payments                     6     3    13.9M  12.0 GiB    184           │ │
 │   payments.dlq                 3     3      416   528 KiB      0           │ │
 │                                                                              │
-│   clickstream  ·  48 partitions  ·  RF 3  ·  ≈2,550,293,091 records  ·  1,07 │
+│   clickstream  ·  48 partitions  ·  RF 3  ·  ≈2,550,293,091 records          │
 ╰─ enter open · m messages · / filter · s sort · i internal ── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 DarkGray Reset; 2-4 LightBlue Reset; 5-7 DarkGray Reset; 8-9 Green Reset; 10-16 Red Reset; 17-19 DarkGray Reset; 20-28 Yellow Reset; 29-43 DarkGray Reset; 44-54 Yellow Reset REVERSED; 55-63 DarkGray Reset; 70-79 DarkGray Reset;
- 1: 0-0 DarkGray Reset; 2-7 LightBlue Reset UNDERLINED; 8-10 DarkGray Reset; 15-23 DarkGray Reset; 28-34 DarkGray Reset; 39-48 DarkGray Reset; 79-79 DarkGray Reset;
+ 1: 0-0 DarkGray Reset; 2-7 LightBlue Reset UNDERLINED; 8-10 DarkGray Reset; 15-23 DarkGray Reset; 28-34 DarkGray Reset; 39-45 DarkGray Reset; 50-59 DarkGray Reset; 79-79 DarkGray Reset;
  2: 0-79 DarkGray Reset;
  3: 0-0 DarkGray Reset; 4-7 DarkGray Reset BOLD; 29-33 DarkGray Reset BOLD; 36-39 DarkGray Reset BOLD; 42-48 DarkGray Reset BOLD; 55-58 DarkGray Reset BOLD; 62-65 DarkGray Reset BOLD; 79-79 DarkGray Reset;
  4: 0-0 DarkGray Reset; 39-39 DarkGray Reset; 52-58 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
@@ -49,5 +49,5 @@ expression: "render(name, ThemeKind::Dark, ColorDepth::Ansi16, 80, 24)"
 19: 0-0 DarkGray Reset; 39-39 DarkGray Reset; 51-58 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
 20: 0-0 DarkGray Reset; 39-39 DarkGray Reset; 52-58 DarkGray Reset; 65-65 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
 21: 0-0 DarkGray Reset; 79-79 DarkGray Reset;
-22: 0-0 DarkGray Reset; 4-14 Reset Reset BOLD; 15-77 DarkGray Reset; 79-79 DarkGray Reset;
+22: 0-0 DarkGray Reset; 4-14 Reset Reset BOLD; 15-68 DarkGray Reset; 79-79 DarkGray Reset;
 23: 0-2 DarkGray Reset; 3-7 Reset Reset BOLD; 8-15 DarkGray Reset; 16-16 Reset Reset BOLD; 17-28 DarkGray Reset; 29-29 Reset Reset BOLD; 30-39 DarkGray Reset; 40-40 Reset Reset BOLD; 41-48 DarkGray Reset; 49-49 Reset Reset BOLD; 50-62 DarkGray Reset; 63-63 Reset Reset BOLD; 64-71 DarkGray Reset; 72-72 Reset Reset BOLD; 73-79 DarkGray Reset;

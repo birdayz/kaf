@@ -3,16 +3,16 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                                                                                                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                                                                                   │
 ├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 23 ─┤
 │   NAME                     PARTS  REPL  RECORDS      SIZE  TREND        IN/S                                                                                 │
-│ ▌ audit.log                   24     3     1.1B   599 GiB  █▇▆▅▄▃▃▂▂▂   5.9k                                                                                 │
-│   cdc.public.accounts          6     3     4.9M   6.3 GiB  ▂▂▂▂▃▄▅▆▇█     49                                                                                 │
-│   cdc.public.transactions     12     3     114M   175 GiB  ████▇▇▆▅▃▂    755                                                                                 │
-│   clickstream                 48     3     2.6B   998 GiB  ████▇▅▄▃▂▂   9.0k                                                                                 │
+│ ▌ audit.log                   24     3     1.1B   599 GiB  ▇▆▅▄▄▃▃▂▂▂   5.9k                                                                                 │
+│   cdc.public.accounts          6     3     4.9M   6.3 GiB  ▂▂▂▂▃▃▄▅▆▇     49                                                                                 │
+│   cdc.public.transactions     12     3     114M   175 GiB  ▇▇▇▇▇▆▅▄▃▂    755                                                                                 │
+│   clickstream                 48     3     2.6B   998 GiB  ▇▇▇▇▆▅▄▃▂▂   9.0k                                                                                 │
 │   connect-configs              1     3     2.6k   2.3 MiB  ▁▁▁▁▁▁▁▁▁▁      0                                                                                 │
 │   connect-offsets             25     3    23.2k   4.0 MiB  ▁▁▁▁▁▁▁▄▁▁      0                                                                                 │
-│   customers                    6     3     464k   929 MiB  ███▂█▂▂█▂▂      2                                                                                 │
+│   customers                    6     3     464k   929 MiB  ▇▇▇▂▇▂▂▇▂▂      2                                                                                 │
 │   email.outbox                 3     3     4.1M╭ Keyboard shortcuts ────────────────────────────────────────╮                                                │
 │   fraud.alerts                 3     3     290k│ This view                                                  │                                                │
 │   inventory.updates           12     3    35.9M│        enter  open                                         │                                                │
@@ -20,7 +20,7 @@ expression: snap
 │   metrics.raw                 32     2     1.7B│            /  filter                                       │                                                │
 │   notifications                6     3    24.3M│            s  sort                                         │                                                │
 │   orders                      12     3    97.4M│            i  internal                                     │                                                │
-│   orders.retry                 3     3    46.4k│            y  copy                                         │                                                │
+│   orders.retry                 3     3    46.4k│    read-only  changes disabled                             │                                                │
 │   payments                     6     3    13.9M│                                                            │                                                │
 │   payments.dlq                 3     3      416│ Everywhere                                                 │                                                │
 │   pricing.changes              6     3     2.1M│       ↑↓ j k  move                                         │                                                │
@@ -49,10 +49,10 @@ expression: snap
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │   audit.log  ·  24 partitions  ·  RF 3  ·  ≈1,054,956,678 records  ·  643,523,573,580 bytes  ·  5860.0 records/s                                             │
-╰─ enter open · m messages · / filter · s sort · i internal · y copy ───────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+╰─ enter open · m messages · / filter · s sort · i internal · read-only changes disabled ───────────────────────────────────────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-31 #8b94a5 Reset; 32-40 #e8c06f Reset; 41-43 #343a46 Reset; 44-52 #8b94a5 Reset; 53-55 #343a46 Reset; 56-66 #e8c06f Reset REVERSED; 67-143 #343a46 Reset; 144-149 #dce1ea Reset; 150-158 #8b94a5 Reset; 159-159 #343a46 Reset;
- 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-10 #8b94a5 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-32 #8b94a5 Reset; 33-34 #5a6270 Reset; 35-38 #dce1ea Reset; 39-46 #8b94a5 Reset; 47-48 #5a6270 Reset; 49-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #7c9cff Reset UNDERLINED; 8-10 #8b94a5 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-34 #8b94a5 Reset; 35-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-45 #5a6270 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-158 #dce1ea Reset; 159-159 #343a46 Reset;
  2: 0-149 #343a46 Reset; 150-156 #8b94a5 Reset; 157-159 #343a46 Reset;
  3: 0-0 #343a46 Reset; 1-3 #dce1ea Reset; 4-7 #8b94a5 Reset BOLD; 8-28 #dce1ea Reset; 29-33 #8b94a5 Reset BOLD; 34-35 #dce1ea Reset; 36-39 #8b94a5 Reset BOLD; 40-41 #dce1ea Reset; 42-48 #8b94a5 Reset BOLD; 49-54 #dce1ea Reset; 55-58 #8b94a5 Reset BOLD; 59-60 #dce1ea Reset; 61-65 #8b94a5 Reset BOLD; 66-73 #dce1ea Reset; 74-77 #8b94a5 Reset BOLD; 78-158 #dce1ea Reset; 159-159 #343a46 Reset;
  4: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #7c9cff #232c45; 3-38 #dce1ea #232c45; 39-39 #8b94a5 #232c45; 40-51 #dce1ea #232c45; 52-58 #8b94a5 #232c45; 59-60 #dce1ea #232c45; 61-70 #56b4e9 #232c45; 71-157 #dce1ea #232c45; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
@@ -98,4 +98,4 @@ expression: snap
 44: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
 45: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
 46: 0-0 #343a46 Reset; 1-3 #dce1ea Reset; 4-12 #dce1ea Reset BOLD; 13-17 #5a6270 Reset; 18-30 #8b94a5 Reset; 31-35 #5a6270 Reset; 36-39 #8b94a5 Reset; 40-44 #5a6270 Reset; 45-66 #8b94a5 Reset; 67-71 #5a6270 Reset; 72-92 #8b94a5 Reset; 93-97 #5a6270 Reset; 98-113 #8b94a5 Reset; 114-158 #dce1ea Reset; 159-159 #343a46 Reset;
-47: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-25 #8b94a5 Reset; 26-28 #5a6270 Reset; 29-29 #dce1ea Reset BOLD; 30-36 #8b94a5 Reset; 37-39 #5a6270 Reset; 40-40 #dce1ea Reset BOLD; 41-45 #8b94a5 Reset; 46-48 #5a6270 Reset; 49-49 #dce1ea Reset BOLD; 50-58 #8b94a5 Reset; 59-61 #5a6270 Reset; 62-62 #dce1ea Reset BOLD; 63-67 #8b94a5 Reset; 68-142 #343a46 Reset; 143-143 #dce1ea Reset BOLD; 144-148 #8b94a5 Reset; 149-151 #5a6270 Reset; 152-152 #dce1ea Reset BOLD; 153-158 #8b94a5 Reset; 159-159 #343a46 Reset;
+47: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-25 #8b94a5 Reset; 26-28 #5a6270 Reset; 29-29 #dce1ea Reset BOLD; 30-36 #8b94a5 Reset; 37-39 #5a6270 Reset; 40-40 #dce1ea Reset BOLD; 41-45 #8b94a5 Reset; 46-48 #5a6270 Reset; 49-49 #dce1ea Reset BOLD; 50-58 #8b94a5 Reset; 59-61 #5a6270 Reset; 62-70 #dce1ea Reset BOLD; 71-87 #8b94a5 Reset; 88-142 #343a46 Reset; 143-143 #dce1ea Reset BOLD; 144-148 #8b94a5 Reset; 149-151 #5a6270 Reset; 152-152 #dce1ea Reset BOLD; 153-158 #8b94a5 Reset; 159-159 #343a46 Reset;

@@ -1,0 +1,34 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: screen
+---
++ kaf - * prod-eu . confluent . read-only - 6 brokers -  DEMO DATA  --------------- ctrl-k palette +
+| Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                       |
++---------------------------------------------------------------------------------------- 1 of 72 -+
+| Groups > analytics                                                            * Empty . consumer |
+| Lag 1,303,692    Members 0    Topics 2    Partitions 72    Coordinator 6                         |
+|                                                                                                  |
+| Lag . last 60s                                                                     max 1,303,692 |
+|                                                               _____....-----========+++++####### |
+|                           _____...-----==========+++++########################################## |
+| ----========+++++############################################################################### |
+|                                                                                                  |
+| Partitions 72   Members 0                                                                        |
+| ------------------------------------------------------------------------------------------------ |
+|                                                                                                  |
+|   TOPIC         P    COMMITTED          END      LAG              MEMBER                         |
+| | clickstream   0   57,566,355   57,576,026    9,671  ##|         unassigned                   | |
+|   clickstream   1   90,630,377   90,645,602   15,225  ####|       unassigned                   | |
+|   clickstream   2  101,534,315  101,551,372   17,057  ####|       unassigned                   | |
+|   clickstream   3   65,660,470   65,671,500   11,030  ###|        unassigned                   | |
+|   clickstream   4   64,000,825   64,011,577   10,752  ###|        unassigned                   | |
+|   clickstream   5  100,302,344  100,319,194   16,850  ####|       unassigned                   | |
+|   clickstream   6   92,607,486   92,623,043   15,557  ####|       unassigned                   | |
+|   clickstream   7   58,288,848   58,298,640    9,792  ##|         unassigned                   | |
+|   clickstream   8   74,827,241   74,839,811   12,570  ###|        unassigned                   | |
+|   clickstream   9  104,884,116  104,901,736   17,620  #####       unassigned                   | |
+|   clickstream  10   80,600,398   80,613,938   13,540  ###|        unassigned                   | |
+|   clickstream  11   56,801,169   56,810,711    9,542  ##|         unassigned                   | |
+|                                                                                                  |
+|   * no committed offset: lag counted from the log start                                          |
++- tab next tab . enter open topic . read-only changes disabled . esc back ------- ? help . q quit +
