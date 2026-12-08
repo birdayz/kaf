@@ -64,32 +64,45 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
     ]);
     buf.set_line(area.x, area.y, &left, area.width);
     app.hits.push((Rect::new(area.x, area.y, 6, 1), Hit::Back));
-    let mut tail = format!(
-        " · {} received · from {from}",
-        fmt::grouped(received as i64)
-    );
+    // The status on the right degrades with the width: everything, then
+    // without the origin and partitions, then just live/paused.
+    let mut parts: Vec<String> = vec![
+        format!("{} received", fmt::grouped(received as i64)),
+        format!("from {from}"),
+    ];
     if let Some(p) = &partitions {
-        let list = p.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
-        tail.push_str(&format!(" · partitions {list}"));
+        parts.push(format!(
+            "partitions {}",
+            p.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
+        ));
     }
     if order == RecordOrder::Timestamp {
-        tail.push_str(" · by time");
+        parts.push("by time".into());
     }
-    let right = if follow {
-        Line::from(vec![
-            Span::styled("● ", s.success()),
-            Span::styled("live", s.success()),
-            Span::styled(tail, s.muted()),
-        ])
+    let (dot, word, word_style) = if follow {
+        ("● ", "live", s.success())
     } else {
-        Line::from(vec![
-            Span::styled("❚❚ ", s.warning()),
-            Span::styled("paused", s.warning()),
-            Span::styled(tail, s.muted()),
-        ])
+        ("❚❚ ", "paused", s.warning())
     };
+    let right = (0..=parts.len())
+        .rev()
+        .map(|n| {
+            let mut spans = vec![
+                Span::styled(dot, word_style),
+                Span::styled(word, word_style),
+            ];
+            if n > 0 {
+                spans.push(Span::styled(
+                    format!(" · {}", parts[..n].join(" · ")),
+                    s.muted(),
+                ));
+            }
+            Line::from(spans)
+        })
+        .find(|l| left.width() + l.width() + 4 <= usize::from(area.width))
+        .unwrap_or_default();
     let rw = right.width() as u16;
-    if left.width() as u16 + rw + 4 <= area.width {
+    if rw > 0 {
         buf.set_line(area.right() - rw, area.y, &right, rw);
     }
 

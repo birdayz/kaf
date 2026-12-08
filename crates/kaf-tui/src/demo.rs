@@ -31,6 +31,8 @@ const CURRENT: &str = "prod-eu";
 pub struct Demo {
     start: Instant,
     cursors: Mutex<HashMap<String, u64>>,
+    /// Partitions the message stream is restricted to (`P`), by topic.
+    partitions: Mutex<HashMap<String, Vec<i32>>>,
 }
 
 impl Default for Demo {
@@ -277,6 +279,7 @@ impl Demo {
         Self {
             start: Instant::now(),
             cursors: Mutex::new(HashMap::new()),
+            partitions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -550,8 +553,18 @@ impl Demo {
         let from = cursors.get(topic).copied().unwrap_or(total - 150);
         cursors.insert(topic.to_string(), total);
         let rate = per_sec.max(0.5);
+        let only = self
+            .partitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(topic)
+            .cloned();
         Ok((from..total.min(from + 500))
             .map(|n| record(s, n, rate))
+            .filter(|r| {
+                only.as_ref()
+                    .is_none_or(|p| p.contains(&r.record.partition))
+            })
             .collect())
     }
 
@@ -635,6 +648,18 @@ impl Demo {
             state: Some(g.state.label().to_string()),
             rows,
         })
+    }
+
+    /// Restricts the demo tail to `partitions` (`None`: all).
+    pub fn set_partitions(&self, topic: &str, partitions: Option<Vec<i32>>) {
+        let mut m = self
+            .partitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match partitions {
+            Some(p) => m.insert(topic.to_string(), p),
+            None => m.remove(topic),
+        };
     }
 
     /// Restarts the demo tail (seek).
