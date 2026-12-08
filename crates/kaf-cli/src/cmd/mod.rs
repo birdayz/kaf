@@ -4,4 +4,6 @@ pub mod consume;
 pub mod doctor;
 pub mod group;
 pub mod produce;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod topic;

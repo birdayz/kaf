@@ -95,6 +95,9 @@ enum Command {
     Produce(cmd::produce::ProduceArgs),
     /// Find records by key (reads only the key's partition)
     Query(cmd::consume::QueryArgs),
+    /// MCP server for AI agents (Claude, Cursor, VS Code, ...)
+    #[cfg(feature = "mcp")]
+    Mcp(cmd::mcp::McpArgs),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -192,6 +195,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Command::Consume(a) => cmd::consume::consume(&ctx, a).await,
             Command::Produce(a) => cmd::produce::produce(&ctx, a).await,
             Command::Query(a) => cmd::consume::query(&ctx, a).await,
+            #[cfg(feature = "mcp")]
+            Command::Mcp(a) => cmd::mcp::run(&ctx, a).await,
             Command::Completion { .. } => unreachable!(),
         }
     })

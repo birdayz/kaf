@@ -1,0 +1,68 @@
+---
+source: crates/kaf-mcp/src/install.rs
+expression: "McpClient::ALL.iter().map(|c|\n(c.name(), snippet(*c, \"kaf\", &launch()))).collect::<Vec<_>>()"
+---
+[
+  [
+    "claude-code",
+    {
+      "mcpServers": {
+        "kaf": {
+          "type": "stdio",
+          "command": "/usr/bin/kaf",
+          "args": [
+            "mcp",
+            "-c",
+            "prod"
+          ]
+        }
+      }
+    }
+  ],
+  [
+    "claude-desktop",
+    {
+      "mcpServers": {
+        "kaf": {
+          "command": "/usr/bin/kaf",
+          "args": [
+            "mcp",
+            "-c",
+            "prod"
+          ]
+        }
+      }
+    }
+  ],
+  [
+    "cursor",
+    {
+      "mcpServers": {
+        "kaf": {
+          "command": "/usr/bin/kaf",
+          "args": [
+            "mcp",
+            "-c",
+            "prod"
+          ]
+        }
+      }
+    }
+  ],
+  [
+    "vscode",
+    {
+      "servers": {
+        "kaf": {
+          "type": "stdio",
+          "command": "/usr/bin/kaf",
+          "args": [
+            "mcp",
+            "-c",
+            "prod"
+          ]
+        }
+      }
+    }
+  ]
+]
