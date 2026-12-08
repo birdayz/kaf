@@ -5,7 +5,8 @@
 # and sha256 of each archive) and opens a PR against krew-index. To test a
 # local build without publishing anything, see docs/krew.md.
 #
-# Each release archive contains the `kaf` binary and LICENSE. Krew links the
+# Each release archive contains the `kaf` binary and LICENSE (macOS: one universal
+# archive serves both architectures; see .github/workflows/release.yml). Krew links the
 # binary as `kubectl-kaf`; kaf then runs in plugin mode (RFC 0007).
 apiVersion: krew.googlecontainertools.github.com/v1alpha2
 kind: Plugin
@@ -48,14 +49,14 @@ spec:
         - {from: LICENSE, to: .}
     - selector:
         matchLabels: {os: darwin, arch: amd64}
-      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_darwin_amd64.tar.gz" .TagName }}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_darwin_universal.tar.gz" .TagName }}
       bin: kaf
       files:
         - {from: kaf, to: .}
         - {from: LICENSE, to: .}
     - selector:
         matchLabels: {os: darwin, arch: arm64}
-      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_darwin_arm64.tar.gz" .TagName }}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_darwin_universal.tar.gz" .TagName }}
       bin: kaf
       files:
         - {from: kaf, to: .}

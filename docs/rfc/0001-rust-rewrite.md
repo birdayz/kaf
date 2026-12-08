@@ -138,7 +138,7 @@ crates/
   kaf-mcp/                 MCP server, linked into `kaf mcp`
   kaf-design/              design tokens shared by TUI and app (RFC 0003)
   kaf-app/                 native desktop app (after RFC 0003 decision)
-xtask/                     release, completions, man pages, test-cluster helpers
+crates/xtask/              release archives, package files, man pages and completions (see docs/releasing.md)
 docs/                      RFCs (this directory)
 ```
 
@@ -276,14 +276,23 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
 
 - Binary name stays `kaf`; version `2.0.0`. Config path stays `~/.kaf/config`
   (env `KAF_CONFIG` overrides; XDG path considered, see open questions).
-- Release via cargo-dist: GitHub releases (static musl Linux, macOS universal,
-  Windows), Homebrew tap, AUR `kaf-bin`, `cargo install kaf`, install script.
-  The GUI ships as `.dmg`, `.msi`, AppImage/Flatpak.
+- Release (amended 2026-12, implemented in `.github/workflows/release.yml`,
+  `publish.yml`, `crates/xtask`, `packaging/`; see [releasing](../releasing.md)): GitHub
+  releases (static musl Linux x86_64/aarch64, macOS universal, Windows x86_64) with man
+  pages, shell completions and `SHA256SUMS`, shell and PowerShell installers, Homebrew
+  tap, AUR `kaf-bin`, Krew, `cargo binstall`, and a distroless multi-arch container image.
+  **Deviation:** a hand-written workflow and `xtask` instead of cargo-dist (the Krew
+  manifest fixes the archive names and layout; man pages, completions and the universal
+  binary go into the archives; see "Why not cargo-dist" in the releasing guide).
+  **Deviation:** `cargo install kaf` from crates.io is not possible while the workspace
+  crates are internal (open question 5); `cargo install --git` and `cargo binstall`
+  work. The GUI ships as `.dmg`, `.msi`, AppImage/Flatpak (not part of this pipeline yet).
 - The Go code stays on the branch until CLI parity (M2), then `cmd/`, `pkg/`,
   `go.mod` and `godownloader.sh` are deleted. The last Go release is tagged
   `v0.2.x` and remains installable.
-- `kaf 0.2 → 2` migration notes in the README for the few intentional behavior
-  changes (partitioner default, header filter semantics, templates).
+- `kaf 0.2 → 2` migration notes for the intentional behavior changes (partitioner
+  default, header filter semantics, templates, ...): [migrating-from-0.2](../migrating-from-0.2.md)
+  (a page of its own instead of the README, since the list grew past "a few").
 
 ## Milestones
 

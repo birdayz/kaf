@@ -1,11 +1,42 @@
 [package]
 name = "kaf"
-description = "Modern CLI, TUI and desktop app for Apache Kafka"
+description = "Modern CLI, TUI and MCP server for Apache Kafka"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://github.com/birdayz/kaf"
+readme = "../../README.md"
+keywords = ["kafka", "cli", "tui", "mcp", "redpanda"]
+categories = ["command-line-utilities", "development-tools"]
+# Not on crates.io yet: the workspace crates it depends on are internal
+# (RFC 0001, open question 5). Install with
+# `cargo install --git https://github.com/birdayz/kaf --tag vX.Y.Z --locked kaf`
+# or `cargo binstall kaf` (prebuilt, see below).
 publish = false
+
+# `cargo binstall kaf --git https://github.com/birdayz/kaf`: the release archives
+# are flat (kaf[.exe] at the top level), named kaf_vX.Y.Z_<os>_<arch>.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_linux_amd64.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_linux_amd64.tar.gz"
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_linux_amd64.tar.gz"
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_linux_arm64.tar.gz"
+[package.metadata.binstall.overrides.aarch64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_linux_arm64.tar.gz"
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_darwin_universal.tar.gz"
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_darwin_universal.tar.gz"
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/kaf_v{ version }_windows_amd64.zip"
+pkg-fmt = "zip"
 
 [[bin]]
 name = "kaf"
@@ -26,6 +57,7 @@ tui = ["dep:kaf-tui"]
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+clap_mangen.workspace = true
 dirs.workspace = true
 inquire.workspace = true
 futures.workspace = true

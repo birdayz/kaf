@@ -70,8 +70,10 @@ pub struct ProduceArgs {
     /// Ignore partitions from --input jsonl and use the partitioner
     #[arg(long)]
     ignore_partition: bool,
+    /// Compression of produced batches
     #[arg(long, value_enum, default_value_t = CompressionArg::None)]
     compression: CompressionArg,
+    /// Acknowledgements to wait for before a record counts as sent
     #[arg(long, value_enum, default_value_t = AcksArg::All)]
     acks: AcksArg,
     /// Report failed records and keep going
