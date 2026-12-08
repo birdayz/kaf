@@ -444,6 +444,27 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// Inline bar for distributions (RFC 0009), `width` cells between `▕` and
+/// `▏`, with eighth-block resolution.
+pub fn bar(value: i64, max: i64, width: usize) -> String {
+    const PARTIAL: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let eighths = if max <= 0 || value <= 0 {
+        0
+    } else {
+        let total = (width * 8) as i128;
+        // Round up so any non-zero value is visible.
+        (((value.min(max) as i128) * total + max as i128 - 1) / max as i128) as usize
+    };
+    let mut s = String::with_capacity(width * 3 + 6);
+    s.push('▕');
+    for i in 0..width {
+        let filled = eighths.saturating_sub(i * 8).min(8);
+        s.push(if filled == 8 { '█' } else { PARTIAL[filled] });
+    }
+    s.push('▏');
+    s
+}
+
 pub fn group_digits(n: i64) -> String {
     let s = n.unsigned_abs().to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
@@ -522,6 +543,16 @@ mod tests {
         let mut buf = Vec::new();
         out(false, None, None).tsv(&mut buf, &t).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "A\tB\na\\tb\tc\\nd\n");
+    }
+
+    #[test]
+    fn bars() {
+        assert_eq!(bar(0, 10, 4), "▕    ▏");
+        assert_eq!(bar(10, 10, 4), "▕████▏");
+        assert_eq!(bar(5, 10, 4), "▕██  ▏");
+        assert_eq!(bar(1, 1000, 4), "▕▏   ▏", "non-zero values stay visible");
+        assert_eq!(bar(3, 0, 2), "▕  ▏");
+        assert_eq!(bar(20, 10, 2), "▕██▏");
     }
 
     #[test]

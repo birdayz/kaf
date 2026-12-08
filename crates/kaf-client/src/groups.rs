@@ -413,7 +413,7 @@ impl Client {
     /// Lag of every group with committed offsets on, or members assigned to,
     /// `topic`, including groups without active members (audit G8).
     pub async fn topic_lag(&self, topic: &str, basis: LagBasis) -> Result<TopicLag> {
-        let count = self.partition_count(topic).await?;
+        let count = self.partitions_of(topic).await?;
         let partitions: Vec<Tp> = (0..count).map(|p| (topic.to_string(), p)).collect();
         let listings = self.list_groups().await?;
         let mut failures: Vec<String> = listings
@@ -494,7 +494,7 @@ impl Client {
             return Err(Error::Config("no partitions to commit".into()));
         }
         let state = self.empty_group_state(group).await?;
-        self.check_partitions(targets.iter().map(|(t, p, _)| (t.as_str(), *p)))
+        self.validate_partitions(targets.iter().map(|(t, p, _)| (t.as_str(), *p)))
             .await?;
         let tps: Vec<Tp> = targets.iter().map(|(t, p, _)| (t.clone(), *p)).collect();
         let committed = if state.is_some() {
@@ -630,13 +630,17 @@ impl Client {
         }
     }
 
-    async fn check_partitions<'a>(&self, tps: impl Iterator<Item = (&'a str, i32)>) -> Result<()> {
+    /// Fails with a clear message when a topic or partition doesn't exist.
+    pub async fn validate_partitions<'a>(
+        &self,
+        tps: impl Iterator<Item = (&'a str, i32)>,
+    ) -> Result<()> {
         let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for (t, p) in tps {
             by_topic.entry(t).or_default().push(p);
         }
         for (topic, partitions) in by_topic {
-            let count = self.partition_count(topic).await?;
+            let count = self.partitions_of(topic).await?;
             if let Some(bad) = partitions.iter().find(|&&p| p < 0 || p >= count) {
                 return Err(Error::Config(format!(
                     "topic {topic} has {count} partition{} (0..{}); partition {bad} does not exist",
@@ -646,6 +650,18 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Partition count, with unknown topics as `TopicNotFound`.
+    async fn partitions_of(&self, topic: &str) -> Result<i32> {
+        self.partition_count(topic)
+            .await
+            .map_err(|e| match e.kafka_code() {
+                Some(c) if c == ErrorCode::UnknownTopicOrPartition.to_i16() => {
+                    Error::TopicNotFound(topic.to_string())
+                }
+                _ => e,
+            })
     }
 
     async fn fetch_committed(&self, group: &str, partitions: Option<&[Tp]>) -> Result<Committed> {

@@ -83,6 +83,11 @@ enum Command {
     Topic(cmd::topic::TopicCmd),
     /// Diagnose connectivity to the cluster step by step
     Doctor(cmd::doctor::DoctorArgs),
+    /// List consumer groups
+    Groups(cmd::group::ListArgs),
+    /// Inspect and manage consumer groups
+    #[command(subcommand)]
+    Group(cmd::group::GroupCmd),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -175,6 +180,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Command::Topics(a) => cmd::topic::list(&ctx, a).await,
             Command::Topic(c) => cmd::topic::run(&ctx, c).await,
             Command::Doctor(a) => cmd::doctor::run(&ctx, a).await,
+            Command::Groups(a) => cmd::group::list(&ctx, a).await,
+            Command::Group(c) => cmd::group::run(&ctx, c).await,
             Command::Completion { .. } => unreachable!(),
         }
     })
