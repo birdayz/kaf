@@ -21,14 +21,12 @@ fn brokers() -> Option<String> {
 }
 
 fn unique(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("groups-it-{prefix}-{nanos}")
+    kaf_testkit::unique(&format!("groups-it-{prefix}"))
 }
 
 struct Fixture {
+    /// Deletes the topic and group when the test ends, also on failure.
+    _cleanup: kaf_testkit::Cleanup,
     client: Client,
     kafka: krafka::Kafka,
     topic: String,
@@ -48,7 +46,8 @@ impl Fixture {
         };
         let client = Client::connect(&spec).await.unwrap();
         let kafka = krafka::Kafka::builder(brokers).connect().await.unwrap();
-        let topic = unique(name);
+        let cleanup = kaf_testkit::Cleanup::new(brokers);
+        let topic = cleanup.topic(unique(name));
         let created = kafka
             .admin()
             .create_topics(
@@ -68,8 +67,9 @@ impl Fixture {
             }
         }
         producer.close().await.unwrap();
-        let group = topic.replace("groups-it-", "groups-it-g-");
+        let group = cleanup.group(topic.replace("groups-it-", "groups-it-g-"));
         Self {
+            _cleanup: cleanup,
             client,
             kafka,
             topic,

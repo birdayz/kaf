@@ -19,6 +19,7 @@ kaf-k8s = { path = "crates/kaf-k8s" }
 kaf-tunnel = { path = "crates/kaf-tunnel" }
 kaf-codec = { path = "crates/kaf-codec" }
 kaf-tui = { path = "crates/kaf-tui" }
+kaf-testkit = { path = "crates/kaf-testkit" }
 
 anyhow = "1"
 apache-avro = "0.23"

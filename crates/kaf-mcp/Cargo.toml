@@ -22,6 +22,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+kaf-testkit.workspace = true
 insta.workspace = true
 rmcp = { workspace = true, features = ["client"] }
 tempfile.workspace = true

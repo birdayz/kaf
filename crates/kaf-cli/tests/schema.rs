@@ -4,7 +4,6 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -12,6 +11,8 @@ struct Env {
     brokers: String,
     registry: String,
     dir: tempfile::TempDir,
+    /// Deletes topics and subjects when the test ends, also on failure.
+    cleanup: kaf_testkit::Cleanup,
 }
 
 fn env() -> Option<Env> {
@@ -20,10 +21,12 @@ fn env() -> Option<Env> {
         (Some(brokers), Some(registry)) => {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("config"), "clusters: []\n").unwrap();
+            let cleanup = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
             Some(Env {
                 brokers,
                 registry,
                 dir,
+                cleanup,
             })
         }
         _ => {
@@ -34,11 +37,7 @@ fn env() -> Option<Env> {
 }
 
 fn unique(name: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("schema-cli-{name}-{n}")
+    kaf_testkit::unique(&format!("schema-cli-{name}"))
 }
 
 impl Env {
@@ -87,7 +86,7 @@ impl Env {
     }
 
     fn topic(&self, name: &str) -> String {
-        let t = unique(name);
+        let t = self.cleanup.topic(unique(name));
         self.ok(&["topic", "create", &t, "-p", "1", "-y"], b"");
         t
     }
@@ -103,7 +102,7 @@ impl Env {
 #[test]
 fn avro_with_references_round_trips_through_jsonl() {
     let Some(e) = env() else { return };
-    let address = unique("address");
+    let address = e.cleanup.subject(unique("address"));
     let orders = e.topic("orders");
     let copy = e.topic("orders-copy");
     let subject = format!("{orders}-value");
@@ -313,7 +312,7 @@ fn msgpack_and_listing() {
     assert_eq!(v["value_schema"]["format"], "msgpack");
 
     let ctx = unique("ctx");
-    let subject = unique("listed");
+    let subject = e.cleanup.subject(unique("listed"));
     let f = e.file("s.avsc", r#"{"type":"record","name":"R","fields":[]}"#);
     e.ok(
         &["schema", "register", &subject, "-f", &f, "--context", &ctx],
@@ -344,7 +343,7 @@ fn msgpack_and_listing() {
 fn for_topic_finds_record_strategy_subjects_by_sampling() {
     let Some(e) = env() else { return };
     let topic = e.topic("fortopic");
-    let record_subject = unique("shop.Event");
+    let record_subject = e.cleanup.subject(unique("shop.Event"));
     // A unique schema, so no subject of another run shares its ID.
     let rec = format!("Event{}", unique("r").replace('-', ""));
     let f = e.file(

@@ -48,7 +48,7 @@ async fn session_streams_real_cluster_data() {
     let profile = Profile::select(
         &Config::default(),
         &Overrides {
-            brokers: Some(vec![b]),
+            brokers: Some(vec![b.clone()]),
             ..Overrides::default()
         },
     )
@@ -60,7 +60,9 @@ async fn session_streams_real_cluster_data() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let topic = format!("tui-it-{nanos}");
+    // Deletes the topic and group when the test ends, also on failure.
+    let guard = kaf_testkit::Cleanup::new(&b);
+    let topic = guard.topic(format!("tui-it-{nanos}"));
     client
         .create_topic(
             &NewTopicSpec {
@@ -93,7 +95,7 @@ async fn session_streams_real_cluster_data() {
     producer.close().await.expect("close producer");
 
     // A committed group on the topic, so groups and lag have something to show.
-    let group = format!("tui-it-group-{nanos}");
+    let group = guard.group(format!("tui-it-group-{nanos}"));
     let mut stream = client
         .consume_group(&kaf_core::client::records::GroupConsumeOptions {
             group: group.clone(),
@@ -232,7 +234,7 @@ async fn mutations_against_a_real_broker() {
     let profile = Profile::select(
         &Config::default(),
         &Overrides {
-            brokers: Some(vec![b]),
+            brokers: Some(vec![b.clone()]),
             ..Overrides::default()
         },
     )
@@ -241,8 +243,9 @@ async fn mutations_against_a_real_broker() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let topic = format!("tui-mut-{nanos}");
-    let group = format!("tui-mut-group-{nanos}");
+    let guard = kaf_testkit::Cleanup::new(&b);
+    let topic = guard.topic(format!("tui-mut-{nanos}"));
+    let group = guard.group(format!("tui-mut-group-{nanos}"));
     let client = Client::connect(&profile.connect_spec().expect("spec"))
         .await
         .expect("connect");
@@ -454,7 +457,8 @@ async fn schemas_and_schema_chips_from_a_real_registry() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let topic = format!("tui-sr-{nanos}");
+    let guard = kaf_testkit::Cleanup::new(&b).with_registry(&url);
+    let topic = guard.topic(format!("tui-sr-{nanos}"));
     let subject_name = format!("{topic}-value");
     let registry = RegistryClient::new(RegistryConfig::new(&url)).expect("registry");
     let v1 = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"string"}]}"#;

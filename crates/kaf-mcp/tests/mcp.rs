@@ -470,7 +470,9 @@ async fn topic_tools_against_broker() {
     let Some(c) = broker_client(Tier::Admin).await else {
         return;
     };
-    let topic = format!("mcp-it-{}", std::process::id());
+    // Deletes the topic and group when the test ends, also on failure.
+    let guard = kaf_testkit::Cleanup::new(&std::env::var("KAF_TEST_BROKERS").unwrap_or_default());
+    let topic = guard.topic(kaf_testkit::unique("mcp-it"));
 
     // Dry run validates on the broker and creates nothing.
     let s = ok(&call(
@@ -678,7 +680,7 @@ async fn topic_tools_against_broker() {
     assert!(text(&r).contains("not written yet"), "{}", text(&r));
 
     // Groups: an admin commit creates the group without joining it.
-    let group = format!("mcp-it-group-{}", std::process::id());
+    let group = guard.group(kaf_testkit::unique("mcp-it-group"));
     let s = ok(&call(
         &c,
         "reset_group_offsets",
@@ -772,6 +774,8 @@ async fn schema_tools_and_decoding_against_registry() {
         eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
         return;
     };
+    // Deletes the topic and subjects when the test ends, also on failure.
+    let guard = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
     let sel = Selection {
         brokers: Some(vec![brokers]),
         schema_registry: Some(registry),
@@ -781,7 +785,7 @@ async fn schema_tools_and_decoding_against_registry() {
     let tools = c.list_all_tools().await.unwrap();
     assert!(names(&tools).contains("register_schema") && names(&tools).contains("delete_schema"));
 
-    let topic = format!("mcp-it-sr-{}", std::process::id());
+    let topic = guard.topic(kaf_testkit::unique("mcp-it-sr"));
     let subject = format!("{topic}-value");
     // Unique per run: identical schemas share one registry ID across subjects.
     let ns = format!("mcp.it{}", std::process::id());

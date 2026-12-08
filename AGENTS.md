@@ -51,3 +51,8 @@ kaf 2 is a from-scratch Rust rewrite of kaf. Read these before changing anything
   read `KAF_TEST_SASL_BROKERS=localhost:9094`.
 - Use unique topic/group names (e.g. prefixed with your work area) so parallel work
   on the same broker doesn't collide.
+- Integration tests must not leak: use `kaf-testkit` (dev-dependency). `kaf_testkit::unique("prefix")`
+  names carry their creation time, and a `kaf_testkit::Cleanup` guard (`.topic()`, `.group()`,
+  `.subject()`) deletes what the test registered when it ends, also when it panics. Leftovers of
+  killed runs: `cargo run -p kaf-testkit --bin kaf-test-sweep` lists, `-- --delete` removes known test
+  prefixes older than an hour (never `scale-*`/`cache-*`).

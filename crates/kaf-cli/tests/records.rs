@@ -3,7 +3,6 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -24,23 +23,26 @@ fn brokers() -> Option<String> {
 }
 
 fn unique(name: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("records-cli-{name}-{n}")
+    kaf_testkit::unique(&format!("records-cli-{name}"))
 }
 
 struct Env {
     brokers: String,
     config: tempfile::TempDir,
+    /// Deletes the topics and groups of the test when it ends, also on failure.
+    cleanup: kaf_testkit::Cleanup,
 }
 
 impl Env {
     fn new(brokers: String) -> Self {
         let config = tempfile::tempdir().unwrap();
         std::fs::write(config.path().join("config"), "clusters: []\n").unwrap();
-        Self { brokers, config }
+        let cleanup = kaf_testkit::Cleanup::new(&brokers);
+        Self {
+            brokers,
+            config,
+            cleanup,
+        }
     }
 
     /// Runs `kaf` with `input` on stdin; returns (stdout, stderr, success).
@@ -77,7 +79,7 @@ impl Env {
 
     async fn topic(&self, name: &str, partitions: i32) -> String {
         use krafka::admin::{CreateTopicsOptions, NewTopic};
-        let topic = unique(name);
+        let topic = self.cleanup.topic(unique(name));
         let kafka = krafka::Kafka::builder(self.brokers.as_str())
             .connect()
             .await
@@ -578,7 +580,7 @@ async fn consume_as_group_commits_only_on_request() {
 
     // Without --commit the group's offsets never move: reading twice gives
     // the same records.
-    let g1 = unique("g-nocommit");
+    let g1 = env.cleanup.group(unique("g-nocommit"));
     assert_eq!(
         count(env.ok(&["consume", &t, "-g", &g1, "-o", "value"], b"")),
         6
@@ -589,7 +591,7 @@ async fn consume_as_group_commits_only_on_request() {
     );
 
     // With --commit the next member of the group continues where this one stopped.
-    let g2 = unique("g-commit");
+    let g2 = env.cleanup.group(unique("g-commit"));
     assert_eq!(
         count(env.ok(&["consume", &t, "-g", &g2, "--commit", "-o", "value"], b"")),
         6
@@ -623,7 +625,7 @@ async fn consume_refuses_to_join_a_live_group_without_yes() {
     let env = Env::new(b.clone());
     let t = env.topic("live", 1).await;
     env.ok(&["produce", &t], b"x\ny\n");
-    let group = unique("g-live");
+    let group = env.cleanup.group(unique("g-live"));
 
     // A long-running member of the group.
     let mut follower = Command::new(kaf_bin())
@@ -676,6 +678,17 @@ async fn consume_refuses_to_join_a_live_group_without_yes() {
     .unwrap();
     assert!(ok, "{err}");
 
+    // Interrupt like a user would: the consumer leaves the group, so the group
+    // can be deleted right away (SIGKILL leaves a member until its session ends).
+    let _ = Command::new("kill")
+        .args(["-INT", &follower.id().to_string()])
+        .status();
+    for _ in 0..50 {
+        if follower.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     follower.kill().unwrap();
     follower.wait().ok();
 }

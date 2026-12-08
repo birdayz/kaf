@@ -7,7 +7,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -67,11 +66,7 @@ fn brokers() -> Option<String> {
 }
 
 fn unique(name: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("review-{name}-{n}")
+    kaf_testkit::unique(&format!("review-{name}"))
 }
 
 const TWO_CLUSTERS: &str = "current-cluster: beta
@@ -262,7 +257,8 @@ fn wrong_sasl_password_exits_4() {
 fn admin_commands_have_json_output() {
     let Some(b) = brokers() else { return };
     let env = Env::new("clusters: []\n");
-    let t = unique("json");
+    let guard = kaf_testkit::Cleanup::new(&b);
+    let t = guard.topic(unique("json"));
     let r = env.kaf(&["-b", &b, "topic", "create", &t, "-p", "2", "-y"], b"");
     assert_eq!(r.code, 0, "{}", r.stderr);
     for args in [
@@ -377,8 +373,9 @@ fn avro_schema_id_encodes_the_template_output() {
         full.extend_from_slice(args);
         env.kaf(&full, input)
     };
-    let topic = unique("p5");
-    let subject = format!("{topic}-value");
+    let guard = kaf_testkit::Cleanup::new(&b).with_registry(&reg);
+    let topic = guard.topic(unique("p5"));
+    let subject = guard.subject(format!("{topic}-value"));
     assert_eq!(
         run(&["topic", "create", &topic, "-p", "1", "-y"], b"").code,
         0
