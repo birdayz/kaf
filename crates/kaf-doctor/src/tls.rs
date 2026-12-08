@@ -26,6 +26,9 @@ use crate::report::{CertInfo, TlsInfo};
 /// Certificates expiring sooner than this are a warning.
 pub(crate) const EXPIRY_WARN_DAYS: i64 = 14;
 
+/// How a CA held in memory (from a `k8s-secret:` reference) is named in reports.
+const IN_MEMORY_CA: &str = "(from a Kubernetes secret)";
+
 /// Trust roots and client identity, loaded once per run.
 pub(crate) struct TlsSetup {
     provider: Arc<CryptoProvider>,
@@ -40,8 +43,25 @@ pub(crate) struct TlsSetup {
 impl TlsSetup {
     pub(crate) fn load(spec: &TlsSpec) -> Result<Self, String> {
         let mut roots = RootCertStore::empty();
-        match &spec.ca_file {
-            Some(path) => {
+        let ca_label = match (&spec.ca_pem, &spec.ca_file) {
+            (Some(_), _) => Some(IN_MEMORY_CA.to_string()),
+            (None, f) => f.clone(),
+        };
+        match (&spec.ca_pem, &spec.ca_file) {
+            (Some(pem), _) => {
+                let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("the TLS CA certificate is not valid PEM: {e}"))?;
+                if certs.is_empty() {
+                    return Err("the TLS CA certificate contains no certificates".into());
+                }
+                for c in certs {
+                    roots
+                        .add(c)
+                        .map_err(|e| format!("invalid CA certificate: {e}"))?;
+                }
+            }
+            (None, Some(path)) => {
                 let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
                     .map_err(|e| format!("cannot read TLS.cafile {path}: {e}"))?
                     .collect::<Result<_, _>>()
@@ -55,14 +75,30 @@ impl TlsSetup {
                         .map_err(|e| format!("TLS.cafile {path}: invalid CA certificate: {e}"))?;
                 }
             }
-            None => {
+            (None, None) => {
                 // Errors for individual unreadable system certs are not fatal.
                 let native = rustls_native_certs::load_native_certs();
                 roots.add_parsable_certificates(native.certs);
             }
         }
-        let client = match (&spec.client_cert_file, &spec.client_key_file) {
-            (Some(cert), Some(key)) => {
+        let client = match (
+            &spec.client_identity,
+            &spec.client_cert_file,
+            &spec.client_key_file,
+        ) {
+            (Some(id), _, _) => {
+                let chain: Vec<CertificateDer<'static>> =
+                    CertificateDer::pem_slice_iter(&id.cert_chain)
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| format!("the TLS client certificate is not valid PEM: {e}"))?;
+                if chain.is_empty() {
+                    return Err("the TLS client certificate contains no certificates".into());
+                }
+                let key = PrivateKeyDer::from_pem_slice(id.key_pem())
+                    .map_err(|e| format!("cannot read the TLS client private key: {e}"))?;
+                Some((chain, key))
+            }
+            (None, Some(cert), Some(key)) => {
                 let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
                     .map_err(|e| format!("cannot read TLS.clientfile {cert}: {e}"))?
                     .collect::<Result<_, _>>()
@@ -75,7 +111,7 @@ impl TlsSetup {
                 })?;
                 Some((chain, key))
             }
-            (None, None) => None,
+            (None, None, None) => None,
             _ => {
                 return Err(
                     "TLS client authentication needs both TLS.clientfile and TLS.clientkeyfile"
@@ -88,7 +124,7 @@ impl TlsSetup {
             provider: crypto_provider(),
             roots: Arc::new(roots),
             client,
-            ca_file: spec.ca_file.clone(),
+            ca_file: ca_label,
             insecure: spec.insecure,
             root_count,
         })

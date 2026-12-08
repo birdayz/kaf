@@ -70,6 +70,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.11"
 tempfile = "3"
+zeroize = "1"
 tokio-socks = "0.5"
 terminal_size = "0.4"
 thiserror = "2"

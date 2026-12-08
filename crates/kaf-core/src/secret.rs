@@ -9,7 +9,8 @@
 //!   Credential Manager, Secret Service on Linux). kaf stores onboarding secrets
 //!   as `keyring:kaf/CLUSTER/FIELD`;
 //! - `k8s-secret:NAMESPACE/NAME#KEY` reads a key of a Kubernetes Secret at
-//!   connect time (RFC 0007).
+//!   connect time (RFC 0007). TLS settings (`cafile`, `clientfile`,
+//!   `clientkeyfile`) accept it too and hold the PEM in memory only.
 
 use std::process::Command;
 
@@ -70,54 +71,14 @@ fn read_k8s(value: &str, kube_context: Option<&str>) -> Result<Vec<u8>, SecretEr
     kaf_k8s::secret::read_blocking(kube_context, &r).map_err(|e| SecretError::K8s(e.to_string()))
 }
 
-/// Resolves a config value that names a *file* (e.g. `TLS.cafile`). A
-/// `k8s-secret:` reference is fetched and written to kaf's cache directory
-/// (`<cache>/kaf/k8s/`, mode 0600) so file-based TLS settings can use it;
-/// anything else is a path and returned unchanged.
-pub fn resolve_file(value: &str, kube_context: Option<&str>) -> Result<String, SecretError> {
-    if !value.starts_with(K8S_PREFIX) {
-        return Ok(value.to_string());
-    }
-    let bytes = read_k8s(value, kube_context)?;
-    let r: kaf_k8s::SecretKeyRef = value.parse().map_err(SecretError::K8s)?;
-    let dir = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("kaf")
-        .join("k8s");
-    let path = dir.join(format!(
-        "{}-{}_{}_{}",
-        kube_context
-            .unwrap_or("current")
-            .replace(['/', ':', '\\'], "_"),
-        r.namespace,
-        r.name,
-        r.key
-    ));
-    write_private(&dir, &path, &bytes)
-        .map_err(|e| SecretError::K8s(format!("cannot write {}: {e}", path.display())))?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
-fn write_private(
-    dir: &std::path::Path,
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let _ = std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(dir);
-        opts.mode(0o600);
-    }
-    std::io::Write::write_all(&mut opts.open(&tmp)?, bytes)?;
-    std::fs::rename(tmp, path)
+/// For a `k8s-secret:` reference, the bytes of the Secret key (certificates
+/// and keys in PEM form), read in `kube_context`; `None` for anything else,
+/// which is a file path. Nothing is written to disk.
+pub fn read_pem(value: &str, kube_context: Option<&str>) -> Result<Option<Vec<u8>>, SecretError> {
+    value
+        .starts_with(K8S_PREFIX)
+        .then(|| read_k8s(value, kube_context))
+        .transpose()
 }
 
 fn resolve_plain(value: &str) -> Result<String, SecretError> {
@@ -295,7 +256,8 @@ mod tests {
         // Malformed k8s references fail before touching any cluster.
         let err = resolve("k8s-secret:no-key").unwrap_err().to_string();
         assert!(err.contains("k8s-secret:<namespace>/<name>#<key>"), "{err}");
-        assert_eq!(resolve_file("/etc/ca.pem", None).unwrap(), "/etc/ca.pem");
+        assert_eq!(read_pem("/etc/ca.pem", None).unwrap(), None);
+        assert!(read_pem("k8s-secret:bad", None).is_err());
         #[cfg(unix)]
         {
             assert_eq!(resolve("cmd:printf 's3cret\\n'").unwrap(), "s3cret");

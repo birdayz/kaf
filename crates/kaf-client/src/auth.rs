@@ -73,13 +73,17 @@ fn tls_config(t: &TlsSpec) -> Result<TlsConfig> {
     } else {
         TlsConfig::new()
     };
-    match &t.ca_file {
-        Some(ca) => c = c.with_ca_cert(ca.clone()),
-        None => c = c.with_native_roots(),
+    match (&t.ca_pem, &t.ca_file) {
+        (Some(pem), _) => c = c.with_ca_cert_pem(pem.clone()),
+        (None, Some(ca)) => c = c.with_ca_cert(ca.clone()),
+        (None, None) => c = c.with_native_roots(),
     }
-    match (&t.client_cert_file, &t.client_key_file) {
-        (Some(cert), Some(key)) => c = c.with_client_cert(cert.clone(), key.clone()),
-        (None, None) => {}
+    match (&t.client_identity, &t.client_cert_file, &t.client_key_file) {
+        (Some(id), _, _) => {
+            c = c.with_client_cert_pem(id.cert_chain.clone(), id.key_pem().to_vec());
+        }
+        (None, Some(cert), Some(key)) => c = c.with_client_cert(cert.clone(), key.clone()),
+        (None, None, None) => {}
         _ => {
             return Err(Error::Config(
                 "TLS client authentication needs both clientfile and clientkeyfile".into(),
@@ -186,7 +190,7 @@ mod tests {
             ca_file: Some("/ca.pem".into()),
             client_cert_file: Some("/client.pem".into()),
             client_key_file: Some("/client.key".into()),
-            insecure: false,
+            ..Default::default()
         };
         let auth = auth_config(&spec(
             SecurityProtocol::SaslSsl,
@@ -207,6 +211,23 @@ mod tests {
         assert_eq!(t.client_cert_path(), Some("/client.pem"));
         assert_eq!(t.client_key_path(), Some("/client.key"));
         assert_eq!(t.ca_cert_path(), Some("/ca.pem"));
+    }
+
+    #[tokio::test]
+    async fn in_memory_pem_replaces_files() {
+        let tls = TlsSpec {
+            ca_pem: Some(b"CA PEM".to_vec()),
+            client_identity: Some(crate::PemIdentity::new(b"CERT".to_vec(), b"KEY".to_vec())),
+            ..Default::default()
+        };
+        let auth = auth_config(&spec(SecurityProtocol::Ssl, None, Some(tls.clone())))
+            .await
+            .unwrap();
+        let t = auth.tls_config().unwrap();
+        assert_eq!(t.ca_cert_path(), None);
+        assert_eq!(t.client_cert_path(), None, "no file involved");
+        // The key never appears in debug output.
+        assert!(!format!("{tls:?}").contains("KEY"), "{tls:?}");
     }
 
     #[tokio::test]

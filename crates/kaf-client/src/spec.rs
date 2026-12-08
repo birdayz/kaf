@@ -81,7 +81,47 @@ pub struct TlsSpec {
     pub ca_file: Option<String>,
     pub client_cert_file: Option<String>,
     pub client_key_file: Option<String>,
+    /// CA bundle held in memory (e.g. from a `k8s-secret:` reference); used
+    /// instead of `ca_file` when set.
+    pub ca_pem: Option<Vec<u8>>,
+    /// Client certificate chain and key held in memory; used instead of the
+    /// `client_*_file` paths when set, so private keys never touch the disk.
+    pub client_identity: Option<PemIdentity>,
     pub insecure: bool,
+}
+
+/// A PEM client certificate chain and private key in memory. The key is
+/// redacted from `Debug` and wiped when dropped.
+#[derive(Clone)]
+pub struct PemIdentity {
+    pub cert_chain: Vec<u8>,
+    key: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl PemIdentity {
+    pub fn new(cert_chain: Vec<u8>, key: Vec<u8>) -> Self {
+        Self {
+            cert_chain,
+            key: zeroize::Zeroizing::new(key),
+        }
+    }
+
+    /// The private key PEM.
+    pub fn key_pem(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+impl fmt::Debug for PemIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PemIdentity")
+            .field(
+                "cert_chain",
+                &format_args!("{} bytes", self.cert_chain.len()),
+            )
+            .field("key", &"REDACTED")
+            .finish()
+    }
 }
 
 /// SASL mechanism with resolved credentials. Intentionally not `Debug`.

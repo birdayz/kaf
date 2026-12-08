@@ -28,7 +28,9 @@ pub use groups::{
     GroupMember, LagBasis, OffsetPlan, OffsetTarget, PartitionLag, PartitionOutcome, PlannedOffset,
     StreamsInfo, StreamsMemberTasks, StreamsSubtopology, TopicGroupLag, TopicLag, TopicPartitions,
 };
-pub use spec::{AwsIamSpec, ConnectSpec, OidcSpec, ProxySpec, SaslSpec, SecurityProtocol, TlsSpec};
+pub use spec::{
+    AwsIamSpec, ConnectSpec, OidcSpec, PemIdentity, ProxySpec, SaslSpec, SecurityProtocol, TlsSpec,
+};
 pub use topics::{
     ConfigChange, ConfigSource, NewTopicSpec, PartitionDetail, TopicConfig, TopicDetail, Watermarks,
 };
