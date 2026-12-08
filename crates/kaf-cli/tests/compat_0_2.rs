@@ -1762,7 +1762,9 @@ fn completion_scripts() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         let r = sb.run(&["completion", shell], b"");
         assert!(
-            r.ok() && r.out.contains("kaf") && r.out.len() > 500,
+            // kaf 2 prints a short registration script that calls back into kaf
+            // (dynamic completion of clusters, topics and groups; RFC 0002).
+            r.ok() && r.out.contains("kaf") && r.out.contains("COMPLETE"),
             "{shell}: {}",
             r.err
         );

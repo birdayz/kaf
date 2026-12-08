@@ -7,6 +7,9 @@ lists every intentional behavior change with the reason; the IDs (P1, T1, ...) r
 The commands and flags are specified in [RFC 0002](rfc/0002-cli-and-config.md) (Δ rows),
 output in [RFC 0009](rfc/0009-output-and-pipelines.md).
 
+For a flag-by-flag table that is checked by an executable test suite, see
+[compat-0.2.md](compat-0.2.md).
+
 The last Go release, [v0.2.14](https://github.com/birdayz/kaf/releases/tag/v0.2.14), stays
 installable if you need it.
 

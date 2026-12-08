@@ -137,7 +137,10 @@ fn completes_subcommands_flags_and_cluster_names_without_network() {
         "{subs:?}"
     );
     let clusters = complete(dir.path(), &["config", "use-cluster", ""], &[]);
-    assert!(clusters.starts_with(&["dev".to_owned(), "prod-eu".to_owned()]), "{clusters:?}");
+    assert!(
+        clusters.starts_with(&["dev".to_owned(), "prod-eu".to_owned()]),
+        "{clusters:?}"
+    );
     let clusters = complete(dir.path(), &["config", "remove-cluster", "pr"], &[]);
     assert_eq!(clusters, ["prod-eu"], "{clusters:?}");
     let clusters = complete(dir.path(), &["-c", "pr"], &[]);
