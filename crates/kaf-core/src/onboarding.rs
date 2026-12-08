@@ -975,7 +975,7 @@ mod tests {
             &cfg,
             &Overrides {
                 cluster: Some(c.name.clone()),
-                brokers: None,
+                ..Default::default()
             },
         )
         .unwrap()
