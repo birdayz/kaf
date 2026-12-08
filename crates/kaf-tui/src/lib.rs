@@ -205,6 +205,7 @@ fn live_target(config: &Config, overrides: &Overrides) -> Result<(String, Target
 
 async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
     let rt = tokio::runtime::Handle::current();
+    source::set_cache_config(opts.config.cache.clone());
     let (tx, mut rx) = unbounded_channel();
     let now = Instant::now();
 

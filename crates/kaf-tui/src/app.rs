@@ -24,7 +24,7 @@ use crate::model::{
     ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, SchemasView,
     SubjectDetail, TopicDetail, TopicRow,
 };
-use crate::msgs::{FindSpec, FindUpdate, WINDOW_ROWS, WindowCmd, WindowUpdate};
+use crate::msgs::{FindUpdate, WINDOW_ROWS, WindowCmd, WindowUpdate};
 use crate::mutate::{Mutation, PlanView};
 use crate::source::{Envelope, Focus, Request, StreamSpec, Update};
 use crate::theme::Styles;

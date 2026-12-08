@@ -2,8 +2,9 @@
 //! and fetches the rest (RFC 0010 "Front-end integration": `consume`,
 //! `query`, `group peek` read through the cache, output never changes).
 //!
-//! Partitions are read one after another (each in offset order); a plain
-//! stream interleaves them in poll order, which Kafka does not define either.
+//! Partitions take turns, one batch each (each in offset order), the way a
+//! consumer's polls interleave them; Kafka does not define an order across
+//! partitions either.
 
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ pub struct CachedStream {
     states: Vec<PState>,
     /// Only records with this key (answered from the key index where cached).
     key: Option<Vec<u8>>,
+    /// Where the round-robin over partitions continues.
+    rr: usize,
 }
 
 impl CachedStream {
@@ -62,6 +65,7 @@ impl CachedStream {
             ranges,
             states,
             key: None,
+            rr: 0,
         }
     }
 
@@ -78,9 +82,16 @@ impl CachedStream {
 
     async fn next(&mut self) -> Result<Option<Vec<ConsumedRecord>>> {
         loop {
-            let Some(i) = self.states.iter().position(|s| !s.done) else {
+            // Partitions take turns, a batch each, like a consumer's polls
+            // interleave them (and `head` sees every partition early).
+            let n = self.states.len();
+            let Some(i) = (0..n)
+                .map(|k| (self.rr + k) % n.max(1))
+                .find(|&i| !self.states[i].done)
+            else {
                 return Ok(None);
             };
+            self.rr = i + 1;
             let (partition, next, end, bounds) = {
                 let s = &self.states[i];
                 (s.partition, s.next, s.end, s.bounds)

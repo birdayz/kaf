@@ -173,6 +173,16 @@ struct Done {
     refresh: bool,
 }
 
+/// The `cache:` section of the config the UI was started with (so `--config`
+/// is honored); set once before the first session.
+static CACHE_CONFIG: std::sync::OnceLock<kaf_core::config::CacheConfig> =
+    std::sync::OnceLock::new();
+
+/// Tells sessions which cache settings to use (RFC 0010).
+pub fn set_cache_config(c: kaf_core::config::CacheConfig) {
+    let _ = CACHE_CONFIG.set(c);
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn run(
@@ -441,7 +451,10 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
             match connected {
                 Ok(Ok((c, n))) => Ok((
                     Backend::Live(Live {
-                        cache: kaf_core::cache::cache_for_cluster(&cluster),
+                        cache: kaf_core::cache::cache_for_cluster(
+                            CACHE_CONFIG.get().unwrap_or(&Default::default()),
+                            &cluster,
+                        ),
                         client: Arc::new(c),
                         registry,
                         registry_error,

@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use kaf_cache::{DEFAULT_BUDGET, RecordCache};
 
-use crate::config::{Cluster, Config, SizeSpec};
+use crate::config::{CacheConfig, Cluster, Config, SizeSpec};
 
 /// `--cache auto|on|off`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,18 +103,18 @@ impl CacheSettings {
 }
 
 /// The cache for a long-running front end that has no `--cache` flag (the MCP
-/// server): on unless `KAF_CACHE=off` or the cluster has `cache: false`.
-/// Reads the default config (or `KAF_CONFIG`) for `cache.max-size`.
-pub fn cache_for_cluster(cluster: &Cluster) -> Option<RecordCache> {
+/// server): on unless `KAF_CACHE=off` or the cluster has `cache: false`;
+/// `cache` is the `cache:` section of the config the front end was started
+/// with (so `--config` is honored).
+pub fn cache_for_cluster(cache: &CacheConfig, cluster: &Cluster) -> Option<RecordCache> {
     let mode = std::env::var("KAF_CACHE")
         .ok()
         .and_then(|v| v.parse::<CacheMode>().ok())
         .unwrap_or_default();
-    let config =
-        crate::config::ConfigPath::resolve(std::env::var_os("KAF_CONFIG").map(PathBuf::from))
-            .ok()
-            .and_then(|p| Config::load(&p).ok())
-            .unwrap_or_default();
+    let config = Config {
+        cache: cache.clone(),
+        ..Config::default()
+    };
     let settings = CacheSettings::resolve(&config, cluster).ok()?;
     settings
         .enabled(mode, true)

@@ -55,12 +55,19 @@ pub struct ScopedCluster {
 pub struct Scope {
     clusters: Vec<ScopedCluster>,
     default: usize,
+    /// The config's `cache:` section (RFC 0010), honoring `--config`.
+    cache: kaf_core::config::CacheConfig,
 }
 
 /// Name of the built-in default cluster when the config has none.
 pub const LOCAL: &str = "local";
 
 impl Scope {
+    /// Cache settings from the config this scope was built from.
+    pub fn cache_config(&self) -> &kaf_core::config::CacheConfig {
+        &self.cache
+    }
+
     pub fn build(config: &Config, sel: &Selection, server: Tier) -> Result<Self, ScopeError> {
         let many = sel.all_clusters || !sel.clusters.is_empty();
         if many && (sel.brokers.is_some() || sel.schema_registry.is_some()) {
@@ -106,6 +113,7 @@ impl Scope {
             return Ok(Self {
                 clusters: vec![scoped(profile)?],
                 default: 0,
+                cache: config.cache.clone(),
             });
         }
 
@@ -135,7 +143,11 @@ impl Scope {
                 .ok_or_else(|| ScopeError::DefaultNotInScope(c.clone()))?,
             None => clusters.iter().position(|x| x.current).unwrap_or(0),
         };
-        Ok(Self { clusters, default })
+        Ok(Self {
+            clusters,
+            default,
+            cache: config.cache.clone(),
+        })
     }
 
     pub fn clusters(&self) -> &[ScopedCluster] {
