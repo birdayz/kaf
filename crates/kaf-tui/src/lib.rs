@@ -248,7 +248,7 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
                     } else {
                         let o = Overrides {
                             cluster: Some(cluster.clone()),
-                            brokers: None,
+                            ..Overrides::default()
                         };
                         live_target(&opts.config, &o).map(|(_, t)| t)
                     };

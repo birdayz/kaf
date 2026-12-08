@@ -48,8 +48,8 @@ async fn session_streams_real_cluster_data() {
     let profile = Profile::select(
         &Config::default(),
         &Overrides {
-            cluster: None,
             brokers: Some(vec![b]),
+            ..Overrides::default()
         },
     )
     .expect("profile");
