@@ -281,7 +281,10 @@ async fn run(
                             Backend::Live(l) => {
                                 tail = Some(spawn_tail(l.clone(), t.clone(), spec, epoch, out.clone()));
                             }
-                            Backend::Demo(d) => d.reset_cursor(t),
+                            Backend::Demo(d) => {
+                                d.reset_cursor(t);
+                                d.set_partitions(t, spec.partitions.clone());
+                            }
                         }
                     }
                 }
