@@ -1,0 +1,13 @@
+[package]
+name = "kaf-design"
+description = "kaf design tokens (RFC 0003) shared by the TUI and the desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[lints]
+workspace = true

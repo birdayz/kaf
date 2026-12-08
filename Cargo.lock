@@ -2448,6 +2448,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaf-design"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "kaf-doctor"
 version = "2.0.0-alpha.0"
 dependencies = [
