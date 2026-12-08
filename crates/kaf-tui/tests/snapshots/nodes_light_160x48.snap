@@ -1,0 +1,101 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Nodes 6    Clusters 5                                                                                                              │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 6 ─┤
+│   Cluster lkc-9x2m7q  ·  controller 2  ·  6 brokers                                           ╭────────────────────────────────────────────────────────────╮ │
+│                                                                                               │ ✓ Copied b2-pkc-4r087.eu-central-1.aws.confluent.cloud:90… │ │
+│   ID  ADDRESS                                             RACK      ROLE        LEADERS  REPLI╰────────────────────────────────────────────────────────────╯ │
+│ ▌  1  b1-pkc-4r087.eu-central-1.aws.confluent.cloud:9092  euc1-az1  broker           61       175  ● online                                                  │
+│    2  b2-pkc-4r087.eu-central-1.aws.confluent.cloud:9092  euc1-az2  controller       62       176  ● online                                                  │
+│    3  b3-pkc-4r087.eu-central-1.aws.confluent.cloud:9092  euc1-az3  broker           64       181  ● online                                                  │
+│    4  b4-pkc-4r087.eu-central-1.aws.confluent.cloud:9092  euc1-az1  broker           63       183  ● online                                                  │
+│    5  b5-pkc-4r087.eu-central-1.aws.confluent.cloud:9092  euc1-az2  broker           61       183  ● online                                                  │
+│    6  b6-pkc-4r087.eu-central-1.aws.confluent.cloud:9092  euc1-az3  broker           58       177  ● online                                                  │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│   broker 1  ·  b1-pkc-4r087.eu-central-1.aws.confluent.cloud:9092                                                                                            │
+╰─ / filter · y copy address ───────────────────────────────────────────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-31 #57606a Reset; 32-40 #9a6700 Reset; 41-43 #cfd4dc Reset; 44-52 #57606a Reset; 53-55 #cfd4dc Reset; 56-66 #9a6700 Reset REVERSED; 67-143 #cfd4dc Reset; 144-149 #1f2328 Reset; 150-158 #57606a Reset; 159-159 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-32 #3556d6 Reset UNDERLINED; 33-34 #57606a Reset; 35-38 #1f2328 Reset; 39-46 #57606a Reset; 47-48 #8c959f Reset; 49-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 2: 0-150 #cfd4dc Reset; 151-156 #57606a Reset; 157-159 #cfd4dc Reset;
+ 3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-11 #57606a Reset; 12-21 #1f2328 Reset; 22-26 #8c959f Reset; 27-37 #57606a Reset; 38-38 #1f2328 Reset; 39-43 #8c959f Reset; 44-52 #57606a Reset; 53-95 #1f2328 Reset; 96-157 #1a7f37 #eef0f4; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 4: 0-0 #cfd4dc Reset; 1-95 #1f2328 Reset; 96-96 #1a7f37 #eef0f4; 97-97 #1f2328 #eef0f4; 98-98 #1a7f37 #eef0f4; 99-156 #1f2328 #eef0f4; 157-157 #1a7f37 #eef0f4; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 5: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-5 #57606a Reset BOLD; 6-7 #1f2328 Reset; 8-14 #57606a Reset BOLD; 15-59 #1f2328 Reset; 60-63 #57606a Reset BOLD; 64-69 #1f2328 Reset; 70-73 #57606a Reset BOLD; 74-81 #1f2328 Reset; 82-88 #57606a Reset BOLD; 89-90 #1f2328 Reset; 91-95 #57606a Reset BOLD; 96-157 #1a7f37 #eef0f4; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 6: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-4 #1f2328 #e2e9ff; 5-5 #1f2328 #e2e9ff BOLD; 6-59 #1f2328 #e2e9ff; 60-67 #57606a #e2e9ff; 68-69 #1f2328 #e2e9ff; 70-75 #57606a #e2e9ff; 76-95 #1f2328 #e2e9ff; 96-98 #57606a #e2e9ff; 99-100 #1f2328 #e2e9ff; 101-102 #1a7f37 #e2e9ff; 103-108 #57606a #e2e9ff; 109-157 #1f2328 #e2e9ff; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 7: 0-0 #cfd4dc Reset; 1-4 #1f2328 Reset; 5-5 #1f2328 Reset BOLD; 6-59 #1f2328 Reset; 60-67 #57606a Reset; 68-69 #1f2328 Reset; 70-79 #3556d6 Reset; 80-95 #1f2328 Reset; 96-98 #57606a Reset; 99-100 #1f2328 Reset; 101-102 #1a7f37 Reset; 103-108 #57606a Reset; 109-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 8: 0-0 #cfd4dc Reset; 1-4 #1f2328 Reset; 5-5 #1f2328 Reset BOLD; 6-59 #1f2328 Reset; 60-67 #57606a Reset; 68-69 #1f2328 Reset; 70-75 #57606a Reset; 76-95 #1f2328 Reset; 96-98 #57606a Reset; 99-100 #1f2328 Reset; 101-102 #1a7f37 Reset; 103-108 #57606a Reset; 109-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 9: 0-0 #cfd4dc Reset; 1-4 #1f2328 Reset; 5-5 #1f2328 Reset BOLD; 6-59 #1f2328 Reset; 60-67 #57606a Reset; 68-69 #1f2328 Reset; 70-75 #57606a Reset; 76-95 #1f2328 Reset; 96-98 #57606a Reset; 99-100 #1f2328 Reset; 101-102 #1a7f37 Reset; 103-108 #57606a Reset; 109-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+10: 0-0 #cfd4dc Reset; 1-4 #1f2328 Reset; 5-5 #1f2328 Reset BOLD; 6-59 #1f2328 Reset; 60-67 #57606a Reset; 68-69 #1f2328 Reset; 70-75 #57606a Reset; 76-95 #1f2328 Reset; 96-98 #57606a Reset; 99-100 #1f2328 Reset; 101-102 #1a7f37 Reset; 103-108 #57606a Reset; 109-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+11: 0-0 #cfd4dc Reset; 1-4 #1f2328 Reset; 5-5 #1f2328 Reset BOLD; 6-59 #1f2328 Reset; 60-67 #57606a Reset; 68-69 #1f2328 Reset; 70-75 #57606a Reset; 76-95 #1f2328 Reset; 96-98 #57606a Reset; 99-100 #1f2328 Reset; 101-102 #1a7f37 Reset; 103-108 #57606a Reset; 109-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+12: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+13: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+14: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+15: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+16: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+17: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+18: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+19: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+20: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+21: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+23: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+24: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+25: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+26: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+27: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+28: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+29: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+30: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+31: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+32: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+33: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+34: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+35: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+36: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+37: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+38: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+39: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+40: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+41: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+42: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+43: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+44: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+45: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+46: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-11 #1f2328 Reset BOLD; 12-16 #8c959f Reset; 17-66 #57606a Reset; 67-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+47: 0-2 #cfd4dc Reset; 3-3 #1f2328 Reset BOLD; 4-10 #57606a Reset; 11-13 #8c959f Reset; 14-14 #1f2328 Reset BOLD; 15-27 #57606a Reset; 28-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;

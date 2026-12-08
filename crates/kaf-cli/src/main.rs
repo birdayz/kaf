@@ -114,6 +114,9 @@ enum Command {
     Schemas(cmd::schema::SchemasArgs),
     /// Browse and manage the Schema Registry
     Schema(cmd::schema::SchemaArgs),
+    /// Interactive terminal UI
+    #[cfg(feature = "tui")]
+    Ui(cmd::ui::UiArgs),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -232,6 +235,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         yes: cli.yes,
         routes: Default::default(),
     };
+    // The TUI runs its own multi-threaded runtime.
+    #[cfg(feature = "tui")]
+    if let Command::Ui(args) = cli.command {
+        return cmd::ui::run(&ctx, args);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -254,6 +262,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Command::Schemas(a) => cmd::schema::list(&ctx, a).await,
             Command::Schema(a) => cmd::schema::run(&ctx, a).await,
             Command::Completion { .. } => unreachable!(),
+            #[cfg(feature = "tui")]
+            Command::Ui(_) => unreachable!(),
         }
     })
 }

@@ -2,6 +2,7 @@
 //! operations. Front ends (CLI, TUI, app, MCP) call into this crate; nothing here
 //! prints, prompts or exits.
 
+pub mod browse;
 pub mod config;
 pub mod onboarding;
 pub mod partition;
