@@ -152,6 +152,60 @@ pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
     .await
 }
 
+/// Prints a finite stream of records (`group peek`) like `consume` does:
+/// same formats (`-o`), decoders and C1 termination. Returns records printed.
+pub async fn print_peek(
+    ctx: &Ctx,
+    mut stream: RecordStream,
+    decoder: &DecoderChain,
+    codec: &Decoder,
+) -> anyhow::Result<u64> {
+    let format = RecordFormat::from_output(ctx.out.format, ctx.out.tty)?;
+    let writer = RecordWriter::new(format, b"\n".to_vec(), false, &ctx.out);
+    let filter = RecordFilter {
+        key: None,
+        headers: Vec::new(),
+        grep: None,
+    };
+    let a = ConsumeArgs::peek();
+    let printed = run(&mut stream, &writer, &filter, &a, decoder, codec).await;
+    let closed = stream.close().await;
+    let printed = printed?;
+    closed?;
+    Ok(printed)
+}
+
+impl ConsumeArgs {
+    /// Defaults for reading a bounded range without commits or limits.
+    fn peek() -> Self {
+        Self {
+            topic: String::new(),
+            offset: None,
+            follow: false,
+            tail: None,
+            limit_messages: None,
+            max_messages: None,
+            partitions: Vec::new(),
+            group: None,
+            commit: false,
+            read_committed: false,
+            filter: FilterArgs {
+                headers: Vec::new(),
+                key: None,
+                grep: None,
+                all_partitions: false,
+                partitioner: None,
+            },
+            template: None,
+            nul: false,
+            delimiter: None,
+            exact: false,
+            raw: false,
+            decode: DecodeArgs::default(),
+        }
+    }
+}
+
 pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     let format = if let Some(t) = &a.template {
         RecordFormat::Template(parse_template(t)?)

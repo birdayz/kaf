@@ -11,9 +11,10 @@ pub mod record;
 pub mod record_codec;
 pub mod schema_registry;
 pub mod secret;
-pub mod time;
 pub mod topics;
 pub mod via;
 
 pub use kaf_client as client;
+/// One parser/formatter for times, shared with kaf-client's offset targets.
+pub use kaf_client::time;
 pub use kaf_codec as codec;

@@ -282,11 +282,51 @@ impl Client {
             });
         }
 
+        self.open_stream(&opts.topic, ranges, opts.follow, opts.read_committed)
+            .await
+    }
+
+    /// Reads explicit `[start, end)` offset ranges of `topic` without a
+    /// group (`group peek`). Ranges are clamped to each partition's log and
+    /// to the end snapshot, so a range past the end terminates (audit C3).
+    pub async fn consume_ranges(
+        &self,
+        topic: &str,
+        wanted: &[(i32, i64, i64)],
+        read_committed: bool,
+    ) -> Result<RecordStream> {
+        let partitions: Vec<i32> = wanted.iter().map(|w| w.0).collect();
+        let offsets = self
+            .partition_offsets(topic, Some(&partitions), read_committed)
+            .await?;
+        let mut ranges = Vec::with_capacity(offsets.len());
+        for o in &offsets {
+            let Some(&(_, start, end)) = wanted.iter().find(|w| w.0 == o.partition) else {
+                continue;
+            };
+            let high = o.high.max(o.low);
+            ranges.push(PartitionRange {
+                partition: o.partition,
+                low: o.low,
+                start: Some(start.clamp(o.low, high)),
+                end: Some(end.clamp(o.low, high)),
+            });
+        }
+        self.open_stream(topic, ranges, false, read_committed).await
+    }
+
+    async fn open_stream(
+        &self,
+        topic: &str,
+        ranges: Vec<PartitionRange>,
+        follow: bool,
+        read_committed: bool,
+    ) -> Result<RecordStream> {
         let consumer = self
             .kafka
             .consumer_without_group()
             .auto_offset_reset(AutoOffsetReset::Earliest)
-            .isolation_level(isolation(opts.read_committed))
+            .isolation_level(isolation(read_committed))
             .build()
             .await
             .map_err(Error::from_krafka)?;
@@ -303,13 +343,13 @@ impl Client {
         }
         if !assign.is_empty() {
             consumer
-                .assign(&opts.topic, assign.clone())
+                .assign(topic, assign.clone())
                 .await
                 .map_err(Error::from_krafka)?;
             for r in ranges.iter().filter(|r| assign.contains(&r.partition)) {
                 if let Some(start) = r.start {
                     consumer
-                        .seek(&opts.topic, r.partition, start)
+                        .seek(topic, r.partition, start)
                         .await
                         .map_err(Error::from_krafka)?;
                 }
@@ -317,10 +357,10 @@ impl Client {
         }
         Ok(RecordStream {
             consumer,
-            topic: opts.topic.clone(),
+            topic: topic.to_string(),
             partitions,
             ranges,
-            follow: opts.follow,
+            follow,
             group: None,
             poll_timeout: POLL_TIMEOUT,
         })

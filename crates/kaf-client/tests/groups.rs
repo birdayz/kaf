@@ -327,6 +327,39 @@ async fn admin_commit_creates_a_new_group() {
     f.cleanup().await;
 }
 
+/// `group peek` reads: ranges are clamped to the log and end at the snapshot
+/// (audit C3), also when the range reaches past the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn peek_ranges_terminate() {
+    let Some(brokers) = brokers() else { return };
+    let f = Fixture::new(&brokers, "peek").await;
+    let mut stream = f
+        .client
+        .consume_ranges(
+            &f.topic,
+            &[(0, 7, 1_000_000), (1, -5, 2), (2, 10, 11)],
+            false,
+        )
+        .await
+        .unwrap();
+    let mut got: Vec<(i32, i64)> = Vec::new();
+    while let Some(batch) = tokio::time::timeout(Duration::from_secs(30), stream.next_batch())
+        .await
+        .expect("peek must terminate")
+        .unwrap()
+    {
+        got.extend(batch.iter().map(|r| (r.partition, r.offset)));
+    }
+    stream.close().await.unwrap();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![(0, 7), (0, 8), (0, 9), (1, 0), (1, 1)],
+        "p2 starts at the end, so nothing"
+    );
+    f.cleanup().await;
+}
+
 /// audit G6: an open transaction holds the last stable offset below the high
 /// watermark; read_committed lag ignores the in-flight records.
 #[tokio::test(flavor = "multi_thread")]

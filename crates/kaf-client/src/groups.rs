@@ -8,13 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use futures::{StreamExt, stream};
 use krafka::admin::{
     ConsumerGroupDescription, DeleteConsumerGroupsOptions, DescribeConsumerGroupsOptions,
-    GroupOffset, ListConsumerGroupOffsetsOptions, ListConsumerGroupsOptions, ListOffsetsOptions,
-    ListedOffset, OffsetSpec, TopicPartition,
+    DescribeShareGroupsOptions, DescribeStreamsGroupsOptions, GroupOffset,
+    ListConsumerGroupOffsetsOptions, ListConsumerGroupsOptions, ListOffsetsOptions, ListedOffset,
+    OffsetSpec, TopicPartition,
 };
 use krafka::error::{ErrorCode, KrafkaError};
 use serde::Serialize;
 
-pub use target::{OffsetTarget, format_rfc3339_ms};
+pub use target::OffsetTarget;
 
 use crate::{Client, Error, Result};
 
@@ -77,6 +78,33 @@ pub struct GroupDescription {
     /// KIP-848 groups only.
     pub group_epoch: Option<i32>,
     pub members: Vec<GroupMember>,
+    /// Kafka Streams groups (KIP-1071): topology and tasks per member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streams: Option<StreamsInfo>,
+}
+
+/// What a streams group (KIP-1071) knows beyond plain membership.
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamsInfo {
+    pub topology_epoch: Option<i32>,
+    pub subtopologies: Vec<StreamsSubtopology>,
+    pub members: Vec<StreamsMemberTasks>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamsSubtopology {
+    pub id: String,
+    pub source_topics: Vec<String>,
+}
+
+/// Tasks of one member, as `subtopology_partition` (e.g. `0_3`).
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamsMemberTasks {
+    pub member_id: String,
+    pub process_id: String,
+    pub active: Vec<String>,
+    pub standby: Vec<String>,
+    pub warmup: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -309,13 +337,133 @@ impl Client {
             .collect())
     }
 
+    /// Describes listed groups by their type: classic and KIP-848 consumer
+    /// groups, share groups (KIP-932) and streams groups (KIP-1071) each use
+    /// their own protocol (audit G9). One result per listing, in order.
+    pub async fn describe_listed(
+        &self,
+        listed: &[GroupListing],
+    ) -> Result<Vec<Result<GroupDescription>>> {
+        let names_of = |t: &str| -> Vec<String> {
+            listed
+                .iter()
+                .filter(|g| g.group_type == t)
+                .map(|g| g.name.clone())
+                .collect()
+        };
+        let (share, streams) = (names_of("share"), names_of("streams"));
+        let other: Vec<String> = listed
+            .iter()
+            .filter(|g| !matches!(g.group_type.as_str(), "share" | "streams"))
+            .map(|g| g.name.clone())
+            .collect();
+        let mut results: HashMap<String, Result<GroupDescription>> = HashMap::new();
+        if !share.is_empty() {
+            let mut r = self
+                .admin
+                .describe_share_groups(&share, DescribeShareGroupsOptions::default())
+                .await
+                .map_err(Error::from_krafka)?;
+            for n in &share {
+                let v = match r.remove(n) {
+                    Some(Ok(d)) => Ok(share_description(d)),
+                    Some(Err(e)) => Err(group_error(n, e)),
+                    None => Err(no_group_answer(n)),
+                };
+                results.insert(n.clone(), v);
+            }
+        }
+        if !streams.is_empty() {
+            let mut r = self
+                .admin
+                .describe_streams_groups(&streams, DescribeStreamsGroupsOptions::default())
+                .await
+                .map_err(Error::from_krafka)?;
+            for n in &streams {
+                let v = match r.remove(n) {
+                    Some(Ok(d)) => Ok(streams_description(d)),
+                    Some(Err(e)) => Err(group_error(n, e)),
+                    None => Err(no_group_answer(n)),
+                };
+                results.insert(n.clone(), v);
+            }
+        }
+        for (n, d) in other.iter().zip(self.describe_groups(&other).await?) {
+            results.insert(n.clone(), d);
+        }
+        Ok(listed
+            .iter()
+            .map(|g| {
+                results
+                    .remove(&g.name)
+                    .unwrap_or_else(|| Err(no_group_answer(&g.name)))
+            })
+            .collect())
+    }
+
+    /// Lag of a share group (KIP-932): its share-partition start offset
+    /// plays the committed offset; the broker reports the lag itself (Kafka
+    /// 4.3+), otherwise it is computed from the end offset.
+    pub async fn share_group_lag(&self, group: &str, basis: LagBasis) -> Result<GroupLag> {
+        let offsets = self
+            .admin
+            .describe_share_group_offsets(group, Default::default())
+            .await
+            .map_err(|e| group_error(group, e))?;
+        let tps: Vec<Tp> = offsets.keys().map(kaf_tp).collect();
+        let ends = self.partition_ends(tps.iter()).await?;
+        let mut rows = BTreeMap::new();
+        let mut reported: HashMap<Tp, Option<i64>> = HashMap::new();
+        for (tp, r) in offsets {
+            let key = kaf_tp(&tp);
+            let (row, lag) = match r {
+                Ok(o) => (
+                    Row {
+                        committed: Ok(Some(o.start_offset)),
+                        metadata: None,
+                        member: None,
+                    },
+                    o.lag,
+                ),
+                Err(e) => (
+                    Row {
+                        committed: Err(Error::from_krafka(e)),
+                        metadata: None,
+                        member: None,
+                    },
+                    None,
+                ),
+            };
+            reported.insert(key.clone(), lag);
+            rows.insert(key, row);
+        }
+        let mut lag = build_lag(group, basis, rows, &ends);
+        // Prefer the coordinator's own number: in-flight records can make
+        // "end - start" too high.
+        for p in &mut lag.partitions {
+            if let Some(Some(l)) = reported.get(&(p.topic.clone(), p.partition)) {
+                p.lag = Some(*l);
+            }
+        }
+        lag.total_lag = lag.partitions.iter().filter_map(|p| p.lag).sum();
+        Ok(lag)
+    }
+
     /// Describes one group. Unknown (`Dead`) groups are `GroupNotFound`.
     pub async fn describe_group(&self, name: &str) -> Result<GroupDescription> {
-        let d = self
-            .describe_groups(&[name.to_string()])
+        // Share and streams groups have their own describe APIs, so the type
+        // comes first (a unknown name falls through to the classic path).
+        let listed = self
+            .list_groups()
             .await?
-            .pop()
-            .unwrap_or_else(|| Err(Error::GroupNotFound(name.to_string())))?;
+            .groups
+            .into_iter()
+            .find(|g| g.name == name);
+        let d = match listed {
+            Some(g) => self.describe_listed(&[g]).await?.pop(),
+            None => self.describe_groups(&[name.to_string()]).await?.pop(),
+        }
+        .unwrap_or_else(|| Err(Error::GroupNotFound(name.to_string())))?;
         // Older brokers answer DescribeGroups for unknown groups with "Dead".
         if d.state.eq_ignore_ascii_case("dead") && d.members.is_empty() {
             return Err(Error::GroupNotFound(name.to_string()));
@@ -429,13 +577,15 @@ impl Client {
             .map(|f| format!("broker {}: {}", f.broker, f.error))
             .collect();
         // Share groups keep their offsets elsewhere (KIP-932).
-        let names: Vec<String> = listings
+        let listed: Vec<&GroupListing> = listings
             .groups
             .iter()
             .filter(|g| g.group_type != "share")
-            .map(|g| g.name.clone())
             .collect();
-        let descriptions = self.describe_groups(&names).await?;
+        let names: Vec<String> = listed.iter().map(|g| g.name.clone()).collect();
+        let descriptions = self
+            .describe_listed(&listed.iter().map(|g| (*g).clone()).collect::<Vec<_>>())
+            .await?;
         // Built up front so the future stays Send (see groups_lag).
         let fetches: Vec<_> = names
             .iter()
@@ -738,6 +888,101 @@ fn no_answer((t, p): &Tp) -> Error {
 }
 
 /// Maps group-level Kafka errors to kaf errors.
+fn no_group_answer(group: &str) -> Error {
+    Error::Other(format!("no answer for group {group}"))
+}
+
+fn share_description(d: krafka::admin::ShareGroupDescription) -> GroupDescription {
+    GroupDescription {
+        name: d.group_id,
+        state: d.group_state,
+        group_type: "share".into(),
+        protocol_type: None,
+        assignor: Some(d.assignor_name).filter(|a| !a.is_empty()),
+        group_epoch: Some(d.group_epoch),
+        streams: None,
+        members: d
+            .members
+            .into_iter()
+            .map(|m| GroupMember {
+                member_id: m.member_id,
+                instance_id: None,
+                client_id: m.client_id,
+                client_host: m.client_host,
+                rack: m.rack_id,
+                subscribed_topics: Some(m.subscribed_topic_names),
+                assignment: Some(
+                    m.assignment
+                        .into_iter()
+                        .map(|a| TopicPartitions {
+                            topic: a.topic_name,
+                            partitions: a.partitions,
+                        })
+                        .collect(),
+                ),
+            })
+            .collect(),
+    }
+}
+
+fn streams_description(d: krafka::admin::DescribedStreamsGroup) -> GroupDescription {
+    let tasks = |ids: Vec<krafka::admin::StreamsTaskIds>| -> Vec<String> {
+        ids.into_iter()
+            .flat_map(|t| {
+                let id = t.subtopology_id;
+                t.partitions.into_iter().map(move |p| format!("{id}_{p}"))
+            })
+            .collect()
+    };
+    let topology = d.topology;
+    let info = StreamsInfo {
+        topology_epoch: topology.as_ref().map(|t| t.epoch),
+        subtopologies: topology
+            .and_then(|t| t.subtopologies)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| StreamsSubtopology {
+                id: s.subtopology_id,
+                source_topics: s.source_topics,
+            })
+            .collect(),
+        members: d
+            .members
+            .iter()
+            .map(|m| StreamsMemberTasks {
+                member_id: m.member_id.clone(),
+                process_id: m.process_id.clone(),
+                active: tasks(m.assignment.active_tasks.clone()),
+                standby: tasks(m.assignment.standby_tasks.clone()),
+                warmup: tasks(m.assignment.warmup_tasks.clone()),
+            })
+            .collect(),
+    };
+    GroupDescription {
+        name: d.group_id,
+        state: d.group_state,
+        group_type: "streams".into(),
+        protocol_type: None,
+        assignor: None,
+        group_epoch: Some(d.group_epoch),
+        streams: Some(info),
+        members: d
+            .members
+            .into_iter()
+            .map(|m| GroupMember {
+                member_id: m.member_id,
+                instance_id: m.instance_id,
+                client_id: m.client_id,
+                client_host: m.client_host,
+                rack: m.rack_id,
+                subscribed_topics: None,
+                // Streams assigns tasks, not partitions; see `streams`.
+                assignment: None,
+            })
+            .collect(),
+    }
+}
+
 fn group_error(group: &str, e: KrafkaError) -> Error {
     match e {
         KrafkaError::Broker {
@@ -778,6 +1023,7 @@ fn description(d: ConsumerGroupDescription) -> GroupDescription {
         protocol_type: d.protocol_type.filter(|p| !p.is_empty()),
         assignor: d.assignor.filter(|a| !a.is_empty()),
         group_epoch: d.group_epoch,
+        streams: None,
         members: d
             .members
             .into_iter()
