@@ -9,12 +9,14 @@ mod search;
 mod settings;
 mod stream;
 mod topic;
+mod view;
 mod window;
 
 pub use search::{Direction, SearchEvent, SearchPattern, SearchProgress, SearchSpec};
 pub use settings::{CacheMode, CacheSettings, cache_for_cluster, default_dir, parse_size};
 pub use stream::{RecordSource, cached_consume, cached_ranges};
 pub use topic::{CacheStats, CachedTopic, FETCH_CHUNK, StatsSnapshot, WarmProgress, divergence};
+pub use view::{RowCache, ViewMode, ViewWindow};
 pub use window::MergeCursor;
 
 pub use kaf_cache::{Field, RecordCache, TopicUsage};
