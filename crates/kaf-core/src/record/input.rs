@@ -6,8 +6,8 @@ use std::io::BufRead;
 
 use serde_json::value::RawValue;
 
-use super::time::parse_timestamp;
 use super::{Bytes, Encoding, Header, ProduceRecord, RecordError, b64_decode, hex_decode, json};
+use crate::time::parse_timestamp;
 
 /// How stdin is cut into units (one record each, before `--repeat`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -6,7 +6,7 @@
 use minijinja::{Environment, UndefinedBehavior, context};
 
 use super::RecordError;
-use super::time::{format_utc, now_ms};
+use crate::time::{format_utc, now_ms};
 
 /// A template engine with kaf's functions registered.
 pub struct Templates {

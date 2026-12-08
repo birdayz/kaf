@@ -201,10 +201,10 @@ impl Client {
             None => (0..count).collect(),
         };
         let lows = self
-            .list_offsets(topic, &wanted, AdminOffsetSpec::Earliest, false)
+            .list_offsets_isolated(topic, &wanted, AdminOffsetSpec::Earliest, false)
             .await?;
         let highs = self
-            .list_offsets(topic, &wanted, AdminOffsetSpec::Latest, read_committed)
+            .list_offsets_isolated(topic, &wanted, AdminOffsetSpec::Latest, read_committed)
             .await?;
         Ok(wanted
             .iter()
@@ -216,7 +216,8 @@ impl Client {
             .collect())
     }
 
-    async fn list_offsets(
+    /// ListOffsets with an isolation level (LSO as "latest" with read_committed).
+    async fn list_offsets_isolated(
         &self,
         topic: &str,
         partitions: &[i32],
@@ -249,13 +250,11 @@ impl Client {
         let wanted: Vec<i32> = offsets.iter().map(|o| o.partition).collect();
         let at_time = match opts.start {
             StartOffset::Timestamp(ts) => Some(
-                self.list_offsets(
-                    &opts.topic,
-                    &wanted,
-                    AdminOffsetSpec::Timestamp(ts),
-                    opts.read_committed,
-                )
-                .await?,
+                self.offsets_for_timestamp(&opts.topic, &wanted, ts)
+                    .await?
+                    .into_iter()
+                    .map(|(p, r)| r.map(|o| (p, o)))
+                    .collect::<Result<HashMap<i32, i64>>>()?,
             ),
             _ => None,
         };
@@ -272,7 +271,7 @@ impl Client {
                     .and_then(|m| m.get(&o.partition))
                     .copied()
                     .filter(|&off| off >= 0)
-                    .unwrap_or(o.high),
+                    .map_or(o.high, |off| off.min(o.high)),
                 StartOffset::Tail(n) => o.high.saturating_sub(n.max(0)).max(o.low),
             };
             ranges.push(PartitionRange {

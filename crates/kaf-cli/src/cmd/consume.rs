@@ -9,8 +9,9 @@ use kaf_core::client::{ConsumeOptions, GroupConsumeOptions, RecordStream, StartO
 use kaf_core::record::decode::DecoderChain;
 use kaf_core::record::filter::{HeaderFilter, RecordFilter};
 use kaf_core::record::format::DecodedRecord;
+use kaf_core::record::offset::parse_start_offset;
 use kaf_core::record::partitioner::Strategy;
-use kaf_core::record::time::{now_ms, parse_start_offset};
+use kaf_core::time::now_ms;
 
 use crate::Ctx;
 use crate::record_out::{RecordFormat, RecordWriter, parse_delimiter, parse_template};

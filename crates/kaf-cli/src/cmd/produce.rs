@@ -11,8 +11,8 @@ use kaf_core::client::{
 use kaf_core::record::input::{InputFormat, InputRecord, Split, Units, parse_unit};
 use kaf_core::record::partitioner::Strategy;
 use kaf_core::record::template::Templates;
-use kaf_core::record::time::{now_ms, parse_timestamp};
 use kaf_core::record::{RecordError, b64_decode};
+use kaf_core::time::{now_ms, parse_timestamp};
 use serde::Serialize;
 use tokio::sync::mpsc;
 

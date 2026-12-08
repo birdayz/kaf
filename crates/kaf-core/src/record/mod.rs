@@ -11,9 +11,9 @@ pub mod filter;
 pub mod format;
 pub mod input;
 pub mod json;
+pub mod offset;
 pub mod partitioner;
 pub mod template;
-pub mod time;
 
 pub use kaf_client::{
     Bytes, ConsumedRecord as Record, Header, ProduceRecord, StartOffset, TimestampType,
@@ -51,8 +51,8 @@ pub enum RecordError {
     /// Invalid produce input; `line` is 1-based.
     #[error("line {line}: {message}")]
     Input { line: u64, message: String },
-    #[error("invalid timestamp {input:?}: {hint}")]
-    Timestamp { input: String, hint: String },
+    #[error(transparent)]
+    Time(#[from] crate::time::TimeError),
     #[error("invalid offset {input:?}: {hint}")]
     Offset { input: String, hint: String },
     #[error("{0}")]

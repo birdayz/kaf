@@ -6,8 +6,8 @@ use serde::ser::SerializeMap;
 use serde_json::value::RawValue;
 
 use super::decode::{Decoded, SchemaInfo, ValueDecoder};
-use super::time::{format_go_local, format_utc};
 use super::{Encoding, Header, Record, TimestampType, b64_encode, json};
+use crate::time::{format_go_local, format_utc};
 
 /// A record with its key and value run through the decode hook.
 #[derive(Clone, Debug)]

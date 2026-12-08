@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use kaf_core::record::decode::Decoded;
 use kaf_core::record::format::{DecodedRecord, to_json_each_row, to_json_v02, to_jsonl};
 use kaf_core::record::json::{self, Token};
-use kaf_core::record::time::{format_local_human, format_relative, now_ms};
 use kaf_core::record::{Header, TimestampType, b64_encode, hex_encode};
+use kaf_core::time::{format_local_human, format_relative, now_ms};
 
 use crate::output::{Format, Out, Style};
 
