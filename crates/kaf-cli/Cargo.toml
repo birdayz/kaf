@@ -79,6 +79,11 @@ tracing-subscriber.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 
+# musl's malloc is several times slower than glibc's and the release binaries are
+# static musl builds (docs/performance.md): every record allocates.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 kaf-testkit.workspace = true
 krafka.workspace = true

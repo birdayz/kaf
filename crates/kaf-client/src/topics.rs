@@ -917,6 +917,47 @@ impl Client {
         }
     }
 
+    /// Waits (briefly, best effort) until the brokers' metadata no longer has
+    /// `topics`. The controller commits before the brokers have applied a
+    /// change, so without this a `kaf topics` right after `kaf topic delete`
+    /// could still show the topic (kaf used to hide that race behind a 100 ms
+    /// metadata backoff; `create_topic_and_wait` covers creation).
+    async fn wait_until_gone(&self, mut topics: Vec<String>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(described) = self
+                .admin
+                .describe_topics(topics.iter(), DescribeTopicsOptions::default())
+                .await
+            {
+                topics.retain(|t| matches!(described.get(t), Some(Ok(_))));
+            }
+            if topics.is_empty() || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Like [`wait_until_gone`](Self::wait_until_gone), for a topic that
+    /// should now have `total` partitions.
+    async fn wait_for_partition_count(&self, topic: &str, total: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready = self
+                .admin
+                .describe_topics([topic], DescribeTopicsOptions::default())
+                .await
+                .is_ok_and(
+                    |m| matches!(m.get(topic), Some(Ok(t)) if t.partitions.len() as i32 >= total),
+                );
+            if ready || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Deletes topics. Returns a result per topic, in the given order.
     pub async fn delete_topics(&self, names: &[String]) -> Result<Vec<(String, Result<()>)>> {
         self.topics_changed.store(true, Ordering::Relaxed);
@@ -925,7 +966,7 @@ impl Client {
             .delete_topics(names, DeleteTopicsOptions::default())
             .await
             .map_err(Error::from_krafka)?;
-        Ok(names
+        let results: Vec<(String, Result<()>)> = names
             .iter()
             .map(|n| {
                 let r = match res.remove(n) {
@@ -934,7 +975,14 @@ impl Client {
                 };
                 (n.clone(), r)
             })
-            .collect())
+            .collect();
+        let deleted: Vec<String> = results
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n.clone())
+            .collect();
+        self.wait_until_gone(deleted).await;
+        Ok(results)
     }
 
     /// Applies incremental config changes to a topic (IncrementalAlterConfigs).
@@ -1005,12 +1053,13 @@ impl Client {
                 )));
             }
         }
-        let Some(assignments) = assignments else {
-            return Ok(());
-        };
         if validate_only {
             return Ok(());
         }
+        self.wait_for_partition_count(topic, total).await;
+        let Some(assignments) = assignments else {
+            return Ok(());
+        };
         let targets: Vec<(i32, Vec<i32>)> = assignments
             .iter()
             .enumerate()

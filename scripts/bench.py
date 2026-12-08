@@ -90,7 +90,7 @@ def throughput(a):
         for kind in sets:
             data = "%s/%s.txt" % (d, kind)
             t = "%s-%s-" % (tag, kind)
-            row("kaf %s" % kind, "%s produce %sKaf -y" % (a.kaf, t), kind, data)
+            row("kaf %s" % kind, "%s produce %skaf -y" % (a.kaf, t), kind, data)
             if kcat:
                 extra = "-X message.max.bytes=2000000" if kind == "large" else ""
                 row("kcat %s" % kind, "%s -P -b %s -t %skcat -q %s" % (KCAT, brokers, t, extra), kind, data)
