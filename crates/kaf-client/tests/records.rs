@@ -223,3 +223,61 @@ async fn produce_preserves_nulls_empties_headers_and_timestamps() {
         0
     );
 }
+
+/// Finishing one partition early (`consume -l N`) must not stall the others:
+/// its undelivered, buffered records used to fill the engine's buffer cap, so
+/// polls returned empty at once and the others were never fetched (scale
+/// fixture: `consume -l 5` on 6 partitions spun at 100% CPU).
+#[tokio::test]
+async fn finishing_a_partition_does_not_stall_the_others() {
+    let Some(b) = brokers() else { return };
+    let (client, _kafka, topic) = setup(&b, "finish", 3).await;
+    let p = client.producer(&ProducerOptions::default()).await.unwrap();
+    let mut pending = Vec::new();
+    for i in 0..2400 {
+        pending.push(
+            p.enqueue(
+                &topic,
+                ProduceRecord {
+                    value: Some(Bytes::from(format!("v{i}"))),
+                    partition: Some(i % 3),
+                    ..ProduceRecord::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    for d in pending {
+        d.await.unwrap();
+    }
+    p.close().await.unwrap();
+
+    let got = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut stream = client
+            .consume(&opts(&topic, StartOffset::Earliest, false))
+            .await
+            .unwrap();
+        let mut per = [0usize; 3];
+        let mut finished = false;
+        while let Some(batch) = stream.next_batch().await.unwrap() {
+            for r in batch {
+                per[r.partition as usize] += 1;
+            }
+            if !finished && per[0] > 0 {
+                finished = true;
+                stream.finish_partition(0).await;
+            }
+        }
+        stream.close().await.unwrap();
+        per
+    })
+    .await
+    .expect("consume stalled after finishing a partition");
+    assert_eq!(
+        &got[1..],
+        [800, 800],
+        "the other partitions are read in full"
+    );
+    assert!(got[0] > 0 && got[0] < 800);
+}

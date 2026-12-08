@@ -498,6 +498,14 @@ impl RecordStream {
         {
             s.done = true;
             self.consumer.pause(&self.topic, &[partition]).await;
+            // A paused partition keeps its fetched-but-undelivered records,
+            // and once those fill the engine's buffer cap it stops fetching
+            // for every partition and polls return at once, empty: a
+            // multi-partition `consume -l N` spun at 100% CPU forever.
+            // Seeking to the current position drops the buffer.
+            if let Some(pos) = self.consumer.position(&self.topic, partition).await {
+                let _ = self.consumer.seek(&self.topic, partition, pos).await;
+            }
         }
     }
 
