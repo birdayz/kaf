@@ -121,7 +121,9 @@ impl Runner<'_> {
             ca_file: cfg.tls.ca_file.as_ref().map(|f| f.display().to_string()),
             client_cert_file: cfg.tls.cert_file.as_ref().map(|f| f.display().to_string()),
             client_key_file: cfg.tls.key_file.as_ref().map(|f| f.display().to_string()),
+            ca_pem: cfg.tls.ca_pem.clone(),
             insecure: cfg.tls.insecure,
+            ..Default::default()
         };
         let setup = match TlsSetup::load(&spec) {
             Ok(s) => s,
