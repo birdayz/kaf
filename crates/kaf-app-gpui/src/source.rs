@@ -764,6 +764,43 @@ mod tests {
         assert!(t.iter().any(|t| t.name == "orders"));
     }
 
+    /// Headless timings for the spike report:
+    /// `cargo test --release -p kaf-app-gpui -- --ignored --nocapture headless_timings`.
+    #[test]
+    #[ignore]
+    fn headless_timings() {
+        use crate::store::{Filter, Store, fuzzy};
+        let t = Instant::now();
+        let mut rng = fastrand::Rng::with_seed(3);
+        let mut offsets = vec![0; 24];
+        let mut store = Store::default();
+        for _ in 0..40 {
+            store.append(synthetic_batch(&mut rng, 25_000, 24, &mut offsets, |i| {
+                i as i64
+            }));
+        }
+        eprintln!(
+            "generate+append 1M: {:?}, heap {} MiB",
+            t.elapsed(),
+            store.heap_bytes() >> 20
+        );
+        let t = Instant::now();
+        let mut f = Filter::new("Grace");
+        assert!(f.advance(&store, Duration::from_secs(60)));
+        eprintln!(
+            "substring filter over 1M (smart case): {:?}, {} matches",
+            t.elapsed(),
+            f.matches.len()
+        );
+        let topics = synthetic_topics(10_000, 0);
+        let t = Instant::now();
+        let n = topics
+            .iter()
+            .filter(|x| fuzzy("pay.stl", &x.name).is_some())
+            .count();
+        eprintln!("fuzzy over 10k topics: {:?}, {n} matches", t.elapsed());
+    }
+
     /// Real-data path against a broker: consume through the same stream the app uses.
     #[tokio::test]
     async fn kafka_stream_reads_records_and_headers() {

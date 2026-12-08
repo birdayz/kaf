@@ -62,6 +62,8 @@ icons! {
     Enter => "corner-down-left",
     ArrowUp => "arrow-up",
     ArrowDown => "arrow-down",
+    Minus => "minus",
+    Square => "square",
 }
 
 pub fn icon(i: Icon, size: f32, color: Hsla) -> Svg {

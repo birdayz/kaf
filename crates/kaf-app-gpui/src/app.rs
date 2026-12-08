@@ -1161,6 +1161,19 @@ impl Render for KafApp {
             .on_action(cx.listener(Self::on_toggle_detail))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .when(
+                matches!(
+                    window.window_decorations(),
+                    gpui::Decorations::Client { .. }
+                ),
+                |el| {
+                    el.on_mouse_down(MouseButton::Left, |e, window, _| {
+                        if let Some(edge) = resize_edge(e.position, window.viewport_size()) {
+                            window.start_window_resize(edge);
+                        }
+                    })
+                },
+            )
             .size_full()
             .flex()
             .font_family(UI_FONT)
@@ -1175,7 +1188,7 @@ impl Render for KafApp {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_header(&t, cx))
+                    .child(self.render_header(&t, window, cx))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(main))
                     .child(self.render_statusbar(&t)),
             )
@@ -1503,7 +1516,17 @@ impl KafApp {
             )
     }
 
-    fn render_header(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // Client-side decorations (e.g. GNOME): the header is the title bar.
+        let csd = matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        );
         let c = &self.clusters[self.cluster];
         let accent = match c.env {
             Env::Prod => t.danger,
@@ -1591,7 +1614,42 @@ impl KafApp {
                     }))
                     .child(kbd(t, "F"))
             });
+        let control = |id: &'static str, ic: Icon, label: &'static str| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .size(px(28.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon(ic, 14., t.text_muted))
+        };
+        let controls = csd.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .ml_2()
+                .child(
+                    control("win-min", Icon::Minus, "Minimize")
+                        .on_click(|_, window, _| window.minimize_window()),
+                )
+                .child(
+                    control("win-max", Icon::Square, "Maximize")
+                        .on_click(|_, window, _| window.zoom_window()),
+                )
+                .child(
+                    control("win-close", Icon::X, "Close")
+                        .on_click(|_, window, _| window.remove_window()),
+                )
+        });
         div()
+            .id("header")
             .h(px(48.))
             .flex_none()
             .px_4()
@@ -1601,6 +1659,18 @@ impl KafApp {
             .border_b_1()
             .border_color(t.border)
             .relative()
+            .when(csd, |el| {
+                el.on_mouse_down(MouseButton::Left, |e, window, _| {
+                    if e.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |e, window, _| {
+                    window.show_window_menu(e.position)
+                })
+            })
             .when(c.env == Env::Prod, |el| {
                 el.child(
                     div()
@@ -1613,7 +1683,14 @@ impl KafApp {
                 )
             })
             .child(bar)
-            .child(div().flex().items_center().gap_2().children(live))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(live)
+                    .children(controls),
+            )
     }
 
     fn render_statusbar(&self, t: &Theme) -> impl IntoElement {
@@ -3036,4 +3113,30 @@ impl KafApp {
             )
             .into_any_element()
     }
+}
+
+/// Edge under the pointer for client-side-decoration resizing (6 px band).
+fn resize_edge(
+    p: gpui::Point<gpui::Pixels>,
+    size: gpui::Size<gpui::Pixels>,
+) -> Option<gpui::ResizeEdge> {
+    use gpui::ResizeEdge::*;
+    let b = px(6.);
+    let (l, r, tp, bt) = (
+        p.x < b,
+        p.x > size.width - b,
+        p.y < b,
+        p.y > size.height - b,
+    );
+    Some(match (l, r, tp, bt) {
+        (true, _, true, _) => TopLeft,
+        (_, true, true, _) => TopRight,
+        (true, _, _, true) => BottomLeft,
+        (_, true, _, true) => BottomRight,
+        (true, ..) => Left,
+        (_, true, ..) => Right,
+        (_, _, true, _) => Top,
+        (.., true) => Bottom,
+        _ => return None,
+    })
 }
