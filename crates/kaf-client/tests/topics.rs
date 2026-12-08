@@ -20,6 +20,7 @@ async fn client() -> Option<Client> {
         tls: None,
         sasl: None,
         timeout: Duration::from_secs(30),
+        proxy: None,
     };
     Some(Client::connect(&spec).await.expect("connect"))
 }

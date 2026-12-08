@@ -44,6 +44,7 @@ impl Fixture {
             tls: None,
             sasl: None,
             timeout: Duration::from_secs(30),
+            proxy: None,
         };
         let client = Client::connect(&spec).await.unwrap();
         let kafka = krafka::Kafka::builder(brokers).connect().await.unwrap();

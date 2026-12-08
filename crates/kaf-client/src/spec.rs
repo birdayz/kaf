@@ -10,6 +10,29 @@ pub struct ConnectSpec {
     pub tls: Option<TlsSpec>,
     pub sasl: Option<SaslSpec>,
     pub timeout: Duration,
+    /// SOCKS5 proxy for every broker connection (RFC 0007 tunnels).
+    pub proxy: Option<ProxySpec>,
+}
+
+/// A SOCKS5 proxy; broker hostnames are resolved by the proxy.
+#[derive(Clone)]
+pub struct ProxySpec {
+    /// `host:port`.
+    pub address: String,
+    /// Username and password, if the proxy requires them.
+    pub credentials: Option<(String, String)>,
+}
+
+impl fmt::Debug for ProxySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxySpec")
+            .field("address", &self.address)
+            .field(
+                "credentials",
+                &self.credentials.as_ref().map(|_| "REDACTED"),
+            )
+            .finish()
+    }
 }
 
 impl fmt::Debug for ConnectSpec {
@@ -19,6 +42,7 @@ impl fmt::Debug for ConnectSpec {
             .field("security_protocol", &self.security_protocol)
             .field("tls", &self.tls)
             .field("sasl", &self.sasl.as_ref().map(SaslSpec::mechanism))
+            .field("proxy", &self.proxy)
             .finish_non_exhaustive()
     }
 }

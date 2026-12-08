@@ -7,9 +7,9 @@
 //!   (e.g. `cmd:op read op://vault/kafka/password`);
 //! - `keyring:SERVICE/ACCOUNT` reads the OS keychain (macOS Keychain, Windows
 //!   Credential Manager, Secret Service on Linux). kaf stores onboarding secrets
-//!   as `keyring:kaf/CLUSTER/FIELD`.
-//!
-//! `k8s-secret:` is reserved (RFC 0007).
+//!   as `keyring:kaf/CLUSTER/FIELD`;
+//! - `k8s-secret:NAMESPACE/NAME#KEY` reads a key of a Kubernetes Secret at
+//!   connect time (RFC 0007).
 
 use std::process::Command;
 
@@ -38,6 +38,8 @@ pub enum SecretError {
         "OS keychain unavailable for keyring:{reference}: {reason}; on headless systems use env:NAME or cmd:COMMAND references, or store the secret inline"
     )]
     KeyringUnavailable { reference: String, reason: String },
+    #[error("{0}")]
+    K8s(String),
 }
 
 /// True for values that point to a secret instead of containing it.
@@ -46,6 +48,79 @@ pub fn is_reference(value: &str) -> bool {
 }
 
 pub fn resolve(value: &str) -> Result<String, SecretError> {
+    resolve_in(value, None)
+}
+
+/// Like [`resolve`]; `k8s-secret:` references are read in `kube_context`
+/// (`None` = the current kube context).
+pub fn resolve_in(value: &str, kube_context: Option<&str>) -> Result<String, SecretError> {
+    if value.starts_with(K8S_PREFIX) {
+        let bytes = read_k8s(value, kube_context)?;
+        return String::from_utf8(bytes)
+            .map(|s| s.trim_end_matches(['\n', '\r']).to_string())
+            .map_err(|_| SecretError::K8s(format!("{value} is not UTF-8 text")));
+    }
+    resolve_plain(value)
+}
+
+const K8S_PREFIX: &str = "k8s-secret:";
+
+fn read_k8s(value: &str, kube_context: Option<&str>) -> Result<Vec<u8>, SecretError> {
+    let r: kaf_k8s::SecretKeyRef = value.parse().map_err(SecretError::K8s)?;
+    kaf_k8s::secret::read_blocking(kube_context, &r).map_err(|e| SecretError::K8s(e.to_string()))
+}
+
+/// Resolves a config value that names a *file* (e.g. `TLS.cafile`). A
+/// `k8s-secret:` reference is fetched and written to kaf's cache directory
+/// (`<cache>/kaf/k8s/`, mode 0600) so file-based TLS settings can use it;
+/// anything else is a path and returned unchanged.
+pub fn resolve_file(value: &str, kube_context: Option<&str>) -> Result<String, SecretError> {
+    if !value.starts_with(K8S_PREFIX) {
+        return Ok(value.to_string());
+    }
+    let bytes = read_k8s(value, kube_context)?;
+    let r: kaf_k8s::SecretKeyRef = value.parse().map_err(SecretError::K8s)?;
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kaf")
+        .join("k8s");
+    let path = dir.join(format!(
+        "{}-{}_{}_{}",
+        kube_context
+            .unwrap_or("current")
+            .replace(['/', ':', '\\'], "_"),
+        r.namespace,
+        r.name,
+        r.key
+    ));
+    write_private(&dir, &path, &bytes)
+        .map_err(|e| SecretError::K8s(format!("cannot write {}: {e}", path.display())))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn write_private(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let _ = std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir);
+        opts.mode(0o600);
+    }
+    std::io::Write::write_all(&mut opts.open(&tmp)?, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+fn resolve_plain(value: &str) -> Result<String, SecretError> {
     if let Some(name) = value.strip_prefix("env:") {
         return std::env::var(name).map_err(|_| SecretError::MissingEnv(name.to_string()));
     }
@@ -54,9 +129,6 @@ pub fn resolve(value: &str) -> Result<String, SecretError> {
     }
     if let Some(r) = value.strip_prefix("keyring:") {
         return keyring_get(&KeyringRef::parse(r)?);
-    }
-    if value.starts_with("k8s-secret:") {
-        return Err(SecretError::Unsupported("k8s-secret".into()));
     }
     Ok(value.to_string())
 }
@@ -217,13 +289,13 @@ mod tests {
             Err(SecretError::MissingEnv(_))
         ));
         assert!(matches!(
-            resolve("k8s-secret:ns/name/key"),
-            Err(SecretError::Unsupported(_))
-        ));
-        assert!(matches!(
             resolve("keyring:nope"),
             Err(SecretError::InvalidKeyringRef(_))
         ));
+        // Malformed k8s references fail before touching any cluster.
+        let err = resolve("k8s-secret:no-key").unwrap_err().to_string();
+        assert!(err.contains("k8s-secret:<namespace>/<name>#<key>"), "{err}");
+        assert_eq!(resolve_file("/etc/ca.pem", None).unwrap(), "/etc/ca.pem");
         #[cfg(unix)]
         {
             assert_eq!(resolve("cmd:printf 's3cret\\n'").unwrap(), "s3cret");

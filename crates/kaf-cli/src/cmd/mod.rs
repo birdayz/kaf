@@ -3,6 +3,7 @@ pub mod config;
 pub mod consume;
 pub mod doctor;
 pub mod group;
+pub mod k8s;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod produce;

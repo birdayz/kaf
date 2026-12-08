@@ -46,7 +46,7 @@ client at it. For each `CONNECT host:port` it decides how to dial:
 |-------|-------------------------------------------|
 | (none) | direct TCP (no SOCKS listener is started) |
 | `k8s://[context]/[namespace]` | resolve `host` to a pod (below), open a port-forward stream to `pod:port` through the Kubernetes API (kube-rs, WebSocket/SPDY), splice |
-| `ssh://[user@]bastion[:port]` | SSH `direct-tcpip` channel to `host:port` from the bastion (built-in SSH client using ssh-agent / keys / `~/.ssh/config`) |
+| `ssh://[user@]bastion[:port]` | `ssh -W host:port bastion` with the system `ssh` (reuses `~/.ssh/config`, agent, keys, `ProxyJump`; see open question 1) |
 | `socks5://host:port` | external SOCKS5 proxy (e.g. `ssh -D`, corporate proxy), no local listener needed |
 
 Because the client still connects to the *original* hostname, **TLS hostname
@@ -88,7 +88,8 @@ clusters:
     via: ssh://ec2-user@bastion.example.com
 ```
 
-Global flag `--via` overrides per invocation. Secret references (`k8s-secret:ns/name#key`)
+Global flag `--via` (env `KAF_VIA`) overrides per invocation; `--via direct` disables a
+configured tunnel. Secret references (`k8s-secret:ns/name#key`)
 join `env:`, `cmd:` and `keyring:` (RFC 0002); secrets are never copied into the config.
 
 ## Kubernetes discovery and onboarding
@@ -128,6 +129,65 @@ Clusters view groups entries by source (config, Kubernetes contexts). The header
 the kube context/namespace (like k9s) and the connection path (direct / k8s tunnel /
 ssh).
 
+### Implementation notes (2026-12-08)
+
+Decisions made while implementing, deviating from or refining the text above:
+
+- **SOCKS5 listener auth.** The in-process listener on `127.0.0.1:<random>` requires a
+  random per-process username/password (RFC 1929), so other local users can't borrow
+  kaf's cluster access while it runs. CONNECT only; IPv4, IPv6 and domain targets.
+- **One port-forward per Kafka connection**, not one multiplexed stream per pod. The
+  Kafka client opens few long-lived connections, and kube's port-forward API gives one
+  stream per port and request; resolving the pod for every new connection is what makes
+  restarts work: a new connection after a broker pod restart maps to the new pod
+  (verified: `kaf consume -f` kept receiving records across a restart of 2 of 3
+  brokers). Errors reported on the port-forward error channel surface as read errors.
+- **Address mapping** also covers short names resolved in the via namespace like
+  in-cluster DNS search paths (`svc`, `svc.ns`, `pod.svc`, `pod.svc.ns`), custom
+  cluster domains (anything after `.svc`), and brokers advertising pod IPs. Service
+  ports map to target ports through EndpointSlices (named and numeric `targetPort`).
+  Addresses outside the cluster fail with a hint instead of being dialed directly.
+- **via syntax.** `k8s://` context names may contain `/` (EKS ARNs): the namespace is
+  the part after the last `/`; `kaf config add k8s` always writes both explicitly.
+  `socks5://[user:pass@]host:port` is passed to the Kafka client as its proxy (no
+  local listener); the password is never printed.
+- **SSH** runs one `ssh -W` process per connection (`-T -a -x`,
+  `ExitOnForwardFailure=yes`, destination after `--`); `ControlMaster auto` in
+  `~/.ssh/config` shares one SSH session. ssh's stderr becomes the error message.
+  `KAF_SSH` overrides the binary. This resolves open question 1 for 2.0.
+- **`k8s-secret:` references** are read with the via's kube context (current context
+  otherwise). File settings (`TLS.cafile`) may be references too: the PEM is written to
+  `<cache dir>/kaf/k8s/` (mode 0600) because the TLS settings take paths. Client
+  certificate/key references are not supported yet (it would put private keys on disk;
+  needs in-memory PEM support in `TlsSpec`).
+- **Crates.** The port-forward dialer lives in `kaf-k8s` and implements
+  `kaf_tunnel::Dialer`, so `kaf-tunnel` has no Kubernetes dependency.
+- **Discovery** lists Strimzi listeners from `spec` joined with `status.listeners`
+  (bootstrap from status; computed when not reconciled yet), the cluster CA unless a
+  listener uses custom certificates, and KafkaUsers (SCRAM password secrets). Redpanda:
+  the internal Kafka listener and Schema Registry from `clusterSpec` with chart
+  defaults, users from `users.cluster.redpanda.com`; external listeners are not listed
+  yet. CFK: internal/external endpoints from `status.listeners`, the CA from
+  `spec.tls`, Schema Registry from `schemaregistries`; credentials are not discovered
+  (JAAS files), `--username/--password` supply them. Plain Services: ports named
+  `*kafka*`/`*broker*` or 9092–9094 (not controller/metrics/admin ports); a headless
+  Service is folded into a ClusterIP Service with the same selector. CRDs that are not
+  installed are skipped; forbidden lists become one warning naming the resources.
+- **`kaf config add k8s [NS/]NAME`** is non-interactive (`--context`, `-n`,
+  `--listener`, `--user`, `--username/--password`, `--name`, `--use`, plus the
+  common `--force`, `--no-check`, `--secret-store`). It checks RBAC with
+  SelfSubjectAccessReview (services get, endpointslices list, pods get,
+  pods/portforward create, get on each referenced Secret) and names every missing rule,
+  then saves and runs the connectivity check through the tunnel. Listener choice:
+  internal before external, SCRAM/none before PLAIN before mTLS/OAuth. mTLS listeners
+  are not supported by `add k8s` yet. The interactive wizard entry is a follow-up.
+- **`kaf doctor`** with a via runs Config → **Tunnel** (start the route, map every
+  bootstrap server, e.g. `kafka-bootstrap.kafka.svc:9092 → pod kafka/kafka-2:9092`, and
+  open one connection) → kaf client → probes. The raw DNS/TCP/TLS/SASL steps use direct
+  sockets and are skipped; the client step covers them end to end.
+- **Not done yet:** Schema Registry through the tunnel, the `kubectl-kaf` plugin,
+  TUI/app source grouping, discovered clusters without `config add` (open question 2).
+
 ## Crates (amends RFC 0001)
 
 ```
@@ -146,6 +206,6 @@ crates/
 
 1. Built-in SSH client (`russh`) vs. shelling out to the system `ssh` (`-W`/`-D`),
    which reuses users' existing SSH config, agents and jump hosts for free.
-   Proposal: system `ssh` first, built-in later if needed.
+   Decided 2026-12-08: system `ssh -W` for 2.0; built-in later if needed.
 2. Should discovered Kubernetes clusters appear automatically (no `config add`), like
    k9s contexts, under `k8s/<context>/<ns>/<name>`?

@@ -175,6 +175,7 @@ mod tests {
             tls,
             sasl,
             timeout: Duration::from_secs(5),
+            proxy: None,
         }
     }
 

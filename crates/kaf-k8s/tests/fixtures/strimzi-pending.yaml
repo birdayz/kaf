@@ -1,0 +1,18 @@
+# A Kafka that the operator has not reconciled yet: no status listeners.
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: pending
+  namespace: streams
+spec:
+  kafka:
+    listeners:
+      - name: tls
+        port: 9093
+        type: internal
+        tls: true
+status:
+  conditions:
+    - status: "False"
+      type: Ready
+      reason: Creating

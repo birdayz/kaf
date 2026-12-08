@@ -20,6 +20,8 @@ dirs.workspace = true
 fastrand.workspace = true
 jiff.workspace = true
 kaf-client.workspace = true
+kaf-k8s.workspace = true
+kaf-tunnel.workspace = true
 keyring = { workspace = true, optional = true }
 minijinja.workspace = true
 regex.workspace = true

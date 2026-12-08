@@ -1,0 +1,71 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: k8s-kafka
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: k8s-kafka
+  labels: {app: kafka}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: kafka}
+  ports:
+    - {name: kafka, port: 9092}
+    - {name: controller, port: 9093}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-bootstrap
+  namespace: k8s-kafka
+  labels: {app: kafka}
+spec:
+  selector: {app: kafka}
+  ports:
+    - {name: tcp-kafka, port: 19092, targetPort: kafka}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: k8s-kafka
+spec:
+  serviceName: kafka
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: kafka}
+  template:
+    metadata:
+      labels: {app: kafka}
+    spec:
+      containers:
+        - name: kafka
+          image: apache/kafka:4.1.1
+          imagePullPolicy: Never
+          command: ["/bin/bash", "-c", "export KAFKA_NODE_ID=${HOSTNAME##*-}; exec /etc/kafka/docker/run"]
+          ports:
+            - {name: kafka, containerPort: 9092}
+            - {name: controller, containerPort: 9093}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: CLUSTER_ID, value: "k8sKafTestClusterId0001"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://$(POD_NAME).kafka.k8s-kafka.svc.cluster.local:9092"}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "0@kafka-0.kafka.k8s-kafka.svc.cluster.local:9093,1@kafka-1.kafka.k8s-kafka.svc.cluster.local:9093,2@kafka-2.kafka.k8s-kafka.svc.cluster.local:9093"}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "3"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "3"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "2"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xmx256m -Xms256m"}
+            - {name: KAFKA_LOG_DIRS, value: /tmp/kraft-logs}
+          readinessProbe:
+            tcpSocket: {port: 9092}
+            periodSeconds: 5
