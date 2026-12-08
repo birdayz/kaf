@@ -104,7 +104,7 @@ fn sasl(mechanism: &str, username: &str, password: &str) -> Sasl {
 // Providers
 
 /// Confluent Cloud: SASL_SSL, PLAIN with an API key, OS trust store.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct ConfluentInput {
     pub bootstrap: Vec<String>,
     pub api_key: String,
@@ -112,6 +112,26 @@ pub struct ConfluentInput {
     pub sr_url: Option<String>,
     pub sr_api_key: Option<String>,
     pub sr_api_secret: Option<String>,
+}
+
+impl std::fmt::Debug for ConfluentInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfluentInput")
+            .field("bootstrap", &self.bootstrap)
+            .field("sr_url", &self.sr_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RedpandaInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedpandaInput")
+            .field("bootstrap", &self.bootstrap)
+            .field("user", &self.user)
+            .field("mechanism", &self.mechanism)
+            .field("sr_url", &self.sr_url)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn confluent(name: &str, i: ConfluentInput) -> Result<Cluster, OnboardingError> {
@@ -144,7 +164,7 @@ pub fn confluent(name: &str, i: ConfluentInput) -> Result<Cluster, OnboardingErr
 
 /// Redpanda Cloud: SASL_SSL with SCRAM (SHA-256 by default). Schema Registry
 /// uses the same users, so it gets the Kafka credentials.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct RedpandaInput {
     pub bootstrap: Vec<String>,
     pub user: String,

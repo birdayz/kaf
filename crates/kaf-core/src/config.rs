@@ -127,7 +127,7 @@ pub struct Aws {
     pub extra: Mapping,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Sasl {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mechanism: String,
@@ -177,7 +177,7 @@ pub struct Tls {
 /// The optional `schema-registry:` block of a cluster (RFC 0005). URL and basic
 /// credentials stay in the kaf 0.2 keys `schema-registry-url` and
 /// `schema-registry-credentials`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct SchemaRegistry {
     /// Schema context for ID lookups and unqualified subjects (e.g. `.billing`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,12 +229,65 @@ pub struct SchemaRegistry {
     pub extra: Mapping,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
+}
+
+/// Debug output shows that a secret is set, never the secret itself.
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "<redacted>" }
+}
+
+fn redacted_opt(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_deref().map(redacted)
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &redacted(&self.password))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Sasl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sasl")
+            .field("mechanism", &self.mechanism)
+            .field("username", &self.username)
+            .field("password", &redacted(&self.password))
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redacted(&self.client_secret))
+            .field("token_url", &self.token_url)
+            .field("scopes", &self.scopes)
+            .field("token", &redacted(&self.token))
+            .field("extensions", &self.extensions.keys().collect::<Vec<_>>())
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SchemaRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaRegistry")
+            .field("context", &self.context)
+            .field("auth", &self.auth)
+            .field("token", &redacted_opt(&self.token))
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redacted_opt(&self.client_secret))
+            .field("token_url", &self.token_url)
+            .field("scope", &self.scope)
+            .field("logical_cluster", &self.logical_cluster)
+            .field("identity_pool", &self.identity_pool)
+            .field("tls", &self.tls)
+            .field("subject_strategy", &self.subject_strategy)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where the config lives and whether it must already exist.
@@ -559,5 +612,20 @@ clusters:
         c.use_cluster("a").unwrap();
         c.remove_cluster("a").unwrap();
         assert!(c.current_cluster.is_empty());
+    }
+
+    /// Review: Debug output of a cluster must never contain secrets.
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let c = Config::parse(
+            "clusters:\n- name: a\n  SASL: {mechanism: PLAIN, username: u, password: hunter2, clientSecret: s3cr3t, token: tok3n}\n  schema-registry-credentials: {username: sr, password: srpass}\n  schema-registry: {token: brr, client-secret: oauthsecret}\n",
+        )
+        .unwrap();
+        let dbg = format!("{c:?}");
+        for secret in ["hunter2", "s3cr3t", "tok3n", "srpass", "brr", "oauthsecret"] {
+            assert!(!dbg.contains(secret), "{secret} leaked: {dbg}");
+        }
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("username: \"u\""));
     }
 }
