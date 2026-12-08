@@ -2166,6 +2166,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "dirs",
+ "futures",
  "inquire",
  "kaf-core",
  "kaf-doctor",
@@ -2175,10 +2176,12 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "similar",
  "tempfile",
  "terminal_size",
  "tokio",
  "unicode-width 0.2.3",
+ "uuid",
 ]
 
 [[package]]
@@ -2228,6 +2231,7 @@ dependencies = [
  "fastrand",
  "jiff",
  "kaf-client",
+ "kaf-codec",
  "keyring",
  "krafka",
  "minijinja",

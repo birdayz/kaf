@@ -47,6 +47,10 @@ struct Cli {
     )]
     brokers: Option<Vec<String>>,
 
+    /// Schema Registry URL, overriding the selected cluster's
+    #[arg(long, global = true, env = "KAF_SCHEMA_REGISTRY", value_name = "URL")]
+    schema_registry: Option<String>,
+
     /// Output format [default: table]
     #[arg(short = 'o', long, global = true, value_enum)]
     output: Option<Format>,
@@ -98,6 +102,10 @@ enum Command {
     /// MCP server for AI agents (Claude, Cursor, VS Code, ...)
     #[cfg(feature = "mcp")]
     Mcp(cmd::mcp::McpArgs),
+    /// List Schema Registry subjects
+    Schemas(cmd::schema::SchemasArgs),
+    /// Browse and manage the Schema Registry
+    Schema(cmd::schema::SchemaArgs),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -175,6 +183,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         overrides: Overrides {
             cluster: cli.cluster,
             brokers: cli.brokers,
+            schema_registry: cli.schema_registry,
         },
         out: Out::new(cli.output, cli.no_headers, cli.color),
         yes: cli.yes,
@@ -197,6 +206,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Command::Query(a) => cmd::consume::query(&ctx, a).await,
             #[cfg(feature = "mcp")]
             Command::Mcp(a) => cmd::mcp::run(&ctx, a).await,
+            Command::Schemas(a) => cmd::schema::list(&ctx, a).await,
+            Command::Schema(a) => cmd::schema::run(&ctx, a).await,
             Command::Completion { .. } => unreachable!(),
         }
     })
