@@ -1,8 +1,9 @@
 # kubectl plugin and Krew packaging
 
 kaf is also a kubectl plugin: the same binary, invoked as `kubectl-kaf`, runs as
-`kubectl kaf ...` (RFC 0007, "kubectl plugin"). Nothing here is published yet;
-this describes how the plugin behaves and how to package and test it.
+`kubectl kaf ...` (RFC 0007, "kubectl plugin"). The release workflow (docs/releasing.md) builds these archives and the `krew` job of
+`publish.yml` runs the krew-release-bot on the manifest once a release is published.
+Nothing is published yet; this describes how the plugin behaves and how to package and test it.
 
 ## Behavior
 
@@ -45,8 +46,8 @@ Requirements for the release archives:
 
 | Platform | Archive | Contents |
 |----------|---------|----------|
-| linux amd64 / arm64 | `kaf_<tag>_linux_<arch>.tar.gz` | `kaf`, `LICENSE` |
-| darwin amd64 / arm64 | `kaf_<tag>_darwin_<arch>.tar.gz` | `kaf`, `LICENSE` |
+| linux amd64 / arm64 | `kaf_<tag>_linux_<arch>.tar.gz` (static musl) | `kaf`, `LICENSE` |
+| darwin amd64 / arm64 | `kaf_<tag>_darwin_universal.tar.gz` (one universal binary) | `kaf`, `LICENSE` |
 | windows amd64 | `kaf_<tag>_windows_amd64.zip` | `kaf.exe`, `LICENSE` |
 
 Krew links `spec.platforms[].bin` as `kubectl-kaf` in `~/.krew/bin`; because kaf

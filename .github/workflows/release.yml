@@ -1,0 +1,172 @@
+# Builds the release archives of every platform and drafts the GitHub release.
+#
+#   git tag v2.0.0 && git push origin v2.0.0
+#
+# A tag push builds everything, then creates a *draft* release with the
+# archives, SHA256SUMS, the install scripts and the rendered Homebrew formula
+# and PKGBUILD. Publishing the draft triggers publish.yml (container image,
+# Homebrew tap, AUR, Krew). Running this workflow by hand (workflow_dispatch)
+# is a dry run: it builds and renders but publishes nothing.
+#
+# Why not cargo-dist: see docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version, tag and changelog must agree
+        id: v
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -r '.packages[] | select(.name == "kaf") | .version')
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::tag $tag does not match the kaf crate version $version (workspace.package.version)"
+              exit 1
+            fi
+          else
+            tag="v$version"
+          fi
+          cargo run --locked -q -p xtask -- changelog --version "$version" > /dev/null
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            packages: musl-tools
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            packages: musl-tools
+          - name: darwin-universal
+            os: macos-14
+            target: universal-apple-darwin
+          - name: windows-amd64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            ${{ matrix.target == 'universal-apple-darwin' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl-gcc (ring needs a C compiler for musl)
+        if: matrix.packages
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+
+      - name: Build
+        if: matrix.target != 'universal-apple-darwin'
+        shell: bash
+        env:
+          # A static C runtime on Windows: no VC++ redistributable needed.
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kaf
+
+      - name: Build (macOS, both architectures, then one universal binary)
+        if: matrix.target == 'universal-apple-darwin'
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin -p kaf
+          cargo build --release --locked --target aarch64-apple-darwin -p kaf
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/kaf \
+            target/x86_64-apple-darwin/release/kaf target/aarch64-apple-darwin/release/kaf
+          lipo -info target/universal-apple-darwin/release/kaf
+
+      - name: Smoke test the binary
+        shell: bash
+        run: |
+          exe=target/${{ matrix.target }}/release/kaf
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          "$exe" --version
+          "$exe" --help > /dev/null
+          if command -v file > /dev/null; then file "$exe"; fi
+          if [ "${{ runner.os }}" = Linux ] && ldd "$exe" 2>&1 | grep -qv "not a dynamic\|statically linked"; then
+            echo "::error::$exe is not statically linked"; exit 1
+          fi
+
+      - name: Archive (binary, LICENSE, README, man pages, completions)
+        shell: bash
+        run: |
+          exe=target/${{ matrix.target }}/release/kaf
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          cargo run --locked -q -p xtask -- package \
+            --tag ${{ needs.plan.outputs.tag }} --target ${{ matrix.target }} \
+            --bin "$exe" --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.name }}
+          path: dist/kaf_*
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS, Homebrew formula, PKGBUILD, release notes
+        run: |
+          cargo run --locked -q -p xtask -- render --tag ${{ needs.plan.outputs.tag }} --dist dist --out dist
+          cargo run --locked -q -p xtask -- changelog --version ${{ needs.plan.outputs.version }} > dist/notes.md
+          cp packaging/install.sh dist/kaf-installer.sh
+          cp packaging/install.ps1 dist/kaf-installer.ps1
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      - name: Draft the GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          [ "${{ needs.plan.outputs.prerelease }}" = true ] && flags="--prerelease"
+          gh release create "${{ needs.plan.outputs.tag }}" --draft --verify-tag $flags \
+            --title "kaf ${{ needs.plan.outputs.version }}" --notes-file dist/notes.md \
+            dist/kaf_*.tar.gz dist/kaf_*.zip dist/SHA256SUMS dist/kaf.rb dist/PKGBUILD \
+            dist/kaf-installer.sh dist/kaf-installer.ps1

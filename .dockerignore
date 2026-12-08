@@ -1,0 +1,11 @@
+# Keep the build context small and the image reproducible.
+.git
+.cargo
+.github
+target
+# dist/ is deliberately NOT ignored: the prebuilt target copies dist/linux_<arch>/kaf.
+docs
+examples
+asciicinema.*
+compose.yaml
+**/*.log

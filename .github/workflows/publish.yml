@@ -1,0 +1,111 @@
+# Runs when a draft release is published: container image, Homebrew tap, AUR
+# and Krew. Everything is built from the release's own assets, so what users
+# install through any channel is the binary of the GitHub release.
+#
+# Secrets (repository settings): HOMEBREW_TAP_TOKEN (push access to
+# birdayz/homebrew-tap), AUR_SSH_PRIVATE_KEY (the AUR account that maintains
+# kaf-bin). The container image uses the workflow's GITHUB_TOKEN.
+name: Publish
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Binaries from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.event.release.tag_name }}"
+          gh release download "$tag" --pattern 'kaf_*_linux_*.tar.gz' --dir /tmp/rel
+          for arch in amd64 arm64; do
+            mkdir -p "dist/linux_$arch"
+            tar -xzf "/tmp/rel/kaf_${tag}_linux_$arch.tar.gz" -C "dist/linux_$arch" kaf
+          done
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/birdayz/kaf
+          tags: |
+            type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }}
+            type=semver,pattern={{major}},value=${{ github.event.release.tag_name }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  homebrew:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Formula from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" --pattern kaf.rb
+      - uses: actions/checkout@v4
+        with:
+          repository: birdayz/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit the formula
+        run: |
+          mkdir -p tap/Formula
+          cp kaf.rb tap/Formula/kaf.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/kaf.rb
+          git commit -m "kaf ${{ github.event.release.tag_name }}" || { echo "formula unchanged"; exit 0; }
+          git push
+
+  aur:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: PKGBUILD from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" --pattern PKGBUILD
+      - uses: KSXGitHub/github-actions-deploy-aur@v4
+        with:
+          pkgname: kaf-bin
+          pkgbuild: ./PKGBUILD
+          commit_username: birdayz
+          commit_email: birdayz@users.noreply.github.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: kaf ${{ github.event.release.tag_name }}
+          updpkgsums: false
+          test: true
+
+  krew:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Fills packaging/krew/kaf.yaml with the tag, URLs and checksums of the
+      # release archives and opens a pull request against krew-index.
+      - uses: rajatjindal/krew-release-bot@v0.0.47
+        with:
+          krew_template_file: packaging/krew/kaf.yaml

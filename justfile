@@ -21,5 +21,14 @@ up-sasl:
 down:
     docker compose --profile redpanda --profile sasl down
 
+# Man pages and completions of the debug build into target/assets
+assets:
+    cargo build -p kaf
+    cargo run -p xtask -- assets --kaf target/debug/kaf --out target/assets
+
+# Build the container image from source
+docker:
+    docker build -t kaf:dev .
+
 install:
     cargo install --path crates/kaf-cli --locked

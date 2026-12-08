@@ -3,6 +3,7 @@
 mod cmd;
 mod compat;
 mod confirm;
+mod help;
 mod output;
 mod plugin;
 mod record_out;
@@ -133,11 +134,19 @@ enum Command {
     /// Interactive terminal UI
     #[cfg(feature = "tui")]
     Ui(cmd::ui::UiArgs),
-    /// Generate shell completions
+    /// Generate shell completions (also of cluster, topic and group names)
     Completion {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+    /// Man pages and completion scripts for release archives
+    #[command(hide = true, subcommand)]
+    Generate(cmd::generate::GenerateCmd),
+}
+
+/// The command tree with examples, argument help and completers (help.rs).
+fn command() -> clap::Command {
+    help::polish(Cli::command())
 }
 
 /// Everything a command needs.
@@ -235,16 +244,19 @@ impl Ctx {
 }
 
 fn main() -> ExitCode {
+    // `COMPLETE=SHELL kaf -- ...`: shell completion request; answers and exits.
+    cmd::completion::handle_env(command);
     let plugin = plugin::invoked_as_plugin();
     let cli = if plugin {
         // `kubectl kaf ...`: kubectl's spelling of the kube flags, and usage
         // that shows how the user typed it.
-        let cmd = Cli::command().bin_name("kubectl kaf");
+        let cmd = command().bin_name("kubectl kaf");
         let args = compat::rewrite_args(plugin::rewrite_args(std::env::args_os()));
         let matches = cmd.get_matches_from(args);
         Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     } else {
-        Cli::parse_from(compat::rewrite_args(std::env::args_os()))
+        let matches = command().get_matches_from(compat::rewrite_args(std::env::args_os()));
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     };
     init_logging(cli.verbose);
     match run(cli, plugin) {
@@ -296,7 +308,10 @@ fn init_logging(verbose: u8) {
 /// discovers one for these).
 fn needs_cluster(c: &Command) -> bool {
     match c {
-        Command::Config(_) | Command::K8s(_) | Command::Completion { .. } => false,
+        Command::Config(_)
+        | Command::K8s(_)
+        | Command::Completion { .. }
+        | Command::Generate(_) => false,
         #[cfg(feature = "mcp")]
         Command::Mcp(_) => false,
         _ => true,
@@ -304,9 +319,15 @@ fn needs_cluster(c: &Command) -> bool {
 }
 
 fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
-    if let Command::Completion { shell } = cli.command {
-        clap_complete::generate(shell, &mut Cli::command(), "kaf", &mut std::io::stdout());
-        return Ok(());
+    match cli.command {
+        Command::Completion { shell } => {
+            use std::io::Write;
+            let script = cmd::completion::registration(&shell.to_string())?;
+            std::io::stdout().write_all(&script)?;
+            return Ok(());
+        }
+        Command::Generate(g) => return cmd::generate::run(g, command()),
+        _ => {}
     }
     let config_path = ConfigPath::resolve(cli.config)?;
     let config = match Config::load(&config_path) {
@@ -364,7 +385,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             Command::Mcp(a) => cmd::mcp::run(&ctx, a).await,
             Command::Schemas(a) => cmd::schema::list(&ctx, a).await,
             Command::Schema(a) => cmd::schema::run(&ctx, a).await,
-            Command::Completion { .. } => unreachable!(),
+            Command::Completion { .. } | Command::Generate(_) => unreachable!(),
             #[cfg(feature = "tui")]
             Command::Ui(_) => unreachable!(),
         }
