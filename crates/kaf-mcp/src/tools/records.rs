@@ -490,6 +490,11 @@ pub struct GetRecordArgs {
     /// Decode as JSON / with the Schema Registry where possible (default true).
     #[serde(default)]
     pub decode: Option<bool>,
+    /// Cut the value to this many bytes (default: all of it, as long as the
+    /// whole response stays under 1 MiB; records up to 10 MB exist, so ask
+    /// for a prefix when value_bytes from consume says it is big).
+    #[serde(default)]
+    pub max_value_bytes: Option<u32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -561,7 +566,12 @@ pub async fn get_record(ctx: &Ctx, args: GetRecordArgs) -> Result<GetRecordOutpu
     Ok(GetRecordOutput {
         cluster: c.name.clone(),
         topic: args.topic,
-        record: to_record(&d, exact, usize::MAX),
+        record: to_record(
+            &d,
+            exact,
+            args.max_value_bytes
+                .map_or(usize::MAX, |m| m.max(1) as usize),
+        ),
         warnings: decoding.warnings(),
     })
 }

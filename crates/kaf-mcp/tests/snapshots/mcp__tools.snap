@@ -1570,12 +1570,14 @@ expression: tools
       ],
       "type": "object",
       "properties": {
-        "decode": {
-          "description": "Decode as JSON / with the Schema Registry where possible (default true).",
+        "max_value_bytes": {
+          "description": "Cut the value to this many bytes (default: all of it, as long as the\nwhole response stays under 1 MiB; records up to 10 MB exist, so ask\nfor a prefix when value_bytes from consume says it is big).",
           "type": [
-            "boolean",
+            "integer",
             "null"
           ],
+          "format": "uint32",
+          "minimum": 0,
           "default": null
         },
         "topic": {
@@ -1590,6 +1592,14 @@ expression: tools
           "type": "integer",
           "format": "int64",
           "minimum": 0
+        },
+        "decode": {
+          "description": "Decode as JSON / with the Schema Registry where possible (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         }
       }
     },
