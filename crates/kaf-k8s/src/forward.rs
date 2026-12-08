@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kaf_tunnel::{BoxStream, DialError, DialErrorKind, DialFuture, Dialer};
+use kaf_tunnel::{BoxStream, DialError, DialErrorKind, DialFuture, Dialer, RouteFuture};
 use kube::Api;
 use kube::api::{ListParams, Portforwarder};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
@@ -362,6 +362,13 @@ impl Dialer for PortForwardDialer {
 
     fn describe(&self) -> String {
         format!("Kubernetes port-forward ({})", self.ctx.describe())
+    }
+
+    fn route<'a>(&'a self, host: &'a str, port: u16) -> RouteFuture<'a> {
+        Box::pin(async move {
+            let t = self.resolve(host, port).await?;
+            Ok(format!("pod {}/{}:{}", t.namespace, t.pod, t.port))
+        })
     }
 }
 

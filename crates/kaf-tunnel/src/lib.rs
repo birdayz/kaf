@@ -30,6 +30,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 pub type BoxStream = Box<dyn Stream>;
 pub type DialFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxStream, DialError>> + Send + 'a>>;
+pub type RouteFuture<'a> = Pin<Box<dyn Future<Output = Result<String, DialError>> + Send + 'a>>;
 
 /// Opens connections to `host:port` on behalf of the tunnel.
 pub trait Dialer: Send + Sync + 'static {
@@ -39,6 +40,12 @@ pub trait Dialer: Send + Sync + 'static {
 
     /// Short description of the connection path, e.g. `ssh via bastion`.
     fn describe(&self) -> String;
+
+    /// Where a connection to `host:port` would go, without connecting,
+    /// e.g. `pod kafka/my-cluster-kafka-0:9092` (for `kaf doctor`).
+    fn route<'a>(&'a self, host: &'a str, port: u16) -> RouteFuture<'a> {
+        Box::pin(async move { Ok(format!("{host}:{port} via {}", self.describe())) })
+    }
 }
 
 /// Why a dial failed; mapped to the SOCKS5 reply code.

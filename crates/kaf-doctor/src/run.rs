@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use kaf_core::client::{Client, ConnectSpec, Error as ClientError, SecurityProtocol};
 use kaf_core::profile::Profile;
+use kaf_core::via::{self, Via};
 use kafka_protocol::messages::{ApiVersionsRequest, MetadataRequest};
 use kafka_protocol::protocol::StrBytes;
 use tokio::net::TcpStream;
@@ -74,6 +75,7 @@ fn settings(profile: &Profile, spec: Option<&ConnectSpec>) -> Settings {
             insecure: t.insecure,
         }),
         provider,
+        via: profile.via().ok().flatten().map(|v| v.to_string()),
     }
 }
 
@@ -119,9 +121,12 @@ impl Runner<'_> {
     }
 
     async fn run(&mut self, profile: &Profile, spec: Option<&ConnectSpec>) {
-        let Some(ctx) = self.config(profile, spec) else {
+        let Some(mut ctx) = self.config(profile, spec) else {
             return;
         };
+        if let Ok(Some(via)) = profile.via() {
+            return self.run_tunneled(&mut ctx, &via).await;
+        }
         let mut first: Option<Session> = None;
         for target in &ctx.targets {
             if let Some(s) = self.bootstrap(&ctx, target).await
@@ -678,6 +683,69 @@ impl Runner<'_> {
         self.record(step.data(StepData::Listeners { brokers: checks })) != Status::Fail
     }
 
+    /// Through a `via` tunnel (RFC 0007): set up the tunnel, check that each
+    /// bootstrap server maps to a reachable target, then connect the client
+    /// through it. The raw DNS/TCP/TLS/SASL steps need direct sockets and are
+    /// not run; the client step covers them end to end.
+    async fn run_tunneled(&mut self, ctx: &mut Ctx, via: &Via) {
+        let p = self.begin(Check::Tunnel, None);
+        let route = match tokio::time::timeout(self.opts.timeout, via::start(via)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                self.record(p.fail(e.to_string()).hint(tunnel_hint(via)));
+                return;
+            }
+            Err(_) => {
+                self.record(
+                    p.fail(format!(
+                        "setting up {via} timed out after {}s",
+                        self.opts.timeout.as_secs()
+                    ))
+                    .hint(tunnel_hint(via)),
+                );
+                return;
+            }
+        };
+        let mut details = Vec::new();
+        let mut failures = Vec::new();
+        for t in &ctx.targets {
+            let addr = format!("{}:{}", t.host, t.port);
+            let probe = tokio::time::timeout(self.opts.timeout, route.probe(&t.host, t.port)).await;
+            match probe {
+                Ok(Ok(Some(to))) => details.push(format!("{addr} → {to}")),
+                Ok(Ok(None)) => details.push(format!("{addr}: not checked (external proxy)")),
+                Ok(Err(e)) => failures.push(e),
+                Err(_) => failures.push(format!("{addr}: timed out")),
+            }
+        }
+        let summary = route.description().to_string();
+        let mut step = if failures.is_empty() {
+            p.ok(summary)
+        } else if !details.is_empty() {
+            p.warn(format!("{summary}: some bootstrap servers are unreachable"))
+        } else {
+            p.fail(failures.join("; "))
+        };
+        for d in details.into_iter().chain(failures.iter().cloned()) {
+            step = step.detail(d);
+        }
+        if step.status != Status::Ok {
+            step = step.hint(tunnel_hint(via));
+        }
+        if self.record(step) == Status::Fail {
+            return;
+        }
+        ctx.spec.proxy = route.proxy();
+        let Some(client) = self.client(ctx).await else {
+            return;
+        };
+        self.bootstrap_ok = true;
+        if self.opts.probes {
+            self.probes(ctx, &client).await;
+        }
+        drop(route);
+    }
+
     async fn client(&mut self, ctx: &Ctx) -> Option<Client> {
         let p = self.begin(Check::Client, None);
         let mut spec = ctx.spec.clone();
@@ -744,6 +812,29 @@ impl Runner<'_> {
             }
         };
         self.record(step);
+    }
+}
+
+fn tunnel_hint(via: &Via) -> String {
+    match via {
+        Via::K8s { namespace, .. } => {
+            let ns = namespace
+                .as_deref()
+                .map(|n| format!(" -n {n}"))
+                .unwrap_or_default();
+            format!(
+                "Check the kube context (`kubectl get pods{ns}`) and RBAC (`kubectl auth can-i create pods/portforward{ns}`). Brokers must be in-cluster addresses: <pod>.<service>.<namespace>.svc or <service>.<namespace>.svc; list clusters with `kaf k8s ls`."
+            )
+        }
+        Via::Ssh(t) => format!(
+            "Check that `ssh -W HOST:PORT {t}` works on its own (keys, agent, known_hosts, ProxyJump in ~/.ssh/config)."
+        ),
+        Via::Socks5 { address, .. } => {
+            format!(
+                "Check that the SOCKS5 proxy at {address} is running and allows the broker addresses."
+            )
+        }
+        Via::Direct => "Remove via or use --via direct.".into(),
     }
 }
 

@@ -136,11 +136,21 @@ impl Via {
 
 /// A started `via`: the proxy for the Kafka client plus the in-process
 /// tunnel that serves it, if any. Keep it alive as long as the client.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Route {
     proxy: Option<ProxySpec>,
     tunnel: Option<Tunnel>,
+    dialer: Option<Arc<dyn kaf_tunnel::Dialer>>,
     description: String,
+}
+
+impl fmt::Debug for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Route")
+            .field("description", &self.description)
+            .field("tunnel", &self.tunnel)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Route {
@@ -161,6 +171,18 @@ impl Route {
 
     pub fn is_tunneled(&self) -> bool {
         self.proxy.is_some()
+    }
+
+    /// Opens (and closes) one tunneled connection to `host:port` and says
+    /// where it went, e.g. `pod kafka/my-cluster-kafka-0:9092`. `Ok(None)`
+    /// when the route can't be checked from here (external SOCKS5 proxy).
+    pub async fn probe(&self, host: &str, port: u16) -> Result<Option<String>, String> {
+        let Some(d) = &self.dialer else {
+            return Ok(None);
+        };
+        let target = d.route(host, port).await.map_err(|e| e.message)?;
+        drop(d.dial(host, port).await.map_err(|e| e.message)?);
+        Ok(Some(target))
     }
 }
 
@@ -184,6 +206,7 @@ pub async fn start(via: &Via) -> Result<Route, ViaError> {
                     credentials: credentials.clone(),
                 }),
                 tunnel: None,
+                dialer: None,
                 description: format!("SOCKS5 proxy {address}"),
             });
         }
@@ -194,7 +217,7 @@ pub async fn start(via: &Via) -> Result<Route, ViaError> {
         }
         Via::Ssh(target) => Arc::new(SshDialer::new(target.clone())),
     };
-    let tunnel = Tunnel::start(dialer).await?;
+    let tunnel = Tunnel::start(dialer.clone()).await?;
     let creds = tunnel.credentials();
     Ok(Route {
         proxy: Some(ProxySpec {
@@ -203,6 +226,7 @@ pub async fn start(via: &Via) -> Result<Route, ViaError> {
         }),
         description: tunnel.description().to_string(),
         tunnel: Some(tunnel),
+        dialer: Some(dialer),
     })
 }
 

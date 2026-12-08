@@ -95,12 +95,18 @@ impl Reply {
 pub(crate) struct Ctx {
     pub scope: Scope,
     clients: Vec<OnceCell<Arc<Client>>>,
+    /// Tunnels of clusters with `via` (RFC 0007); they live as long as the server.
+    routes: std::sync::Mutex<Vec<kaf_core::via::Route>>,
 }
 
 impl Ctx {
     pub fn new(scope: Scope) -> Self {
         let clients = scope.clusters().iter().map(|_| OnceCell::new()).collect();
-        Self { scope, clients }
+        Self {
+            scope,
+            clients,
+            routes: Default::default(),
+        }
     }
 
     /// The cluster a call targets, checked against the tier the tool needs.
@@ -120,10 +126,24 @@ impl Ctx {
         let c = &self.scope.clusters()[idx];
         let client = self.clients[idx]
             .get_or_try_init(|| async {
-                let spec = c.profile.connect_spec().map_err(|e| {
-                    ToolError::invalid(e.to_string())
+                let invalid = |e: String| {
+                    ToolError::invalid(e)
                         .hint("the kaf config for this cluster is invalid; ask the user to fix it")
-                })?;
+                };
+                let mut spec = c
+                    .profile
+                    .connect_spec()
+                    .map_err(|e| invalid(e.to_string()))?;
+                if let Some(via) = c.profile.via().map_err(|e| invalid(e.to_string()))? {
+                    let route = kaf_core::via::start(&via).await.map_err(|e| {
+                        ToolError::invalid(format!("cannot set up via {via}: {e}"))
+                            .hint("ask the user to run kaf doctor for this cluster")
+                    })?;
+                    spec.proxy = route.proxy();
+                    if let Ok(mut routes) = self.routes.lock() {
+                        routes.push(route);
+                    }
+                }
                 Client::connect(&spec)
                     .await
                     .map(Arc::new)

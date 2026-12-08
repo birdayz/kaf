@@ -23,6 +23,7 @@ pub enum Status {
 #[serde(rename_all = "snake_case")]
 pub enum Check {
     Config,
+    Tunnel,
     Dns,
     Tcp,
     Tls,
@@ -41,6 +42,7 @@ impl Check {
     pub fn label(self) -> &'static str {
         match self {
             Self::Config => "Config",
+            Self::Tunnel => "Tunnel",
             Self::Dns => "DNS",
             Self::Tcp => "TCP",
             Self::Tls => "TLS",
@@ -59,6 +61,7 @@ impl Check {
     pub fn id(self) -> &'static str {
         match self {
             Self::Config => "config",
+            Self::Tunnel => "tunnel",
             Self::Dns => "dns",
             Self::Tcp => "tcp",
             Self::Tls => "tls",
@@ -320,6 +323,9 @@ pub struct Settings {
     pub tls: Option<TlsSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The cluster's `via` tunnel (RFC 0007), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
