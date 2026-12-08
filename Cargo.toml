@@ -88,6 +88,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# krafka 0.33.1 plus one patch (vendor/krafka/PATCHES.md): `list_topics` reuses the
+# metadata fetch `connect` just made instead of waiting out the 100 ms backoff.
+[patch.crates-io]
+krafka = { path = "vendor/krafka" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

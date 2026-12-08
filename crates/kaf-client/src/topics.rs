@@ -5,6 +5,7 @@
 //! re-exported from the crate root.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use krafka::admin::{
@@ -42,6 +43,9 @@ fn batch_by_partitions(topics: &[(String, i32)], max: usize) -> Vec<Vec<(String,
     }
     batches
 }
+
+/// A listing may reuse a fetch of all topics made this recently.
+const FRESH_METADATA: Duration = Duration::from_secs(1);
 
 /// How long a timestamp lookup may retry on brokers without MaxTimestamp.
 const LEGACY_TIMESTAMP_LOOKUP: Duration = Duration::from_secs(3);
@@ -244,11 +248,16 @@ impl Client {
     /// Topics with partition and replica counts, ordered by name. Uses metadata
     /// only, so it needs no DescribeConfigs permission (kaf 0.2 audit T5).
     pub async fn list_topics(&self, include_internal: bool) -> Result<Vec<TopicSummary>> {
-        let names = self
-            .admin
-            .list_topics(ListTopicsOptions::default().include_internal(include_internal))
-            .await
-            .map_err(Error::from_krafka)?;
+        let options = ListTopicsOptions::default().include_internal(include_internal);
+        // Right after connect the metadata is as current as a new fetch, and a
+        // new fetch waits 100 ms for krafka's backoff: reuse it, unless this
+        // client changed the topics since.
+        let names = if self.topics_changed.swap(false, Ordering::Relaxed) {
+            self.admin.list_topics(options).await
+        } else {
+            self.admin.list_topics_recent(options, FRESH_METADATA).await
+        }
+        .map_err(Error::from_krafka)?;
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -822,6 +831,9 @@ impl Client {
     /// Creates one topic. With `validate_only` the broker checks the request
     /// without creating anything.
     pub async fn create_topic(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
+        if !validate_only {
+            self.topics_changed.store(true, Ordering::Relaxed);
+        }
         match self.create_topic_once(spec, validate_only).await {
             // Brokers before Kafka 2.4 (KIP-464) reject -1 ("use the broker
             // default"): look the defaults up and ask for them explicitly.
@@ -907,6 +919,7 @@ impl Client {
 
     /// Deletes topics. Returns a result per topic, in the given order.
     pub async fn delete_topics(&self, names: &[String]) -> Result<Vec<(String, Result<()>)>> {
+        self.topics_changed.store(true, Ordering::Relaxed);
         let mut res = self
             .admin
             .delete_topics(names, DeleteTopicsOptions::default())

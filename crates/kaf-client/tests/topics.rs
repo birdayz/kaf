@@ -408,3 +408,28 @@ async fn create_and_wait_lists_the_topic_immediately() {
             .any(|t| t.name == ghost.name)
     );
 }
+
+/// A topic created through this client is listed right away, although
+/// `connect` fetched the cluster metadata a moment ago: `list_topics` reuses
+/// that fetch only while it is current (perf: avoids the 100 ms metadata
+/// backoff of krafka), never across our own writes.
+#[tokio::test]
+async fn list_after_create_sees_the_new_topic() {
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let name = guard.topic(unique("list-fresh"));
+    c.create_topic_and_wait(
+        &NewTopicSpec {
+            name: name.clone(),
+            partitions: 1,
+            replication_factor: 1,
+            configs: Vec::new(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let listed = c.list_topics(false).await.unwrap();
+    assert!(listed.iter().any(|t| t.name == name), "{name} not listed");
+}
