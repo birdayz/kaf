@@ -19,6 +19,53 @@ pub enum Format {
     Json,
     Jsonl,
     Yaml,
+    // Record formats (consume, query; RFC 0009 "Records"). `json` and
+    // `jsonl` above are shared: for records they mean kaf 0.2's `json` and
+    // the kaf record schema.
+    /// Records: metadata line, headers, highlighted value (TTY default)
+    #[value(alias = "default")]
+    Pretty,
+    /// Records: the value only, one per line (pipe default)
+    Value,
+    /// Records: kaf 0.2 json-each-row
+    JsonEachRow,
+    /// Records: value bytes unchanged
+    Raw,
+    /// Records: value as hex
+    Hex,
+    /// Records: value as base64
+    Base64,
+}
+
+impl Format {
+    /// Formats that only apply to records.
+    pub fn is_record_only(self) -> bool {
+        matches!(
+            self,
+            Format::Pretty
+                | Format::Value
+                | Format::JsonEachRow
+                | Format::Raw
+                | Format::Hex
+                | Format::Base64
+        )
+    }
+
+    pub fn name(self) -> String {
+        self.to_possible_value()
+            .map(|v| v.get_name().to_string())
+            .unwrap_or_default()
+    }
+}
+
+fn record_only(f: Format) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "-o {} only applies to records (consume, query); use table, wide, tsv, name, json, jsonl or yaml",
+            f.name()
+        ),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -232,6 +279,7 @@ impl Out {
             Format::Tsv => self.tsv(&mut w, &table),
             Format::Wide => self.table(&mut w, &table, true),
             Format::Table => self.table(&mut w, &table, false),
+            f => Err(record_only(f)),
         }
     }
 
@@ -256,6 +304,7 @@ impl Out {
                     .map_err(io::Error::other)?
                     .as_bytes(),
             ),
+            Some(f) if f.is_record_only() => Err(record_only(f)),
             _ => human(&mut w),
         }
     }

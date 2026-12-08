@@ -13,11 +13,20 @@ aws = ["kaf-client/aws"]
 keyring = ["dep:keyring"]
 
 [dependencies]
+base64.workspace = true
+bytes.workspace = true
 crc32fast.workspace = true
 dirs.workspace = true
+fastrand.workspace = true
+jiff.workspace = true
 kaf-client.workspace = true
 keyring = { workspace = true, optional = true }
+minijinja.workspace = true
+regex.workspace = true
 serde.workspace = true
+# raw_value: record values embed JSON text exactly (no float/bigint rounding).
+serde_json = { workspace = true, features = ["raw_value"] }
+uuid.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
 

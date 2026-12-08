@@ -3,6 +3,7 @@
 mod cmd;
 mod confirm;
 mod output;
+mod record_out;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -83,6 +84,12 @@ enum Command {
     Topic(cmd::topic::TopicCmd),
     /// Diagnose connectivity to the cluster step by step
     Doctor(cmd::doctor::DoctorArgs),
+    /// Read records from a topic
+    Consume(cmd::consume::ConsumeArgs),
+    /// Write records to a topic from stdin
+    Produce(cmd::produce::ProduceArgs),
+    /// Find records by key (reads only the key's partition)
+    Query(cmd::consume::QueryArgs),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -175,6 +182,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Command::Topics(a) => cmd::topic::list(&ctx, a).await,
             Command::Topic(c) => cmd::topic::run(&ctx, c).await,
             Command::Doctor(a) => cmd::doctor::run(&ctx, a).await,
+            Command::Consume(a) => cmd::consume::consume(&ctx, a).await,
+            Command::Produce(a) => cmd::produce::produce(&ctx, a).await,
+            Command::Query(a) => cmd::consume::query(&ctx, a).await,
             Command::Completion { .. } => unreachable!(),
         }
     })
