@@ -1,0 +1,1008 @@
+//! Schema Registry REST client (Confluent API; Redpanda, Karapace, Apicurio ccompat).
+//!
+//! Retries 429/5xx and connection errors with backoff, fails over between URLs,
+//! caches immutable lookups (schemas by `(context, id)` and GUID, numbered subject
+//! versions) for the lifetime of the client.
+
+mod types;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::{Method, StatusCode, Url};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use uuid::Uuid;
+
+pub use types::*;
+
+use crate::subject::{DEFAULT_CONTEXT, Subject, Version, normalize_context};
+
+/// Default request timeout.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default number of retries for 429/5xx/connection errors.
+pub const DEFAULT_RETRIES: u32 = 3;
+
+const CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
+const ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/vnd.schemaregistry+json; q=0.9, application/json; q=0.5";
+/// References deeper than this are treated as cycles.
+const MAX_REFERENCE_DEPTH: usize = 32;
+
+/// How to authenticate against the registry.
+#[derive(Clone, Default)]
+pub enum RegistryAuth {
+    #[default]
+    None,
+    Basic {
+        username: String,
+        password: String,
+    },
+    /// Static bearer token. `logical_cluster` and `identity_pool` become the
+    /// Confluent Cloud headers `target-sr-cluster` / `Confluent-Identity-Pool-Id`.
+    Bearer {
+        token: String,
+        logical_cluster: Option<String>,
+        identity_pool: Option<String>,
+    },
+}
+
+impl fmt::Debug for RegistryAuth {
+    // Never print secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryAuth::None => f.write_str("None"),
+            RegistryAuth::Basic { username, .. } => write!(f, "Basic({username}, ***)"),
+            RegistryAuth::Bearer { .. } => f.write_str("Bearer(***)"),
+        }
+    }
+}
+
+/// TLS settings for HTTPS registries. The OS trust store and Mozilla roots are
+/// always trusted; `ca_file` adds more.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryTls {
+    pub ca_file: Option<PathBuf>,
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    pub insecure: bool,
+}
+
+/// Everything needed to talk to a registry.
+#[derive(Clone, Debug)]
+pub struct RegistryConfig {
+    /// One or more base URLs (comma-separated in config); tried in order.
+    pub urls: Vec<String>,
+    pub auth: RegistryAuth,
+    pub tls: RegistryTls,
+    pub timeout: Duration,
+    pub retries: u32,
+    /// Context used for schema ID lookups first (then the default context).
+    pub context: String,
+}
+
+impl RegistryConfig {
+    /// A config for `url` (may be a comma-separated list) without auth.
+    pub fn new(url: &str) -> Self {
+        Self {
+            urls: url
+                .split(',')
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .collect(),
+            auth: RegistryAuth::None,
+            tls: RegistryTls::default(),
+            timeout: DEFAULT_TIMEOUT,
+            retries: DEFAULT_RETRIES,
+            context: DEFAULT_CONTEXT.to_string(),
+        }
+    }
+}
+
+/// Registry errors keep the HTTP status and registry error code.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error("schema registry: {message} (HTTP {status}{}){}", code.map(|c| format!(", error {c}")).unwrap_or_default(), hint(*status))]
+    Api {
+        status: u16,
+        code: Option<i64>,
+        message: String,
+        url: String,
+    },
+    #[error(
+        "cannot reach schema registry at {url}: {message}; check schema-registry-url and that the registry is running"
+    )]
+    Transport { url: String, message: String },
+    #[error("unexpected response from schema registry at {url}: {message}")]
+    InvalidResponse { url: String, message: String },
+    #[error(
+        "GUID schema IDs are not supported by this registry ({url}); GUIDs need Confluent Platform 8+ or Confluent Cloud"
+    )]
+    GuidUnsupported { url: String },
+    #[error("invalid schema registry configuration: {0}")]
+    Config(String),
+    #[error(
+        "schema references form a cycle or are nested deeper than {MAX_REFERENCE_DEPTH} levels at {0}"
+    )]
+    ReferenceDepth(String),
+}
+
+fn hint(status: u16) -> &'static str {
+    match status {
+        401 => "; check schema-registry-credentials (or schema-registry.auth) for this cluster",
+        403 => "; the credentials are valid but lack permission for this operation",
+        _ => "",
+    }
+}
+
+impl RegistryError {
+    /// The registry error code (e.g. 40401 subject not found), if any.
+    pub fn error_code(&self) -> Option<i64> {
+        match self {
+            RegistryError::Api { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            RegistryError::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// True for 404s: unknown subject, version, schema or unset config.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, RegistryError::Api { status: 404, .. })
+    }
+
+    /// True for authentication/authorization failures.
+    pub fn is_auth(&self) -> bool {
+        matches!(
+            self,
+            RegistryError::Api {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
+}
+
+/// A referenced schema, resolved recursively.
+#[derive(Clone, Debug)]
+pub struct ResolvedReference {
+    /// Import name as written in the referencing schema.
+    pub name: String,
+    pub subject: Subject,
+    pub info: Arc<SubjectVersionInfo>,
+}
+
+/// Schema Registry client. Cheap to share via `Arc`.
+pub struct RegistryClient {
+    http: reqwest::Client,
+    bases: Vec<Url>,
+    auth: RegistryAuth,
+    retries: u32,
+    context: String,
+    by_id: Mutex<HashMap<(String, i32), Arc<Schema>>>,
+    by_guid: Mutex<HashMap<Uuid, Arc<Schema>>>,
+    versions: Mutex<HashMap<(String, i32), Arc<SubjectVersionInfo>>>,
+}
+
+impl fmt::Debug for RegistryClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryClient")
+            .field("url", &self.url())
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RegistryClient {
+    pub fn new(config: RegistryConfig) -> Result<Self, RegistryError> {
+        if config.urls.is_empty() {
+            return Err(RegistryError::Config(
+                "no schema registry URL; set schema-registry-url for the cluster or pass --schema-registry URL".into(),
+            ));
+        }
+        let mut bases = Vec::new();
+        for u in &config.urls {
+            let mut url = Url::parse(u).map_err(|e| {
+                RegistryError::Config(format!("invalid schema registry URL {u:?}: {e}"))
+            })?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(RegistryError::Config(format!(
+                    "schema registry URL {u:?} must start with http:// or https://"
+                )));
+            }
+            if url.cannot_be_a_base() {
+                return Err(RegistryError::Config(format!(
+                    "invalid schema registry URL {u:?}"
+                )));
+            }
+            // Path segments are appended; drop a trailing slash so "x/" + "subjects" works.
+            if url.path().ends_with('/') {
+                let trimmed = url.path().trim_end_matches('/').to_string();
+                url.set_path(&trimmed);
+            }
+            bases.push(url);
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .connect_timeout(config.timeout.min(Duration::from_secs(10)))
+            .user_agent(concat!("kaf/", env!("CARGO_PKG_VERSION")));
+        let read = |p: &PathBuf| {
+            std::fs::read(p)
+                .map_err(|e| RegistryError::Config(format!("cannot read {}: {e}", p.display())))
+        };
+        if let Some(ca) = &config.tls.ca_file {
+            let certs = reqwest::Certificate::from_pem_bundle(&read(ca)?).map_err(|e| {
+                RegistryError::Config(format!("invalid CA file {}: {e}", ca.display()))
+            })?;
+            for c in certs {
+                builder = builder.add_root_certificate(c);
+            }
+        }
+        match (&config.tls.cert_file, &config.tls.key_file) {
+            (Some(cert), Some(key)) => {
+                let mut pem = read(cert)?;
+                pem.push(b'\n');
+                pem.extend(read(key)?);
+                let id = reqwest::Identity::from_pem(&pem).map_err(|e| {
+                    RegistryError::Config(format!(
+                        "invalid client certificate {} / key {}: {e}",
+                        cert.display(),
+                        key.display()
+                    ))
+                })?;
+                builder = builder.identity(id);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(RegistryError::Config(
+                    "TLS client authentication needs both clientfile and clientkeyfile".into(),
+                ));
+            }
+        }
+        if config.tls.insecure {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let http = builder
+            .build()
+            .map_err(|e| RegistryError::Config(error_chain(&e)))?;
+        Ok(Self {
+            http,
+            bases,
+            auth: config.auth,
+            retries: config.retries,
+            context: normalize_context(&config.context),
+            by_id: Mutex::default(),
+            by_guid: Mutex::default(),
+            versions: Mutex::default(),
+        })
+    }
+
+    /// The (first) base URL, without credentials.
+    pub fn url(&self) -> String {
+        redact(&self.bases[0])
+    }
+
+    /// Context used first for schema ID lookups.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    // ---- subjects and versions ----
+
+    /// Lists subjects. Without a context, the registry decides (Confluent lists
+    /// all contexts, qualified); with one, only that context.
+    pub async fn subjects(
+        &self,
+        context: Option<&str>,
+        deleted: bool,
+    ) -> Result<Vec<String>, RegistryError> {
+        let q = flag("deleted", deleted);
+        match context.map(normalize_context) {
+            Some(ctx) => self.get(&["contexts", &ctx, "subjects"], &q).await,
+            None => self.get(&["subjects"], &q).await,
+        }
+    }
+
+    /// Version numbers of a subject.
+    pub async fn versions(
+        &self,
+        subject: &Subject,
+        deleted: bool,
+    ) -> Result<Vec<i32>, RegistryError> {
+        self.get(
+            &["subjects", &subject.qualified(), "versions"],
+            &flag("deleted", deleted),
+        )
+        .await
+    }
+
+    /// One version of a subject. Numbered versions are cached.
+    pub async fn version(
+        &self,
+        subject: &Subject,
+        version: Version,
+        deleted: bool,
+    ) -> Result<Arc<SubjectVersionInfo>, RegistryError> {
+        let key = |v: i32| (subject.qualified(), v);
+        if let Version::Number(n) = version
+            && let Some(hit) = lock(&self.versions).get(&key(n))
+        {
+            return Ok(hit.clone());
+        }
+        let info: SubjectVersionInfo = self
+            .get(
+                &[
+                    "subjects",
+                    &subject.qualified(),
+                    "versions",
+                    &version.as_path(),
+                ],
+                &flag("deleted", deleted),
+            )
+            .await?;
+        let info = Arc::new(info);
+        if !info.deleted {
+            lock(&self.versions).insert(key(info.version), info.clone());
+        }
+        Ok(info)
+    }
+
+    /// Schema IDs referencing a subject version.
+    pub async fn referenced_by(
+        &self,
+        subject: &Subject,
+        version: Version,
+    ) -> Result<Vec<i32>, RegistryError> {
+        self.get(
+            &[
+                "subjects",
+                &subject.qualified(),
+                "versions",
+                &version.as_path(),
+                "referencedby",
+            ],
+            &[],
+        )
+        .await
+    }
+
+    // ---- schemas by ID / GUID ----
+
+    /// Schema by ID in `context` (IDs are only unique per context). Cached.
+    pub async fn schema_by_id(&self, context: &str, id: i32) -> Result<Arc<Schema>, RegistryError> {
+        let ctx = normalize_context(context);
+        if let Some(hit) = lock(&self.by_id).get(&(ctx.clone(), id)) {
+            return Ok(hit.clone());
+        }
+        let id_s = id.to_string();
+        let path = context_path(&ctx, &["schemas", "ids", &id_s]);
+        let schema: Schema = self.get(&path, &[]).await?;
+        let schema = Arc::new(schema);
+        lock(&self.by_id).insert((ctx, id), schema.clone());
+        Ok(schema)
+    }
+
+    /// Schema by ID, trying this client's context first, then the default context
+    /// (RFC 0005). Returns the context it was found in.
+    pub async fn schema_by_id_any_context(
+        &self,
+        id: i32,
+    ) -> Result<(String, Arc<Schema>), RegistryError> {
+        match self.schema_by_id(&self.context, id).await {
+            Ok(s) => Ok((self.context.clone(), s)),
+            Err(e) if e.is_not_found() && self.context != DEFAULT_CONTEXT => {
+                let s = self.schema_by_id(DEFAULT_CONTEXT, id).await?;
+                Ok((DEFAULT_CONTEXT.to_string(), s))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Schema by GUID (Confluent Platform 8 / Cloud). Cached.
+    pub async fn schema_by_guid(&self, guid: Uuid) -> Result<Arc<Schema>, RegistryError> {
+        if let Some(hit) = lock(&self.by_guid).get(&guid) {
+            return Ok(hit.clone());
+        }
+        let g = guid.to_string();
+        let schema: Schema = match self.get(&["schemas", "guids", &g], &[]).await {
+            Ok(s) => s,
+            // A registry without the endpoint answers with a generic 404 (no
+            // registry error code, or 404 itself); unknown GUIDs are 40403.
+            Err(RegistryError::Api {
+                status: 404, code, ..
+            }) if code.is_none_or(|c| c == 404) => {
+                return Err(RegistryError::GuidUnsupported { url: self.url() });
+            }
+            Err(e) => return Err(e),
+        };
+        let mut schema = schema;
+        if schema.guid.is_none() {
+            schema.guid = Some(g);
+        }
+        let schema = Arc::new(schema);
+        lock(&self.by_guid).insert(guid, schema.clone());
+        Ok(schema)
+    }
+
+    /// Subject versions using schema `id`.
+    pub async fn subjects_for_id(
+        &self,
+        context: &str,
+        id: i32,
+    ) -> Result<Vec<SubjectVersionRef>, RegistryError> {
+        let ctx = normalize_context(context);
+        let id_s = id.to_string();
+        self.get(
+            &context_path(&ctx, &["schemas", "ids", &id_s, "versions"]),
+            &[],
+        )
+        .await
+    }
+
+    // ---- registration and compatibility ----
+
+    /// Registers a schema under a subject (idempotent: an identical schema returns
+    /// the existing ID).
+    pub async fn register(
+        &self,
+        subject: &Subject,
+        schema: &NewSchema,
+        normalize: bool,
+    ) -> Result<Registered, RegistryError> {
+        self.send(
+            Method::POST,
+            &["subjects", &subject.qualified(), "versions"],
+            &flag("normalize", normalize),
+            Some(&schema.body()),
+        )
+        .await
+    }
+
+    /// Finds the version of `subject` that has exactly this schema.
+    pub async fn lookup(
+        &self,
+        subject: &Subject,
+        schema: &NewSchema,
+        normalize: bool,
+    ) -> Result<SubjectVersionInfo, RegistryError> {
+        self.send(
+            Method::POST,
+            &["subjects", &subject.qualified()],
+            &flag("normalize", normalize),
+            Some(&schema.body()),
+        )
+        .await
+    }
+
+    /// Checks a schema against a subject version (verbose messages when supported).
+    pub async fn check_compatibility(
+        &self,
+        subject: &Subject,
+        version: Version,
+        schema: &NewSchema,
+        normalize: bool,
+    ) -> Result<Compatibility, RegistryError> {
+        let mut q = vec![("verbose", "true".to_string())];
+        q.extend(flag("normalize", normalize));
+        self.send(
+            Method::POST,
+            &[
+                "compatibility",
+                "subjects",
+                &subject.qualified(),
+                "versions",
+                &version.as_path(),
+            ],
+            &q,
+            Some(&schema.body()),
+        )
+        .await
+    }
+
+    // ---- config and mode ----
+
+    /// Compatibility level of a subject (or the context/global level with `None`).
+    /// With `inherit`, falls back to the global level (`defaultToGlobal`).
+    pub async fn compatibility_level(
+        &self,
+        subject: Option<&Subject>,
+        inherit: bool,
+    ) -> Result<String, RegistryError> {
+        let path = config_path("config", subject);
+        let v: Value = self
+            .get(&as_refs(&path), &flag("defaultToGlobal", inherit))
+            .await?;
+        v.get("compatibilityLevel")
+            .or_else(|| v.get("compatibility"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| self.invalid(&path, "no compatibilityLevel in response"))
+    }
+
+    pub async fn set_compatibility_level(
+        &self,
+        subject: Option<&Subject>,
+        level: &str,
+    ) -> Result<String, RegistryError> {
+        let path = config_path("config", subject);
+        let body = serde_json::json!({ "compatibility": level });
+        let v: Value = self
+            .send(Method::PUT, &as_refs(&path), &[], Some(&body))
+            .await?;
+        Ok(v.get("compatibility")
+            .or_else(|| v.get("compatibilityLevel"))
+            .and_then(Value::as_str)
+            .unwrap_or(level)
+            .to_string())
+    }
+
+    /// Removes a subject-level compatibility setting so it inherits again.
+    pub async fn delete_compatibility_level(&self, subject: &Subject) -> Result<(), RegistryError> {
+        let path = config_path("config", Some(subject));
+        let _: Value = self
+            .send(Method::DELETE, &as_refs(&path), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    /// Mode (READWRITE, READONLY, IMPORT) of a subject or the context/global level.
+    pub async fn mode(
+        &self,
+        subject: Option<&Subject>,
+        inherit: bool,
+    ) -> Result<String, RegistryError> {
+        let path = config_path("mode", subject);
+        let v: Value = self
+            .get(&as_refs(&path), &flag("defaultToGlobal", inherit))
+            .await?;
+        v.get("mode")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| self.invalid(&path, "no mode in response"))
+    }
+
+    pub async fn set_mode(
+        &self,
+        subject: Option<&Subject>,
+        mode: &str,
+        force: bool,
+    ) -> Result<String, RegistryError> {
+        let path = config_path("mode", subject);
+        let body = serde_json::json!({ "mode": mode });
+        let v: Value = self
+            .send(
+                Method::PUT,
+                &as_refs(&path),
+                &flag("force", force),
+                Some(&body),
+            )
+            .await?;
+        Ok(v.get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or(mode)
+            .to_string())
+    }
+
+    /// Removes a subject-level mode so it inherits again.
+    pub async fn delete_mode(&self, subject: &Subject) -> Result<(), RegistryError> {
+        let path = config_path("mode", Some(subject));
+        let _: Value = self
+            .send(Method::DELETE, &as_refs(&path), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    // ---- deletion ----
+
+    /// Deletes all versions of a subject. Permanent deletion requires a prior soft
+    /// delete (registry rule). Returns the deleted versions.
+    pub async fn delete_subject(
+        &self,
+        subject: &Subject,
+        permanent: bool,
+    ) -> Result<Vec<i32>, RegistryError> {
+        let r = self
+            .send(
+                Method::DELETE,
+                &["subjects", &subject.qualified()],
+                &flag("permanent", permanent),
+                None,
+            )
+            .await;
+        lock(&self.versions).retain(|(s, _), _| *s != subject.qualified());
+        r
+    }
+
+    /// Deletes one version of a subject. Returns the deleted version number.
+    pub async fn delete_version(
+        &self,
+        subject: &Subject,
+        version: Version,
+        permanent: bool,
+    ) -> Result<i32, RegistryError> {
+        let r = self
+            .send(
+                Method::DELETE,
+                &[
+                    "subjects",
+                    &subject.qualified(),
+                    "versions",
+                    &version.as_path(),
+                ],
+                &flag("permanent", permanent),
+                None,
+            )
+            .await;
+        lock(&self.versions).retain(|(s, _), _| *s != subject.qualified());
+        r
+    }
+
+    // ---- misc ----
+
+    /// Schema contexts (`.` is the default context).
+    pub async fn contexts(&self) -> Result<Vec<String>, RegistryError> {
+        self.get(&["contexts"], &[]).await
+    }
+
+    /// Schema types the registry supports.
+    pub async fn schema_types(&self) -> Result<Vec<String>, RegistryError> {
+        self.get(&["schemas", "types"], &[]).await
+    }
+
+    /// Resolves references recursively, dependencies first, each subject version
+    /// once. Unqualified reference subjects are looked up in `context`.
+    pub async fn resolve_references(
+        &self,
+        references: &[Reference],
+        context: &str,
+    ) -> Result<Vec<ResolvedReference>, RegistryError> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        // Iterative DFS with an explicit stack: (reference, depth, children_done).
+        let mut stack: Vec<(Reference, String, usize, Option<Arc<SubjectVersionInfo>>)> =
+            references
+                .iter()
+                .rev()
+                .map(|r| (r.clone(), normalize_context(context), 0, None))
+                .collect();
+        while let Some((r, ctx, depth, fetched)) = stack.pop() {
+            if depth > MAX_REFERENCE_DEPTH {
+                return Err(RegistryError::ReferenceDepth(r.subject));
+            }
+            let subject = Subject::parse(&r.subject, Some(&ctx));
+            let key = (subject.qualified(), r.version);
+            match fetched {
+                Some(info) => {
+                    if seen.insert(key) {
+                        out.push(ResolvedReference {
+                            name: r.name.clone(),
+                            subject,
+                            info,
+                        });
+                    }
+                }
+                None => {
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let version = if r.version <= 0 {
+                        Version::Latest
+                    } else {
+                        Version::Number(r.version)
+                    };
+                    let info = self.version(&subject, version, false).await?;
+                    let children: Vec<Reference> = info.references.clone();
+                    let sub_ctx = subject.context.clone();
+                    stack.push((r, ctx, depth, Some(info)));
+                    for c in children.into_iter().rev() {
+                        stack.push((c, sub_ctx.clone(), depth + 1, None));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- HTTP plumbing ----
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<T, RegistryError> {
+        self.send(Method::GET, path, query, None).await
+    }
+
+    fn invalid(&self, path: &[String], message: &str) -> RegistryError {
+        RegistryError::InvalidResponse {
+            url: format!("{}/{}", self.url(), path.join("/")),
+            message: message.to_string(),
+        }
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T, RegistryError> {
+        let mut attempt: u32 = 0;
+        loop {
+            let base = &self.bases[attempt as usize % self.bases.len()];
+            let mut url = base.clone();
+            if let Ok(mut segs) = url.path_segments_mut() {
+                segs.pop_if_empty().extend(path);
+            }
+            if !query.is_empty() {
+                url.query_pairs_mut()
+                    .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+            }
+            let shown = redact(&url);
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .header(reqwest::header::ACCEPT, ACCEPT);
+            req = match &self.auth {
+                RegistryAuth::None => req,
+                RegistryAuth::Basic { username, password } => {
+                    req.basic_auth(username, Some(password))
+                }
+                RegistryAuth::Bearer {
+                    token,
+                    logical_cluster,
+                    identity_pool,
+                } => {
+                    let mut r = req.bearer_auth(token);
+                    if let Some(lc) = logical_cluster {
+                        r = r.header("target-sr-cluster", lc);
+                    }
+                    if let Some(p) = identity_pool {
+                        r = r.header("Confluent-Identity-Pool-Id", p);
+                    }
+                    r
+                }
+            };
+            if let Some(b) = body {
+                req = req
+                    .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
+                    .body(b.to_string());
+            }
+            tracing::debug!(method = %method, url = %shown, attempt, "schema registry request");
+            let can_retry = attempt < self.retries;
+            match req.send().await {
+                Err(e) => {
+                    if can_retry && (e.is_connect() || e.is_timeout() || e.is_request()) {
+                        backoff(attempt, None).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(RegistryError::Transport {
+                        url: redact(base),
+                        message: error_chain(&e),
+                    });
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok());
+                    if can_retry && retryable(status) {
+                        backoff(attempt, retry_after).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let bytes = resp.bytes().await.map_err(|e| RegistryError::Transport {
+                        url: shown.clone(),
+                        message: error_chain(&e),
+                    })?;
+                    if status.is_success() {
+                        return serde_json::from_slice(&bytes).map_err(|e| {
+                            RegistryError::InvalidResponse {
+                                url: shown,
+                                message: format!("{e}: {}", snippet(&bytes)),
+                            }
+                        });
+                    }
+                    return Err(api_error(status, &bytes, shown));
+                }
+            }
+        }
+    }
+}
+
+fn api_error(status: StatusCode, body: &[u8], url: String) -> RegistryError {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("error_code"))
+        .and_then(Value::as_i64);
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let s = snippet(body);
+            if s.is_empty() {
+                status.canonical_reason().unwrap_or("error").to_string()
+            } else {
+                s
+            }
+        });
+    RegistryError::Api {
+        status: status.as_u16(),
+        code,
+        message,
+        url,
+    }
+}
+
+fn retryable(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+async fn backoff(attempt: u32, retry_after_secs: Option<u64>) {
+    let base = Duration::from_millis(200u64.saturating_mul(1 << attempt.min(6)));
+    let wait = match retry_after_secs {
+        Some(s) => Duration::from_secs(s.min(10)),
+        None => base,
+    };
+    tokio::time::sleep(wait).await;
+}
+
+fn flag(name: &'static str, on: bool) -> Vec<(&'static str, String)> {
+    if on {
+        vec![(name, "true".to_string())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `/contexts/{ctx}/...` for non-default contexts.
+fn context_path<'a>(ctx: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+    let mut p = Vec::with_capacity(rest.len() + 2);
+    if ctx != DEFAULT_CONTEXT {
+        p.push("contexts");
+        p.push(ctx);
+    }
+    p.extend_from_slice(rest);
+    p
+}
+
+/// `config` / `config/{subject}`; a context root (`:.ctx:`) addresses the
+/// context-level setting.
+fn config_path(kind: &str, subject: Option<&Subject>) -> Vec<String> {
+    match subject {
+        Some(s) if !(s.name.is_empty() && s.is_default_context()) => {
+            vec![kind.to_string(), s.qualified()]
+        }
+        _ => vec![kind.to_string()],
+    }
+}
+
+fn as_refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // A poisoned cache is still a valid cache.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// URL without user info or query, for messages.
+fn redact(url: &Url) -> String {
+    let mut u = url.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.to_string().trim_end_matches('/').to_string()
+}
+
+fn snippet(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let s = s.trim();
+    if s.chars().count() > 200 {
+        format!("{}…", s.chars().take(200).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+/// Error with its sources ("error sending request: connection refused").
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let m = c.to_string();
+        if !s.contains(&m) {
+            s.push_str(": ");
+            s.push_str(&m);
+        }
+        cur = c.source();
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_urls_and_validation() {
+        let c = RegistryConfig::new("http://a:8081, http://b:8081/");
+        assert_eq!(c.urls, ["http://a:8081", "http://b:8081/"]);
+        let client = RegistryClient::new(c).unwrap();
+        assert_eq!(client.url(), "http://a:8081");
+        assert!(RegistryClient::new(RegistryConfig::new("")).is_err());
+        assert!(RegistryClient::new(RegistryConfig::new("ftp://x")).is_err());
+        assert!(RegistryClient::new(RegistryConfig::new("not a url")).is_err());
+    }
+
+    #[test]
+    fn redacts_credentials() {
+        let u = Url::parse("https://user:secret@sr.example.com/base?x=1").unwrap();
+        assert_eq!(redact(&u), "https://sr.example.com/base");
+        let auth = RegistryAuth::Basic {
+            username: "u".into(),
+            password: "secret".into(),
+        };
+        assert!(!format!("{auth:?}").contains("secret"));
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!(
+            context_path(".", &["schemas", "ids", "1"]),
+            ["schemas", "ids", "1"]
+        );
+        assert_eq!(
+            context_path(".c", &["schemas", "ids", "1"]),
+            ["contexts", ".c", "schemas", "ids", "1"]
+        );
+        assert_eq!(config_path("config", None), ["config"]);
+        assert_eq!(
+            config_path("config", Some(&Subject::new("s"))),
+            ["config", "s"]
+        );
+        assert_eq!(
+            config_path("config", Some(&Subject::context_root("c"))),
+            ["config", ":.c:"]
+        );
+        assert_eq!(
+            config_path("mode", Some(&Subject::context_root("."))),
+            ["mode"]
+        );
+    }
+
+    #[test]
+    fn api_errors_keep_codes_and_hint() {
+        let e = api_error(
+            StatusCode::NOT_FOUND,
+            br#"{"error_code":40401,"message":"Subject 'x' not found."}"#,
+            "u".into(),
+        );
+        assert_eq!(e.error_code(), Some(40401));
+        assert!(e.is_not_found());
+        assert_eq!(
+            e.to_string(),
+            "schema registry: Subject 'x' not found. (HTTP 404, error 40401)"
+        );
+        let auth = api_error(StatusCode::UNAUTHORIZED, b"", "u".into());
+        assert!(auth.is_auth());
+        assert!(
+            auth.to_string().contains("schema-registry-credentials"),
+            "{auth}"
+        );
+    }
+}

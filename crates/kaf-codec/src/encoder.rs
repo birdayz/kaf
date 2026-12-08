@@ -1,0 +1,574 @@
+//! Record encoding for produce (RFC 0005 "Encoding").
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use prost_reflect::MessageDescriptor;
+use serde_json::Value as Json;
+use uuid::Uuid;
+
+use crate::compiled::Compiled;
+use crate::decoder::{SchemaRef, SchemaSource};
+use crate::error::CodecError;
+use crate::protobuf::{self, message_indexes};
+use crate::registry::{NewSchema, RegistryClient, SchemaType};
+use crate::subject::{Subject, SubjectVersion, Version};
+use crate::wire::{self, SchemaId};
+
+/// Which registered schema to encode with (`--value-schema` / `--key-schema`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaSelector {
+    /// `SUBJECT`, `SUBJECT@3`, `SUBJECT@latest`.
+    Subject(SubjectVersion),
+    /// `id:42`
+    Id(i32),
+    /// `guid:<uuid>`
+    Guid(Uuid),
+    /// `auto`: latest version of the subject from the naming strategy.
+    Auto,
+}
+
+impl SchemaSelector {
+    /// Parses a selector; unqualified subjects land in `context`.
+    pub fn parse(s: &str, context: Option<&str>) -> Result<Self, String> {
+        if let Some(id) = s.strip_prefix("id:") {
+            return match id.parse::<i32>() {
+                Ok(n) if n > 0 => Ok(Self::Id(n)),
+                _ => Err(format!(
+                    "invalid schema ID {id:?}: expected a positive number"
+                )),
+            };
+        }
+        if let Some(g) = s.strip_prefix("guid:") {
+            return Uuid::parse_str(g)
+                .map(Self::Guid)
+                .map_err(|e| format!("invalid schema GUID {g:?}: {e}"));
+        }
+        if s == "auto" {
+            return Ok(Self::Auto);
+        }
+        SubjectVersion::parse(s, context).map(Self::Subject)
+    }
+}
+
+impl FromStr for SchemaSelector {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s, None)
+    }
+}
+
+/// Subject naming strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubjectStrategy {
+    /// `<topic>-key` / `<topic>-value`
+    #[default]
+    Topic,
+    /// `<record full name>`
+    Record,
+    /// `<topic>-<record full name>`
+    TopicRecord,
+}
+
+impl SubjectStrategy {
+    /// The subject for a topic and (for record strategies) a record name.
+    pub fn subject(
+        self,
+        topic: &str,
+        is_key: bool,
+        record: Option<&str>,
+    ) -> Result<String, CodecError> {
+        let need_record = || {
+            record.map(str::to_string).ok_or_else(|| {
+                CodecError::Usage(format!(
+                    "subject strategy {self} needs the record name; pass a schema file or an explicit subject"
+                ))
+            })
+        };
+        Ok(match self {
+            SubjectStrategy::Topic => format!("{topic}-{}", if is_key { "key" } else { "value" }),
+            SubjectStrategy::Record => need_record()?,
+            SubjectStrategy::TopicRecord => format!("{topic}-{}", need_record()?),
+        })
+    }
+}
+
+impl fmt::Display for SubjectStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SubjectStrategy::Topic => "topic",
+            SubjectStrategy::Record => "record",
+            SubjectStrategy::TopicRecord => "topic-record",
+        })
+    }
+}
+
+impl FromStr for SubjectStrategy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Java class names are accepted too, as found in client configs.
+        let short = s.rsplit('.').next().unwrap_or(s);
+        match short.to_ascii_lowercase().as_str() {
+            "topic" | "topicnamestrategy" => Ok(Self::Topic),
+            "record" | "recordnamestrategy" => Ok(Self::Record),
+            "topic-record" | "topicrecord" | "topicrecordnamestrategy" => Ok(Self::TopicRecord),
+            _ => Err(format!(
+                "unknown subject strategy {s:?}: expected topic, record or topic-record"
+            )),
+        }
+    }
+}
+
+/// Where the schema ID goes (`--schema-id-in`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdPlacement {
+    /// `0x00` + int32 ID: works with every consumer.
+    #[default]
+    Prefix,
+    /// `0x01` + GUID.
+    PrefixGuid,
+    /// `__key_schema_id` / `__value_schema_id` header with the GUID; no prefix.
+    Header,
+}
+
+impl FromStr for IdPlacement {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "prefix" => Ok(Self::Prefix),
+            "prefix-guid" => Ok(Self::PrefixGuid),
+            "header" => Ok(Self::Header),
+            _ => Err(format!(
+                "unknown ID placement {s:?}: expected prefix, prefix-guid or header"
+            )),
+        }
+    }
+}
+
+/// Encoder settings.
+#[derive(Clone, Debug, Default)]
+pub struct EncoderOptions {
+    pub strategy: SubjectStrategy,
+    pub placement: IdPlacement,
+    /// Normalize schemas when registering or looking them up.
+    pub normalize: bool,
+    /// Validate values against JSON Schemas before sending.
+    pub validate: bool,
+    /// Context for unqualified subjects.
+    pub context: Option<String>,
+}
+
+/// A resolved schema, ready to encode many records.
+#[derive(Debug, Clone)]
+pub struct EncodeSchema {
+    compiled: Arc<Compiled>,
+    message: Option<(MessageDescriptor, Vec<i32>)>,
+    is_key: bool,
+    /// Schema info, as `key_schema` / `value_schema` in record output.
+    pub info: SchemaRef,
+}
+
+impl EncodeSchema {
+    pub fn schema_type(&self) -> SchemaType {
+        self.compiled.schema_type()
+    }
+}
+
+/// Encoded bytes plus the schema ID header for header placement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoded {
+    pub bytes: Vec<u8>,
+    pub header: Option<(&'static str, Vec<u8>)>,
+}
+
+/// Resolves schemas and encodes JSON values.
+pub struct Encoder {
+    registry: Arc<RegistryClient>,
+    opts: EncoderOptions,
+}
+
+impl Encoder {
+    pub fn new(registry: Arc<RegistryClient>, opts: EncoderOptions) -> Self {
+        Self { registry, opts }
+    }
+
+    pub fn registry(&self) -> &Arc<RegistryClient> {
+        &self.registry
+    }
+
+    /// Resolves a registered schema. `message_type` picks a Protobuf message
+    /// (default: the first in the file).
+    pub async fn resolve(
+        &self,
+        topic: &str,
+        selector: &SchemaSelector,
+        is_key: bool,
+        message_type: Option<&str>,
+    ) -> Result<EncodeSchema, CodecError> {
+        let reg = &self.registry;
+        let ctx = self.opts.context.as_deref();
+        let (schema_type, text, refs, context, id, guid, subject, version) = match selector {
+            SchemaSelector::Id(id) => {
+                let (context, s) = reg.schema_by_id_any_context(*id).await?;
+                (
+                    s.schema_type,
+                    s.schema.clone(),
+                    s.references.clone(),
+                    context,
+                    Some(*id),
+                    s.guid.clone(),
+                    None,
+                    None,
+                )
+            }
+            SchemaSelector::Guid(g) => {
+                let s = reg.schema_by_guid(*g).await?;
+                let context = crate::subject::DEFAULT_CONTEXT.to_string();
+                (
+                    s.schema_type,
+                    s.schema.clone(),
+                    s.references.clone(),
+                    context,
+                    s.id,
+                    Some(g.to_string()),
+                    None,
+                    None,
+                )
+            }
+            SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
+            SchemaSelector::Auto => {
+                let name = self.opts.strategy.subject(topic, is_key, None)?;
+                self.by_subject(&Subject::parse(&name, ctx), Version::Latest)
+                    .await?
+            }
+        };
+        let compiled = Compiled::from_registry(
+            reg,
+            schema_type,
+            &text,
+            &refs,
+            &context,
+            &describe(selector),
+        )
+        .await?;
+        self.finish(
+            compiled,
+            is_key,
+            message_type,
+            context,
+            id,
+            guid,
+            subject,
+            version,
+        )
+    }
+
+    /// Uses a local schema (`--value-schema-file`): registers it with `register`,
+    /// otherwise looks up the identical registered version. The subject is
+    /// `subject`, or comes from the naming strategy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_file(
+        &self,
+        topic: &str,
+        schema: &NewSchema,
+        subject: Option<Subject>,
+        register: bool,
+        is_key: bool,
+        message_type: Option<&str>,
+    ) -> Result<EncodeSchema, CodecError> {
+        let ctx = self
+            .opts
+            .context
+            .clone()
+            .unwrap_or_else(|| crate::subject::DEFAULT_CONTEXT.into());
+        let compiled = Compiled::from_registry(
+            &self.registry,
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
+            &ctx,
+            "file",
+        )
+        .await?;
+        let subject = match subject {
+            Some(s) => s,
+            None => {
+                let record = match (&compiled, message_type) {
+                    (Compiled::Protobuf(p), Some(m)) => Some(
+                        p.message(m)
+                            .map_err(CodecError::Usage)?
+                            .full_name()
+                            .to_string(),
+                    ),
+                    _ => compiled.record_name(),
+                };
+                let name = self
+                    .opts
+                    .strategy
+                    .subject(topic, is_key, record.as_deref())?;
+                Subject::parse(&name, Some(&ctx))
+            }
+        };
+        let (id, version, guid) = if register {
+            let r = self
+                .registry
+                .register(&subject, schema, self.opts.normalize)
+                .await?;
+            (r.id, r.version, r.guid)
+        } else {
+            match self
+                .registry
+                .lookup(&subject, schema, self.opts.normalize)
+                .await
+            {
+                Ok(v) => (v.id, Some(v.version), v.guid),
+                Err(e) if e.is_not_found() => {
+                    return Err(CodecError::Usage(format!(
+                        "the schema file is not registered under subject {subject}; pass --register to register it"
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        self.finish(
+            compiled,
+            is_key,
+            message_type,
+            subject.context.clone(),
+            Some(id),
+            guid,
+            Some(subject.qualified()),
+            version,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn by_subject(
+        &self,
+        subject: &Subject,
+        version: Version,
+    ) -> Result<
+        (
+            SchemaType,
+            String,
+            Vec<crate::registry::Reference>,
+            String,
+            Option<i32>,
+            Option<String>,
+            Option<String>,
+            Option<i32>,
+        ),
+        CodecError,
+    > {
+        let v = self.registry.version(subject, version, false).await?;
+        Ok((
+            v.schema_type,
+            v.schema.clone(),
+            v.references.clone(),
+            subject.context.clone(),
+            Some(v.id),
+            v.guid.clone(),
+            Some(v.subject.clone()),
+            Some(v.version),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        compiled: Compiled,
+        is_key: bool,
+        message_type: Option<&str>,
+        context: String,
+        id: Option<i32>,
+        guid: Option<String>,
+        subject: Option<String>,
+        version: Option<i32>,
+    ) -> Result<EncodeSchema, CodecError> {
+        let message = match &compiled {
+            Compiled::Protobuf(p) => {
+                let m = match message_type {
+                    Some(t) => p.message(t),
+                    None => p.first_message(),
+                }
+                .map_err(CodecError::Usage)?;
+                let idx = message_indexes(&m);
+                Some((m, idx))
+            }
+            _ if message_type.is_some() => {
+                return Err(CodecError::Usage(format!(
+                    "a message type only applies to Protobuf schemas, this one is {}",
+                    compiled.schema_type()
+                )));
+            }
+            _ => None,
+        };
+        match self.opts.placement {
+            IdPlacement::Prefix if id.is_none() => {
+                return Err(CodecError::Usage(
+                    "the registry returned no numeric ID for this schema; use --schema-id-in prefix-guid or header".into(),
+                ));
+            }
+            IdPlacement::PrefixGuid | IdPlacement::Header if guid.is_none() => {
+                return Err(CodecError::Usage(
+                    "this registry does not return schema GUIDs (Confluent Platform 8+ / Cloud only); use --schema-id-in prefix".into(),
+                ));
+            }
+            _ => {}
+        }
+        let source = match self.opts.placement {
+            IdPlacement::Prefix => SchemaSource::PrefixV0,
+            IdPlacement::PrefixGuid => SchemaSource::PrefixV1,
+            IdPlacement::Header => SchemaSource::Header,
+        };
+        let info = SchemaRef {
+            format: compiled.schema_type(),
+            id,
+            guid,
+            subject,
+            version,
+            context: Some(context),
+            source,
+            message_type: message.as_ref().map(|(m, _)| m.full_name().to_string()),
+        };
+        Ok(EncodeSchema {
+            compiled: Arc::new(compiled),
+            message,
+            is_key,
+            info,
+        })
+    }
+
+    /// Encodes a JSON value with a resolved schema.
+    pub fn encode(&self, schema: &EncodeSchema, value: &Json) -> Result<Encoded, CodecError> {
+        let what = if schema.is_key { "key" } else { "value" };
+        let fail = |e: String| {
+            CodecError::Encode(format!(
+                "cannot encode {what} as {}: {e}",
+                schema.schema_type()
+            ))
+        };
+        let mut body = Vec::new();
+        match (&*schema.compiled, &schema.message) {
+            (Compiled::Avro(a), _) => body = a.encode(value).map_err(fail)?,
+            (Compiled::Protobuf(_), Some((m, idx))) => {
+                wire::write_message_indexes(idx, &mut body);
+                body.extend(protobuf::encode(m, value).map_err(fail)?);
+            }
+            (Compiled::Protobuf(_), None) => return Err(fail("no message type selected".into())),
+            (Compiled::Json(j), _) => {
+                if self.opts.validate {
+                    j.validate(value).map_err(fail)?;
+                }
+                body = serde_json::to_vec(value).map_err(|e| fail(e.to_string()))?;
+            }
+        }
+        let guid = || {
+            schema
+                .info
+                .guid
+                .as_deref()
+                .and_then(|g| Uuid::parse_str(g).ok())
+                .map(SchemaId::Guid)
+                .ok_or_else(|| fail("schema has no valid GUID".into()))
+        };
+        Ok(match self.opts.placement {
+            IdPlacement::Prefix => {
+                let id = schema
+                    .info
+                    .id
+                    .ok_or_else(|| fail("schema has no ID".into()))?;
+                let mut out = Vec::with_capacity(body.len() + 5);
+                wire::write_id(SchemaId::Id(id), &mut out);
+                out.extend(body);
+                Encoded {
+                    bytes: out,
+                    header: None,
+                }
+            }
+            IdPlacement::PrefixGuid => {
+                let mut out = Vec::with_capacity(body.len() + 17);
+                wire::write_id(guid()?, &mut out);
+                out.extend(body);
+                Encoded {
+                    bytes: out,
+                    header: None,
+                }
+            }
+            IdPlacement::Header => {
+                let name = if schema.is_key {
+                    wire::KEY_SCHEMA_ID_HEADER
+                } else {
+                    wire::VALUE_SCHEMA_ID_HEADER
+                };
+                Encoded {
+                    bytes: body,
+                    header: Some((name, wire::header_value(guid()?))),
+                }
+            }
+        })
+    }
+}
+
+fn describe(s: &SchemaSelector) -> String {
+    match s {
+        SchemaSelector::Subject(sv) => sv.to_string(),
+        SchemaSelector::Id(i) => format!("id {i}"),
+        SchemaSelector::Guid(g) => format!("guid {g}"),
+        SchemaSelector::Auto => "auto".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors() {
+        assert_eq!(
+            SchemaSelector::parse("id:42", None).unwrap(),
+            SchemaSelector::Id(42)
+        );
+        assert!(SchemaSelector::parse("id:0", None).is_err());
+        assert!(SchemaSelector::parse("guid:nope", None).is_err());
+        assert_eq!(
+            SchemaSelector::parse("auto", None).unwrap(),
+            SchemaSelector::Auto
+        );
+        match SchemaSelector::parse("orders-value@3", Some("billing")).unwrap() {
+            SchemaSelector::Subject(sv) => {
+                assert_eq!(sv.subject.qualified(), ":.billing:orders-value");
+                assert_eq!(sv.version, Version::Number(3));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn strategies() {
+        let t = SubjectStrategy::Topic;
+        assert_eq!(t.subject("orders", false, None).unwrap(), "orders-value");
+        assert_eq!(t.subject("orders", true, None).unwrap(), "orders-key");
+        assert_eq!(
+            SubjectStrategy::Record
+                .subject("o", false, Some("shop.Order"))
+                .unwrap(),
+            "shop.Order"
+        );
+        assert_eq!(
+            SubjectStrategy::TopicRecord
+                .subject("o", false, Some("shop.Order"))
+                .unwrap(),
+            "o-shop.Order"
+        );
+        assert!(SubjectStrategy::Record.subject("o", false, None).is_err());
+        assert_eq!(
+            "io.confluent.kafka.serializers.subject.TopicRecordNameStrategy"
+                .parse::<SubjectStrategy>(),
+            Ok(SubjectStrategy::TopicRecord)
+        );
+        assert_eq!("header".parse::<IdPlacement>(), Ok(IdPlacement::Header));
+        assert!("x".parse::<IdPlacement>().is_err());
+    }
+}

@@ -1,0 +1,934 @@
+//! Avro: schemas with references, logical types, JSON in and out.
+//!
+//! Output styles: `Plain` is what people want to read and `jq`: unions unwrapped,
+//! dates/timestamps as RFC 3339, decimals as exact strings. `Avro` is the Avro JSON
+//! encoding (unions as `{"type": value}`, logical types as their underlying value),
+//! as Confluent's console consumers print it. Encoding accepts both.
+//! `bytes`/`fixed` are strings of code points 0–255 in both styles (Avro spec), so
+//! decoded output can always be produced again.
+
+use std::collections::HashMap;
+
+use apache_avro::schema::{InnerDecimalSchema, Name, RecordSchema, UuidSchema};
+use apache_avro::types::Value as AV;
+use apache_avro::{Days, Decimal, Duration, Millis, Months, Schema};
+use serde_json::{Map, Number, Value as Json};
+
+use crate::time::{self, Unit};
+
+/// JSON style for decoded Avro.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvroJson {
+    #[default]
+    Plain,
+    /// Avro JSON encoding.
+    Avro,
+}
+
+/// A parsed Avro schema with its referenced schemas.
+#[derive(Debug)]
+pub struct AvroCodec {
+    schema: Schema,
+    schemata: Vec<Schema>,
+    names: HashMap<Name, Schema>,
+}
+
+impl AvroCodec {
+    /// Parses `schema`; `references` are the referenced schemas' texts,
+    /// dependencies first.
+    pub fn parse(schema: &str, references: &[&str]) -> Result<Self, String> {
+        let (schema, schemata) = if references.is_empty() {
+            (
+                Schema::parse_str(schema).map_err(|e| e.to_string())?,
+                Vec::new(),
+            )
+        } else {
+            Schema::parse_str_with_list(schema, references).map_err(|e| e.to_string())?
+        };
+        let mut names = HashMap::new();
+        for s in schemata.iter().chain(std::iter::once(&schema)) {
+            collect_names(s, &mut names);
+        }
+        Ok(Self {
+            schema,
+            schemata,
+            names,
+        })
+    }
+
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Full name of the top-level named type (record name strategies).
+    pub fn full_name(&self) -> Option<String> {
+        self.schema.name().map(|n| n.fullname(None))
+    }
+
+    /// Decodes one Avro datum; trailing bytes are an error.
+    pub fn decode(&self, bytes: &[u8], style: AvroJson) -> Result<Json, String> {
+        let all: Vec<&Schema> = self
+            .schemata
+            .iter()
+            .chain(std::iter::once(&self.schema))
+            .collect();
+        let reader = apache_avro::reader::datum::GenericDatumReader::builder(&self.schema)
+            .writer_schemata(all)
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut cursor = bytes;
+        let value = reader.read_value(&mut cursor).map_err(|e| e.to_string())?;
+        if !cursor.is_empty() {
+            return Err(format!(
+                "{} unexpected bytes after the Avro datum",
+                cursor.len()
+            ));
+        }
+        self.to_json(&value, &self.schema, style)
+    }
+
+    /// Encodes JSON (plain or Avro JSON style) as an Avro datum.
+    pub fn encode(&self, json: &Json) -> Result<Vec<u8>, String> {
+        let value = self.json_to_avro(json, &self.schema, "$")?;
+        let all: Vec<&Schema> = self
+            .schemata
+            .iter()
+            .chain(std::iter::once(&self.schema))
+            .collect();
+        let writer = apache_avro::writer::datum::GenericDatumWriter::builder(&self.schema)
+            .schemata(all)
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())?;
+        writer.write_value_to_vec(value).map_err(|e| e.to_string())
+    }
+
+    fn resolve<'a>(&'a self, s: &'a Schema) -> Result<&'a Schema, String> {
+        let mut cur = s;
+        for _ in 0..64 {
+            match cur {
+                Schema::Ref { name } => {
+                    cur = self
+                        .names
+                        .get(name)
+                        .ok_or_else(|| format!("unknown Avro type {}", name.fullname(None)))?;
+                }
+                other => return Ok(other),
+            }
+        }
+        Err("Avro type references form a cycle".into())
+    }
+
+    fn to_json(&self, v: &AV, s: &Schema, style: AvroJson) -> Result<Json, String> {
+        let s = self.resolve(s)?;
+        let plain = style == AvroJson::Plain;
+        Ok(match (v, s) {
+            (AV::Null, _) => Json::Null,
+            (AV::Boolean(b), _) => Json::Bool(*b),
+            (AV::Int(i), _) => Json::from(*i),
+            (AV::Long(l), _) => Json::from(*l),
+            (AV::Float(f), _) => float(f64::from(*f)),
+            (AV::Double(d), _) => float(*d),
+            (AV::Bytes(b), _) | (AV::Fixed(_, b), _) => code_points(b),
+            (AV::String(s), _) => Json::String(s.clone()),
+            (AV::Enum(_, sym), _) => Json::String(sym.clone()),
+            (AV::Union(i, inner), Schema::Union(u)) => {
+                let branch = u
+                    .variants()
+                    .get(*i as usize)
+                    .ok_or_else(|| format!("union branch {i} out of range"))?;
+                let j = self.to_json(inner, branch, style)?;
+                if plain || matches!(**inner, AV::Null) {
+                    j
+                } else {
+                    let mut m = Map::new();
+                    m.insert(self.branch_name(branch)?, j);
+                    Json::Object(m)
+                }
+            }
+            (AV::Array(items), Schema::Array(a)) => Json::Array(
+                items
+                    .iter()
+                    .map(|i| self.to_json(i, &a.items, style))
+                    .collect::<Result<_, _>>()?,
+            ),
+            (AV::Map(m), Schema::Map(ms)) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                let mut out = Map::new();
+                for k in keys {
+                    out.insert(k.clone(), self.to_json(&m[k], &ms.types, style)?);
+                }
+                Json::Object(out)
+            }
+            (AV::Record(fields), Schema::Record(r)) => {
+                let mut out = Map::new();
+                for (name, fv) in fields {
+                    let f = field(r, name)?;
+                    out.insert(name.clone(), self.to_json(fv, &f.schema, style)?);
+                }
+                Json::Object(out)
+            }
+            (AV::Date(d), _) if plain => Json::String(time::format_date(i64::from(*d))),
+            (AV::Date(d), _) => Json::from(*d),
+            (AV::TimeMillis(t), _) if plain => {
+                Json::String(time::format_time(i64::from(*t), Unit::Millis))
+            }
+            (AV::TimeMillis(t), _) => Json::from(*t),
+            (AV::TimeMicros(t), _) if plain => Json::String(time::format_time(*t, Unit::Micros)),
+            (AV::TimestampMillis(t), _) if plain => {
+                Json::String(time::format_timestamp(*t, Unit::Millis, true))
+            }
+            (AV::TimestampMicros(t), _) if plain => {
+                Json::String(time::format_timestamp(*t, Unit::Micros, true))
+            }
+            (AV::TimestampNanos(t), _) if plain => {
+                Json::String(time::format_timestamp(*t, Unit::Nanos, true))
+            }
+            (AV::LocalTimestampMillis(t), _) if plain => {
+                Json::String(time::format_timestamp(*t, Unit::Millis, false))
+            }
+            (AV::LocalTimestampMicros(t), _) if plain => {
+                Json::String(time::format_timestamp(*t, Unit::Micros, false))
+            }
+            (AV::LocalTimestampNanos(t), _) if plain => {
+                Json::String(time::format_timestamp(*t, Unit::Nanos, false))
+            }
+            (
+                AV::TimeMicros(t)
+                | AV::TimestampMillis(t)
+                | AV::TimestampMicros(t)
+                | AV::TimestampNanos(t)
+                | AV::LocalTimestampMillis(t)
+                | AV::LocalTimestampMicros(t)
+                | AV::LocalTimestampNanos(t),
+                _,
+            ) => Json::from(*t),
+            (AV::Decimal(d), Schema::Decimal(ds)) => {
+                let bytes = Vec::<u8>::try_from(d).map_err(|e| e.to_string())?;
+                if plain {
+                    Json::String(decimal_to_string(&bytes, ds.scale))
+                } else {
+                    code_points(&bytes)
+                }
+            }
+            (AV::Decimal(d), _) => code_points(&Vec::<u8>::try_from(d).map_err(|e| e.to_string())?),
+            (AV::BigDecimal(b), _) => Json::String(b.to_string()),
+            (AV::Uuid(u), _) => Json::String(u.to_string()),
+            (AV::Duration(d), _) if plain => serde_json::json!({
+                "months": u32::from(d.months()),
+                "days": u32::from(d.days()),
+                "millis": u32::from(d.millis()),
+            }),
+            (AV::Duration(d), _) => code_points(&<[u8; 12]>::from(*d)),
+            (v, s) => return Err(format!("Avro value {v:?} does not match schema {s:?}")),
+        })
+    }
+
+    /// Avro JSON union branch name of a schema.
+    fn branch_name(&self, s: &Schema) -> Result<String, String> {
+        Ok(match s {
+            Schema::Null => "null".into(),
+            Schema::Boolean => "boolean".into(),
+            Schema::Int | Schema::Date | Schema::TimeMillis => "int".into(),
+            Schema::Long
+            | Schema::TimeMicros
+            | Schema::TimestampMillis
+            | Schema::TimestampMicros
+            | Schema::TimestampNanos
+            | Schema::LocalTimestampMillis
+            | Schema::LocalTimestampMicros
+            | Schema::LocalTimestampNanos => "long".into(),
+            Schema::Float => "float".into(),
+            Schema::Double => "double".into(),
+            Schema::Bytes | Schema::BigDecimal | Schema::Uuid(UuidSchema::Bytes) => "bytes".into(),
+            Schema::String | Schema::Uuid(UuidSchema::String) => "string".into(),
+            Schema::Decimal(d) => match &d.inner {
+                InnerDecimalSchema::Bytes => "bytes".into(),
+                InnerDecimalSchema::Fixed(f) => f.name.fullname(None),
+            },
+            Schema::Uuid(UuidSchema::Fixed(f)) | Schema::Fixed(f) | Schema::Duration(f) => {
+                f.name.fullname(None)
+            }
+            Schema::Array(_) => "array".into(),
+            Schema::Map(_) => "map".into(),
+            Schema::Union(_) => return Err("nested unions are not allowed".into()),
+            Schema::Record(r) => r.name.fullname(None),
+            Schema::Enum(e) => e.name.fullname(None),
+            Schema::Ref { name } => name.fullname(None),
+        })
+    }
+
+    fn json_to_avro(&self, j: &Json, s: &Schema, path: &str) -> Result<AV, String> {
+        let s = self.resolve(s)?;
+        let mismatch = |what: &str| format!("{path}: expected {what}, got {}", describe(j));
+        match s {
+            Schema::Null => j
+                .is_null()
+                .then_some(AV::Null)
+                .ok_or_else(|| mismatch("null")),
+            Schema::Boolean => j
+                .as_bool()
+                .map(AV::Boolean)
+                .ok_or_else(|| mismatch("a boolean")),
+            Schema::Int => int(j)
+                .and_then(|i| i32::try_from(i).ok())
+                .map(AV::Int)
+                .ok_or_else(|| mismatch("an int (32-bit)")),
+            Schema::Long => int(j).map(AV::Long).ok_or_else(|| mismatch("a long")),
+            Schema::Float => to_f64(j)
+                .map(|f| AV::Float(f as f32))
+                .ok_or_else(|| mismatch("a float")),
+            Schema::Double => to_f64(j)
+                .map(AV::Double)
+                .ok_or_else(|| mismatch("a double")),
+            Schema::Bytes => from_code_points(j)
+                .map(AV::Bytes)
+                .ok_or_else(|| mismatch("bytes (a string of code points 0-255)")),
+            Schema::String => j
+                .as_str()
+                .map(|s| AV::String(s.into()))
+                .ok_or_else(|| mismatch("a string")),
+            Schema::Fixed(f) => match from_code_points(j) {
+                Some(b) if b.len() == f.size => Ok(AV::Fixed(f.size, b)),
+                _ => Err(mismatch(&format!(
+                    "fixed {} of {} bytes",
+                    f.name.fullname(None),
+                    f.size
+                ))),
+            },
+            Schema::Enum(e) => match j.as_str() {
+                Some(sym) => match e.symbols.iter().position(|s| s == sym) {
+                    Some(i) => Ok(AV::Enum(i as u32, sym.into())),
+                    None => Err(format!(
+                        "{path}: {sym:?} is not a symbol of enum {} ({})",
+                        e.name.fullname(None),
+                        e.symbols.join(", ")
+                    )),
+                },
+                None => Err(mismatch("an enum symbol")),
+            },
+            Schema::Array(a) => match j {
+                Json::Array(items) => Ok(AV::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| self.json_to_avro(v, &a.items, &format!("{path}[{i}]")))
+                        .collect::<Result<_, _>>()?,
+                )),
+                _ => Err(mismatch("an array")),
+            },
+            Schema::Map(m) => match j {
+                Json::Object(o) => Ok(AV::Map(
+                    o.iter()
+                        .map(|(k, v)| {
+                            Ok((
+                                k.clone(),
+                                self.json_to_avro(v, &m.types, &format!("{path}.{k}"))?,
+                            ))
+                        })
+                        .collect::<Result<_, String>>()?,
+                )),
+                _ => Err(mismatch("an object (map)")),
+            },
+            Schema::Union(u) => {
+                let variants = u.variants();
+                if j.is_null() {
+                    return variants
+                        .iter()
+                        .position(|v| matches!(v, Schema::Null))
+                        .map(|i| AV::Union(i as u32, Box::new(AV::Null)))
+                        .ok_or_else(|| mismatch("a non-null value"));
+                }
+                // Avro JSON: {"branch": value}.
+                if let Json::Object(o) = j
+                    && o.len() == 1
+                    && let Some((k, inner)) = o.iter().next()
+                {
+                    for (i, v) in variants.iter().enumerate() {
+                        let name = self.branch_name(self.resolve(v)?)?;
+                        if (name == *k || name.rsplit('.').next() == Some(k.as_str()))
+                            && let Ok(x) = self.json_to_avro(inner, v, path)
+                        {
+                            return Ok(AV::Union(i as u32, Box::new(x)));
+                        }
+                    }
+                }
+                let mut errors = Vec::new();
+                for (i, v) in variants.iter().enumerate() {
+                    if matches!(v, Schema::Null) {
+                        continue;
+                    }
+                    match self.json_to_avro(j, v, path) {
+                        Ok(x) => return Ok(AV::Union(i as u32, Box::new(x))),
+                        Err(e) => errors.push(e),
+                    }
+                }
+                Err(format!(
+                    "{path}: value matches no branch of the union: {}",
+                    errors.join("; ")
+                ))
+            }
+            Schema::Record(r) => {
+                let Json::Object(o) = j else {
+                    return Err(mismatch(&format!(
+                        "an object (record {})",
+                        r.name.fullname(None)
+                    )));
+                };
+                if let Some(unknown) = o.keys().find(|k| !r.lookup.contains_key(*k)) {
+                    return Err(format!(
+                        "{path}: unknown field {unknown:?} for record {} (fields: {})",
+                        r.name.fullname(None),
+                        r.fields
+                            .iter()
+                            .map(|f| f.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                let mut fields = Vec::with_capacity(r.fields.len());
+                for f in &r.fields {
+                    let fpath = format!("{path}.{}", f.name);
+                    let v = match (o.get(&f.name), &f.default) {
+                        (Some(v), _) => self.json_to_avro(v, &f.schema, &fpath)?,
+                        (None, Some(d)) => self.json_to_avro(d, &f.schema, &fpath)?,
+                        (None, None) if self.nullable(&f.schema) => {
+                            self.json_to_avro(&Json::Null, &f.schema, &fpath)?
+                        }
+                        (None, None) => return Err(format!("{path}: missing field {:?}", f.name)),
+                    };
+                    fields.push((f.name.clone(), v));
+                }
+                Ok(AV::Record(fields))
+            }
+            Schema::Decimal(d) => {
+                let mut bytes = match j {
+                    Json::Number(n) => decimal_from_str(&n.to_string(), d.scale)?,
+                    Json::String(s) => match decimal_from_str(s, d.scale) {
+                        Ok(b) => b,
+                        Err(e) => from_code_points(j).ok_or_else(|| format!("{path}: {e}"))?,
+                    },
+                    _ => return Err(mismatch("a decimal (string or number)")),
+                };
+                if let InnerDecimalSchema::Fixed(f) = &d.inner {
+                    bytes = sign_extend(&bytes, f.size).ok_or_else(|| {
+                        format!("{path}: decimal does not fit in {} bytes", f.size)
+                    })?;
+                }
+                if d.precision.get() < decimal_digits(&bytes) {
+                    return Err(format!("{path}: decimal exceeds precision {}", d.precision));
+                }
+                Decimal::new(&bytes)
+                    .map(AV::Decimal)
+                    .map_err(|e| format!("{path}: {e}"))
+            }
+            Schema::BigDecimal => {
+                let s = match j {
+                    Json::Number(n) => n.to_string(),
+                    Json::String(s) => s.clone(),
+                    _ => return Err(mismatch("a decimal (string or number)")),
+                };
+                s.parse::<apache_avro::BigDecimal>()
+                    .map(AV::BigDecimal)
+                    .map_err(|e| format!("{path}: invalid decimal {s:?}: {e}"))
+            }
+            Schema::Uuid(_) => j
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(AV::Uuid)
+                .ok_or_else(|| mismatch("a UUID string")),
+            Schema::Date => match j {
+                Json::String(s) => time::parse_date(s)
+                    .and_then(|d| i32::try_from(d).ok())
+                    .map(AV::Date)
+                    .ok_or_else(|| mismatch("a date (YYYY-MM-DD)")),
+                _ => int(j)
+                    .and_then(|i| i32::try_from(i).ok())
+                    .map(AV::Date)
+                    .ok_or_else(|| mismatch("a date")),
+            },
+            Schema::TimeMillis => time_value(j, Unit::Millis)
+                .and_then(|t| i32::try_from(t).ok())
+                .map(AV::TimeMillis)
+                .ok_or_else(|| mismatch("a time (HH:MM:SS.sss or milliseconds)")),
+            Schema::TimeMicros => time_value(j, Unit::Micros)
+                .map(AV::TimeMicros)
+                .ok_or_else(|| mismatch("a time (HH:MM:SS.ssssss or microseconds)")),
+            Schema::TimestampMillis => ts(j, Unit::Millis)
+                .map(AV::TimestampMillis)
+                .ok_or_else(|| mismatch("a timestamp")),
+            Schema::TimestampMicros => ts(j, Unit::Micros)
+                .map(AV::TimestampMicros)
+                .ok_or_else(|| mismatch("a timestamp")),
+            Schema::TimestampNanos => ts(j, Unit::Nanos)
+                .map(AV::TimestampNanos)
+                .ok_or_else(|| mismatch("a timestamp")),
+            Schema::LocalTimestampMillis => ts(j, Unit::Millis)
+                .map(AV::LocalTimestampMillis)
+                .ok_or_else(|| mismatch("a timestamp")),
+            Schema::LocalTimestampMicros => ts(j, Unit::Micros)
+                .map(AV::LocalTimestampMicros)
+                .ok_or_else(|| mismatch("a timestamp")),
+            Schema::LocalTimestampNanos => ts(j, Unit::Nanos)
+                .map(AV::LocalTimestampNanos)
+                .ok_or_else(|| mismatch("a timestamp")),
+            Schema::Duration(_) => {
+                if let Json::Object(o) = j {
+                    let part = |k: &str| {
+                        o.get(k)
+                            .and_then(Json::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .ok_or_else(|| {
+                                format!("{path}: duration needs {k:?} (unsigned 32-bit)")
+                            })
+                    };
+                    Ok(AV::Duration(Duration::new(
+                        Months::new(part("months")?),
+                        Days::new(part("days")?),
+                        Millis::new(part("millis")?),
+                    )))
+                } else {
+                    match from_code_points(j) {
+                        Some(b) if b.len() == 12 => {
+                            let mut a = [0u8; 12];
+                            a.copy_from_slice(&b);
+                            Ok(AV::Duration(Duration::from(a)))
+                        }
+                        _ => Err(mismatch("a duration {months, days, millis}")),
+                    }
+                }
+            }
+            Schema::Ref { .. } => Err(format!("{path}: unresolved reference")),
+        }
+    }
+
+    fn nullable(&self, s: &Schema) -> bool {
+        matches!(self.resolve(s), Ok(Schema::Union(u)) if u.is_nullable())
+    }
+}
+
+fn collect_names(s: &Schema, out: &mut HashMap<Name, Schema>) {
+    match s {
+        Schema::Record(r) => {
+            if out.insert(r.name.clone(), s.clone()).is_none() {
+                for f in &r.fields {
+                    collect_names(&f.schema, out);
+                }
+            }
+        }
+        Schema::Enum(e) => {
+            out.insert(e.name.clone(), s.clone());
+        }
+        Schema::Fixed(f) | Schema::Duration(f) | Schema::Uuid(UuidSchema::Fixed(f)) => {
+            out.insert(f.name.clone(), s.clone());
+        }
+        Schema::Decimal(d) => {
+            if let InnerDecimalSchema::Fixed(f) = &d.inner {
+                out.insert(f.name.clone(), s.clone());
+            }
+        }
+        Schema::Array(a) => collect_names(&a.items, out),
+        Schema::Map(m) => collect_names(&m.types, out),
+        Schema::Union(u) => {
+            for v in u.variants() {
+                collect_names(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn field<'a>(
+    r: &'a RecordSchema,
+    name: &str,
+) -> Result<&'a apache_avro::schema::RecordField, String> {
+    r.lookup
+        .get(name)
+        .and_then(|&i| r.fields.get(i))
+        .ok_or_else(|| format!("field {name} not in record {}", r.name.fullname(None)))
+}
+
+fn float(f: f64) -> Json {
+    match Number::from_f64(f) {
+        Some(n) => Json::Number(n),
+        None if f.is_nan() => Json::String("NaN".into()),
+        None if f > 0.0 => Json::String("Infinity".into()),
+        None => Json::String("-Infinity".into()),
+    }
+}
+
+fn to_f64(j: &Json) -> Option<f64> {
+    match j {
+        Json::Number(n) => n.as_f64(),
+        Json::String(s) => match s.as_str() {
+            "NaN" => Some(f64::NAN),
+            "Infinity" => Some(f64::INFINITY),
+            "-Infinity" => Some(f64::NEG_INFINITY),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Integers from JSON numbers, or numeric strings (64-bit values often arrive
+/// as strings, e.g. from Protobuf JSON).
+fn int(j: &Json) -> Option<i64> {
+    match j {
+        Json::Number(n) => n.as_i64(),
+        Json::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn time_value(j: &Json, unit: Unit) -> Option<i64> {
+    match j {
+        Json::String(s) if s.contains(':') => time::parse_time(s, unit),
+        _ => int(j),
+    }
+}
+
+fn ts(j: &Json, unit: Unit) -> Option<i64> {
+    match j {
+        Json::String(s) if s.contains('-') && s.len() >= 10 && !s.starts_with('-') => {
+            time::parse_timestamp(s, unit)
+        }
+        _ => int(j),
+    }
+}
+
+fn describe(j: &Json) -> String {
+    let s = j.to_string();
+    let kind = match j {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Number(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    };
+    if s.chars().count() > 40 {
+        format!("{kind} {}…", s.chars().take(40).collect::<String>())
+    } else {
+        format!("{kind} {s}")
+    }
+}
+
+/// Avro JSON bytes: one code point (0–255) per byte.
+pub(crate) fn code_points(b: &[u8]) -> Json {
+    Json::String(b.iter().map(|&c| char::from(c)).collect())
+}
+
+fn from_code_points(j: &Json) -> Option<Vec<u8>> {
+    j.as_str()?
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).ok())
+        .collect()
+}
+
+/// Unscaled two's-complement big-endian bytes → exact decimal string.
+pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
+    let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
+    let mut mag: Vec<u8> = bytes.to_vec();
+    if negative {
+        // Two's complement negation: invert and add one.
+        for b in &mut mag {
+            *b = !*b;
+        }
+        for b in mag.iter_mut().rev() {
+            let (v, carry) = b.overflowing_add(1);
+            *b = v;
+            if !carry {
+                break;
+            }
+        }
+    }
+    let mut digits = magnitude_to_decimal(&mag);
+    if digits.len() <= scale {
+        digits = format!("{}{digits}", "0".repeat(scale + 1 - digits.len()));
+    }
+    let (int_part, frac) = digits.split_at(digits.len() - scale);
+    let sign = if negative && digits.bytes().any(|d| d != b'0') {
+        "-"
+    } else {
+        ""
+    };
+    if scale == 0 {
+        format!("{sign}{int_part}")
+    } else {
+        format!("{sign}{int_part}.{frac}")
+    }
+}
+
+fn magnitude_to_decimal(mag: &[u8]) -> String {
+    let mut n: Vec<u8> = mag.iter().copied().skip_while(|&b| b == 0).collect();
+    if n.is_empty() {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while !n.is_empty() {
+        let mut rem: u32 = 0;
+        for b in &mut n {
+            let cur = (rem << 8) | u32::from(*b);
+            *b = (cur / 10) as u8;
+            rem = cur % 10;
+        }
+        out.push(b'0' + rem as u8);
+        let lead = n.iter().take_while(|&&b| b == 0).count();
+        n.drain(..lead);
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Exact decimal string → unscaled two's-complement big-endian bytes (minimal).
+pub(crate) fn decimal_from_str(s: &str, scale: usize) -> Result<Vec<u8>, String> {
+    let t = s.trim();
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (int_part, frac) = t.split_once('.').unwrap_or((t, ""));
+    let valid = |p: &str| p.chars().all(|c| c.is_ascii_digit());
+    if (int_part.is_empty() && frac.is_empty()) || !valid(int_part) || !valid(frac) {
+        return Err(format!("invalid decimal {s:?}"));
+    }
+    let frac_trimmed = frac.trim_end_matches('0');
+    if frac_trimmed.len() > scale {
+        return Err(format!(
+            "decimal {s:?} has more than {scale} fractional digits"
+        ));
+    }
+    let digits = format!("{int_part}{frac_trimmed:0<scale$}");
+    // Base-256 magnitude from decimal digits.
+    let mut mag: Vec<u8> = vec![0];
+    for d in digits.bytes() {
+        let mut carry = u32::from(d - b'0');
+        for b in mag.iter_mut().rev() {
+            let v = u32::from(*b) * 10 + carry;
+            *b = v as u8;
+            carry = v >> 8;
+        }
+        while carry > 0 {
+            mag.insert(0, carry as u8);
+            carry >>= 8;
+        }
+    }
+    let lead = mag
+        .iter()
+        .take_while(|&&b| b == 0)
+        .count()
+        .min(mag.len() - 1);
+    mag.drain(..lead);
+    if mag[0] & 0x80 != 0 {
+        mag.insert(0, 0);
+    }
+    let is_zero = mag.iter().all(|&b| b == 0);
+    if negative && !is_zero {
+        for b in &mut mag {
+            *b = !*b;
+        }
+        for b in mag.iter_mut().rev() {
+            let (v, carry) = b.overflowing_add(1);
+            *b = v;
+            if !carry {
+                break;
+            }
+        }
+        // Drop redundant leading 0xff bytes.
+        while mag.len() > 1 && mag[0] == 0xff && mag[1] & 0x80 != 0 {
+            mag.remove(0);
+        }
+    }
+    Ok(mag)
+}
+
+fn sign_extend(bytes: &[u8], size: usize) -> Option<Vec<u8>> {
+    let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
+    let fill = if negative { 0xff } else { 0 };
+    if bytes.len() > size {
+        // Only redundant sign bytes may be dropped.
+        let extra = bytes.len() - size;
+        let ok =
+            bytes[..extra].iter().all(|&b| b == fill) && (bytes[extra] & 0x80 != 0) == negative;
+        return ok.then(|| bytes[extra..].to_vec());
+    }
+    let mut v = vec![fill; size - bytes.len()];
+    v.extend_from_slice(bytes);
+    Some(v)
+}
+
+fn decimal_digits(bytes: &[u8]) -> usize {
+    decimal_to_string(bytes, 0).trim_start_matches('-').len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ORDER: &str = r#"{
+      "type": "record", "name": "Order", "namespace": "shop",
+      "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "customer", "type": ["null", "string"], "default": null},
+        {"name": "amount", "type": {"type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2}},
+        {"name": "status", "type": {"type": "enum", "name": "Status", "symbols": ["NEW", "PAID"]}},
+        {"name": "created", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+        {"name": "day", "type": {"type": "int", "logicalType": "date"}},
+        {"name": "uid", "type": {"type": "string", "logicalType": "uuid"}},
+        {"name": "tags", "type": {"type": "array", "items": "string"}, "default": []},
+        {"name": "attrs", "type": {"type": "map", "values": "int"}, "default": {}},
+        {"name": "raw", "type": "bytes", "default": ""},
+        {"name": "next", "type": ["null", "Status", "long"], "default": null}
+      ]
+    }"#;
+
+    fn order_json() -> Json {
+        json!({
+            "id": 7,
+            "customer": "ada",
+            "amount": "12.50",
+            "status": "PAID",
+            "created": "2024-01-01T00:00:00.123Z",
+            "day": "2024-01-02",
+            "uid": "8a1d2e3c-4b5f-4a6d-9e7f-0a1b2c3d4e5f",
+            "tags": ["a", "b"],
+            "attrs": {"x": 1},
+            "raw": "\u{0}\u{ff}",
+            "next": 3
+        })
+    }
+
+    #[test]
+    fn plain_round_trip_with_logical_types() {
+        let c = AvroCodec::parse(ORDER, &[]).unwrap();
+        assert_eq!(c.full_name().as_deref(), Some("shop.Order"));
+        let bytes = c.encode(&order_json()).unwrap();
+        let back = c.decode(&bytes, AvroJson::Plain).unwrap();
+        assert_eq!(back, order_json());
+        // Keys keep schema order.
+        let keys: Vec<&String> = back.as_object().unwrap().keys().collect();
+        assert_eq!(keys[0], "id");
+        assert_eq!(keys[10], "next");
+    }
+
+    #[test]
+    fn avro_json_style_wraps_unions_and_round_trips() {
+        let c = AvroCodec::parse(ORDER, &[]).unwrap();
+        let bytes = c.encode(&order_json()).unwrap();
+        let avro = c.decode(&bytes, AvroJson::Avro).unwrap();
+        assert_eq!(avro["customer"], json!({"string": "ada"}));
+        assert_eq!(avro["next"], json!({"long": 3}));
+        assert_eq!(avro["created"], json!(1_704_067_200_123i64));
+        assert_eq!(avro["day"], json!(19_724));
+        assert_eq!(avro["amount"], json!("\u{4}\u{e2}"), "1250 as code points");
+        // Avro JSON input encodes to the same bytes.
+        assert_eq!(c.encode(&avro).unwrap(), bytes);
+    }
+
+    #[test]
+    fn defaults_and_errors() {
+        let c = AvroCodec::parse(ORDER, &[]).unwrap();
+        let minimal = json!({"id": 1, "amount": 1, "status": "NEW", "created": 0, "day": 0,
+                             "uid": "8a1d2e3c-4b5f-4a6d-9e7f-0a1b2c3d4e5f"});
+        let back = c
+            .decode(&c.encode(&minimal).unwrap(), AvroJson::Plain)
+            .unwrap();
+        assert_eq!(back["customer"], Json::Null);
+        assert_eq!(back["amount"], "1.00");
+        assert_eq!(back["created"], "1970-01-01T00:00:00.000Z");
+        let mut bad = minimal.clone();
+        bad["status"] = json!("GONE");
+        assert!(
+            c.encode(&bad)
+                .unwrap_err()
+                .contains("not a symbol of enum shop.Status")
+        );
+        let mut unknown = minimal.clone();
+        unknown["nope"] = json!(1);
+        assert!(
+            c.encode(&unknown)
+                .unwrap_err()
+                .contains("unknown field \"nope\"")
+        );
+        let missing = json!({"id": 1});
+        assert!(c.encode(&missing).unwrap_err().contains("missing field"));
+        let mut overflow = minimal;
+        overflow["amount"] = json!("1.234");
+        assert!(c.encode(&overflow).is_err());
+    }
+
+    #[test]
+    fn trailing_bytes_and_garbage_are_errors() {
+        let c = AvroCodec::parse(r#""string""#, &[]).unwrap();
+        let mut b = c.encode(&json!("hi")).unwrap();
+        assert_eq!(c.decode(&b, AvroJson::Plain).unwrap(), json!("hi"));
+        b.push(0);
+        assert!(c.decode(&b, AvroJson::Plain).is_err());
+        assert!(c.decode(&[0x7f], AvroJson::Plain).is_err());
+    }
+
+    #[test]
+    fn references() {
+        let address = r#"{"type":"record","name":"Address","namespace":"shop","fields":[{"name":"city","type":"string"}]}"#;
+        let customer = r#"{"type":"record","name":"Customer","namespace":"shop","fields":[
+            {"name":"name","type":"string"},{"name":"home","type":"shop.Address"},
+            {"name":"work","type":["null","shop.Address"],"default":null}]}"#;
+        let c = AvroCodec::parse(customer, &[address]).unwrap();
+        let v = json!({"name": "ada", "home": {"city": "Berlin"}, "work": {"city": "Paris"}});
+        let bytes = c.encode(&v).unwrap();
+        assert_eq!(c.decode(&bytes, AvroJson::Plain).unwrap(), v);
+        assert_eq!(
+            c.decode(&bytes, AvroJson::Avro).unwrap()["work"],
+            json!({"shop.Address": {"city": "Paris"}})
+        );
+        assert!(
+            AvroCodec::parse(customer, &[]).is_err(),
+            "unresolved reference"
+        );
+    }
+
+    #[test]
+    fn decimals() {
+        for (s, scale, want) in [
+            ("0", 0, "0"),
+            ("12.50", 2, "12.50"),
+            ("-1", 0, "-1"),
+            ("-0.01", 2, "-0.01"),
+            ("128", 0, "128"),
+            ("-128", 0, "-128"),
+            ("-129", 0, "-129"),
+            (
+                "123456789012345678901234567890.123",
+                3,
+                "123456789012345678901234567890.123",
+            ),
+        ] {
+            let b = decimal_from_str(s, scale).unwrap();
+            assert_eq!(decimal_to_string(&b, scale), want, "{s} -> {b:?}");
+        }
+        assert_eq!(decimal_from_str("128", 0).unwrap(), [0, 128]);
+        assert_eq!(decimal_from_str("-128", 0).unwrap(), [0x80]);
+        assert_eq!(decimal_from_str("-1", 0).unwrap(), [0xff]);
+        assert!(decimal_from_str("1e5", 0).is_err());
+        assert!(decimal_from_str("abc", 0).is_err());
+        assert_eq!(sign_extend(&[0xff], 3), Some(vec![0xff, 0xff, 0xff]));
+        assert_eq!(sign_extend(&[0, 0, 5], 1), Some(vec![5]));
+        assert_eq!(sign_extend(&[1, 0], 1), None);
+    }
+
+    #[test]
+    fn fixed_decimal_and_duration() {
+        let s = r#"{"type":"record","name":"R","fields":[
+          {"name":"d","type":{"type":"fixed","name":"D","size":4,"logicalType":"decimal","precision":8,"scale":1}},
+          {"name":"t","type":{"type":"fixed","name":"T","size":12,"logicalType":"duration"}},
+          {"name":"m","type":{"type":"int","logicalType":"time-millis"}}]}"#;
+        let c = AvroCodec::parse(s, &[]).unwrap();
+        let v =
+            json!({"d": "-12.5", "t": {"months": 1, "days": 2, "millis": 3}, "m": "01:00:00.000"});
+        let bytes = c.encode(&v).unwrap();
+        assert_eq!(c.decode(&bytes, AvroJson::Plain).unwrap(), v);
+    }
+}
