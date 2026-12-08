@@ -26,6 +26,14 @@ impl KubeContext {
     /// `~/.kube/config`; without a kubeconfig, falls back to the in-cluster
     /// service account. `namespace` overrides the context's default namespace.
     pub async fn connect(context: Option<&str>, namespace: Option<&str>) -> Result<Self> {
+        // With both ring and aws-lc-rs in the build (the AWS SDK brings the
+        // latter), rustls can't pick a process default and kube's client
+        // would panic. kaf uses ring; an already installed default is fine.
+        #[allow(
+            deprecated,
+            reason = "ring's provider lacks post-quantum key exchange; same choice as kaf-doctor"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let kubeconfig = Kubeconfig::read().ok();
         let (config, name) = match (context, &kubeconfig) {
             (Some(ctx), _) => {

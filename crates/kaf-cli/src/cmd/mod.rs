@@ -6,4 +6,5 @@ pub mod group;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod produce;
+pub mod k8s;
 pub mod topic;

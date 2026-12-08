@@ -1,4 +1,4 @@
-mod add;
+pub mod add;
 mod wizard;
 
 use std::io::{IsTerminal, Write};

@@ -59,6 +59,11 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
 
+    /// Tunnel broker connections: k8s://[context]/[namespace], ssh://[user@]host[:port],
+    /// socks5://host:port, or direct (overrides the cluster's via)
+    #[arg(long, global = true, env = "KAF_VIA", value_name = "URL")]
+    via: Option<String>,
+
     /// Skip confirmation prompts
     #[arg(short = 'y', long, global = true, alias = "noconfirm")]
     yes: bool,
@@ -98,6 +103,9 @@ enum Command {
     /// MCP server for AI agents (Claude, Cursor, VS Code, ...)
     #[cfg(feature = "mcp")]
     Mcp(cmd::mcp::McpArgs),
+    /// Discover Kafka clusters in Kubernetes
+    #[command(subcommand)]
+    K8s(cmd::k8s::K8sCmd),
     /// Generate shell completions
     Completion {
         #[arg(value_enum)]
@@ -113,6 +121,8 @@ pub struct Ctx {
     pub out: Out,
     /// `-y/--yes`: skip confirmation prompts.
     pub yes: bool,
+    /// Started tunnels (RFC 0007); they live as long as the command.
+    pub routes: std::sync::Mutex<Vec<kaf_core::via::Route>>,
 }
 
 impl Ctx {
@@ -121,14 +131,46 @@ impl Ctx {
     }
 
     pub async fn connect(&self) -> anyhow::Result<kaf_core::client::Client> {
-        let profile = self.profile()?;
-        let spec = profile.connect_spec()?;
-        kaf_core::client::Client::connect(&spec).await.map_err(|e| {
-            anyhow::anyhow!(
-                "cannot connect to {} ({}): {e}",
+        self.connect_profile(&self.profile()?).await
+    }
+
+    /// Connects to `profile`, through its `via` tunnel if it has one.
+    pub async fn connect_profile(
+        &self,
+        profile: &Profile,
+    ) -> anyhow::Result<kaf_core::client::Client> {
+        let mut spec = profile.connect_spec()?;
+        let route = match profile.via()? {
+            Some(via) => Some(kaf_core::via::start(&via).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot set up via {via} for {}: {e}",
+                    profile.display_name()
+                )
+            })?),
+            None => None,
+        };
+        spec.proxy = route.as_ref().and_then(kaf_core::via::Route::proxy);
+        let result = kaf_core::client::Client::connect(&spec).await;
+        let path = route
+            .as_ref()
+            .map(|r| format!(" through {}", r.description()))
+            .unwrap_or_default();
+        let tunnel_error = route.as_ref().and_then(kaf_core::via::Route::last_error);
+        if let Some(r) = route
+            && let Ok(mut routes) = self.routes.lock()
+        {
+            routes.push(r);
+        }
+        result.map_err(|e| {
+            let mut msg = format!(
+                "cannot connect to {} ({}){path}: {e}",
                 profile.display_name(),
                 spec.bootstrap.join(",")
-            )
+            );
+            if let Some(t) = tunnel_error {
+                msg.push_str(&format!("; tunnel: {t}"));
+            }
+            anyhow::anyhow!(msg)
         })
     }
 }
@@ -175,9 +217,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         overrides: Overrides {
             cluster: cli.cluster,
             brokers: cli.brokers,
+            via: cli.via,
         },
         out: Out::new(cli.output, cli.no_headers, cli.color),
         yes: cli.yes,
+        routes: Default::default(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -185,6 +229,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     rt.block_on(async {
         match cli.command {
             Command::Config(c) => cmd::config::run(&mut ctx, c).await,
+            Command::K8s(c) => cmd::k8s::run(&ctx, c).await,
             Command::Nodes => cmd::cluster::nodes(&ctx).await,
             Command::Node(c) => cmd::cluster::run(&ctx, c).await,
             Command::Topics(a) => cmd::topic::list(&ctx, a).await,

@@ -139,8 +139,13 @@ impl PortForwardDialer {
                 Err(Miss::NotHere(m)) => tried.push(m),
             }
         }
+        let hint = if host.contains(".svc") || host.parse::<IpAddr>().is_ok() {
+            ""
+        } else {
+            " (if this is not an in-cluster address, it can't be reached through the k8s tunnel; use the cluster's internal listener)"
+        };
         Err(DialError::unreachable(format!(
-            "cannot map {host}:{port} to a pod ({}): {}",
+            "cannot map {host}:{port} to a pod ({}): {}{hint}",
             self.ctx.describe(),
             tried.join("; ")
         )))
@@ -185,7 +190,7 @@ impl PortForwardDialer {
                         })
                     }
                     _ => Err(Miss::NotHere(format!(
-                        "no pod with hostname {pod} behind {c}"
+                        "no pod with hostname {pod} behind service {namespace}/{service}"
                     ))),
                 }
             }

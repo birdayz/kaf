@@ -179,6 +179,8 @@ pub enum AddProvider {
     EventHubs(EventHubsArgs),
     /// Any Kafka-compatible cluster with explicit auth settings
     Generic(GenericArgs),
+    /// A Kafka cluster discovered in Kubernetes, reached through a built-in tunnel
+    K8s(Box<crate::cmd::k8s::AddArgs>),
 }
 
 #[derive(Args)]
@@ -305,6 +307,7 @@ pub struct GenericArgs {
 
 pub async fn provider(ctx: &mut Ctx, p: AddProvider) -> anyhow::Result<()> {
     let (cluster, common, warnings) = match p {
+        AddProvider::K8s(a) => return crate::cmd::k8s::add(ctx, *a).await,
         AddProvider::Confluent(a) => {
             let (c, w) = confluent(&a)?;
             (c, a.common, w)
@@ -519,9 +522,8 @@ pub async fn check(ctx: &Ctx, cluster: &Cluster) {
             name: Some(name.clone()),
             cluster: cluster.clone(),
         };
-        let mut spec = profile.connect_spec()?;
-        spec.timeout = CHECK_TIMEOUT;
-        let client = kaf_core::client::Client::connect(&spec).await?;
+        // Through the cluster's via tunnel, if any (RFC 0007).
+        let client = ctx.connect_profile(&profile).await?;
         let info = client.describe_cluster().await?;
         let topics = client.list_topics(false).await?;
         anyhow::Ok((info.brokers.len(), topics.len()))

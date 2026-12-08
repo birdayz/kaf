@@ -22,5 +22,5 @@ pub mod secret;
 pub use context::KubeContext;
 pub use discover::{Discovery, Scope, discover};
 pub use error::{Error, Result};
-pub use forward::{Candidate, PortForwardDialer, candidates};
+pub use forward::{Candidate, PortForwardDialer, Target, candidates};
 pub use model::{Auth, DiscoveredCluster, KafkaUser, Listener, SecretKeyRef, Source};

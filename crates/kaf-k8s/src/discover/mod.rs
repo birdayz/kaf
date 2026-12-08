@@ -92,10 +92,11 @@ pub async fn discover(ctx: &KubeContext, scope: &Scope) -> Result<Discovery> {
         Scope::Namespace(ns) => Api::namespaced(ctx.client().clone(), ns),
         Scope::All => Api::all(ctx.client().clone()),
     };
+    let mut forbidden_resources: Vec<String> = Vec::new();
     let services = match svc_api.list(&ListParams::default()).await {
         Ok(l) => l.items,
         Err(e) if status_code(&e) == Some(403) => {
-            warnings.push(forbidden("list", "services", scope));
+            forbidden_resources.push("services".into());
             Vec::new()
         }
         Err(e) => {
@@ -114,13 +115,21 @@ pub async fn discover(ctx: &KubeContext, scope: &Scope) -> Result<Discovery> {
         list(ctx, &CFK_KAFKA, scope),
         list(ctx, &CFK_SR, scope),
     );
-    let mut take = |r: Result<Vec<Value>, String>| {
-        r.unwrap_or_else(|w| {
+    let mut take = |r: Result<Vec<Value>, ListError>| match r {
+        Ok(v) => v,
+        Err(ListError::Forbidden(resource)) => {
+            forbidden_resources.push(resource);
+            Vec::new()
+        }
+        Err(ListError::Other(w)) => {
             warnings.push(w);
             Vec::new()
-        })
+        }
     };
     let (sk, su, rp, ru, ck, csr) = (take(sk), take(su), take(rp), take(ru), take(ck), take(csr));
+    if !forbidden_resources.is_empty() {
+        warnings.insert(0, forbidden("list", &forbidden_resources, scope));
+    }
 
     let mut clusters: Vec<DiscoveredCluster> = Vec::new();
     clusters.extend(sk.iter().map(|k| strimzi::parse(k, &su)));
@@ -146,20 +155,29 @@ fn service_of(bootstrap: &str) -> Option<String> {
     (marker == "svc").then(|| format!("{svc}.{ns}"))
 }
 
-fn forbidden(verb: &str, resource: &str, scope: &Scope) -> String {
+/// One warning for every resource the user may not list.
+fn forbidden(verb: &str, resources: &[String], scope: &Scope) -> String {
     let flag = match scope {
         Scope::Namespace(ns) => format!("-n {ns}"),
         Scope::All => "-A".into(),
     };
     format!(
-        "not allowed to {verb} {resource} in {}; clusters of that kind are not shown (check: kubectl auth can-i {verb} {resource} {flag})",
-        scope.describe()
+        "not allowed to {verb} {} in {}; clusters found through {} are not shown (check: kubectl auth can-i {verb} {} {flag})",
+        resources.join(", "),
+        scope.describe(),
+        if resources.len() == 1 { "it" } else { "them" },
+        resources[0],
     )
 }
 
+enum ListError {
+    Forbidden(String),
+    Other(String),
+}
+
 /// Lists a custom resource as JSON objects, trying each served version.
-/// `Err` is a warning; a CRD that isn't installed is an empty list.
-async fn list(ctx: &KubeContext, crd: &Crd, scope: &Scope) -> Result<Vec<Value>, String> {
+/// A CRD that isn't installed is an empty list.
+async fn list(ctx: &KubeContext, crd: &Crd, scope: &Scope) -> Result<Vec<Value>, ListError> {
     for version in crd.versions {
         let gvk = GroupVersionKind::gvk(crd.group, version, crd.kind);
         let ar = ApiResource::from_gvk_with_plural(&gvk, crd.plural);
@@ -177,14 +195,14 @@ async fn list(ctx: &KubeContext, crd: &Crd, scope: &Scope) -> Result<Vec<Value>,
             }
             Err(e) if status_code(&e) == Some(404) => continue,
             Err(e) if status_code(&e) == Some(403) => {
-                return Err(forbidden("list", &crd.resource(), scope));
+                return Err(ListError::Forbidden(crd.resource()));
             }
             Err(e) => {
-                return Err(format!(
+                return Err(ListError::Other(format!(
                     "cannot list {}: {}",
                     crd.resource(),
                     crate::error::ApiMessage(&e)
-                ));
+                )));
             }
         }
     }
