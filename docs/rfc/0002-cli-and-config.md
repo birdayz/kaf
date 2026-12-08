@@ -24,8 +24,10 @@ Redpanda Cloud, Amazon MSK and Azure Event Hubs.
 | `-y, --yes` | | Skip confirmation prompts |
 | `--kube-context NAME`, `--kube-namespace NAME` | `KAF_KUBE_CONTEXT`, `KAF_KUBE_NAMESPACE` | Where Kubernetes discovery looks (`kaf k8s`, `kaf config add k8s`, `kubectl kaf`) [default: current kube context and namespace] |
 | `--via URL` | `KAF_VIA` | Tunnel broker connections: `k8s://[context]/[namespace]`, `ssh://[user@]host[:port]`, `socks5://host:port`, or `direct` (RFC 0007) |
-| `-v` / `-vv` | `KAF_LOG` | Debug / protocol trace to stderr |
+| `-v` / `-vv` | `KAF_LOG` | Debug / protocol trace to stderr (`tracing`; `KAF_LOG` is an `EnvFilter` directive and wins over `-v`). kaf 0.2's `-v` switched on sarama logging |
 | `--color auto\|always\|never` | `NO_COLOR` | Color control |
+
+`--timeout` is specified here but not implemented yet.
 
 Resolution order for every setting: flag → env → selected cluster in config →
 built-in default (`localhost:9092`, no auth).
@@ -58,6 +60,10 @@ built-in default (`localhost:9092`, no auth).
 Legend: **=** same behavior, **Δ** intentional change (documented in migration notes),
 **+** new.
 
+The complete mapping of every kaf 0.2 command, alias, flag and README example is
+[compat-0.2.md](../compat-0.2.md). It is generated from, and checked by, the executable
+suite `crates/kaf-cli/tests/compat_0_2.rs`; the tables below summarize the areas.
+
 ### Topics
 
 | kaf 0.2 | kaf 2 | | Notes |
@@ -80,17 +86,17 @@ Legend: **=** same behavior, **Δ** intentional change (documented in migration 
 |---------|-------|-|-------|
 | `consume T` | same | = | default `--offset oldest`, exits at end unless `-f` |
 | `--offset oldest\|newest\|N` | same | + | also `earliest`/`latest`, RFC 3339 timestamps, relative times (`-1h`, `-15m`) |
-| `-f`, `-n/--tail`, `-l/--limit-messages`, `-p`, `-g`, `--commit`, `--read-committed` | same | = | `-l` stays *per partition* (kaf 0.2 semantics); new `--max-messages` for a global cap |
-| `--header k:v` | same | Δ | record matches when **each filter** matches a header (fixes 0.2) |
+| `-f`, `-n/--tail`, `-l/--limit-messages`, `-p`, `-g`, `--commit`, `--read-committed` | same | = | `-l` stays *per partition* (kaf 0.2 semantics); new `--max-messages` for a global cap. Δ: with `-g` and without `-f` consumption stops at the end of the partitions (0.2 never returned) |
+| `--header k:v` | same | Δ | record matches when **each filter** matches a header (0.2 required every header of the record to be a filter, so records with an extra header never matched); comma separated filters as in 0.2, a comma splits only before `KEY:` |
 | `--proto-include/--proto-exclude/--proto-type/--key-proto-type` | same | = | compiled with protox, no protoc needed |
 | `--decode-msgpack` | same | = | alias of `--value-format msgpack` |
 | | `--key K`, `--grep RE` | + | filters; `kaf query` becomes sugar for these |
 | | `--value-format/--key-format auto\|string\|json\|avro\|protobuf\|msgpack\|hex\|base64` | + | `auto` uses SR wire-format detection |
-| `produce T` | same | = | stdin, one record per line |
+| `produce T` | same | Δ | stdin, one record per line; the `Sent record to partition P at offset O.` line moved from stdout to stderr and is printed only on a terminal (stdout is data, RFC 0009) |
 | `-k`, `--raw-key`, `-H`, `-n/--repeat`, `-p`, `--partitioner`, `--timestamp`, `--input-mode line\|full`, `--input default\|hex\|json-each-row`, `--line-length-limit`, `--avro-schema-id`, `--avro-key-schema-id`, proto flags | same | = | |
 | default partitioner (sarama FNV-1a; keyless ⇒ one partition, audit P1) | `java` | Δ | null key by default; named partitioners incl. `sarama` for 0.2 placement; per-cluster default (RFC 0006) |
 | | `--tombstone`, `--null-key` | + | audit P2 |
-| `--template` (Go text/template + sprig) | same flag | Δ | MiniJinja: `{{ i }}`, `uuid()`, `now()`, `rand_int(a,b)`, `env("X")`, filters |
+| `--template` (Go text/template + sprig) | same flag | Δ | MiniJinja: `{{ i }}`, `uuid()`, `now()`, `rand_int(a,b)`, `env("X")`, filters; a Go-style template (`{{ .i }}`) fails with a hint naming the MiniJinja spelling |
 | | `--value-schema`, `--key-schema`, `--schema-id-in prefix\|prefix-guid\|header` | + | SR encoding (RFC 0005) |
 | | `--compression`, `--acks` | + | |
 | `query T -k K --grep G` | same | = | |
@@ -116,10 +122,10 @@ Implementation notes (records, amended with the implementation):
 | kaf 0.2 | kaf 2 | | Notes |
 |---------|-------|-|-------|
 | `groups`, `group ls` | same | Δ | queries all brokers (failed brokers are reported, exit 1); columns NAME, STATE, TYPE, MEMBERS (kaf 0.2: CONSUMERS), + LAG with `--lag`; `-o wide` adds PROTOCOL, COORDINATOR |
-| `group describe G [-t T] [--no-members]` | same | = | adds protocol type `consumer` (KIP-848) groups |
+| `group describe G [-t T] [--no-members]` | same | Δ | adds protocol type `consumer` (KIP-848) groups; an unknown group is an error naming `kaf groups` (0.2 printed an empty group) |
 | `group delete G...` | same | Δ | group required; confirms on TTY; refuses non-empty groups |
 | `group delete-offsets G -t T [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | = | `--noconfirm` = `-y` |
-| `group commit G -t T --offset X [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | Δ | admin OffsetCommit (no fake member join); `--offset` also takes timestamps, relative times, `+N`/`-N` shifts (targets outside the log are clamped; a time after the last record means the end offset); an explicit partition selection (`-p`, `--all-partitions` or `--offset-map`) is required; plan preview, `--dry-run`; `-t` repeatable |
+| `group commit G -t T --offset X [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | Δ | kaf 0.2's short `-o` for `--offset` keeps working here (`-o` is `--output` elsewhere): a `-o` value that is not an output format is the offset; admin OffsetCommit (no fake member join); `--offset` also takes timestamps, relative times, `+N`/`-N` shifts (targets outside the log are clamped; a time after the last record means the end offset); an explicit partition selection (`-p`, `--all-partitions` or `--offset-map`) is required; plan preview, `--dry-run`; `-t` repeatable |
 | `group peek G [-t] [-p] [-B] [-A]` | same | = | |
 
 ### Cluster and config
@@ -127,8 +133,8 @@ Implementation notes (records, amended with the implementation):
 | kaf 0.2 | kaf 2 | | Notes |
 |---------|-------|-|-------|
 | `nodes`, `node ls` | same | = | adds rack, `-o` |
-| | `node describe ID` | + | broker configs |
-| | `cluster info` | + | cluster ID, controller, broker version/flavor (Kafka / Redpanda / MSK / Confluent) |
+| | `node describe ID` | + | broker configs (*not implemented yet*) |
+| | `cluster info` | + | cluster ID, controller, broker version/flavor (Kafka / Redpanda / MSK / Confluent) (*not implemented yet*) |
 | | `doctor` | + | connectivity diagnosis, see below |
 | `config add-cluster N -b ... [--broker-version]` | same | Δ | gains auth flags (`--security-protocol --sasl-mechanism --username --password --token --client-id --client-secret --token-url --scopes --ca-file --client-cert --client-key --insecure --aws-profile --aws-region`); `--broker-version` accepted and ignored (ApiVersions negotiation); runs the connectivity check |
 | `config add-eventhub N --eh-connstring` | same | = | |

@@ -1,6 +1,7 @@
 //! `kaf`: Kafka CLI inspired by kubectl & docker.
 
 mod cmd;
+mod compat;
 mod confirm;
 mod output;
 mod plugin;
@@ -82,6 +83,10 @@ struct Cli {
     /// Skip confirmation prompts
     #[arg(short = 'y', long, global = true, alias = "noconfirm")]
     yes: bool,
+
+    /// Debug logging to stderr; twice (-vv) for protocol traces
+    #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
 
     #[command(subcommand)]
     command: Command,
@@ -235,11 +240,13 @@ fn main() -> ExitCode {
         // `kubectl kaf ...`: kubectl's spelling of the kube flags, and usage
         // that shows how the user typed it.
         let cmd = Cli::command().bin_name("kubectl kaf");
-        let matches = cmd.get_matches_from(plugin::rewrite_args(std::env::args_os()));
+        let args = compat::rewrite_args(plugin::rewrite_args(std::env::args_os()));
+        let matches = cmd.get_matches_from(args);
         Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     } else {
-        Cli::parse()
+        Cli::parse_from(compat::rewrite_args(std::env::args_os()))
     };
+    init_logging(cli.verbose);
     match run(cli, plugin) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -259,6 +266,30 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `-v` (debug) / `-vv` (trace) or `KAF_LOG` (an `EnvFilter` directive such as
+/// `kaf_codec=debug`) turn on logging to stderr; stdout stays data.
+fn init_logging(verbose: u8) {
+    let directive = match (std::env::var("KAF_LOG").ok(), verbose) {
+        (Some(d), _) if !d.is_empty() => d,
+        (_, 0) => return,
+        (_, 1) => "warn,krafka=debug,kaf=debug,kaf_core=debug,kaf_client=debug,kaf_codec=debug,kaf_k8s=debug,kaf_tunnel=debug".into(),
+        _ => "trace".into(),
+    };
+    let Ok(filter) = tracing_subscriber::EnvFilter::try_new(&directive) else {
+        eprintln!("warning: ignoring invalid KAF_LOG filter {directive:?}");
+        return;
+    };
+    // A second subscriber (none expected) is not an error worth reporting.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(
+            std::io::IsTerminal::is_terminal(&std::io::stderr())
+                && std::env::var_os("NO_COLOR").is_none(),
+        )
+        .try_init();
 }
 
 /// Commands that talk to the selected cluster (the `kubectl kaf` plugin

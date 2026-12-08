@@ -54,8 +54,21 @@ impl Templates {
     pub fn render(&self, source: &str, i: u64, line: u64) -> Result<String, RecordError> {
         self.env
             .render_str(source, context! { i => i, line => line })
-            .map_err(|e| RecordError::Template(format!("line {line}: {e:#}")))
+            .map_err(|e| {
+                let hint = if looks_like_go_template(source) {
+                    "\nhint: this is a kaf 0.2 (Go) template. kaf 2 uses MiniJinja: write `{{ i }}` \
+                     for `{{ .i }}`, `uuid()` for `uuidv4`, `now()` for `now`"
+                } else {
+                    ""
+                };
+                RecordError::Template(format!("line {line}: {e:#}{hint}"))
+            })
     }
+}
+
+/// kaf 0.2 templates referenced variables as `{{ .i }}`.
+fn looks_like_go_template(source: &str) -> bool {
+    source.contains("{{.") || source.contains("{{ .") || source.contains("{{-")
 }
 
 #[cfg(test)]
@@ -80,6 +93,14 @@ mod tests {
             "ok"
         );
         assert!(t.render("{{ nope }}", 0, 1).is_err());
+        let go = t.render("{{ .i }}", 0, 1).unwrap_err().to_string();
+        assert!(go.contains("MiniJinja") && go.contains("{{ i }}"), "{go}");
+        assert!(
+            !t.render("{{ nope }}", 0, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("hint")
+        );
         assert!(
             t.render("{{ env(\"KAF_SURELY_UNSET_123\") }}", 0, 1)
                 .is_err()

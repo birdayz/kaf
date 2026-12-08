@@ -1,0 +1,115 @@
+# kaf 0.2 (fd9c0ca) cobra registrations, extracted with:
+#   git show fd9c0ca:cmd/kaf/FILE.go | grep -nE 'Flags\(\)\.|^\s+(Use|Aliases):'
+kaf.go:133:	Use:     "kaf",
+kaf.go:168:	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.kaf/config)")
+kaf.go:169:	rootCmd.PersistentFlags().StringSliceVarP(&brokersFlag, "brokers", "b", nil, "Comma separated list of broker ip:port pairs")
+kaf.go:170:	rootCmd.PersistentFlags().StringVar(&schemaRegistryURL, "schema-registry", "", "URL to a Confluent schema registry. Used for attempting to decode Avro-encoded messages")
+kaf.go:171:	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Whether to turn on sarama logging")
+kaf.go:172:	rootCmd.PersistentFlags().StringVarP(&clusterOverride, "cluster", "c", "", "set a temporary current cluster")
+config.go:32:	configLsCmd.Flags().BoolVar(&noHeaderFlag, "no-headers", false, "Hide table headers")
+config.go:33:	configAddEventhub.Flags().StringVar(&flagEhConnString, "eh-connstring", "", "EventHub ConnectionString")
+config.go:34:	configAddClusterCmd.Flags().StringVar(&flagBrokerVersion, "broker-version", "", fmt.Sprintf("Broker Version. Available Versions: %v", sarama.SupportedVersions))
+config.go:38:	Use:   "config",
+config.go:43:	Use:   "current-context",
+config.go:52:	Use:               "use-cluster [NAME]",
+config.go:67:	Use:   "get-clusters",
+config.go:81:	Use:     "add-eventhub [NAME]",
+config.go:120:	Use:     "select-cluster",
+config.go:121:	Aliases: []string{"ls"},
+config.go:161:	Use:   "add-cluster [NAME]",
+config.go:187:	Use:               "remove-cluster [NAME]",
+config.go:217:	Use:   "import [ccloud]",
+consume.go:53:	consumeCmd.Flags().StringVar(&offsetFlag, "offset", "oldest", "Offset to start consuming. Possible values: oldest, newest, or integer.")
+consume.go:54:	consumeCmd.Flags().BoolVar(&raw, "raw", false, "Print raw output of messages, without key or prettified JSON")
+consume.go:55:	consumeCmd.Flags().Var(&outputFormat, "output", "Set output format messages: default, raw (without key or prettified JSON), hex (without key or prettified JSON), json, json-each-row")
+consume.go:56:	consumeCmd.Flags().BoolVarP(&follow, "follow", "f", false, "Continue to consume messages until program execution is interrupted/terminated")
+consume.go:57:	consumeCmd.Flags().Int32VarP(&tail, "tail", "n", 0, "Print last n messages per partition")
+consume.go:58:	consumeCmd.Flags().StringSliceVar(&protoFiles, "proto-include", []string{}, "Path to proto files")
+consume.go:59:	consumeCmd.Flags().StringSliceVar(&protoExclude, "proto-exclude", []string{}, "Proto exclusions (path prefixes)")
+consume.go:60:	consumeCmd.Flags().BoolVar(&decodeMsgPack, "decode-msgpack", false, "Enable deserializing msgpack")
+consume.go:61:	consumeCmd.Flags().StringVar(&protoType, "proto-type", "", "Fully qualified name of the proto message type. Example: com.test.SampleMessage")
+consume.go:62:	consumeCmd.Flags().StringVar(&keyProtoType, "key-proto-type", "", "Fully qualified name of the proto key type. Example: com.test.SampleMessage")
+consume.go:63:	consumeCmd.Flags().Int32SliceVarP(&flagPartitions, "partitions", "p", []int32{}, "Partitions to consume from")
+consume.go:64:	consumeCmd.Flags().Int64VarP(&limitMessagesFlag, "limit-messages", "l", 0, "Limit messages per partition")
+consume.go:65:	consumeCmd.Flags().StringVarP(&groupFlag, "group", "g", "", "Consumer Group to use for consume")
+consume.go:66:	consumeCmd.Flags().BoolVar(&groupCommitFlag, "commit", false, "Commit Group offset after receiving messages. Works only if consuming as Consumer Group")
+consume.go:67:	consumeCmd.Flags().StringSliceVar(&headerFilterFlag, "header", []string{}, "Filter messages by header. Format: key:value. Multiple filters can be specified")
+consume.go:68:	consumeCmd.Flags().BoolVar(&readCommitted, "read-committed", false, "Whether to set the isolation level to read committed (Kafka transactions), default is false (read uncommitted)")
+consume.go:74:	if err := consumeCmd.Flags().MarkDeprecated("raw", "use --output raw instead"); err != nil {
+consume.go:106:	Use:               "consume TOPIC",
+produce.go:43:	produceCmd.Flags().StringVarP(&keyFlag, "key", "k", "", "Key for the record. Currently only strings are supported.")
+produce.go:44:	produceCmd.Flags().BoolVar(&rawKeyFlag, "raw-key", false, "Treat value of --key as base64 and use its decoded raw value as key")
+produce.go:45:	produceCmd.Flags().StringArrayVarP(&headerFlag, "header", "H", []string{}, "Header in format <key>:<value>. May be used multiple times to add more headers.")
+produce.go:46:	produceCmd.Flags().IntVarP(&repeatFlag, "repeat", "n", 1, "Repeat records to send.")
+produce.go:48:	produceCmd.Flags().StringSliceVar(&protoFiles, "proto-include", []string{}, "Path to proto files")
+produce.go:49:	produceCmd.Flags().StringSliceVar(&protoExclude, "proto-exclude", []string{}, "Proto exclusions (path prefixes)")
+produce.go:50:	produceCmd.Flags().StringVar(&protoType, "proto-type", "", "Fully qualified name of the proto message type. Example: com.test.SampleMessage")
+produce.go:52:	produceCmd.Flags().StringVar(&keyProtoType, "key-proto-type", "", "Fully qualified name of the proto key type. Example: com.test.SampleMessage")
+produce.go:53:	produceCmd.Flags().StringVar(&partitionerFlag, "partitioner", "", "Select partitioner: [jvm|rand|rr|hash]")
+produce.go:54:	produceCmd.Flags().StringVar(&timestampFlag, "timestamp", "", "Select timestamp for record")
+produce.go:55:	produceCmd.Flags().Int32VarP(&partitionFlag, "partition", "p", -1, "Partition to produce to")
+produce.go:57:	produceCmd.Flags().IntVarP(&avroSchemaID, "avro-schema-id", "", -1, "Value schema id for avro messsage encoding")
+produce.go:58:	produceCmd.Flags().IntVarP(&avroKeySchemaID, "avro-key-schema-id", "", -1, "Key schema id for avro messsage encoding")
+produce.go:60:	produceCmd.Flags().StringVarP(&inputModeFlag, "input-mode", "", "line", "Scanning input mode: [line|full]")
+produce.go:61:	produceCmd.Flags().Var(&inputFormatFlag, "input", "Set input format messages: default, hex, json-each-row (json-each-row is compatible with output of kaf consume --output json-each-row)")
+produce.go:62:	produceCmd.Flags().IntVarP(&bufferSizeFlag, "line-length-limit", "", 0, "line length limit in line input mode")
+produce.go:64:	produceCmd.Flags().BoolVar(&templateFlag, "template", false, "run data through go template engine")
+produce.go:97:	Use:               "produce TOPIC",
+topic.go:37:	createTopicCmd.Flags().Int32VarP(&partitionsFlag, "partitions", "p", int32(1), "Number of partitions")
+topic.go:38:	createTopicCmd.Flags().Int16VarP(&replicasFlag, "replicas", "r", int16(1), "Number of replicas")
+topic.go:39:	createTopicCmd.Flags().BoolVar(&compactFlag, "compact", false, "Enable topic compaction")
+topic.go:41:	lsTopicsCmd.Flags().BoolVar(&noHeaderFlag, "no-headers", false, "Hide table headers")
+topic.go:42:	topicsCmd.Flags().BoolVar(&noHeaderFlag, "no-headers", false, "Hide table headers")
+topic.go:43:	updateTopicCmd.Flags().Int32VarP(&partitionsFlag, "partitions", "p", int32(-1), "Number of partitions")
+topic.go:44:	updateTopicCmd.Flags().StringVar(&partitionAssignmentsFlag, "partition-assignments", "", "Partition Assignments. Optional. If set in combination with -p, an assignment must be provided for each new partition. Example: '[[1,2,3],[1,2,3]]' (JSON Array syntax) assigns two new partitions to brokers 1,2,3. If used by itself, a reassignment must be provided for all partitions.")
+topic.go:48:	Use:   "topic",
+topic.go:53:	Use:   "topics",
+topic.go:59:	Use:     "set-config",
+topic.go:99:	Use:     "update",
+topic.go:134:	Use:     "ls",
+topic.go:135:	Aliases: []string{"list"},
+topic.go:177:	Use:               "describe",
+topic.go:269:	Use:   "create TOPIC",
+topic.go:302:	Use:   "add-config TOPIC KEY VALUE",
+topic.go:324:	Use:   "rm-config TOPIC ATTR1,ATTR2...",
+topic.go:358:	Use:               "delete TOPIC",
+topic.go:376:	Use:   "lag",
+group.go:55:	groupLsCmd.Flags().BoolVar(&noHeaderFlag, "no-headers", false, "Hide table headers")
+group.go:56:	groupsCmd.Flags().BoolVar(&noHeaderFlag, "no-headers", false, "Hide table headers")
+group.go:58:	groupPeekCmd.Flags().StringSliceVarP(&flagPeekTopics, "topics", "t", []string{}, "Topics to peek from")
+group.go:59:	groupPeekCmd.Flags().Int32SliceVarP(&flagPeekPartitions, "partitions", "p", []int32{}, "Partitions to peek from")
+group.go:60:	groupPeekCmd.Flags().Int64VarP(&flagPeekBefore, "before", "B", 0, "Number of messages to peek before current offset")
+group.go:61:	groupPeekCmd.Flags().Int64VarP(&flagPeekAfter, "after", "A", 0, "Number of messages to peek after current offset")
+group.go:63:	groupDescribeCmd.Flags().BoolVar(&flagNoMembers, "no-members", false, "Hide members section of the output")
+group.go:64:	groupDescribeCmd.Flags().StringSliceVarP(&flagDescribeTopics, "topic", "t", []string{}, "topics to display for the group. defaults to all topics.")
+group.go:66:	groupDeleteOffsetsCmd.Flags().StringVarP(&flagDeleteOffsetsTopic, "topic", "t", "", "topic")
+group.go:67:	groupDeleteOffsetsCmd.Flags().Int32VarP(&flagDeleteOffsetsPartition, "partition", "p", -1, "partition")
+group.go:68:	groupDeleteOffsetsCmd.Flags().BoolVar(&flagDeleteOffsetsAllPartitions, "all-partitions", false, "delete offsets for all partitions")
+group.go:69:	groupDeleteOffsetsCmd.Flags().StringVar(&flagDeleteOffsetsMap, "offset-map", "", "delete offsets for specific partitions in JSON format, e.g. [\"0\", \"1\", \"2\"] or {\"0\":null, \"1\":null}")
+group.go:70:	groupDeleteOffsetsCmd.Flags().BoolVar(&flagDeleteOffsetsNoconfirm, "noconfirm", false, "Do not prompt for confirmation")
+group.go:84:	Use:   "group",
+group.go:89:	Use:   "groups",
+group.go:95:	Use:               "delete",
+group.go:116:	Use:               "delete-offsets GROUP",
+group.go:303:		Use:   "commit GROUP",
+group.go:446:	res.Flags().StringVarP(&topic, "topic", "t", "", "topic")
+group.go:447:	res.Flags().StringVarP(&offset, "offset", "o", "", "offset to commit")
+group.go:448:	res.Flags().Int32VarP(&partitionFlag, "partition", "p", 0, "partition")
+group.go:449:	res.Flags().BoolVar(&allPartitions, "all-partitions", false, "apply to all partitions")
+group.go:450:	res.Flags().StringVar(&offsetMap, "offset-map", "", "set different offsets per different partitions in JSON format, e.g. {\"0\": 123, \"1\": 42}")
+group.go:451:	res.Flags().BoolVar(&noconfirm, "noconfirm", false, "Do not prompt for confirmation")
+group.go:456:	Use:   "ls",
+group.go:506:	Use:               "peek",
+group.go:616:	Use:               "describe",
+node.go:16:	nodeLsCommand.Flags().BoolVar(&noHeaderFlag, "no-headers", false, "Hide table headers")
+node.go:20:	Use:   "nodes",
+node.go:26:	Use:   "node",
+node.go:31:	Use:   "ls",
+query.go:18:	queryCmd.Flags().StringVarP(&keyFlag, "key", "k", "", "Key to search for")
+query.go:19:	queryCmd.Flags().StringSliceVar(&protoFiles, "proto-include", []string{}, "Path to proto files")
+query.go:20:	queryCmd.Flags().StringSliceVar(&protoExclude, "proto-exclude", []string{}, "Proto exclusions (path prefixes)")
+query.go:21:	queryCmd.Flags().StringVar(&protoType, "proto-type", "", "Fully qualified name of the proto message type. Example: com.test.SampleMessage")
+query.go:22:	queryCmd.Flags().StringVar(&keyProtoType, "key-proto-type", "", "Fully qualified name of the proto key type. Example: com.test.SampleMessage")
+query.go:24:	queryCmd.Flags().StringVar(&grepValue, "grep", "", "Grep for value")
+query.go:29:	Use:               "query TOPIC",
+completion.go:12:	Use:   "completion [SHELL]",

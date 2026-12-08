@@ -240,6 +240,27 @@ impl ConsumeArgs {
     }
 }
 
+/// kaf 0.2 read `--header` as a comma-separated list (`a:1,b:2`). A comma
+/// starts a new filter only when followed by `KEY:`, so values may contain
+/// commas (`a:x,y` is one filter).
+fn split_header_filters(arg: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (i, c) in arg.char_indices() {
+        if c == ',' && starts_filter(&arg[i + 1..]) {
+            parts.push(&arg[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&arg[start..]);
+    parts
+}
+
+fn starts_filter(rest: &str) -> bool {
+    rest.split_once(':')
+        .is_some_and(|(k, _)| !k.is_empty() && !k.contains(|c: char| c == ',' || c.is_whitespace()))
+}
+
 pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     let (format, delimiter) = a.output.resolve(ctx)?;
     let filter = RecordFilter {
@@ -248,7 +269,8 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
             .filter
             .headers
             .iter()
-            .map(|h| HeaderFilter::parse(h))
+            .flat_map(|h| split_header_filters(h))
+            .map(HeaderFilter::parse)
             .collect::<Result<_, _>>()?,
         grep: a
             .filter
@@ -459,4 +481,18 @@ async fn commit(
             .map_err(|e| anyhow::anyhow!("committing offsets of group: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_header_filters;
+
+    #[test]
+    fn header_lists_of_kaf_0_2() {
+        assert_eq!(split_header_filters("a:1,b:2"), ["a:1", "b:2"]);
+        assert_eq!(split_header_filters("a:1"), ["a:1"]);
+        assert_eq!(split_header_filters("a:x,y"), ["a:x,y"]);
+        assert_eq!(split_header_filters("a:x,b:y,z"), ["a:x", "b:y,z"]);
+        assert_eq!(split_header_filters("a"), ["a"]);
+    }
 }
