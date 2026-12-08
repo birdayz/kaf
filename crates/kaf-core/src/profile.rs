@@ -1,6 +1,6 @@
 //! Turning a configured cluster plus overrides into connection parameters.
 
-use kaf_client::{ConnectSpec, SaslSpec, SecurityProtocol, TlsSpec};
+use kaf_client::{AwsIamSpec, ConnectSpec, OidcSpec, SaslSpec, SecurityProtocol, TlsSpec};
 
 use crate::config::{Cluster, Config};
 use crate::secret::{self, SecretError};
@@ -79,13 +79,26 @@ impl Profile {
     /// when SSL is configured, audit S1) and the SASL mechanism is never
     /// downgraded (audit S2).
     pub fn connect_spec(&self) -> Result<ConnectSpec, ProfileError> {
+        self.build_spec(&|v| secret::resolve(v))
+    }
+
+    /// Checks that the cluster entry is complete and consistent without
+    /// resolving secrets (no commands run, no keychain access).
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        self.build_spec(&|v| Ok(v.to_string())).map(drop)
+    }
+
+    fn build_spec(
+        &self,
+        resolve: &dyn Fn(&str) -> Result<String, SecretError>,
+    ) -> Result<ConnectSpec, ProfileError> {
         let c = &self.cluster;
         let invalid = |message: String| ProfileError::Invalid {
             cluster: self.display_name().to_string(),
             message,
         };
         let secret = |v: &str| {
-            secret::resolve(v).map_err(|source| ProfileError::Secret {
+            resolve(v).map_err(|source| ProfileError::Secret {
                 cluster: self.display_name().to_string(),
                 source,
             })
@@ -100,10 +113,17 @@ impl Profile {
             )));
         }
 
+        let mechanism = c
+            .sasl
+            .as_ref()
+            .map(|s| s.mechanism.to_ascii_uppercase())
+            .unwrap_or_default();
         let has_sasl = c.sasl.is_some();
         let has_tls = c.tls.is_some();
         let protocol = match c.security_protocol.to_ascii_uppercase().as_str() {
             "" => match (has_sasl, has_tls) {
+                // MSK IAM only exists over TLS.
+                (true, _) if mechanism == "AWS_MSK_IAM" => SecurityProtocol::SaslSsl,
                 (true, true) => SecurityProtocol::SaslSsl,
                 (true, false) => SecurityProtocol::SaslPlaintext,
                 (false, true) => SecurityProtocol::Ssl,
@@ -113,7 +133,11 @@ impl Profile {
             "SSL" => SecurityProtocol::Ssl,
             "SASL_PLAINTEXT" => SecurityProtocol::SaslPlaintext,
             "SASL_SSL" => SecurityProtocol::SaslSsl,
-            other => return Err(invalid(format!("unknown security-protocol {other:?}"))),
+            other => {
+                return Err(invalid(format!(
+                    "unknown security-protocol {other:?}; expected PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL"
+                )));
+            }
         };
         if protocol.uses_sasl() && !has_sasl {
             return Err(invalid(format!(
@@ -129,12 +153,18 @@ impl Profile {
         let tls = if protocol.uses_tls() {
             let t = c.tls.clone().unwrap_or_default();
             let opt = |s: String| (!s.is_empty()).then_some(s);
-            Some(TlsSpec {
+            let spec = TlsSpec {
                 ca_file: opt(t.cafile),
                 client_cert_file: opt(t.clientfile),
                 client_key_file: opt(t.clientkeyfile),
                 insecure: t.insecure,
-            })
+            };
+            if spec.client_cert_file.is_some() != spec.client_key_file.is_some() {
+                return Err(invalid(
+                    "TLS client authentication needs both clientfile and clientkeyfile".into(),
+                ));
+            }
+            Some(spec)
         } else {
             None
         };
@@ -151,7 +181,13 @@ impl Profile {
                     }
                     Ok((s.username.clone(), secret(&s.password)?))
                 };
-                Some(match s.mechanism.to_ascii_uppercase().as_str() {
+                let extensions = || {
+                    s.extensions
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>()
+                };
+                Some(match mechanism.as_str() {
                     "" | "PLAIN" => {
                         let (username, password) = user_pass()?;
                         SaslSpec::Plain { username, password }
@@ -166,16 +202,51 @@ impl Profile {
                     }
                     "OAUTHBEARER" if !s.token.is_empty() => SaslSpec::OAuthBearerToken {
                         token: secret(&s.token)?,
+                        extensions: extensions(),
                     },
                     "OAUTHBEARER" => {
-                        return Err(invalid(
-                            "OAUTHBEARER client credentials are not implemented yet".into(),
-                        ));
+                        if s.token_url.is_empty()
+                            || s.client_id.is_empty()
+                            || s.client_secret.is_empty()
+                        {
+                            return Err(invalid(
+                                "SASL OAUTHBEARER needs either a token or clientID, clientSecret and tokenURL"
+                                    .into(),
+                            ));
+                        }
+                        if !s.token_url.starts_with("https://") {
+                            return Err(invalid(format!(
+                                "SASL tokenURL {:?} must be an https:// URL",
+                                s.token_url
+                            )));
+                        }
+                        SaslSpec::OAuthBearerOidc(OidcSpec {
+                            token_url: s.token_url.clone(),
+                            client_id: s.client_id.clone(),
+                            client_secret: secret(&s.client_secret)?,
+                            scopes: s.scopes.clone(),
+                            extensions: extensions(),
+                        })
                     }
                     "AWS_MSK_IAM" => {
-                        return Err(invalid("AWS_MSK_IAM is not implemented yet".into()));
+                        if protocol != SecurityProtocol::SaslSsl {
+                            return Err(invalid(format!(
+                                "AWS_MSK_IAM needs security-protocol SASL_SSL, not {protocol}"
+                            )));
+                        }
+                        let aws = c.aws.clone().unwrap_or_default();
+                        let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
+                        SaslSpec::AwsMskIam(AwsIamSpec {
+                            profile: nonempty(aws.profile),
+                            region: nonempty(aws.region)
+                                .or_else(|| c.brokers.iter().find_map(|b| msk_region(b))),
+                        })
                     }
-                    other => return Err(invalid(format!("unsupported SASL mechanism {other:?}"))),
+                    other => {
+                        return Err(invalid(format!(
+                            "unsupported SASL mechanism {other:?}; expected PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER or AWS_MSK_IAM"
+                        )));
+                    }
                 })
             }
         };
@@ -193,6 +264,20 @@ impl Profile {
 
 fn mech_name(m: &str) -> &str {
     if m.is_empty() { "PLAIN" } else { m }
+}
+
+/// AWS region from an MSK broker address, e.g.
+/// `b-1.orders.abc123.c2.kafka.eu-west-1.amazonaws.com:9098` or
+/// `boot-x.c2.kafka-serverless.us-east-1.amazonaws.com:9098` → the region.
+pub fn msk_region(broker: &str) -> Option<String> {
+    let host = broker.rsplit_once(':').map_or(broker, |(h, _)| h);
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.windows(3).find_map(|w| {
+        (matches!(w[0], "kafka" | "kafka-serverless")
+            && w[2] == "amazonaws"
+            && w[1].split('-').count() >= 3)
+            .then(|| w[1].to_string())
+    })
 }
 
 #[cfg(test)]
@@ -274,5 +359,164 @@ mod tests {
         };
         let p = Profile::select(&Config::default(), &o).unwrap();
         assert_eq!(p.cluster.brokers, vec!["b:1"]);
+    }
+
+    fn one(cluster: &str) -> String {
+        format!("current-cluster: a\nclusters:\n- name: a\n{cluster}")
+    }
+
+    #[test]
+    fn oauth_client_credentials_kaf_0_2_shape() {
+        let s = spec(&one(
+            "  brokers: [x:9093]\n  security-protocol: SASL_SSL\n  SASL:\n    mechanism: OAUTHBEARER\n    clientID: cid\n    clientSecret: env:KAF_TEST_OAUTH_SECRET_UNSET\n    tokenURL: https://idp/token\n    scopes: [s1, s2]\n    extensions: {logicalCluster: lkc-1}\n",
+        ));
+        // Secret references are resolved for client secrets too.
+        assert!(matches!(
+            s,
+            Err(ProfileError::Secret {
+                source: SecretError::MissingEnv(_),
+                ..
+            })
+        ));
+        let s = spec(&one(
+            "  brokers: [x:9093]\n  security-protocol: SASL_SSL\n  SASL:\n    mechanism: OAUTHBEARER\n    clientID: cid\n    clientSecret: shh\n    tokenURL: https://idp/token\n    scopes: [s1, s2]\n    extensions: {logicalCluster: lkc-1}\n",
+        ))
+        .unwrap();
+        let Some(SaslSpec::OAuthBearerOidc(o)) = s.sasl else {
+            panic!("expected OIDC")
+        };
+        assert_eq!(
+            (
+                o.token_url.as_str(),
+                o.client_id.as_str(),
+                o.client_secret.as_str()
+            ),
+            ("https://idp/token", "cid", "shh")
+        );
+        assert_eq!(o.scopes, vec!["s1", "s2"]);
+        assert_eq!(
+            o.extensions,
+            vec![("logicalCluster".into(), "lkc-1".into())]
+        );
+    }
+
+    #[test]
+    fn oauth_static_token_and_incomplete_settings() {
+        let s = spec(&one(
+            "  brokers: [x]\n  SASL: {mechanism: OAUTHBEARER, token: t0k}\n",
+        ))
+        .unwrap();
+        assert!(matches!(s.sasl, Some(SaslSpec::OAuthBearerToken { .. })));
+        assert_eq!(s.security_protocol, SecurityProtocol::SaslPlaintext);
+        assert!(
+            spec(&one(
+                "  brokers: [x]\n  SASL: {mechanism: OAUTHBEARER, clientID: c}\n"
+            ))
+            .is_err()
+        );
+        // kaf 0.2's example has a typo'd URL: reported, not sent anywhere.
+        let err = spec(&one(
+            "  brokers: [x]\n  SASL: {mechanism: OAUTHBEARER, clientID: c, clientSecret: s, tokenURL: 'https//t'}\n",
+        ))
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("https://"), "{err}");
+    }
+
+    #[test]
+    fn msk_iam_region_profile_and_protocol() {
+        // kaf 0.2 example: explicit SASL_SSL, region from the environment.
+        let s = spec(&one(
+            "  brokers: [localhost:9092]\n  SASL: {mechanism: AWS_MSK_IAM}\n  TLS: null\n  security-protocol: SASL_SSL\n",
+        ))
+        .unwrap();
+        let Some(SaslSpec::AwsMskIam(a)) = s.sasl else {
+            panic!("expected MSK IAM")
+        };
+        assert_eq!(a, AwsIamSpec::default());
+        assert!(s.tls.is_some());
+
+        // Region from the hostname, profile from the config; SASL_SSL implied.
+        let s = spec(&one(
+            "  brokers: [b-1.orders.abc.c2.kafka.eu-west-1.amazonaws.com:9098]\n  SASL: {mechanism: AWS_MSK_IAM}\n  aws: {profile: data-prod}\n",
+        ))
+        .unwrap();
+        assert_eq!(s.security_protocol, SecurityProtocol::SaslSsl);
+        let Some(SaslSpec::AwsMskIam(a)) = s.sasl else {
+            panic!("expected MSK IAM")
+        };
+        assert_eq!(a.profile.as_deref(), Some("data-prod"));
+        assert_eq!(a.region.as_deref(), Some("eu-west-1"));
+
+        // Configured region wins over the hostname.
+        let s = spec(&one(
+            "  brokers: [b-1.x.kafka.eu-west-1.amazonaws.com:9098]\n  SASL: {mechanism: AWS_MSK_IAM}\n  aws: {region: us-east-2}\n",
+        ))
+        .unwrap();
+        let Some(SaslSpec::AwsMskIam(a)) = s.sasl else {
+            panic!()
+        };
+        assert_eq!(a.region.as_deref(), Some("us-east-2"));
+
+        assert!(spec(&one(
+            "  brokers: [x]\n  security-protocol: SASL_PLAINTEXT\n  SASL: {mechanism: AWS_MSK_IAM}\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn msk_region_from_hostnames() {
+        let cases = [
+            (
+                "b-1.orders.abc123.c2.kafka.eu-west-1.amazonaws.com:9098",
+                Some("eu-west-1"),
+            ),
+            (
+                "b-2-public.orders.abc.c3.kafka.us-east-1.amazonaws.com:9198",
+                Some("us-east-1"),
+            ),
+            (
+                "boot-abc.c2.kafka-serverless.ap-southeast-2.amazonaws.com:9098",
+                Some("ap-southeast-2"),
+            ),
+            (
+                "b-1.x.y.c1.kafka.cn-north-1.amazonaws.com.cn:9098",
+                Some("cn-north-1"),
+            ),
+            ("localhost:9092", None),
+            ("pkc-abc.eu-central-1.aws.confluent.cloud:9092", None),
+            ("kafka.example.amazonaws.com", None),
+        ];
+        for (host, want) in cases {
+            assert_eq!(msk_region(host).as_deref(), want, "{host}");
+        }
+    }
+
+    #[test]
+    fn mtls_with_sasl_ssl() {
+        let s = spec(&one(
+            "  brokers: [x:9093]\n  security-protocol: SASL_SSL\n  SASL: {mechanism: SCRAM-SHA-256, username: u, password: p}\n  TLS: {cafile: /ca.pem, clientfile: /c.pem, clientkeyfile: /c.key}\n",
+        ))
+        .unwrap();
+        let t = s.tls.unwrap();
+        assert_eq!(t.client_cert_file.as_deref(), Some("/c.pem"), "audit S3");
+        assert_eq!(t.client_key_file.as_deref(), Some("/c.key"));
+        assert!(spec(&one("  brokers: [x]\n  TLS: {clientfile: /c.pem}\n")).is_err());
+    }
+
+    #[test]
+    fn validate_does_not_resolve_secrets() {
+        let c = cfg(&one(
+            "  brokers: [x]\n  SASL: {mechanism: PLAIN, username: u, password: 'cmd:exit 1'}\n",
+        ));
+        let p = Profile::select(&c, &Overrides::default()).unwrap();
+        p.validate().unwrap();
+        assert!(p.connect_spec().is_err());
+        let bad = cfg(&one("  brokers: [x]\n  SASL: {mechanism: GSSAPI}\n"));
+        let err = Profile::select(&bad, &Overrides::default())
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("GSSAPI"));
     }
 }

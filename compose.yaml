@@ -1,5 +1,7 @@
 # Local development clusters: `docker compose up -d` (Kafka on :9092),
-# `docker compose --profile redpanda up -d` (Redpanda on :19092, Schema Registry on :18081).
+# `docker compose --profile redpanda up -d` (Redpanda on :19092, Schema Registry on :18081),
+# `docker compose --profile sasl up -d` (Kafka with SASL_PLAINTEXT on :9094: PLAIN,
+# SCRAM-SHA-256 and SCRAM-SHA-512, user `kaf` / password `kaf-secret`).
 services:
   kafka:
     image: apache/kafka:4.1.1
@@ -29,3 +31,52 @@ services:
     ports:
       - "19092:19092"
       - "18081:18081"
+
+  # SASL_PLAINTEXT on localhost:9094 with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
+  # PLAIN users come from the JAAS config; SCRAM credentials are created on the
+  # internal listener once the broker is up (KRaft stores them in the metadata log).
+  # Integration tests: KAF_TEST_SASL_BROKERS=localhost:9094 cargo test --workspace
+  kafka-sasl:
+    image: apache/kafka:4.1.1
+    profiles: [sasl]
+    ports:
+      - "9094:9094"
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        (
+          # One mechanism per request: Kafka rejects altering a user twice at once.
+          for m in SCRAM-SHA-256 SCRAM-SHA-512; do
+            until /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:29092 --alter \
+                --entity-type users --entity-name kaf --add-config "$$m=[password=kaf-secret]" \
+                >/dev/null 2>&1; do sleep 1; done
+          done
+          echo "===> SCRAM user kaf created"
+          touch /tmp/scram-ready
+        ) &
+        exec /etc/kafka/docker/run
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/scram-ready"]
+      interval: 2s
+      retries: 60
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: SASL://:9094,BROKER://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL://localhost:9094,BROKER://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,BROKER:PLAINTEXT,SASL:SASL_PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN,SCRAM-SHA-256,SCRAM-SHA-512
+      # listener.name.sasl.<mechanism>.sasl.jaas.config ("___" encodes "-")
+      KAFKA_LISTENER_NAME_SASL_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required user_kaf="kaf-secret";
+      KAFKA_LISTENER_NAME_SASL_SCRAM___SHA___256_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.scram.ScramLoginModule required;
+      KAFKA_LISTENER_NAME_SASL_SCRAM___SHA___512_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.scram.ScramLoginModule required;
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0

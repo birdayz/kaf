@@ -6,10 +6,17 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+aws = ["kaf-client/aws"]
+# keyring: secret references (OS keychain).
+keyring = ["dep:keyring"]
+
 [dependencies]
 crc32fast.workspace = true
 dirs.workspace = true
 kaf-client.workspace = true
+keyring = { workspace = true, optional = true }
 serde.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true

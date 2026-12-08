@@ -63,10 +63,31 @@ pub struct TlsSpec {
 /// SASL mechanism with resolved credentials. Intentionally not `Debug`.
 #[derive(Clone)]
 pub enum SaslSpec {
-    Plain { username: String, password: String },
-    ScramSha256 { username: String, password: String },
-    ScramSha512 { username: String, password: String },
-    OAuthBearerToken { token: String },
+    Plain {
+        username: String,
+        password: String,
+    },
+    ScramSha256 {
+        username: String,
+        password: String,
+    },
+    ScramSha512 {
+        username: String,
+        password: String,
+    },
+    /// OAUTHBEARER with a static token (expires; no refresh possible).
+    OAuthBearerToken {
+        token: String,
+        /// SASL extensions sent with the token (e.g. Confluent's `logicalCluster`).
+        extensions: Vec<(String, String)>,
+    },
+    /// OAUTHBEARER with tokens from an OAuth 2.0 client credentials grant
+    /// (KIP-768). Tokens are fetched per connection and refreshed before they
+    /// expire (audit S4).
+    OAuthBearerOidc(OidcSpec),
+    /// AWS_MSK_IAM: SigV4-signed authentication with AWS credentials, fetched
+    /// per connection so temporary credentials keep working (audit S4).
+    AwsMskIam(AwsIamSpec),
 }
 
 impl SaslSpec {
@@ -75,7 +96,30 @@ impl SaslSpec {
             Self::Plain { .. } => "PLAIN",
             Self::ScramSha256 { .. } => "SCRAM-SHA-256",
             Self::ScramSha512 { .. } => "SCRAM-SHA-512",
-            Self::OAuthBearerToken { .. } => "OAUTHBEARER",
+            Self::OAuthBearerToken { .. } | Self::OAuthBearerOidc(_) => "OAUTHBEARER",
+            Self::AwsMskIam(_) => "AWS_MSK_IAM",
         }
     }
+}
+
+/// OAuth 2.0 client credentials for OAUTHBEARER. Intentionally not `Debug`.
+#[derive(Clone, Default)]
+pub struct OidcSpec {
+    /// Token endpoint; must be `https://`.
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// Requested scopes, sent space-separated.
+    pub scopes: Vec<String>,
+    /// SASL extensions sent to Kafka with every token.
+    pub extensions: Vec<(String, String)>,
+}
+
+/// Where AWS_MSK_IAM gets its credentials and region.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AwsIamSpec {
+    /// Named profile from `~/.aws/config`; default credential chain when `None`.
+    pub profile: Option<String>,
+    /// Region to sign for; from the AWS config chain (`AWS_REGION`, profile) when `None`.
+    pub region: Option<String>,
 }
