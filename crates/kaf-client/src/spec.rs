@@ -41,14 +41,14 @@ impl SecurityProtocol {
     }
 }
 
-impl fmt::Display for SecurityProtocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl SecurityProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
             Self::Plaintext => "PLAINTEXT",
             Self::Ssl => "SSL",
             Self::SaslPlaintext => "SASL_PLAINTEXT",
             Self::SaslSsl => "SASL_SSL",
-        })
+        }
     }
 }
 

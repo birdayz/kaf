@@ -4,16 +4,15 @@
 //! RFC 0001) is an implementation detail: its types never appear in this crate's
 //! public API, so it can be replaced without touching the rest of kaf.
 
+mod cluster;
 mod error;
 mod spec;
+mod topics;
 mod types;
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
-use krafka::admin::{
-    AdminClient, DescribeClusterOptions, DescribeTopicsOptions, ListTopicsOptions,
-};
+use krafka::admin::AdminClient;
 use krafka::auth::{AuthConfig, TlsConfig};
 
 pub use error::{Error, Result};
@@ -21,8 +20,14 @@ pub use spec::{ConnectSpec, SaslSpec, SecurityProtocol, TlsSpec};
 pub use types::{BrokerInfo, ClusterInfo, TopicSummary};
 
 /// A connection to one Kafka cluster. Cheap to share by reference.
+///
+/// Operations are grouped by area in submodules (`cluster`, `topics`, ...),
+/// each adding an `impl Client` block.
 pub struct Client {
-    admin: AdminClient,
+    #[allow(dead_code, reason = "used by produce/consume")]
+    pub(crate) kafka: krafka::Kafka,
+    pub(crate) admin: AdminClient,
+    pub(crate) spec: ConnectSpec,
 }
 
 impl Client {
@@ -38,85 +43,16 @@ impl Client {
             .await
             .map_err(Error::from_krafka)?;
         let admin = kafka.admin().default_api_timeout(spec.timeout);
-        Ok(Self { admin })
-    }
-
-    /// Cluster ID, controller and brokers, ordered by broker ID.
-    pub async fn describe_cluster(&self) -> Result<ClusterInfo> {
-        let c = self
-            .admin
-            .describe_cluster(DescribeClusterOptions::default())
-            .await
-            .map_err(Error::from_krafka)?;
-        let mut brokers: Vec<BrokerInfo> = c
-            .brokers
-            .into_iter()
-            .map(|b| BrokerInfo {
-                id: b.id,
-                host: b.host,
-                port: b.port,
-                rack: b.rack,
-                is_controller: b.id == c.controller_id,
-                is_fenced: b.is_fenced,
-            })
-            .collect();
-        brokers.sort_by_key(|b| b.id);
-        Ok(ClusterInfo {
-            cluster_id: c.cluster_id,
-            controller_id: c.controller_id,
-            brokers,
+        Ok(Self {
+            kafka,
+            admin,
+            spec: spec.clone(),
         })
     }
 
-    /// Topics with partition and replica counts, ordered by name. Uses metadata
-    /// only, so it needs no DescribeConfigs permission (kaf 0.2 audit T5).
-    pub async fn list_topics(&self, include_internal: bool) -> Result<Vec<TopicSummary>> {
-        let names = self
-            .admin
-            .list_topics(ListTopicsOptions::default().include_internal(include_internal))
-            .await
-            .map_err(Error::from_krafka)?;
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let described = self
-            .admin
-            .describe_topics(
-                names.iter().map(String::as_str),
-                DescribeTopicsOptions::default(),
-            )
-            .await
-            .map_err(Error::from_krafka)?;
-        let mut topics = Vec::with_capacity(described.len());
-        for (name, result) in described {
-            // A topic deleted between list and describe is simply skipped.
-            let Ok(t) = result else { continue };
-            let replica_counts: BTreeSet<usize> =
-                t.partitions.iter().map(|p| p.replicas.len()).collect();
-            topics.push(TopicSummary {
-                name,
-                partitions: t.partitions.len() as i32,
-                replication_factor: replica_counts.last().copied().unwrap_or(0) as i32,
-                uneven_replication: replica_counts.len() > 1,
-                is_internal: t.is_internal,
-            });
-        }
-        topics.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(topics)
-    }
-
-    /// Number of partitions of `topic`.
-    pub async fn partition_count(&self, topic: &str) -> Result<i32> {
-        let mut described = self
-            .admin
-            .describe_topics([topic], DescribeTopicsOptions::default())
-            .await
-            .map_err(Error::from_krafka)?;
-        match described.remove(topic) {
-            Some(Ok(t)) => Ok(t.partitions.len() as i32),
-            Some(Err(e)) => Err(Error::from_krafka(e)),
-            None => Err(Error::TopicNotFound(topic.to_string())),
-        }
+    /// The parameters this client was created with.
+    pub fn spec(&self) -> &ConnectSpec {
+        &self.spec
     }
 }
 
