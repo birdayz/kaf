@@ -642,8 +642,9 @@ pub async fn create_topic(
         replication_factor: args.replication_factor.unwrap_or(-1),
         configs: args.configs.clone().into_iter().collect(),
     };
+    // Waits until metadata lists the topic, so a following produce works.
     client
-        .create_topic(&spec, args.dry_run)
+        .create_topic_and_wait(&spec, args.dry_run)
         .await
         .map_err(|e| ToolError::from_client(e, &c.name))?;
     let (mut partitions, mut rf) = (args.partitions, args.replication_factor.map(i32::from));
@@ -759,16 +760,13 @@ pub async fn alter_topic_config(
             .find(|t| t.name == name)
             .and_then(|t| t.value.clone())
     };
-    let before = client.topic_configs(&args.topic).await.map_err(err)?;
-    client
-        .alter_topic_configs(&args.topic, &changes, args.dry_run)
+    // Reads before, alters, and waits until the change is visible.
+    let altered = client
+        .alter_topic_configs_and_wait(&args.topic, &changes, args.dry_run)
         .await
         .map_err(err)?;
-    let after = if args.dry_run {
-        None
-    } else {
-        settled(&client, &args.topic, &changes).await
-    };
+    let before = altered.before.unwrap_or_default();
+    let after = altered.after;
     let diffs = changes
         .iter()
         .map(|ch| {
@@ -799,40 +797,6 @@ pub async fn alter_topic_config(
         dry_run: args.dry_run,
         applied: !args.dry_run,
     })
-}
-
-/// The topic's configs once `changes` are visible. Brokers apply config
-/// changes asynchronously (KRaft metadata log), so poll briefly (like the CLI);
-/// `None` when they cannot be read.
-async fn settled(
-    client: &kaf_core::client::Client,
-    topic: &str,
-    changes: &[ConfigChange],
-) -> Option<Vec<kaf_core::client::TopicConfig>> {
-    use kaf_core::client::ConfigSource;
-    let visible = |configs: &[kaf_core::client::TopicConfig]| {
-        changes.iter().all(|c| {
-            let e = configs.iter().find(|e| e.name == c.name());
-            match c {
-                ConfigChange::Set { value, .. } => e.is_some_and(|e| {
-                    e.source == ConfigSource::Topic
-                        && (e.is_sensitive || e.value.as_ref() == Some(value))
-                }),
-                ConfigChange::Delete { .. } => e.is_none_or(|e| e.source != ConfigSource::Topic),
-            }
-        })
-    };
-    let mut last = None;
-    for _ in 0..20 {
-        last = client.topic_configs(topic).await.ok();
-        match &last {
-            Some(c) if !visible(c) => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            _ => break,
-        }
-    }
-    last
 }
 
 // ------------------------------------------------------------- delete_topic

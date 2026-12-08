@@ -344,18 +344,8 @@ async fn mutations_against_a_real_broker() {
         },
     }));
     mutated(&mut rx, "set config").await.expect("set config");
-    // Kafka applies config changes asynchronously: wait until visible.
-    let mut cfg = client.topic_configs(&topic).await.expect("configs");
-    for _ in 0..50 {
-        if cfg
-            .iter()
-            .any(|c| c.name == "max.message.bytes" && c.value.as_deref() == Some("2000000"))
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        cfg = client.topic_configs(&topic).await.expect("configs");
-    }
+    // The mutation already waited for the change to be visible.
+    let cfg = client.topic_configs(&topic).await.expect("configs");
     let get = |n: &str| {
         cfg.iter()
             .find(|c| c.name == n)

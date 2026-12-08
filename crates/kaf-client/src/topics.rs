@@ -198,6 +198,41 @@ impl ConfigChange {
     }
 }
 
+/// How long to wait for a config change to show in DescribeConfigs.
+const CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long to wait for a created topic to show up in metadata with leaders.
+const TOPIC_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The result of [`Client::alter_topic_configs_and_wait`]: the topic's configs
+/// before the change and from the settled state after it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ConfigAlteration {
+    /// `None` when the configs cannot be read (e.g. no DescribeConfigs ACL).
+    pub before: Option<Vec<TopicConfig>>,
+    /// The configs once every change was visible, or the last read when it
+    /// timed out; `None` for a dry run or when they cannot be read.
+    pub after: Option<Vec<TopicConfig>>,
+    /// Every change was visible in `after` (always true for a dry run).
+    pub settled: bool,
+}
+
+/// Whether every change in `changes` is reflected in `configs`: a SET shows the
+/// value as a topic override (sensitive values are never returned, so only the
+/// override is checked), a DELETE leaves no topic override.
+pub fn changes_visible(configs: &[TopicConfig], changes: &[ConfigChange]) -> bool {
+    changes.iter().all(|c| {
+        let e = configs.iter().find(|e| e.name == c.name());
+        match c {
+            ConfigChange::Set { value, .. } => e.is_some_and(|e| {
+                e.source == ConfigSource::Topic
+                    && (e.is_sensitive || e.value.as_ref() == Some(value))
+            }),
+            ConfigChange::Delete { .. } => e.is_none_or(|e| e.source != ConfigSource::Topic),
+        }
+    })
+}
+
 /// Low and high watermark of one partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Watermarks {
@@ -684,6 +719,106 @@ impl Client {
             .collect())
     }
 
+    /// Applies config changes and waits until they are visible.
+    ///
+    /// Brokers apply config changes asynchronously (KRaft metadata log), so a
+    /// describe right after the alter can still show the old value. This reads
+    /// the configs first (so "topic not found" is clear and the old values are
+    /// known), alters, then polls for up to 2 s until every change shows. With
+    /// `validate_only` nothing is changed and nothing is awaited. Without
+    /// DescribeConfigs permission the change still goes ahead and the result
+    /// has no `before`/`after`.
+    pub async fn alter_topic_configs_and_wait(
+        &self,
+        topic: &str,
+        changes: &[ConfigChange],
+        validate_only: bool,
+    ) -> Result<ConfigAlteration> {
+        let before = self.readable_configs(topic).await?;
+        self.alter_topic_configs(topic, changes, validate_only)
+            .await?;
+        if validate_only {
+            return Ok(ConfigAlteration {
+                before,
+                after: None,
+                settled: true,
+            });
+        }
+        let deadline = tokio::time::Instant::now() + CONFIG_SETTLE;
+        let mut after = self.readable_configs(topic).await?;
+        loop {
+            match &after {
+                // Unreadable: nothing to wait for.
+                None => {
+                    return Ok(ConfigAlteration {
+                        before,
+                        after,
+                        settled: false,
+                    });
+                }
+                Some(c) if changes_visible(c, changes) => {
+                    return Ok(ConfigAlteration {
+                        before,
+                        after,
+                        settled: true,
+                    });
+                }
+                Some(_) if tokio::time::Instant::now() >= deadline => {
+                    return Ok(ConfigAlteration {
+                        before,
+                        after,
+                        settled: false,
+                    });
+                }
+                Some(_) => {
+                    tokio::time::sleep(SETTLE_POLL).await;
+                    after = self.readable_configs(topic).await?;
+                }
+            }
+        }
+    }
+
+    /// The topic's configs, or `None` when they cannot be read for a reason
+    /// other than the topic not existing.
+    async fn readable_configs(&self, topic: &str) -> Result<Option<Vec<TopicConfig>>> {
+        match self.topic_configs(topic).await {
+            Ok(c) => Ok(Some(c)),
+            Err(e @ Error::TopicNotFound(_)) => Err(e),
+            Err(Error::Broker { code: 3, .. }) => Err(Error::TopicNotFound(topic.to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Creates a topic and waits (up to 5 s) until metadata lists it with a
+    /// leader for every partition, so `create && produce` in a script cannot
+    /// race the controller. Returns whether it became visible in time; the
+    /// topic exists either way. With `validate_only` nothing is created or
+    /// awaited.
+    pub async fn create_topic_and_wait(
+        &self,
+        spec: &NewTopicSpec,
+        validate_only: bool,
+    ) -> Result<bool> {
+        self.create_topic(spec, validate_only).await?;
+        if validate_only {
+            return Ok(true);
+        }
+        let deadline = tokio::time::Instant::now() + TOPIC_SETTLE;
+        loop {
+            // Not found yet, or leaders not elected yet: keep polling.
+            if let Ok(parts) = self.describe_partitions(&spec.name).await
+                && !parts.is_empty()
+                && parts.iter().all(|p| p.leader.is_some())
+            {
+                return Ok(true);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+    }
+
     /// Creates one topic. With `validate_only` the broker checks the request
     /// without creating anything.
     pub async fn create_topic(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
@@ -969,6 +1104,54 @@ fn base64url(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changes_visible_matches_sets_and_deletes() {
+        use super::*;
+        let cfg = |name: &str, value: &str, source| TopicConfig {
+            name: name.into(),
+            value: Some(value.into()),
+            source,
+            is_default: source == ConfigSource::Default,
+            is_sensitive: false,
+            read_only: false,
+        };
+        let set = |n: &str, v: &str| ConfigChange::Set {
+            name: n.into(),
+            value: v.into(),
+        };
+        let del = |n: &str| ConfigChange::Delete { name: n.into() };
+        let configs = vec![
+            cfg("retention.ms", "1000", ConfigSource::Topic),
+            cfg("segment.bytes", "1073741824", ConfigSource::Default),
+        ];
+        assert!(changes_visible(&configs, &[set("retention.ms", "1000")]));
+        assert!(
+            !changes_visible(&configs, &[set("retention.ms", "2000")]),
+            "old value"
+        );
+        assert!(
+            !changes_visible(&configs, &[set("segment.bytes", "1073741824")]),
+            "default is not an override"
+        );
+        assert!(
+            changes_visible(&configs, &[del("segment.bytes")]),
+            "no override to remove"
+        );
+        assert!(
+            !changes_visible(&configs, &[del("retention.ms")]),
+            "override still there"
+        );
+        assert!(!changes_visible(&configs, &[set("missing", "1")]));
+        assert!(changes_visible(&configs, &[]));
+        let mut sensitive = cfg("ssl.key", "", ConfigSource::Topic);
+        sensitive.value = None;
+        sensitive.is_sensitive = true;
+        assert!(
+            changes_visible(&[sensitive], &[set("ssl.key", "secret")]),
+            "sensitive values are never returned"
+        );
+    }
+
     use super::*;
 
     #[test]
