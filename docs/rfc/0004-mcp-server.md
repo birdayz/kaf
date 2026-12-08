@@ -126,9 +126,21 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   as cluster `local`.
 - **Filters** are globs (`*`, `?`, whole name, kaf-core's matcher) or, without
   wildcards, case-insensitive substrings; no regex (no regex engine in the binary).
-- **Positions and times** (`consume.start`, `reset_group_offsets.to`,
-  `delete_records.before`) use kaf-core's time parser: RFC 3339 or a time ago
-  (`-1h`); `+N`/`-N` without unit is a shift (reset) or "last N offsets" (consume).
+- **Positions and times** reuse the CLI grammars: `reset_group_offsets.to` is
+  `kaf group commit --offset` (kaf-client `OffsetTarget`), `delete_records.before`
+  is `kaf topic truncate --before`, `consume.start` is `kaf consume --offset`
+  except that `-N` means the last N offsets of each partition (`--tail`) instead of
+  kaf 0.2's `-1`/`-2` aliases. `consume.grep` is a regular expression (as
+  `--grep`); `consume.key` reads only the key's partition per the cluster's
+  partitioner, like `kaf consume --key`.
+- **consume** stops at 80% of its 10 s deadline and returns what it has with
+  `truncated: true` and positions, rather than failing with a timeout. Values
+  over `max_value_bytes` are returned as the text of their first bytes (never
+  as broken JSON) with `value_truncated`; `get_record` returns the full value
+  and says why an offset has no record (deleted, compacted, not written yet).
+- **produce** uses the cluster's partitioner (RFC 0006), `acks=all`, idempotent;
+  a dry run reports the partition of keyed records. `schema` (Schema Registry
+  encoding) is rejected as not available until RFC 0005 lands.
 - **Pagination** cursors are the last name of the previous page, so pages stay
   correct while topics are created or deleted.
 - **Dry runs.** `create_topic`/`alter_topic_config` dry runs are broker-side
@@ -139,7 +151,9 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   `openWorldHint` is false everywhere.
 - **Audit log** lines: time, tool, cluster, effective `dry_run`, arguments with
   record keys/values replaced by their size, ok, summary or error; mode 0600.
-- **`describe_topic.groups`** is `null` until group lag lands (use `topic_lag`).
+- **`describe_topic.groups`** comes from `topic_lag`; it is `null` with a warning
+  when group offsets can't be read (e.g. ACLs). Lag is measured against the last
+  stable offset (audit G6).
 - **`kaf mcp tools`** lists the tools an agent would see for the given flags
   (`-o` formats per RFC 0009).
 - **`kaf mcp install`**: `--print` writes the snippet to stdout; otherwise the

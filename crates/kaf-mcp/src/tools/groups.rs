@@ -400,7 +400,7 @@ impl Output for ResetGroupOffsetsOutput {
     }
 }
 
-/// \`(topic, partition)\` pairs: the given partitions of each topic, or all.
+/// `(topic, partition)` pairs: the given partitions of each topic, or all.
 async fn partitions_of(
     client: &Client,
     topics: &[String],
@@ -469,7 +469,7 @@ pub async fn reset_group_offsets(
     })
 }
 
-/// Parses \`to\` with kaf-client's offset target grammar (same as \`kaf group commit\`).
+/// Parses `to` with kaf-client's offset target grammar (same as `kaf group commit`).
 pub(crate) fn parse_target(s: &str) -> Result<OffsetTarget, ToolError> {
     s.parse::<OffsetTarget>().map_err(|e| {
         ToolError::invalid(e.to_string()).hint(

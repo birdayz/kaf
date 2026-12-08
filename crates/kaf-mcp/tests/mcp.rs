@@ -275,9 +275,9 @@ async fn errors_are_tool_errors_with_hints() {
     assert!(text(&r).contains("hint:"), "{}", text(&r));
 
     // Operations whose kaf-client support has not landed yet.
-    let r = call(&c, "describe_group", json!({"group": "x"})).await;
+    let r = call(&c, "list_schemas", json!({})).await;
     assert_eq!(r.is_error, Some(true));
-    assert!(text(&r).contains("not available"), "{}", text(&r));
+    assert!(text(&r).contains("Schema Registry"), "{}", text(&r));
 
     // Deletions validate arguments first.
     let r = call(
@@ -286,7 +286,7 @@ async fn errors_are_tool_errors_with_hints() {
         json!({"group": "g", "topics": ["t"], "to": "soon"}),
     )
     .await;
-    assert!(text(&r).contains("invalid target"), "{}", text(&r));
+    assert!(text(&r).contains("invalid offset"), "{}", text(&r));
 
     // Unreachable cluster: a connection error with a hint, within the deadline.
     let r = call(&c, "list_topics", json!({})).await;
@@ -499,6 +499,153 @@ async fn topic_tools_against_broker() {
     let r = call(&c, "describe_topic", json!({"topic": "mcp-does-not-exist"})).await;
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("list_topics"), "{}", text(&r));
+
+    // Records: produce (keyed, keyless, tombstone, binary), then read back.
+    let s = ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "dry_run": true,
+        "records": [{"key": "k1", "value": "x"}]}),
+    )
+    .await);
+    let k1 = kaf_core::partition::Partitioner::Java.partition(b"k1", 3);
+    let other = (k1 + 1) % 3;
+    assert_eq!(s["results"][0]["partition"], k1);
+    assert!(s["results"][0]["offset"].is_null());
+    let s = ok(&call(&c, "produce", json!({"topic": topic, "records": [
+        {"key": "k1", "value": "{\"amount\": 12.5}", "headers": [{"key": "trace", "value": "abc"}]},
+        {"key": "k1", "value": "hello"},
+        {"key": "k1", "value": null},
+        {"key": "YjE=", "value": "/wA=", "encoding": "base64", "partition": other},
+        // The topic is compacted by now: keys are required.
+        {"key": "big", "value": "x".repeat(10_000)}
+    ]})).await);
+    let results = s["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0]["partition"], k1);
+    assert_eq!(results[3]["partition"], other);
+    assert!(results.iter().all(|r| r["offset"].is_i64()), "{s}");
+    let r = call(
+        &c,
+        "produce",
+        json!({"topic": topic, "records": [{"value": "v", "partition": 9}]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+
+    let s = ok(&call(&c, "consume", json!({"topic": topic, "key": "k1"})).await);
+    let recs = s["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 3, "{s}");
+    assert_eq!(recs[0]["value"]["amount"], 12.5);
+    assert_eq!(recs[0]["value_encoding"], "json");
+    assert_eq!(recs[0]["headers"][0]["value"], "abc");
+    assert_eq!(recs[1]["value"], "hello");
+    assert!(recs[2]["value"].is_null(), "tombstone");
+    assert_eq!(s["truncated"], false);
+    assert_eq!(
+        s["positions"].as_array().unwrap().len(),
+        1,
+        "key routes to one partition"
+    );
+
+    let s = ok(&call(
+        &c,
+        "consume",
+        json!({"topic": topic, "partitions": [other]}),
+    )
+    .await);
+    assert_eq!(s["records"][0]["key"], "b1");
+    assert_eq!(s["records"][0]["value"], "/wA=");
+    assert_eq!(s["records"][0]["value_encoding"], "base64");
+
+    let s = ok(&call(
+        &c,
+        "consume",
+        json!({"topic": topic, "limit": 1, "max_value_bytes": 16, "grep": "^x+$"}),
+    )
+    .await);
+    let big = &s["records"][0];
+    assert_eq!(big["value_truncated"], true);
+    assert_eq!(big["value_bytes"], 10_000);
+    assert_eq!(big["value"].as_str().unwrap().len(), 16);
+
+    let s = ok(&call(&c, "consume", json!({"topic": topic, "limit": 2})).await);
+    assert_eq!(s["records"].as_array().unwrap().len(), 2);
+    assert_eq!(s["truncated"], true);
+
+    let full = ok(&call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": big["partition"], "offset": big["offset"]}),
+    )
+    .await);
+    assert_eq!(full["record"]["value"].as_str().unwrap().len(), 10_000);
+    let r = call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": other, "offset": 99}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("not written yet"), "{}", text(&r));
+
+    // Groups: an admin commit creates the group without joining it.
+    let group = format!("mcp-it-group-{}", std::process::id());
+    let s = ok(&call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": group, "topics": [topic], "to": "earliest"}),
+    )
+    .await);
+    assert_eq!(s["dry_run"], true);
+    assert_eq!(s["partitions"].as_array().unwrap().len(), 3);
+    let s = ok(&call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": group, "topics": [topic], "to": "earliest", "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["applied"], true);
+    let s = ok(&call(&c, "describe_group", json!({"group": group})).await);
+    assert_eq!(s["total_lag"], 5, "{s}");
+    assert_eq!(s["offsets"].as_array().unwrap().len(), 3);
+    let s = ok(&call(&c, "topic_lag", json!({"topic": topic})).await);
+    assert_eq!(s["groups"][0]["group"], group.as_str());
+    assert_eq!(s["groups"][0]["lag"], 5);
+    let s = ok(&call(
+        &c,
+        "list_groups",
+        json!({"filter": group, "with_lag": true}),
+    )
+    .await);
+    assert_eq!(s["groups"][0]["lag"], 5, "{s}");
+    let d = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    assert_eq!(d["groups"][0]["group"], group.as_str());
+    let s = ok(&call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": group, "topics": [topic], "to": "+1", "partitions": [2], "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["partitions"][0]["new"], 1);
+    let s = ok(&call(
+        &c,
+        "delete_group_offsets",
+        json!({"group": group, "topic": topic, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    let s = ok(&call(&c, "delete_group", json!({"group": group})).await);
+    assert_eq!(s["deleted"], false);
+    let s = ok(&call(
+        &c,
+        "delete_group",
+        json!({"group": group, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    let r = call(&c, "describe_group", json!({"group": group})).await;
+    assert_eq!(r.is_error, Some(true));
 
     // Deletion defaults to a dry run.
     let s = ok(&call(&c, "delete_topic", json!({"topic": topic})).await);

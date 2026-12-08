@@ -8,13 +8,10 @@
 // Arguments and outputs of tools whose kaf-client operation is still pending
 // are declared (schemas, tests) but not read yet.
 mod cluster;
-#[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod groups;
-#[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod records;
 #[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod schemas;
-#[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod topics;
 
 use std::future::Future;

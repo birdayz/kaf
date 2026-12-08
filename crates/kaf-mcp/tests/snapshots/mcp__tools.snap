@@ -460,10 +460,25 @@ expression: tools
             },
             "state": {
               "description": "Stable, Empty, PreparingRebalance, CompletingRebalance, Dead, ...",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "members": {
+              "description": "Members with partitions of the topic assigned.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "committed_partitions": {
+              "description": "Partitions with a committed offset.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
             },
             "lag": {
-              "description": "Sum over partitions; uncommitted partitions count from the log start.",
+              "description": "Sum over partitions against the last stable offset; uncommitted\npartitions count from the log start.",
               "type": "integer",
               "format": "int64"
             }
@@ -471,6 +486,8 @@ expression: tools
           "required": [
             "group",
             "state",
+            "members",
+            "committed_partitions",
             "lag"
           ]
         }
@@ -523,7 +540,7 @@ expression: tools
           }
         },
         "groups": {
-          "description": "Consumer groups with lag; null until this build can compute it (use topic_lag).",
+          "description": "Consumer groups with offsets on the topic and their lag; null when\nthey could not be read (see warnings).",
           "type": [
             "array",
             "null"
@@ -675,7 +692,8 @@ expression: tools
       "required": [
         "cluster",
         "topic",
-        "groups"
+        "groups",
+        "warnings"
       ],
       "$defs": {
         "GroupLag": {
@@ -686,10 +704,25 @@ expression: tools
             },
             "state": {
               "description": "Stable, Empty, PreparingRebalance, CompletingRebalance, Dead, ...",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "members": {
+              "description": "Members with partitions of the topic assigned.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "committed_partitions": {
+              "description": "Partitions with a committed offset.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
             },
             "lag": {
-              "description": "Sum over partitions; uncommitted partitions count from the log start.",
+              "description": "Sum over partitions against the last stable offset; uncommitted\npartitions count from the log start.",
               "type": "integer",
               "format": "int64"
             }
@@ -697,6 +730,8 @@ expression: tools
           "required": [
             "group",
             "state",
+            "members",
+            "committed_partitions",
             "lag"
           ]
         }
@@ -713,6 +748,13 @@ expression: tools
           "type": "array",
           "items": {
             "$ref": "#/$defs/GroupLag"
+          }
+        },
+        "warnings": {
+          "description": "Brokers or groups that could not be queried; their groups are missing.",
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       }
@@ -773,7 +815,8 @@ expression: tools
         "groups",
         "total",
         "truncated",
-        "next_cursor"
+        "next_cursor",
+        "warnings"
       ],
       "$defs": {
         "GroupEntry": {
@@ -784,18 +827,30 @@ expression: tools
             },
             "state": {
               "description": "Stable, Empty, PreparingRebalance, CompletingRebalance, Dead, ...",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "group_type": {
+              "description": "classic, consumer (KIP-848), share, streams, ...",
               "type": "string"
             },
             "protocol_type": {
-              "description": "consumer, connect, streams, share, ... (empty if unknown)",
+              "description": "Classic protocol type: consumer, connect, ... (may be empty).",
               "type": "string"
             },
             "members": {
-              "type": "integer",
-              "format": "int32"
+              "description": "Null when the group could not be described.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0
             },
             "lag": {
-              "description": "Total lag, when with_lag is set.",
+              "description": "Total lag (last stable offset based), when with_lag is set.",
               "type": [
                 "integer",
                 "null"
@@ -806,6 +861,7 @@ expression: tools
           "required": [
             "name",
             "state",
+            "group_type",
             "protocol_type",
             "members",
             "lag"
@@ -836,6 +892,13 @@ expression: tools
             "string",
             "null"
           ]
+        },
+        "warnings": {
+          "description": "Brokers or groups that could not be queried; their data is missing.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -879,9 +942,9 @@ expression: tools
         "cluster",
         "group",
         "state",
+        "group_type",
         "protocol_type",
-        "protocol",
-        "coordinator",
+        "assignor",
         "members",
         "offsets",
         "total_lag"
@@ -893,6 +956,12 @@ expression: tools
             "member_id": {
               "type": "string"
             },
+            "instance_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "client_id": {
               "type": "string"
             },
@@ -900,7 +969,11 @@ expression: tools
               "type": "string"
             },
             "assignments": {
-              "type": "array",
+              "description": "Null when the group's protocol can't be decoded (e.g. Kafka Connect).",
+              "type": [
+                "array",
+                "null"
+              ],
               "items": {
                 "$ref": "#/$defs/Assignment"
               }
@@ -908,6 +981,7 @@ expression: tools
           },
           "required": [
             "member_id",
+            "instance_id",
             "client_id",
             "host",
             "assignments"
@@ -951,20 +1025,43 @@ expression: tools
               "format": "int64"
             },
             "log_start": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64"
             },
-            "log_end": {
-              "type": "integer",
+            "high_watermark": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "last_stable": {
+              "description": "Last stable offset (below the high watermark while a transaction is open).",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64"
             },
             "lag": {
-              "description": "log_end - committed; for uncommitted partitions log_end - log_start.",
-              "type": "integer",
+              "description": "End offset minus committed; without a commit, end minus log start.",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64"
             },
             "member_id": {
               "description": "Member currently assigned this partition, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
               "type": [
                 "string",
                 "null"
@@ -976,9 +1073,11 @@ expression: tools
             "partition",
             "committed",
             "log_start",
-            "log_end",
+            "high_watermark",
+            "last_stable",
             "lag",
-            "member_id"
+            "member_id",
+            "error"
           ]
         }
       },
@@ -993,19 +1092,23 @@ expression: tools
         "state": {
           "type": "string"
         },
+        "group_type": {
+          "description": "classic or consumer (KIP-848).",
+          "type": "string"
+        },
         "protocol_type": {
-          "type": "string"
-        },
-        "protocol": {
-          "description": "Assignment strategy, e.g. range, cooperative-sticky.",
-          "type": "string"
-        },
-        "coordinator": {
+          "description": "Classic groups: consumer, connect, ...",
           "type": [
-            "integer",
+            "string",
             "null"
-          ],
-          "format": "int32"
+          ]
+        },
+        "assignor": {
+          "description": "Partition assignment strategy, e.g. range, cooperative-sticky, uniform.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "members": {
           "type": "array",
@@ -1014,12 +1117,14 @@ expression: tools
           }
         },
         "offsets": {
+          "description": "Per partition, ordered by topic and partition.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/PartitionOffset"
           }
         },
         "total_lag": {
+          "description": "Sum of partition lags, against the last stable offset.",
           "type": "integer",
           "format": "int64"
         }
@@ -1076,7 +1181,7 @@ expression: tools
           "type": "string"
         },
         "start": {
-          "description": "Where to start: \"earliest\" (default), \"latest\", an offset (\"1500\", needs\npartitions), \"-N\" for the last N offsets of each partition, an RFC 3339\ntimestamp, or a time ago (\"-1h\", \"-30m\"). To continue, pass next_offset\nfrom positions as an offset.",
+          "description": "Where to start: \"earliest\" (default), \"latest\", an offset (\"1500\"), \"-N\"\nfor the last N offsets of each partition, an RFC 3339 timestamp, or a\ntime ago (\"-1h\", \"-30m\"). To continue, pass next_offset from positions\nwith that partition.",
           "type": [
             "string",
             "null"
@@ -1084,7 +1189,7 @@ expression: tools
           "default": null
         },
         "partitions": {
-          "description": "Only these partitions (default: all).",
+          "description": "Only these partitions (default: all; with key, only the key's partition).",
           "type": [
             "array",
             "null"
@@ -1107,7 +1212,7 @@ expression: tools
           "default": null
         },
         "key": {
-          "description": "Only records with exactly this key (reads only the key's partition).",
+          "description": "Only records with exactly this key. Reads only the partition the\ncluster's partitioner maps the key to, unless partitions is given.",
           "type": [
             "string",
             "null"
@@ -1115,7 +1220,7 @@ expression: tools
           "default": null
         },
         "grep": {
-          "description": "Only records whose value contains this text.",
+          "description": "Only records whose value (raw or decoded) matches this regular expression.",
           "type": [
             "string",
             "null"
@@ -1130,7 +1235,7 @@ expression: tools
           }
         },
         "decode": {
-          "description": "Decode values with the Schema Registry and as JSON where possible\n(default true). False returns raw UTF-8 or base64.",
+          "description": "Decode keys and values as JSON (and with the Schema Registry, when\nconfigured) where possible (default true). False returns raw UTF-8 or base64.",
           "type": [
             "boolean",
             "null"
@@ -1179,13 +1284,29 @@ expression: tools
               "description": "Null for a null key. Embedded JSON, a UTF-8 string or base64, see key_encoding."
             },
             "key_encoding": {
-              "$ref": "#/$defs/Encoding"
+              "description": "Null when the key is null.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Encoding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "value": {
               "description": "Null for a tombstone. Embedded JSON, a UTF-8 string or base64, see value_encoding."
             },
             "value_encoding": {
-              "$ref": "#/$defs/Encoding"
+              "description": "Null when the value is null.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Encoding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "value_bytes": {
               "description": "Size of the value in bytes before truncation.",
@@ -1229,7 +1350,15 @@ expression: tools
               ]
             },
             "encoding": {
-              "$ref": "#/$defs/Encoding"
+              "description": "Null when the value is null.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Encoding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -1258,15 +1387,19 @@ expression: tools
               "type": "integer",
               "format": "int64"
             },
-            "high_watermark": {
-              "type": "integer",
+            "end_offset": {
+              "description": "End of the log when reading started.",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64"
             }
           },
           "required": [
             "partition",
             "next_offset",
-            "high_watermark"
+            "end_offset"
           ]
         }
       },
@@ -1285,14 +1418,14 @@ expression: tools
           }
         },
         "positions": {
-          "description": "Per partition: where to continue and where the log ended when reading.",
+          "description": "Per partition read: where to continue and where the log ended at start.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Position"
           }
         },
         "truncated": {
-          "description": "True when the limit stopped reading before the end of the log.",
+          "description": "True when the limit or the time budget stopped reading before the end.",
           "type": "boolean"
         }
       }
@@ -1319,7 +1452,7 @@ expression: tools
       "type": "object",
       "properties": {
         "decode": {
-          "description": "Decode with the Schema Registry / as JSON where possible (default true).",
+          "description": "Decode as JSON / with the Schema Registry where possible (default true).",
           "type": [
             "boolean",
             "null"
@@ -1378,13 +1511,29 @@ expression: tools
               "description": "Null for a null key. Embedded JSON, a UTF-8 string or base64, see key_encoding."
             },
             "key_encoding": {
-              "$ref": "#/$defs/Encoding"
+              "description": "Null when the key is null.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Encoding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "value": {
               "description": "Null for a tombstone. Embedded JSON, a UTF-8 string or base64, see value_encoding."
             },
             "value_encoding": {
-              "$ref": "#/$defs/Encoding"
+              "description": "Null when the value is null.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Encoding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "value_bytes": {
               "description": "Size of the value in bytes before truncation.",
@@ -1428,7 +1577,15 @@ expression: tools
               ]
             },
             "encoding": {
-              "$ref": "#/$defs/Encoding"
+              "description": "Null when the value is null.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Encoding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -1798,7 +1955,7 @@ expression: tools
               "type": "string"
             },
             "encoding": {
-              "description": "How key and value are encoded in this request (default utf8).",
+              "description": "How key, value and header values are written in this request:\nutf8 (default) or base64.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/Encoding"
@@ -1898,11 +2055,15 @@ expression: tools
           "type": "object",
           "properties": {
             "partition": {
-              "type": "integer",
+              "description": "Null in dry runs for keyless records (the producer picks the partition).",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int32"
             },
             "offset": {
-              "description": "Null for dry runs.",
+              "description": "Null for dry runs, or when the broker reports none.",
               "type": [
                 "integer",
                 "null"
@@ -1925,6 +2086,7 @@ expression: tools
           "type": "string"
         },
         "results": {
+          "description": "One per record, in order.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Produced"
@@ -2209,6 +2371,7 @@ expression: tools
       "required": [
         "cluster",
         "group",
+        "state",
         "dry_run",
         "applied",
         "partitions"
@@ -2240,9 +2403,20 @@ expression: tools
               "type": "integer",
               "format": "int64"
             },
-            "log_end": {
+            "end": {
               "type": "integer",
               "format": "int64"
+            },
+            "clamped": {
+              "description": "The target was outside the log and was moved to the nearest end.",
+              "type": "boolean"
+            },
+            "error": {
+              "description": "Set when applying failed for this partition.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -2251,7 +2425,9 @@ expression: tools
             "current",
             "new",
             "log_start",
-            "log_end"
+            "end",
+            "clamped",
+            "error"
           ]
         }
       },
@@ -2262,6 +2438,13 @@ expression: tools
         },
         "group": {
           "type": "string"
+        },
+        "state": {
+          "description": "Null when the group does not exist yet (applying creates it).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dry_run": {
           "type": "boolean"
@@ -2501,7 +2684,8 @@ expression: tools
         },
         "members": {
           "type": "integer",
-          "format": "int32"
+          "format": "uint",
+          "minimum": 0
         },
         "topics": {
           "description": "Topics the group has committed offsets for.",
@@ -2574,6 +2758,42 @@ expression: tools
       }
     },
     "outputSchema": {
+      "required": [
+        "cluster",
+        "group",
+        "topic",
+        "partitions",
+        "dry_run",
+        "deleted"
+      ],
+      "$defs": {
+        "DeletedOffset": {
+          "type": "object",
+          "properties": {
+            "partition": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "committed": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "error": {
+              "description": "Set when deleting failed for this partition.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "partition",
+            "committed",
+            "error"
+          ]
+        }
+      },
+      "type": "object",
       "properties": {
         "cluster": {
           "type": "string"
@@ -2585,10 +2805,10 @@ expression: tools
           "type": "string"
         },
         "partitions": {
+          "description": "Partitions with a committed offset (the ones affected).",
           "type": "array",
           "items": {
-            "type": "integer",
-            "format": "int32"
+            "$ref": "#/$defs/DeletedOffset"
           }
         },
         "dry_run": {
@@ -2597,16 +2817,7 @@ expression: tools
         "deleted": {
           "type": "boolean"
         }
-      },
-      "required": [
-        "cluster",
-        "group",
-        "topic",
-        "partitions",
-        "dry_run",
-        "deleted"
-      ],
-      "type": "object"
+      }
     },
     "annotations": {
       "title": "Delete consumer group offsets",
