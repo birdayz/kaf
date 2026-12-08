@@ -260,10 +260,27 @@ wizard.
 
 Runs against the selected cluster (or `-c`) and prints one line per step with timing:
 DNS resolution per bootstrap host → TCP connect → TLS handshake (certificate chain,
-SNI, expiry) → SASL handshake + authenticate → ApiVersions (detects Kafka / Redpanda /
-MSK flavor where possible) → Metadata (brokers reachable via advertised listeners) →
-optional ACL probes (describe topics, describe groups). Each failure prints a concrete
-hint. `-o json` for support tickets (secrets redacted).
+SNI, SAN match, expiry) → ApiVersions (detects Kafka / Redpanda / MSK flavor where
+possible) → SASL handshake + authenticate → Metadata → advertised listeners
+(every broker's advertised address resolves and accepts connections from here,
+incl. TLS name checks) → full client connection → permission probes (describe
+topics, list groups). Each failure prints a concrete hint. `-o json` for support
+tickets (secrets never included).
+
+Amended 2026-12 (implementation):
+
+- ApiVersions runs *before* SASL: the protocol requires it (KIP-35/KIP-152 clients
+  send ApiVersions first, and SaslAuthenticate's version comes from it).
+- DNS → SASL run per bootstrap server; a failing bootstrap server is a warning when
+  another one works (clients need only one). Doctor stops at the first failure that
+  makes later steps meaningless.
+- When SASL is not configured and the Metadata request is dropped, doctor probes the
+  listener with SaslHandshake to say "this listener requires SASL (mechanisms...)".
+- Permission probes only warn; they never fail the run.
+- Flags: `--no-probes`, `--step-timeout DURATION` (per network step, default 10s;
+  not `--timeout`, which is reserved for the global flag). Exit code 1 when a check
+  fails. Live spinner view on a terminal, one table row per step in pipes
+  (`-o tsv|jsonl|name|wide` also work), the full report with `-o json|yaml`.
 
 ## Open questions
 
