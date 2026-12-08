@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kaf_core::cache::{RecordSource, cache_for_cluster, cached_consume};
 use kaf_core::client::{
     Acks, Client, ConsumeOptions, PendingDelivery, ProduceRecord as ClientRecord, ProducerOptions,
-    RecordStream,
 };
 use kaf_core::codec::{Decoder, DecoderOptions, SchemaSelector};
 use kaf_core::record::decode::{Decoded, DecoderChain, JsonDecoder};
@@ -313,6 +313,9 @@ pub struct ConsumeOutput {
     pub positions: Vec<Position>,
     /// True when the limit or the time budget stopped reading before the end.
     pub truncated: bool,
+    /// Where the records came from: "cache" (the local record cache, no broker
+    /// fetch needed) or "broker".
+    pub source: String,
     /// Decoding problems, e.g. schemas the registry doesn't know; such values
     /// are returned undecoded.
     pub warnings: Vec<String>,
@@ -384,16 +387,19 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
             .partition_for_key(key.as_bytes(), n)
             .map(|p| vec![p]);
     }
-    let mut stream = client
-        .consume(&ConsumeOptions {
+    let mut stream = Box::pin(cached_consume(
+        &client,
+        cache_for_cluster(&c.profile.cluster),
+        &ConsumeOptions {
             topic: args.topic.clone(),
             partitions,
             start,
             follow: false,
             read_committed: false,
-        })
-        .await
-        .map_err(err)?;
+        },
+    ))
+    .await
+    .map_err(err)?;
     let read = read_records(
         &mut stream,
         &filter,
@@ -403,6 +409,7 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         limit,
     )
     .await;
+    let source = stream.source().to_string();
     // Closing releases connections; a failure here doesn't lose the result.
     let _ = stream.close().await;
     let (records, next, truncated) = read.map_err(err)?;
@@ -420,6 +427,7 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         records,
         positions,
         truncated,
+        source,
         warnings: decoding.warnings(),
     })
 }
@@ -428,7 +436,7 @@ type Positions = BTreeMap<i32, (i64, Option<i64>)>;
 
 /// Reads until the end snapshot, `limit` matching records or the time budget.
 async fn read_records(
-    stream: &mut RecordStream,
+    stream: &mut RecordSource,
     filter: &RecordFilter,
     decoder: &DecoderChain,
     exact: bool,
@@ -502,6 +510,8 @@ pub struct GetRecordOutput {
     pub cluster: String,
     pub topic: String,
     pub record: Record,
+    /// "cache" when served from the local record cache, else "broker".
+    pub source: String,
     /// Decoding problems, e.g. a schema the registry doesn't know.
     pub warnings: Vec<String>,
 }
@@ -530,9 +540,15 @@ pub async fn get_record(ctx: &Ctx, args: GetRecordArgs) -> Result<GetRecordOutpu
         .validate_partitions(std::iter::once((args.topic.as_str(), args.partition)))
         .await
         .map_err(err)?;
-    let found = fetch_one(&client, &args.topic, args.partition, args.offset)
-        .await
-        .map_err(err)?;
+    let (found, source) = fetch_one(
+        &client,
+        cache_for_cluster(&c.profile.cluster),
+        &args.topic,
+        args.partition,
+        args.offset,
+    )
+    .await
+    .map_err(err)?;
     let not_found = |why: String| ToolError::new(ErrorKind::NotFound, why);
     let rec = match found {
         Fetched::Record(r) if r.offset == args.offset => r,
@@ -572,6 +588,7 @@ pub async fn get_record(ctx: &Ctx, args: GetRecordArgs) -> Result<GetRecordOutpu
             args.max_value_bytes
                 .map_or(usize::MAX, |m| m.max(1) as usize),
         ),
+        source,
         warnings: decoding.warnings(),
     })
 }
@@ -585,20 +602,24 @@ enum Fetched {
 }
 
 async fn fetch_one(
-    client: &Client,
+    client: &Arc<Client>,
+    cache: Option<kaf_core::cache::RecordCache>,
     topic: &str,
     partition: i32,
     offset: i64,
-) -> Result<Fetched, kaf_core::client::Error> {
-    let mut stream = client
-        .consume(&ConsumeOptions {
+) -> Result<(Fetched, String), kaf_core::client::Error> {
+    let mut stream = Box::pin(cached_consume(
+        client,
+        cache,
+        &ConsumeOptions {
             topic: topic.to_string(),
             partitions: Some(vec![partition]),
             start: StartOffset::Offset(offset),
             follow: false,
             read_committed: false,
-        })
-        .await?;
+        },
+    ))
+    .await?;
     let range = stream.ranges().first().copied();
     let result = async {
         if let Some(r) = range {
@@ -617,8 +638,9 @@ async fn fetch_one(
         Ok(Fetched::End(range.and_then(|r| r.end).unwrap_or(offset)))
     }
     .await;
+    let source = stream.source().to_string();
     let _ = stream.close().await;
-    result
+    result.map(|r| (r, source))
 }
 
 // -------------------------------------------------------------------- produce

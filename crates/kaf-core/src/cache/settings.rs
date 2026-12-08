@@ -102,6 +102,26 @@ impl CacheSettings {
     }
 }
 
+/// The cache for a long-running front end that has no `--cache` flag (the MCP
+/// server): on unless `KAF_CACHE=off` or the cluster has `cache: false`.
+/// Reads the default config (or `KAF_CONFIG`) for `cache.max-size`.
+pub fn cache_for_cluster(cluster: &Cluster) -> Option<RecordCache> {
+    let mode = std::env::var("KAF_CACHE")
+        .ok()
+        .and_then(|v| v.parse::<CacheMode>().ok())
+        .unwrap_or_default();
+    let config =
+        crate::config::ConfigPath::resolve(std::env::var_os("KAF_CONFIG").map(PathBuf::from))
+            .ok()
+            .and_then(|p| Config::load(&p).ok())
+            .unwrap_or_default();
+    let settings = CacheSettings::resolve(&config, cluster).ok()?;
+    settings
+        .enabled(mode, true)
+        .then(|| settings.open())
+        .flatten()
+}
+
 fn unlimited_if_zero(b: u64) -> u64 {
     if b == 0 { u64::MAX } else { b }
 }

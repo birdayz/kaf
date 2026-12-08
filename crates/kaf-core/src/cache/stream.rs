@@ -188,6 +188,17 @@ impl RecordSource {
         }
     }
 
+    /// Where the records of this read came from so far: `"cache"` when no
+    /// broker fetch was needed (MCP `source`, RFC 0010), else `"broker"`
+    /// (partly or fully).
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::Plain(_) => "broker",
+            Self::Cached(s) if s.topic.stats().snapshot().broker_fetches == 0 => "cache",
+            Self::Cached(_) => "broker",
+        }
+    }
+
     /// Whether this read goes through the cache.
     pub fn is_cached(&self) -> bool {
         matches!(self, Self::Cached(_))

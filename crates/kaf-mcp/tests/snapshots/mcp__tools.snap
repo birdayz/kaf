@@ -1359,6 +1359,7 @@ expression: tools
         "records",
         "positions",
         "truncated",
+        "source",
         "warnings"
       ],
       "$defs": {
@@ -1540,6 +1541,10 @@ expression: tools
           "description": "True when the limit or the time budget stopped reading before the end.",
           "type": "boolean"
         },
+        "source": {
+          "description": "Where the records came from: \"cache\" (the local record cache, no broker\nfetch needed) or \"broker\".",
+          "type": "string"
+        },
         "warnings": {
           "description": "Decoding problems, e.g. schemas the registry doesn't know; such values\nare returned undecoded.",
           "type": "array",
@@ -1608,6 +1613,7 @@ expression: tools
         "cluster",
         "topic",
         "record",
+        "source",
         "warnings"
       ],
       "$defs": {
@@ -1747,6 +1753,10 @@ expression: tools
         },
         "record": {
           "$ref": "#/$defs/Record"
+        },
+        "source": {
+          "description": "\"cache\" when served from the local record cache, else \"broker\".",
+          "type": "string"
         },
         "warnings": {
           "description": "Decoding problems, e.g. a schema the registry doesn't know.",

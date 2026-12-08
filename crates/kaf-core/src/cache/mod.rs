@@ -12,7 +12,7 @@ mod topic;
 mod window;
 
 pub use search::{Direction, SearchEvent, SearchPattern, SearchProgress, SearchSpec};
-pub use settings::{CacheMode, CacheSettings, default_dir, parse_size};
+pub use settings::{CacheMode, CacheSettings, cache_for_cluster, default_dir, parse_size};
 pub use stream::{RecordSource, cached_consume, cached_ranges};
 pub use topic::{CacheStats, CachedTopic, FETCH_CHUNK, StatsSnapshot, WarmProgress, divergence};
 pub use window::MergeCursor;
