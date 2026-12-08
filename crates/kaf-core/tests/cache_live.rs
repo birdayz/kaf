@@ -646,7 +646,12 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
         field: Field::Value,
     };
     let mut seen = 0;
-    while let Some(_) = w.find(needle(), Direction::Forward).await.expect("find") {
+    while w
+        .find(needle(), Direction::Forward)
+        .await
+        .expect("find")
+        .is_some()
+    {
         seen += 1;
         assert!(
             w.rows()[0]
