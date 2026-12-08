@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::table::{Column, Row, TableView, cell, highlighted};
+use super::table::{Column, Row, TableView, cell, highlighted, scroll_offset};
 use super::{empty_state, failure_state, key_line, loading, spinner, status_line};
 use crate::app::{App, Hit, Item, ListId};
 use crate::fmt;
@@ -138,6 +138,12 @@ pub fn state_cell(s: &Styles, st: &GroupState, short: bool) -> Line<'static> {
 
 // ---- Topics ----
 
+/// Rows above and below the viewport whose watermarks are fetched too, so a
+/// scroll step finds them ready.
+const MARKS_MARGIN: usize = 100;
+/// Lists up to this long get watermarks for every row.
+const MARKS_WHOLE: usize = 300;
+
 pub fn topics(app: &mut App, area: Rect, buf: &mut Buffer) {
     let s = app.styles;
     if app.topics.data.is_none() {
@@ -208,7 +214,25 @@ pub fn topics(app: &mut App, area: Rect, buf: &mut Buffer) {
         columns.push(Column::left("TREND").priority(5));
         columns.push(Column::right("IN/S").priority(2).sorted(sort == 2));
     }
-    let rows: Vec<Row> = items
+    // Only the visible rows are built (10k topics must not cost 10k rows per
+    // frame), and the session is told which topics to fetch watermarks for.
+    let height = usize::from(table_area.height.saturating_sub(1));
+    let (sel, off) = app
+        .list_ref(ListId::Topics)
+        .map_or((0, 0), |l| (l.table.selected, l.table.offset));
+    let first = scroll_offset(sel, off, items.len(), height);
+    let end = (first + height).min(items.len());
+    // A short (e.g. filtered) list is fetched whole.
+    let (from, to) = if items.len() <= MARKS_WHOLE {
+        (0, items.len())
+    } else {
+        (
+            first.saturating_sub(MARKS_MARGIN),
+            (end + MARKS_MARGIN).min(items.len()),
+        )
+    };
+    app.want_marks(items[from..to].iter().map(|it| data[it.index].name.clone()));
+    let rows: Vec<Row> = items[first..end]
         .iter()
         .map(|Item { index, positions }| {
             let t = &data[*index];
@@ -245,7 +269,15 @@ pub fn topics(app: &mut App, area: Rect, buf: &mut Buffer) {
             Row::new(cells)
         })
         .collect();
-    draw_table(app, ListId::Topics, &columns, &rows, table_area, buf);
+    draw_table_window(
+        app,
+        ListId::Topics,
+        &columns,
+        &rows,
+        Some((first, items.len())),
+        table_area,
+        buf,
+    );
 
     let detail = app
         .selected(ListId::Topics)

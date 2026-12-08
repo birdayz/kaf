@@ -420,6 +420,9 @@ pub struct App {
     fuzzy: Fuzzy,
     /// Bumped on every data change; invalidates `cache`.
     data_ver: u64,
+    /// Topics in (or near) view, set while rendering; see [`App::take_marks`].
+    marks_wanted: Vec<String>,
+    marks_sent: Vec<String>,
     cache: HashMap<ListId, (CacheKey, Vec<Item>)>,
     /// The mutation waiting for the cluster's answer.
     pending: Option<Mutation>,
@@ -470,6 +473,8 @@ impl App {
             dragging: false,
             fuzzy: Fuzzy::default(),
             data_ver: 0,
+            marks_wanted: Vec::new(),
+            marks_sent: Vec::new(),
             cache: HashMap::new(),
             pending: None,
         }
@@ -500,6 +505,21 @@ impl App {
             || self.topics.loading()
             || self.topic.as_ref().is_some_and(|(_, l)| l.loading())
             || self.group.as_ref().is_some_and(|(_, l)| l.loading())
+    }
+
+    /// Records the topics the topic list shows (or is about to scroll to).
+    pub fn want_marks(&mut self, names: impl Iterator<Item = String>) {
+        self.marks_wanted = names.collect();
+    }
+
+    /// The set of topics to fetch watermarks for, when it changed since the
+    /// last call: the event loop sends it to the session.
+    pub fn take_marks(&mut self) -> Option<Request> {
+        if self.marks_wanted == self.marks_sent {
+            return None;
+        }
+        self.marks_sent.clone_from(&self.marks_wanted);
+        Some(Request::Marks(self.marks_sent.clone()))
     }
 
     pub fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
@@ -1893,6 +1913,46 @@ mod tests {
             update: Update::Topics(Ok(rows)),
         });
         assert_eq!(selected_topic(&mut a), before);
+    }
+
+    #[test]
+    fn huge_topic_list_renders_a_window_and_asks_for_its_watermarks() {
+        let mut a = app();
+        let rows: Vec<TopicRow> = (0..20_000)
+            .map(|i| TopicRow {
+                name: format!("topic-{i:05}"),
+                partitions: 1,
+                ..TopicRow::default()
+            })
+            .collect();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Topics(Ok(rows)),
+        });
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        let started = Instant::now();
+        crate::ui::render(&mut a, area, &mut buf);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "one frame of 20k topics took {:?}",
+            started.elapsed()
+        );
+        let Some(Request::Marks(names)) = a.take_marks() else {
+            panic!("the first frame asks for watermarks");
+        };
+        // The viewport plus a margin below the top, not 20k names.
+        assert!(names.len() < 200, "{} names", names.len());
+        assert_eq!(names[0], "topic-00000");
+        assert!(a.take_marks().is_none(), "unchanged view asks nothing");
+        // Jump to the end: the request follows the viewport.
+        key(&mut a, KeyCode::End);
+        crate::ui::render(&mut a, area, &mut buf);
+        let Some(Request::Marks(names)) = a.take_marks() else {
+            panic!("scrolling asks for the new rows");
+        };
+        assert!(names.contains(&"topic-19999".to_string()));
+        assert!(!names.contains(&"topic-00000".to_string()));
     }
 
     #[test]

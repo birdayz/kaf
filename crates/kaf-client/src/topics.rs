@@ -18,6 +18,30 @@ use serde::Serialize;
 
 use crate::{Client, Error, Result, TopicSummary};
 
+/// Partitions per ListOffsets request in [`Client::topic_watermark_sums`].
+const WATERMARK_BATCH_PARTITIONS: usize = 2000;
+/// Concurrent ListOffsets request pairs in [`Client::topic_watermark_sums`].
+const WATERMARK_REQUESTS: usize = 4;
+
+/// Groups topics into batches of about `max` partitions (a topic is never
+/// split; one larger than `max` gets its own batch).
+fn batch_by_partitions(topics: &[(String, i32)], max: usize) -> Vec<Vec<(String, i32)>> {
+    let mut batches: Vec<Vec<(String, i32)>> = Vec::new();
+    let mut size = 0usize;
+    for (name, n) in topics {
+        let n_usize = (*n).max(0) as usize;
+        if batches.is_empty() || (size + n_usize > max && size > 0) {
+            batches.push(Vec::new());
+            size = 0;
+        }
+        if let Some(b) = batches.last_mut() {
+            b.push((name.clone(), *n));
+        }
+        size += n_usize;
+    }
+    batches
+}
+
 /// Full description of one topic (`kaf topic describe`).
 #[derive(Clone, Debug, Serialize)]
 pub struct TopicDetail {
@@ -235,6 +259,85 @@ impl Client {
                 Some(Err(e)) => Err(topic_error(name, e)),
                 None => Err(Error::TopicNotFound(name.to_string())),
             })
+            .collect())
+    }
+
+    /// Summed (low, high) watermarks of many topics at once, for list views.
+    /// Partitions of all topics go into a few large ListOffsets requests
+    /// (the engine splits each by partition leader) instead of two requests
+    /// per topic; at most [`WATERMARK_REQUESTS`] run concurrently. A topic
+    /// with an unreadable partition is left out of the result.
+    pub async fn topic_watermark_sums(
+        &self,
+        topics: &[(String, i32)],
+    ) -> Result<HashMap<String, Watermarks>> {
+        use futures::StreamExt;
+        let batches = batch_by_partitions(topics, WATERMARK_BATCH_PARTITIONS);
+        // Futures are built before streaming them (see `groups_lag`).
+        let fetches: Vec<_> = batches
+            .iter()
+            .map(|batch| self.watermark_batch(batch))
+            .collect();
+        let mut out = HashMap::with_capacity(topics.len());
+        let mut results = futures::stream::iter(fetches).buffer_unordered(WATERMARK_REQUESTS);
+        while let Some(r) = results.next().await {
+            out.extend(r?);
+        }
+        Ok(out)
+    }
+
+    async fn watermark_batch(
+        &self,
+        batch: &[(String, i32)],
+    ) -> Result<HashMap<String, Watermarks>> {
+        let tps = |spec: OffsetSpec| {
+            batch.iter().flat_map(move |(t, n)| {
+                (0..*n).map(move |p| (TopicPartition::new(t.as_str(), p), spec))
+            })
+        };
+        let (low, high) = futures::join!(
+            self.admin
+                .list_offsets(tps(OffsetSpec::Earliest), ListOffsetsOptions::default()),
+            self.admin
+                .list_offsets(tps(OffsetSpec::Latest), ListOffsetsOptions::default()),
+        );
+        let (low, high) = (
+            low.map_err(Error::from_krafka)?,
+            high.map_err(Error::from_krafka)?,
+        );
+        let mut sums: HashMap<&str, Option<Watermarks>> = batch
+            .iter()
+            .map(|(t, _)| (t.as_str(), Some(Watermarks { low: 0, high: 0 })))
+            .collect();
+        for (tp, r) in &low {
+            let slot = sums.get_mut(tp.topic.as_str());
+            match (slot, r) {
+                (Some(Some(w)), Ok(o)) => w.low += o.offset.max(0),
+                (Some(s), _) => *s = None,
+                (None, _) => {}
+            }
+        }
+        for (tp, r) in &high {
+            let slot = sums.get_mut(tp.topic.as_str());
+            match (slot, r) {
+                (Some(Some(w)), Ok(o)) => w.high += o.offset.max(0),
+                (Some(s), _) => *s = None,
+                (None, _) => {}
+            }
+        }
+        // A topic the broker did not answer for in full is unreadable.
+        let expected: HashMap<&str, usize> = batch
+            .iter()
+            .map(|(t, n)| (t.as_str(), *n as usize))
+            .collect();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for tp in low.keys() {
+            *seen.entry(tp.topic.as_str()).or_default() += 1;
+        }
+        Ok(sums
+            .into_iter()
+            .filter(|(t, _)| seen.get(t).copied().unwrap_or(0) == expected[t])
+            .filter_map(|(t, w)| Some((t.to_string(), w?)))
             .collect())
     }
 
@@ -788,6 +891,23 @@ mod tests {
         let id: Vec<u8> = (0u8..16).collect();
         assert_eq!(base64url(&id), "AAECAwQFBgcICQoLDA0ODw");
         assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn watermark_batches_keep_topics_whole_and_bounded() {
+        let topics: Vec<(String, i32)> = (0..10).map(|i| (format!("t{i}"), 300)).collect();
+        let batches = batch_by_partitions(&topics, 1000);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [3, 3, 3, 1]
+        );
+        let flat: Vec<_> = batches.into_iter().flatten().collect();
+        assert_eq!(flat, topics);
+        // A topic over the limit is alone in its batch; nothing is dropped.
+        let wide = vec![("a".into(), 1), ("w".into(), 5000), ("b".into(), 1)];
+        let batches = batch_by_partitions(&wide, 1000);
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
+        assert!(batch_by_partitions(&[], 1000).is_empty());
     }
 
     #[test]

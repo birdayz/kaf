@@ -148,10 +148,17 @@ async fn setup(kafka: &krafka::Kafka, client: &Client) -> Res<()> {
                     }
                 }
                 if g % 25 == 0 {
-                    offsets.push((TopicPartition::new("scale-1m", (g % 6) as i32), (g * 100) as i64));
+                    offsets.push((
+                        TopicPartition::new("scale-1m", (g % 6) as i32),
+                        (g * 100) as i64,
+                    ));
                 }
                 admin
-                    .alter_consumer_group_offsets(format!("scale-g-{g:05}"), offsets, Default::default())
+                    .alter_consumer_group_offsets(
+                        format!("scale-g-{g:05}"),
+                        offsets,
+                        Default::default(),
+                    )
                     .await
             }
         })
@@ -233,8 +240,11 @@ async fn produce_million(client: &Client, n: usize) -> Res<()> {
             "x".repeat(40)
         );
         pending.push(
-            p.enqueue("scale-1m", record(None, format!("k{}", i % 5000), value.into_bytes()))
-                .await?,
+            p.enqueue(
+                "scale-1m",
+                record(None, format!("k{}", i % 5000), value.into_bytes()),
+            )
+            .await?,
         );
         if pending.len() >= 10_000 {
             for d in pending.drain(..) {
@@ -257,8 +267,11 @@ async fn produce_spread(client: &Client, p1000: i32, p2000: i32) -> Res<()> {
         for part in 0..parts {
             for k in 0..(1 + part % 3) {
                 pending.push(
-                    p.enqueue(topic, record(Some(part), format!("k{part}-{k}"), b"{\"v\":1}".to_vec()))
-                        .await?,
+                    p.enqueue(
+                        topic,
+                        record(Some(part), format!("k{part}-{k}"), b"{\"v\":1}".to_vec()),
+                    )
+                    .await?,
                 );
             }
         }
@@ -327,9 +340,7 @@ async fn teardown(kafka: &krafka::Kafka) -> Res<()> {
         }
     }
     eprintln!("deleted {} topics", names.len());
-    let per_broker = admin
-        .list_consumer_groups(Default::default())
-        .await?;
+    let per_broker = admin.list_consumer_groups(Default::default()).await?;
     let groups: Vec<String> = per_broker
         .into_values()
         .flatten()

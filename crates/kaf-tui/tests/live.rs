@@ -135,8 +135,13 @@ async fn session_streams_real_cluster_data() {
     .await;
     assert!(brokers >= 1);
 
-    let row = wait_for(&mut rx, "topic list", |u| match u {
-        Update::Topics(Ok(rows)) => rows.into_iter().find(|t| t.name == topic),
+    // On a big shared cluster only the topics in view get watermarks; this
+    // is the view asking for ours (a later fetch then carries them).
+    session.send(Request::Marks(vec![topic.clone()]));
+    let row = wait_for(&mut rx, "topic list with watermarks", |u| match u {
+        Update::Topics(Ok(rows)) => rows
+            .into_iter()
+            .find(|t| t.name == topic && t.records.is_some()),
         _ => None,
     })
     .await;
