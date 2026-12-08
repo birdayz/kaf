@@ -1,6 +1,7 @@
 //! `kaf`: Kafka CLI inspired by kubectl & docker.
 
 mod cmd;
+mod confirm;
 mod output;
 
 use std::path::PathBuf;
@@ -57,6 +58,10 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
 
+    /// Skip confirmation prompts
+    #[arg(short = 'y', long, global = true, alias = "noconfirm")]
+    yes: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -89,6 +94,8 @@ pub struct Ctx {
     pub config: Config,
     pub overrides: Overrides,
     pub out: Out,
+    /// `-y/--yes`: skip confirmation prompts.
+    pub yes: bool,
 }
 
 impl Ctx {
@@ -147,6 +154,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             brokers: cli.brokers,
         },
         out: Out::new(cli.output, cli.no_headers, cli.color),
+        yes: cli.yes,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

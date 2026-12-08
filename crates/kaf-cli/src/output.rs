@@ -260,6 +260,12 @@ impl Out {
         }
     }
 
+    /// Renders `t` as a table (rich on a terminal, exact in pipes) into `w`,
+    /// for tables embedded in describe views and previews.
+    pub fn write_table(&self, w: &mut dyn Write, t: &Table) -> io::Result<()> {
+        self.table(&mut &mut *w, t, self.format == Some(Format::Wide))
+    }
+
     pub fn paint(&self, s: &str, style: Style) -> String {
         if self.color && style != Style::Normal && !s.is_empty() {
             format!("{}{s}\x1b[0m", style.ansi())
