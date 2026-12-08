@@ -259,7 +259,7 @@ struct GroupRow {
 
 pub async fn list(ctx: &Ctx, args: ListArgs) -> anyhow::Result<()> {
     let client = ctx.connect().await?;
-    let listings = client.list_groups().await?;
+    let mut listings = client.list_groups().await?;
     let mut warnings: Vec<String> = listings
         .failures
         .iter()
@@ -272,6 +272,9 @@ pub async fn list(ctx: &Ctx, args: ListArgs) -> anyhow::Result<()> {
         .collect();
     // Each group type is described with its own protocol (audit G9).
     let mut described: BTreeMap<String, GroupDescription> = BTreeMap::new();
+    // Groups deleted between listing and describing (thousands of groups
+    // churn): not an error, just gone.
+    let mut vanished: std::collections::BTreeSet<String> = Default::default();
     for (g, d) in listings
         .groups
         .iter()
@@ -281,9 +284,13 @@ pub async fn list(ctx: &Ctx, args: ListArgs) -> anyhow::Result<()> {
             Ok(d) => {
                 described.insert(g.name.clone(), d);
             }
+            Err(kaf_core::client::Error::GroupNotFound(_)) => {
+                vanished.insert(g.name.clone());
+            }
             Err(e) => warnings.push(format!("cannot describe group {}: {e}", g.name)),
         }
     }
+    listings.groups.retain(|g| !vanished.contains(&g.name));
 
     let mut lags: BTreeMap<String, i64> = BTreeMap::new();
     if args.lag {
