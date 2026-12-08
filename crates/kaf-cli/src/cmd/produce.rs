@@ -132,6 +132,8 @@ enum AcksArg {
 
 /// Records in flight before reading more input.
 const MAX_IN_FLIGHT: usize = 10_000;
+/// Records of one `--repeat` expanded and enqueued at a time.
+const REPEAT_CHUNK: u64 = 1024;
 
 /// Everything that turns an input unit into records.
 struct Recipe {
@@ -148,15 +150,19 @@ struct Recipe {
 }
 
 impl Recipe {
+    /// The records of repeat indexes `range` of one input unit. `--repeat`
+    /// is expanded a chunk at a time (see [`REPEAT_CHUNK`]), so `-n 1000000`
+    /// never holds a million records.
     fn records(
         &self,
         line: u64,
         unit: &[u8],
-        repeat: u64,
+        range: std::ops::Range<u64>,
     ) -> Result<Vec<InputRecord>, RecordError> {
-        let mut out = Vec::with_capacity(repeat.min(1024) as usize);
+        let mut out =
+            Vec::with_capacity(range.end.saturating_sub(range.start).min(REPEAT_CHUNK) as usize);
         let mut parsed: Option<InputRecord> = None;
-        for i in 0..repeat {
+        for i in range {
             let input = match &self.templates {
                 Some(t) => {
                     let src = std::str::from_utf8(unit).map_err(|_| RecordError::Input {
@@ -523,6 +529,8 @@ impl Stats {
 
 enum Event {
     Unit(Option<Result<(u64, Vec<u8>), RecordError>>),
+    /// The next chunk of the unit being repeated.
+    Chunk,
     Delivered(anyhow::Result<Delivered>),
 }
 
@@ -582,14 +590,20 @@ async fn pipeline(
             Err(e.context(format!("line {line}")))
         }
     };
+    // The input unit being expanded by `--repeat`: (line, unit, next index).
+    let mut repeating: Option<(u64, std::sync::Arc<Vec<u8>>, u64)> = None;
     loop {
+        if input_done {
+            repeating = None;
+        }
         if input_done && queue.is_empty() {
             break;
         }
         let event = tokio::select! {
             biased;
             d = front(&mut queue), if !queue.is_empty() => Event::Delivered(d),
-            u = rx.recv(), if !input_done && queue.len() < MAX_IN_FLIGHT => Event::Unit(u),
+            () = std::future::ready(()), if repeating.is_some() && queue.len() < MAX_IN_FLIGHT => Event::Chunk,
+            u = rx.recv(), if !input_done && repeating.is_none() && queue.len() < MAX_IN_FLIGHT => Event::Unit(u),
         };
         match event {
             Event::Delivered(result) => {
@@ -639,7 +653,17 @@ async fn pipeline(
                 });
             }
             Event::Unit(Some(Ok((line, unit)))) => {
-                let records = match recipe.records(line, &unit, a.repeat) {
+                repeating = Some((line, std::sync::Arc::new(unit), 0));
+            }
+            Event::Chunk => {
+                let Some((line, unit, from)) = repeating.take() else {
+                    continue;
+                };
+                let to = (from + REPEAT_CHUNK).min(a.repeat);
+                if to < a.repeat {
+                    repeating = Some((line, std::sync::Arc::clone(&unit), to));
+                }
+                let records = match recipe.records(line, &unit, from..to) {
                     Ok(r) => r,
                     Err(e) => {
                         if let Err(e) = fail(
