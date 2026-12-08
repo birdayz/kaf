@@ -9,6 +9,7 @@ mod auth;
 mod aws;
 mod cluster;
 mod error;
+mod groups;
 mod probes;
 mod spec;
 mod topics;
@@ -19,6 +20,11 @@ use std::time::Duration;
 use krafka::admin::AdminClient;
 
 pub use error::{Error, Result};
+pub use groups::{
+    BrokerFailure, CommittedOffset, GroupDescription, GroupLag, GroupListing, GroupListings,
+    GroupMember, LagBasis, OffsetPlan, OffsetTarget, PartitionLag, PartitionOutcome, PlannedOffset,
+    TopicGroupLag, TopicLag, TopicPartitions, format_rfc3339_ms,
+};
 pub use spec::{AwsIamSpec, ConnectSpec, OidcSpec, SaslSpec, SecurityProtocol, TlsSpec};
 pub use topics::{
     ConfigChange, ConfigSource, NewTopicSpec, PartitionDetail, TopicConfig, TopicDetail, Watermarks,

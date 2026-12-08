@@ -68,7 +68,7 @@ Legend: **=** same behavior, **Δ** intentional change (documented in migration 
 | `topic rm-config T A,B` | same | Δ | IncrementalAlterConfigs DELETE (audit T2) |
 | `topic set-config T k=v,...` | same | Δ | also repeatable `k=v` args; values may contain `,` and `=` (audit T3). Rule: each pair splits on its first `=`; a comma starts a new pair only if followed by `name=` (`[A-Za-z0-9._-]+=`), otherwise it belongs to the value. Values containing `,name=` need `add-config` |
 | `topic update T -p N --partition-assignments` | same | = | with `-p`: one replica list per new partition; without: one per existing partition (reassignment). krafka 0.33 cannot send assignments in CreatePartitions, so new partitions are created and then reassigned (they are empty, no data moves) |
-| `topic lag T` | same | Δ | includes groups with committed offsets but no active members; shows state |
+| `topic lag T` | same | Δ | includes groups with committed offsets but no active members; shows state; `--read-uncommitted` measures against the high watermark instead of the LSO |
 | | `topic truncate T [--before OFFSET\|TIME]` | + | DeleteRecords, with plan preview; `--before` takes an offset (plain integers are always offsets; partitions ending below it are emptied), RFC 3339, relative (`-1h`) or `end` (default); `-p` limits partitions; `--dry-run` |
 | | `topic partition-for T KEY`, `topic partition-check T` | + | RFC 0006 |
 
@@ -97,11 +97,11 @@ Legend: **=** same behavior, **Δ** intentional change (documented in migration 
 
 | kaf 0.2 | kaf 2 | | Notes |
 |---------|-------|-|-------|
-| `groups`, `group ls` | same | Δ | queries all brokers; columns NAME, STATE, CONSUMERS, + LAG with `--lag` |
+| `groups`, `group ls` | same | Δ | queries all brokers (failed brokers are reported, exit 1); columns NAME, STATE, TYPE, MEMBERS (kaf 0.2: CONSUMERS), + LAG with `--lag`; `-o wide` adds PROTOCOL, COORDINATOR |
 | `group describe G [-t T] [--no-members]` | same | = | adds protocol type `consumer` (KIP-848) groups |
-| `group delete G` | same | Δ | confirms on TTY |
+| `group delete G...` | same | Δ | group required; confirms on TTY; refuses non-empty groups |
 | `group delete-offsets G -t T [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | = | `--noconfirm` = `-y` |
-| `group commit G -t T --offset X [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | Δ | admin OffsetCommit (no fake member join); `--offset` also takes timestamps, relative times, `+N`/`-N` shifts; `--dry-run`; `-t` repeatable |
+| `group commit G -t T --offset X [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | Δ | admin OffsetCommit (no fake member join); `--offset` also takes timestamps, relative times, `+N`/`-N` shifts (targets outside the log are clamped; a time after the last record means the end offset); an explicit partition selection (`-p`, `--all-partitions` or `--offset-map`) is required; plan preview, `--dry-run`; `-t` repeatable |
 | `group peek G [-t] [-p] [-B] [-A]` | same | = | |
 
 ### Cluster and config

@@ -58,6 +58,8 @@ pub enum TopicCmd {
         #[arg(long)]
         partitions: Option<i32>,
     },
+    /// Lag of every consumer group with offsets on the topic
+    Lag(super::group::TopicLagArgs),
 }
 
 pub async fn run(ctx: &Ctx, cmd: TopicCmd) -> anyhow::Result<()> {
@@ -77,6 +79,7 @@ pub async fn run(ctx: &Ctx, cmd: TopicCmd) -> anyhow::Result<()> {
             partitioner,
             partitions,
         } => partition_for(ctx, &topic, &key, partitioner, partitions).await,
+        TopicCmd::Lag(a) => super::group::topic_lag(ctx, a).await,
     }
 }
 
@@ -117,7 +120,7 @@ pub async fn list(ctx: &Ctx, args: ListArgs) -> anyhow::Result<()> {
 }
 
 /// Fails early for clusters marked `read-only: true` (RFC 0002).
-fn ensure_writable(ctx: &Ctx) -> anyhow::Result<()> {
+pub(crate) fn ensure_writable(ctx: &Ctx) -> anyhow::Result<()> {
     let p = ctx.profile()?;
     if p.cluster.read_only {
         anyhow::bail!(

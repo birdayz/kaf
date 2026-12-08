@@ -27,12 +27,104 @@ pub async fn run(ctx: &Ctx, args: DescribeArgs) -> anyhow::Result<()> {
     if !args.all_configs {
         detail.configs.retain(|c| !c.is_default);
     }
-    // TODO(groups): add the "CONSUMER GROUP / STATE / LAG" section of RFC 0009
-    // here (field `consumer_groups` in the JSON) once group lag is available in
-    // kaf-client; it belongs to the groups work area.
-    ctx.out.object(&detail, |w| {
-        render(&ctx.out, &detail, &summary, args.all_configs, w)
+    // Consumer groups with offsets on the topic, including stopped ones
+    // (audit G8). Not being allowed to list groups doesn't fail the command.
+    let (groups, groups_unavailable) = match client
+        .topic_lag(&args.topic, kaf_core::client::LagBasis::default())
+        .await
+    {
+        Ok(l) => (
+            l.groups,
+            (!l.failures.is_empty()).then(|| l.failures.join("; ")),
+        ),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    #[derive(serde::Serialize)]
+    struct Described<'a> {
+        #[serde(flatten)]
+        topic: &'a TopicDetail,
+        consumer_groups: &'a [TopicGroupSummary],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        consumer_groups_unavailable: &'a Option<String>,
+    }
+    let groups: Vec<TopicGroupSummary> = groups.into_iter().map(TopicGroupSummary::from).collect();
+    let described = Described {
+        topic: &detail,
+        consumer_groups: &groups,
+        consumer_groups_unavailable: &groups_unavailable,
+    };
+    ctx.out.object(&described, |w| {
+        render(&ctx.out, &detail, &summary, args.all_configs, w)?;
+        render_groups(&ctx.out, &groups, groups_unavailable.as_deref(), w)
     })?;
+    Ok(())
+}
+
+/// One consumer group in `topic describe`.
+#[derive(serde::Serialize)]
+struct TopicGroupSummary {
+    name: String,
+    state: Option<String>,
+    members: usize,
+    lag: i64,
+}
+
+impl From<kaf_core::client::TopicGroupLag> for TopicGroupSummary {
+    fn from(g: kaf_core::client::TopicGroupLag) -> Self {
+        Self {
+            name: g.group,
+            state: g.state,
+            members: g.members,
+            lag: g.lag,
+        }
+    }
+}
+
+fn render_groups(
+    out: &Out,
+    groups: &[TopicGroupSummary],
+    unavailable: Option<&str>,
+    w: &mut dyn Write,
+) -> io::Result<()> {
+    writeln!(w)?;
+    writeln!(w, "{}", out.paint("CONSUMER GROUPS", Style::Strong))?;
+    if groups.is_empty() {
+        let msg = match unavailable {
+            Some(r) => format!("unavailable: {r}"),
+            None => "none".to_string(),
+        };
+        return writeln!(w, "{}", out.paint(&msg, Style::Muted));
+    }
+    let mut t = Table::new(vec![
+        Column::left("GROUP"),
+        Column::left("STATE"),
+        Column::right("MEMBERS"),
+        Column::right("LAG"),
+    ]);
+    for g in groups {
+        let state = g.state.as_deref().unwrap_or("-");
+        let style = match state.to_ascii_lowercase().as_str() {
+            "stable" => Style::Good,
+            "empty" => Style::Muted,
+            "dead" => Style::Bad,
+            "-" => Style::Normal,
+            _ => Style::Warn,
+        };
+        t.row(vec![
+            Cell::text(g.name.clone()),
+            Cell::text(state).style(style),
+            Cell::int(g.members as i64),
+            Cell::int(g.lag).style(if g.lag > 0 { Style::Warn } else { Style::Good }),
+        ]);
+    }
+    out.write_table(w, &t)?;
+    if let Some(r) = unavailable {
+        writeln!(
+            w,
+            "{}",
+            out.paint(&format!("note: incomplete: {r}"), Style::Muted)
+        )?;
+    }
     Ok(())
 }
 
