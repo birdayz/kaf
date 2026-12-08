@@ -25,6 +25,8 @@ pub enum ProfileError {
 pub struct Overrides {
     pub cluster: Option<String>,
     pub brokers: Option<Vec<String>>,
+    /// Schema Registry URL (`--schema-registry` / `KAF_SCHEMA_REGISTRY`).
+    pub schema_registry: Option<String>,
 }
 
 /// The cluster selected for this invocation.
@@ -65,6 +67,9 @@ impl Profile {
         };
         if let Some(b) = &o.brokers {
             profile.cluster.brokers = b.clone();
+        }
+        if let Some(url) = &o.schema_registry {
+            profile.cluster.schema_registry_url = url.clone();
         }
         Ok(profile)
     }
@@ -307,7 +312,7 @@ mod tests {
             &Config::default(),
             &Overrides {
                 cluster: Some("prod".into()),
-                brokers: None,
+                ..Default::default()
             },
         );
         assert!(matches!(err, Err(ProfileError::UnknownCluster(_))));
@@ -354,8 +359,8 @@ mod tests {
     #[test]
     fn brokers_override() {
         let o = Overrides {
-            cluster: None,
             brokers: Some(vec!["b:1".into()]),
+            ..Default::default()
         };
         let p = Profile::select(&Config::default(), &o).unwrap();
         assert_eq!(p.cluster.brokers, vec!["b:1"]);

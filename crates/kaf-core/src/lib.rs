@@ -7,8 +7,10 @@ pub mod onboarding;
 pub mod partition;
 pub mod profile;
 pub mod record;
+pub mod schema_registry;
 pub mod secret;
 pub mod time;
 pub mod topics;
 
 pub use kaf_client as client;
+pub use kaf_codec as codec;

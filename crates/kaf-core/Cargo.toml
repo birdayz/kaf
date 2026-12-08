@@ -23,6 +23,7 @@ kaf-client.workspace = true
 keyring = { workspace = true, optional = true }
 minijinja.workspace = true
 regex.workspace = true
+kaf-codec.workspace = true
 serde.workspace = true
 # raw_value: record values embed JSON text exactly (no float/bigint rounding).
 serde_json = { workspace = true, features = ["raw_value"] }
