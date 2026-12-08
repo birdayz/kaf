@@ -64,7 +64,9 @@ summary. Results are bounded; truncation is explicit (`truncated: true`,
 | `topic_lag` | `topic` | groups consuming the topic and their lag |
 | `consume` | `topic`, `start?` (earliest/latest/offset/timestamp/relative), `partitions?`, `limit?` (default 20, max 500), `key?`, `grep?`, `headers?`, `decode?`, `max_value_bytes?` (default 4 KiB) | records (decoded where possible), per-partition positions to continue from |
 | `get_record` | `topic`, `partition`, `offset` | one full record |
-| `list_schemas` / `get_schema` | `subject?`, `version?` | Schema Registry subjects / schema text |
+| `list_schemas` | `filter?`, `context?`, `limit?`, `cursor?` | subjects with latest version, type, ID |
+| `get_schema` | `subject` + `version?`, or `id` | schema text, type, ID/GUID, references, metadata and rules, versions (or the subjects using an ID) |
+| `check_compatibility` | `subject`, `schema`, `schema_type?`, `references?`, `version?` | compatible or not, the registry's reasons, the subject's level |
 | `diagnose` | `cluster?` | the `kaf doctor` report |
 
 `consume` never joins a consumer group and never commits offsets.
@@ -76,12 +78,13 @@ summary. Results are bounded; truncation is explicit (`truncated: true`,
 | `produce` | `topic`, `records` (1–100 of `{value, key?, headers?, partition?, encoding?}`; `value: null` is a tombstone and must be explicit), `schema?` |
 | `create_topic` | `name`, `partitions?`, `replication_factor?`, `configs?` (omitted = broker defaults, audit T4); `dry_run` = broker validate-only |
 | `alter_topic_config` | incremental set/delete; returns before/after |
+| `register_schema` | `subject`, `schema`, `schema_type?`, `references?`; `dry_run` checks existence and compatibility only |
 | `reset_group_offsets` | same targets as `kaf group commit`; `dry_run` default true; group must be empty |
 
 ### Admin (`--allow-admin`)
 
-`delete_topic`, `delete_group`, `delete_group_offsets`, `delete_records` — all
-with `dry_run` default `true`.
+`delete_topic`, `delete_group`, `delete_group_offsets`, `delete_records`,
+`delete_schema` (soft by default, `permanent?`) — all with `dry_run` default `true`.
 
 ## Resources and prompts
 
@@ -139,8 +142,31 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   as broken JSON) with `value_truncated`; `get_record` returns the full value
   and says why an offset has no record (deleted, compacted, not written yet).
 - **produce** uses the cluster's partitioner (RFC 0006), `acks=all`, idempotent;
-  a dry run reports the partition of keyed records. `schema` (Schema Registry
-  encoding) is rejected as not available until RFC 0005 lands.
+  a dry run reports the partition of keyed records. `schema` / `key_schema`
+  (`SUBJECT[@V]`, `id:N`, `guid:UUID`, `auto`) encode values/keys through
+  kaf-core's `RecordEncoder`, exactly like `kaf produce --value-schema`: the
+  value must be a JSON document matching the schema, the subject for `auto`
+  follows the cluster's `schema-registry.subject-strategy`, and the schema ID
+  placement is the encoder's default. Dry runs encode too, so they validate
+  values against the schema. Schema files and registration are not offered here:
+  use `register_schema`.
+- **Schema Registry.** Tools use the cluster's `schema-registry-url`/credentials
+  (or `--schema-registry URL` for a single cluster); a cluster without one gets a
+  not-found error with a hint. `consume` and `get_record` decode with kaf-core's
+  `SchemaDecoder` when the cluster has a registry (Avro, Protobuf, JSON Schema;
+  prefix, GUID and header IDs): the result has `value_schema`/`key_schema`
+  (format, id, subject, version, context), and decoder problems (unknown schema IDs,
+  registry errors) are returned as `warnings` while the value stays raw. The
+  registry is one cached client per cluster. `delete_schema` mirrors `kaf schema
+  delete`: soft by default, `permanent` soft-deletes first when needed, and a
+  dry run lists the versions affected. `register_schema` is idempotent (an
+  identical schema returns its existing ID); incompatible schemas are rejected
+  by the registry and the error points at `check_compatibility`.
+- **`--via`** (global flag, RFC 0007) applies to every cluster in scope and
+  replaces their `via`; clusters with `via:` in the config are tunneled too.
+  Tunnels start on first use and live as long as the server. The Schema Registry
+  is contacted directly (not through the tunnel), like in the CLI.
+  `kaf mcp install` repeats `--via` and `--schema-registry` in the client's args.
 - **Pagination** cursors are the last name of the previous page, so pages stay
   correct while topics are created or deleted.
 - **Dry runs.** `create_topic`/`alter_topic_config` dry runs are broker-side

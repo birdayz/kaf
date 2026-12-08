@@ -15,10 +15,12 @@ mod schemas;
 mod topics;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use kaf_core::client::Client;
+use kaf_core::codec::RegistryClient;
+use kaf_core::via::Route;
 use rmcp::model::JsonObject;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -95,17 +97,19 @@ impl Reply {
 pub(crate) struct Ctx {
     pub scope: Scope,
     clients: Vec<OnceCell<Arc<Client>>>,
-    /// Tunnels of clusters with `via` (RFC 0007); they live as long as the server.
-    routes: std::sync::Mutex<Vec<kaf_core::via::Route>>,
+    registries: Vec<OnceLock<Option<Arc<RegistryClient>>>>,
+    /// Started tunnels (RFC 0007); they live as long as the server.
+    routes: Mutex<Vec<Route>>,
 }
 
 impl Ctx {
     pub fn new(scope: Scope) -> Self {
-        let clients = scope.clusters().iter().map(|_| OnceCell::new()).collect();
+        let n = scope.clusters().len();
         Self {
             scope,
-            clients,
-            routes: Default::default(),
+            clients: (0..n).map(|_| OnceCell::new()).collect(),
+            registries: (0..n).map(|_| OnceLock::new()).collect(),
+            routes: Mutex::new(Vec::new()),
         }
     }
 
@@ -116,7 +120,8 @@ impl Ctx {
     }
 
     /// The target cluster and a connected client (connections are opened on
-    /// first use and reused; failures are not cached).
+    /// first use and reused; failures are not cached). Clusters with a
+    /// `via` are reached through their tunnel.
     pub async fn client(
         &self,
         name: Option<&str>,
@@ -125,32 +130,82 @@ impl Ctx {
         let idx = self.scope.resolve(name, needed)?;
         let c = &self.scope.clusters()[idx];
         let client = self.clients[idx]
-            .get_or_try_init(|| async {
-                let invalid = |e: String| {
-                    ToolError::invalid(e)
-                        .hint("the kaf config for this cluster is invalid; ask the user to fix it")
-                };
-                let mut spec = c
-                    .profile
-                    .connect_spec()
-                    .map_err(|e| invalid(e.to_string()))?;
-                if let Some(via) = c.profile.via().map_err(|e| invalid(e.to_string()))? {
-                    let route = kaf_core::via::start(&via).await.map_err(|e| {
-                        ToolError::invalid(format!("cannot set up via {via}: {e}"))
-                            .hint("ask the user to run kaf doctor for this cluster")
-                    })?;
-                    spec.proxy = route.proxy();
-                    if let Ok(mut routes) = self.routes.lock() {
-                        routes.push(route);
-                    }
-                }
-                Client::connect(&spec)
-                    .await
-                    .map(Arc::new)
-                    .map_err(|e| ToolError::from_client(e, &c.name))
-            })
+            .get_or_try_init(|| self.connect(c))
             .await?;
         Ok((c, Arc::clone(client)))
+    }
+
+    async fn connect(&self, c: &ScopedCluster) -> Result<Arc<Client>, ToolError> {
+        let config_error = |what: String| {
+            ToolError::invalid(what)
+                .hint("the kaf config for this cluster is invalid; ask the user to fix it")
+        };
+        let mut spec = c
+            .profile
+            .connect_spec()
+            .map_err(|e| config_error(e.to_string()))?;
+        let via = c.profile.via().map_err(|e| config_error(e.to_string()))?;
+        let route = match via {
+            Some(via) => Some(kaf_core::via::start(&via).await.map_err(|e| {
+                ToolError::new(
+                    ErrorKind::Connection,
+                    format!("cluster {}: cannot set up via {via}: {e}", c.name),
+                )
+                .hint("check the tunnel target (kube context, ssh host, proxy) and credentials; ask the user")
+            })?),
+            None => None,
+        };
+        spec.proxy = route.as_ref().and_then(Route::proxy);
+        let result = Client::connect(&spec).await;
+        let tunnel_error = route.as_ref().and_then(Route::last_error);
+        if let Some(r) = route
+            && let Ok(mut routes) = self.routes.lock()
+        {
+            routes.push(r);
+        }
+        result.map(Arc::new).map_err(|e| {
+            let mut err = ToolError::from_client(e, &c.name);
+            if let Some(t) = tunnel_error {
+                err.message.push_str(&format!("; tunnel: {t}"));
+            }
+            err
+        })
+    }
+
+    /// The Schema Registry of `c`, or `None` when it has none. The client (and
+    /// its schema caches) is created once per cluster.
+    pub fn registry_of(&self, c: &ScopedCluster) -> Result<Option<Arc<RegistryClient>>, ToolError> {
+        let idx = self
+            .scope
+            .clusters()
+            .iter()
+            .position(|x| x.name == c.name)
+            .unwrap_or_default();
+        if let Some(r) = self.registries[idx].get() {
+            return Ok(r.clone());
+        }
+        let r = c.profile.schema_registry().map_err(|e| {
+            ToolError::invalid(format!("cluster {}: {e}", c.name))
+                .hint("the Schema Registry settings in the kaf config are invalid; ask the user")
+        })?;
+        Ok(self.registries[idx].get_or_init(|| r).clone())
+    }
+
+    /// The target cluster and its Schema Registry (an error without one).
+    pub fn registry(
+        &self,
+        name: Option<&str>,
+        needed: Tier,
+    ) -> Result<(&ScopedCluster, Arc<RegistryClient>), ToolError> {
+        let c = self.cluster(name, needed)?;
+        match self.registry_of(c)? {
+            Some(r) => Ok((c, r)),
+            None => Err(ToolError::new(
+                ErrorKind::NotFound,
+                format!("cluster {} has no Schema Registry configured", c.name),
+            )
+            .hint("the user can set schema-registry-url for this cluster in the kaf config")),
+        }
     }
 }
 
@@ -228,6 +283,9 @@ pub(crate) async fn dispatch(
         "produce" => run(args, |a| r::produce(ctx, a)).await,
         "list_schemas" => run(args, |a| s::list_schemas(ctx, a)).await,
         "get_schema" => run(args, |a| s::get_schema(ctx, a)).await,
+        "check_compatibility" => run(args, |a| s::check_compatibility(ctx, a)).await,
+        "register_schema" => run(args, |a| s::register_schema(ctx, a)).await,
+        "delete_schema" => run(args, |a| s::delete_schema(ctx, a)).await,
         _ => return None,
     })
 }
@@ -355,6 +413,13 @@ pub(crate) static CATALOG: &[ToolDef] = &[
         input::<schemas::GetSchemaArgs>,
         output::<schemas::GetSchemaOutput>,
     ),
+    read(
+        "check_compatibility",
+        "Check schema compatibility",
+        "Check whether a new schema is compatible with a version of a subject (default: latest) under the subject's compatibility level. Returns the registry's reasons when it is not. Changes nothing.",
+        input::<schemas::CheckCompatibilityArgs>,
+        output::<schemas::CheckCompatibilityOutput>,
+    ),
     ToolDef {
         deadline: DIAGNOSE_DEADLINE,
         ..read(
@@ -414,6 +479,18 @@ pub(crate) static CATALOG: &[ToolDef] = &[
         ),
     ),
     mutating(
+        Tier::Write,
+        false,
+        true,
+        read(
+            "register_schema",
+            "Register schema",
+            "Register a schema as a new version of a subject. Registering an identical schema returns the existing version. The registry rejects schemas incompatible with the subject's compatibility level. With dry_run, reports whether it exists already and whether it would be compatible, and registers nothing.",
+            input::<schemas::RegisterSchemaArgs>,
+            output::<schemas::RegisterSchemaOutput>,
+        ),
+    ),
+    mutating(
         Tier::Admin,
         true,
         true,
@@ -459,6 +536,18 @@ pub(crate) static CATALOG: &[ToolDef] = &[
             "Delete a consumer group's committed offsets for a topic (all or some partitions), so it restarts from its auto.offset.reset policy. dry_run defaults to true.",
             input::<groups::DeleteGroupOffsetsArgs>,
             output::<groups::DeleteGroupOffsetsOutput>,
+        ),
+    ),
+    mutating(
+        Tier::Admin,
+        true,
+        true,
+        read(
+            "delete_schema",
+            "Delete schema",
+            "Delete a subject, or one version of it, from the Schema Registry. Soft by default (recoverable); permanent=true removes it for good and breaks decoding of records written with those schema IDs. dry_run defaults to true and lists the versions that would be deleted.",
+            input::<schemas::DeleteSchemaArgs>,
+            output::<schemas::DeleteSchemaOutput>,
         ),
     ),
 ];

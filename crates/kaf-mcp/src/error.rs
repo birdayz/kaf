@@ -4,6 +4,8 @@
 use std::fmt;
 
 use kaf_core::client::Error as ClientError;
+use kaf_core::codec::CodecError;
+use kaf_core::codec::registry::RegistryError;
 use kaf_core::topics::TopicOpError;
 use serde::Serialize;
 
@@ -26,6 +28,8 @@ pub enum ErrorKind {
     Auth,
     /// The broker returned a Kafka error code.
     Kafka,
+    /// The Schema Registry rejected the request.
+    Registry,
     /// The result would exceed the response size cap.
     TooLarge,
     Internal,
@@ -130,6 +134,44 @@ impl ToolError {
                     .hint("call list_topics to see the topics that exist")
             }
             TopicOpError::Client(c) => Self::from_client(c, cluster),
+        }
+    }
+}
+
+impl ToolError {
+    /// Converts a Schema Registry error.
+    pub fn from_registry(e: RegistryError, cluster: &str) -> Self {
+        let msg = format!("cluster {cluster}: {e}");
+        match &e {
+            _ if e.is_not_found() => {
+                let hint = match e.error_code() {
+                    Some(40401) => "no such subject; call list_schemas to see the subjects",
+                    Some(40402) => "no such version; call get_schema without a version for the latest",
+                    _ => "not found in the Schema Registry; call list_schemas",
+                };
+                Self::new(ErrorKind::NotFound, msg).hint(hint)
+            }
+            _ if e.is_auth() => Self::new(ErrorKind::Auth, msg).hint(
+                "the Schema Registry credentials in the kaf config lack permission; ask the user",
+            ),
+            RegistryError::Api { status: 409, .. } => Self::new(ErrorKind::Registry, msg).hint(
+                "the schema is incompatible with the subject's compatibility level; call check_compatibility for the reasons",
+            ),
+            RegistryError::Api { status: 422, .. } => Self::invalid(msg)
+                .hint("the registry says the schema is invalid; check its syntax and schema_type"),
+            RegistryError::Transport { .. } => Self::new(ErrorKind::Connection, msg).hint(
+                "the Schema Registry is unreachable; ask the user to check schema-registry-url (kaf doctor does not cover it)",
+            ),
+            _ => Self::new(ErrorKind::Registry, msg),
+        }
+    }
+
+    /// Converts an encode/decode error.
+    pub fn from_codec(e: CodecError, cluster: &str) -> Self {
+        match e {
+            CodecError::Registry(r) => Self::from_registry(r, cluster),
+            other => Self::invalid(other.to_string())
+                .hint("values and keys given to a schema must be JSON documents that match it"),
         }
     }
 }

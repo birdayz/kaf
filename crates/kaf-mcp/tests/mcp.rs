@@ -70,7 +70,7 @@ fn text(r: &CallToolResult) -> String {
         .join("\n")
 }
 
-const READ: [&str; 13] = [
+const READ: [&str; 14] = [
     "list_clusters",
     "cluster_info",
     "list_topics",
@@ -83,19 +83,22 @@ const READ: [&str; 13] = [
     "get_record",
     "list_schemas",
     "get_schema",
+    "check_compatibility",
     "diagnose",
 ];
-const WRITE: [&str; 4] = [
+const WRITE: [&str; 5] = [
     "produce",
     "create_topic",
     "alter_topic_config",
     "reset_group_offsets",
+    "register_schema",
 ];
-const ADMIN: [&str; 4] = [
+const ADMIN: [&str; 5] = [
     "delete_topic",
     "delete_records",
     "delete_group",
     "delete_group_offsets",
+    "delete_schema",
 ];
 
 #[tokio::test]
@@ -308,6 +311,68 @@ async fn errors_are_tool_errors_with_hints() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn connections_go_through_via() {
+    // A SOCKS5 proxy that refuses every connection and records the target:
+    // the broker is reached through it, and the failure is a tool error.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let seen = seen_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                // Greeting: pick "no authentication" (or user/password if offered only).
+                let method = if buf[2..n].contains(&0) { 0 } else { 2 };
+                let _ = sock.write_all(&[5, method]).await;
+                if method == 2 {
+                    let Ok(_) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let _ = sock.write_all(&[1, 0]).await;
+                }
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n > 5 && buf[3] == 3 {
+                    let len = buf[4] as usize;
+                    let host = String::from_utf8_lossy(&buf[5..5 + len]).to_string();
+                    let _ = seen.send(host);
+                }
+                // 0x05: connection refused.
+                let _ = sock.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            });
+        }
+    });
+    let sel = Selection {
+        brokers: Some(vec!["kafka.invalid:9092".into()]),
+        via: Some(format!("socks5://{addr}")),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Read).await;
+    let r = call(&c, "list_topics", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("hint:"), "{}", text(&r));
+    let host = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+        .await
+        .expect("the proxy was used")
+        .unwrap();
+    assert_eq!(host, "kafka.invalid");
+    let sel = Selection {
+        via: Some("carrier-pigeon://x".into()),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Read).await;
+    let r = call(&c, "list_topics", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("via"), "{}", text(&r));
 }
 
 #[tokio::test]
@@ -667,4 +732,255 @@ async fn topic_tools_against_broker() {
     )
     .await;
     assert_eq!(r.is_error, Some(true));
+}
+
+// ------------------------------------------------------- Schema Registry
+
+#[tokio::test]
+async fn schema_tools_and_decoding_against_registry() {
+    let (Some(brokers), Some(registry)) = (
+        std::env::var("KAF_TEST_BROKERS")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        std::env::var("KAF_TEST_SCHEMA_REGISTRY")
+            .ok()
+            .filter(|v| !v.is_empty()),
+    ) else {
+        eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
+        return;
+    };
+    let sel = Selection {
+        brokers: Some(vec![brokers]),
+        schema_registry: Some(registry),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Admin).await;
+    let tools = c.list_all_tools().await.unwrap();
+    assert!(names(&tools).contains("register_schema") && names(&tools).contains("delete_schema"));
+
+    let topic = format!("mcp-it-sr-{}", std::process::id());
+    let subject = format!("{topic}-value");
+    // Unique per run: identical schemas share one registry ID across subjects.
+    let ns = format!("mcp.it{}", std::process::id());
+    let schema = |extra: &str| {
+        format!(
+            r#"{{"type":"record","name":"Order","namespace":"{ns}","fields":[{{"name":"id","type":"long"}},{{"name":"amount","type":"double"}}{extra}]}}"#
+        )
+    };
+    let v1 = schema("");
+    let v2_bad = schema(r#",{"name":"note","type":"string"}"#);
+    let v2_ok = schema(r#",{"name":"note","type":"string","default":""}"#);
+
+    // Registering: dry run first, then for real, then again (idempotent).
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v1, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(
+        (s["registered"].clone(), s["already_registered"].clone()),
+        (json!(false), json!(false))
+    );
+    assert!(s["id"].is_null());
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v1}),
+    )
+    .await);
+    assert_eq!(s["registered"], true);
+    assert_eq!(s["version"], 1);
+    let id = s["id"].as_i64().unwrap();
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v1}),
+    )
+    .await);
+    assert_eq!(
+        (s["already_registered"].clone(), s["registered"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(s["id"], id);
+    let r = call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": "{not json"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+
+    // Listing and reading.
+    let s = ok(&call(&c, "list_schemas", json!({"filter": subject})).await);
+    assert_eq!(s["total"], 1);
+    assert_eq!(s["subjects"][0]["subject"], subject.as_str());
+    assert_eq!(s["subjects"][0]["schema_type"], "avro");
+    assert_eq!(s["subjects"][0]["latest_version"], 1);
+    let s = ok(&call(&c, "get_schema", json!({"subject": subject})).await);
+    assert_eq!(s["id"], id);
+    assert!(s["schema"].as_str().unwrap().contains("Order"));
+    assert_eq!(s["versions"], json!([1]));
+    let s = ok(&call(&c, "get_schema", json!({"id": id})).await);
+    assert_eq!(s["used_by"][0]["subject"], subject.as_str());
+    let r = call(&c, "get_schema", json!({"subject": subject, "version": 9})).await;
+    assert_eq!(r.is_error, Some(true), "version must be a string");
+    let r = call(
+        &c,
+        "get_schema",
+        json!({"subject": subject, "version": "9"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("hint:"), "{}", text(&r));
+    let r = call(&c, "get_schema", json!({"subject": "mcp-no-such-subject"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("list_schemas"), "{}", text(&r));
+    let r = call(&c, "get_schema", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+
+    // Compatibility.
+    let s = ok(&call(
+        &c,
+        "check_compatibility",
+        json!({"subject": subject, "schema": v2_bad}),
+    )
+    .await);
+    assert_eq!(s["compatible"], false, "{s}");
+    let s = ok(&call(
+        &c,
+        "check_compatibility",
+        json!({"subject": subject, "schema": v2_ok}),
+    )
+    .await);
+    assert_eq!(s["compatible"], true, "{s}");
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v2_bad, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(s["compatible"], false);
+    let r = call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v2_bad}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("check_compatibility"), "{}", text(&r));
+
+    // Produce with the schema, consume and get_record decode it.
+    ok(&call(&c, "create_topic", json!({"name": topic, "partitions": 1})).await);
+    let s = ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "schema": "auto", "records": [
+            {"key": "k", "value": "{\"id\": 7, \"amount\": 2.5}"}
+        ]}),
+    )
+    .await);
+    let offset = s["results"][0]["offset"].as_i64().unwrap();
+    let r = call(
+        &c,
+        "produce",
+        json!({"topic": topic, "schema": subject, "records": [
+            {"value": "{\"id\": \"not a long\", \"amount\": 1}"}
+        ]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("records[0]"), "{}", text(&r));
+    let r = call(
+        &c,
+        "produce",
+        json!({"topic": topic, "schema": "mcp-no-such-subject", "records": [{"value": "{}"}]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+
+    let s = ok(&call(&c, "consume", json!({"topic": topic})).await);
+    assert_eq!(s["records"].as_array().unwrap().len(), 1);
+    let rec = &s["records"][0];
+    assert_eq!(rec["value"], json!({"id": 7, "amount": 2.5}));
+    assert_eq!(rec["value_encoding"], "json");
+    assert_eq!(rec["value_schema"]["format"], "avro");
+    assert_eq!(rec["value_schema"]["id"], id);
+    assert_eq!(rec["value_schema"]["subject"], subject.as_str());
+    assert!(
+        rec["value_bytes"].as_u64().unwrap() >= 5,
+        "framed: magic byte + ID"
+    );
+    assert!(rec["key_schema"].is_null());
+    let raw = ok(&call(&c, "consume", json!({"topic": topic, "decode": false})).await);
+    assert_ne!(raw["records"][0]["value_encoding"], "json");
+    assert!(raw["records"][0]["value_schema"].is_null());
+    let s = ok(&call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": 0, "offset": offset}),
+    )
+    .await);
+    assert_eq!(s["record"]["value"]["id"], 7);
+    assert_eq!(s["record"]["value_schema"]["version"], 1);
+
+    // Deletion: dry run by default, soft, then permanent.
+    let s = ok(&call(&c, "delete_schema", json!({"subject": subject})).await);
+    assert_eq!(
+        (s["deleted"].clone(), s["versions"].clone()),
+        (json!(false), json!([1]))
+    );
+    assert_eq!(
+        ok(&call(&c, "list_schemas", json!({"filter": subject})).await)["total"],
+        1
+    );
+    let s = ok(&call(
+        &c,
+        "delete_schema",
+        json!({"subject": subject, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    assert_eq!(
+        ok(&call(&c, "list_schemas", json!({"filter": subject})).await)["total"],
+        0
+    );
+    let r = call(
+        &c,
+        "delete_schema",
+        json!({"subject": subject, "dry_run": false}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true), "already soft-deleted");
+    assert!(text(&r).contains("permanent"), "{}", text(&r));
+    let s = ok(&call(
+        &c,
+        "delete_schema",
+        json!({"subject": subject, "permanent": true, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["permanent"], true);
+
+    // A record framed with an ID the registry doesn't know stays readable as
+    // raw data, with a warning.
+    ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "records": [
+            {"value": "AAAPQj8BAg==", "encoding": "base64"}
+        ]}),
+    )
+    .await);
+    let s = ok(&call(&c, "consume", json!({"topic": topic, "start": "-1"})).await);
+    let rec = &s["records"][0];
+    assert_ne!(rec["value_encoding"], "json", "{s}");
+    assert!(rec["value_schema"].is_null());
+    assert!(!s["warnings"].as_array().unwrap().is_empty(), "{s}");
+
+    ok(&call(
+        &c,
+        "delete_topic",
+        json!({"topic": topic, "dry_run": false}),
+    )
+    .await);
 }
