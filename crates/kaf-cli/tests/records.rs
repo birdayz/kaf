@@ -7,6 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+/// The binary under test. `KAF_TEST_BIN` overrides it: worktrees share one
+/// target dir, so `target/debug/kaf` may belong to another build.
+fn kaf_bin() -> String {
+    std::env::var("KAF_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_kaf").to_string())
+}
+
 fn brokers() -> Option<String> {
     match std::env::var("KAF_TEST_BROKERS") {
         Ok(b) if !b.is_empty() => Some(b),
@@ -39,7 +45,7 @@ impl Env {
 
     /// Runs `kaf` with `input` on stdin; returns (stdout, stderr, success).
     fn kaf(&self, args: &[&str], input: &[u8]) -> (String, String, bool) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kaf"))
+        let mut child = Command::new(kaf_bin())
             .args(["-b", &self.brokers, "--color", "never"])
             .args(args)
             .env("KAF_CONFIG", self.config.path().join("config"))
@@ -375,4 +381,301 @@ async fn produce_flags_and_errors() {
     assert_eq!(m.lines().count(), 3);
     let n = env.ok(&["consume", &t, "-n", "1", "-o", "value"], b"");
     assert_eq!(n.lines().count(), 2); // last offset of each partition
+}
+
+#[tokio::test]
+async fn transactional_produce_is_all_or_nothing() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b);
+    let t = env.topic("txn", 2).await;
+    let id = unique("txid");
+
+    // Success: all records appear, per-record results come after the commit.
+    let res = jsonl(&env.ok(
+        &["produce", &t, "--transactional-id", &id, "-o", "jsonl"],
+        b"a\nb\nc\n",
+    ));
+    assert_eq!(res.len(), 3);
+    let seen = env.ok(&["consume", &t, "--read-committed", "-o", "value"], b"");
+    let mut lines: Vec<&str> = seen.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["a", "b", "c"]);
+
+    // A bad line (invalid hex) aborts the whole transaction: nothing of this
+    // input is visible to read_committed readers, and nothing is reported.
+    let (out, err, ok) = env.kaf(
+        &[
+            "produce",
+            &t,
+            "--transactional-id",
+            &id,
+            "--input",
+            "hex",
+            "-o",
+            "jsonl",
+        ],
+        b"6161\n6262\nnot-hex\n6363\n",
+    );
+    assert!(!ok, "{err}");
+    assert!(err.contains("line 3"), "{err}");
+    assert!(
+        out.is_empty(),
+        "no results for an aborted transaction: {out}"
+    );
+    let seen = env.ok(&["consume", &t, "--read-committed", "-o", "value"], b"");
+    let mut lines: Vec<&str> = seen.lines().collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        ["a", "b", "c"],
+        "aborted records must stay invisible"
+    );
+
+    // Incompatible flags are rejected up front.
+    let (_, err, ok) = env.kaf(
+        &[
+            "produce",
+            &t,
+            "--transactional-id",
+            &id,
+            "--continue-on-error",
+        ],
+        b"x\n",
+    );
+    assert!(!ok && err.contains("cannot be used"), "{err}");
+    let (_, err, ok) = env.kaf(
+        &["produce", &t, "--transactional-id", &id, "--acks", "1"],
+        b"x\n",
+    );
+    assert!(!ok && err.contains("acks=all"), "{err}");
+}
+
+#[tokio::test]
+async fn partition_check_identifies_the_writer() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b);
+    let t = env.topic("pcheck", 6).await;
+    let input: String = (0..120).map(|i| format!("customer-{i}:v{i}\n")).collect();
+    env.ok(
+        &["produce", &t, "-K", ":", "--partitioner", "librdkafka"],
+        input.as_bytes(),
+    );
+    env.ok(
+        &["produce", &t, "--partitioner", "round-robin"],
+        b"u1\nu2\nu3\n",
+    );
+    let out = env.ok(
+        &[
+            "topic",
+            "partition-check",
+            &t,
+            "--sample",
+            "50",
+            "-o",
+            "json",
+        ],
+        b"",
+    );
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["explained_by"],
+        serde_json::json!(["librdkafka"]),
+        "{out}"
+    );
+    assert_eq!(v["keyed"], 120);
+    assert_eq!(v["unkeyed"], 3);
+    assert_eq!(v["partitioners"][0]["partitioner"], "librdkafka");
+    assert_eq!(v["partitioners"][0]["percent"], 100.0);
+
+    let t2 = env.topic("pcheck-java", 5).await;
+    env.ok(&["produce", &t2, "-K", ":"], input.as_bytes());
+    let v: Value =
+        serde_json::from_str(&env.ok(&["topic", "partition-check", &t2, "-o", "json"], b""))
+            .unwrap();
+    assert_eq!(
+        v["explained_by"],
+        serde_json::json!(["java", "librdkafka-murmur2"])
+    );
+
+    let t3 = env.topic("pcheck-rr", 6).await;
+    let all: String = (0..120).map(|i| format!("k{i}:v\n")).collect();
+    env.ok(
+        &["produce", &t3, "-K", ":", "--partitioner", "round-robin"],
+        all.as_bytes(),
+    );
+    let v: Value =
+        serde_json::from_str(&env.ok(&["topic", "partition-check", &t3, "-o", "json"], b""))
+            .unwrap();
+    assert_eq!(v["explained_by"], serde_json::json!([]), "{v}");
+}
+
+/// Event Hubs AMQP header values are decoded only for provider: eventhubs
+/// (audit C9), and malformed values never crash.
+#[tokio::test]
+async fn event_hubs_headers_only_for_that_provider() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b.clone());
+    let t = env.topic("amqp", 1).await;
+    let line = |hdr_b64: &str| {
+        format!(
+            r#"{{"headers":[{{"key":"h","value":"{hdr_b64}","value_encoding":"base64"}}],"value":"v"}}"#
+        )
+    };
+    // 0xA1 0x02 "hi" (AMQP str8), a bare 0x83 (truncated timestamp: kaf 0.2 panicked), plain text.
+    let input = [line("oQJoaQ=="), line("gw=="), line("cGxhaW4=")].join("\n");
+    env.ok(&["produce", &t, "--input", "jsonl"], input.as_bytes());
+
+    let plain = jsonl(&env.ok(&["consume", &t, "-o", "jsonl"], b""));
+    assert_eq!(
+        plain[0]["headers"][0]["value"], "oQJoaQ==",
+        "generic clusters keep raw bytes"
+    );
+
+    // Same broker, but the cluster is declared as Event Hubs.
+    std::fs::write(
+        env.config.path().join("config"),
+        format!(
+            "current-cluster: eh\nclusters:\n- name: eh\n  provider: eventhubs\n  brokers: [{b}]\n"
+        ),
+    )
+    .unwrap();
+    let eh = jsonl(&env.ok(&["consume", &t, "-o", "jsonl"], b""));
+    assert_eq!(eh[0]["headers"][0]["value"], "hi");
+    assert_eq!(eh[1]["headers"][0]["value"], "gw==");
+    assert_eq!(eh[1]["headers"][0]["value_encoding"], "base64");
+    assert_eq!(eh[2]["headers"][0]["value"], "plain");
+    // --exact leaves the wire bytes alone.
+    let exact = jsonl(&env.ok(&["consume", &t, "-o", "jsonl", "--exact"], b""));
+    assert_eq!(exact[0]["headers"][0]["value"], "oQJoaQ==");
+}
+
+async fn group_members(brokers: &str, group: &str) -> usize {
+    let kafka = krafka::Kafka::builder(brokers).connect().await.unwrap();
+    let mut d = kafka
+        .admin()
+        .describe_consumer_groups(
+            [group],
+            krafka::admin::DescribeConsumerGroupsOptions::default(),
+        )
+        .await
+        .unwrap();
+    d.remove(group)
+        .and_then(Result::ok)
+        .map_or(0, |g| g.members.len())
+}
+
+#[tokio::test]
+async fn consume_as_group_commits_only_on_request() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b.clone());
+    let t = env.topic("grp", 2).await;
+    let lines: String = (0..6).map(|i| format!("v{i}\n")).collect();
+    env.ok(
+        &["produce", &t, "--partitioner", "round-robin"],
+        lines.as_bytes(),
+    );
+    let count = |out: String| out.lines().count();
+
+    // Without --commit the group's offsets never move: reading twice gives
+    // the same records.
+    let g1 = unique("g-nocommit");
+    assert_eq!(
+        count(env.ok(&["consume", &t, "-g", &g1, "-o", "value"], b"")),
+        6
+    );
+    assert_eq!(
+        count(env.ok(&["consume", &t, "-g", &g1, "-o", "value"], b"")),
+        6
+    );
+
+    // With --commit the next member of the group continues where this one stopped.
+    let g2 = unique("g-commit");
+    assert_eq!(
+        count(env.ok(&["consume", &t, "-g", &g2, "--commit", "-o", "value"], b"")),
+        6
+    );
+    assert_eq!(
+        count(env.ok(&["consume", &t, "-g", &g2, "-o", "value"], b"")),
+        0
+    );
+    env.ok(
+        &["produce", &t, "--partitioner", "round-robin"],
+        b"w0\nw1\nw2\n",
+    );
+    let more = env.ok(&["consume", &t, "-g", &g2, "--commit", "-o", "value"], b"");
+    let mut got: Vec<&str> = more.lines().collect();
+    got.sort();
+    assert_eq!(got, ["w0", "w1", "w2"]);
+    // The group left again: no lingering members.
+    assert_eq!(group_members(&b, &g2).await, 0);
+
+    // --offset other than oldest/newest is explained, not ignored.
+    let (_, err, ok) = env.kaf(&["consume", &t, "-g", &g2, "--offset", "3"], b"");
+    assert!(!ok && err.contains("committed offsets"), "{err}");
+    // -p conflicts with -g.
+    let (_, err, ok) = env.kaf(&["consume", &t, "-g", &g2, "-p", "0"], b"");
+    assert!(!ok && err.contains("-p cannot be combined"), "{err}");
+}
+
+#[tokio::test]
+async fn consume_refuses_to_join_a_live_group_without_yes() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b.clone());
+    let t = env.topic("live", 1).await;
+    env.ok(&["produce", &t], b"x\ny\n");
+    let group = unique("g-live");
+
+    // A long-running member of the group.
+    let mut follower = Command::new(kaf_bin())
+        .args(["-b", &b, "consume", &t, "-g", &group, "-f", "-o", "value"])
+        .env("KAF_CONFIG", env.config.path().join("config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut live = false;
+    for _ in 0..100 {
+        if group_members(&b, &group).await > 0 {
+            live = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(live, "the follower never joined the group");
+
+    // stdin is not a terminal here, so there is nobody to ask: refuse.
+    let (_, err, ok) = env.kaf(&["consume", &t, "-g", &group, "-o", "value"], b"");
+    assert!(!ok, "must not join a live group unasked");
+    assert!(err.contains("active member") && err.contains("-y"), "{err}");
+
+    // With -y it joins (and, as a second member with nothing to read or after
+    // the rebalance, finishes).
+    let (_, err, ok) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::task::spawn_blocking({
+            let (b, config) = (b.clone(), env.config.path().join("config"));
+            let (t, group) = (t.clone(), group.clone());
+            move || {
+                let out = Command::new(kaf_bin())
+                    .args(["-b", &b, "-y", "consume", &t, "-g", &group, "-o", "value"])
+                    .env("KAF_CONFIG", config)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                (
+                    String::new(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                    out.status.success(),
+                )
+            }
+        }),
+    )
+    .await
+    .expect("consume -y -g did not terminate")
+    .unwrap();
+    assert!(ok, "{err}");
+
+    follower.kill().unwrap();
+    follower.wait().ok();
 }

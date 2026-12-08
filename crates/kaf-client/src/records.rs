@@ -489,17 +489,26 @@ impl RecordStream {
 
     async fn is_finished(&self) -> bool {
         if self.group.is_some() {
-            // A member is done when every partition it owns is done; before
-            // the first assignment it owns nothing yet.
+            // A member is done when every partition it owns is done. Before
+            // the first join it owns nothing yet; after it, an empty
+            // assignment (another member owns every partition) means there
+            // is nothing to read, not something to wait for.
+            let joined = self
+                .consumer
+                .group_metadata()
+                .await
+                .is_some_and(|m| m.generation_id() > 0);
+            if !joined {
+                return false;
+            }
             let assignment = self.consumer.assignment().await;
             let owned = assignment
                 .get(&self.topic)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            return !owned.is_empty()
-                && owned
-                    .iter()
-                    .all(|p| self.partitions.get(p).is_none_or(|s| s.done));
+            return owned
+                .iter()
+                .all(|p| self.partitions.get(p).is_none_or(|s| s.done));
         }
         // Following, partitions are only done when finished explicitly
         // (per-partition limits).

@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use krafka::producer::{Acks as KAcks, Producer as KProducer, Record};
+use krafka::producer::{Acks as KAcks, Producer as KProducer, Record, TransactionalProducer};
 use serde::Serialize;
 
 use crate::records::Header;
@@ -54,6 +54,10 @@ pub struct ProducerOptions {
     pub partitioner: Option<Arc<dyn RecordPartitioner>>,
     /// How long to wait for more records before sending a batch.
     pub linger: Option<Duration>,
+    /// Write everything inside one transaction under this transactional ID:
+    /// readers with `read_committed` see all records or none. Requires
+    /// `acks=all`. Finish with [`Producer::commit`] or [`Producer::abort`].
+    pub transactional_id: Option<String>,
 }
 
 impl fmt::Debug for ProducerOptions {
@@ -63,6 +67,7 @@ impl fmt::Debug for ProducerOptions {
             .field("compression", &self.compression)
             .field("custom_partitioner", &self.partitioner.is_some())
             .field("linger", &self.linger)
+            .field("transactional_id", &self.transactional_id)
             .finish()
     }
 }
@@ -114,7 +119,12 @@ impl Future for PendingDelivery {
 
 /// A batching, pipelining producer.
 pub struct Producer {
-    inner: KProducer,
+    inner: Inner,
+}
+
+enum Inner {
+    Plain(Box<KProducer>),
+    Transactional(Box<TransactionalProducer>),
 }
 
 struct Adapter(Arc<dyn RecordPartitioner>);
@@ -152,7 +162,22 @@ impl Client {
         if let Some(p) = &opts.partitioner {
             b = b.partitioner(Adapter(Arc::clone(p)));
         }
-        let inner = b.build().await.map_err(Error::from_krafka)?;
+        let inner = match &opts.transactional_id {
+            None => Inner::Plain(Box::new(b.build().await.map_err(Error::from_krafka)?)),
+            Some(id) => {
+                if opts.acks != Acks::All {
+                    return Err(Error::Config(
+                        "transactions need acks=all (idempotence)".into(),
+                    ));
+                }
+                let t = b
+                    .build_transactional(id.clone())
+                    .await
+                    .map_err(Error::from_krafka)?;
+                t.begin().map_err(Error::from_krafka)?;
+                Inner::Transactional(Box::new(t))
+            }
+        };
         Ok(Producer { inner })
     }
 }
@@ -160,14 +185,14 @@ impl Client {
 impl Producer {
     /// Number of partitions of `topic`.
     pub async fn partition_count(&self, topic: &str) -> Result<i32> {
-        let ps =
-            self.inner
-                .partitions_for(topic)
-                .await
-                .map_err(|e| match Error::from_krafka(e) {
-                    Error::Broker { code: 3, .. } => Error::TopicNotFound(topic.to_string()),
-                    e => e,
-                })?;
+        let ps = match &self.inner {
+            Inner::Plain(p) => p.partitions_for(topic).await,
+            Inner::Transactional(p) => p.partitions_for(topic).await,
+        }
+        .map_err(|e| match Error::from_krafka(e) {
+            Error::Broker { code: 3, .. } => Error::TopicNotFound(topic.to_string()),
+            e => e,
+        })?;
         Ok(ps.len() as i32)
     }
 
@@ -180,7 +205,11 @@ impl Producer {
         rec.partition = r.partition;
         rec.timestamp = r.timestamp;
         rec.headers = r.headers.into_iter().map(|h| (h.key, h.value)).collect();
-        let handle = self.inner.enqueue(rec).await.map_err(Error::from_krafka)?;
+        let handle = match &self.inner {
+            Inner::Plain(p) => p.enqueue(rec).await,
+            Inner::Transactional(p) => p.enqueue(rec).await,
+        }
+        .map_err(Error::from_krafka)?;
         let partition = handle.partition();
         Ok(PendingDelivery {
             partition,
@@ -197,11 +226,36 @@ impl Producer {
 
     /// Sends everything queued and waits for the acknowledgements.
     pub async fn flush(&self) -> Result<()> {
-        self.inner.flush().await.map_err(Error::from_krafka)
+        match &self.inner {
+            Inner::Plain(p) => p.flush().await,
+            Inner::Transactional(p) => p.flush().await,
+        }
+        .map_err(Error::from_krafka)
+    }
+
+    /// Commits the transaction: every record becomes visible at once.
+    pub async fn commit(&self) -> Result<()> {
+        match &self.inner {
+            Inner::Transactional(p) => p.commit().await.map_err(Error::from_krafka),
+            Inner::Plain(_) => Err(Error::Config("not a transactional producer".into())),
+        }
+    }
+
+    /// Aborts the transaction: no record becomes visible to
+    /// `read_committed` readers.
+    pub async fn abort(&self) -> Result<()> {
+        match &self.inner {
+            Inner::Transactional(p) => p.abort().await.map_err(Error::from_krafka),
+            Inner::Plain(_) => Err(Error::Config("not a transactional producer".into())),
+        }
     }
 
     /// Flushes and releases connections.
     pub async fn close(self) -> Result<()> {
-        self.inner.close().await.map_err(Error::from_krafka)
+        match &self.inner {
+            Inner::Plain(p) => p.close().await,
+            Inner::Transactional(p) => p.close().await,
+        }
+        .map_err(Error::from_krafka)
     }
 }
