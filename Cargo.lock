@@ -2558,6 +2558,7 @@ dependencies = [
  "aws-credential-types",
  "bytes",
  "futures",
+ "jiff 1.1.0",
  "krafka",
  "serde",
  "thiserror 2.0.21",

@@ -14,6 +14,7 @@ mod probes;
 pub mod produce;
 pub mod records;
 mod spec;
+pub mod time;
 mod topics;
 mod types;
 
@@ -25,7 +26,7 @@ pub use error::{Error, Result};
 pub use groups::{
     BrokerFailure, CommittedOffset, GroupDescription, GroupLag, GroupListing, GroupListings,
     GroupMember, LagBasis, OffsetPlan, OffsetTarget, PartitionLag, PartitionOutcome, PlannedOffset,
-    TopicGroupLag, TopicLag, TopicPartitions, format_rfc3339_ms,
+    StreamsInfo, StreamsMemberTasks, StreamsSubtopology, TopicGroupLag, TopicLag, TopicPartitions,
 };
 pub use spec::{AwsIamSpec, ConnectSpec, OidcSpec, ProxySpec, SaslSpec, SecurityProtocol, TlsSpec};
 pub use topics::{

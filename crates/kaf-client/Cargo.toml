@@ -17,6 +17,7 @@ aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
+jiff.workspace = true
 # zstd: `kaf produce --compression zstd` (RFC 0006).
 krafka = { workspace = true, features = ["zstd"] }
 serde.workspace = true

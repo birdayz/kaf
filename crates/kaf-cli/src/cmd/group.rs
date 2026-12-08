@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use super::topic::ensure_writable;
 use crate::Ctx;
+use crate::cmd::codec_args::DecodeArgs;
 use crate::output::{Cell, Column, Style, Table, bar, group_digits};
 
 /// Width of inline lag bars.
@@ -90,6 +91,44 @@ pub enum GroupCmd {
         #[command(flatten)]
         basis: BasisArgs,
     },
+    /// Show the records at a group's committed offsets
+    #[command(long_about = "Show the records at a group's committed offsets.\n\n\
+        For each partition with a committed offset C, prints the records from \
+        C-B through C+A (kaf 0.2 semantics), so by default the next record the \
+        group will read. The group is never joined and nothing is committed. \
+        Output follows -o like `kaf consume`.")]
+    Peek {
+        group: String,
+        /// Only these topics (repeatable, or comma-separated)
+        #[arg(
+            short = 't',
+            long = "topic",
+            visible_alias = "topics",
+            value_delimiter = ',',
+            value_name = "TOPIC"
+        )]
+        topics: Vec<String>,
+        /// Only these partitions
+        #[arg(
+            short = 'p',
+            long = "partitions",
+            visible_alias = "partition",
+            value_delimiter = ',',
+            value_name = "P"
+        )]
+        partitions: Vec<i32>,
+        /// Records to show before the committed offset
+        #[arg(short = 'B', long, value_name = "N", default_value_t = 0)]
+        before: u64,
+        /// Records to show after the committed offset
+        #[arg(short = 'A', long, value_name = "N", default_value_t = 0)]
+        after: u64,
+        /// Skip records of aborted transactions
+        #[arg(long)]
+        read_committed: bool,
+        #[command(flatten)]
+        decode: DecodeArgs,
+    },
     /// Delete consumer groups (they must have no active members)
     Delete {
         #[arg(required = true, value_name = "GROUP")]
@@ -152,6 +191,24 @@ pub async fn run(ctx: &Ctx, cmd: GroupCmd) -> anyhow::Result<()> {
             no_members,
             basis,
         } => describe(ctx, &group, &topics, no_members, basis.basis()).await,
+        GroupCmd::Peek {
+            group,
+            topics,
+            partitions,
+            before,
+            after,
+            read_committed,
+            decode,
+        } => {
+            let sel = PeekSelection {
+                topics,
+                partitions,
+                before,
+                after,
+                read_committed,
+            };
+            peek(ctx, &group, &sel, &decode).await
+        }
         GroupCmd::Delete { groups } => delete(ctx, &groups).await,
         GroupCmd::DeleteOffsets {
             group,
@@ -209,30 +266,38 @@ pub async fn list(ctx: &Ctx, args: ListArgs) -> anyhow::Result<()> {
             )
         })
         .collect();
-    // Share groups (KIP-932) have their own describe API; they're listed only.
-    let names: Vec<String> = listings
+    // Each group type is described with its own protocol (audit G9).
+    let mut described: BTreeMap<String, GroupDescription> = BTreeMap::new();
+    for (g, d) in listings
         .groups
         .iter()
-        .filter(|g| g.group_type != "share")
-        .map(|g| g.name.clone())
-        .collect();
-    let mut described: BTreeMap<String, GroupDescription> = BTreeMap::new();
-    for (name, d) in names.iter().zip(client.describe_groups(&names).await?) {
+        .zip(client.describe_listed(&listings.groups).await?)
+    {
         match d {
             Ok(d) => {
-                described.insert(name.clone(), d);
+                described.insert(g.name.clone(), d);
             }
-            Err(e) => warnings.push(format!("cannot describe group {name}: {e}")),
+            Err(e) => warnings.push(format!("cannot describe group {}: {e}", g.name)),
         }
     }
+
     let mut lags: BTreeMap<String, i64> = BTreeMap::new();
     if args.lag {
-        let ds: Vec<GroupDescription> = described.values().cloned().collect();
-        for (d, lag) in ds
-            .iter()
-            .zip(client.groups_lag(&ds, args.basis.basis()).await?)
-        {
+        let basis = args.basis.basis();
+        let (share, plain): (Vec<_>, Vec<_>) = described
+            .values()
+            .cloned()
+            .partition(|d| d.group_type == "share");
+        for (d, lag) in plain.iter().zip(client.groups_lag(&plain, basis).await?) {
             match lag {
+                Ok(l) => {
+                    lags.insert(d.name.clone(), l.total_lag);
+                }
+                Err(e) => warnings.push(format!("cannot compute lag of group {}: {e}", d.name)),
+            }
+        }
+        for d in &share {
+            match client.share_group_lag(&d.name, basis).await {
                 Ok(l) => {
                     lags.insert(d.name.clone(), l.total_lag);
                 }
@@ -319,7 +384,16 @@ async fn describe(
         .describe_group(name)
         .await
         .map_err(|e| group_hint(e, name))?;
-    let lag = client.group_lag(&group, topics, basis).await?;
+    let lag = if group.group_type == "share" {
+        let mut l = client.share_group_lag(name, basis).await?;
+        if !topics.is_empty() {
+            l.partitions.retain(|p| topics.contains(&p.topic));
+            l.total_lag = l.partitions.iter().filter_map(|p| p.lag).sum();
+        }
+        l
+    } else {
+        client.group_lag(&group, topics, basis).await?
+    };
     let detail = GroupDetail {
         group: &group,
         lag_basis: lag.basis,
@@ -488,6 +562,33 @@ fn render_describe(
                 }
                 Cell::text(parts.join(" "))
             }
+            // Streams groups assign tasks (KIP-1071), not partitions.
+            None if g.streams.is_some() => {
+                let tasks = g
+                    .streams
+                    .iter()
+                    .flat_map(|s| &s.members)
+                    .find(|t| t.member_id == m.member_id);
+                let fmt = |label: &str, v: &[String]| {
+                    (!v.is_empty()).then(|| format!("{label} {}", v.join(",")))
+                };
+                let parts: Vec<String> = tasks
+                    .into_iter()
+                    .flat_map(|t| {
+                        [
+                            fmt("active", &t.active),
+                            fmt("standby", &t.standby),
+                            fmt("warmup", &t.warmup),
+                        ]
+                    })
+                    .flatten()
+                    .collect();
+                if parts.is_empty() {
+                    Cell::text("-").human("no tasks").style(Style::Muted)
+                } else {
+                    Cell::text(parts.join("; "))
+                }
+            }
             // Connect and other embedded protocols (audit G9).
             None => {
                 let p = g.protocol_type.as_deref().unwrap_or("unknown");
@@ -505,7 +606,102 @@ fn render_describe(
             Cell::text(m.rack.clone().unwrap_or_else(|| "-".into())),
         ]);
     }
-    out.write_table(w, &t)
+    out.write_table(w, &t)?;
+    if let Some(info) = &g.streams
+        && !info.subtopologies.is_empty()
+    {
+        writeln!(w)?;
+        writeln!(w, "{}", out.paint("TOPOLOGY", Style::Strong))?;
+        let mut t = Table::new(vec![
+            Column::left("SUBTOPOLOGY"),
+            Column::left("SOURCE TOPICS"),
+        ]);
+        for s in &info.subtopologies {
+            t.row(vec![
+                Cell::text(s.id.clone()),
+                Cell::text(s.source_topics.join(",")),
+            ]);
+        }
+        out.write_table(w, &t)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// group peek
+
+struct PeekSelection {
+    topics: Vec<String>,
+    partitions: Vec<i32>,
+    before: u64,
+    after: u64,
+    read_committed: bool,
+}
+
+async fn peek(
+    ctx: &Ctx,
+    group: &str,
+    sel: &PeekSelection,
+    decode: &DecodeArgs,
+) -> anyhow::Result<()> {
+    // Bad decoder flags fail before connecting.
+    let (decoder, codec) = decode.build(ctx)?;
+    let client = ctx.connect().await?;
+    // Unknown groups are an error, not an empty result.
+    client
+        .describe_group(group)
+        .await
+        .map_err(|e| group_hint(e, group))?;
+    let committed = client.committed_offsets(group, None).await?;
+    let mut by_topic: BTreeMap<String, Vec<(i32, i64)>> = BTreeMap::new();
+    for c in committed {
+        let Some(offset) = c.offset else { continue };
+        if !sel.topics.is_empty() && !sel.topics.contains(&c.topic) {
+            continue;
+        }
+        if !sel.partitions.is_empty() && !sel.partitions.contains(&c.partition) {
+            continue;
+        }
+        by_topic
+            .entry(c.topic)
+            .or_default()
+            .push((c.partition, offset));
+    }
+    for t in &sel.topics {
+        if !by_topic.contains_key(t) {
+            note(&format!("group {group} has no committed offsets on {t}"));
+        }
+    }
+    if by_topic.is_empty() {
+        bail!(
+            "group {group} has no committed offsets{}; nothing to peek at. See `kaf group describe {group}`",
+            if sel.topics.is_empty() && sel.partitions.is_empty() {
+                ""
+            } else {
+                " for the selected topics/partitions"
+            }
+        );
+    }
+    let mut printed = 0;
+    for (topic, offsets) in by_topic {
+        // C-B through C+A inclusive; ends are exclusive.
+        let ranges: Vec<(i32, i64, i64)> = offsets
+            .iter()
+            .map(|&(p, c)| {
+                let start = c.saturating_sub(i64::try_from(sel.before).unwrap_or(i64::MAX));
+                let end = c.saturating_add(i64::try_from(sel.after).unwrap_or(i64::MAX));
+                (p, start, end.saturating_add(1))
+            })
+            .collect();
+        let stream = client
+            .consume_ranges(&topic, &ranges, sel.read_committed)
+            .await?;
+        printed += crate::cmd::consume::print_peek(ctx, stream, &decoder, &codec).await?;
+    }
+    if printed == 0 {
+        note("No records at the committed offsets (the group may be caught up).");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
