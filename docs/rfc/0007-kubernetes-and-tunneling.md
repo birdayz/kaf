@@ -121,7 +121,8 @@ kaf reads the kubeconfig (kube-rs) and discovers clusters from operator resource
 
 The binary is also installable as `kubectl-kaf` (Krew). Invoked as `kubectl kaf`, it
 defaults to the current kube context/namespace and discovered clusters, e.g.
-`kubectl kaf topics` in a namespace with a single Kafka cluster.
+`kubectl kaf topics` in a namespace with a single Kafka cluster. Behavior and
+packaging: [docs/krew.md](../krew.md).
 
 ### TUI and app
 
@@ -156,10 +157,7 @@ Decisions made while implementing, deviating from or refining the text above:
   `~/.ssh/config` shares one SSH session. ssh's stderr becomes the error message.
   `KAF_SSH` overrides the binary. This resolves open question 1 for 2.0.
 - **`k8s-secret:` references** are read with the via's kube context (current context
-  otherwise). File settings (`TLS.cafile`) may be references too: the PEM is written to
-  `<cache dir>/kaf/k8s/` (mode 0600) because the TLS settings take paths. Client
-  certificate/key references are not supported yet (it would put private keys on disk;
-  needs in-memory PEM support in `TlsSpec`).
+  otherwise); see "In-memory PEM" below for TLS settings.
 - **Crates.** The port-forward dialer lives in `kaf-k8s` and implements
   `kaf_tunnel::Dialer`, so `kaf-tunnel` has no Kubernetes dependency.
 - **Discovery** lists Strimzi listeners from `spec` joined with `status.listeners`
@@ -180,7 +178,7 @@ Decisions made while implementing, deviating from or refining the text above:
   pods/portforward create, get on each referenced Secret) and names every missing rule,
   then saves and runs the connectivity check through the tunnel. Listener choice:
   internal before external, SCRAM/none before PLAIN before mTLS/OAuth. mTLS listeners
-  are not supported by `add k8s` yet. The interactive wizard entry is a follow-up.
+  use the Strimzi user's certificate Secret (see below).
 - **`kaf doctor`** with a via runs Config → **Tunnel** (start the route, map every
   bootstrap server, e.g. `kafka-bootstrap.kafka.svc:9092 → pod kafka/kafka-2:9092`, and
   open one connection) → kaf client → probes. The raw DNS/TCP/TLS/SASL steps use direct
@@ -189,8 +187,34 @@ Decisions made while implementing, deviating from or refining the text above:
   `proxy` (SOCKS5, host names resolved by the proxy) and `kaf doctor` uses it. Wiring it
   into `kaf schema` and record decoding (they build clients via
   `Profile::registry_client`, which does not know about started routes) is open.
-- **Not done yet:** the `kubectl-kaf` plugin,
-  TUI/app source grouping, discovered clusters without `config add` (open question 2).
+- **Schema Registry through the tunnel.** The registry client takes the cluster's
+  SOCKS5 endpoint (`socks5h`, so the proxy resolves in-cluster names and TLS still
+  verifies the original host) from the same started route as the Kafka client: one
+  tunnel per `via` per command. Routes start *lazily* (a local listener, no I/O)
+  and load the kubeconfig on first use or `Route::ready()`, so a registry client can
+  be built synchronously anywhere. Commands that need the registry (`schema`,
+  `schemas`, consume/produce/query decoding and encoding) go through `Ctx::registry()`.
+  A registry URL that is not an in-cluster address fails with a hint; `--via direct`
+  disables the tunnel. Discovery reports a Redpanda or Confluent Schema Registry
+  (and its CA); `config add k8s` writes the URL, the CA reference and, for Redpanda,
+  the Kafka user as registry credentials (RFC 0002). Failures of the tunnel are
+  appended to the command's error (`; tunnel: ...`).
+- **In-memory PEM for `k8s-secret:`.** `TLS.cafile`, `TLS.clientfile` and
+  `TLS.clientkeyfile` (and the registry's `TLS.cafile`) accept `k8s-secret:`
+  references that are held in memory only (zeroized client key, redacted in
+  `Debug`); nothing is written to disk. This supersedes the 0600 cache file of the
+  first iteration. `clientfile` and `clientkeyfile` must be both files or both
+  references. Strimzi mutual-TLS users (`user.crt`/`user.key` in the user Secret)
+  are therefore supported by `config add k8s` (`--user` picks one).
+- **kubectl plugin mode** (`kubectl-kaf` as `argv[0]`): current context/namespace,
+  the single discovered cluster by default, `--context`/`--namespace` spellings;
+  see docs/krew.md. A "Kubernetes" entry in the interactive `kaf config add` wizard
+  walks through context, cluster, listener and user.
+- **Not done yet:** TUI grouping by source, discovered clusters appearing without
+  `config add` outside the plugin (open question 2), Schema Registry tools in
+  `kaf mcp` (they can use `Profile::schema_registry_via`), Schema Registry client
+  certificates from Secrets, discovery of Redpanda external listeners and of
+  Confluent for Kubernetes credentials, OAuth/LDAP listeners in `config add k8s`.
 
 ## Crates (amends RFC 0001)
 

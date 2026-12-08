@@ -137,3 +137,63 @@ async fn admin_produce_consume_through_k8s_tunnel() {
     assert!(deleted.iter().all(|(_, r)| r.is_ok()));
     assert!(route.last_error().is_none(), "{:?}", route.last_error());
 }
+
+/// Needs the full `crates/kaf-k8s/tests/k3d/setup.sh` cluster: Strimzi-shaped
+/// resources with a mutual-TLS listener and a stand-in Schema Registry.
+/// Set `KAF_TEST_K8S_CONTEXT` and `KAF_TEST_K8S_NAMESPACE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovered_mtls_listener_and_registry_through_the_tunnel() {
+    use kaf_core::config::Config;
+    use kaf_core::k8s::{Credentials, cluster_entry, select_listener};
+    use kaf_k8s::{KubeContext, Scope};
+
+    let (Ok(context), Ok(ns)) = (
+        std::env::var("KAF_TEST_K8S_CONTEXT"),
+        std::env::var("KAF_TEST_K8S_NAMESPACE"),
+    ) else {
+        eprintln!("skipped: set KAF_TEST_K8S_CONTEXT and KAF_TEST_K8S_NAMESPACE");
+        return;
+    };
+    let kube = KubeContext::connect(Some(&context), Some(&ns))
+        .await
+        .unwrap();
+    let found = kaf_k8s::discover(&kube, &Scope::Namespace(ns.clone()))
+        .await
+        .unwrap();
+    let cluster = found
+        .clusters
+        .iter()
+        .find(|c| c.name == "my-cluster")
+        .unwrap();
+    let listener = select_listener(cluster, Some("tls")).unwrap();
+    let mut entry = cluster_entry(cluster, listener, &context, None, &Credentials::Auto)
+        .unwrap()
+        .cluster;
+    entry.schema_registry_url = format!("http://schema-registry.{ns}.svc:8081");
+    let tls = entry.tls.clone().unwrap();
+    assert!(tls.clientkeyfile.starts_with("k8s-secret:"), "{tls:?}");
+    let config = Config {
+        current_cluster: entry.name.clone(),
+        clusters: vec![entry],
+        ..Default::default()
+    };
+    let profile = Profile::select(&config, &Overrides::default()).unwrap();
+
+    // The CA, client certificate and key are read from Secrets into memory.
+    let route = via::start(&profile.via().unwrap().unwrap()).await.unwrap();
+    let mut spec = profile.connect_spec().unwrap();
+    let t = spec.tls.as_ref().unwrap();
+    assert!(t.ca_pem.is_some() && t.client_identity.is_some());
+    assert!(t.ca_file.is_none() && t.client_cert_file.is_none() && t.client_key_file.is_none());
+    spec.proxy = route.proxy();
+    let client = Client::connect(&spec).await.unwrap();
+    assert_eq!(client.describe_cluster().await.unwrap().brokers.len(), 3);
+
+    // The Schema Registry Service is reached through the same tunnel.
+    let registry = profile.schema_registry_via(Some(&route)).unwrap().unwrap();
+    assert_eq!(
+        registry.subjects(None, false).await.unwrap(),
+        ["k8s-demo-value"]
+    );
+    assert!(route.last_error().is_none(), "{:?}", route.last_error());
+}

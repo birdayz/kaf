@@ -30,7 +30,7 @@ async fn ctx() -> Option<KubeContext> {
 }
 
 #[tokio::test]
-async fn discovers_the_plain_statefulset() {
+async fn discovers_the_strimzi_shaped_cluster() {
     let Some(ctx) = ctx().await else { return };
     let ns = ctx.namespace().to_string();
     let d = kaf_k8s::discover(&ctx, &Scope::Namespace(ns.clone()))
@@ -40,14 +40,25 @@ async fn discovers_the_plain_statefulset() {
     let names: Vec<_> = d.clusters.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
-        ["kafka-bootstrap"],
-        "headless twin is folded into the bootstrap service"
+        ["my-cluster"],
+        "the bootstrap and headless Services belong to the Strimzi cluster; the registry is no Kafka"
     );
     let c = &d.clusters[0];
-    assert_eq!(c.source, Source::Service);
+    assert_eq!(c.source, Source::Strimzi);
+    let tls = c.listeners.iter().find(|l| l.name == "tls").unwrap();
+    assert_eq!(tls.bootstrap, format!("kafka-bootstrap.{ns}.svc:19095"));
+    assert_eq!(tls.auth, kaf_k8s::Auth::Tls);
     assert_eq!(
-        c.listeners[0].bootstrap,
-        format!("kafka-bootstrap.{ns}.svc:19092")
+        tls.ca,
+        Some(SecretKeyRef::new(
+            &ns,
+            "my-cluster-cluster-ca-cert",
+            "ca.crt"
+        ))
+    );
+    assert_eq!(
+        c.users[0].certificate,
+        Some(SecretKeyRef::new(&ns, "kaf-client", "user.crt"))
     );
 
     let all = kaf_k8s::discover(&ctx, &Scope::All).await.unwrap();

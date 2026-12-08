@@ -8,6 +8,10 @@ use crate::config::{Cluster, Config};
 use crate::secret::{self, SecretError};
 use crate::via::Via;
 
+/// Loads a `k8s-secret:` reference of a TLS setting into memory; `None` for
+/// file paths.
+type PemReader<'a> = dyn Fn(&str) -> Result<Option<Vec<u8>>, SecretError> + 'a;
+
 pub const DEFAULT_BROKER: &str = "localhost:9092";
 
 #[derive(Debug, thiserror::Error)]
@@ -132,7 +136,7 @@ impl Profile {
     fn build_spec(
         &self,
         resolve: &dyn Fn(&str) -> Result<String, SecretError>,
-        read_pem: &dyn Fn(&str) -> Result<Option<Vec<u8>>, SecretError>,
+        read_pem: &PemReader<'_>,
     ) -> Result<ConnectSpec, ProfileError> {
         let c = &self.cluster;
         let invalid = |message: String| ProfileError::Invalid {
@@ -203,12 +207,11 @@ impl Profile {
             };
             // `k8s-secret:` references are loaded into memory (no files, so
             // private keys never touch the disk); anything else is a path.
-            match cafile {
-                Some(f) => match read_pem(&f).map_err(secret_err)? {
+            if let Some(f) = cafile {
+                match read_pem(&f).map_err(secret_err)? {
                     Some(pem) => spec.ca_pem = Some(pem),
                     None => spec.ca_file = Some(f),
-                },
-                None => {}
+                }
             }
             if let (Some(cert), Some(key)) = (clientfile, clientkeyfile) {
                 let is_ref = |s: &str| s.starts_with("k8s-secret:");

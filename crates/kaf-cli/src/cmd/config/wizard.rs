@@ -524,7 +524,11 @@ async fn kubernetes(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
                     l.name,
                     l.bootstrap,
                     if l.tls { "TLS, " } else { "" },
-                    l.auth,
+                    if l.auth == Auth::Tls {
+                        "mutual TLS".to_string()
+                    } else {
+                        l.auth.to_string()
+                    },
                     if l.external { ", external" } else { "" }
                 ),
                 l,

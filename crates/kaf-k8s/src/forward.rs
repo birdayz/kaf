@@ -173,7 +173,7 @@ impl PortForwardDialer {
         let hint = if host.contains(".svc") || host.parse::<IpAddr>().is_ok() {
             ""
         } else {
-            " (if this is not an in-cluster address, it can't be reached through the k8s tunnel; use the cluster's internal listener)"
+            " (not an in-cluster address, so the k8s tunnel can't reach it: use the in-cluster Service address, e.g. the cluster's internal listener or registry Service, or --via direct)"
         };
         Err(DialError::unreachable(format!(
             "cannot map {host}:{port} to a pod ({}): {}{hint}",

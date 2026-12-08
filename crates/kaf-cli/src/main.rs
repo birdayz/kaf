@@ -315,7 +315,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
     if let Command::Ui(args) = cli.command {
         return cmd::ui::run(&ctx, args);
     }
-    rt.block_on(async {
+    let result = rt.block_on(async {
         match cli.command {
             Command::Config(c) => cmd::config::run(&mut ctx, c).await,
             Command::K8s(c) => cmd::k8s::run(&ctx, c).await,
@@ -337,5 +337,24 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             #[cfg(feature = "tui")]
             Command::Ui(_) => unreachable!(),
         }
-    })
+    });
+    result.map_err(|e| with_tunnel_error(&ctx, e))
+}
+
+/// The Kafka and Schema Registry clients only see a generic SOCKS5 failure
+/// when the tunnel cannot reach something; say why (RFC 0007).
+fn with_tunnel_error(ctx: &Ctx, e: anyhow::Error) -> anyhow::Error {
+    let msg = format!("{e:#}");
+    if msg.contains("tunnel: ") {
+        return e;
+    }
+    let last = ctx
+        .routes
+        .lock()
+        .ok()
+        .and_then(|r| r.values().find_map(|r| r.last_error()));
+    match last {
+        Some(t) => anyhow::anyhow!("{msg}; tunnel: {t}"),
+        None => e,
+    }
 }

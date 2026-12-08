@@ -26,5 +26,7 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0008](rfc/0008-kafka-protocol-as-protobuf.md) | The Kafka protocol as generated protobuf | Deferred |
 | [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Draft |
 
+Guides: [kubectl plugin and Krew packaging](krew.md).
+
 Background: [kaf 0.2 audit](kaf-0.2-audit.md) — every known bug and protocol issue in
 the Go implementation, with the RFC that resolves it.
