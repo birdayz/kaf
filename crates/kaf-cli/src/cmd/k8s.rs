@@ -46,7 +46,14 @@ pub async fn run(ctx: &Ctx, cmd: K8sCmd) -> anyhow::Result<()> {
 }
 
 async fn ls(ctx: &Ctx, a: LsArgs) -> anyhow::Result<()> {
-    let kube = KubeContext::connect(a.kube.context.as_deref(), a.kube.namespace.as_deref()).await?;
+    let kube = KubeContext::connect(
+        a.kube.context.as_deref().or(ctx.kube_context.as_deref()),
+        a.kube
+            .namespace
+            .as_deref()
+            .or(ctx.kube_namespace.as_deref()),
+    )
+    .await?;
     let scope = if a.all_namespaces {
         Scope::All
     } else {
@@ -169,8 +176,15 @@ pub async fn add(ctx: &mut Ctx, a: AddArgs) -> anyhow::Result<()> {
         },
         None => (None, None),
     };
-    let ns_hint = arg_ns.clone().or_else(|| a.kube.namespace.clone());
-    let kube = KubeContext::connect(a.kube.context.as_deref(), ns_hint.as_deref()).await?;
+    let ns_hint = arg_ns
+        .clone()
+        .or_else(|| a.kube.namespace.clone())
+        .or_else(|| ctx.kube_namespace.clone());
+    let kube = KubeContext::connect(
+        a.kube.context.as_deref().or(ctx.kube_context.as_deref()),
+        ns_hint.as_deref(),
+    )
+    .await?;
 
     let cluster = pick_cluster(&kube, ns_hint.is_some(), arg_name.as_deref()).await?;
     let listener = select_listener(&cluster, a.listener.as_deref())?;

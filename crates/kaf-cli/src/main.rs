@@ -3,13 +3,14 @@
 mod cmd;
 mod confirm;
 mod output;
+mod plugin;
 mod record_out;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use kaf_core::config::{Config, ConfigPath};
 use kaf_core::profile::{Overrides, Profile};
 use kaf_core::via::Route;
@@ -69,6 +70,14 @@ struct Cli {
     /// socks5://host:port, or direct (overrides the cluster's via)
     #[arg(long, global = true, env = "KAF_VIA", value_name = "URL")]
     via: Option<String>,
+
+    /// Kube context for Kubernetes discovery (`kubectl kaf`) [default: current context]
+    #[arg(long, global = true, env = "KAF_KUBE_CONTEXT", value_name = "NAME")]
+    kube_context: Option<String>,
+
+    /// Kubernetes namespace for discovery (`kubectl kaf`) [default: the context's namespace]
+    #[arg(long, global = true, env = "KAF_KUBE_NAMESPACE", value_name = "NAME")]
+    kube_namespace: Option<String>,
 
     /// Skip confirmation prompts
     #[arg(short = 'y', long, global = true, alias = "noconfirm")]
@@ -134,6 +143,9 @@ pub struct Ctx {
     pub out: Out,
     /// `-y/--yes`: skip confirmation prompts.
     pub yes: bool,
+    /// `--kube-context` / `--kube-namespace`: where Kubernetes discovery looks.
+    pub kube_context: Option<String>,
+    pub kube_namespace: Option<String>,
     /// Started tunnels (RFC 0007), one per `via`; they live as long as the command.
     pub routes: std::sync::Mutex<std::collections::HashMap<String, Arc<Route>>>,
 }
@@ -218,8 +230,17 @@ impl Ctx {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    let plugin = plugin::invoked_as_plugin();
+    let cli = if plugin {
+        // `kubectl kaf ...`: kubectl's spelling of the kube flags, and usage
+        // that shows how the user typed it.
+        let cmd = Cli::command().bin_name("kubectl kaf");
+        let matches = cmd.get_matches_from(plugin::rewrite_args(std::env::args_os()));
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+    } else {
+        Cli::parse()
+    };
+    match run(cli, plugin) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if e.downcast_ref::<std::io::Error>()
@@ -240,7 +261,18 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> anyhow::Result<()> {
+/// Commands that talk to the selected cluster (the `kubectl kaf` plugin
+/// discovers one for these).
+fn needs_cluster(c: &Command) -> bool {
+    match c {
+        Command::Config(_) | Command::K8s(_) | Command::Completion { .. } => false,
+        #[cfg(feature = "mcp")]
+        Command::Mcp(_) => false,
+        _ => true,
+    }
+}
+
+fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
     if let Command::Completion { shell } = cli.command {
         clap_complete::generate(shell, &mut Cli::command(), "kaf", &mut std::io::stdout());
         return Ok(());
@@ -264,16 +296,25 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
         out: Out::new(cli.output, cli.no_headers, cli.color),
         yes: cli.yes,
+        kube_context: cli.kube_context.clone(),
+        kube_namespace: cli.kube_namespace.clone(),
         routes: Default::default(),
     };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    if plugin && needs_cluster(&cli.command) {
+        rt.block_on(plugin::use_discovered(
+            &mut ctx,
+            cli.kube_context.as_deref(),
+            cli.kube_namespace.as_deref(),
+        ))?;
+    }
     // The TUI runs its own multi-threaded runtime.
     #[cfg(feature = "tui")]
     if let Command::Ui(args) = cli.command {
         return cmd::ui::run(&ctx, args);
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     rt.block_on(async {
         match cli.command {
             Command::Config(c) => cmd::config::run(&mut ctx, c).await,

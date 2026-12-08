@@ -1,0 +1,266 @@
+//! `kubectl kaf`: kaf as a kubectl plugin (RFC 0007).
+//!
+//! Invoked as `kubectl-kaf` (Krew installs a symlink with that name; kubectl
+//! runs it for `kubectl kaf ...`), kaf defaults to the *current kube context
+//! and namespace*: without `-c`/`-b` it discovers Kafka clusters there and, if
+//! exactly one exists, connects to it through the tunnel, so `kubectl kaf
+//! topics` works with no config. Entries saved in the kaf config still work
+//! (`-c NAME`), and `-c NAME` or `-c NAMESPACE/NAME` also selects a discovered
+//! cluster. Nothing discovered is written to the config.
+
+use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
+use std::path::Path;
+
+use anyhow::{anyhow, bail};
+use kaf_core::k8s::{Credentials, cluster_entry, select_listener};
+use kaf_k8s::{DiscoveredCluster, KubeContext, Scope};
+
+use crate::Ctx;
+
+/// Name kubectl plugins must have for `kubectl kaf`.
+const PLUGIN_NAME: &str = "kubectl-kaf";
+
+/// Whether this process was started as the kubectl plugin: `argv[0]` is
+/// `kubectl-kaf` (also `kubectl-kaf.exe`), or `KAF_KUBECTL_PLUGIN=1`.
+pub fn invoked_as_plugin() -> bool {
+    let env = std::env::var_os("KAF_KUBECTL_PLUGIN").is_some_and(|v| v == "1");
+    env || std::env::args_os()
+        .next()
+        .is_some_and(|a| is_plugin_name(&a))
+}
+
+fn is_plugin_name(argv0: &OsStr) -> bool {
+    Path::new(argv0)
+        .file_stem()
+        .is_some_and(|s| s == PLUGIN_NAME)
+}
+
+/// kubectl users expect its own spelling of the kube flags: `--context X` and
+/// `--namespace X` (also `=` forms) become kaf's global `--kube-context` and
+/// `--kube-namespace`. (`-n` already means other things in kaf, e.g. `--tail`.)
+pub fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .map(|a| {
+            let Some(s) = a.to_str() else { return a };
+            for (from, to) in [
+                ("--context", "--kube-context"),
+                ("--namespace", "--kube-namespace"),
+            ] {
+                if s == from {
+                    return to.into();
+                }
+                if let Some(v) = s.strip_prefix(from).and_then(|r| r.strip_prefix('=')) {
+                    return format!("{to}={v}").into();
+                }
+            }
+            a
+        })
+        .collect()
+}
+
+/// Picks the cluster `name` (`NAME`, `NAMESPACE/NAME` or the config name
+/// `k8s/NAMESPACE/NAME`) among `found`, or the only one when `name` is `None`.
+pub fn choose<'a>(
+    found: &'a [DiscoveredCluster],
+    name: Option<&str>,
+    place: &str,
+) -> anyhow::Result<&'a DiscoveredCluster> {
+    let matching: Vec<&DiscoveredCluster> = found
+        .iter()
+        .filter(|c| match name {
+            None => true,
+            Some(n) => {
+                let n = n.trim_start_matches("k8s/");
+                n == c.name || n == format!("{}/{}", c.namespace, c.name)
+            }
+        })
+        .collect();
+    let all = || {
+        found
+            .iter()
+            .map(|c| format!("{}/{}", c.namespace, c.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (matching.as_slice(), name) {
+        ([one], _) => Ok(one),
+        ([], Some(n)) => bail!(
+            "no Kafka cluster {n:?} in the config or in {}; discovered here: {}",
+            place,
+            if found.is_empty() {
+                "none".into()
+            } else {
+                all()
+            }
+        ),
+        ([], None) => bail!(
+            "no Kafka clusters found in {}; try `kubectl kaf k8s ls -A`, switch namespace with --namespace, or add one with `kubectl kaf config add`",
+            place
+        ),
+        (many, _) => bail!(
+            "several Kafka clusters in {}: {}; pick one with -c NAMESPACE/NAME",
+            place,
+            many.iter()
+                .map(|c| format!("{}/{}", c.namespace, c.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Makes the selected cluster the discovered one, unless the user named a
+/// cluster of the config or gave brokers. Adds an in-memory config entry and
+/// selects it, so every command works unchanged.
+pub async fn use_discovered(
+    ctx: &mut Ctx,
+    kube_context: Option<&str>,
+    kube_namespace: Option<&str>,
+) -> anyhow::Result<()> {
+    if ctx.overrides.brokers.is_some() {
+        return Ok(());
+    }
+    let name = ctx.overrides.cluster.clone();
+    if let Some(n) = &name
+        && ctx.config.cluster(n).is_some()
+    {
+        return Ok(());
+    }
+    // NAMESPACE/NAME names the namespace to look in.
+    let ns_from_name = name
+        .as_deref()
+        .map(|n| n.trim_start_matches("k8s/"))
+        .and_then(|n| n.split_once('/'))
+        .map(|(ns, _)| ns.to_string());
+    let kube =
+        KubeContext::connect(kube_context, ns_from_name.as_deref().or(kube_namespace)).await?;
+    let found = kaf_k8s::discover(&kube, &Scope::Namespace(kube.namespace().to_string())).await?;
+    let mut warnings = found.warnings.clone();
+    warnings.dedup();
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    let cluster = choose(&found.clusters, name.as_deref(), &kube.describe())?;
+    let listener = select_listener(cluster, None)?;
+    let context = kube
+        .context()
+        .ok_or_else(|| anyhow!("in-cluster configuration has no kube context name"))?;
+    let entry = cluster_entry(cluster, listener, context, None, &Credentials::Auto).map_err(|e| {
+        anyhow!(
+            "{e}\nhint: save an entry with the right user: `kubectl kaf config add k8s {}/{} --user NAME`, then use -c {}",
+            cluster.namespace,
+            cluster.name,
+            cluster.config_name()
+        )
+    })?;
+    if std::io::stderr().is_terminal() {
+        eprintln!(
+            "kubectl kaf: {}/{} ({} listener {}) in {}",
+            cluster.namespace,
+            cluster.name,
+            cluster.source.as_str(),
+            listener.name,
+            kube.describe()
+        );
+    }
+    for note in &entry.notes {
+        eprintln!("note: {note}");
+    }
+    let entry_name = entry.cluster.name.clone();
+    ctx.config.upsert_cluster(entry.cluster);
+    ctx.overrides.cluster = Some(entry_name);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_the_plugin_name() {
+        for yes in [
+            "kubectl-kaf",
+            "/home/me/.krew/bin/kubectl-kaf",
+            "kubectl-kaf.exe",
+            "C:\\krew\\bin\\kubectl-kaf.exe",
+        ] {
+            // Windows-style paths only split on the host's separator.
+            if yes.contains('\\') && !cfg!(windows) {
+                continue;
+            }
+            assert!(is_plugin_name(OsStr::new(yes)), "{yes}");
+        }
+        for no in ["kaf", "kubectl", "kubectl-kafka", "/usr/bin/kaf"] {
+            assert!(!is_plugin_name(OsStr::new(no)), "{no}");
+        }
+    }
+
+    fn discovered(ns: &str, name: &str) -> DiscoveredCluster {
+        DiscoveredCluster {
+            namespace: ns.into(),
+            name: name.into(),
+            source: kaf_k8s::Source::Strimzi,
+            ready: Some(true),
+            listeners: vec![],
+            schema_registry: None,
+            schema_registry_ca: None,
+            users: vec![],
+        }
+    }
+
+    #[test]
+    fn picks_the_single_cluster_or_explains() {
+        let place = "context dev, namespace kafka";
+        let one = [discovered("kafka", "a")];
+        assert_eq!(choose(&one, None, place).unwrap().name, "a");
+        assert_eq!(choose(&one, Some("kafka/a"), place).unwrap().name, "a");
+        assert_eq!(choose(&one, Some("k8s/kafka/a"), place).unwrap().name, "a");
+        let err = choose(&one, Some("zzz"), place).unwrap_err().to_string();
+        assert!(err.contains("discovered here: kafka/a"), "{err}");
+
+        let none: [DiscoveredCluster; 0] = [];
+        let err = choose(&none, None, place).unwrap_err().to_string();
+        assert!(
+            err.contains("no Kafka clusters found in context dev"),
+            "{err}"
+        );
+        assert!(err.contains("kubectl kaf k8s ls -A"), "{err}");
+
+        let two = [discovered("kafka", "a"), discovered("kafka", "b")];
+        let err = choose(&two, None, place).unwrap_err().to_string();
+        assert!(
+            err.contains("kafka/a, kafka/b") && err.contains("-c NAMESPACE/NAME"),
+            "{err}"
+        );
+        assert_eq!(choose(&two, Some("b"), place).unwrap().name, "b");
+    }
+
+    #[test]
+    fn maps_kubectl_flag_spellings() {
+        let args = [
+            "kubectl-kaf",
+            "--context",
+            "prod",
+            "--namespace=kafka",
+            "topics",
+            "-n",
+            "5",
+        ];
+        let out: Vec<String> = rewrite_args(args.map(OsString::from))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            out,
+            [
+                "kubectl-kaf",
+                "--kube-context",
+                "prod",
+                "--kube-namespace=kafka",
+                "topics",
+                "-n",
+                "5"
+            ]
+        );
+    }
+}
