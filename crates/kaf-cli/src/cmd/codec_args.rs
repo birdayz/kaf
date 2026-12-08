@@ -72,6 +72,10 @@ struct JsonFor {
 }
 
 impl ValueDecoder for JsonFor {
+    fn needs_prepare(&self) -> bool {
+        false
+    }
+
     fn decode(
         &self,
         topic: &str,

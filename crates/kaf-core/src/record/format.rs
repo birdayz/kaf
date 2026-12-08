@@ -31,13 +31,16 @@ impl DecodedRecord {
     pub async fn decode(record: Record, decoder: &dyn ValueDecoder) -> Self {
         let topic = record.topic.as_str();
         let headers = record.headers.as_slice();
+        let prepare = decoder.needs_prepare();
         let mut out = [None, None];
         for (slot, (bytes, is_key)) in out.iter_mut().zip([
             (record.key.as_deref(), true),
             (record.value.as_deref(), false),
         ]) {
             if let Some(b) = bytes {
-                decoder.prepare(topic, headers, b, is_key).await;
+                if prepare {
+                    decoder.prepare(topic, headers, b, is_key).await;
+                }
                 *slot = decoder.decode(topic, headers, b, is_key);
             }
         }

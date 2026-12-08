@@ -17,32 +17,68 @@ pub fn parse_compact(bytes: &[u8]) -> Option<Box<RawValue>> {
         return None;
     }
     let raw: &RawValue = serde_json::from_str(text).ok()?;
-    RawValue::from_string(minify(raw.get())).ok()
+    match minified(raw.get()) {
+        // Machine-written JSON is usually compact already: one validation, one copy.
+        None => Some(raw.to_owned()),
+        Some(compact) => RawValue::from_string(compact).ok(),
+    }
 }
 
 /// Removes whitespace outside strings. `text` must be valid JSON.
 pub fn minify(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in text.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            out.push(c);
-        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
-            out.push(c);
+    minified(text).unwrap_or_else(|| text.to_owned())
+}
+
+/// `text` without whitespace outside strings, or `None` if it has none.
+fn minified(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = text_whitespace_from(b, 0)?;
+    let mut out = String::with_capacity(b.len());
+    let mut copied = 0;
+    loop {
+        // b[i] is whitespace outside a string; non-ASCII bytes never match,
+        // so the slices below split on character boundaries.
+        out.push_str(&text[copied..i]);
+        let mut next = i + 1;
+        while next < b.len() && is_ws(b[next]) {
+            next += 1;
+        }
+        copied = next;
+        match text_whitespace_from(b, next) {
+            Some(n) => i = n,
+            None => break,
         }
     }
-    out
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+fn is_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Index of the first whitespace byte at or after `from` that is outside a
+/// string (`from` must be outside a string).
+fn text_whitespace_from(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            c if is_ws(c) => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// A lexical JSON token, for renderers (pretty printing, highlighting).
@@ -165,6 +201,18 @@ mod tests {
         );
         let big = parse_compact(b"12345678901234567890123.000").unwrap();
         assert_eq!(big.get(), "12345678901234567890123.000");
+    }
+
+    #[test]
+    fn minify_edge_cases() {
+        assert_eq!(minify(r#"{"a":1}"#), r#"{"a":1}"#);
+        assert_eq!(minify(" \t[ ] \r\n"), "[]");
+        // Escaped backslash before the closing quote, then whitespace.
+        assert_eq!(minify(r#"[ "a\\" , "b c\" " ]"#), r#"["a\\","b c\" "]"#);
+        // Non-ASCII text next to whitespace.
+        assert_eq!(minify("{ \"é\" : \"ü ö\" }"), "{\"é\":\"ü ö\"}");
+        let pretty = parse_compact(b"{\n  \"a\": [1, 2],\n  \"b\": \"x y\"\n}\n").unwrap();
+        assert_eq!(pretty.get(), r#"{"a":[1,2],"b":"x y"}"#);
     }
 
     #[test]

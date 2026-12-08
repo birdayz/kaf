@@ -69,6 +69,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 jiff = "1"
 minijinja = "3"
 regex = "1"
+criterion = { version = "0.5", default-features = false }
 insta = { version = "1", features = ["json"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
 schemars = "1"
@@ -108,7 +109,51 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Release builds trade a little speed outside the data path for a much smaller
+# binary (docs/performance.md): dependencies are built for size ("s"), the crates
+# that touch every record are built for speed, and panics abort (no unwind
+# tables; the TUI's panic hook still restores the terminal first).
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
+panic = "abort"
+opt-level = "s"
+
+[profile.release.package.kaf]
+opt-level = 3
+[profile.release.package.kaf-core]
+opt-level = 3
+[profile.release.package.kaf-client]
+opt-level = 3
+[profile.release.package.kaf-codec]
+opt-level = 3
+[profile.release.package.krafka]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.serde]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.crc32c]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.itoa]
+opt-level = 3
+[profile.release.package.ryu]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.jiff]
+opt-level = 3
+
+# Symbols kept, for binary size and profiling work (docs/performance.md):
+# cargo build --profile release-sym
+[profile.release-sym]
+inherits = "release"
+strip = false
+debug = 0
