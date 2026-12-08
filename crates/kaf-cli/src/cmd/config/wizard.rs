@@ -18,6 +18,7 @@ const CONFLUENT: &str = "Confluent Cloud";
 const REDPANDA: &str = "Redpanda Cloud";
 const MSK: &str = "Amazon MSK";
 const EVENTHUBS: &str = "Azure Event Hubs";
+const KUBERNETES: &str = "Kubernetes (Strimzi, Redpanda, Confluent, any Kafka Service)";
 const GENERIC: &str = "Other (SASL, TLS, OAuth, mTLS)";
 
 pub async fn run(ctx: &mut Ctx, common: &AddCommon) -> anyhow::Result<()> {
@@ -27,7 +28,7 @@ pub async fn run(ctx: &mut Ctx, common: &AddCommon) -> anyhow::Result<()> {
              `kaf config add confluent|redpanda|msk|eventhubs|generic NAME ...` (see --help)"
         );
     }
-    match ask(ctx) {
+    match ask(ctx).await {
         Ok((cluster, warnings)) => {
             // The user confirmed overwriting in the name prompt.
             let common = AddCommon {
@@ -46,12 +47,17 @@ pub async fn run(ctx: &mut Ctx, common: &AddCommon) -> anyhow::Result<()> {
     }
 }
 
-fn ask(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
+async fn ask(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
     let kind = Select::new(
         "Where is your cluster?",
-        vec![LOCAL, CONFLUENT, REDPANDA, MSK, EVENTHUBS, GENERIC],
+        vec![
+            LOCAL, KUBERNETES, CONFLUENT, REDPANDA, MSK, EVENTHUBS, GENERIC,
+        ],
     )
     .prompt()?;
+    if kind == KUBERNETES {
+        return kubernetes(ctx).await;
+    }
     let default_name = match kind {
         LOCAL => "local",
         CONFLUENT => "confluent",
@@ -431,4 +437,156 @@ fn generic(name: &str) -> anyhow::Result<Cluster> {
         }
     }
     Ok(c)
+}
+
+/// "Kubernetes": pick a context, a discovered cluster, a listener and
+/// credentials; the entry tunnels through the Kubernetes API and references
+/// secrets in the cluster (RFC 0007).
+async fn kubernetes(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
+    use kaf_core::k8s::{Credentials as K8sCreds, cluster_entry};
+    use kaf_k8s::{Auth, DiscoveredCluster, KubeContext, Listener, Scope};
+
+    struct Choice<T>(String, T);
+    impl<T> std::fmt::Display for Choice<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    let kube_contexts = kaf_k8s::contexts()?;
+    if kube_contexts.names.is_empty() {
+        bail!("the kubeconfig has no contexts; configure kubectl first");
+    }
+    let context = match (&ctx.kube_context, kube_contexts.names.as_slice()) {
+        (Some(c), _) => c.clone(),
+        (None, [only]) => only.clone(),
+        (None, names) => {
+            let cursor = kube_contexts
+                .current
+                .as_ref()
+                .and_then(|c| names.iter().position(|n| n == c))
+                .unwrap_or(0);
+            Select::new("Kubernetes context", names.to_vec())
+                .with_starting_cursor(cursor)
+                .prompt()?
+        }
+    };
+    let kube = KubeContext::connect(Some(&context), ctx.kube_namespace.as_deref()).await?;
+    eprintln!("Looking for Kafka clusters in {}...", kube.describe());
+    let mut found = kaf_k8s::discover(&kube, &Scope::All).await?;
+    if found.clusters.is_empty() {
+        // Namespace-scoped users can't list everything.
+        let ns = kaf_k8s::discover(&kube, &Scope::Namespace(kube.namespace().to_string())).await?;
+        if !ns.clusters.is_empty() {
+            found = ns;
+        }
+    }
+    for w in &found.warnings {
+        eprintln!("warning: {w}");
+    }
+    if found.clusters.is_empty() {
+        bail!(
+            "no Kafka clusters found in {}; Strimzi, Redpanda Operator, Confluent for Kubernetes and Services with Kafka ports are detected (see `kaf k8s ls -A`)",
+            kube.describe()
+        );
+    }
+
+    let choices: Vec<Choice<&DiscoveredCluster>> = found
+        .clusters
+        .iter()
+        .map(|c| {
+            Choice(
+                format!(
+                    "{}/{}  ({}, {} listener{})",
+                    c.namespace,
+                    c.name,
+                    c.source.as_str(),
+                    c.listeners.len(),
+                    if c.listeners.len() == 1 { "" } else { "s" }
+                ),
+                c,
+            )
+        })
+        .collect();
+    let cluster = match choices.as_slice() {
+        [only] => only.1,
+        _ => Select::new("Kafka cluster", choices).prompt()?.1,
+    };
+
+    let preferred = cluster.preferred_listener().map(|l| l.name.clone());
+    let listener_choices: Vec<Choice<&Listener>> = cluster
+        .listeners
+        .iter()
+        .map(|l| {
+            Choice(
+                format!(
+                    "{}  {}  [{}{}{}]",
+                    l.name,
+                    l.bootstrap,
+                    if l.tls { "TLS, " } else { "" },
+                    l.auth,
+                    if l.external { ", external" } else { "" }
+                ),
+                l,
+            )
+        })
+        .collect();
+    if listener_choices.is_empty() {
+        bail!("{} has no listeners", cluster.config_name());
+    }
+    let cursor = listener_choices
+        .iter()
+        .position(|c| Some(&c.1.name) == preferred.as_ref())
+        .unwrap_or(0);
+    let listener = match listener_choices.as_slice() {
+        [only] => only.1,
+        _ => {
+            Select::new("Listener (internal ones use the tunnel)", listener_choices)
+                .with_starting_cursor(cursor)
+                .prompt()?
+                .1
+        }
+    };
+
+    // Credentials: a discovered user, or typed ones.
+    let creds = {
+        let mechanism = listener.auth.sasl_mechanism();
+        let users: Vec<_> = cluster
+            .users
+            .iter()
+            .filter(|u| match listener.auth {
+                Auth::Tls => u.certificate.is_some(),
+                _ => u.password.is_some() && u.auth.sasl_mechanism() == mechanism,
+            })
+            .collect();
+        let needs = !matches!(listener.auth, Auth::None);
+        match (users.as_slice(), needs) {
+            (_, false) => K8sCreds::Auto,
+            ([only], _) => K8sCreds::User(only.name.clone()),
+            ([], _) if listener.auth == Auth::Tls => K8sCreds::Auto,
+            ([], _) => {
+                let known = listener.auth != Auth::Unknown;
+                if Confirm::new("Does this listener need a username and password?")
+                    .with_default(known)
+                    .prompt()?
+                {
+                    K8sCreds::Password {
+                        username: required("SASL username")?,
+                        password: secret("SASL password")?,
+                    }
+                } else {
+                    K8sCreds::Auto
+                }
+            }
+            (many, _) => {
+                let names: Vec<String> = many.iter().map(|u| u.name.clone()).collect();
+                K8sCreds::User(Select::new("Kafka user", names).prompt()?)
+            }
+        }
+    };
+
+    let name = ask_name(ctx, &cluster.config_name())?;
+    let entry = cluster_entry(cluster, listener, &context, Some(&name), &creds)?;
+    crate::cmd::k8s::check_rbac(&kube, cluster, &entry.cluster).await?;
+    Ok((entry.cluster, entry.notes))
 }
