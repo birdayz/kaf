@@ -6,6 +6,17 @@ mod common;
 use common::*;
 use kaf_doctor::{Check, Status, StepData};
 
+/// The future must be `Send` so callers can spawn it (the MCP server does).
+#[test]
+fn diagnose_future_is_send() {
+    fn assert_send<T: Send>(_: &T) {}
+    let profile = profile("brokers: [localhost:9092]");
+    let options = options();
+    let mut observer = ();
+    let future = kaf_doctor::diagnose(&profile, &options, &mut observer);
+    assert_send(&future);
+}
+
 #[tokio::test]
 async fn unresolvable_host() {
     let r = diagnose("brokers: [doctor-nosuchhost.invalid:9092]").await;

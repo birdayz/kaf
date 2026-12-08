@@ -45,11 +45,22 @@ pub fn options() -> Options {
     Options {
         timeout: Duration::from_secs(3),
         probes: false,
+        registry: true,
+        kafka: true,
     }
 }
 
 pub async fn diagnose(cluster_yaml: &str) -> Report {
     kaf_doctor::diagnose(&profile(cluster_yaml), &options(), &mut ()).await
+}
+
+/// Checks only the registry of a cluster (no Kafka needed).
+pub async fn diagnose_registry(cluster_yaml: &str) -> Report {
+    let options = Options {
+        kafka: false,
+        ..options()
+    };
+    kaf_doctor::diagnose(&profile(cluster_yaml), &options, &mut ()).await
 }
 
 pub fn step(report: &Report, check: Check) -> &Step {

@@ -185,7 +185,11 @@ Decisions made while implementing, deviating from or refining the text above:
   bootstrap server, e.g. `kafka-bootstrap.kafka.svc:9092 → pod kafka/kafka-2:9092`, and
   open one connection) → kaf client → probes. The raw DNS/TCP/TLS/SASL steps use direct
   sockets and are skipped; the client step covers them end to end.
-- **Not done yet:** Schema Registry through the tunnel, the `kubectl-kaf` plugin,
+- **Schema Registry through the tunnel:** `kaf_codec::registry::RegistryConfig` has a
+  `proxy` (SOCKS5, host names resolved by the proxy) and `kaf doctor` uses it. Wiring it
+  into `kaf schema` and record decoding (they build clients via
+  `Profile::registry_client`, which does not know about started routes) is open.
+- **Not done yet:** the `kubectl-kaf` plugin,
   TUI/app source grouping, discovered clusters without `config add` (open question 2).
 
 ## Crates (amends RFC 0001)

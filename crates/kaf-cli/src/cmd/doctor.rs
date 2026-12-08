@@ -17,6 +17,12 @@ pub struct DoctorArgs {
     /// Skip the permission probes (describe topics, list groups)
     #[arg(long)]
     no_probes: bool,
+    /// Skip the Schema Registry checks
+    #[arg(long, conflicts_with = "registry_only")]
+    no_registry: bool,
+    /// Check only the Schema Registry, not Kafka
+    #[arg(long)]
+    registry_only: bool,
     /// Deadline for each network step, e.g. 5s, 500ms
     #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = parse_duration)]
     step_timeout: Duration,
@@ -48,6 +54,8 @@ pub async fn run(ctx: &Ctx, args: DoctorArgs) -> anyhow::Result<()> {
     let options = Options {
         timeout: args.step_timeout,
         probes: !args.no_probes,
+        registry: !args.no_registry,
+        kafka: !args.registry_only,
     };
     let out = &ctx.out;
     let live = out.tty && matches!(out.format, None | Some(Format::Table));

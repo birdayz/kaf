@@ -392,6 +392,144 @@ pub(crate) fn authorization(code: i16, what: &str) -> Option<String> {
     ))
 }
 
+/// What went wrong talking to the Schema Registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryFailure {
+    Unauthorized {
+        auth_configured: bool,
+    },
+    Forbidden,
+    /// Something answered, but not like a Schema Registry.
+    NotRegistry,
+    Server(u16),
+    Tls,
+    Refused,
+    Dns,
+    Timeout,
+    /// Plain HTTP to a TLS port, or the reverse.
+    WrongScheme,
+    Other,
+}
+
+pub(crate) fn classify_registry(
+    e: &kaf_codec::registry::RegistryError,
+    auth_configured: bool,
+    url: &str,
+) -> RegistryFailure {
+    use kaf_codec::registry::RegistryError as E;
+    match e {
+        E::Api { status: 401, .. } => RegistryFailure::Unauthorized { auth_configured },
+        E::Api { status: 403, .. } => RegistryFailure::Forbidden,
+        E::Api { status: 404, .. } | E::InvalidResponse { .. } => RegistryFailure::NotRegistry,
+        E::Api { status, .. } if *status >= 500 => RegistryFailure::Server(*status),
+        E::Transport { message, .. } => {
+            let m = message.to_ascii_lowercase();
+            if [
+                "certificate",
+                "invalid peer",
+                "unknownissuer",
+                "notvalidforname",
+                "handshake",
+            ]
+            .iter()
+            .any(|k| m.contains(k))
+            {
+                RegistryFailure::Tls
+            } else if m.contains("refused") {
+                RegistryFailure::Refused
+            } else if m.contains("dns") || m.contains("lookup") || m.contains("resolve") {
+                RegistryFailure::Dns
+            } else if m.contains("timed out") || m.contains("timeout") {
+                RegistryFailure::Timeout
+            } else if url.starts_with("http://")
+                && ["closed", "reset", "eof", "incomplete"]
+                    .iter()
+                    .any(|k| m.contains(k))
+            {
+                RegistryFailure::WrongScheme
+            } else {
+                RegistryFailure::Other
+            }
+        }
+        _ => RegistryFailure::Other,
+    }
+}
+
+pub(crate) fn registry(f: RegistryFailure, url: &str) -> String {
+    match f {
+        RegistryFailure::Unauthorized {
+            auth_configured: false,
+        } => "The registry requires authentication. Add schema-registry-credentials (username and \
+              password) to the cluster. Confluent Cloud uses a Schema Registry API key, not the \
+              Kafka API key; Redpanda uses the same users as Kafka."
+            .into(),
+        RegistryFailure::Unauthorized {
+            auth_configured: true,
+        } => "The registry rejected the credentials. Check schema-registry-credentials. Confluent \
+              Cloud needs a Schema Registry API key and secret (created for the registry's \
+              environment), not the Kafka API key; Redpanda uses the Kafka SASL users."
+            .into(),
+        RegistryFailure::Forbidden => "The credentials are valid but not allowed to read the \
+              registry. Ask for a role or ACL granting subject read access (Confluent Cloud: \
+              ResourceOwner or DeveloperRead on the Subject resources)."
+            .into(),
+        RegistryFailure::NotRegistry => format!(
+            "{url} answers but does not look like a Schema Registry. schema-registry-url is the \
+             base URL without a path (no /subjects suffix); registries listen on 8081 by default, \
+             the Kafka REST proxy on 8082."
+        ),
+        RegistryFailure::Server(status) => format!(
+            "The registry answered HTTP {status}. It is up but unhealthy: check its logs, and that \
+             it can reach its Kafka cluster (the _schemas topic)."
+        ),
+        RegistryFailure::Tls => {
+            "TLS to the registry failed. Set schema-registry.tls.cafile to the \
+             CA that signed its certificate (PEM), or use the right scheme in schema-registry-url. \
+             For testing only, schema-registry.tls.insecure: true skips verification."
+                .into()
+        }
+        RegistryFailure::Refused => format!(
+            "Nothing is listening at {url}. Is the registry running, and is this its HTTP port \
+             (default 8081)?"
+        ),
+        RegistryFailure::Dns => format!(
+            "The host of {url} does not resolve from here. In Docker or Kubernetes, use a published \
+             address or a tunnel (`via`)."
+        ),
+        RegistryFailure::Timeout => format!(
+            "No answer from {url}: a firewall or private network may be dropping the connection."
+        ),
+        RegistryFailure::WrongScheme => format!(
+            "The connection was closed without an HTTP answer. {url} may be an HTTPS port; try an \
+             https:// URL."
+        ),
+        RegistryFailure::Other => {
+            format!("Check schema-registry-url ({url}) and that the registry is running.")
+        }
+    }
+}
+
+/// The broker-oriented DNS/TCP/TLS hints, reworded for the registry.
+pub(crate) fn for_registry(hint: &str) -> String {
+    hint.replace("TLS.cafile", "schema-registry.tls.cafile")
+        .replace("TLS.clientfile", "schema-registry.tls.clientfile")
+        .replace("TLS.clientkeyfile", "schema-registry.tls.clientkeyfile")
+        .replace(
+            "`TLS: {insecure: true}`",
+            "`schema-registry.tls.insecure: true`",
+        )
+        .replace(
+            "security-protocol PLAINTEXT or the broker's TLS port",
+            "an http:// schema-registry-url",
+        )
+        .replace(
+            "security-protocol SASL_PLAINTEXT or the broker's TLS port",
+            "an http:// schema-registry-url",
+        )
+        .replace("the broker", "the registry")
+        .replace("Is the broker running", "Is the registry running")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +659,110 @@ mod tests {
         let remote = target("broker.example.com:9092");
         assert!(advertised(&remote, "localhost", ListenerFailure::Refused).contains("loopback"));
         assert!(advertised(&remote, "10.0.3.4", ListenerFailure::Timeout).contains("private IP"));
+    }
+
+    #[test]
+    fn registry_failures_are_classified() {
+        use kaf_codec::registry::RegistryError as E;
+        let api = |status| E::Api {
+            status,
+            code: None,
+            message: String::new(),
+            url: String::new(),
+        };
+        let transport = |m: &str| E::Transport {
+            url: "http://sr:8081".into(),
+            message: m.into(),
+        };
+        assert_eq!(
+            classify_registry(&api(401), false, ""),
+            RegistryFailure::Unauthorized {
+                auth_configured: false
+            }
+        );
+        assert_eq!(
+            classify_registry(&api(403), true, ""),
+            RegistryFailure::Forbidden
+        );
+        assert_eq!(
+            classify_registry(&api(404), true, ""),
+            RegistryFailure::NotRegistry
+        );
+        assert_eq!(
+            classify_registry(&api(503), true, ""),
+            RegistryFailure::Server(503)
+        );
+        let c = |m: &str, url: &str| classify_registry(&transport(m), false, url);
+        assert_eq!(
+            c(
+                "error sending request: Connection refused (os error 111)",
+                "http://x"
+            ),
+            RegistryFailure::Refused
+        );
+        assert_eq!(
+            c("dns error: failed to lookup address", "http://x"),
+            RegistryFailure::Dns
+        );
+        assert_eq!(
+            c("invalid peer certificate: UnknownIssuer", "https://x"),
+            RegistryFailure::Tls
+        );
+        assert_eq!(
+            c("operation timed out", "http://x"),
+            RegistryFailure::Timeout
+        );
+        assert_eq!(
+            c("connection closed before message completed", "http://x"),
+            RegistryFailure::WrongScheme
+        );
+        assert_eq!(
+            c("connection closed before message completed", "https://x"),
+            RegistryFailure::Other
+        );
+    }
+
+    #[test]
+    fn registry_hints() {
+        let h = registry(
+            RegistryFailure::Unauthorized {
+                auth_configured: false,
+            },
+            "http://sr",
+        );
+        assert!(
+            h.contains("schema-registry-credentials") && h.contains("requires authentication"),
+            "{h}"
+        );
+        let h = registry(
+            RegistryFailure::Unauthorized {
+                auth_configured: true,
+            },
+            "http://sr",
+        );
+        assert!(
+            h.contains("rejected") && h.contains("Schema Registry API key"),
+            "{h}"
+        );
+        assert!(
+            registry(RegistryFailure::NotRegistry, "http://sr").contains("no /subjects suffix")
+        );
+        assert!(registry(RegistryFailure::WrongScheme, "http://sr").contains("https://"));
+        let h = for_registry(&tls(
+            &TlsFailure::UnknownIssuer {
+                ca_file: None,
+                self_signed: true,
+            },
+            SecurityProtocol::Ssl,
+        ));
+        assert!(
+            h.contains("schema-registry.tls.cafile") && !h.contains("TLS.cafile"),
+            "{h}"
+        );
+        let h = for_registry(&tls(&TlsFailure::PlaintextPort, SecurityProtocol::Ssl));
+        assert!(h.contains("http:// schema-registry-url"), "{h}");
+        let h = for_registry(&tcp(TcpFailure::Refused, &target("localhost:8081"), None));
+        assert!(h.contains("Is the registry running"), "{h}");
     }
 
     #[test]
