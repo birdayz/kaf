@@ -69,13 +69,19 @@ pub(crate) fn parse(kafka: &Value, schema_registries: &[Value]) -> DiscoveredClu
     }
     listeners.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let sr = schema_registry(cluster, ns, schema_registries);
     DiscoveredCluster {
         namespace: ns.to_string(),
         name: cluster.to_string(),
         source: Source::Confluent,
         ready: str_at(kafka, &["status", "phase"]).map(|p| p.eq_ignore_ascii_case("RUNNING")),
         listeners,
-        schema_registry: schema_registry(cluster, ns, schema_registries),
+        schema_registry_ca: sr
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"))
+            .then(|| ca.clone())
+            .flatten(),
+        schema_registry: sr,
         users: Vec::new(),
     }
 }

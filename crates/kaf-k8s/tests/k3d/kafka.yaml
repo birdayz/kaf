@@ -27,6 +27,66 @@ spec:
   selector: {app: kafka}
   ports:
     - {name: tcp-kafka, port: 19092, targetPort: kafka}
+    - {name: tcp-ssl, port: 19095, targetPort: ssl}
+---
+# A stand-in Schema Registry: busybox nc running a tiny shell script that
+# answers the two calls `kaf schema ls` makes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: schema-registry-files
+  namespace: k8s-kafka
+data:
+  respond.sh: |
+    #!/bin/sh
+    read -r method path _
+    while read -r line; do
+      [ -z "$line" ] || [ "$line" = "$(printf '\r')" ] && break
+    done
+    case "$path" in
+      /subjects) status="200 OK"; body='["k8s-demo-value"]' ;;
+      /subjects/k8s-demo-value/versions/latest)
+        status="200 OK"
+        body='{"subject":"k8s-demo-value","version":1,"id":7,"schema":"\"string\""}' ;;
+      *) status="404 Not Found"; body='{"error_code":40401,"message":"not found"}' ;;
+    esac
+    printf 'HTTP/1.1 %s\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "$status" "${#body}" "$body"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: schema-registry
+  namespace: k8s-kafka
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: schema-registry}
+  template:
+    metadata:
+      labels: {app: schema-registry}
+    spec:
+      containers:
+        - name: sr
+          image: apache/kafka:4.1.1
+          imagePullPolicy: Never
+          command: ["nc", "-lk", "-p", "8081", "-e", "/files/respond.sh"]
+          ports:
+            - {name: http, containerPort: 8081}
+          volumeMounts:
+            - {name: files, mountPath: /files}
+      volumes:
+        - name: files
+          configMap: {name: schema-registry-files, defaultMode: 0755}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: schema-registry
+  namespace: k8s-kafka
+spec:
+  selector: {app: schema-registry}
+  ports:
+    - {name: http, port: 8081, targetPort: http}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -51,21 +111,35 @@ spec:
           ports:
             - {name: kafka, containerPort: 9092}
             - {name: controller, containerPort: 9093}
+            - {name: ssl, containerPort: 9095}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
           env:
             - name: POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - {name: CLUSTER_ID, value: "k8sKafTestClusterId0001"}
             - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
-            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
-            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://$(POD_NAME).kafka.k8s-kafka.svc.cluster.local:9092"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093,MTLS://:9095"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://$(POD_NAME).kafka.k8s-kafka.svc.cluster.local:9092,MTLS://$(POD_NAME).kafka.k8s-kafka.svc.cluster.local:9095"}
             - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
-            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,MTLS:SSL"}
             - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "0@kafka-0.kafka.k8s-kafka.svc.cluster.local:9093,1@kafka-1.kafka.k8s-kafka.svc.cluster.local:9093,2@kafka-2.kafka.k8s-kafka.svc.cluster.local:9093"}
             - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "3"}
             - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "3"}
             - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "2"}
+            # (The listener is not called SSL: the image's start script then insists on
+            # JKS-style key credential files.) It demands client certificates (mutual TLS); PEM files come
+            # from the kafka-server-tls Secret that setup.sh creates.
+            - {name: KAFKA_SSL_KEYSTORE_TYPE, value: PEM}
+            - {name: KAFKA_SSL_KEYSTORE_LOCATION, value: /tls/keystore.pem}
+            - {name: KAFKA_SSL_TRUSTSTORE_TYPE, value: PEM}
+            - {name: KAFKA_SSL_TRUSTSTORE_LOCATION, value: /tls/ca.pem}
+            - {name: KAFKA_SSL_CLIENT_AUTH, value: required}
             - {name: KAFKA_HEAP_OPTS, value: "-Xmx256m -Xms256m"}
             - {name: KAFKA_LOG_DIRS, value: /tmp/kraft-logs}
           readinessProbe:
             tcpSocket: {port: 9092}
             periodSeconds: 5
+      volumes:
+        - name: tls
+          secret: {secretName: kafka-server-tls}

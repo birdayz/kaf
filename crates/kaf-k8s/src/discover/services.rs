@@ -60,9 +60,31 @@ fn is_kafka_port(p: &ServicePort) -> bool {
 /// `managed` holds `<service>.<namespace>` of addresses already covered by
 /// operator clusters.
 pub(crate) fn parse(services: &[Service], managed: &HashSet<String>) -> Vec<DiscoveredCluster> {
+    // Services selecting the same pods as a managed Service (e.g. the headless
+    // per-pod Service next to an operator's bootstrap Service) belong to it.
+    let selector_of = |s: &Service| {
+        let ns = s.metadata.namespace.clone().unwrap_or_default();
+        let sel: BTreeMap<String, String> = s
+            .spec
+            .as_ref()
+            .and_then(|sp| sp.selector.clone())
+            .unwrap_or_default();
+        (ns, sel)
+    };
+    let managed_selectors: HashSet<_> = services
+        .iter()
+        .filter(|s| {
+            let name = s.metadata.name.as_deref().unwrap_or_default();
+            let ns = s.metadata.namespace.as_deref().unwrap_or("default");
+            operator_managed(s) || managed.contains(&format!("{name}.{ns}"))
+        })
+        .map(selector_of)
+        .filter(|(_, sel)| !sel.is_empty())
+        .collect();
     let candidates: Vec<(&Service, Vec<&ServicePort>)> = services
         .iter()
         .filter(|s| !operator_managed(s))
+        .filter(|s| !managed_selectors.contains(&selector_of(s)))
         .filter_map(|s| {
             let spec = s.spec.as_ref()?;
             if spec.type_.as_deref() == Some("ExternalName") {
@@ -135,6 +157,7 @@ pub(crate) fn parse(services: &[Service], managed: &HashSet<String>) -> Vec<Disc
                 ready: None,
                 listeners,
                 schema_registry: None,
+                schema_registry_ca: None,
                 users: Vec::new(),
             }
         })

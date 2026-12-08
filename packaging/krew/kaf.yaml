@@ -1,0 +1,69 @@
+# Krew plugin manifest for `kubectl kaf` (https://krew.sigs.k8s.io).
+#
+# This is a template for the krew-release-bot (https://github.com/rajatjindal/krew-release-bot):
+# on every GitHub release it fills in the {{ ... }} placeholders (version, URL
+# and sha256 of each archive) and opens a PR against krew-index. To test a
+# local build without publishing anything, see docs/krew.md.
+#
+# Each release archive contains the `kaf` binary and LICENSE. Krew links the
+# binary as `kubectl-kaf`; kaf then runs in plugin mode (RFC 0007).
+apiVersion: krew.googlecontainertools.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: kaf
+spec:
+  version: "{{ .TagName }}"
+  homepage: https://github.com/birdayz/kaf
+  shortDescription: Kafka CLI that tunnels through the Kubernetes API
+  description: |
+    kaf is a Kafka CLI (topics, consume, produce, consumer groups, Schema
+    Registry, doctor). As a kubectl plugin it discovers Kafka clusters in the
+    current kube context and namespace (Strimzi, Redpanda Operator, Confluent
+    for Kubernetes, plain Services) and connects to them through the Kubernetes
+    API: no kubectl port-forward and nothing deployed in the cluster. Brokers
+    that advertise in-cluster DNS names work, and TLS/SASL credentials are read
+    from the cluster's Secrets at connect time.
+  caveats: |
+    `kubectl kaf topics` uses the Kafka cluster in the current namespace when
+    there is exactly one. Otherwise run `kubectl kaf k8s ls -A` and pick one
+    with `-c NAMESPACE/NAME`.
+
+    Needs RBAC to read Services, EndpointSlices, Pods and the referenced
+    Secrets, and to create pods/portforward. `kubectl kaf doctor` names what
+    is missing.
+  platforms:
+    - selector:
+        matchLabels: {os: linux, arch: amd64}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_linux_amd64.tar.gz" .TagName }}
+      bin: kaf
+      files:
+        - {from: kaf, to: .}
+        - {from: LICENSE, to: .}
+    - selector:
+        matchLabels: {os: linux, arch: arm64}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_linux_arm64.tar.gz" .TagName }}
+      bin: kaf
+      files:
+        - {from: kaf, to: .}
+        - {from: LICENSE, to: .}
+    - selector:
+        matchLabels: {os: darwin, arch: amd64}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_darwin_amd64.tar.gz" .TagName }}
+      bin: kaf
+      files:
+        - {from: kaf, to: .}
+        - {from: LICENSE, to: .}
+    - selector:
+        matchLabels: {os: darwin, arch: arm64}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_darwin_arm64.tar.gz" .TagName }}
+      bin: kaf
+      files:
+        - {from: kaf, to: .}
+        - {from: LICENSE, to: .}
+    - selector:
+        matchLabels: {os: windows, arch: amd64}
+      {{addURIAndSha "https://github.com/birdayz/kaf/releases/download/{{ .TagName }}/kaf_{{ .TagName }}_windows_amd64.zip" .TagName }}
+      bin: kaf.exe
+      files:
+        - {from: kaf.exe, to: .}
+        - {from: LICENSE, to: .}

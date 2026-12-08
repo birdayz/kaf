@@ -3,16 +3,28 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kaf_codec::registry::{OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryTls};
+use kaf_codec::registry::{
+    OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryProxy, RegistryTls,
+};
 use kaf_codec::{EncoderOptions, SubjectStrategy};
 
 use crate::profile::{Profile, ProfileError};
 use crate::secret;
+use crate::via::Route;
 
 impl Profile {
     /// Registry connection settings with secrets resolved, or `None` when the
     /// cluster has no `schema-registry-url`.
     pub fn schema_registry_config(&self) -> Result<Option<RegistryConfig>, ProfileError> {
+        self.schema_registry_config_via(None)
+    }
+
+    /// [`Profile::schema_registry_config`] reaching the registry through
+    /// `route` (the cluster's `via` tunnel, RFC 0007), if given.
+    pub fn schema_registry_config_via(
+        &self,
+        route: Option<&Route>,
+    ) -> Result<Option<RegistryConfig>, ProfileError> {
         let c = &self.cluster;
         if c.schema_registry_url.trim().is_empty() {
             return Ok(None);
@@ -29,6 +41,10 @@ impl Profile {
         };
         let block = c.schema_registry.clone().unwrap_or_default();
         let mut cfg = RegistryConfig::new(&c.schema_registry_url);
+        cfg.proxy = route.and_then(Route::proxy).map(|p| RegistryProxy {
+            address: p.address,
+            credentials: p.credentials,
+        });
         if let Some(ctx) = &block.context {
             cfg.context = kaf_codec::subject::normalize_context(ctx);
         }
@@ -106,8 +122,24 @@ impl Profile {
         };
         if let Some(t) = &block.tls {
             let opt = |s: &str| (!s.is_empty()).then(|| PathBuf::from(s));
+            // A k8s-secret: CA is read into memory in the tunnel's kube context.
+            let kube_context = self
+                .via()?
+                .and_then(|v| v.kube_context().map(str::to_string));
+            let ca_pem =
+                secret::read_pem(&t.cafile, kube_context.as_deref()).map_err(|source| {
+                    ProfileError::Secret {
+                        cluster: self.display_name().to_string(),
+                        source,
+                    }
+                })?;
             cfg.tls = RegistryTls {
-                ca_file: opt(&t.cafile),
+                ca_file: if ca_pem.is_some() {
+                    None
+                } else {
+                    opt(&t.cafile)
+                },
+                ca_pem,
                 cert_file: opt(&t.clientfile),
                 key_file: opt(&t.clientkeyfile),
                 insecure: t.insecure,
@@ -118,7 +150,15 @@ impl Profile {
 
     /// A registry client, or `None` when none is configured.
     pub fn schema_registry(&self) -> Result<Option<Arc<RegistryClient>>, ProfileError> {
-        match self.schema_registry_config()? {
+        self.schema_registry_via(None)
+    }
+
+    /// [`Profile::schema_registry`] through the cluster's tunnel (`route`).
+    pub fn schema_registry_via(
+        &self,
+        route: Option<&Route>,
+    ) -> Result<Option<Arc<RegistryClient>>, ProfileError> {
+        match self.schema_registry_config_via(route)? {
             None => Ok(None),
             Some(cfg) => RegistryClient::new(cfg)
                 .map(|c| Some(Arc::new(c)))

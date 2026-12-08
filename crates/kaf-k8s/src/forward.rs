@@ -6,14 +6,18 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kaf_tunnel::{BoxStream, DialError, DialErrorKind, DialFuture, Dialer, RouteFuture};
+use kaf_tunnel::{
+    BoxStream, DialError, DialErrorKind, DialFuture, Dialer, ReadyFuture, RouteFuture,
+};
 use kube::Api;
 use kube::api::{ListParams, Portforwarder};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::sync::OnceCell;
 
 use crate::KubeContext;
 use crate::error::{ApiMessage, status_code};
@@ -110,24 +114,51 @@ pub struct Target {
 /// connection the Kafka client makes.
 #[derive(Clone, Debug)]
 pub struct PortForwardDialer {
-    ctx: KubeContext,
+    /// Connected on first use for dialers made with [`PortForwardDialer::lazy`].
+    ctx: Arc<OnceCell<KubeContext>>,
+    context: Option<String>,
+    namespace: Option<String>,
 }
 
 impl PortForwardDialer {
     pub fn new(ctx: KubeContext) -> Self {
-        Self { ctx }
+        Self {
+            context: ctx.context().map(str::to_string),
+            namespace: Some(ctx.namespace().to_string()),
+            ctx: Arc::new(OnceCell::new_with(Some(ctx))),
+        }
     }
 
-    pub fn context(&self) -> &KubeContext {
-        &self.ctx
+    /// A dialer that loads the kubeconfig on the first connection (or
+    /// [`PortForwardDialer::ready`]), so it can be created without I/O.
+    /// `None` = the current context / the context's namespace.
+    pub fn lazy(context: Option<String>, namespace: Option<String>) -> Self {
+        Self {
+            ctx: Arc::new(OnceCell::new()),
+            context,
+            namespace,
+        }
+    }
+
+    /// Connects to the Kubernetes API (once); errors say what to fix.
+    pub async fn ready(&self) -> crate::Result<&KubeContext> {
+        self.ctx
+            .get_or_try_init(|| {
+                KubeContext::connect(self.context.as_deref(), self.namespace.as_deref())
+            })
+            .await
     }
 
     /// Maps `host:port` to a pod and container port.
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Target, DialError> {
-        let cands = candidates(host, self.ctx.namespace()).map_err(DialError::unreachable)?;
+        let ctx = self
+            .ready()
+            .await
+            .map_err(|e| DialError::general(e.to_string()))?;
+        let cands = candidates(host, ctx.namespace()).map_err(DialError::unreachable)?;
         let mut tried = Vec::new();
         for c in &cands {
-            match self.resolve_candidate(c, port).await {
+            match self.resolve_candidate(ctx, c, port).await {
                 Ok(t) => return Ok(t),
                 Err(Miss::Forbidden(m)) => {
                     return Err(DialError::new(
@@ -142,24 +173,29 @@ impl PortForwardDialer {
         let hint = if host.contains(".svc") || host.parse::<IpAddr>().is_ok() {
             ""
         } else {
-            " (if this is not an in-cluster address, it can't be reached through the k8s tunnel; use the cluster's internal listener)"
+            " (not an in-cluster address, so the k8s tunnel can't reach it: use the in-cluster Service address, e.g. the cluster's internal listener or registry Service, or --via direct)"
         };
         Err(DialError::unreachable(format!(
             "cannot map {host}:{port} to a pod ({}): {}{hint}",
-            self.ctx.describe(),
+            ctx.describe(),
             tried.join("; ")
         )))
     }
 
-    async fn resolve_candidate(&self, c: &Candidate, port: u16) -> Result<Target, Miss> {
-        let client = self.ctx.client().clone();
+    async fn resolve_candidate(
+        &self,
+        ctx: &KubeContext,
+        c: &Candidate,
+        port: u16,
+    ) -> Result<Target, Miss> {
+        let client = ctx.client().clone();
         match c {
             Candidate::PodOfService {
                 pod,
                 service,
                 namespace,
             } => {
-                let slices = self.slices(namespace, service).await?;
+                let slices = self.slices(ctx, namespace, service).await?;
                 let by_hostname = slices
                     .iter()
                     .flat_map(|s| &s.endpoints)
@@ -212,7 +248,7 @@ impl PortForwardDialer {
                         list.join(", ")
                     )));
                 }
-                let slices = self.slices(namespace, service).await?;
+                let slices = self.slices(ctx, namespace, service).await?;
                 for s in &slices {
                     // The EndpointSlice port carries the resolved target port
                     // (also for named targetPorts).
@@ -271,7 +307,7 @@ impl PortForwardDialer {
                     Ok(l) => l.items,
                     // Namespace-scoped users: look in the default namespace.
                     Err(e) if status_code(&e) == Some(403) => {
-                        let api: Api<Pod> = Api::namespaced(client, self.ctx.namespace());
+                        let api: Api<Pod> = Api::namespaced(client, ctx.namespace());
                         api.list(&lp)
                             .await
                             .map_err(|e| Miss::from_kube(&e, "list pods"))?
@@ -295,8 +331,13 @@ impl PortForwardDialer {
         }
     }
 
-    async fn slices(&self, namespace: &str, service: &str) -> Result<Vec<EndpointSlice>, Miss> {
-        let api: Api<EndpointSlice> = Api::namespaced(self.ctx.client().clone(), namespace);
+    async fn slices(
+        &self,
+        ctx: &KubeContext,
+        namespace: &str,
+        service: &str,
+    ) -> Result<Vec<EndpointSlice>, Miss> {
+        let api: Api<EndpointSlice> = Api::namespaced(ctx.client().clone(), namespace);
         let lp = ListParams::default().labels(&format!("kubernetes.io/service-name={service}"));
         Ok(api
             .list(&lp)
@@ -305,8 +346,8 @@ impl PortForwardDialer {
             .items)
     }
 
-    async fn forward(&self, t: &Target) -> Result<BoxStream, DialError> {
-        let api: Api<Pod> = Api::namespaced(self.ctx.client().clone(), &t.namespace);
+    async fn forward(&self, ctx: &KubeContext, t: &Target) -> Result<BoxStream, DialError> {
+        let api: Api<Pod> = Api::namespaced(ctx.client().clone(), &t.namespace);
         let what = format!("port-forward to pod {}/{}:{}", t.namespace, t.pod, t.port);
         let mut pf = api.portforward(&t.pod, &[t.port]).await.map_err(|e| {
             let kind = match status_code(&e) {
@@ -356,12 +397,33 @@ impl Dialer for PortForwardDialer {
                 target.pod,
                 target.port
             );
-            self.forward(&target).await
+            let ctx = self
+                .ready()
+                .await
+                .map_err(|e| DialError::general(e.to_string()))?;
+            self.forward(ctx, &target).await
         })
     }
 
     fn describe(&self) -> String {
-        format!("Kubernetes port-forward ({})", self.ctx.describe())
+        let place = match self.ctx.get() {
+            Some(ctx) => ctx.describe(),
+            None => format!(
+                "context {}, namespace {}",
+                self.context.as_deref().unwrap_or("current"),
+                self.namespace.as_deref().unwrap_or("default")
+            ),
+        };
+        format!("Kubernetes port-forward ({place})")
+    }
+
+    fn ready(&self) -> ReadyFuture<'_> {
+        Box::pin(async move {
+            PortForwardDialer::ready(self)
+                .await
+                .map(drop)
+                .map_err(|e| DialError::general(e.to_string()))
+        })
     }
 
     fn route<'a>(&'a self, host: &'a str, port: u16) -> RouteFuture<'a> {

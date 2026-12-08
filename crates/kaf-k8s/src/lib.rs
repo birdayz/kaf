@@ -19,7 +19,7 @@ mod forward;
 pub mod model;
 pub mod secret;
 
-pub use context::KubeContext;
+pub use context::{KubeContext, KubeContexts, contexts};
 pub use discover::{Discovery, Scope, discover};
 pub use error::{Error, Result};
 pub use forward::{Candidate, PortForwardDialer, Target, candidates};

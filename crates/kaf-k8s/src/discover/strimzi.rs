@@ -59,6 +59,7 @@ pub(crate) fn parse(kafka: &Value, users: &[Value]) -> DiscoveredCluster {
         ready: ready_condition(kafka),
         listeners,
         schema_registry: None,
+        schema_registry_ca: None,
         users,
     }
 }
@@ -74,6 +75,9 @@ fn parse_user(u: &Value, ns: &str) -> KafkaUser {
             .to_string(),
         password: matches!(auth, Auth::ScramSha512 | Auth::ScramSha256)
             .then(|| SecretKeyRef::new(ns, secret, "password")),
+        // Strimzi stores the user certificate and PKCS#8 key in the user's Secret.
+        certificate: (auth == Auth::Tls).then(|| SecretKeyRef::new(ns, secret, "user.crt")),
+        key: (auth == Auth::Tls).then(|| SecretKeyRef::new(ns, secret, "user.key")),
         auth,
     }
 }

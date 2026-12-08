@@ -23,6 +23,7 @@ krafka = { workspace = true, features = ["zstd"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 

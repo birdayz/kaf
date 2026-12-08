@@ -2,6 +2,26 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 
 use crate::{Error, Result};
 
+/// The contexts of the user's kubeconfig.
+#[derive(Clone, Debug, Default)]
+pub struct KubeContexts {
+    pub names: Vec<String>,
+    pub current: Option<String>,
+}
+
+/// Lists the kube contexts of `$KUBECONFIG` / `~/.kube/config`.
+pub fn contexts() -> Result<KubeContexts> {
+    let kc = Kubeconfig::read().map_err(|e| {
+        Error::Kubeconfig(format!(
+            "cannot read the kubeconfig ($KUBECONFIG or ~/.kube/config): {e}"
+        ))
+    })?;
+    Ok(KubeContexts {
+        names: kc.contexts.iter().map(|c| c.name.clone()).collect(),
+        current: kc.current_context,
+    })
+}
+
 /// A connection to the Kubernetes API of one kube context.
 #[derive(Clone)]
 pub struct KubeContext {

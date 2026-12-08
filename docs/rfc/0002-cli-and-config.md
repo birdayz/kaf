@@ -22,6 +22,7 @@ Redpanda Cloud, Amazon MSK and Azure Event Hubs.
 | `--no-headers` | | Omit table header row (kaf 0.2 flag, now global) |
 | `--timeout DURATION` | `KAF_TIMEOUT` | Overall request deadline (default 30s) |
 | `-y, --yes` | | Skip confirmation prompts |
+| `--kube-context NAME`, `--kube-namespace NAME` | `KAF_KUBE_CONTEXT`, `KAF_KUBE_NAMESPACE` | Where Kubernetes discovery looks (`kaf k8s`, `kaf config add k8s`, `kubectl kaf`) [default: current kube context and namespace] |
 | `--via URL` | `KAF_VIA` | Tunnel broker connections: `k8s://[context]/[namespace]`, `ssh://[user@]host[:port]`, `socks5://host:port`, or `direct` (RFC 0007) |
 | `-v` / `-vv` | `KAF_LOG` | Debug / protocol trace to stderr |
 | `--color auto\|always\|never` | `NO_COLOR` | Color control |

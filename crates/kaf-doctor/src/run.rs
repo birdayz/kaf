@@ -73,8 +73,12 @@ fn settings(profile: &Profile, spec: Option<&ConnectSpec>) -> Settings {
             None => c.sasl.as_ref().map(|s| s.mechanism.clone()),
         },
         tls: spec.and_then(|s| s.tls.as_ref()).map(|t| TlsSettings {
-            ca_file: t.ca_file.clone(),
-            client_certificate: t.client_cert_file.is_some(),
+            ca_file: t
+                .ca_pem
+                .is_some()
+                .then(|| "(from a Kubernetes secret)".to_string())
+                .or_else(|| t.ca_file.clone()),
+            client_certificate: t.client_cert_file.is_some() || t.client_identity.is_some(),
             insecure: t.insecure,
         }),
         provider,

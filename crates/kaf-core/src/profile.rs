@@ -1,10 +1,16 @@
 //! Turning a configured cluster plus overrides into connection parameters.
 
-use kaf_client::{AwsIamSpec, ConnectSpec, OidcSpec, SaslSpec, SecurityProtocol, TlsSpec};
+use kaf_client::{
+    AwsIamSpec, ConnectSpec, OidcSpec, PemIdentity, SaslSpec, SecurityProtocol, TlsSpec,
+};
 
 use crate::config::{Cluster, Config};
 use crate::secret::{self, SecretError};
 use crate::via::Via;
+
+/// Loads a `k8s-secret:` reference of a TLS setting into memory; `None` for
+/// file paths.
+type PemReader<'a> = dyn Fn(&str) -> Result<Option<Vec<u8>>, SecretError> + 'a;
 
 pub const DEFAULT_BROKER: &str = "localhost:9092";
 
@@ -111,23 +117,26 @@ impl Profile {
             .and_then(|v| v.kube_context().map(str::to_string));
         let ctx = kube_context.as_deref();
         self.build_spec(&|v| secret::resolve_in(v, ctx), &|f| {
-            secret::resolve_file(f, ctx)
+            secret::read_pem(f, ctx)
         })
     }
 
     /// Checks that the cluster entry is complete and consistent without
     /// resolving secrets (no commands run, no keychain access).
     pub fn validate(&self) -> Result<(), ProfileError> {
-        self.build_spec(&|v| Ok(v.to_string()), &|f| Ok(f.to_string()))
-            .map(drop)
+        // k8s-secret: references are not read: they stay "in memory" markers.
+        self.build_spec(&|v| Ok(v.to_string()), &|f| {
+            Ok(f.starts_with("k8s-secret:").then(Vec::new))
+        })
+        .map(drop)
     }
 
-    /// `resolve` resolves secret values, `resolve_file` settings that name
-    /// files (which may be `k8s-secret:` references too).
+    /// `resolve` resolves secret values; `read_pem` loads `k8s-secret:`
+    /// references of TLS settings into memory (`None` for file paths).
     fn build_spec(
         &self,
         resolve: &dyn Fn(&str) -> Result<String, SecretError>,
-        resolve_file: &dyn Fn(&str) -> Result<String, SecretError>,
+        read_pem: &PemReader<'_>,
     ) -> Result<ConnectSpec, ProfileError> {
         let c = &self.cluster;
         let invalid = |message: String| ProfileError::Invalid {
@@ -185,18 +194,47 @@ impl Profile {
         let tls = if protocol.uses_tls() {
             let t = c.tls.clone().unwrap_or_default();
             let opt = |s: String| (!s.is_empty()).then_some(s);
-            let spec = TlsSpec {
-                ca_file: opt(t.cafile)
-                    .map(|f| resolve_file(&f).map_err(secret_err))
-                    .transpose()?,
-                client_cert_file: opt(t.clientfile),
-                client_key_file: opt(t.clientkeyfile),
-                insecure: t.insecure,
-            };
-            if spec.client_cert_file.is_some() != spec.client_key_file.is_some() {
+            let (cafile, clientfile, clientkeyfile) =
+                (opt(t.cafile), opt(t.clientfile), opt(t.clientkeyfile));
+            if clientfile.is_some() != clientkeyfile.is_some() {
                 return Err(invalid(
                     "TLS client authentication needs both clientfile and clientkeyfile".into(),
                 ));
+            }
+            let mut spec = TlsSpec {
+                insecure: t.insecure,
+                ..Default::default()
+            };
+            // `k8s-secret:` references are loaded into memory (no files, so
+            // private keys never touch the disk); anything else is a path.
+            if let Some(f) = cafile {
+                match read_pem(&f).map_err(secret_err)? {
+                    Some(pem) => spec.ca_pem = Some(pem),
+                    None => spec.ca_file = Some(f),
+                }
+            }
+            if let (Some(cert), Some(key)) = (clientfile, clientkeyfile) {
+                let is_ref = |s: &str| s.starts_with("k8s-secret:");
+                if is_ref(&cert) != is_ref(&key) {
+                    return Err(invalid(
+                        "TLS clientfile and clientkeyfile must both be files or both be k8s-secret: references".into(),
+                    ));
+                }
+                match (
+                    read_pem(&cert).map_err(secret_err)?,
+                    read_pem(&key).map_err(secret_err)?,
+                ) {
+                    (Some(c), Some(k)) => spec.client_identity = Some(PemIdentity::new(c, k)),
+                    (None, None) => {
+                        spec.client_cert_file = Some(cert);
+                        spec.client_key_file = Some(key);
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "TLS clientfile and clientkeyfile must both be files or both be k8s-secret: references".into(),
+                        ));
+                    }
+                }
             }
             Some(spec)
         } else {
@@ -538,6 +576,36 @@ mod tests {
         assert_eq!(t.client_cert_file.as_deref(), Some("/c.pem"), "audit S3");
         assert_eq!(t.client_key_file.as_deref(), Some("/c.key"));
         assert!(spec(&one("  brokers: [x]\n  TLS: {clientfile: /c.pem}\n")).is_err());
+    }
+
+    #[test]
+    fn k8s_secret_tls_references_stay_in_memory() {
+        let tls = "  brokers: [x:9093]\n  security-protocol: SSL\n  via: k8s://c/ns\n  TLS: {cafile: 'k8s-secret:ns/ca#ca.crt', clientfile: 'k8s-secret:ns/u#user.crt', clientkeyfile: 'k8s-secret:ns/u#user.key'}\n";
+        let p = Profile::select(&cfg(&one(tls)), &Overrides::default()).unwrap();
+        // Valid without contacting the cluster.
+        p.validate().unwrap();
+        // Mixing a file and a reference is ambiguous.
+        let mixed = one(
+            "  brokers: [x:9093]\n  security-protocol: SSL\n  TLS: {clientfile: 'k8s-secret:ns/u#user.crt', clientkeyfile: /key.pem}\n",
+        );
+        let err = Profile::select(&cfg(&mixed), &Overrides::default())
+            .unwrap()
+            .connect_spec()
+            .unwrap_err();
+        assert!(err.to_string().contains("both be files or both"), "{err}");
+        // A malformed reference is reported before any cluster is contacted.
+        let bad = one(
+            "  brokers: [x:9093]\n  security-protocol: SSL\n  TLS: {cafile: 'k8s-secret:oops'}\n",
+        );
+        let err = Profile::select(&cfg(&bad), &Overrides::default())
+            .unwrap()
+            .connect_spec()
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("k8s-secret:<namespace>/<name>#<key>"),
+            "{err}"
+        );
     }
 
     #[test]

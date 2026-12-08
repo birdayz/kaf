@@ -36,6 +36,8 @@ pub enum ViaError {
     Invalid { value: String, reason: String },
     #[error(transparent)]
     K8s(#[from] kaf_k8s::Error),
+    #[error("{0}")]
+    Setup(String),
     #[error("cannot start the tunnel listener: {0}")]
     Listener(#[from] std::io::Error),
 }
@@ -173,6 +175,15 @@ impl Route {
         self.proxy.is_some()
     }
 
+    /// Loads what the route needs (the kubeconfig for `k8s://`), reporting
+    /// problems like an unknown kube context.
+    pub async fn ready(&self) -> Result<(), ViaError> {
+        match &self.dialer {
+            Some(d) => d.ready().await.map_err(|e| ViaError::Setup(e.message)),
+            None => Ok(()),
+        }
+    }
+
     /// Opens (and closes) one tunneled connection to `host:port` and says
     /// where it went, e.g. `pod kafka/my-cluster-kafka-0:9092`. `Ok(None)`
     /// when the route can't be checked from here (external SOCKS5 proxy).
@@ -186,9 +197,21 @@ impl Route {
     }
 }
 
-/// Starts what `via` needs; for `k8s://` and `ssh://` an in-process SOCKS5
-/// listener on `127.0.0.1:<random>`. Must run inside a tokio runtime.
+/// Starts what `via` needs and checks that it can work (for `k8s://`: loads
+/// the kubeconfig and context), so setup errors surface before the first
+/// connection. See [`start_lazy`].
 pub async fn start(via: &Via) -> Result<Route, ViaError> {
+    let route = start_lazy(via)?;
+    route.ready().await?;
+    Ok(route)
+}
+
+/// Starts what `via` needs without any network or kubeconfig access: for
+/// `k8s://` and `ssh://` an in-process SOCKS5 listener on `127.0.0.1:<random>`
+/// whose dialer connects on first use. Synchronous so settings (like the
+/// Schema Registry client) can be built anywhere; must run inside a tokio
+/// runtime.
+pub fn start_lazy(via: &Via) -> Result<Route, ViaError> {
     let dialer: Arc<dyn kaf_tunnel::Dialer> = match via {
         Via::Direct => {
             return Ok(Route {
@@ -210,14 +233,13 @@ pub async fn start(via: &Via) -> Result<Route, ViaError> {
                 description: format!("SOCKS5 proxy {address}"),
             });
         }
-        Via::K8s { context, namespace } => {
-            let ctx =
-                kaf_k8s::KubeContext::connect(context.as_deref(), namespace.as_deref()).await?;
-            Arc::new(kaf_k8s::PortForwardDialer::new(ctx))
-        }
+        Via::K8s { context, namespace } => Arc::new(kaf_k8s::PortForwardDialer::lazy(
+            context.clone(),
+            namespace.clone(),
+        )),
         Via::Ssh(target) => Arc::new(SshDialer::new(target.clone())),
     };
-    let tunnel = Tunnel::start(dialer.clone()).await?;
+    let tunnel = Tunnel::spawn(dialer.clone())?;
     let creds = tunnel.credentials();
     Ok(Route {
         proxy: Some(ProxySpec {

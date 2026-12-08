@@ -31,6 +31,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 pub type BoxStream = Box<dyn Stream>;
 pub type DialFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxStream, DialError>> + Send + 'a>>;
 pub type RouteFuture<'a> = Pin<Box<dyn Future<Output = Result<String, DialError>> + Send + 'a>>;
+pub type ReadyFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DialError>> + Send + 'a>>;
 
 /// Opens connections to `host:port` on behalf of the tunnel.
 pub trait Dialer: Send + Sync + 'static {
@@ -40,6 +41,12 @@ pub trait Dialer: Send + Sync + 'static {
 
     /// Short description of the connection path, e.g. `ssh via bastion`.
     fn describe(&self) -> String;
+
+    /// Prepares the dialer (e.g. loads credentials) so setup errors surface
+    /// before the first connection. Dialers needing nothing return `Ok`.
+    fn ready(&self) -> ReadyFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Where a connection to `host:port` would go, without connecting,
     /// e.g. `pod kafka/my-cluster-kafka-0:9092` (for `kaf doctor`).
@@ -199,14 +206,25 @@ impl fmt::Debug for Tunnel {
 impl Tunnel {
     /// Starts the listener on the current tokio runtime.
     pub async fn start(dialer: Arc<dyn Dialer>) -> io::Result<Self> {
-        Self::start_with(dialer, ProxyCredentials::random()).await
+        Self::spawn(dialer)
     }
 
     pub async fn start_with(
         dialer: Arc<dyn Dialer>,
         credentials: ProxyCredentials,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        Self::spawn_with(dialer, credentials)
+    }
+
+    /// [`Tunnel::start`] for synchronous callers; must run inside a tokio runtime.
+    pub fn spawn(dialer: Arc<dyn Dialer>) -> io::Result<Self> {
+        Self::spawn_with(dialer, ProxyCredentials::random())
+    }
+
+    pub fn spawn_with(dialer: Arc<dyn Dialer>, credentials: ProxyCredentials) -> io::Result<Self> {
+        let std_listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        std_listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(std_listener)?;
         let addr = listener.local_addr()?;
         let description = dialer.describe();
         let last_error = LastError::default();
