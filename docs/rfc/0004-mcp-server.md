@@ -14,9 +14,6 @@ results.
 ## Transport and startup
 
 - `kaf mcp` — stdio transport (default; what desktop/IDE clients launch).
-- `kaf mcp --http 127.0.0.1:7777` — Streamable HTTP for shared/remote use. Binds to
-  loopback unless `--bind` is given explicitly; non-loopback binds require
-  `--auth-token` (bearer) and print a warning.
 - Implemented with the official Rust SDK (`rmcp`) in crate `kaf-mcp`.
 - `kaf mcp install <client>` writes or prints the client config snippet
   (`claude-code`, `claude-desktop`, `cursor`, `vscode`), e.g.
@@ -114,7 +111,7 @@ with `dry_run` default `true`.
 
 ## Open questions
 
-1. Expose MCP over HTTP in 2.0, or stdio only first?
+1. stdio only for 2.0 (RFC 0007 dropped server components). Revisit HTTP later.
 2. Should `consume` support a server-side session (cursor kept by the server) or
    only stateless positions as proposed?
 3. Do we want an MCP "watch" capability (resource subscriptions for lag/topic

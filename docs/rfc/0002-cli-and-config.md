@@ -30,6 +30,8 @@ built-in default (`localhost:9092`, no auth).
 
 ## Output
 
+> Superseded in detail by RFC 0009 (output, record formats and Unix pipelines).
+
 - Tables are the default on a TTY and when piped (unchanged kaf behavior). Columns are
   stable; new columns are only appended.
 - `-o json` emits one JSON document; `-o yaml` the same as YAML. Field names are

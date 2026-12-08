@@ -75,7 +75,7 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 ## Goals
 
 - Kubernetes is first class: discover Strimzi/Redpanda/CFK clusters from the kube
-  context and connect with zero manual setup; run as a server in-cluster (RFC 0007).
+  context and connect through built-in tunnels with zero manual setup (RFC 0007).
 - Feature parity with kaf 0.2 (RFC 0002, parity table), fixing the bugs above.
 - One-command onboarding for Confluent Cloud, Redpanda Cloud, Amazon MSK (incl.
   Serverless and IAM), Azure Event Hubs, and local/self-hosted clusters.
@@ -102,9 +102,9 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 
 ## Architecture
 
-> Amended by RFC 0007: the core is exposed as a ConnectRPC API (`kaf.v1`); front
-> ends use a `Backend` trait that is either in-process or a Connect client to
-> `kaf serve`. The crate list there supersedes the one below.
+> Amended by RFC 0007: everything is in-process (no RPC layer, no server);
+> unreachable clusters are tunneled inside the client (Kubernetes port-forward, SSH).
+> The crate list there supersedes the one below.
 
 ```
                 ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐

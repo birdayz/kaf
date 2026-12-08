@@ -1,0 +1,151 @@
+# RFC 0007: Kubernetes and network tunneling (no server)
+
+- Status: Draft
+- Created: 2026-12-08
+- Depends on: RFC 0001
+
+## Summary
+
+kaf stays a **local, in-process tool**: CLI, TUI, desktop app and MCP (stdio) all link
+`kaf-core` directly. There is no RPC layer and no server component.
+
+Clusters that are not directly reachable (Kubernetes, private VPCs) are reached by
+**tunneling inside kaf's own Kafka client**: every broker connection goes through an
+in-process SOCKS5 endpoint that dials through a Kubernetes port-forward or an SSH
+bastion. Goal: with a working kubeconfig, **`kaf -c k8s/<ns>/<cluster> topics` just
+works**, with no kubectl, no port-forward commands and nothing deployed in the cluster.
+
+## Decision history
+
+- 2026-12-08: An earlier draft proposed a ConnectRPC API (`kaf.v1`), a `kaf serve`
+  server and in-cluster ephemeral pods. **Rejected** for 2.0:
+  - kaf's appeal is one local binary; a server adds a schema, three implementations
+    per operation (local, remote, adapter), server auth, access tiers and deployment.
+  - The main extra use case (shared server with central credentials and a web UI) is
+    what Redpanda Console and AKHQ already do.
+  - The reachability problem it solved is solved more simply below.
+- Plain TCP proxies / `kubectl port-forward` to the bootstrap service were rejected
+  because of advertised listeners: after bootstrapping, clients connect to the
+  brokers' advertised addresses (in-cluster DNS names), which a single forwarded port
+  cannot serve without rewriting Metadata/FindCoordinator responses.
+
+## In-process API discipline
+
+`kaf-core` exposes an async Rust API (plain data in and out, `serde`-serializable
+results, `Stream`s for records, no callbacks or UI types) used by every front end.
+This keeps a future RPC layer possible without a rewrite, but none is planned.
+
+## Tunneling design
+
+kaf's client (krafka) supports a SOCKS5 proxy for all broker connections and passes
+the **broker hostname** to the proxy (remote resolution via `tokio-socks`). kaf
+starts a SOCKS5 listener on `127.0.0.1:<random>` inside the process and points the
+client at it. For each `CONNECT host:port` it decides how to dial:
+
+| `via` | How a connection to `host:port` is made |
+|-------|-------------------------------------------|
+| (none) | direct TCP (no SOCKS listener is started) |
+| `k8s://[context]/[namespace]` | resolve `host` to a pod (below), open a port-forward stream to `pod:port` through the Kubernetes API (kube-rs, WebSocket/SPDY), splice |
+| `ssh://[user@]bastion[:port]` | SSH `direct-tcpip` channel to `host:port` from the bastion (built-in SSH client using ssh-agent / keys / `~/.ssh/config`) |
+| `socks5://host:port` | external SOCKS5 proxy (e.g. `ssh -D`, corporate proxy), no local listener needed |
+
+Because the client still connects to the *original* hostname, **TLS hostname
+verification and SNI work unchanged**, which a forwarded `localhost:port` would break.
+
+### Mapping broker hostnames to pods (`k8s://`)
+
+Broker addresses on Kubernetes are almost always per-pod DNS names of a headless
+Service: `<pod>.<service>.<namespace>.svc[.cluster.local]`.
+
+1. Parse `<pod>.<service>.<namespace>`; verify the pod exists and backs the service
+   (EndpointSlices, matching `hostname` + `subdomain`).
+2. Otherwise, if `host` is `<service>.<namespace>.svc...` (bootstrap / ClusterIP),
+   pick a ready pod behind the Service and map the Service port to the target port.
+3. Otherwise fail with a clear message naming the address and what was tried.
+
+Covers Strimzi (`<cluster>-kafka-<id>.<cluster>-kafka-brokers.<ns>.svc`, and node
+pools `<cluster>-<pool>-<id>...`), the Redpanda Operator / Helm chart
+(`<name>-<n>.<name>.<ns>.svc.cluster.local`), Confluent for Kubernetes and plain
+StatefulSets. Port-forward streams are multiplexed per pod and reconnected on pod
+restarts.
+
+### Configuration
+
+```yaml
+clusters:
+  - name: k8s/kafka/my-cluster
+    brokers: [my-cluster-kafka-bootstrap.kafka.svc:9093]
+    via: k8s://prod-eu/kafka            # context/namespace; empty = current
+    security-protocol: SASL_SSL
+    SASL:
+      mechanism: SCRAM-SHA-512
+      username: my-user
+      password: k8s-secret:kafka/my-user#password   # read at connect time
+    TLS:
+      cafile: k8s-secret:kafka/my-cluster-cluster-ca-cert#ca.crt
+  - name: msk-private
+    brokers: [b-1.prod.abc123.c2.kafka.eu-west-1.amazonaws.com:9098]
+    via: ssh://ec2-user@bastion.example.com
+```
+
+Global flag `--via` overrides per invocation. Secret references (`k8s-secret:ns/name#key`)
+join `env:`, `cmd:` and `keyring:` (RFC 0002); secrets are never copied into the config.
+
+## Kubernetes discovery and onboarding
+
+kaf reads the kubeconfig (kube-rs) and discovers clusters from operator resources:
+
+| Operator | Resources | What kaf reads |
+|----------|-----------|----------------|
+| Strimzi | `kafkas.kafka.strimzi.io`, `kafkanodepools`, `kafkausers` | listeners/bootstrap from `.status.listeners`, auth type per listener, cluster CA secret, KafkaUser SCRAM/TLS secrets |
+| Redpanda Operator | `redpandas.cluster.redpanda.com`, `users.cluster.redpanda.com` | Kafka and Schema Registry listeners, TLS/SASL, user secrets |
+| Confluent for Kubernetes | `kafkas.platform.confluent.io` | listeners, TLS, credential secrets |
+| Unknown / Helm | Services with Kafka ports (9092/9093) | bootstrap only; user supplies auth |
+
+- `kaf k8s ls [--all-namespaces]` lists discovered clusters and listeners.
+- `kaf config add` → "Kubernetes" (and `kaf config add k8s`) picks context, cluster,
+  listener (prefers internal listeners + tunnel, or an external listener if reachable)
+  and credentials (KafkaUser list), then runs the doctor checks and saves the entry
+  as `k8s/<ns>/<cluster>` with `via` and secret references.
+- Schema Registry on Kubernetes (Redpanda's built-in SR, Confluent SR) is discovered
+  where the operator exposes it and reached through the same tunnel. SR is HTTP, so
+  the SR client dials through the same in-process dialer.
+- Required RBAC: read the operator resources, `get` the referenced Secrets,
+  `create` on `pods/portforward`. kaf checks with SelfSubjectAccessReview up front
+  and names whatever is missing.
+- `kaf doctor` reports the tunnel as a step (context reachable → pod resolved →
+  port-forward opened) before TLS/SASL.
+
+### kubectl plugin
+
+The binary is also installable as `kubectl-kaf` (Krew). Invoked as `kubectl kaf`, it
+defaults to the current kube context/namespace and discovered clusters, e.g.
+`kubectl kaf topics` in a namespace with a single Kafka cluster.
+
+### TUI and app
+
+Clusters view groups entries by source (config, Kubernetes contexts). The header shows
+the kube context/namespace (like k9s) and the connection path (direct / k8s tunnel /
+ssh).
+
+## Crates (amends RFC 0001)
+
+```
+crates/
+  kaf-client/   krafka facade; SOCKS5 configuration
+  kaf-tunnel/   in-process SOCKS5 listener + dialers (direct, k8s port-forward, ssh)
+  kaf-k8s/      kube-rs discovery, secret references, RBAC checks
+  kaf-codec/    Schema Registry & decoders (RFC 0005)
+  kaf-core/     config/profiles, operations API used by all front ends
+  kaf-mcp/      MCP server (stdio)
+  kaf-tui/, kaf-app/, kaf-design/
+  kaf-cli/      `kaf` binary
+```
+
+## Open questions
+
+1. Built-in SSH client (`russh`) vs. shelling out to the system `ssh` (`-W`/`-D`),
+   which reuses users' existing SSH config, agents and jump hosts for free.
+   Proposal: system `ssh` first, built-in later if needed.
+2. Should discovered Kubernetes clusters appear automatically (no `config add`), like
+   k9s contexts, under `k8s/<context>/<ns>/<name>`?
