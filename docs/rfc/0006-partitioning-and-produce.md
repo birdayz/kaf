@@ -66,7 +66,9 @@ topics. `--all-partitions` scans everything. If nothing is found and the topic's
 partition count changed since data was written (detectable when old records don't
 hash to their partition), kaf says so and suggests `--all-partitions`.
 
-**Verification.** `kaf topic partition-check T [--sample N]` reads N records per
+**Verification.** (Implemented: `--sample N` reads the *last* N records of each partition, default 100;
+a partitioner "explains" the data at ≥ 90% of keyed records, ties such as `java` / `librdkafka-murmur2`
+are listed together; `-o json` gives `explained_by` and per-partitioner counts.) `kaf topic partition-check T [--sample N]` reads N records per
 partition and reports which partitioner explains the observed key placement, e.g.
 "98% consistent with librdkafka (crc32); 2% unkeyed". This answers "which client wrote
 this?" and helps set the cluster's `partitioner`.
@@ -86,7 +88,8 @@ stdin → split (`line` | `full` | `null`-delimited | json-each-row) → templat
 - Errors are per record with input line number; `--continue-on-error` to skip.
 - Timestamps: `--timestamp` RFC 3339 / epoch ms / relative; invalid ⇒ error (P7).
   json-each-row `timestamp` honored.
-- Transactions: `--transactional-id ID` wraps the whole input in one transaction
+- Transactions (implemented; any error, including an invalid input line, aborts and nothing is reported on
+  stdout; incompatible with `--continue-on-error` and `--acks` below `all`): `--transactional-id ID` wraps the whole input in one transaction
   (all-or-nothing import), opt-in.
 
 ## Open questions

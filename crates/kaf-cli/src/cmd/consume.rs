@@ -194,7 +194,19 @@ pub async fn print_peek(
     };
     let mut a = ConsumeArgs::peek();
     a.output = output;
-    let printed = run(&mut stream, &writer, &filter, &a, decoder, codec).await;
+    // Event Hubs AMQP-encoded header values (audit C9), as in consume.
+    let event_hubs = !a.output.exact
+        && kaf_core::record::amqp::is_event_hubs(ctx.profile()?.cluster.provider.as_deref());
+    let printed = run(
+        &mut stream,
+        &writer,
+        &filter,
+        &a,
+        decoder,
+        codec,
+        event_hubs,
+    )
+    .await;
     let closed = stream.close().await;
     let printed = printed?;
     closed?;
@@ -340,7 +352,19 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     }
 
     let writer = RecordWriter::new(format, delimiter, a.output.exact, &ctx.out);
-    let result = run(&mut stream, &writer, &filter, &a, &decoder, &codec).await;
+    // Event Hubs AMQP-encoded header values (audit C9): that provider only.
+    let event_hubs = !a.output.exact
+        && kaf_core::record::amqp::is_event_hubs(ctx.profile()?.cluster.provider.as_deref());
+    let result = run(
+        &mut stream,
+        &writer,
+        &filter,
+        &a,
+        &decoder,
+        &codec,
+        event_hubs,
+    )
+    .await;
     print_warnings(&codec);
     let closed = stream.close().await;
     let printed = result?;
@@ -364,6 +388,7 @@ async fn run(
     a: &ConsumeArgs,
     decoder: &DecoderChain,
     codec: &Decoder,
+    event_hubs: bool,
 ) -> anyhow::Result<u64> {
     let decodes = writer.format.decodes() && !a.output.exact;
     let mut w = io::BufWriter::new(io::stdout());
@@ -380,7 +405,10 @@ async fn run(
         // Next offset per partition, for --commit.
         let mut consumed: BTreeMap<i32, i64> = BTreeMap::new();
         let mut finished = Vec::new();
-        for rec in batch {
+        for mut rec in batch {
+            if event_hubs {
+                kaf_core::record::amqp::normalize_headers(&mut rec.headers);
+            }
             let p = rec.partition;
             let count = per_partition.entry(p).or_default();
             if a.limit_messages.is_some_and(|l| *count >= l) {

@@ -6,6 +6,7 @@
 //! a key, value or header value is either `None` (Kafka null) or bytes, and
 //! every text form says how the bytes were encoded (`*_encoding`).
 
+pub mod amqp;
 pub mod decode;
 pub mod filter;
 pub mod format;
@@ -13,6 +14,7 @@ pub mod input;
 pub mod json;
 pub mod offset;
 pub mod partitioner;
+pub mod placement;
 pub mod template;
 
 pub use kaf_client::{

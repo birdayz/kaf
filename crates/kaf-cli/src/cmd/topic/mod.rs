@@ -3,6 +3,7 @@
 mod config;
 mod create;
 mod describe;
+mod partition_check;
 mod partitions;
 
 use std::io::IsTerminal;
@@ -58,6 +59,8 @@ pub enum TopicCmd {
         #[arg(long)]
         partitions: Option<i32>,
     },
+    /// Find which client's partitioner explains where keys landed
+    PartitionCheck(partition_check::Args),
     /// Lag of every consumer group with offsets on the topic
     Lag(super::group::TopicLagArgs),
 }
@@ -79,6 +82,7 @@ pub async fn run(ctx: &Ctx, cmd: TopicCmd) -> anyhow::Result<()> {
             partitioner,
             partitions,
         } => partition_for(ctx, &topic, &key, partitioner, partitions).await,
+        TopicCmd::PartitionCheck(a) => partition_check::run(ctx, a).await,
         TopicCmd::Lag(a) => super::group::topic_lag(ctx, a).await,
     }
 }

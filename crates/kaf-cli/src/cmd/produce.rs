@@ -75,8 +75,12 @@ pub struct ProduceArgs {
     #[arg(long, value_enum, default_value_t = AcksArg::All)]
     acks: AcksArg,
     /// Report failed records and keep going
-    #[arg(long)]
+    #[arg(long, conflicts_with = "transactional_id")]
     continue_on_error: bool,
+    /// Write all records in one transaction under this ID: all of them become
+    /// visible to read_committed readers, or none (any error aborts)
+    #[arg(long, value_name = "ID")]
+    transactional_id: Option<String>,
     /// Render each input as a MiniJinja template: {{ i }}, {{ line }},
     /// uuid(), now(), now_ms(), rand_int(a, b), env("NAME")
     #[arg(long)]
@@ -308,6 +312,7 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
             },
             partitioner: strategy.record_partitioner(),
             linger: None,
+            transactional_id: a.transactional_id.clone(),
         })
         .await?;
     let partitions = producer
@@ -358,7 +363,66 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
     };
 
     let mut stats = Stats::default();
-    let outcome = pipeline(&producer, &a, &recipe, &encoder, rx, per_record, &mut stats).await;
+    let transactional = a.transactional_id.is_some();
+    // In a transaction, per-record results are held back until the commit:
+    // offsets of an aborted transaction must not be reported as written.
+    let mut held: Vec<u8> = Vec::new();
+    let mut outcome = if transactional {
+        pipeline(
+            &producer,
+            &a,
+            &recipe,
+            &encoder,
+            rx,
+            Sink {
+                out: &mut held,
+                stats: &mut stats,
+                per_record,
+            },
+        )
+        .await
+    } else {
+        let mut stdout = io::BufWriter::new(io::stdout());
+        let r = pipeline(
+            &producer,
+            &a,
+            &recipe,
+            &encoder,
+            rx,
+            Sink {
+                out: &mut stdout,
+                stats: &mut stats,
+                per_record,
+            },
+        )
+        .await;
+        stdout.flush()?;
+        r
+    };
+    if transactional {
+        if outcome.is_ok() && stats.failed == 0 {
+            if let Err(e) = producer.commit().await {
+                outcome = Err(anyhow::anyhow!("committing the transaction: {e}"));
+            }
+        } else {
+            let aborted = producer.abort().await;
+            if diag && stats.sent > 0 {
+                eprintln!(
+                    "Transaction aborted: none of the {} records sent are visible.",
+                    stats.sent
+                );
+            }
+            stats = Stats::default();
+            if let Err(e) = aborted {
+                eprintln!("warning: aborting the transaction: {e}");
+            }
+            held.clear();
+        }
+        if outcome.is_ok() {
+            io::stdout().write_all(&held)?;
+            io::stdout().flush()?;
+        }
+    }
     let closed = producer.close().await;
     if diag {
         stats.summary(&a.topic);
@@ -461,17 +525,28 @@ async fn front(q: &mut VecDeque<(u64, PendingDelivery)>) -> anyhow::Result<Deliv
 
 /// Enqueues records as input arrives and reports acknowledgements in input
 /// order (audit P8: pipelined, not one round trip per record).
+/// Where the pipeline reports.
+struct Sink<'a> {
+    out: &'a mut dyn Write,
+    stats: &'a mut Stats,
+    /// Print a result line per record on `out`.
+    per_record: bool,
+}
+
 async fn pipeline(
     producer: &kaf_core::client::Producer,
     a: &ProduceArgs,
     recipe: &Recipe,
     encoder: &RecordEncoder,
     mut rx: mpsc::Receiver<Result<(u64, Vec<u8>), RecordError>>,
-    per_record: bool,
-    stats: &mut Stats,
+    sink: Sink<'_>,
 ) -> anyhow::Result<()> {
+    let Sink {
+        out,
+        stats,
+        per_record,
+    } = sink;
     let mut queue: VecDeque<(u64, PendingDelivery)> = VecDeque::new();
-    let mut out = io::BufWriter::new(io::stdout());
     let mut input_done = false;
     let mut first_error: Option<anyhow::Error> = None;
     let fail = |line: u64,
@@ -516,7 +591,7 @@ async fn pipeline(
                         stats.record(d);
                         if per_record {
                             serde_json::to_writer(
-                                &mut out,
+                                &mut *out,
                                 &Result_ {
                                     line,
                                     partition: d.partition,
@@ -527,7 +602,7 @@ async fn pipeline(
                         }
                     }
                     Err(e) => {
-                        if let Err(e) = fail(line, e, &mut out, stats) {
+                        if let Err(e) = fail(line, e, &mut *out, stats) {
                             first_error.get_or_insert(e);
                             input_done = true;
                         }
@@ -557,9 +632,12 @@ async fn pipeline(
                 let records = match recipe.records(line, &unit, a.repeat) {
                     Ok(r) => r,
                     Err(e) => {
-                        if let Err(e) =
-                            fail(line, anyhow::anyhow!(strip_line(&e, line)), &mut out, stats)
-                        {
+                        if let Err(e) = fail(
+                            line,
+                            anyhow::anyhow!(strip_line(&e, line)),
+                            &mut *out,
+                            stats,
+                        ) {
                             first_error.get_or_insert(e);
                             input_done = true;
                         }
@@ -577,7 +655,7 @@ async fn pipeline(
                         )
                         .await
                     {
-                        if let Err(e) = fail(line, e.into(), &mut out, stats) {
+                        if let Err(e) = fail(line, e.into(), &mut *out, stats) {
                             first_error.get_or_insert(e);
                             input_done = true;
                             break;
@@ -587,7 +665,7 @@ async fn pipeline(
                     match producer.enqueue(&a.topic, r).await {
                         Ok(d) => queue.push_back((line, d)),
                         Err(e) => {
-                            if let Err(e) = fail(line, e.into(), &mut out, stats) {
+                            if let Err(e) = fail(line, e.into(), &mut *out, stats) {
                                 first_error.get_or_insert(e);
                                 input_done = true;
                                 break;
