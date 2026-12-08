@@ -11,11 +11,14 @@ use tokio::net::TcpListener;
 
 /// A canned response: status, body. Routes are matched by "METHOD /path"
 /// prefix; queued responses for a route are used once each, the last one stays.
+/// Status, body and extra headers of one response.
+pub type Response = (u16, String, Vec<(String, String)>);
+
 #[derive(Clone)]
 pub struct Route {
     pub method: &'static str,
     pub path: String,
-    pub responses: VecDeque<(u16, String, Vec<(String, String)>)>,
+    pub responses: VecDeque<Response>,
 }
 
 #[derive(Clone, Default)]

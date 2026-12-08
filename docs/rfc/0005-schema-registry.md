@@ -47,9 +47,10 @@ them.
 
 - Qualified subjects `:.ctx:subject` are accepted everywhere a subject is accepted
   and shown as such; the default context `.` is shown unqualified.
-- Cluster config gains `schema-registry-context`. Schema ID lookups for that
-  cluster's records are resolved in that context first (IDs are only unique per
-  context), then the default context.
+- Cluster config gains `schema-registry.context` (in the `schema-registry:` block,
+  see Configuration). Schema ID lookups for that cluster's records are resolved in
+  that context first (IDs are only unique per context), then the default context.
+  The configured context also scopes unqualified subjects of `kaf schema` commands.
 - `kaf schema contexts` lists contexts; `--context` scopes any `kaf schema` command.
 
 ## Data contracts
@@ -142,6 +143,7 @@ clusters:
     schema-registry:                     # new, optional
       context: .billing
       auth: basic | bearer | oauth       # oauth: client credentials, e.g. Confluent Cloud
+      token: env:SR_TOKEN                # bearer token (secret reference allowed)
       logical-cluster: lsrc-abc          # Confluent Cloud OAuth (target-sr-cluster header)
       identity-pool: pool-xyz            # Confluent Cloud OAuth
       tls: {cafile: ..., clientfile: ..., clientkeyfile: ..., insecure: false}
@@ -172,6 +174,44 @@ classic prefix), so we write our own on top of `apache-avro`, `prost-reflect` an
 Tests: wire-format unit tests incl. Confluent's own test vectors; integration against
 Confluent `cp-schema-registry` (latest) and Redpanda containers; cross-client tests
 decoding records produced by Confluent's Java/Go serializers in all ID modes.
+
+## Implementation notes (2026-12-08)
+
+Decisions made while implementing `kaf-codec` and `kaf schema`:
+
+- **Avro JSON.** Default output is plain JSON: unions unwrapped, `date` as
+  `YYYY-MM-DD`, timestamps as RFC 3339 UTC (local timestamps without `Z`),
+  `time-*` as `HH:MM:SS.fff`, decimals as exact strings, `duration` as
+  `{months, days, millis}`. `--avro-json` switches to the Avro JSON encoding.
+  `bytes`/`fixed` are strings of code points 0–255 in both styles (Avro spec), so
+  every decoded value can be produced again. Encoding accepts both styles; record
+  fields missing from the input take the schema default, or null for nullable
+  unions; unknown fields are errors.
+- **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
+  strings) with default-valued fields included, so zero values are visible. With
+  header-based IDs the payload still starts with the message indexes. Message
+  indexes count nested types like Confluent's `DescriptorProto` lists (synthetic
+  map entry types included). `confluent/meta.proto` and
+  `confluent/type/decimal.proto` are built in like the well-known types.
+- **`--value-format`/`--key-format`** take `auto|avro|protobuf|json-schema|msgpack|json|string`;
+  hex/base64 renderings are `-o hex|base64` (RFC 0009). Explicit formats report
+  failures as warnings (once per message) and show the bytes raw, since the record
+  decode hook (`ValueDecoder`) cannot fail a record.
+- **Bearer auth** reads `schema-registry.token`; `auth: oauth` (client credentials)
+  is not implemented yet and fails with a clear error.
+- **Pipes.** Without `-o`, piped `kaf schema describe`/`get` print only the schema
+  text as registered (`kaf schema describe s > s.avsc`); `-o json|yaml` gives the
+  full object. `kaf schema compat`/`mode` print the bare level.
+- **`for-topic`** matches subjects by naming convention only (`<topic>-key|value`,
+  `<topic>-<record>`); sampling records for record-name-strategy subjects is
+  not done yet.
+- **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
+  version, id, guid, type, schema, references, metadata, rule set). **`import`**
+  registers versions references-first and rewrites reference versions to the
+  numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
+- **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
+  (incl. `message_type` for Protobuf); `produce --input jsonl` re-encodes keys and
+  values with that schema (same ID and placement), byte for byte. Flags win.
 
 ## Open questions
 

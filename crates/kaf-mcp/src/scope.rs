@@ -81,7 +81,7 @@ impl Scope {
                 config,
                 &Overrides {
                     cluster: Some(name.to_string()),
-                    brokers: None,
+                    ..Default::default()
                 },
             )
         };
@@ -92,6 +92,7 @@ impl Scope {
                 &Overrides {
                     cluster: sel.cluster.clone(),
                     brokers: sel.brokers.clone(),
+                    ..Default::default()
                 },
             )?;
             return Ok(Self {

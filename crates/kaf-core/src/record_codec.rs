@@ -136,7 +136,7 @@ pub struct RecordEncoder {
     key: Option<Fixed>,
     value: Option<Fixed>,
     /// Schemas of input records, by (selector text, placement, message type).
-    from_input: Mutex<HashMap<(String, IdPlacement, Option<String>), Arc<EncodeSchema>>>,
+    from_input: Mutex<HashMap<InputKey, Arc<EncodeSchema>>>,
 }
 
 impl RecordEncoder {
@@ -272,7 +272,7 @@ impl RecordEncoder {
         schema: &EncodeSchema,
         bytes: &[u8],
         what: &str,
-    ) -> Result<(Vec<u8>, Option<(&'static str, Vec<u8>)>), CodecError> {
+    ) -> Result<EncodedParts, CodecError> {
         let json = parse_json(bytes, what)?;
         let placement = placement_of(schema.info.source);
         let reg = self
@@ -362,6 +362,12 @@ impl RecordEncoder {
         Ok(Some(InputSchema::Registry(schema)))
     }
 }
+
+/// (selector and context, placement, message type) of input schema info.
+type InputKey = (String, IdPlacement, Option<String>);
+
+/// Encoded bytes plus the schema ID header for header placement.
+type EncodedParts = (Vec<u8>, Option<(&'static str, Vec<u8>)>);
 
 enum InputSchema {
     Registry(Arc<EncodeSchema>),
