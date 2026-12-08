@@ -1,4 +1,5 @@
 use krafka::admin::{ConfigResource, DescribeClusterOptions, DescribeConfigsOptions};
+use krafka::error::{KrafkaError, ProtocolErrorKind};
 
 use crate::{BrokerInfo, Client, ClusterInfo, Error, Result, TopicConfig};
 
@@ -25,11 +26,20 @@ impl Client {
 
     /// Cluster ID, controller and brokers, ordered by broker ID.
     pub async fn describe_cluster(&self) -> Result<ClusterInfo> {
-        let c = self
+        let c = match self
             .admin
             .describe_cluster(DescribeClusterOptions::default())
             .await
-            .map_err(Error::from_krafka)?;
+        {
+            Ok(c) => c,
+            // Brokers without DescribeCluster (KIP-700, Kafka 2.8+; Redpanda
+            // 23.x and older) still answer Metadata, which has the same data.
+            Err(KrafkaError::Protocol {
+                kind: ProtocolErrorKind::UnknownApiVersion,
+                ..
+            }) => return self.cluster_from_metadata().await,
+            Err(e) => return Err(Error::from_krafka(e)),
+        };
         let mut brokers: Vec<BrokerInfo> = c
             .brokers
             .into_iter()
@@ -46,6 +56,35 @@ impl Client {
         Ok(ClusterInfo {
             cluster_id: c.cluster_id,
             controller_id: c.controller_id,
+            brokers,
+        })
+    }
+
+    /// Cluster ID, controller and brokers from a Metadata response, for
+    /// brokers that lack DescribeCluster.
+    ///
+    /// krafka's public API exposes no broker list, so this reads the metadata
+    /// cache through its `internal` feature (krafka is pinned to one exact
+    /// version). Upstream draft: docs/upstream/krafka-describe-cluster-fallback.md.
+    async fn cluster_from_metadata(&self) -> Result<ClusterInfo> {
+        let md = krafka::__private::kafka_metadata(&self.kafka);
+        md.force_refresh(None).await.map_err(Error::from_krafka)?;
+        let controller_id = md.controller().map_or(-1, |b| b.id());
+        let brokers = md
+            .brokers()
+            .into_iter()
+            .map(|b| BrokerInfo {
+                id: b.id(),
+                host: b.host().to_string(),
+                port: b.port(),
+                rack: b.rack().map(str::to_string),
+                is_controller: b.id() == controller_id,
+                is_fenced: false,
+            })
+            .collect();
+        Ok(ClusterInfo {
+            cluster_id: md.cluster_id().unwrap_or_default(),
+            controller_id,
             brokers,
         })
     }

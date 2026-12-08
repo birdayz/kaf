@@ -117,7 +117,16 @@ async fn create_describe_configs_delete() {
     let d = c.describe_topic(&topic).await.unwrap();
     assert_eq!(d.partitions.len(), 3);
     assert!(d.replication_factor >= 1);
-    assert!(d.topic_id.is_some());
+    // Topic IDs need Kafka 2.8+; Redpanda before 24.x has none.
+    assert!(
+        d.topic_id.is_some()
+            || c.describe_cluster()
+                .await
+                .unwrap()
+                .cluster_id
+                .starts_with("redpanda"),
+        "{d:?}"
+    );
     assert_eq!(d.approximate_records, 0);
     for p in &d.partitions {
         assert_eq!((p.low_watermark, p.high_watermark), (Some(0), Some(0)));
@@ -184,7 +193,8 @@ async fn create_describe_configs_delete() {
         .alter_topic_configs(&topic, &[set("retention.ms", "abc")], false)
         .await
         .unwrap_err();
-    assert_eq!(err.kafka_code(), Some(40), "{err}");
+    // INVALID_CONFIG (40); brokers before Kafka 3.x answer INVALID_REQUEST (42).
+    assert!(matches!(err.kafka_code(), Some(40 | 42)), "{err}");
 
     // Partitions only grow.
     c.create_partitions(&topic, 5, None, false).await.unwrap();

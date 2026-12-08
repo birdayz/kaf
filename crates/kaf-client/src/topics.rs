@@ -5,6 +5,7 @@
 //! re-exported from the crate root.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use krafka::admin::{
     AlterPartitionReassignmentsOptions, ConfigEntry, ConfigOp, ConfigResource,
@@ -17,6 +18,9 @@ use krafka::error::{ErrorCode, KrafkaError};
 use serde::Serialize;
 
 use crate::{Client, Error, Result, TopicSummary};
+
+/// How long a timestamp lookup may retry on brokers without MaxTimestamp.
+const LEGACY_TIMESTAMP_LOOKUP: Duration = Duration::from_secs(3);
 
 /// Full description of one topic (`kaf topic describe`).
 #[derive(Clone, Debug, Serialize)]
@@ -398,9 +402,11 @@ impl Client {
             }
         }
         let max = self
-            .list_offsets_raw(topic, &non_empty, OffsetSpec::MaxTimestamp)
+            .list_offsets_raw(topic, &non_empty, OffsetSpec::MaxTimestamp, None)
             .await?;
         let mut lookup = Vec::new();
+        // Brokers before Kafka 3.0 cannot answer MaxTimestamp (ListOffsets v7).
+        let mut lookup_legacy = Vec::new();
         for p in non_empty {
             match max.get(&p) {
                 Some(Ok((_, Some(max_ts)))) if *max_ts < timestamp_ms => {
@@ -408,13 +414,27 @@ impl Client {
                         out.insert(p, Ok(w.high));
                     }
                 }
-                // Older brokers (no MaxTimestamp) fall back to the plain lookup.
+                // Older brokers (no MaxTimestamp) fall back to the plain lookup,
+                // which krafka retries on "no such offset" until its deadline.
+                Some(Err(_)) => lookup_legacy.push(p),
                 _ => lookup.push(p),
             }
         }
         let mut at = self
-            .list_offsets_raw(topic, &lookup, OffsetSpec::Timestamp(timestamp_ms))
+            .list_offsets_raw(topic, &lookup, OffsetSpec::Timestamp(timestamp_ms), None)
             .await?;
+        // Bounded: a timestamp past the end of a partition would otherwise take
+        // the whole operation timeout; its last error is "no such offset".
+        at.extend(
+            self.list_offsets_raw(
+                topic,
+                &lookup_legacy,
+                OffsetSpec::Timestamp(timestamp_ms),
+                Some(LEGACY_TIMESTAMP_LOOKUP),
+            )
+            .await?,
+        );
+        lookup.extend(lookup_legacy);
         for p in lookup {
             let r = match at.remove(&p) {
                 Some(Ok((o, _))) => Ok(o),
@@ -440,7 +460,7 @@ impl Client {
         spec: OffsetSpec,
     ) -> Result<HashMap<i32, Result<i64>>> {
         Ok(self
-            .list_offsets_raw(topic, partitions, spec)
+            .list_offsets_raw(topic, partitions, spec, None)
             .await?
             .into_iter()
             .map(|(p, r)| (p, r.map(|(o, _)| o).map_err(Error::from_krafka)))
@@ -452,9 +472,14 @@ impl Client {
         topic: &str,
         partitions: &[i32],
         spec: OffsetSpec,
+        timeout: Option<Duration>,
     ) -> Result<HashMap<i32, std::result::Result<(i64, Option<i64>), KrafkaError>>> {
         if partitions.is_empty() {
             return Ok(HashMap::new());
+        }
+        let mut options = ListOffsetsOptions::default();
+        if let Some(t) = timeout {
+            options = options.timeout(t);
         }
         let res = self
             .admin
@@ -462,7 +487,7 @@ impl Client {
                 partitions
                     .iter()
                     .map(|&p| (TopicPartition::new(topic, p), spec)),
-                ListOffsetsOptions::default(),
+                options,
             )
             .await
             .map_err(Error::from_krafka)?;
