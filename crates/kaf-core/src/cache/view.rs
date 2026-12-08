@@ -164,14 +164,19 @@ impl ViewWindow {
             match b {
                 Some(b) => {
                     let start = from.next.first().copied().unwrap_or(b.high);
-                    let rows = self.topic.forward(b.partition, start, self.size, &b).await?;
+                    let rows = self
+                        .topic
+                        .forward(b.partition, start, self.size, &b)
+                        .await?;
                     let next = rows.last().map_or(start, |r| r.offset + 1);
                     (rows, MergeCursor { next: vec![next] })
                 }
                 None => (Vec::new(), from.clone()),
             }
         } else {
-            self.topic.merged_forward(&from, self.size, &self.bounds).await?
+            self.topic
+                .merged_forward(&from, self.size, &self.bounds)
+                .await?
         };
         self.top = from;
         self.bottom = bottom;
@@ -191,7 +196,9 @@ impl ViewWindow {
                 None => (Vec::new(), before.clone()),
             }
         } else {
-            self.topic.merged_backward(&before, self.size, &self.bounds).await?
+            self.topic
+                .merged_backward(&before, self.size, &self.bounds)
+                .await?
         };
         self.bottom = before;
         self.top = top;
@@ -240,7 +247,9 @@ impl ViewWindow {
             let (got, next) = match self.mode {
                 ViewMode::Merged => self.topic.merged_forward(&cur, step, &self.bounds).await?,
                 ViewMode::Partition(_) => {
-                    let Some(b) = self.bounds.first().copied() else { break };
+                    let Some(b) = self.bounds.first().copied() else {
+                        break;
+                    };
                     let start = cur.next.first().copied().unwrap_or(b.high);
                     let rows = self.topic.forward(b.partition, start, step, &b).await?;
                     let n = rows.last().map_or(start, |r| r.offset + 1);
@@ -264,7 +273,9 @@ impl ViewWindow {
             let (got, next) = match self.mode {
                 ViewMode::Merged => self.topic.merged_backward(&cur, step, &self.bounds).await?,
                 ViewMode::Partition(_) => {
-                    let Some(b) = self.bounds.first().copied() else { break };
+                    let Some(b) = self.bounds.first().copied() else {
+                        break;
+                    };
                     let end = cur.next.first().copied().unwrap_or(b.high);
                     let rows = self.topic.backward(b.partition, end, step, &b).await?;
                     let f = rows.first().map_or(end, |r| r.offset);
@@ -291,11 +302,19 @@ impl ViewWindow {
     pub async fn jump_offset(&mut self, partition: i32, offset: i64) -> Result<()> {
         match self.mode {
             ViewMode::Partition(_) => {
-                let b = self.bounds.first().map_or(0, |b| offset.clamp(b.low, b.high));
+                let b = self
+                    .bounds
+                    .first()
+                    .map_or(0, |b| offset.clamp(b.low, b.high));
                 self.load_forward(MergeCursor { next: vec![b] }).await
             }
             ViewMode::Merged => {
-                let Some(b) = self.bounds.iter().find(|b| b.partition == partition).copied() else {
+                let Some(b) = self
+                    .bounds
+                    .iter()
+                    .find(|b| b.partition == partition)
+                    .copied()
+                else {
                     return Ok(());
                 };
                 let o = offset.clamp(b.low, b.high);
@@ -321,7 +340,9 @@ impl ViewWindow {
         let f = f.clamp(0.0, 1.0);
         match self.mode {
             ViewMode::Partition(_) => {
-                let Some(b) = self.bounds.first().copied() else { return Ok(()) };
+                let Some(b) = self.bounds.first().copied() else {
+                    return Ok(());
+                };
                 let o = b.low + ((b.high - b.low) as f64 * f) as i64;
                 self.load_forward(MergeCursor { next: vec![o] }).await
             }
@@ -344,7 +365,9 @@ impl ViewWindow {
                 (r.offset - b.low) as f64 / ((b.high - b.low).max(1)) as f64
             }),
             (ViewMode::Merged, Some(r)) => match self.span {
-                Some((lo, hi)) if hi > lo => ((r.timestamp - lo) as f64 / (hi - lo) as f64).clamp(0.0, 1.0),
+                Some((lo, hi)) if hi > lo => {
+                    ((r.timestamp - lo) as f64 / (hi - lo) as f64).clamp(0.0, 1.0)
+                }
                 _ => 0.0,
             },
             _ => 0.0,

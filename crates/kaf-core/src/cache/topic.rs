@@ -347,7 +347,7 @@ impl CachedTopic {
         Ok((out, reached))
     }
 
-    async fn write_through(
+    pub(crate) async fn write_through(
         &self,
         part: &Option<PartitionCache>,
         partition: i32,
@@ -361,6 +361,47 @@ impl CachedTopic {
         })
         .await;
         let _ = partition;
+    }
+}
+
+/// Writes the batches of a live (follow) stream through to the cache, so
+/// what the TUI tails is browsable later without refetching.
+pub struct LiveWriter {
+    topic: Arc<CachedTopic>,
+    /// Per partition: everything below this offset is already covered.
+    covered: std::collections::BTreeMap<i32, i64>,
+}
+
+impl LiveWriter {
+    /// `starts`: the offset each partition's stream starts at.
+    pub fn new(topic: Arc<CachedTopic>, starts: impl IntoIterator<Item = (i32, i64)>) -> Self {
+        Self {
+            topic,
+            covered: starts.into_iter().collect(),
+        }
+    }
+
+    /// Stores `batch` and extends coverage to `positions` (the stream's next
+    /// offset per partition, see `RecordStream::positions`).
+    pub async fn push(
+        &mut self,
+        batch: &[(ConsumedRecord, Option<i32>)],
+        positions: &std::collections::BTreeMap<i32, i64>,
+    ) {
+        for (&p, &pos) in positions {
+            let from = self.covered.get(&p).copied().unwrap_or(pos);
+            if pos <= from {
+                continue;
+            }
+            let recs: Vec<(ConsumedRecord, Option<i32>)> = batch
+                .iter()
+                .filter(|(r, _)| r.partition == p && r.offset >= from && r.offset < pos)
+                .cloned()
+                .collect();
+            let part = self.topic.part(p);
+            self.topic.write_through(&part, p, from..pos, &recs).await;
+            self.covered.insert(p, pos);
+        }
     }
 }
 

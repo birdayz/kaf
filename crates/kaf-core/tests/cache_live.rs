@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kaf_cache::{Isolation, RecordCache};
 use kaf_core::cache::{
-    CachedTopic, ViewMode, ViewWindow, Direction, Field, MergeCursor, SearchEvent, SearchPattern, SearchSpec,
-    cached_consume, cached_ranges,
+    CachedTopic, Direction, Field, MergeCursor, SearchEvent, SearchPattern, SearchSpec, ViewMode,
+    ViewWindow, cached_consume, cached_ranges,
 };
 use kaf_core::client::produce::{ProduceRecord, ProducerOptions};
 use kaf_core::client::records::{ConsumeOptions, ConsumedRecord, StartOffset};
@@ -585,7 +585,11 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     produce(&c, &topic, 2000, "x").await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
-    let ct = Arc::new(CachedTopic::open(c.clone(), Some(cache), &topic, false).await.expect("topic"));
+    let ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cache), &topic, false)
+            .await
+            .expect("topic"),
+    );
 
     // Ground truth: every record in merged order.
     let bounds = ct.offsets().await.expect("offsets");
@@ -595,9 +599,15 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     }
     all.sort_by_key(|r| (r.timestamp, r.partition, r.offset));
     assert_eq!(all.len(), 2000);
-    let ids = |rs: &[ConsumedRecord]| rs.iter().map(|r| (r.partition, r.offset)).collect::<Vec<_>>();
+    let ids = |rs: &[ConsumedRecord]| {
+        rs.iter()
+            .map(|r| (r.partition, r.offset))
+            .collect::<Vec<_>>()
+    };
 
-    let mut w = ViewWindow::open_tail(ct.clone(), ViewMode::Merged, 40).await.expect("open");
+    let mut w = ViewWindow::open_tail(ct.clone(), ViewMode::Merged, 40)
+        .await
+        .expect("open");
     assert!(w.at_end());
     assert_eq!(ids(w.rows()), ids(&all[1960..]));
     // Scroll up 100, then down 30.
@@ -616,8 +626,14 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     w.jump_time(ts).await.expect("time");
     assert!(w.rows()[0].timestamp >= ts && w.rows()[0].timestamp < ts + 20);
     // Jump by offset in a partition view.
-    let mut p1 = ViewWindow::open_tail(ct.clone(), ViewMode::Partition(1), 10).await.expect("p1");
-    let b1 = bounds.iter().find(|b| b.partition == 1).copied().expect("p1 bounds");
+    let mut p1 = ViewWindow::open_tail(ct.clone(), ViewMode::Partition(1), 10)
+        .await
+        .expect("p1");
+    let b1 = bounds
+        .iter()
+        .find(|b| b.partition == 1)
+        .copied()
+        .expect("p1 bounds");
     p1.jump_offset(1, b1.low + 100).await.expect("offset");
     assert_eq!(p1.rows()[0].offset, b1.low + 100);
     assert_eq!(p1.rows().len(), 10);
@@ -625,19 +641,39 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     assert!((p1.fraction() - 0.5).abs() < 0.02, "{}", p1.fraction());
     // Find next / previous over the whole topic (needles every 100th).
     w.go_start().await.expect("start");
-    let needle = || SearchPattern::Substring { needle: b"NEEDLE".to_vec(), field: Field::Value };
+    let needle = || SearchPattern::Substring {
+        needle: b"NEEDLE".to_vec(),
+        field: Field::Value,
+    };
     let mut seen = 0;
     while let Some(_) = w.find(needle(), Direction::Forward).await.expect("find") {
         seen += 1;
-        assert!(w.rows()[0].value.as_deref().is_some_and(|v| v.ends_with(b"NEEDLE")));
+        assert!(
+            w.rows()[0]
+                .value
+                .as_deref()
+                .is_some_and(|v| v.ends_with(b"NEEDLE"))
+        );
         if seen > 40 {
             break;
         }
     }
-    let visible = all[..40].iter().filter(|r| r.value.as_deref().is_some_and(|v| v.ends_with(b"NEEDLE"))).count();
-    assert_eq!(seen + visible, 20, "every NEEDLE after the window found exactly once going forward");
+    let visible = all[..40]
+        .iter()
+        .filter(|r| r.value.as_deref().is_some_and(|v| v.ends_with(b"NEEDLE")))
+        .count();
+    assert_eq!(
+        seen + visible,
+        20,
+        "every NEEDLE after the window found exactly once going forward"
+    );
     let mut back = 0;
-    while w.find(needle(), Direction::Backward).await.expect("find back").is_some() {
+    while w
+        .find(needle(), Direction::Backward)
+        .await
+        .expect("find back")
+        .is_some()
+    {
         back += 1;
         if back > 40 {
             break;
