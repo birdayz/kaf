@@ -12,13 +12,15 @@ name = "kaf"
 path = "src/main.rs"
 
 [features]
-default = ["aws", "keyring", "mcp"]
+default = ["aws", "keyring", "mcp", "tui"]
 # AWS_MSK_IAM through the AWS SDK credential chain (profiles, SSO, IMDS).
 aws = ["kaf-core/aws"]
 # keyring: secret references and storing onboarding secrets in the OS keychain.
 keyring = ["kaf-core/keyring"]
 # `kaf mcp`: MCP server for AI agents (RFC 0004).
 mcp = ["dep:kaf-mcp"]
+# tui: `kaf ui`, the terminal UI (RFC 0003).
+tui = ["dep:kaf-tui"]
 
 [dependencies]
 anyhow.workspace = true
@@ -32,6 +34,7 @@ kaf-doctor.workspace = true
 regex.workspace = true
 kaf-mcp = { workspace = true, optional = true }
 kaf-k8s.workspace = true
+kaf-tui = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

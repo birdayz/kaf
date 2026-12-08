@@ -33,6 +33,9 @@ similar = "2.7"
 # Same features as krafka's aws-msk feature, so no extra AWS crates are pulled in.
 aws-config = { version = "1.6", default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-credential-types = "1.2.2"
+crossterm = { version = "0.29", features = ["event-stream"] }
+nucleo-matcher = "0.3"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "underline-color", "layout-cache"] }
 unicode-width = "0.2"
 x509-parser = "0.18"
 bytes = "1"
