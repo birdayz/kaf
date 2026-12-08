@@ -113,7 +113,7 @@ async fn json_schema_with_references_and_validation() {
     let info = got.schema.unwrap();
     assert_eq!(info.format, SchemaType::Json);
     assert_eq!(info.subject.as_deref(), Some(user.name.as_str()));
-    cleanup(&reg, &[addr, user]).await;
+    cleanup(&reg, &[user, addr]).await;
 }
 
 #[tokio::test]
