@@ -79,8 +79,8 @@ impl KubeContext {
         let namespace = namespace
             .map(str::to_string)
             .unwrap_or_else(|| config.default_namespace.clone());
-        let client = kube::Client::try_from(config)
-            .map_err(|e| Error::Kubeconfig(format!("cannot create Kubernetes client: {e}")))?;
+        let client =
+            kube::Client::try_from(config).map_err(|e| client_error(e, name.as_deref()))?;
         Ok(Self {
             client,
             context: name,
@@ -108,5 +108,28 @@ impl KubeContext {
             self.context.as_deref().unwrap_or("in-cluster"),
             self.namespace
         )
+    }
+}
+
+/// Readable errors for client creation. kube's exec-plugin errors embed the
+/// raw `std::process::Output` debug representation; the plugin's own stderr
+/// has already been shown to the user, so summarize instead.
+fn client_error(e: kube::Error, context: Option<&str>) -> Error {
+    use kube::client::AuthError;
+    let ctx = context.map_or_else(
+        || "the current context".to_string(),
+        |c| format!("context {c:?}"),
+    );
+    match &e {
+        kube::Error::Auth(AuthError::AuthExecRun { cmd, out }) => Error::Kubeconfig(format!(
+            "authentication for kube {ctx} failed: {cmd} exited with {} (see its output above). \
+             Log in with your cluster provider's CLI (e.g. `gcloud auth login`, `aws sso login`, `az login`) and retry.",
+            out.status
+        )),
+        kube::Error::Auth(AuthError::AuthExecStart(io)) => Error::Kubeconfig(format!(
+            "authentication for kube {ctx} needs an exec plugin that could not be started: {io}. \
+             Is the plugin (e.g. gke-gcloud-auth-plugin, aws, kubelogin) installed and on PATH?"
+        )),
+        _ => Error::Kubeconfig(format!("cannot create Kubernetes client for {ctx}: {e}")),
     }
 }
