@@ -503,29 +503,25 @@ impl Client {
             HashMap::new()
         };
         let ends = self.partition_ends(tps.iter()).await?;
-        let by_time: Vec<(TopicPartition, OffsetSpec)> = targets
-            .iter()
-            .filter_map(|(t, p, target)| match target {
-                OffsetTarget::Timestamp(ms) => Some((
-                    TopicPartition::new(t.clone(), *p),
-                    OffsetSpec::Timestamp(*ms),
-                )),
-                _ => None,
-            })
-            .collect();
-        let mut by_time = if by_time.is_empty() {
-            HashMap::new()
-        } else {
-            self.admin
-                .list_offsets(by_time, ListOffsetsOptions::default())
-                .await
-                .map_err(Error::from_krafka)?
-        };
+        // Timestamp lookups go through offsets_for_timestamp, which answers
+        // "past the end" itself instead of retrying until the deadline (krafka
+        // treats it as retriable) and resolves it to the end offset (audit G3).
+        let mut by_time: HashMap<Tp, Result<i64>> = HashMap::new();
+        let mut groups: BTreeMap<(String, i64), Vec<i32>> = BTreeMap::new();
+        for (t, p, target) in targets {
+            if let OffsetTarget::Timestamp(ms) = target {
+                groups.entry((t.clone(), *ms)).or_default().push(*p);
+            }
+        }
+        for ((topic, ms), partitions) in groups {
+            for (p, r) in self.offsets_for_timestamp(&topic, &partitions, ms).await? {
+                by_time.insert((topic.clone(), p), r);
+            }
+        }
 
         let mut offsets = Vec::with_capacity(targets.len());
         for (topic, partition, target) in targets {
             let key = (topic.clone(), *partition);
-            let ktp = krafka_tp(&key);
             let current = match committed.get(&key) {
                 Some(Ok(c)) => c.offset,
                 Some(Err(e)) => return Err(e.clone()),
@@ -534,14 +530,9 @@ impl Client {
             let end = ends.get(&key).ok_or_else(|| no_answer(&key))?;
             let log_start = end.log_start.clone()?;
             let hwm = end.high_watermark.clone()?;
-            let at_time = match by_time.remove(&ktp) {
-                // No record at or after the timestamp: the end (audit G3).
-                Some(Err(KrafkaError::Broker {
-                    code: ErrorCode::OffsetNotAvailable,
-                    ..
-                })) => Some(None),
-                Some(Err(e)) => return Err(Error::from_krafka(e)),
-                Some(Ok(ListedOffset { offset, .. })) => Some(Some(offset)),
+            let at_time = match by_time.remove(&key) {
+                Some(Err(e)) => return Err(e),
+                Some(Ok(offset)) => Some(Some(offset)),
                 None => None,
             };
             let (new, clamped) = resolve(*target, current, log_start, hwm, at_time)
