@@ -1955,6 +1955,122 @@ mod tests {
         assert!(!names.contains(&"topic-00000".to_string()));
     }
 
+    /// Frame time of every list view on huge synthetic data.
+    #[test]
+    fn huge_views_render_in_bounded_time() {
+        use crate::model::{
+            GroupDetail, GroupOffsetRow, GroupRow, GroupState, PartitionRow, SchemasView,
+            TopicDetail,
+        };
+        let mut a = app();
+        let area = Rect::new(0, 0, 120, 40);
+        let frame = |a: &mut App| {
+            let mut buf = Buffer::empty(area);
+            let t = Instant::now();
+            crate::ui::render(a, area, &mut buf);
+            t.elapsed()
+        };
+        let apply = |a: &mut App, update| {
+            a.apply(Envelope { epoch: 1, update });
+        };
+        let groups: Vec<GroupRow> = (0..5000)
+            .map(|i| GroupRow {
+                name: format!("group-{i:05}"),
+                state: GroupState::Stable,
+                kind: "classic".into(),
+                members: 1,
+                topics: 3,
+                lag: Some(i64::from(i)),
+                lag_history: vec![1.0; 60],
+            })
+            .collect();
+        apply(&mut a, Update::Groups(Ok(groups)));
+        a.stack = vec![Page::Tab(Tab::Groups)];
+        let groups_ms = frame(&mut a);
+        let subjects: Vec<String> = (0..5000).map(|i| format!("subject-{i:05}-value")).collect();
+        apply(
+            &mut a,
+            Update::Schemas(Ok(SchemasView {
+                url: "http://r".into(),
+                subjects,
+                compatibility: None,
+                mode: None,
+            })),
+        );
+        a.stack = vec![Page::Tab(Tab::Schemas)];
+        let schemas_ms = frame(&mut a);
+        let partitions: Vec<PartitionRow> = (0..2000)
+            .map(|id| PartitionRow {
+                id,
+                leader: Some(1),
+                replicas: vec![1, 2, 3],
+                isr: vec![1, 2, 3],
+                low: 0,
+                high: 1000,
+                size_bytes: Some(4096),
+            })
+            .collect();
+        a.topic = Some(("wide".into(), Loadable::new(Instant::now())));
+        apply(
+            &mut a,
+            Update::Topic(
+                "wide".into(),
+                Ok(TopicDetail {
+                    name: "wide".into(),
+                    partitions,
+                    configs: Vec::new(),
+                    consumers: Vec::new(),
+                }),
+            ),
+        );
+        a.stack = vec![Page::Tab(Tab::Topics), Page::Topic("wide".into())];
+        let topic_ms = frame(&mut a);
+        let offsets: Vec<GroupOffsetRow> = (0..13_000)
+            .map(|i| GroupOffsetRow {
+                topic: format!("topic-{:03}", i / 1000),
+                partition: i % 1000,
+                committed: Some(5),
+                log_start: 0,
+                end: 10,
+                lag: Some(5),
+                member: None,
+            })
+            .collect();
+        a.group = Some(("huge".into(), Loadable::new(Instant::now())));
+        apply(
+            &mut a,
+            Update::Group(
+                "huge".into(),
+                Ok(GroupDetail {
+                    name: "huge".into(),
+                    state: GroupState::Empty,
+                    kind: "classic".into(),
+                    assignor: None,
+                    coordinator: Some(1),
+                    members: Vec::new(),
+                    offsets,
+                    lag_history: Vec::new(),
+                }),
+            ),
+        );
+        a.stack = vec![Page::Tab(Tab::Groups), Page::Group("huge".into())];
+        let group_ms = frame(&mut a);
+        eprintln!(
+            "groups {groups_ms:?} schemas {schemas_ms:?} topic-partitions {topic_ms:?} group-offsets {group_ms:?}"
+        );
+        for (what, took) in [
+            ("groups", groups_ms),
+            ("schemas", schemas_ms),
+            ("topic partitions", topic_ms),
+            ("group offsets", group_ms),
+        ] {
+            assert!(
+                took < Duration::from_secs(1),
+                "{what}: one frame took {took:?}"
+            );
+        }
+    }
+
     #[test]
     fn failed_refresh_keeps_data_and_says_so() {
         let mut a = app();
