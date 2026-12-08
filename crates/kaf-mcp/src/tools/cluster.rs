@@ -3,9 +3,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use kaf_doctor::Status as DoctorStatus;
+
 use super::{Ctx, Output};
 use crate::access::Tier;
-use crate::error::ToolError;
+use crate::error::{ErrorKind, ToolError};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -177,50 +179,117 @@ pub struct DiagnoseArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DiagnoseOutput {
     pub cluster: String,
-    /// True when every check passed.
-    pub ok: bool,
-    pub checks: Vec<Check>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct Check {
-    /// dns, tcp, tls, sasl, api_versions, metadata, acl, ...
-    pub name: String,
+    /// Worst status of all checks (a failing bootstrap server only warns when
+    /// another one works).
     pub status: CheckStatus,
-    pub detail: String,
-    pub hint: Option<String>,
+    pub checks: Vec<DiagnoseCheck>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub struct DiagnoseCheck {
+    /// config, dns, tcp, tls, api_versions, sasl_handshake, sasl_authenticate,
+    /// metadata, advertised_listeners, client, describe_topics, list_groups.
+    pub name: String,
+    /// Bootstrap server the check ran against; null for cluster-wide checks.
+    pub target: Option<String>,
+    pub status: CheckStatus,
+    pub summary: String,
+    pub details: Vec<String>,
+    /// What to try when the check did not pass.
+    pub hint: Option<String>,
+    pub duration_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
     Ok,
     Warn,
     Fail,
-    Skipped,
+    Skip,
+}
+
+impl From<DoctorStatus> for CheckStatus {
+    fn from(s: DoctorStatus) -> Self {
+        match s {
+            DoctorStatus::Ok => Self::Ok,
+            DoctorStatus::Warn => Self::Warn,
+            DoctorStatus::Fail => Self::Fail,
+            DoctorStatus::Skip => Self::Skip,
+        }
+    }
 }
 
 impl Output for DiagnoseOutput {
     fn summary(&self) -> String {
-        match self
+        let problem = self
             .checks
             .iter()
-            .find(|c| matches!(c.status, CheckStatus::Fail))
-        {
+            .find(|c| c.status == CheckStatus::Fail)
+            .or_else(|| self.checks.iter().find(|c| c.status == CheckStatus::Warn));
+        match problem {
             None => format!(
                 "cluster {}: all {} checks passed",
                 self.cluster,
                 self.checks.len()
             ),
-            Some(f) => format!("cluster {}: {} failed: {}", self.cluster, f.name, f.detail),
+            Some(c) => format!(
+                "cluster {}: {} {}: {}{}",
+                self.cluster,
+                c.name,
+                if c.status == CheckStatus::Fail {
+                    "failed"
+                } else {
+                    "warning"
+                },
+                c.summary,
+                c.hint
+                    .as_deref()
+                    .map(|h| format!(" (hint: {h})"))
+                    .unwrap_or_default()
+            ),
         }
     }
 }
 
+/// Per-step network deadline of diagnose; the tool's own deadline is longer.
+const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub async fn diagnose(ctx: &Ctx, args: DiagnoseArgs) -> Result<DiagnoseOutput, ToolError> {
-    ctx.cluster(args.cluster.as_deref(), Tier::Read)?;
-    // Adapter: kaf-core's doctor report (`kaf doctor`), mapped to DiagnoseOutput.
-    Err(ToolError::unavailable("diagnose", "kaf doctor"))
+    let c = ctx.cluster(args.cluster.as_deref(), Tier::Read)?;
+    let options = kaf_doctor::Options {
+        timeout: STEP_TIMEOUT,
+        probes: true,
+    };
+    // The doctor's future is not Send (raw protocol I/O behind trait objects),
+    // so it runs on its own single-threaded runtime.
+    let profile = c.profile.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|rt| rt.block_on(kaf_doctor::diagnose(&profile, &options, &mut ())))
+    })
+    .await
+    .map_err(|e| ToolError::new(ErrorKind::Internal, format!("diagnose crashed: {e}")))?
+    .map_err(|e| ToolError::new(ErrorKind::Internal, format!("cannot start diagnose: {e}")))?;
+    Ok(DiagnoseOutput {
+        cluster: c.name.clone(),
+        status: report.status.into(),
+        checks: report
+            .steps
+            .iter()
+            .map(|s| DiagnoseCheck {
+                name: s.check.id().to_string(),
+                target: s.target.clone(),
+                status: report.effective(s).into(),
+                summary: s.summary.clone(),
+                details: s.details.clone(),
+                hint: s.hint.clone(),
+                duration_ms: s.duration_ms,
+            })
+            .collect(),
+    })
 }
 
 pub(super) fn plural(n: usize) -> &'static str {

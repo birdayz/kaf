@@ -2018,6 +2018,7 @@ dependencies = [
  "dirs",
  "insta",
  "kaf-core",
+ "kaf-doctor",
  "rmcp",
  "schemars",
  "serde",

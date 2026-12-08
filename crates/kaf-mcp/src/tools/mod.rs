@@ -7,7 +7,6 @@
 
 // Arguments and outputs of tools whose kaf-client operation is still pending
 // are declared (schemas, tests) but not read yet.
-#[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod cluster;
 #[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod groups;
@@ -43,6 +42,8 @@ pub(crate) use topics::{DescribeTopicArgs, ListTopicsArgs, describe_topic, list_
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
 /// Deadline of `consume`.
 pub const CONSUME_DEADLINE: Duration = Duration::from_secs(10);
+/// Deadline of `diagnose`: several network steps with their own timeouts.
+pub const DIAGNOSE_DEADLINE: Duration = Duration::from_secs(90);
 /// Cap on the serialized structured result of one call.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -337,13 +338,16 @@ pub(crate) static CATALOG: &[ToolDef] = &[
         input::<schemas::GetSchemaArgs>,
         output::<schemas::GetSchemaOutput>,
     ),
-    read(
-        "diagnose",
-        "Diagnose connectivity",
-        "Run kaf doctor's step-by-step connectivity checks against a cluster (DNS, TCP, TLS, SASL, API versions, metadata, permissions) and report what failed with hints.",
-        input::<cluster::DiagnoseArgs>,
-        output::<cluster::DiagnoseOutput>,
-    ),
+    ToolDef {
+        deadline: DIAGNOSE_DEADLINE,
+        ..read(
+            "diagnose",
+            "Diagnose connectivity",
+            "Run kaf doctor's step-by-step connectivity checks against a cluster (DNS, TCP, TLS, SASL, API versions, metadata, permissions) and report what failed with hints.",
+            input::<cluster::DiagnoseArgs>,
+            output::<cluster::DiagnoseOutput>,
+        )
+    },
     mutating(
         Tier::Write,
         false,

@@ -1682,44 +1682,68 @@ expression: tools
     "outputSchema": {
       "required": [
         "cluster",
-        "ok",
+        "status",
         "checks"
       ],
       "$defs": {
-        "Check": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "description": "dns, tcp, tls, sasl, api_versions, metadata, acl, ...",
-              "type": "string"
-            },
-            "status": {
-              "$ref": "#/$defs/CheckStatus"
-            },
-            "detail": {
-              "type": "string"
-            },
-            "hint": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name",
-            "status",
-            "detail",
-            "hint"
-          ]
-        },
         "CheckStatus": {
           "type": "string",
           "enum": [
             "ok",
             "warn",
             "fail",
-            "skipped"
+            "skip"
+          ]
+        },
+        "DiagnoseCheck": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "config, dns, tcp, tls, api_versions, sasl_handshake, sasl_authenticate,\nmetadata, advertised_listeners, client, describe_topics, list_groups.",
+              "type": "string"
+            },
+            "target": {
+              "description": "Bootstrap server the check ran against; null for cluster-wide checks.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/CheckStatus"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "details": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "hint": {
+              "description": "What to try when the check did not pass.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "duration_ms": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "required": [
+            "name",
+            "target",
+            "status",
+            "summary",
+            "details",
+            "hint",
+            "duration_ms"
           ]
         }
       },
@@ -1728,14 +1752,14 @@ expression: tools
         "cluster": {
           "type": "string"
         },
-        "ok": {
-          "description": "True when every check passed.",
-          "type": "boolean"
+        "status": {
+          "description": "Worst status of all checks (a failing bootstrap server only warns when\nanother one works).",
+          "$ref": "#/$defs/CheckStatus"
         },
         "checks": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Check"
+            "$ref": "#/$defs/DiagnoseCheck"
           }
         }
       }

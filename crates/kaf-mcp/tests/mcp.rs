@@ -293,6 +293,13 @@ async fn errors_are_tool_errors_with_hints() {
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("hint:"), "{}", text(&r));
 
+    // diagnose reports the failing step as data, not as a tool error.
+    let r = call(&c, "diagnose", json!({})).await;
+    assert_eq!(r.is_error, Some(false), "{}", text(&r));
+    let s = r.structured_content.clone().unwrap();
+    assert_eq!(s["status"], "fail");
+    assert!(text(&r).contains("failed"), "{}", text(&r));
+
     // Unknown tools are protocol errors.
     let mut args = JsonObject::new();
     args.insert("x".into(), Value::Null);
@@ -468,6 +475,8 @@ async fn topic_tools_against_broker() {
 
     let s = ok(&call(&c, "partition_for", json!({"topic": topic, "key": "k"})).await);
     assert_eq!(s["partitions"], 3);
+    let s = ok(&call(&c, "diagnose", json!({})).await);
+    assert_ne!(s["status"], "fail", "{s}");
     let s = ok(&call(&c, "cluster_info", json!({})).await);
     assert!(!s["brokers"].as_array().unwrap().is_empty());
 
