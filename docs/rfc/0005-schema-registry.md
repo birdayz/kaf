@@ -154,6 +154,37 @@ Defaults by provider (RFC 0002 onboarding): Redpanda uses the Kafka SCRAM user f
 basic auth; Confluent Cloud uses a separate SR API key; Redpanda self-hosted SR is
 `http://<broker>:8081` and is probed during `kaf config add`.
 
+### Registry detection (implemented)
+
+`kaf config add` (wizard, `add generic|redpanda|msk|…`, `add-cluster`, `import
+properties|rpk`) looks for a registry when the cluster has no `schema-registry-url`
+(`kaf-core/src/sr_probe.rs`):
+
+- Candidates: `<scheme>://<host>:8081` for every bootstrap host and every host the
+  brokers advertise (best-effort metadata lookup), `https` when the cluster uses TLS
+  (`SSL`/`SASL_SSL`/`TLS` block), otherwise `http`. All candidates are probed in
+  parallel within one shared 1.5 s budget.
+- A candidate counts only if it answers like a registry: `GET /mode` returns
+  `{"mode": ...}`, or `GET /subjects` returns a JSON array. Anything else (a web
+  server, Kafka, a closed port) is ignored.
+- If it answers 401/403 and the cluster uses a user/password SASL mechanism (provider
+  `redpanda` or generic), the same user is tried as basic auth; on success the Kafka
+  credentials are copied to `schema-registry-credentials` (references such as `env:`
+  are kept as written). If that fails too, the URL is still reported but flagged as
+  needing credentials.
+- Skipped: clusters with a URL, with `via`, providers `confluent`/`msk`/`eventhubs`, and
+  any host under `confluent.cloud`, `redpanda.com` (Redpanda Cloud),
+  `servicebus.windows.net` or `amazonaws.com`: their registry URLs cannot be derived.
+- Wizard: asks "Found a Schema Registry at … Use it?" (default yes). Non-interactive:
+  uses it and prints "Detected Schema Registry at …"; `--no-sr-probe` disables the
+  probe.
+- `kaf config detect-sr [NAME] [--port N]… [--save]` runs the probe for an existing
+  cluster (URL on stdout, `-o json` supported); `--save` writes it to the config.
+  `KAF_SR_PROBE_PORTS=18081,8081` overrides the default port list (8081) for setups
+  that publish the registry elsewhere, such as the local compose Redpanda (18081).
+- Limits: registries behind a tunnel (`via`) are not probed; registries needing OAuth
+  or client certificates are reported as requiring credentials.
+
 ## Front ends
 
 - TUI/GUI: a Schemas view (subjects → versions → schema with syntax highlighting,

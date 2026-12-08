@@ -18,6 +18,7 @@ bytes.workspace = true
 crc32fast.workspace = true
 dirs.workspace = true
 fastrand.workspace = true
+futures.workspace = true
 jiff.workspace = true
 kaf-client.workspace = true
 kaf-k8s.workspace = true
@@ -33,6 +34,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 kaf-testkit.workspace = true

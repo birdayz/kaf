@@ -10,6 +10,8 @@ use kaf_core::onboarding::{
     self, ConfluentInput, Imported, MskAuth, MskInput, Provider, RedpandaInput,
 };
 
+use kaf_core::sr_probe::{self, DetectedAuth};
+
 use super::add::{self, AddCommon};
 use crate::Ctx;
 
@@ -28,11 +30,18 @@ pub async fn run(ctx: &mut Ctx, common: &AddCommon) -> anyhow::Result<()> {
              `kaf config add confluent|redpanda|msk|eventhubs|generic NAME ...` (see --help)"
         );
     }
-    match ask(ctx).await {
+    let asked = async {
+        let (mut cluster, warnings) = ask(ctx).await?;
+        offer_registry(&mut cluster, common).await?;
+        anyhow::Ok((cluster, warnings))
+    };
+    match asked.await {
         Ok((cluster, warnings)) => {
-            // The user confirmed overwriting in the name prompt.
+            // The user confirmed overwriting in the name prompt; the Schema
+            // Registry was already probed (and asked about) above.
             let common = AddCommon {
                 force: true,
+                no_sr_probe: true,
                 ..common.clone()
             };
             add::add(ctx, cluster, &common, &warnings, true).await
@@ -45,6 +54,35 @@ pub async fn run(ctx: &mut Ctx, common: &AddCommon) -> anyhow::Result<()> {
             _ => Err(e),
         },
     }
+}
+
+/// When the user gave no Schema Registry, looks for one next to the brokers
+/// and asks whether to use it (default yes).
+async fn offer_registry(cluster: &mut Cluster, common: &AddCommon) -> anyhow::Result<()> {
+    if common.no_sr_probe || sr_probe::skip_reason(cluster).is_some() {
+        return Ok(());
+    }
+    eprintln!("Looking for a Schema Registry...");
+    let Some(found) = sr_probe::detect(cluster, &add::probe_options()).await else {
+        return Ok(());
+    };
+    let question = match found.auth {
+        DetectedAuth::None => format!("Found a Schema Registry at {}. Use it?", found.url),
+        DetectedAuth::KafkaCredentials => format!(
+            "Found a Schema Registry at {} (accepts the SASL user). Use it?",
+            found.url
+        ),
+        DetectedAuth::Required => {
+            format!(
+                "Found a Schema Registry at {} that needs credentials (add them later with `kaf config edit`). Use it?",
+                found.url
+            )
+        }
+    };
+    if Confirm::new(&question).with_default(true).prompt()? {
+        found.apply(cluster);
+    }
+    Ok(())
 }
 
 async fn ask(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {

@@ -12,6 +12,7 @@ pub mod record;
 pub mod record_codec;
 pub mod schema_registry;
 pub mod secret;
+pub mod sr_probe;
 pub mod topics;
 pub mod via;
 

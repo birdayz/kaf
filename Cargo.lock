@@ -2655,6 +2655,7 @@ dependencies = [
  "crc32fast",
  "dirs",
  "fastrand",
+ "futures",
  "jiff 1.1.0",
  "kaf-client",
  "kaf-codec",
