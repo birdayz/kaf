@@ -1,0 +1,129 @@
+# Strimzi 0.4x Kafka with three listeners, as returned by the API (trimmed).
+apiVersion: kafka.strimzi.io/v1beta2
+kind: Kafka
+metadata:
+  name: my-cluster
+  namespace: kafka
+  annotations:
+    strimzi.io/node-pools: enabled
+    strimzi.io/kraft: enabled
+spec:
+  kafka:
+    version: 4.1.0
+    metadataVersion: 4.1-IV1
+    listeners:
+      - name: plain
+        port: 9092
+        type: internal
+        tls: false
+      - name: tls
+        port: 9093
+        type: internal
+        tls: true
+        authentication:
+          type: scram-sha-512
+      - name: external
+        port: 9094
+        type: loadbalancer
+        tls: true
+        authentication:
+          type: tls
+        configuration:
+          brokerCertChainAndKey:
+            secretName: my-secret
+            certificate: my-listener-certificate.crt
+            key: my-listener-key.key
+    config:
+      offsets.topic.replication.factor: 3
+  entityOperator:
+    topicOperator: {}
+    userOperator: {}
+status:
+  clusterId: Yw0bGDpSRhSbaoq4pIOnzQ
+  conditions:
+    - lastTransitionTime: "2025-05-12T09:14:22.102Z"
+      status: "True"
+      type: Ready
+  kafkaVersion: 4.1.0
+  kafkaMetadataVersion: 4.1-IV1
+  listeners:
+    - addresses:
+        - host: my-cluster-kafka-bootstrap.kafka.svc
+          port: 9092
+      bootstrapServers: my-cluster-kafka-bootstrap.kafka.svc:9092
+      name: plain
+    - addresses:
+        - host: my-cluster-kafka-bootstrap.kafka.svc
+          port: 9093
+      bootstrapServers: my-cluster-kafka-bootstrap.kafka.svc:9093
+      certificates:
+        - |
+          -----BEGIN CERTIFICATE-----
+          MIIFLTCCAxWgAwIBAgIUQ...
+          -----END CERTIFICATE-----
+      name: tls
+    - addresses:
+        - host: 34.89.1.2
+          port: 9094
+      bootstrapServers: 34.89.1.2:9094,34.89.1.3:9094
+      name: external
+  observedGeneration: 1
+  operatorLastSuccessfulVersion: 0.47.0
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaUser
+metadata:
+  name: my-user
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  authentication:
+    type: scram-sha-512
+  authorization:
+    type: simple
+    acls:
+      - resource: {type: topic, name: my-topic}
+        operations: [Describe, Read]
+status:
+  conditions:
+    - status: "True"
+      type: Ready
+  secret: my-user
+  username: my-user
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaUser
+metadata:
+  name: my-tls-user
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  authentication:
+    type: tls
+status:
+  secret: my-tls-user
+  username: CN=my-tls-user
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaUser
+metadata:
+  name: someone-else
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: other-cluster
+spec:
+  authentication:
+    type: scram-sha-512
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaUser
+metadata:
+  name: my-user
+  namespace: other-namespace
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  authentication:
+    type: scram-sha-512

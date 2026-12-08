@@ -1,0 +1,104 @@
+use kube::config::{KubeConfigOptions, Kubeconfig};
+
+use crate::{Error, Result};
+
+/// A connection to the Kubernetes API of one kube context.
+#[derive(Clone)]
+pub struct KubeContext {
+    client: kube::Client,
+    /// The context name, if loaded from a kubeconfig (not in-cluster).
+    context: Option<String>,
+    /// The context's default namespace (`default` if unset).
+    namespace: String,
+}
+
+impl std::fmt::Debug for KubeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KubeContext")
+            .field("context", &self.context)
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KubeContext {
+    /// Loads `context` (or the current context) from `$KUBECONFIG` or
+    /// `~/.kube/config`; without a kubeconfig, falls back to the in-cluster
+    /// service account. `namespace` overrides the context's default namespace.
+    pub async fn connect(context: Option<&str>, namespace: Option<&str>) -> Result<Self> {
+        let kubeconfig = Kubeconfig::read().ok();
+        let (config, name) = match (context, &kubeconfig) {
+            (Some(ctx), _) => {
+                if let Some(kc) = &kubeconfig
+                    && !kc.contexts.iter().any(|c| c.name == ctx)
+                {
+                    let names: Vec<&str> = kc.contexts.iter().map(|c| c.name.as_str()).collect();
+                    return Err(Error::Kubeconfig(format!(
+                        "kube context {ctx:?} not found; available: {}",
+                        if names.is_empty() {
+                            "none".to_string()
+                        } else {
+                            names.join(", ")
+                        }
+                    )));
+                }
+                let opts = KubeConfigOptions {
+                    context: Some(ctx.to_string()),
+                    ..Default::default()
+                };
+                let config = kube::Config::from_kubeconfig(&opts).await.map_err(|e| {
+                    Error::Kubeconfig(format!("cannot load kube context {ctx:?}: {e}"))
+                })?;
+                (config, Some(ctx.to_string()))
+            }
+            (None, Some(kc)) => {
+                let config = kube::Config::from_kubeconfig(&KubeConfigOptions::default())
+                    .await
+                    .map_err(|e| {
+                        Error::Kubeconfig(format!("cannot load the current kube context: {e}"))
+                    })?;
+                (config, kc.current_context.clone())
+            }
+            (None, None) => {
+                let config = kube::Config::incluster().map_err(|_| {
+                    Error::Kubeconfig(
+                        "no kubeconfig found (looked at $KUBECONFIG and ~/.kube/config) and not running in a pod".into(),
+                    )
+                })?;
+                (config, None)
+            }
+        };
+        let namespace = namespace
+            .map(str::to_string)
+            .unwrap_or_else(|| config.default_namespace.clone());
+        let client = kube::Client::try_from(config)
+            .map_err(|e| Error::Kubeconfig(format!("cannot create Kubernetes client: {e}")))?;
+        Ok(Self {
+            client,
+            context: name,
+            namespace,
+        })
+    }
+
+    pub fn client(&self) -> &kube::Client {
+        &self.client
+    }
+
+    /// The kube context name, or `None` for the in-cluster configuration.
+    pub fn context(&self) -> Option<&str> {
+        self.context.as_deref()
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Human description: `context kind-dev, namespace kafka`.
+    pub fn describe(&self) -> String {
+        format!(
+            "context {}, namespace {}",
+            self.context.as_deref().unwrap_or("in-cluster"),
+            self.namespace
+        )
+    }
+}

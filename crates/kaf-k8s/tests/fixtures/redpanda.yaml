@@ -1,0 +1,78 @@
+# Redpanda Operator v2 resources (cluster.redpanda.com/v1alpha2).
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: Redpanda
+metadata:
+  name: redpanda
+  namespace: redpanda
+spec:
+  chartRef: {}
+  clusterSpec:
+    statefulset:
+      replicas: 3
+    auth:
+      sasl:
+        enabled: true
+        secretRef: redpanda-superusers
+        users:
+          - name: admin
+            password: change-me
+    external:
+      enabled: false
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: RedpandaClusterDeployed
+  observedGeneration: 2
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: Redpanda
+metadata:
+  name: dev
+  namespace: dev
+spec:
+  clusterSpec:
+    tls:
+      enabled: false
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: User
+metadata:
+  name: travis
+  namespace: redpanda
+spec:
+  cluster:
+    clusterRef:
+      name: redpanda
+  authentication:
+    type: scram-sha-512
+    password:
+      valueFrom:
+        secretKeyRef:
+          name: travis-password
+          key: password
+  authorization:
+    acls:
+      - type: allow
+        resource: {type: topic, name: some-topic, patternType: prefixed}
+        operations: [Read]
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: User
+metadata:
+  name: generated
+  namespace: redpanda
+spec:
+  cluster:
+    clusterRef:
+      name: redpanda
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: User
+metadata:
+  name: other
+  namespace: redpanda
+spec:
+  cluster:
+    clusterRef:
+      name: another-cluster
