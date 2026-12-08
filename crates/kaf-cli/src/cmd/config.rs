@@ -1,25 +1,55 @@
+mod add;
+mod wizard;
+
+use std::io::{IsTerminal, Write};
+
+use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
-use kaf_core::config::{Cluster, Credentials};
+use kaf_core::config::{Cluster, Config, Credentials};
+use kaf_core::onboarding;
+use kaf_core::profile::Profile;
+use kaf_core::secret;
 use serde::Serialize;
 
+use self::add::{AddCommon, AddProvider, AuthArgs, ImportCmd};
 use crate::Ctx;
 use crate::output::{Cell, Column, Style, Table};
 
 #[derive(Subcommand)]
 pub enum ConfigCmd {
     /// List clusters in the config
-    #[command(visible_alias = "ls")]
     GetClusters,
+    /// Pick the current cluster interactively (lists clusters when not on a terminal)
+    #[command(visible_alias = "ls")]
+    SelectCluster,
     /// Print the current cluster
     CurrentContext,
     /// Set the current cluster
     UseCluster { name: String },
-    /// Add a cluster
-    AddCluster(AddCluster),
-    /// Remove a cluster
+    /// Add a cluster: interactive wizard, or `add PROVIDER NAME ...` for scripts
+    Add(Box<AddCmd>),
+    /// Add a cluster by brokers (-b) and optional auth flags
+    AddCluster(Box<AddCluster>),
+    /// Add an Azure Event Hubs namespace
+    AddEventhub(Box<AddEventhub>),
+    /// Remove a cluster (and the secrets kaf stored for it in the OS keychain)
     RemoveCluster { name: String },
+    /// Import clusters from Confluent Cloud, rpk or client.properties
+    #[command(subcommand)]
+    Import(Box<ImportCmd>),
+    /// Open the config in $EDITOR and validate it before saving
+    Edit,
     /// Print the config with secrets redacted
     View,
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct AddCmd {
+    #[command(subcommand)]
+    provider: Option<AddProvider>,
+    #[command(flatten)]
+    common: AddCommon,
 }
 
 #[derive(Args)]
@@ -34,6 +64,23 @@ pub struct AddCluster {
     /// Make it the current cluster
     #[arg(long)]
     use_it: bool,
+    #[command(flatten)]
+    auth: AuthArgs,
+    #[command(flatten)]
+    common: AddCommon,
+}
+
+#[derive(Args)]
+pub struct AddEventhub {
+    name: String,
+    /// Connection string from Shared access policies (Endpoint=sb://...)
+    #[arg(long, value_name = "CONNSTRING")]
+    eh_connstring: String,
+    /// Schema Registry URL
+    #[arg(long)]
+    schema_registry: Option<String>,
+    #[command(flatten)]
+    common: AddCommon,
 }
 
 #[derive(Serialize)]
@@ -46,12 +93,27 @@ struct ClusterRow {
     provider: Option<String>,
 }
 
-pub fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
+impl ConfigCmd {
+    /// Commands that may create a config file that doesn't exist yet.
+    pub fn creates_config(&self) -> bool {
+        matches!(
+            self,
+            Self::Add(_)
+                | Self::AddCluster(_)
+                | Self::AddEventhub(_)
+                | Self::Import(_)
+                | Self::Edit
+        )
+    }
+}
+
+pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
     match cmd {
         ConfigCmd::GetClusters => get_clusters(ctx),
+        ConfigCmd::SelectCluster => select_cluster(ctx),
         ConfigCmd::CurrentContext => {
             if ctx.config.current_cluster.is_empty() {
-                anyhow::bail!("no current cluster set; run `kaf config use-cluster NAME`");
+                bail!("no current cluster set; run `kaf config use-cluster NAME`");
             }
             println!("{}", ctx.config.current_cluster);
             Ok(())
@@ -62,30 +124,39 @@ pub fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
             eprintln!("Switched to cluster {name:?}.");
             Ok(())
         }
+        ConfigCmd::Add(a) => match a.provider {
+            Some(p) => add::provider(ctx, p).await,
+            None => wizard::run(ctx, &a.common).await,
+        },
         ConfigCmd::AddCluster(a) => {
+            let a = *a;
             let brokers =
                 ctx.overrides.brokers.clone().ok_or_else(|| {
                     anyhow::anyhow!("--brokers is required, e.g. -b localhost:9092")
                 })?;
-            ctx.config.add_cluster(Cluster {
+            let mut cluster = Cluster {
                 name: a.name.clone(),
                 brokers,
                 schema_registry_url: a.schema_registry.unwrap_or_default(),
                 ..Default::default()
-            })?;
-            if a.use_it || ctx.config.current_cluster.is_empty() {
-                ctx.config.use_cluster(&a.name)?;
-            }
-            ctx.config.save(&ctx.config_path)?;
-            eprintln!("Added cluster {:?}.", a.name);
-            Ok(())
+            };
+            a.auth.apply(&mut cluster);
+            add::add(ctx, cluster, &a.common, &[], a.use_it).await
+        }
+        ConfigCmd::AddEventhub(a) => {
+            let mut cluster = onboarding::eventhubs(&a.name, &a.eh_connstring)?;
+            cluster.schema_registry_url = a.schema_registry.unwrap_or_default();
+            add::add(ctx, cluster, &a.common, &[], false).await
         }
         ConfigCmd::RemoveCluster { name } => {
-            ctx.config.remove_cluster(&name)?;
+            let removed = ctx.config.remove_cluster(&name)?;
             ctx.config.save(&ctx.config_path)?;
             eprintln!("Removed cluster {name:?}.");
+            remove_keyring_secrets(ctx, &removed);
             Ok(())
         }
+        ConfigCmd::Import(c) => add::import(ctx, *c).await,
+        ConfigCmd::Edit => edit(ctx),
         ConfigCmd::View => {
             let mut c = ctx.config.clone();
             for cl in &mut c.clusters {
@@ -104,13 +175,20 @@ pub fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
     }
 }
 
-/// Inline secrets are hidden; references (env:, cmd:, ...) are shown as-is.
+/// Inline secrets are hidden; references (env:, cmd:, keyring:, ...) are shown as-is.
 fn redact(v: &mut String) {
-    let is_ref = ["env:", "cmd:", "keyring:", "k8s-secret:"]
-        .iter()
-        .any(|p| v.starts_with(p));
-    if !v.is_empty() && !is_ref {
+    if !v.is_empty() && !secret::is_reference(v) {
         *v = "REDACTED".into();
+    }
+}
+
+fn remove_keyring_secrets(ctx: &Ctx, removed: &Cluster) {
+    for r in onboarding::owned_keyring_refs(removed) {
+        match secret::keyring_delete(&r) {
+            Ok(true) => eprintln!("Deleted {} from the OS keychain.", r.reference()),
+            Ok(false) => {}
+            Err(e) => add::warn(ctx, &format!("could not delete {}: {e}", r.reference())),
+        }
     }
 }
 
@@ -141,8 +219,9 @@ fn get_clusters(ctx: &Ctx) -> anyhow::Result<()> {
     let mut t = Table::new(vec![
         Column::left("CURRENT"),
         Column::left("NAME"),
-        Column::left("BROKERS").priority(2),
+        Column::left("BROKERS").priority(3),
         Column::left("AUTH").priority(1),
+        Column::left("PROVIDER").priority(2),
     ]);
     for r in &rows {
         let style = if r.current {
@@ -158,8 +237,205 @@ fn get_clusters(ctx: &Ctx) -> anyhow::Result<()> {
                 Some(m) => format!("{} {m}", r.security_protocol),
                 None => r.security_protocol.clone(),
             }),
+            Cell::text(r.provider.clone().unwrap_or_else(|| "-".into())),
         ]);
     }
     ctx.out.list(&rows, t, |r| r.name.clone())?;
     Ok(())
+}
+
+/// kaf 0.2's picker (alias `ls`, as in 0.2). Not interactive in pipes or with
+/// -o: then it lists clusters like `get-clusters`.
+fn select_cluster(ctx: &mut Ctx) -> anyhow::Result<()> {
+    let interactive = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && ctx.out.format.is_none();
+    if !interactive {
+        return get_clusters(ctx);
+    }
+    if ctx.config.clusters.is_empty() {
+        bail!("no clusters configured; add one with `kaf config add`");
+    }
+    let names: Vec<String> = ctx.config.clusters.iter().map(|c| c.name.clone()).collect();
+    let start = names
+        .iter()
+        .position(|n| *n == ctx.config.current_cluster)
+        .unwrap_or(0);
+    let picked = inquire::Select::new("Select cluster", names)
+        .with_starting_cursor(start)
+        .with_page_size(10)
+        .with_help_message("type to filter, ↑↓ to move, enter to select, esc to cancel")
+        .prompt();
+    match picked {
+        Ok(name) => {
+            ctx.config.use_cluster(&name)?;
+            ctx.config.save(&ctx.config_path)?;
+            eprintln!("Switched to cluster {name:?}.");
+            Ok(())
+        }
+        Err(
+            inquire::InquireError::OperationCanceled | inquire::InquireError::OperationInterrupted,
+        ) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+const NEW_CONFIG: &str = "\
+# kaf config. Run `kaf config add` for a guided setup.
+# current-cluster: local
+clusters: []
+#  - name: local
+#    brokers: [localhost:9092]
+";
+
+/// Edits a private copy of the config and replaces the file only once the
+/// result parses and every cluster entry is valid. The edited text is kept as
+/// written (comments included).
+fn edit(ctx: &mut Ctx) -> anyhow::Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "`kaf config edit` needs a terminal; edit {} directly",
+            ctx.config_path.path.display()
+        );
+    }
+    let path = ctx.config_path.path.clone();
+    let original = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NEW_CONFIG.to_string(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    // NamedTempFile is created with mode 0600 in the config's directory, so
+    // the final rename is atomic and keeps the file private (audit S5).
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".config.edit.")
+        .suffix(".yaml")
+        .tempfile_in(dir)
+        .context("cannot create a temporary file")?;
+    tmp.write_all(original.as_bytes())?;
+    tmp.flush()?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| {
+            if cfg!(windows) {
+                "notepad".into()
+            } else {
+                "vi".into()
+            }
+        });
+    loop {
+        let status = editor_command(&editor, tmp.path())
+            .status()
+            .with_context(|| format!("cannot start editor {editor:?}; set $EDITOR"))?;
+        if !status.success() {
+            bail!("editor {editor:?} exited with {status}; config unchanged");
+        }
+        let text = std::fs::read_to_string(tmp.path())?;
+        if text == original {
+            eprintln!("No changes.");
+            return Ok(());
+        }
+        match check_config(&text) {
+            Ok(config) => {
+                tmp.persist(&path)
+                    .with_context(|| format!("cannot write {}", path.display()))?;
+                ctx.config = config;
+                eprintln!("Saved {}.", path.display());
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("{} {e:#}", ctx.out.paint("error:", Style::Bad));
+                let again = inquire::Confirm::new("Edit again? (no discards your changes)")
+                    .with_default(true)
+                    .prompt()
+                    .unwrap_or(false);
+                if !again {
+                    bail!("config unchanged");
+                }
+            }
+        }
+    }
+}
+
+fn editor_command(editor: &str, file: &std::path::Path) -> std::process::Command {
+    // $EDITOR may contain arguments ("code --wait").
+    #[cfg(unix)]
+    {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(file);
+        c
+    }
+    #[cfg(not(unix))]
+    {
+        let mut c = std::process::Command::new(editor);
+        c.arg(file);
+        c
+    }
+}
+
+/// Parses config text and validates every cluster without resolving secrets.
+fn check_config(text: &str) -> anyhow::Result<Config> {
+    let config = Config::parse(text).context("invalid YAML")?;
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &config.clusters {
+        if c.name.is_empty() {
+            bail!("a cluster has no name");
+        }
+        if !seen.insert(c.name.as_str()) {
+            bail!("cluster {:?} is defined twice", c.name);
+        }
+        Profile {
+            name: Some(c.name.clone()),
+            cluster: c.clone(),
+        }
+        .validate()?;
+    }
+    if !config.current_cluster.is_empty() && config.cluster(&config.current_cluster).is_none() {
+        bail!(
+            "current-cluster {:?} is not one of the clusters",
+            config.current_cluster
+        );
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_config_is_validated() {
+        check_config("clusters: [{name: a, brokers: [x:1]}]\ncurrent-cluster: a\n").unwrap();
+        check_config(NEW_CONFIG).unwrap();
+        for bad in [
+            "clusters: [",
+            "clusters: [{name: a, brokers: []}]",
+            "clusters: [{name: a, brokers: [x:1]}, {name: a, brokers: [y:1]}]",
+            "current-cluster: b\nclusters: [{name: a, brokers: [x:1]}]",
+            "clusters: [{name: a, brokers: [x:1], security-protocol: SASL_SSL}]",
+        ] {
+            assert!(check_config(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn redaction_keeps_references() {
+        for (v, want) in [
+            ("pw", "REDACTED"),
+            ("env:PW", "env:PW"),
+            ("keyring:kaf/a/sasl", "keyring:kaf/a/sasl"),
+            ("", ""),
+        ] {
+            let mut s = v.to_string();
+            redact(&mut s);
+            assert_eq!(s, want);
+        }
+    }
 }

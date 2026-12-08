@@ -100,7 +100,22 @@ pub struct Cluster {
     /// Tunnel for broker connections (RFC 0007).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// AWS settings for `AWS_MSK_IAM`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws: Option<Aws>,
 
+    #[serde(flatten)]
+    pub extra: Mapping,
+}
+
+/// AWS credentials and region for MSK IAM. Both optional: the default
+/// credential chain and the region from the broker hostname are used otherwise.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Aws {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     #[serde(flatten)]
     pub extra: Mapping,
 }
@@ -127,6 +142,10 @@ pub struct Sasl {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// OAUTHBEARER SASL extensions (e.g. Confluent Cloud's `logicalCluster`
+    /// and `identityPoolId`). New in kaf 2.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extensions: std::collections::BTreeMap<String, String>,
     /// SASL handshake version of kaf 0.2. Ignored: negotiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i16>,
@@ -246,6 +265,22 @@ impl Config {
         }
         self.clusters.push(cluster);
         Ok(())
+    }
+
+    /// Adds the cluster or replaces the one with the same name, keeping its
+    /// position. Returns true if an entry was replaced (imports are idempotent,
+    /// audit S7).
+    pub fn upsert_cluster(&mut self, cluster: Cluster) -> bool {
+        match self.clusters.iter_mut().find(|c| c.name == cluster.name) {
+            Some(existing) => {
+                *existing = cluster;
+                true
+            }
+            None => {
+                self.clusters.push(cluster);
+                false
+            }
+        }
     }
 
     pub fn remove_cluster(&mut self, name: &str) -> Result<Cluster, ConfigError> {

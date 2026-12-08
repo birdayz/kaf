@@ -11,15 +11,25 @@ publish = false
 name = "kaf"
 path = "src/main.rs"
 
+[features]
+default = ["aws", "keyring"]
+# AWS_MSK_IAM through the AWS SDK credential chain (profiles, SSO, IMDS).
+aws = ["kaf-core/aws"]
+# keyring: secret references and storing onboarding secrets in the OS keychain.
+keyring = ["kaf-core/keyring"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+dirs.workspace = true
+inquire.workspace = true
 kaf-core.workspace = true
 kaf-doctor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+tempfile.workspace = true
 terminal_size.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true

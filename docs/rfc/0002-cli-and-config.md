@@ -112,14 +112,14 @@ Legend: **=** same behavior, **Δ** intentional change (documented in migration 
 | | `node describe ID` | + | broker configs |
 | | `cluster info` | + | cluster ID, controller, broker version/flavor (Kafka / Redpanda / MSK / Confluent) |
 | | `doctor` | + | connectivity diagnosis, see below |
-| `config add-cluster N -b ... [--broker-version]` | same | Δ | gains auth flags; `--broker-version` accepted and ignored (ApiVersions negotiation) |
+| `config add-cluster N -b ... [--broker-version]` | same | Δ | gains auth flags (`--security-protocol --sasl-mechanism --username --password --token --client-id --client-secret --token-url --scopes --ca-file --client-cert --client-key --insecure --aws-profile --aws-region`); `--broker-version` accepted and ignored (ApiVersions negotiation); runs the connectivity check |
 | `config add-eventhub N --eh-connstring` | same | = | |
 | `config use-cluster N` | same | = | |
-| `config select-cluster` (alias `ls`) | same | = | fuzzy picker |
-| `config get-clusters` | same | = | adds provider and brokers columns |
+| `config select-cluster` (alias `ls`) | same | = | fuzzy picker; lists clusters instead when stdout is not a TTY or `-o` is given |
+| `config get-clusters` | same | = | adds provider and brokers columns; no alias (`ls` stays with `select-cluster`, as in 0.2) |
 | `config current-context` | same | = | |
 | `config remove-cluster N` | same | = | also removes keychain secrets |
-| `config import ccloud` | same | = | plus `import rpk`, `import properties FILE` |
+| `config import ccloud` | same | Δ | idempotent upsert of cluster `ccloud` (audit S7); plus `import rpk [PROFILE]`, `import properties FILE` |
 | | `config add` | + | interactive onboarding wizard |
 | | `config edit`, `config view` | + | `view` redacts secrets |
 | `completion bash\|zsh\|fish\|powershell` | same | = | dynamic completion of clusters, topics, groups (cached briefly) |
@@ -174,10 +174,33 @@ Kept keys and spellings from 0.2: `current-cluster`, `clusters[].name`, `brokers
 `clientfile`, `clientkeyfile`, `insecure`), `security-protocol`,
 `schema-registry-url`, `schema-registry-credentials`.
 
+New keys: `provider`, `read-only`, `aws` (`profile`, `region`), and
+`SASL.extensions` (map of OAUTHBEARER SASL extensions, e.g. Confluent Cloud's
+`logicalCluster` and `identityPoolId`).
+
+Secret values (`SASL.password`, `SASL.clientSecret`, `SASL.token`,
+`schema-registry-credentials.password`) may be inline or a reference:
+`env:NAME`, `cmd:COMMAND` (trimmed stdout), `keyring:SERVICE/ACCOUNT` (OS
+keychain; the service ends at the first `/`; kaf writes `keyring:kaf/CLUSTER/FIELD`).
+`k8s-secret:` is reserved (RFC 0007).
+
 Behavioral notes:
 
 - `security-protocol` empty + `TLS` set ⇒ SSL; empty + `SASL` set ⇒ SASL_PLAINTEXT
-  (0.2 behavior). Onboarding always writes it explicitly.
+  (0.2 behavior), except `AWS_MSK_IAM`, which implies SASL_SSL. Onboarding always
+  writes it explicitly.
+- `TLS` settings, including client certificates, apply to SASL_SSL too (mTLS plus
+  SASL, audit S3).
+- OAUTHBEARER: `token` is a static token; otherwise `clientID`, `clientSecret` and an
+  `https://` `tokenURL` use the OAuth 2.0 client credentials grant (KIP-768), scopes
+  sent space-separated. Tokens are cached per client and refreshed before expiry.
+- `AWS_MSK_IAM` uses the native MSK IAM SASL mechanism (kaf 0.2 sent a signed token
+  over OAUTHBEARER; MSK accepts both). Credentials come from the AWS default chain or
+  `aws.profile` and are fetched per connection (cached until 5 minutes before
+  expiry, audit S4). Region: `aws.region` → broker hostname
+  (`*.kafka.REGION.amazonaws.com`, `*.kafka-serverless.REGION...`) → AWS config chain.
+  Without the `aws` cargo feature only `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/
+  `AWS_SESSION_TOKEN` are read and profiles are an error.
 - `read-only: true` makes mutating commands fail early in every front end.
 
 ## Onboarding
@@ -185,6 +208,43 @@ Behavioral notes:
 Target: **from zero to `kaf topics` against a managed cluster in under a minute,
 without reading docs.** Every flow ends by running the same checks as `kaf doctor`
 and selecting the new cluster.
+
+### Common behavior of all add/import commands
+
+Implemented 2026-12-08 (auth work area):
+
+- Existing names are an error unless `--force` (the wizard asks instead).
+- Template placeholders such as `{{ CLUSTER_API_KEY }}` from the Confluent console
+  are rejected with a pointer to the field; entries are validated before saving.
+- Secrets (open question 4, decided): `--secret-store auto|keyring|inline` (env
+  `KAF_SECRET_STORE`, default `auto`). `auto` stores inline secrets in the OS keychain
+  as `keyring:kaf/NAME/FIELD` and falls back to inline (config file is `0600`) with a
+  warning when no keychain is available. Values given as `env:`/`cmd:`/`keyring:`
+  references are stored as-is. `remove-cluster` deletes the `keyring:kaf/NAME/...`
+  entries kaf created.
+- After saving, a quick check (connect, describe cluster, list topics; 10 s) prints
+  one line. On failure the entry is kept and `kaf doctor -c NAME` is suggested; the
+  command still succeeds. `--no-check` skips it. (The full step-by-step
+  `kaf doctor` output in the wizard example below is the target once doctor exists.)
+- `config add PROVIDER` and the wizard make the new cluster current;
+  `add-cluster`/`add-eventhub` only when no cluster is current or with `--use-it`
+  (0.2 behavior); imports only when no cluster is current.
+- Commands that add clusters create an explicit `--config` file that does not exist
+  yet (audit S6 still applies to every other command).
+- Imports are idempotent upserts by name (audit S7). An existing entry of the same
+  name is only replaced if it came from the same source (`provider` matches;
+  `ccloud` also accepts kaf 0.2's provider-less entry), otherwise it is skipped with a
+  warning unless `--force`.
+- `config import rpk [PROFILE]` imports all profiles of `rpk.yaml` (OS config dir,
+  `--file` to override) or one; `--name` renames a single profile. Cloud profiles
+  without a SASL user are imported with a warning. `config import properties FILE
+  [--name]` maps Java and librdkafka keys (`bootstrap.servers`,
+  `security.protocol`, `sasl.mechanism(s)`, `sasl.jaas.config`, `sasl.username`,
+  OAuth `sasl.oauthbearer.*`, PEM `ssl.*.location`, `schema.registry.url`,
+  `basic.auth.user.info`); JKS/PKCS12 stores produce a warning.
+- `config edit` edits a private temporary copy in `$VISUAL`/`$EDITOR` and replaces
+  the file atomically only when it parses and every cluster validates (secrets are
+  not resolved); on errors it offers to edit again. The text is kept as written.
 
 ### `kaf config add` (wizard)
 
@@ -242,19 +302,26 @@ kaf config add msk                                                # wizard lists
 
 - Defaults: IAM auth (`AWS_MSK_IAM` over SASL_SSL, port 9098), default AWS credential
   chain (env, profiles, SSO, IMDS), region derived from the broker hostname.
-- With `--cluster-arn` or in the wizard, kaf uses the AWS Kafka API
+- *Not implemented yet (2026-12-08):* `--cluster-arn` fails with a hint to run
+  `aws kafka get-bootstrap-brokers`, and the wizard asks for the bootstrap brokers
+  instead of listing clusters. Planned:
+  with `--cluster-arn` or in the wizard, kaf uses the AWS Kafka API
   (`ListClustersV2`, `GetBootstrapBrokers`) to find the right endpoint for the chosen
   auth mode (IAM / SCRAM / TLS), provisioned and Serverless. This pulls in the AWS
   SDK, gated by the `aws` cargo feature (on by default).
 - SCRAM (secrets in Secrets Manager) and mTLS clusters are supported by the same
-  command with `--auth scram|tls`.
+  command with `--auth scram|tls` (`--user/--password`; `--client-cert/--client-key
+  [--ca-file]`). kaf warns when the broker port doesn't match the auth mode
+  (9098/9198 IAM, 9096/9196 SCRAM, 9094/9194 TLS).
 - `kaf doctor` recognizes the common failure (`Access denied` from IAM policy)
   and prints the missing `kafka-cluster:*` action.
 
 ### Azure Event Hubs
 
 Unchanged: `kaf config add-eventhub NAME --eh-connstring '...'`, also offered in the
-wizard.
+wizard and as `kaf config add eventhubs NAME --connection-string '...'`. The broker is
+taken from the connection string's `Endpoint=sb://HOST/` (port 9093), so sovereign
+clouds work too (0.2 always appended `.servicebus.windows.net`).
 
 ### `kaf doctor`
 
@@ -291,6 +358,7 @@ Amended 2026-12 (implementation):
    no-prompt behavior for `topic delete` / `group delete`?
 3. `topic create -r` default: broker default (proposed; works on 1-broker dev and
    3-broker clouds) vs. 0.2's hard-coded 1 (fails on most managed clusters).
-4. Default secret storage for onboarding: OS keychain (proposed) vs. inline like 0.2.
-   Keychain is unavailable on headless Linux; fall back to inline with `0600`.
+4. ~~Default secret storage for onboarding~~ Decided 2026-12-08: OS keychain when
+   available, inline (`0600`) fallback; `--secret-store` / `KAF_SECRET_STORE`
+   override (see "Common behavior").
 5. Keep `kaf query` as a separate command, or alias it to `consume --key/--grep`?

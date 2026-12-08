@@ -46,5 +46,8 @@ kaf 2 is a from-scratch Rust rewrite of kaf. Read these before changing anything
 - `docker compose up -d kafka`: Apache Kafka 4.1 on `localhost:9092` (no auth).
 - `docker compose --profile redpanda up -d`: Redpanda on `localhost:19092`,
   Schema Registry on `localhost:18081`.
+- `docker compose --profile sasl up -d`: Kafka with SASL_PLAINTEXT on `localhost:9094`
+  (PLAIN, SCRAM-SHA-256/512, user `kaf` / `kaf-secret`); SASL integration tests
+  read `KAF_TEST_SASL_BROKERS=localhost:9094`.
 - Use unique topic/group names (e.g. prefixed with your work area) so parallel work
   on the same broker doesn't collide.

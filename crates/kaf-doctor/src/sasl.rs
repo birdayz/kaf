@@ -52,6 +52,9 @@ pub(crate) enum AuthError {
     /// Our side of the exchange failed (bad server message, mismatch).
     Protocol(String),
     Wire(WireError),
+    /// The mechanism needs external token providers (OAuth client
+    /// credentials, AWS SigV4); the kaf client step authenticates instead.
+    Delegated,
 }
 
 impl From<WireError> for AuthError {
@@ -76,10 +79,16 @@ pub(crate) async fn authenticate(
             msg.extend_from_slice(password.as_bytes());
             Ok(round(conn, msg, version).await?.1)
         }
-        SaslSpec::OAuthBearerToken { token } => {
-            let msg = format!("n,,\x01auth=Bearer {token}\x01\x01").into_bytes();
-            Ok(round(conn, msg, version).await?.1)
+        SaslSpec::OAuthBearerToken { token, extensions } => {
+            // RFC 7628 client response; KIP-342 extensions as key=value fields.
+            let mut msg = format!("n,,\x01auth=Bearer {token}\x01");
+            for (k, v) in extensions {
+                msg.push_str(&format!("{k}={v}\x01"));
+            }
+            msg.push('\x01');
+            Ok(round(conn, msg.into_bytes(), version).await?.1)
         }
+        SaslSpec::OAuthBearerOidc(_) | SaslSpec::AwsMskIam(_) => Err(AuthError::Delegated),
         SaslSpec::ScramSha256 { username, password } => {
             scram(conn, Hash::Sha256, username, password, version).await
         }

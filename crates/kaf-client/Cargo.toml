@@ -6,7 +6,15 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+# AWS_MSK_IAM with the AWS SDK default credential chain and named profiles.
+# Without it, MSK IAM reads static credentials from AWS_* environment variables.
+aws = ["krafka/aws-msk", "dep:aws-config", "dep:aws-credential-types"]
+
 [dependencies]
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
 futures.workspace = true
 krafka.workspace = true
 serde.workspace = true

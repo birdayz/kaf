@@ -147,7 +147,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
     let config_path = ConfigPath::resolve(cli.config)?;
-    let config = Config::load(&config_path)?;
+    let config = match Config::load(&config_path) {
+        // Adding the first cluster creates an explicit --config file (audit S6).
+        Err(kaf_core::config::ConfigError::NotFound { .. }) if matches!(&cli.command, Command::Config(c) if c.creates_config()) => {
+            Config::default()
+        }
+        other => other?,
+    };
     let mut ctx = Ctx {
         config_path,
         config,
@@ -163,7 +169,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         .build()?;
     rt.block_on(async {
         match cli.command {
-            Command::Config(c) => cmd::config::run(&mut ctx, c),
+            Command::Config(c) => cmd::config::run(&mut ctx, c).await,
             Command::Nodes => cmd::cluster::nodes(&ctx).await,
             Command::Node(c) => cmd::cluster::run(&ctx, c).await,
             Command::Topics(a) => cmd::topic::list(&ctx, a).await,

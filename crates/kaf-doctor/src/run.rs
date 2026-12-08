@@ -478,8 +478,12 @@ impl Runner<'_> {
                     | kaf_core::client::SaslSpec::ScramSha512 { username, .. } => {
                         format!("authenticated as {username} ({mechanism})")
                     }
-                    kaf_core::client::SaslSpec::OAuthBearerToken { .. } => {
+                    kaf_core::client::SaslSpec::OAuthBearerToken { .. }
+                    | kaf_core::client::SaslSpec::OAuthBearerOidc(_) => {
                         format!("authenticated with an {mechanism} token")
+                    }
+                    kaf_core::client::SaslSpec::AwsMskIam(_) => {
+                        format!("authenticated with AWS credentials ({mechanism})")
                     }
                 };
                 let step = p.ok(user);
@@ -504,6 +508,9 @@ impl Runner<'_> {
                 .hint(hints::sasl_auth_failed(mechanism, ctx.provider)),
             Err(sasl::AuthError::Wire(e)) => p.fail(format!("authentication failed: {e}")),
             Err(sasl::AuthError::Protocol(m)) => p.fail(format!("authentication failed: {m}")),
+            Err(sasl::AuthError::Delegated) => p.skip(format!(
+                "{mechanism} is verified by the kaf client step below"
+            )),
         };
         self.record(step) != Status::Fail
     }

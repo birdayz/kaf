@@ -16,6 +16,9 @@ kaf-doctor = { path = "crates/kaf-doctor" }
 
 anyhow = "1"
 base64 = "0.22"
+# Same features as krafka's aws-msk feature, so no extra AWS crates are pulled in.
+aws-config = { version = "1.6", default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
+aws-credential-types = "1.2.2"
 unicode-width = "0.2"
 x509-parser = "0.18"
 bytes = "1"
@@ -26,8 +29,11 @@ dirs = "7"
 futures = "0.3"
 getrandom = "0.3"
 hmac = "0.13"
+inquire = { version = "0.9", features = ["editor"] }
 kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"] }
-krafka = { version = "=0.33.1", features = ["native-tls-roots"] }
+# Pure-Rust Secret Service (zbus on its own executor), macOS Keychain, Windows Credential Manager.
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+krafka = { version = "=0.33.1", features = ["native-tls-roots", "oauth-oidc"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-native-certs = "0.8"
