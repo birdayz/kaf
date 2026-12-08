@@ -276,9 +276,10 @@ Stripped x86_64 Linux binary with all features (`aws`, `keyring`, `mcp`, `tui`):
 |---|---|
 | before (glibc, `opt-level=3`, thin LTO) | 47.4 MB |
 | no aws-lc-rs (see below) | 44.4 MB |
-| `panic = "abort"` (no unwind tables, landing pads) | 38.1 MB |
+| `panic = "abort"` (no unwind tables, landing pads); measured, **not shipped**, see below | 38.1 MB |
 | dependencies at `opt-level = "s"`, whole workspace at 3 (tried) | 29.8 MB, but 8 % slower `-o value`, 40 % slower `-o jsonl` |
-| **dependencies at `"s"`, the record path at 3 (shipped)** | **32.5 MB**, no measurable slowdown |
+| dependencies at `"s"`, the record path at 3, with `panic = "abort"` | 32.5 MB, no measurable slowdown |
+| **same, panics unwind (shipped)** | about 38.8 MB (32.5 + the measured 6.3 MB of unwind tables) |
 | static musl build (same profile, `strip` run by hand) | 33.3 MB |
 
 Where the bytes are (symbol sizes of an unstripped build, attributed to the first path segment;
@@ -296,10 +297,9 @@ not part of kaf.
   the SDK an HTTP client on ring (`aws-smithy-http-client` with `rustls-ring`). `cargo tree -i
   aws-lc-rs` is now empty. Unverified: an actual SSO or STS call over the new client (the SDK
   config builds in a unit test; there is no AWS account here).
-- **panic = "abort".** The TUI's panic hook (which restores the terminal) still runs before the
-  abort. The MCP server loses its (already unreported) per-task panic isolation: a panicking tool
-  call now ends the server, which the client sees as a disconnect, instead of an unanswered
-  request. Tests use the unwinding `test` profile.
+- **panic = "abort" was reverted (2026-12-08).** It saved 6.3 MB, but a panic hit by one odd record
+  or response would end a long-running `kaf mcp` session (the client sees a disconnect) or the
+  TUI instead of failing one request or task. Robustness wins; release builds unwind.
 - Left alone: duplicate versions of small crates (`cargo tree -d`: rand x3, base64 x2, sha2 x2, ...,
   about 0.3 MB in total), reqwest (the Schema Registry client), kube (Kubernetes discovery and
   tunnels), zbus (the keyring). Each is behind a cargo feature or used by a core feature; making

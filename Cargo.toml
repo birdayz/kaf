@@ -111,14 +111,14 @@ debug = "line-tables-only"
 debug = false
 
 # Release builds trade a little speed outside the data path for a much smaller
-# binary (docs/performance.md): dependencies are built for size ("s"), the crates
-# that touch every record are built for speed, and panics abort (no unwind
-# tables; the TUI's panic hook still restores the terminal first).
+# binary (docs/performance.md): dependencies are built for size ("s") and the
+# crates that touch every record are built for speed. Panics unwind (not abort):
+# a bug hit by one odd record must not take down a long-running `kaf mcp` or
+# `kaf ui` session; that robustness is worth the ~6 MB of unwind tables.
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
 opt-level = "s"
 
 [profile.release.package.kaf]

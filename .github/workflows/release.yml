@@ -94,7 +94,8 @@ jobs:
         shell: bash
         env:
           # A static C runtime on Windows: no VC++ redistributable needed.
-          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+          # musl: strip at link time (`strip = true` only strips debug info there).
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || (contains(matrix.target, 'musl') && '-C link-arg=-s' || '') }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p kaf
 
       - name: Build (macOS, both architectures, then one universal binary)
