@@ -25,6 +25,7 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0007](rfc/0007-kubernetes-and-tunneling.md) | Kubernetes and network tunneling (no server) | Draft |
 | [0008](rfc/0008-kafka-protocol-as-protobuf.md) | The Kafka protocol as generated protobuf | Deferred |
 | [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Draft |
+| [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Draft |
 
 Guides: [kubectl plugin and Krew packaging](krew.md).
 
