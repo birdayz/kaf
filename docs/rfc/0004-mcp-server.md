@@ -57,7 +57,7 @@ summary. Results are bounded; truncation is explicit (`truncated: true`,
 |------|-----------|---------|
 | `list_clusters` | — | configured clusters in scope (name, provider, brokers; no secrets) |
 | `cluster_info` | `cluster?` | cluster ID, controller, brokers, flavor/version |
-| `list_topics` | `filter?` (glob/regex), `include_internal?`, `cursor?` | name, partitions, replicas, messages, size |
+| `list_topics` | `filter?` (glob, or plain text = substring), `include_internal?`, `limit?`, `cursor?` | name, partitions, replicas (messages and size: `describe_topic`) |
 | `describe_topic` | `topic`, `include_default_configs?` | partitions (watermarks, leader, ISR), configs (sensitive masked), groups with lag |
 | `list_groups` | `filter?`, `with_lag?` | name, state, members, total lag |
 | `describe_group` | `group`, `topics?` | per-partition offsets and lag, members, assignments |
@@ -73,8 +73,8 @@ summary. Results are bounded; truncation is explicit (`truncated: true`,
 
 | Tool | Notes |
 |------|-------|
-| `produce` | `topic`, `value`, `key?`, `headers?`, `partition?`, `schema?`; max 100 records per call |
-| `create_topic` | `name`, `partitions`, `replication_factor?`, `configs?` |
+| `produce` | `topic`, `records` (1–100 of `{value, key?, headers?, partition?, encoding?}`; `value: null` is a tombstone and must be explicit), `schema?` |
+| `create_topic` | `name`, `partitions?`, `replication_factor?`, `configs?` (omitted = broker defaults, audit T4); `dry_run` = broker validate-only |
 | `alter_topic_config` | incremental set/delete; returns before/after |
 | `reset_group_offsets` | same targets as `kaf group commit`; `dry_run` default true; group must be empty |
 
@@ -108,6 +108,64 @@ with `dry_run` default `true`.
 - Contract tests through an `rmcp` client over stdio against testcontainers clusters:
   tool listing per tier, every tool's schema and bounded output, dry-run behavior.
 - Snapshot tests of tool descriptions (they are prompt surface; changes need review).
+
+## Implementation notes (2026-12-08)
+
+Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
+
+- **Tier per cluster.** `mcp.access` is read from the cluster entry
+  (`mcp: {access: read|write|admin}`); an invalid value is a startup error, not a
+  silent `read`. A tool is listed when any cluster in scope allows its tier; in a
+  multi-cluster scope the tool's `cluster` argument is an `enum` of only the
+  clusters that allow it. Calling a hidden tool returns an `isError` result naming
+  the flag; unknown tool names are protocol errors (MCP spec).
+- **Cluster scope.** With one cluster in scope the `cluster` argument is removed
+  from every schema. `-c` together with `--clusters`/`--all-clusters` picks the
+  default cluster (otherwise `current-cluster` if in scope, else the first).
+  `--brokers` only works with a single cluster. Zero config exposes `localhost:9092`
+  as cluster `local`.
+- **Filters** are globs (`*`, `?`, whole name, kaf-core's matcher) or, without
+  wildcards, case-insensitive substrings; no regex (no regex engine in the binary).
+- **Positions and times** reuse the CLI grammars: `reset_group_offsets.to` is
+  `kaf group commit --offset` (kaf-client `OffsetTarget`), `delete_records.before`
+  is `kaf topic truncate --before`, `consume.start` is `kaf consume --offset`
+  except that `-N` means the last N offsets of each partition (`--tail`) instead of
+  kaf 0.2's `-1`/`-2` aliases. `consume.grep` is a regular expression (as
+  `--grep`); `consume.key` reads only the key's partition per the cluster's
+  partitioner, like `kaf consume --key`.
+- **consume** stops at 80% of its 10 s deadline and returns what it has with
+  `truncated: true` and positions, rather than failing with a timeout. Values
+  over `max_value_bytes` are returned as the text of their first bytes (never
+  as broken JSON) with `value_truncated`; `get_record` returns the full value
+  and says why an offset has no record (deleted, compacted, not written yet).
+- **produce** uses the cluster's partitioner (RFC 0006), `acks=all`, idempotent;
+  a dry run reports the partition of keyed records. `schema` (Schema Registry
+  encoding) is rejected as not available until RFC 0005 lands.
+- **Pagination** cursors are the last name of the previous page, so pages stay
+  correct while topics are created or deleted.
+- **Dry runs.** `create_topic`/`alter_topic_config` dry runs are broker-side
+  validate-only requests (default `false`); resets and deletions default to
+  `true` as specified. `delete_topic` takes one exact name (no globs) and refuses
+  internal topics. Annotations: `alter_topic_config` and `reset_group_offsets`
+  are destructive; `reset_group_offsets` is not idempotent (relative shifts);
+  `openWorldHint` is false everywhere.
+- **Audit log** lines: time, tool, cluster, effective `dry_run`, arguments with
+  record keys/values replaced by their size, ok, summary or error; mode 0600.
+- **`describe_topic.groups`** comes from `topic_lag`; it is `null` with a warning
+  when group offsets can't be read (e.g. ACLs). Lag is measured against the last
+  stable offset (audit G6).
+- **`kaf mcp tools`** lists the tools an agent would see for the given flags
+  (`-o` formats per RFC 0009).
+- **`kaf mcp install`**: `--print` writes the snippet to stdout; otherwise the
+  entry is merged into the client's user config (Claude Desktop
+  `<config dir>/Claude/claude_desktop_config.json`, Cursor `~/.cursor/mcp.json`,
+  VS Code `<config dir>/Code/User/mcp.json` with key `servers`), keeping other
+  keys and order and a `.bak` of the previous file; `--file` targets another file
+  (e.g. a workspace `.vscode/mcp.json`). Files that are not plain JSON (comments)
+  are not rewritten. Claude Code is configured through its CLI
+  (`claude mcp add-json --scope user`). The snippet launches the running kaf binary
+  by absolute path (GUI clients don't inherit the shell's `PATH`; `--command`
+  overrides) and repeats `--config`, `-c`, `--clusters`, tier and audit flags.
 
 ## Open questions
 
