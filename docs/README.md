@@ -1,0 +1,27 @@
+# kaf documentation
+
+All specification for kaf lives in this directory as RFCs. An RFC is the source of
+truth for a feature or design decision. Code that contradicts an accepted RFC is a
+bug in one or the other: fix the code or amend the RFC in the same change.
+
+## Process
+
+- RFCs are numbered (`NNNN-short-title.md`) and never renumbered.
+- Status moves `Draft` → `Accepted` → `Implemented` (or `Rejected` / `Superseded by NNNN`).
+- Open questions stay in the RFC's *Open questions* section until decided; a decision
+  is recorded inline with the date.
+- Small amendments edit the RFC directly. Changes that reverse a decision get a new RFC.
+
+## Index
+
+| RFC | Title | Status |
+|-----|-------|--------|
+| [0001](rfc/0001-rust-rewrite.md) | kaf 2: Rust rewrite — goals, architecture, Kafka client, plan | Draft |
+| [0002](rfc/0002-cli-and-config.md) | CLI surface, configuration and cloud onboarding | Draft |
+| [0003](rfc/0003-tui-and-gui.md) | TUI, native app and design system | Draft |
+| [0004](rfc/0004-mcp-server.md) | Integrated MCP server | Draft |
+| [0005](rfc/0005-schema-registry.md) | Schema Registry (Confluent, Redpanda; GUIDs, header IDs, contexts) | Draft |
+| [0006](rfc/0006-partitioning-and-produce.md) | Partitioning and produce semantics | Draft |
+
+Background: [kaf 0.2 audit](kaf-0.2-audit.md) — every known bug and protocol issue in
+the Go implementation, with the RFC that resolves it.

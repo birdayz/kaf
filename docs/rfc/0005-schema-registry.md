@@ -1,0 +1,182 @@
+# RFC 0005: Schema Registry
+
+- Status: Draft
+- Created: 2026-12-08
+- Depends on: RFC 0001, RFC 0002
+
+## Summary
+
+Schema Registry is a first-class part of kaf, not an add-on for Avro decoding. kaf
+browses and manages registries, and decodes/encodes records in every front end, for
+both **Confluent Schema Registry** (Platform and Cloud) and **Redpanda Schema
+Registry** (built into Redpanda, self-hosted and Cloud), plus anything speaking the
+Confluent REST API (Apicurio `ccompat`, Karapace).
+
+kaf 0.2 only decoded Avro with 4-byte IDs (audit C10).
+
+## Wire formats
+
+A record's schema can be identified in four ways. kaf detects all of them, per key and
+per value, in this order:
+
+| # | Where | Layout | Registry lookup |
+|---|-------|--------|-----------------|
+| 1 | Header `__value_schema_id` / `__key_schema_id` | header value `0x01` + 16-byte GUID (also accepts `0x00` + int32 ID) | GUID: `GET /schemas/guids/{guid}`; ID: `GET /schemas/ids/{id}` |
+| 2 | Payload prefix V1 | `0x01` + 16-byte GUID + payload | `GET /schemas/guids/{guid}` |
+| 3 | Payload prefix V0 (classic) | `0x00` + big-endian int32 ID + payload | `GET /schemas/ids/{id}` |
+| 4 | None | payload only | — (heuristics, see Decoding) |
+
+Notes:
+
+- Headers win over prefixes, matching Confluent's `DualSchemaIdDeserializer`. With
+  header-based IDs the payload has **no magic byte** at all.
+- Protobuf payloads carry **message indexes** after the ID (zigzag varint count +
+  indexes; a single `0` byte means "first message"), selecting the message type in
+  the schema file. Both prefix versions are followed by indexes for Protobuf.
+- GUIDs are a Confluent feature (Platform 8 / Cloud). Redpanda's registry has no GUID
+  endpoint (checked against its API spec 2026-12-08); kaf reports "GUID schema IDs not
+  supported by this registry" rather than a generic 404.
+- AWS Glue Schema Registry framing (`0x03` header version byte + compression byte +
+  UUID) is recognized and reported; decoding Glue is out of scope for 2.0.
+
+## Contexts
+
+Schema contexts partition subjects and IDs (used by Schema Linking and multi-tenant
+setups). Both Confluent and Redpanda (`/contexts`, `/contexts/{context}/...`) support
+them.
+
+- Qualified subjects `:.ctx:subject` are accepted everywhere a subject is accepted
+  and shown as such; the default context `.` is shown unqualified.
+- Cluster config gains `schema-registry-context`. Schema ID lookups for that
+  cluster's records are resolved in that context first (IDs are only unique per
+  context), then the default context.
+- `kaf schema contexts` lists contexts; `--context` scopes any `kaf schema` command.
+
+## Data contracts
+
+Confluent schemas may carry `metadata` (tags, properties) and a `ruleSet` (domain
+rules, migration rules, CEL conditions/transforms, field-level encryption).
+
+- Shown in `kaf schema describe`, TUI and GUI; not silently dropped when copying or
+  registering schemas.
+- kaf does **not** execute rules in 2.0. When a record's schema has encryption rules,
+  encrypted fields are shown as `<encrypted>` with a note, instead of garbage.
+  Executing CEL/migration rules and CSFLE decryption (KMS access) are 2.x candidates.
+
+## Decoding
+
+Per key and per value, `--key-format` / `--value-format` (RFC 0002) select the
+decoder. `auto` (default):
+
+1. Wire formats 1–3 if a registry is configured and the framing is well-formed.
+   The framing is only *accepted* if the lookup succeeds and the payload decodes; a
+   plain-text value that happens to start with `0x00` falls through. A lookup failure
+   on a well-formed frame is reported once per schema ID, not per record.
+2. Local Protobuf if `--proto-type` / `--key-proto-type` is given (also used for
+   SR-framed Protobuf when the registry is unreachable).
+3. UTF-8 JSON → pretty JSON; other UTF-8 → text; else hex/base64 per output format.
+
+Formats: Avro (`apache-avro`, including references and logical types; output as
+Avro-JSON or plain JSON, configurable), Protobuf (`prost-reflect`, schemas and
+references compiled at runtime with `protox`, well-known types, canonical JSON
+mapping), JSON Schema (payload is JSON; optional validation with `--validate`).
+
+Decoded records carry schema info in structured outputs:
+
+```json
+"value_schema": {"format":"avro","id":42,"guid":null,"subject":"orders-value",
+                 "version":3,"context":".","source":"prefix-v0"}
+```
+
+(`subject`/`version` resolved lazily; `source` = `header`, `prefix-v0`, `prefix-v1`.)
+
+## Encoding (produce)
+
+```sh
+kaf produce orders --value-schema orders-value              # latest version of subject
+kaf produce orders --value-schema orders-value@3            # pinned version
+kaf produce orders --value-schema id:42 --key-schema id:7
+kaf produce orders --value-schema auto                      # subject from naming strategy
+kaf produce orders --value-schema-file order.avsc --register  # register, then use
+kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in header
+```
+
+- Input is JSON (one per line or `--input-mode full`), converted to Avro/Protobuf/JSON.
+- Subject naming strategies: `topic` (default, `<topic>-value`), `record`,
+  `topic-record` (`--subject-strategy`), configurable per cluster.
+- ID placement: `prefix` (default; V0 int ID, works with every consumer), `prefix-guid`,
+  `header`. Header mode requires a registry that returns GUIDs.
+- Auto-registration is **off** by default (`--register` to opt in), matching what
+  production registries usually require.
+- Partitioning hashes the **serialized** key bytes (incl. the 5-byte prefix), exactly
+  like Java serializers do. `kaf topic partition-for` (RFC 0006) takes the same
+  `--key-schema` flag so its answer matches.
+
+## `kaf schema` commands
+
+```
+kaf schemas | schema ls [--context C] [--deleted] [GLOB]   subjects with latest version, type, ID
+kaf schema describe SUBJECT[@VERSION|@latest]            schema, references, metadata, rules
+kaf schema versions SUBJECT
+kaf schema get id:42 | guid:<uuid>                        lookup by ID/GUID, list subjects using it
+kaf schema register SUBJECT -f FILE [--type avro|protobuf|json] [--ref name=subject@v ...] [--normalize]
+kaf schema check SUBJECT -f FILE                          compatibility check against latest (or @v)
+kaf schema diff SUBJECT@1 SUBJECT@2                       structural diff
+kaf schema compat [SUBJECT] [--set BACKWARD|...]          get/set compatibility level
+kaf schema mode [SUBJECT] [--set READWRITE|READONLY|IMPORT]
+kaf schema delete SUBJECT[@V] [--permanent]               soft delete; --permanent after soft
+kaf schema contexts
+kaf schema for-topic TOPIC                                subjects used by a topic (naming strategy + sampling)
+kaf schema export [--context C] DIR / import DIR          backup/migrate subjects incl. references
+```
+
+Destructive commands confirm on a TTY and support `--dry-run`. All support `-o json`.
+
+## Configuration
+
+```yaml
+clusters:
+  - name: prod
+    schema-registry-url: https://psrc-xyz.eu-central-1.aws.confluent.cloud   # 0.2 key
+    schema-registry-credentials: {username: K, password: keyring:kaf/prod/sr}  # 0.2 key
+    schema-registry:                     # new, optional
+      context: .billing
+      auth: basic | bearer | oauth       # oauth: client credentials, e.g. Confluent Cloud
+      logical-cluster: lsrc-abc          # Confluent Cloud OAuth (target-sr-cluster header)
+      identity-pool: pool-xyz            # Confluent Cloud OAuth
+      tls: {cafile: ..., clientfile: ..., clientkeyfile: ..., insecure: false}
+      subject-strategy: topic
+```
+
+Defaults by provider (RFC 0002 onboarding): Redpanda uses the Kafka SCRAM user for SR
+basic auth; Confluent Cloud uses a separate SR API key; Redpanda self-hosted SR is
+`http://<broker>:8081` and is probed during `kaf config add`.
+
+## Front ends
+
+- TUI/GUI: a Schemas view (subjects → versions → schema with syntax highlighting,
+  diff between versions, compatibility and mode, rules), and in the message view a
+  schema chip per record (`avro · orders-value v3 · id 42`) that jumps to the schema.
+- MCP (RFC 0004): `list_schemas`, `get_schema`, `check_compatibility` (read);
+  `register_schema` (write); `delete_schema` (admin). `consume` returns decoded
+  values with `value_schema` info.
+
+## Implementation
+
+`kaf-codec` owns: SR REST client (`reqwest` + rustls, retries, auth), caches keyed by
+`(context, id)` and GUID, wire-format parsing (fuzzed), decoders/encoders. No existing
+crate covers GUIDs, headers and contexts (`schema_registry_converter` 6.1 targets the
+classic prefix), so we write our own on top of `apache-avro`, `prost-reflect` and
+`protox`.
+
+Tests: wire-format unit tests incl. Confluent's own test vectors; integration against
+Confluent `cp-schema-registry` (latest) and Redpanda containers; cross-client tests
+decoding records produced by Confluent's Java/Go serializers in all ID modes.
+
+## Open questions
+
+1. "Both schema registries" was read as Confluent and Redpanda. Do we need AWS Glue
+   decoding in 2.0 (common with MSK)?
+2. Should kaf execute data-contract rules (CEL conditions, migrations) on consume?
+3. Default ID placement for produce once GUIDs are widespread: stay `prefix` (most
+   compatible) or follow the registry's capabilities?

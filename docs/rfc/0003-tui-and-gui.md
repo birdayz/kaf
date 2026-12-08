@@ -1,0 +1,221 @@
+# RFC 0003: TUI, native app and design system
+
+- Status: Draft
+- Created: 2026-12-08
+- Depends on: RFC 0001
+
+## Summary
+
+The interactive front ends are where kaf 2 wins or loses. `kaf ui` (full-screen
+terminal UI) and the native desktop app must feel **best in class**: fast, smooth,
+beautiful, and coherent with each other. This RFC defines:
+
+1. a **design system** shared by TUI and app (tokens, layout, motion, copy);
+2. the TUI and its rendering/fidelity requirements;
+3. the native app, its scope, and how the GUI framework is chosen;
+4. the shared *browse model* in `kaf-core` both front ends render.
+
+The quality bar is the best tools in their category: Zed, Linear, Raycast and
+TablePlus for apps; lazygit, btop, k9s, Posting and Yazi for terminals. "Works" is not
+the bar; "people show it to colleagues" is.
+
+## Quality bar (acceptance criteria)
+
+These are release blockers, measured in CI or in a review checklist:
+
+| Area | Requirement |
+|------|-------------|
+| Latency | Key press → frame ≤ 16 ms (p99) at 1M buffered records; no UI-thread I/O ever |
+| Smoothness | 60 fps scrolling and transitions in the app; TUI redraws only changed cells, ≤ 60 fps, synchronized output (no tearing/flicker) |
+| Perceived speed | Nothing shows a spinner under 150 ms; cached data renders instantly and refreshes in place; skeleton rows, not blank screens |
+| Consistency | Same names, colors, icons, shortcuts and record rendering in TUI and app |
+| Typography | Aligned numeric columns (tabular figures), human units (`1.2M`, `3.4 GiB`, `2m ago`) with exact values on hover/select |
+| Errors | Inline and actionable (same hints as CLI), never modal stack traces |
+| Empty states | Every empty view explains itself and offers the next action |
+| Accessibility | App: screen reader labels, full keyboard control, contrast ≥ WCAG AA, reduced-motion respected. TUI: works with `NO_COLOR`, monochrome and 16 colors |
+| Visual review | Every UI PR includes screenshots/recordings; golden screenshots in CI |
+
+## Design system (`docs/design/`)
+
+Single source of truth in `docs/design/tokens.toml`, compiled into Rust constants
+for TUI and app (`kaf-design` crate). Changes to tokens are reviewed like API changes.
+
+- **Color.** Semantic roles, not raw colors: `bg`, `surface`, `surface-raised`,
+  `border`, `text`, `text-muted`, `accent`, `selection`, `success`, `warning`,
+  `danger`, `info`, plus a data palette (8 distinct, colorblind-safe hues for
+  partitions/series) and syntax colors (JSON keys, strings, numbers, booleans, null).
+  Dark and light themes, both designed (not inverted). Per-cluster accent color
+  (e.g. prod = red) shown in the title bar/header to prevent mistakes.
+- **Terminal mapping.** Truecolor when available (`COLORTERM`), else nearest 256,
+  else a hand-picked 16-color mapping per role. Dark/light auto-detected by querying
+  the terminal background (OSC 11), overridable.
+- **Typography (app).** Bundled UI font (Inter) and monospace (JetBrains Mono), both
+  OFL; type scale of 5 sizes; tabular numerals in tables.
+- **Spacing & shape.** 4 px grid; radii 6/10; one elevation step for popovers.
+  TUI: rounded borders, 1-cell padding, focused pane emphasized by border color only.
+- **Iconography.** Lucide in the app. TUI: Unicode by default, Nerd Font glyphs
+  opt-in (`ui.icons: nerd`), ASCII fallback.
+- **Motion.** 120–200 ms ease-out for panels and toasts, springs for drag/resize,
+  no motion for data updates except a brief highlight on changed values. Respect
+  reduced motion. TUI: animation only for spinners, sparklines and highlight fades.
+- **Copy.** Sentence case, no jargon where a plain word exists, numbers with units,
+  destructive actions name the object ("Delete topic orders").
+
+Before any framework code: high-fidelity mocks of the 5 key screens (clusters,
+topics, topic detail, message browser, consumer group) in dark and light, in
+`docs/design/`. Spikes and implementation are judged against these mocks.
+
+## Shared browse model (`kaf-core::browse`)
+
+- **RecordBuffer:** bounded ring buffer (default 100k records, configurable) with
+  stable indexes, fed by background fetch tasks; pause/resume, seek (offset,
+  timestamp, relative time, end), partition selection, backward paging ("load
+  older").
+- **Filters:** key, header, regex/substring on decoded value, JSONPath/jq-like field
+  predicates, partition, time range; incremental as records arrive, with match counts.
+- **Decoding:** lazy for visible rows, using `kaf-codec`; cached.
+- **Live views:** topic/group/node snapshots with diffing, throughput (records/s,
+  bytes/s per partition from watermark deltas), lag history for charts.
+
+Front ends render; they never own Kafka state.
+
+## TUI (`kaf ui`)
+
+ratatui + crossterm, in the `kaf` binary (feature `tui`).
+
+### Rendering and terminal fidelity
+
+- Truecolor, synchronized output (DEC 2026), only changed cells written.
+- Kitty keyboard protocol when available (unambiguous `ctrl`/`alt` combos), with
+  fallbacks.
+- Full mouse support: click to select/focus, wheel scrolling, drag to resize panes,
+  hover highlight in tables.
+- Clipboard via OSC 52 (works over SSH); hyperlinks via OSC 8 (cloud console links).
+- Unicode block/braille charts: sparklines for throughput, lag-over-time area charts.
+- Fuzzy matching (`nucleo`) for palette and filters; JSON/Avro/Protobuf syntax
+  highlighting with folding.
+- Graceful degradation: 80×24 works; narrower layouts collapse columns by priority.
+
+### Layout
+
+```
+╭ kaf ── ● prod · confluent · eu-central-1 ── 6 brokers ────────── ⌘ palette ─╮
+│ Topics 142   Groups 37   Schemas 210   Nodes 6                             │
+├────────────────────────────────────────────────────────────────────────────┤
+│  NAME               PARTS  REPL   RECORDS     SIZE    IN/s                 │
+│  orders                12     3     1.2M   3.4 GiB    ▁▂▄▆█▆▄  840         │
+│▌ payments               6     3     402k   800 MiB    ▁▁▂▂▃▂▂  120         │
+│  audit.log             24     3    88.0M  41.2 GiB    ▆▇█▇▆▇█  9.1k        │
+╰─ enter open · / filter · p produce · c create · ? help ─────────── q quit ─╯
+```
+
+### Views
+
+| View | Content | Drill-in |
+|------|---------|----------|
+| Clusters | configured clusters, provider, reachability, latency | switch; `a` add (onboarding wizard as a form) |
+| Topics | name, partitions, replicas, records, size, throughput sparkline | Topic |
+| Topic | tabs: Partitions (LWM/HWM, leader, ISR, skew bars), Config (non-default, `A` all, diff vs default), Consumers (lag), Schemas | Messages |
+| Messages | live table (time, partition, offset, key, value preview, schema chip) + detail pane | Record |
+| Record | headers, key, value as folded JSON tree, raw/hex toggle, schema, "produce copy" | — |
+| Groups | name, state, members, lag, lag trend | Group |
+| Group | per-partition offset/lag bars, members and assignments, lag chart | reset offsets (plan preview) |
+| Schemas | subjects → versions → schema, diff between versions, compatibility | — |
+| Nodes | id, address, rack, controller, partition leadership counts | configs |
+
+### Interaction
+
+- `:` / `ctrl-k` command palette for every action and view (fuzzy), `/` filter in
+  any list, `?` contextual help, `esc` back, vim and arrow keys, `tab` panes.
+- Messages: `f` follow, `s` seek, `P` partitions, `e` export, `y` copy, `n/N`
+  next/previous match.
+- Mutations: `p` produce (editor with JSON validation, key, headers), `c` create
+  topic, `d` delete (type name to confirm), `o` reset offsets (plan preview),
+  `x` edit config. Disabled with explanation on `read-only` clusters.
+- Toasts for results/errors; never block input.
+
+### Testing
+
+Snapshot tests of styled buffers (`TestBackend`, colors included) per view and
+theme; `vhs` tapes rendered in CI to GIFs for review and the README.
+
+## Native app
+
+### Scope (MVP)
+
+1. Cluster sidebar with onboarding (same providers as RFC 0002) and status.
+2. Topics: list and detail (partitions, configs, consumers with lag, schemas).
+3. **Message browser** (the reason to open the app): virtualized table over a live
+   stream, seek by offset/time, filters with match counts, JSON tree with syntax
+   highlighting, Avro/Protobuf decoding with schema chips, headers, copy/export,
+   produce and "produce copy".
+4. Consumer groups with lag charts and offset reset with preview.
+5. Schemas browser with version diff.
+6. Command palette, full keyboard control, light/dark, HiDPI, native menus,
+   notifications (e.g. lag alert while app is open).
+
+### Evaluation criteria
+
+Visual fidelity is now the top criterion.
+
+| # | Criterion | Weight |
+|---|-----------|--------|
+| 1 | Visual fidelity: can we match the mocks exactly (custom drawing, typography, blur/vibrancy, shadows, animation)? | 5 |
+| 2 | Large data views: 1M-row virtualized table, smooth scroll, live appends at 5k/s | 5 |
+| 3 | Feels native: menus, shortcuts, text input, IME, drag & drop, file dialogs, window chrome | 4 |
+| 4 | Shares Rust core directly (no IPC/serialization of record streams) | 4 |
+| 5 | Cross-platform: macOS, Windows, Linux (Wayland + X11) | 3 |
+| 6 | Developer velocity and widget availability | 3 |
+| 7 | Accessibility | 3 |
+| 8 | Maturity, API stability, project health | 3 |
+| 9 | Packaging, signing, size | 2 |
+| 10 | License compatible with Apache-2.0 distribution | gate |
+
+### Candidates
+
+- **gpui** (Zed). GPU-rendered, built for exactly this kind of app (huge lists, rich
+  text, instant response); Zed shows the ceiling is very high. Risks: sparse docs,
+  API churn, fewer ready-made widgets (third-party component libraries such as
+  gpui-component exist), Windows/Linux maturity.
+- **iced** (0.14). Elm architecture that fits our async core; wgpu; used by COSMIC.
+  Risks: fully custom styling needed for a premium look, rich text/selection
+  quality, accessibility, API churn.
+- **Native shell.** SwiftUI/AppKit on macOS (best possible macOS feel: vibrancy,
+  native table views, VoiceOver), GTK4/libadwaita on Linux, WinUI on Windows, over a
+  `kaf-ffi` crate (UniFFI, async). Highest fidelity per platform; cost is one UI
+  code base per platform. Realistic as "macOS first" plus one cross-platform Rust
+  UI for the rest, or macOS only.
+- **Slint**, **egui**, **Tauri/Dioxus**: considered and deprioritized for the
+  fidelity goal (Slint: limited custom rendering for this level of polish; egui:
+  immediate-mode look and text handling; Tauri: IPC for record streams and webview
+  inconsistencies). Revisit only if all three spikes fail.
+
+### Spikes
+
+Three spikes, each implementing the **same mock** (cluster sidebar → topic list
+with 10k topics → message browser on 1M records with live tail at 5k records/s,
+detail pane with folded JSON, filter box, light/dark): **gpui**, **iced**,
+**SwiftUI (macOS)**. Time box: 1 week each.
+
+Recorded in `docs/gui-spikes/` per spike: side-by-side screenshots vs. mock, screen
+recordings, frame-time histograms (scroll, live tail, resize), startup time, memory
+at 1M records, bundle size, VoiceOver smoke test, IME, LOC and friction log.
+
+Decision is made by design review of the recordings first, numbers second, and
+recorded here; then this RFC moves to Accepted.
+
+### Architecture constraints
+
+- `kaf-app` depends only on `kaf-core` and `kaf-design` (+ `kaf-ffi` for a
+  native shell).
+- Tokio runtime owned by the app, never on the UI thread; UI receives snapshots/
+  diffs over channels and coalesces updates per frame.
+- Same `~/.kaf/config` as the CLI.
+
+## Open questions
+
+1. Is "native app" macOS-first acceptable (SwiftUI), or must one code base cover all
+   three platforms from day one?
+2. Mocks: who designs them? Proposal: we draft them with the design tokens and
+   iterate on screenshots; a designer reviews.
+3. Should `kaf` with no arguments on a TTY open the TUI? (Proposed: no; print help.)
