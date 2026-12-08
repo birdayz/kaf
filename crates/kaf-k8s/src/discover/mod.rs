@@ -274,6 +274,14 @@ mod tests {
         );
         assert_eq!(c.users[1].auth, Auth::Tls);
         assert_eq!(c.users[1].password, None);
+        assert_eq!(
+            c.users[1].certificate,
+            Some(SecretKeyRef::new("kafka", "my-tls-user", "user.crt"))
+        );
+        assert_eq!(
+            c.users[1].key,
+            Some(SecretKeyRef::new("kafka", "my-tls-user", "user.key"))
+        );
 
         assert_eq!(c.preferred_listener().unwrap().name, "plain");
     }
@@ -314,6 +322,7 @@ mod tests {
             c.schema_registry.as_deref(),
             Some("https://redpanda.redpanda.svc.cluster.local:8081")
         );
+        assert_eq!(c.schema_registry_ca, c.listeners[0].ca);
         assert_eq!(c.users.len(), 2);
         assert_eq!(
             c.users[0].password,
@@ -333,6 +342,7 @@ mod tests {
             c.schema_registry.as_deref(),
             Some("http://dev.dev.svc.cluster.local:8081")
         );
+        assert_eq!(c.schema_registry_ca, None, "plain HTTP needs no CA");
         assert_eq!(c.ready, None);
     }
 
@@ -367,6 +377,14 @@ mod tests {
         assert_eq!(
             c.schema_registry.as_deref(),
             Some("https://schemaregistry.confluent.svc.cluster.local:8081")
+        );
+        assert_eq!(
+            c.schema_registry_ca,
+            Some(SecretKeyRef::new(
+                "confluent",
+                "ca-pair-sslcerts",
+                "tls.crt"
+            ))
         );
         assert_eq!(c.preferred_listener().unwrap().name, "external");
     }

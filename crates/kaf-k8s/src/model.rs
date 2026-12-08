@@ -190,6 +190,12 @@ pub struct KafkaUser {
     /// The password (SCRAM) as a secret reference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<SecretKeyRef>,
+    /// Client certificate (mutual TLS users), PEM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<SecretKeyRef>,
+    /// Client private key (mutual TLS users), PEM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<SecretKeyRef>,
 }
 
 /// A Kafka cluster found in Kubernetes.
@@ -204,6 +210,9 @@ pub struct DiscoveredCluster {
     pub listeners: Vec<Listener>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_registry: Option<String>,
+    /// CA certificate of an HTTPS Schema Registry, if the operator manages one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_ca: Option<SecretKeyRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<KafkaUser>,
 }

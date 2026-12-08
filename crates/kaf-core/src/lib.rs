@@ -4,6 +4,7 @@
 
 pub mod browse;
 pub mod config;
+pub mod k8s;
 pub mod onboarding;
 pub mod partition;
 pub mod profile;

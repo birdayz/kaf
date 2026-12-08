@@ -135,6 +135,7 @@ pub(crate) fn parse(services: &[Service], managed: &HashSet<String>) -> Vec<Disc
                 ready: None,
                 listeners,
                 schema_registry: None,
+                schema_registry_ca: None,
                 users: Vec::new(),
             }
         })

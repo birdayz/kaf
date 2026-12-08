@@ -57,16 +57,14 @@ pub(crate) fn parse(rp: &Value, users: &[Value]) -> DiscoveredCluster {
         ca,
     }];
 
+    let (sr_tls, sr_ca) = tls_of("schemaRegistry");
     let schema_registry =
         (bool_at(spec, &["listeners", "schemaRegistry", "enabled"]) != Some(false)).then(|| {
             let port = u64_at(spec, &["listeners", "schemaRegistry", "port"]).unwrap_or(8081);
-            let scheme = if tls_of("schemaRegistry").0 {
-                "https"
-            } else {
-                "http"
-            };
+            let scheme = if sr_tls { "https" } else { "http" };
             format!("{scheme}://{host}:{port}")
         });
+    let schema_registry_ca = schema_registry.as_ref().and(sr_ca);
 
     let users = users
         .iter()
@@ -84,6 +82,7 @@ pub(crate) fn parse(rp: &Value, users: &[Value]) -> DiscoveredCluster {
         ready: ready_condition(rp),
         listeners,
         schema_registry,
+        schema_registry_ca,
         users,
     }
 }
@@ -108,6 +107,8 @@ fn parse_user(u: &Value, ns: &str) -> KafkaUser {
         username: uname.to_string(),
         password: matches!(auth, Auth::ScramSha512 | Auth::ScramSha256)
             .then(|| SecretKeyRef::new(ns, secret, key)),
+        certificate: None,
+        key: None,
         auth,
     }
 }
