@@ -2030,6 +2030,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaf-tunnel"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-socks",
+ "tracing",
+]
+
+[[package]]
 name = "kafka-protocol"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
