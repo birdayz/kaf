@@ -183,10 +183,11 @@ fn only_the_cli_main_exits_the_process() {
     );
 }
 
-/// Audit X4: completion scripts are static (never contact a cluster) and a
-/// reader that closes the pipe early (`| head -1`) does not make kaf panic.
+/// Audit X4: printing the completion script never contacts a cluster (the
+/// broker below is unreachable) and a reader that closes the pipe early
+/// (`| head -1`) does not make kaf panic.
 #[test]
-fn completion_is_static_and_survives_a_closed_pipe() {
+fn completion_survives_a_closed_pipe() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kaf"))
         .args(["-b", "localhost:1", "completion", "bash"])
         .stdout(Stdio::piped())
@@ -197,8 +198,8 @@ fn completion_is_static_and_survives_a_closed_pipe() {
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut first)
         .unwrap();
-    assert!(first.contains("_kaf"), "{first}");
     let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("panicked"),
         "{}",

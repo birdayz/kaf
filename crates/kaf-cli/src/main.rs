@@ -9,7 +9,6 @@ mod output;
 mod plugin;
 mod record_out;
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;

@@ -181,7 +181,7 @@ Rules:
   `groups`/`group describe` results that are incomplete; errors keep their code when a hint
   is added to the message. `miette` rendering is not used: plain `error:`/`hint:` lines.)
 - `tracing`; `-v` = debug, `-vv` = protocol trace (request/response summaries,
-  secrets redacted). *Not implemented yet (2026-12 review)*: no front end installs a subscriber.
+  secrets redacted).
 
 ## Kafka client decision
 
