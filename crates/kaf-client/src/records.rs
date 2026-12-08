@@ -480,8 +480,15 @@ impl RecordStream {
     /// the record cache marks as covered (RFC 0010 "Extents").
     pub async fn positions(&self) -> BTreeMap<i32, i64> {
         let mut out = BTreeMap::new();
-        for &p in self.partitions.keys() {
-            if let Some(pos) = position_if_assigned(&self.consumer, &self.topic, p).await {
+        let assigned: std::collections::HashSet<i32> = self
+            .consumer
+            .assignment()
+            .await
+            .get(&self.topic)
+            .map(|ps| ps.iter().copied().collect())
+            .unwrap_or_default();
+        for &p in self.partitions.keys().filter(|p| assigned.contains(p)) {
+            if let Some(pos) = self.consumer.position(&self.topic, p).await {
                 out.insert(p, pos);
             }
         }

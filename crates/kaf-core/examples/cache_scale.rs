@@ -197,7 +197,7 @@ async fn bench(c: Arc<Client>, topic: &str, dir: &str) {
         .expect("view");
     let mut jump = Vec::new();
     for _ in 0..200 {
-        let ts = 1_700_000_000_000 + rng.i64(0..(total / 1) * 5);
+        let ts = 1_700_000_000_000 + rng.i64(0..total * 5);
         let t = Instant::now();
         w.jump_time(ts).await.expect("jump");
         jump.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -237,7 +237,7 @@ async fn bench(c: Arc<Client>, topic: &str, dir: &str) {
         .iter()
         .map(|b| {
             (
-                b.clone(),
+                *b,
                 cache
                     .partition(&cid, &tid, b.partition, Isolation::ReadUncommitted)
                     .expect("part"),
