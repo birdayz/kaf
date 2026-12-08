@@ -352,6 +352,15 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
         }
         other => other?,
     };
+    if let Some(mode) = config_path.loose_permissions()
+        && config.has_inline_secrets()
+    {
+        eprintln!(
+            "warning: {} has inline secrets and is readable by other users (mode {mode:o}); run: chmod 600 {}",
+            config_path.path.display(),
+            config_path.path.display()
+        );
+    }
     let mut ctx = Ctx {
         config_path,
         config,

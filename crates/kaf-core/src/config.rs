@@ -317,7 +317,40 @@ impl ConfigPath {
     }
 }
 
+impl ConfigPath {
+    /// The permission bits of the config file when other users can read it
+    /// (Unix; audit S5: kaf 0.2 wrote passwords to a `0644` file).
+    pub fn loose_permissions(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&self.path).ok()?.permissions().mode() & 0o777;
+            (mode & 0o077 != 0).then_some(mode)
+        }
+        #[cfg(not(unix))]
+        None
+    }
+}
+
 impl Config {
+    /// True when any secret is stored inline instead of as an `env:`, `cmd:`,
+    /// `keyring:` or `k8s-secret:` reference.
+    pub fn has_inline_secrets(&self) -> bool {
+        let inline = |s: &str| !s.is_empty() && !crate::secret::is_reference(s);
+        self.clusters.iter().any(|c| {
+            c.sasl.as_ref().is_some_and(|s| {
+                inline(&s.password) || inline(&s.client_secret) || inline(&s.token)
+            }) || c
+                .schema_registry_credentials
+                .as_ref()
+                .is_some_and(|s| inline(&s.password))
+                || c.schema_registry.as_ref().is_some_and(|s| {
+                    s.token.as_deref().is_some_and(inline)
+                        || s.client_secret.as_deref().is_some_and(inline)
+                })
+        })
+    }
+
     /// Loads the config. A missing default config yields an empty config.
     pub fn load(at: &ConfigPath) -> Result<Self, ConfigError> {
         let path = &at.path;
@@ -615,6 +648,35 @@ clusters:
     }
 
     /// Review: Debug output of a cluster must never contain secrets.
+    #[test]
+    fn inline_secrets_and_loose_permissions_are_detected() {
+        let c = Config::parse(
+            "clusters:\n- name: a\n  SASL: {password: 'env:PW', token: 'keyring:kaf/a/token'}\n",
+        )
+        .unwrap();
+        assert!(!c.has_inline_secrets());
+        let c = Config::parse(
+            "clusters:\n- name: a\n  schema-registry-credentials: {username: u, password: plain}\n",
+        )
+        .unwrap();
+        assert!(c.has_inline_secrets());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config");
+            fs::write(&path, "clusters: []\n").unwrap();
+            let at = ConfigPath {
+                path: path.clone(),
+                explicit: true,
+            };
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(at.loose_permissions(), Some(0o644));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(at.loose_permissions(), None);
+        }
+    }
+
     #[test]
     fn debug_output_redacts_secrets() {
         let c = Config::parse(
