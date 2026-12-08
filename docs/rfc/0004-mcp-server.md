@@ -164,11 +164,15 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   by the registry and the error points at `check_compatibility`.
 - **`--via`** (global flag, RFC 0007) applies to every cluster in scope and
   replaces their `via`; clusters with `via:` in the config are tunneled too.
-  Tunnels start on first use and live as long as the server. The Schema Registry
-  is contacted directly (not through the tunnel), like in the CLI.
+  Tunnels start on first use (one per distinct `via`, shared by clusters using it)
+  and live as long as the server. The Schema Registry clients go through the same
+  tunnel as the cluster's brokers, like in the CLI.
   `kaf mcp install` repeats `--via` and `--schema-registry` in the client's args.
 - **Pagination** cursors are the last name of the previous page, so pages stay
   correct while topics are created or deleted.
+- **`alter_topic_config`** waits (up to 2 s, like `kaf topic set-config`) until a
+  describe reflects the change, since brokers apply configs asynchronously, so
+  the returned "after" values are the effective ones.
 - **Dry runs.** `create_topic`/`alter_topic_config` dry runs are broker-side
   validate-only requests (default `false`); resets and deletions default to
   `true` as specified. `delete_topic` takes one exact name (no globs) and refuses

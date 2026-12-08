@@ -715,7 +715,7 @@ pub async fn alter_topic_config(
     let after = if args.dry_run {
         None
     } else {
-        client.topic_configs(&args.topic).await.ok()
+        settled(&client, &args.topic, &changes).await
     };
     let diffs = changes
         .iter()
@@ -747,6 +747,40 @@ pub async fn alter_topic_config(
         dry_run: args.dry_run,
         applied: !args.dry_run,
     })
+}
+
+/// The topic's configs once `changes` are visible. Brokers apply config
+/// changes asynchronously (KRaft metadata log), so poll briefly (like the CLI);
+/// `None` when they cannot be read.
+async fn settled(
+    client: &kaf_core::client::Client,
+    topic: &str,
+    changes: &[ConfigChange],
+) -> Option<Vec<kaf_core::client::TopicConfig>> {
+    use kaf_core::client::ConfigSource;
+    let visible = |configs: &[kaf_core::client::TopicConfig]| {
+        changes.iter().all(|c| {
+            let e = configs.iter().find(|e| e.name == c.name());
+            match c {
+                ConfigChange::Set { value, .. } => e.is_some_and(|e| {
+                    e.source == ConfigSource::Topic
+                        && (e.is_sensitive || e.value.as_ref() == Some(value))
+                }),
+                ConfigChange::Delete { .. } => e.is_none_or(|e| e.source != ConfigSource::Topic),
+            }
+        })
+    };
+    let mut last = None;
+    for _ in 0..20 {
+        last = client.topic_configs(topic).await.ok();
+        match &last {
+            Some(c) if !visible(c) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            _ => break,
+        }
+    }
+    last
 }
 
 // ------------------------------------------------------------- delete_topic
