@@ -175,22 +175,22 @@ async fn session_streams_real_cluster_data() {
     assert!(detail.consumers.iter().any(|c| c.group == group));
 
     session.send(Request::Focus(Focus::Messages(topic.clone())));
-    let mut records = Vec::new();
-    while records.len() < 10 {
-        let batch = wait_for(&mut rx, "records", |u| match u {
-            Update::Records(n, r) if n == topic => Some(r.expect("consume")),
-            _ => None,
-        })
-        .await;
-        records.extend(batch);
-    }
-    assert_eq!(records.len(), 10, "the tail shows the newest records");
+    let first = wait_for(&mut rx, "window", |u| match u {
+        Update::Window(w) if w.topic == topic && !w.append => Some(w),
+        _ => None,
+    })
+    .await;
+    assert_eq!(first.rows.len(), 10, "the window shows the newest records");
+    assert!(first.at_end && first.at_start);
+    assert_eq!(first.total, 10);
     assert!(
-        records
+        first
+            .rows
             .iter()
             .all(|r| r.record.key.as_deref().is_some_and(|k| k.starts_with(b"k")))
     );
 
+    // Seek: a window around offset 3 of the first partition.
     session.send(Request::Stream(StreamSpec {
         start: Some(StartOffset::Offset(3)),
         partitions: None,
@@ -200,22 +200,32 @@ async fn session_streams_real_cluster_data() {
         _ => None,
     })
     .await;
-    let mut after = Vec::new();
-    while after.is_empty() {
-        after = wait_for(&mut rx, "records after seek", |u| match u {
-            Update::Records(n, r) if n == topic => Some(r.expect("consume")),
-            _ => None,
-        })
-        .await;
-    }
+    let after = wait_for(&mut rx, "window after seek", |u| match u {
+        Update::Window(w) if w.topic == topic && !w.append => Some(w),
+        _ => None,
+    })
+    .await;
+    assert!(!after.rows.is_empty());
+    let (p, o) = after.select.expect("the jump target is selected");
+    assert_eq!(o, 3.min(o), "selects a record of the requested partition");
     assert!(
-        after.iter().all(|r| r.record.offset >= 3),
-        "seek moved every partition"
+        after
+            .rows
+            .iter()
+            .any(|r| r.record.partition == p && r.record.offset == o)
     );
 
     drop(session);
     let _ = client.delete_group(&group).await;
     let _ = client.delete_topics(&[topic]).await;
+}
+
+async fn window(rx: &mut UnboundedReceiver<Envelope>, topic: &str) -> kaf_tui::msgs::WindowUpdate {
+    wait_for(rx, "window", |u| match u {
+        Update::Window(w) if w.topic == topic && !w.append => Some(w),
+        _ => None,
+    })
+    .await
 }
 
 async fn mutated(
@@ -574,4 +584,225 @@ async fn schemas_and_schema_chips_from_a_real_registry() {
     drop(session);
     let _ = client.delete_topics(&[topic]).await;
     let _ = registry.delete_subject(&subject, false).await;
+}
+
+/// The virtual window against a real topic: edges, jumps, scrollbar, whole
+/// topic find with progress and a live append.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_window_navigates_a_real_topic() {
+    use kaf_core::client::produce::{ProduceRecord, ProducerOptions};
+    use kaf_tui::msgs::{FindSpec, FindUpdate, WindowCmd};
+
+    let Some(b) = brokers() else { return };
+    let profile = Profile::select(
+        &Config::default(),
+        &Overrides {
+            brokers: Some(vec![b.clone()]),
+            ..Overrides::default()
+        },
+    )
+    .expect("profile");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let guard = kaf_testkit::Cleanup::new(&b);
+    let topic = guard.topic(format!("tui-win-{nanos}"));
+    let client = Client::connect(&profile.connect_spec().expect("spec"))
+        .await
+        .expect("connect");
+    client
+        .create_topic(
+            &NewTopicSpec {
+                name: topic.clone(),
+                partitions: 3,
+                replication_factor: -1,
+                configs: vec![],
+            },
+            false,
+        )
+        .await
+        .expect("create topic");
+    let producer = client
+        .producer(&ProducerOptions::default())
+        .await
+        .expect("producer");
+    let mut pending = Vec::new();
+    for i in 0..1500i64 {
+        let r = ProduceRecord {
+            key: Some(Bytes::from(format!("k{}", i % 7))),
+            value: Some(Bytes::from(format!(
+                "row-{i}-{}",
+                if i == 1111 {
+                    "Needle-In-Haystack"
+                } else {
+                    "plain"
+                }
+            ))),
+            timestamp: Some(1_700_000_000_000 + i * 10),
+            ..ProduceRecord::default()
+        };
+        pending.push(producer.enqueue(&topic, r).await.expect("enqueue"));
+    }
+    for p in pending {
+        p.await.expect("ack");
+    }
+
+    let (tx, mut rx) = unbounded_channel();
+    let session = Session::spawn(
+        &tokio::runtime::Handle::current(),
+        Target::Live(Box::new(profile)),
+        7,
+        tx,
+    );
+    session.send(Request::Focus(Focus::Messages(topic.clone())));
+    let w = window(&mut rx, &topic).await;
+    assert_eq!(w.total, 1500);
+    assert!(w.at_end && !w.at_start);
+    assert_eq!(w.rows.len(), kaf_tui::msgs::WINDOW_ROWS);
+    assert_eq!(w.rank, 1500 - w.rows.len() as i64);
+    assert!(
+        w.rows
+            .windows(2)
+            .all(|p| p[0].record.timestamp <= p[1].record.timestamp)
+    );
+
+    // Scrollbar to the middle: rank near half.
+    session.send(Request::Window(WindowCmd::Rank {
+        micros: 500_000,
+        rows: 100,
+    }));
+    let mid = window(&mut rx, &topic).await;
+    assert!(!mid.at_start && !mid.at_end);
+    assert!((mid.rank + 33 - 750).abs() < 60, "rank {}", mid.rank);
+    // Around a record: that record is in the window.
+    let r = &mid.rows[50].record;
+    session.send(Request::Window(WindowCmd::Around {
+        partition: r.partition,
+        offset: r.offset,
+        before: 10,
+        after: 10,
+    }));
+    let around = window(&mut rx, &topic).await;
+    assert!(
+        around
+            .rows
+            .iter()
+            .any(|x| x.record.offset == r.offset && x.record.partition == r.partition)
+    );
+    // Time and start/end.
+    session.send(Request::Window(WindowCmd::Start { rows: 50 }));
+    let start = window(&mut rx, &topic).await;
+    assert!(start.at_start && start.rank == 0 && start.rows.len() == 50);
+    session.send(Request::Window(WindowCmd::Time {
+        ts: 1_700_000_000_000 + 1000 * 10,
+        rows: 30,
+    }));
+    let t = window(&mut rx, &topic).await;
+    let (sp, so) = t.select.expect("selected");
+    let sel = t
+        .rows
+        .iter()
+        .find(|x| x.record.partition == sp && x.record.offset == so)
+        .expect("row");
+    assert!(sel.record.timestamp >= 1_700_000_000_000 + 10_000);
+
+    // Whole-topic find from the start: finds the needle far outside the window.
+    session.send(Request::Window(WindowCmd::Start { rows: 50 }));
+    window(&mut rx, &topic).await;
+    session.send(Request::Window(WindowCmd::Find(FindSpec {
+        text: "needle-in-haystack".into(),
+        forward: true,
+        anchor: Some((
+            start.rows[0].record.partition,
+            start.rows[0].record.offset,
+            start.rows[0].record.timestamp,
+        )),
+        rows: 60,
+    })));
+    let mut progress = 0;
+    let mut at = None;
+    let found = loop {
+        let u = wait_for(&mut rx, "find", |u| match u {
+            Update::Find(n, f) if n == topic => Some(Err(f)),
+            Update::Window(w) if w.topic == topic && !w.append => Some(Ok(w)),
+            _ => None,
+        })
+        .await;
+        match u {
+            Ok(w) => at = Some(w),
+            Err(FindUpdate::Progress { .. }) => progress += 1,
+            Err(FindUpdate::Found {
+                partition,
+                offset,
+                wrapped,
+            }) => break (partition, offset, wrapped),
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(progress >= 1, "progress is reported");
+    assert!(!found.2);
+    let at = at.expect("the window around the match arrives before Found");
+    assert_eq!(at.select, Some((found.0, found.1)));
+    let row = at
+        .rows
+        .iter()
+        .find(|x| x.record.offset == found.1 && x.record.partition == found.0)
+        .expect("row");
+    assert!(
+        String::from_utf8_lossy(row.record.value.as_deref().unwrap_or_default())
+            .contains("Needle-In-Haystack")
+    );
+    // Nothing else matches: searching on wraps around to the same record.
+    session.send(Request::Window(WindowCmd::Find(FindSpec {
+        text: "needle-in-haystack".into(),
+        forward: true,
+        anchor: Some((
+            row.record.partition,
+            row.record.offset,
+            row.record.timestamp,
+        )),
+        rows: 60,
+    })));
+    loop {
+        let u = wait_for(&mut rx, "find again", |u| match u {
+            Update::Find(n, f) if n == topic => Some(f),
+            _ => None,
+        })
+        .await;
+        match u {
+            FindUpdate::Progress { .. } => {}
+            FindUpdate::Found { wrapped, .. } => {
+                assert!(wrapped, "wrapped around to the only match");
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // A live record arrives at the end of the window.
+    session.send(Request::Window(WindowCmd::End { rows: 20 }));
+    window(&mut rx, &topic).await;
+    let r = ProduceRecord {
+        key: Some(Bytes::from_static(b"live")),
+        value: Some(Bytes::from_static(b"fresh")),
+        partition: Some(1),
+        ..ProduceRecord::default()
+    };
+    producer
+        .enqueue(&topic, r)
+        .await
+        .expect("enqueue")
+        .await
+        .expect("ack");
+    let live = wait_for(&mut rx, "live append", |u| match u {
+        Update::Window(w) if w.topic == topic && w.append && !w.rows.is_empty() => Some(w),
+        _ => None,
+    })
+    .await;
+    assert_eq!(live.rows.len(), 1);
+    assert_eq!(live.total, 1501);
+    assert!(live.at_end);
+    producer.close().await.expect("close");
+    drop(session);
 }

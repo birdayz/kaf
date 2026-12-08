@@ -75,6 +75,20 @@ impl<K: Hash + Eq + Clone, V> RowCache<K, V> {
     }
 }
 
+/// What a window load produced (the TUI's viewport).
+#[derive(Clone, Debug)]
+pub struct WindowLoad {
+    pub rows: Vec<ConsumedRecord>,
+    /// Index in `rows` of the row the load was about (the jump target).
+    pub anchor: usize,
+    /// Number of records before `rows[0]` in the topic (scrollbar).
+    pub rank: i64,
+    /// Records in the topic (offsets; compaction gaps count).
+    pub total: i64,
+    pub at_start: bool,
+    pub at_end: bool,
+}
+
 /// The window: `rows` are the records on screen, `top` and `bottom` the
 /// positions just before the first and after the last of them.
 pub struct ViewWindow {
@@ -86,14 +100,29 @@ pub struct ViewWindow {
     bottom: MergeCursor,
     rows: Vec<ConsumedRecord>,
     span: Option<(i64, i64)>,
+    /// Restricts the merged view to these partitions (`None`: all).
+    partitions: Option<Vec<i32>>,
 }
 
 impl ViewWindow {
     /// Opens a window of `size` rows at the newest records.
     pub async fn open_tail(topic: Arc<CachedTopic>, mode: ViewMode, size: usize) -> Result<Self> {
-        let bounds = Self::bounds_for(&topic, mode).await?;
+        let mut w = Self::open(topic, mode, None, size).await?;
+        w.go_end().await?;
+        Ok(w)
+    }
+
+    /// Opens a window without loading rows. `partitions` restricts the
+    /// merged view to a subset (the TUI's partition picker).
+    pub async fn open(
+        topic: Arc<CachedTopic>,
+        mode: ViewMode,
+        partitions: Option<Vec<i32>>,
+        size: usize,
+    ) -> Result<Self> {
+        let bounds = Self::bounds_for(&topic, mode, partitions.as_deref()).await?;
         let end = MergeCursor::at_end(&bounds);
-        let mut w = Self {
+        Ok(Self {
             topic,
             mode,
             size: size.max(1),
@@ -102,15 +131,21 @@ impl ViewWindow {
             rows: Vec::new(),
             bounds,
             span: None,
-        };
-        w.go_end().await?;
-        Ok(w)
+            partitions,
+        })
     }
 
-    async fn bounds_for(topic: &CachedTopic, mode: ViewMode) -> Result<Vec<PartitionOffsets>> {
+    async fn bounds_for(
+        topic: &CachedTopic,
+        mode: ViewMode,
+        partitions: Option<&[i32]>,
+    ) -> Result<Vec<PartitionOffsets>> {
         let all = topic.offsets().await?;
         Ok(match mode {
-            ViewMode::Merged => all,
+            ViewMode::Merged => all
+                .into_iter()
+                .filter(|b| partitions.is_none_or(|p| p.contains(&b.partition)))
+                .collect(),
             ViewMode::Partition(p) => all.into_iter().filter(|b| b.partition == p).collect(),
         })
     }
@@ -145,12 +180,20 @@ impl ViewWindow {
         self.bounds.iter().map(|b| (b.high - b.low).max(0)).sum()
     }
 
+    /// Re-reads the log boundaries (retention, records the live stream has not
+    /// delivered) without loading any rows.
+    pub async fn refresh_bounds(&mut self) -> Result<()> {
+        self.bounds = Self::bounds_for(&self.topic, self.mode, self.partitions.as_deref()).await?;
+        self.span = None;
+        Ok(())
+    }
+
     /// Re-reads the log boundaries (new records, retention). If the window is
     /// at the end it moves with it; returns how many offsets arrived.
     pub async fn refresh(&mut self) -> Result<i64> {
         let was_end = self.at_end();
         let before = self.total();
-        self.bounds = Self::bounds_for(&self.topic, self.mode).await?;
+        self.bounds = Self::bounds_for(&self.topic, self.mode, self.partitions.as_deref()).await?;
         self.span = None;
         if was_end {
             self.go_end().await?;
@@ -372,6 +415,207 @@ impl ViewWindow {
             },
             _ => 0.0,
         }
+    }
+
+    /// Records before the position, in the window's mode, oldest first, and
+    /// the position of the first of them.
+    async fn step_backward(
+        &self,
+        at: &MergeCursor,
+        n: usize,
+    ) -> Result<(Vec<ConsumedRecord>, MergeCursor)> {
+        match (self.mode, self.bounds.first().copied()) {
+            (ViewMode::Partition(_), Some(b)) => {
+                let end = at.next.first().copied().unwrap_or(b.high);
+                let rows = self.topic.backward(b.partition, end, n, &b).await?;
+                let first = rows.first().map_or(end, |r| r.offset);
+                Ok((rows, MergeCursor { next: vec![first] }))
+            }
+            (ViewMode::Partition(_), None) => Ok((Vec::new(), at.clone())),
+            (ViewMode::Merged, _) => self.topic.merged_backward(at, n, &self.bounds).await,
+        }
+    }
+
+    async fn step_forward(
+        &self,
+        at: &MergeCursor,
+        n: usize,
+    ) -> Result<(Vec<ConsumedRecord>, MergeCursor)> {
+        match (self.mode, self.bounds.first().copied()) {
+            (ViewMode::Partition(_), Some(b)) => {
+                let start = at.next.first().copied().unwrap_or(b.high);
+                let rows = self.topic.forward(b.partition, start, n, &b).await?;
+                let next = rows.last().map_or(start, |r| r.offset + 1);
+                Ok((rows, MergeCursor { next: vec![next] }))
+            }
+            (ViewMode::Partition(_), None) => Ok((Vec::new(), at.clone())),
+            (ViewMode::Merged, _) => self.topic.merged_forward(at, n, &self.bounds).await,
+        }
+    }
+
+    /// The position of the record at `offset` of `partition` (the next
+    /// existing record at or after it).
+    async fn cursor_at(&self, partition: i32, offset: i64) -> Result<MergeCursor> {
+        match self.mode {
+            ViewMode::Partition(_) => {
+                let b = self
+                    .bounds
+                    .first()
+                    .map_or(0, |b| offset.clamp(b.low, b.high));
+                Ok(MergeCursor { next: vec![b] })
+            }
+            ViewMode::Merged => {
+                let Some(i) = self.bounds.iter().position(|b| b.partition == partition) else {
+                    return Ok(MergeCursor::at_end(&self.bounds));
+                };
+                let b = self.bounds[i];
+                let o = offset.clamp(b.low, b.high);
+                match self.topic.forward(partition, o, 1, &b).await?.first() {
+                    Some(r) => {
+                        let mut at = self.topic.seek_time(r.timestamp, &self.bounds).await?;
+                        at.next[i] = o;
+                        Ok(at)
+                    }
+                    None => Ok(MergeCursor::at_end(&self.bounds)),
+                }
+            }
+        }
+    }
+
+    /// Number of records before `at` in the view: the scrollbar position.
+    fn rank_of(&self, at: &MergeCursor) -> i64 {
+        self.bounds
+            .iter()
+            .zip(&at.next)
+            .map(|(b, &n)| (n.clamp(b.low, b.high) - b.low).max(0))
+            .sum()
+    }
+
+    async fn load_at(
+        &mut self,
+        at: MergeCursor,
+        before: usize,
+        after: usize,
+    ) -> Result<WindowLoad> {
+        let (mut rows, top) = self.step_backward(&at, before).await?;
+        let (after_rows, bottom) = self.step_forward(&at, after).await?;
+        let anchor = rows.len();
+        rows.extend(after_rows);
+        self.top = top;
+        self.bottom = bottom;
+        self.rows = rows.clone();
+        Ok(WindowLoad {
+            rank: self.rank_of(&self.top),
+            total: self.total(),
+            at_start: self
+                .top
+                .next
+                .iter()
+                .zip(&self.bounds)
+                .all(|(n, b)| *n <= b.low),
+            at_end: self.at_end(),
+            anchor: anchor.min(rows.len().saturating_sub(1)),
+            rows,
+        })
+    }
+
+    /// `before` records before and `after` from the record at `offset` of
+    /// `partition` on (RFC 0010 browse model: the TUI holds only this).
+    pub async fn load_around(
+        &mut self,
+        partition: i32,
+        offset: i64,
+        before: usize,
+        after: usize,
+    ) -> Result<WindowLoad> {
+        let at = self.cursor_at(partition, offset).await?;
+        self.load_at(at, before, after).await
+    }
+
+    /// The first records of the topic.
+    pub async fn load_start(&mut self, after: usize) -> Result<WindowLoad> {
+        let at = MergeCursor::at_start(&self.bounds);
+        self.load_at(at, 0, after).await
+    }
+
+    /// The newest records; `anchor` is the last row.
+    pub async fn load_end(&mut self, before: usize) -> Result<WindowLoad> {
+        let at = MergeCursor::at_end(&self.bounds);
+        let mut l = self.load_at(at, before, 0).await?;
+        l.anchor = l.rows.len().saturating_sub(1);
+        Ok(l)
+    }
+
+    /// Records around the first record at or after `ts` (ms).
+    pub async fn load_time(&mut self, ts: i64, before: usize, after: usize) -> Result<WindowLoad> {
+        let at = self.topic.seek_time(ts, &self.bounds).await?;
+        self.load_at(at, before, after).await
+    }
+
+    /// Records around the `f`-th fraction (0..=1) of the topic's records, by
+    /// rank: what dragging a scrollbar means. In the merged view the time
+    /// whose rank is that fraction is found by bisection (a few time seeks).
+    pub async fn load_rank(&mut self, f: f64, before: usize, after: usize) -> Result<WindowLoad> {
+        let f = f.clamp(0.0, 1.0);
+        let total = self.total();
+        let target = (total as f64 * f) as i64;
+        let at = match self.mode {
+            ViewMode::Partition(_) => MergeCursor {
+                next: self
+                    .bounds
+                    .first()
+                    .map_or_else(Vec::new, |b| vec![b.low + target]),
+            },
+            ViewMode::Merged => {
+                if self.span.is_none() {
+                    self.span = self.topic.time_span(&self.bounds).await?;
+                }
+                let Some((lo, hi)) = self.span else {
+                    return self.load_start(after).await;
+                };
+                let (mut a, mut b) = (lo, hi + 1);
+                let tolerance = i64::try_from(after / 4).unwrap_or(1).max(1);
+                let mut best = self.topic.seek_time((a + b) / 2, &self.bounds).await?;
+                for _ in 0..18 {
+                    let mid = a + (b - a) / 2;
+                    let c = self.topic.seek_time(mid, &self.bounds).await?;
+                    let r = self.rank_of(&c);
+                    best = c;
+                    if (r - target).abs() <= tolerance || b - a <= 1 {
+                        break;
+                    }
+                    if r < target {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                best
+            }
+        };
+        self.load_at(at, before, after).await
+    }
+
+    /// Takes records of a live stream: when the window shows the end they
+    /// are returned (to append to what is on screen) and the position
+    /// advances; otherwise only the topic's size grows. Records the window
+    /// already holds (offset below the end position) are dropped.
+    pub fn accept_live(&mut self, recs: Vec<ConsumedRecord>) -> Vec<ConsumedRecord> {
+        let at_end = self.at_end();
+        let mut out = Vec::new();
+        for r in recs {
+            let Some(i) = self.bounds.iter().position(|b| b.partition == r.partition) else {
+                continue;
+            };
+            if at_end && r.offset >= self.bottom.next[i] {
+                self.bottom.next[i] = r.offset + 1;
+                out.push(r.clone());
+            }
+            if r.offset + 1 > self.bounds[i].high {
+                self.bounds[i].high = r.offset + 1;
+            }
+        }
+        out
     }
 
     /// Finds the next (or previous) record matching `pattern` after the

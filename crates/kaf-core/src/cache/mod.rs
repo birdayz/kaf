@@ -18,7 +18,7 @@ pub use stream::{RecordSource, cached_consume, cached_ranges};
 pub use topic::{
     CacheStats, CachedTopic, FETCH_CHUNK, LiveWriter, StatsSnapshot, WarmProgress, divergence,
 };
-pub use view::{RowCache, ViewMode, ViewWindow};
+pub use view::{RowCache, ViewMode, ViewWindow, WindowLoad};
 pub use window::MergeCursor;
 
 pub use kaf_cache::{Field, RecordCache, TopicUsage};

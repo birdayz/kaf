@@ -15,6 +15,7 @@ pub mod fuzzy;
 pub mod links;
 mod live;
 pub mod model;
+pub mod msgs;
 pub mod mutate;
 pub mod records;
 #[doc(hidden)]

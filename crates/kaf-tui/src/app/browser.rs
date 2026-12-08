@@ -8,6 +8,7 @@ use kaf_core::record::format::to_jsonl;
 use super::{Action, App, Effect, ListId, Overlay, Page, Picker, ToastKind};
 use crate::fold::Foldable;
 use crate::model::RecordRow;
+use crate::msgs::{FindSpec, WindowCmd};
 use crate::records;
 use crate::source::Request;
 use crate::ui::json;
@@ -112,29 +113,40 @@ impl App {
         hits
     }
 
-    /// `n` / `N`: select the next or previous match, wrapping around.
+    /// `n` / `N`: select the next or previous match. A match among the rows
+    /// held is selected at once; otherwise the whole topic is searched
+    /// (cache-first, with progress in the status line; esc cancels), wrapping
+    /// around at the ends. The demo, which holds everything, wraps locally.
     pub(super) fn find_next(&mut self, dir: isize) -> Vec<Effect> {
         let hits = self.find_matches();
-        if self.messages.as_ref().is_none_or(|m| m.find.is_none()) {
+        let Some(text) = self
+            .messages
+            .as_ref()
+            .and_then(|m| m.find.clone())
+            .filter(|f| !f.is_empty())
+        else {
             self.toast(ToastKind::Info, "Nothing to find yet: press / to search");
             return Vec::new();
-        }
-        if hits.is_empty() {
-            self.toast(ToastKind::Info, "No matches");
-            return Vec::new();
-        }
+        };
+        let window = self.messages.as_ref().is_some_and(|m| m.window.is_some());
         let items = self.items(ListId::Records);
         let cur = self
             .list_ref(ListId::Records)
             .map_or(0, |l| l.table.selected);
-        let pos = if dir > 0 {
-            hits.iter().copied().find(|&h| h > cur).unwrap_or(hits[0])
+        let local = if dir > 0 {
+            hits.iter().copied().find(|&h| h > cur)
         } else {
-            hits.iter()
-                .copied()
-                .rev()
-                .find(|&h| h < cur)
-                .unwrap_or(hits[hits.len() - 1])
+            hits.iter().copied().rev().find(|&h| h < cur)
+        };
+        let pos = match local {
+            Some(p) => p,
+            None if window => return self.find_remote(text, dir > 0),
+            None if hits.is_empty() => {
+                self.toast(ToastKind::Info, "No matches");
+                return Vec::new();
+            }
+            None if dir > 0 => hits[0],
+            None => hits[hits.len() - 1],
         };
         let key = items
             .get(pos)
@@ -145,7 +157,31 @@ impl App {
         if let Some(m) = &mut self.messages {
             m.follow = false;
         }
-        Vec::new()
+        if window {
+            self.window_edge()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Searches the whole topic from the selected record.
+    fn find_remote(&mut self, text: String, forward: bool) -> Vec<Effect> {
+        let anchor = self.selected(ListId::Records).and_then(|i| {
+            let r = &self.messages.as_ref()?.records.get(i)?.record;
+            Some((r.partition, r.offset, r.timestamp))
+        });
+        let Some(w) = self.messages.as_mut().and_then(|m| m.window.as_mut()) else {
+            return Vec::new();
+        };
+        w.searching = Some((0, 0, 0));
+        vec![Effect::Request(Request::Window(WindowCmd::Find(
+            FindSpec {
+                text,
+                forward,
+                anchor,
+                rows: crate::msgs::WINDOW_ROWS,
+            },
+        )))]
     }
 
     // ---- record pane: folding ----
@@ -291,6 +327,13 @@ impl App {
         let Some(m) = &mut self.messages else {
             return Vec::new();
         };
+        if m.window.is_some() {
+            self.toast(
+                ToastKind::Info,
+                "The window is always ordered by time across partitions",
+            );
+            return Vec::new();
+        }
         let next = match m.records.order() {
             RecordOrder::Arrival => RecordOrder::Timestamp,
             RecordOrder::Timestamp => RecordOrder::Arrival,
