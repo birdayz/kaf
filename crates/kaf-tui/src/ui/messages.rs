@@ -1,32 +1,56 @@
-//! Message browser: live table of records plus a detail pane with headers
-//! and highlighted, pretty JSON (RFC 0003 "Messages" and "Record").
+//! Message browser: live table of records plus a detail pane with headers,
+//! schema chip and foldable, highlighted JSON (RFC 0003 "Messages", "Record").
 
+use kaf_core::browse::RecordOrder;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, BorderType, Widget};
+use unicode_width::UnicodeWidthChar;
 
 use super::json;
-use super::lists::draw_table;
-use super::table::{Column, Row, cell};
+use super::lists::draw_table_window;
+use super::table::{Column, Row, cell, scroll_offset};
 use super::{empty_state, failure_state, spinner, status_line};
-use crate::app::{App, Hit, Item, ListId};
+use crate::app::{App, Hit, ListId};
 use crate::fmt;
 use crate::model::RecordRow;
+use crate::records;
 use crate::theme::Styles;
 
 pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
     let s = app.styles;
-    let Some((follow, detail, split, received, error, empty)) = app.messages.as_ref().map(|m| {
+    let Some((
+        follow,
+        detail,
+        split,
+        received,
+        error,
+        empty,
+        from,
+        partitions,
+        order,
+        find,
+        finding,
+        pane_focus,
+    )) = app.messages.as_ref().map(|m| {
         (
             m.follow,
             m.detail,
             m.split,
-            m.received,
+            m.records.received(),
             m.error.clone(),
             m.records.is_empty(),
+            m.from.clone(),
+            m.partitions.clone(),
+            m.records.order(),
+            m.find.clone(),
+            m.finding,
+            m.pane_focus,
         )
-    }) else {
+    })
+    else {
         return;
     };
 
@@ -40,23 +64,28 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
     ]);
     buf.set_line(area.x, area.y, &left, area.width);
     app.hits.push((Rect::new(area.x, area.y, 6, 1), Hit::Back));
+    let mut tail = format!(
+        " · {} received · from {from}",
+        fmt::grouped(received as i64)
+    );
+    if let Some(p) = &partitions {
+        let list = p.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+        tail.push_str(&format!(" · partitions {list}"));
+    }
+    if order == RecordOrder::Timestamp {
+        tail.push_str(" · by time");
+    }
     let right = if follow {
         Line::from(vec![
             Span::styled("● ", s.success()),
             Span::styled("live", s.success()),
-            Span::styled(
-                format!(" · {} received", fmt::grouped(received as i64)),
-                s.muted(),
-            ),
+            Span::styled(tail, s.muted()),
         ])
     } else {
         Line::from(vec![
             Span::styled("❚❚ ", s.warning()),
             Span::styled("paused", s.warning()),
-            Span::styled(
-                format!(" · {} received", fmt::grouped(received as i64)),
-                s.muted(),
-            ),
+            Span::styled(tail, s.muted()),
         ])
     };
     let rw = right.width() as u16;
@@ -69,6 +98,18 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
         height: area.height.saturating_sub(2),
         ..area
     };
+    if let Some(input) = app.messages.as_ref().and_then(|m| m.seek.clone()) {
+        let line = Line::from(vec![
+            Span::styled("seek ", s.accent()),
+            Span::styled(input, s.text()),
+            Span::styled("▏", s.accent()),
+            Span::styled(
+                "  oldest · newest · 1234 · -15m · 2026-12-08T09:00:00Z",
+                s.subtle(),
+            ),
+        ]);
+        buf.set_line(area.x, area.y + 1, &line, area.width);
+    }
     if let Some(f) = error {
         failure_state(
             buf,
@@ -147,14 +188,8 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
         ..list_area
     };
     let items = app.items(ListId::Records);
-    let records: Vec<RecordRow> = {
-        let m = app.messages.as_ref();
-        items
-            .iter()
-            .filter_map(|Item { index, .. }| m.and_then(|m| m.records.get(*index)).cloned())
-            .collect()
-    };
-    if records.is_empty() {
+    let hits = app.find_matches();
+    if items.is_empty() {
         empty_state(
             buf,
             table_area,
@@ -164,37 +199,95 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
             vec![super::key_line(&[("esc", "clear the filter")], &s)],
         );
     } else {
-        let columns = vec![
+        // Only the visible rows are built: the buffer holds up to 100k.
+        let height = usize::from(table_area.height.saturating_sub(1));
+        let (sel, off) = app
+            .list_ref(ListId::Records)
+            .map_or((0, 0), |l| (l.table.selected, l.table.offset));
+        let first = scroll_offset(sel, off, items.len(), height);
+        let end = (first + height).min(items.len());
+        let finding_active = find.as_deref().is_some_and(|f| !f.is_empty());
+        let mut columns = Vec::new();
+        if finding_active {
+            columns.push(Column::left(" "));
+        }
+        columns.extend([
             Column::left("TIME (UTC)"),
             Column::right("P"),
             Column::right("OFFSET").priority(2),
             Column::left("KEY").priority(1),
-            Column::left("VALUE").flex(10),
-        ];
-        let rows: Vec<Row> = records
-            .iter()
-            .map(|r| {
-                Row::new(vec![
+            Column::left("SCHEMA").priority(3),
+            Column::left("VALUE").preview(10),
+        ]);
+        let rows: Vec<Row> = (first..end)
+            .filter_map(|pos| {
+                let d = app.messages.as_ref()?.records.get(items[pos].index)?;
+                let r = records::row(d);
+                let mut cells = Vec::new();
+                if finding_active {
+                    cells.push(if hits.binary_search(&pos).is_ok() {
+                        cell("•", s.accent())
+                    } else {
+                        cell(" ", s.text())
+                    });
+                }
+                cells.extend([
                     cell(fmt::utc(r.timestamp_ms)[11..].to_string(), s.muted()),
                     cell(r.partition.to_string(), s.data(r.partition as usize)),
                     cell(fmt::grouped(r.offset), s.muted()),
                     r.key.as_deref().map_or_else(
                         || cell("∅", s.subtle()),
-                        |k| cell(fmt::truncate(k, 24), s.text()),
+                        |k| cell(fmt::truncate(&k.replace('\n', " "), 24), s.text()),
                     ),
+                    r.value_schema
+                        .as_ref()
+                        .map_or_else(|| cell("", s.subtle()), |c| cell(c.short(), s.info())),
                     preview(r.value.as_deref(), &s),
-                ])
+                ]);
+                Some(Row::new(cells))
             })
             .collect();
-        draw_table(app, ListId::Records, &columns, &rows, table_area, buf);
+        draw_table_window(
+            app,
+            ListId::Records,
+            &columns,
+            &rows,
+            Some((first, items.len())),
+            table_area,
+            buf,
+        );
     }
-    status_line(app, ListId::Records, status, buf, Line::raw(""));
+    // Find status, or the filter line.
+    if find.is_some() {
+        let cur = app
+            .list_ref(ListId::Records)
+            .map_or(0, |l| l.table.selected);
+        let n = hits.len();
+        let idx = hits.iter().position(|&h| h == cur);
+        let mut spans = vec![
+            Span::styled("find ", s.accent()),
+            Span::styled(find.clone().unwrap_or_default(), s.text()),
+        ];
+        if finding {
+            spans.push(Span::styled("▏", s.accent()));
+        }
+        buf.set_line(status.x, status.y, &Line::from(spans), status.width);
+        let count = match (n, idx) {
+            (0, _) => "no matches".to_string(),
+            (n, Some(i)) => format!("{} of {n} · n next · N previous", i + 1),
+            (n, None) => format!("{n} matches · n next · N previous"),
+        };
+        let w = count.chars().count() as u16;
+        if w + 12 < status.width {
+            buf.set_string(status.right() - w, status.y, count, s.muted());
+        }
+    } else {
+        status_line(app, ListId::Records, status, buf, Line::raw(""));
+    }
 
     if let Some(pane) = pane {
-        let selected = app
-            .selected(ListId::Records)
-            .and_then(|i| app.messages.as_ref()?.records.get(i).cloned());
-        record_pane(&s, selected.as_ref(), pane, buf);
+        let row = app.selected_row();
+        record_pane(app, row.as_ref(), pane_focus, pane, buf);
     }
 }
 
@@ -210,10 +303,51 @@ fn preview(value: Option<&str>, s: &Styles) -> Line<'static> {
     }
 }
 
-fn record_pane(s: &Styles, r: Option<&RecordRow>, area: Rect, buf: &mut Buffer) {
+/// Splits a styled line into chunks of at most `width` cells.
+fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 || line.width() <= width {
+        return vec![line.clone()];
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for span in &line.spans {
+        let mut chunk = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width {
+                if !chunk.is_empty() {
+                    cur.push(Span::styled(std::mem::take(&mut chunk), span.style));
+                }
+                out.push(Line::from(std::mem::take(&mut cur)));
+                used = 0;
+            }
+            chunk.push(c);
+            used += w;
+        }
+        if !chunk.is_empty() {
+            cur.push(Span::styled(chunk, span.style));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(Line::from(cur));
+    }
+    out
+}
+
+/// A screen row of the record pane: the line and, for the first row of a
+/// value line, its position among visible lines plus foldable and folded.
+type PaneRow = (Line<'static>, Option<(usize, bool, bool)>);
+
+fn record_pane(app: &mut App, r: Option<&RecordRow>, focused: bool, area: Rect, buf: &mut Buffer) {
+    let s = app.styles;
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(s.border())
+        .border_style(if focused {
+            s.border_focus()
+        } else {
+            s.border()
+        })
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled("Record", s.strong()),
@@ -222,10 +356,12 @@ fn record_pane(s: &Styles, r: Option<&RecordRow>, area: Rect, buf: &mut Buffer) 
     let inner = block.inner(area);
     block.render(area, buf);
     let Some(r) = r else { return };
+    app.sync_fold();
+    let width = usize::from(inner.width.saturating_sub(2));
     let kv = |k: &str, v: Span<'static>| {
         Line::from(vec![Span::styled(format!("{k:<10}"), s.muted()), v])
     };
-    let mut lines = vec![
+    let mut head: Vec<Line<'static>> = vec![
         kv(
             "partition",
             Span::styled(r.partition.to_string(), s.data(r.partition as usize)),
@@ -239,15 +375,33 @@ fn record_pane(s: &Styles, r: Option<&RecordRow>, area: Rect, buf: &mut Buffer) 
             "key",
             r.key.clone().map_or_else(
                 || Span::styled("∅ null", s.json_null()),
-                |k| Span::styled(k, s.text()),
+                |k| Span::styled(k.replace('\n', " "), s.text()),
             ),
         ),
     ];
+    for (label, chip) in [("schema", &r.value_schema), ("key schema", &r.key_schema)] {
+        if let Some(c) = chip {
+            let mut spans = vec![Span::styled(c.format.clone(), s.info())];
+            if let Some(sv) = c.subject_version() {
+                spans.push(Span::styled(format!(" · {sv}"), s.text()));
+            }
+            if let Some(id) = c.id {
+                spans.push(Span::styled(format!(" · id {id}"), s.muted()));
+            }
+            if c.subject.is_some() && label == "schema" {
+                spans.push(Span::styled("  S open", s.subtle()));
+            }
+            head.push(kv(label, Span::raw("")).patch_style(s.muted()));
+            let last = head.len() - 1;
+            head[last].spans.truncate(1);
+            head[last].spans.extend(spans);
+        }
+    }
     if !r.headers.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled("Headers", s.header()));
+        head.push(Line::raw(""));
+        head.push(Line::styled("Headers", s.header()));
         for (k, v) in &r.headers {
-            lines.push(Line::from(vec![
+            head.push(Line::from(vec![
                 Span::styled(format!("{k}: "), s.muted()),
                 v.clone().map_or_else(
                     || Span::styled("∅ null", s.json_null()),
@@ -256,24 +410,89 @@ fn record_pane(s: &Styles, r: Option<&RecordRow>, area: Rect, buf: &mut Buffer) 
             ]));
         }
     }
-    lines.push(Line::raw(""));
-    lines.push(Line::styled("Value", s.header()));
+    head.push(Line::raw(""));
+    head.push(Line::styled("Value", s.header()));
+
+    // Screen rows: (line, visible-line position if this is the first row of
+    // a value line, foldable).
+    let mut rows: Vec<PaneRow> = Vec::new();
+    for l in head {
+        for w in wrap_line(&l, width) {
+            rows.push((w, None));
+        }
+    }
+    let (collapsed, cursor) = app
+        .messages
+        .as_ref()
+        .map_or_else(Default::default, |m| (m.collapsed.clone(), m.fold_cursor));
     match r.value.as_deref() {
-        None => lines.push(Line::from(vec![
-            Span::styled("∅ null", s.json_null()),
-            Span::styled(" (tombstone)", s.subtle()),
-        ])),
-        Some(v) => match json::pretty(v, s) {
-            Some(l) => lines.extend(l),
-            None => lines.push(Line::styled(v.to_string(), s.text())),
+        None => rows.push((
+            Line::from(vec![
+                Span::styled("∅ null", s.json_null()),
+                Span::styled(" (tombstone)", s.subtle()),
+            ]),
+            None,
+        )),
+        Some(v) => match app.fold_model() {
+            Some(model) => {
+                for (pos, vis) in model
+                    .visible(&collapsed, s.subtle())
+                    .into_iter()
+                    .enumerate()
+                {
+                    let marker = if vis.folded {
+                        "▸ "
+                    } else if vis.foldable {
+                        "▾ "
+                    } else {
+                        "  "
+                    };
+                    let mut first = true;
+                    for w in wrap_line(&vis.line, width.saturating_sub(2)) {
+                        let gutter = if first { marker } else { "  " };
+                        let mut spans = vec![Span::styled(gutter, s.muted())];
+                        spans.extend(w.spans);
+                        rows.push((
+                            Line::from(spans),
+                            first.then_some((pos, vis.foldable, vis.folded)),
+                        ));
+                        first = false;
+                    }
+                }
+            }
+            None => {
+                for l in v.lines() {
+                    for w in wrap_line(&Line::styled(l.to_string(), s.text()), width) {
+                        rows.push((w, None));
+                    }
+                }
+            }
         },
     }
-    Paragraph::new(lines).wrap(Wrap { trim: false }).render(
-        Rect {
-            x: inner.x + 1,
-            width: inner.width.saturating_sub(2),
-            ..inner
-        },
-        buf,
-    );
+
+    // Scroll so the fold cursor stays visible while the pane has focus.
+    let h = usize::from(inner.height);
+    let cursor_row = rows
+        .iter()
+        .position(|(_, v)| v.is_some_and(|(p, _, _)| p == cursor))
+        .unwrap_or(0);
+    let start = if focused {
+        (cursor_row + 1).saturating_sub(h)
+    } else {
+        0
+    };
+    for (i, (line, vis)) in rows.iter().enumerate().skip(start).take(h) {
+        let y = inner.y + (i - start) as u16;
+        let x = inner.x + 1;
+        buf.set_line(x, y, line, inner.width.saturating_sub(2));
+        if let Some((pos, foldable, _)) = vis {
+            if focused && *pos == cursor {
+                buf.set_style(Rect::new(inner.x, y, inner.width, 1), s.selected());
+            }
+            if *foldable {
+                app.hits.push((Rect::new(x, y, 2, 1), Hit::Fold(*pos)));
+            }
+        }
+    }
+    let _ = Modifier::BOLD;
 }

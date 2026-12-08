@@ -3,7 +3,7 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: mono
 ---
 ╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                   │
 ├──────────────────────────────────────────────────────────────────── 4 of 23 ─┤
 │   NAME                     PARTS  REPL  RECORDS      SIZE   IN/S             │
 │   audit.log                   24     3     1.1B   599 GiB   5.9k           ┃ │
@@ -24,11 +24,11 @@ expression: mono
 │   payments                     6     3    13.9M  12.0 GiB    184           │ │
 │   payments.dlq                 3     3      416   528 KiB      0           │ │
 │                                                                              │
-│   clickstream  ·  48 partitions  ·  RF 3  ·  ≈2,550,293,091 records  ·  1,07 │
+│   clickstream  ·  48 partitions  ·  RF 3  ·  ≈2,550,293,091 records          │
 ╰─ enter open · m messages · / filter · s sort · i internal ── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 Reset Reset DIM; 2-4 Reset Reset BOLD | DIM; 5-9 Reset Reset DIM; 10-16 Reset Reset BOLD | DIM; 17-19 Reset Reset DIM; 20-28 Reset Reset BOLD | DIM; 29-43 Reset Reset DIM; 44-54 Reset Reset BOLD | DIM | REVERSED; 55-79 Reset Reset DIM;
- 1: 0-0 Reset Reset DIM; 2-7 Reset Reset BOLD | UNDERLINED; 21-23 Reset Reset DIM; 33-34 Reset Reset DIM; 47-48 Reset Reset DIM; 79-79 Reset Reset DIM;
+ 1: 0-0 Reset Reset DIM; 2-7 Reset Reset BOLD | UNDERLINED; 21-23 Reset Reset DIM; 44-45 Reset Reset DIM; 58-59 Reset Reset DIM; 79-79 Reset Reset DIM;
  2: 0-79 Reset Reset DIM;
  3: 0-0 Reset Reset DIM; 4-7 Reset Reset BOLD; 29-33 Reset Reset BOLD; 36-39 Reset Reset BOLD; 42-48 Reset Reset BOLD; 55-58 Reset Reset BOLD; 62-65 Reset Reset BOLD; 79-79 Reset Reset DIM;
  4: 0-0 Reset Reset DIM; 79-79 Reset Reset DIM;
@@ -49,5 +49,5 @@ expression: mono
 19: 0-0 Reset Reset DIM; 77-77 Reset Reset DIM; 79-79 Reset Reset DIM;
 20: 0-0 Reset Reset DIM; 77-77 Reset Reset DIM; 79-79 Reset Reset DIM;
 21: 0-0 Reset Reset DIM; 79-79 Reset Reset DIM;
-22: 0-0 Reset Reset DIM; 4-14 Reset Reset BOLD; 15-19 Reset Reset DIM; 33-37 Reset Reset DIM; 42-46 Reset Reset DIM; 69-73 Reset Reset DIM; 79-79 Reset Reset DIM;
+22: 0-0 Reset Reset DIM; 4-14 Reset Reset BOLD; 15-19 Reset Reset DIM; 33-37 Reset Reset DIM; 42-46 Reset Reset DIM; 79-79 Reset Reset DIM;
 23: 0-2 Reset Reset DIM; 3-7 Reset Reset BOLD | DIM; 8-15 Reset Reset DIM; 16-16 Reset Reset BOLD | DIM; 17-28 Reset Reset DIM; 29-29 Reset Reset BOLD | DIM; 30-39 Reset Reset DIM; 40-40 Reset Reset BOLD | DIM; 41-48 Reset Reset DIM; 49-49 Reset Reset BOLD | DIM; 50-62 Reset Reset DIM; 63-63 Reset Reset BOLD | DIM; 64-71 Reset Reset DIM; 72-72 Reset Reset BOLD | DIM; 73-79 Reset Reset DIM;

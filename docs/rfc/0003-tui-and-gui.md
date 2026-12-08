@@ -153,7 +153,7 @@ ratatui + crossterm, in the `kaf` binary (feature `tui`).
 Snapshot tests of styled buffers (`TestBackend`, colors included) per view and
 theme; `vhs` tapes rendered in CI to GIFs for review and the README.
 
-### Implementation notes (2026-12-08)
+### Implementation notes (2026-12-08, updated with mutations, schemas and message browser)
 
 What `kaf ui` (crate `kaf-tui`, feature `tui`) does today, and where it differs
 from the plan above:
@@ -164,14 +164,51 @@ from the plan above:
   owns pure state (`App`: input → effects, no I/O), coalesces updates and redraws
   only when something changed, at most 60 fps, inside synchronized-output updates.
   Views render plain view models (`kaf_tui::model`), never client types.
-- **Live data.** Topics (with records and throughput from summed high-watermark
-  deltas; watermarks are skipped above 2,000 topics), topic detail (partitions with
-  watermarks, sizes, skew, configs, consuming groups), groups with lag and lag trend,
-  group detail (per-partition offsets and lag, members, lag chart), nodes, and a
-  message browser on a follow-mode consume stream (newest ~500 records across
-  partitions, bounded to 10,000 in the view, seek with the `consume --offset`
-  syntax: `oldest`, `newest`, an offset, a timestamp or `-15m`).
-  `kaf ui --demo` shows clearly marked sample data for review.
+- **Live data.** Topics (records and throughput from summed high-watermark deltas;
+  watermarks are skipped above 2,000 topics), topic detail (partitions with
+  watermarks, sizes, skew, configs, consuming groups), groups with lag and lag
+  trend, group detail, nodes, Schemas, and the message browser. `kaf ui --demo`
+  shows clearly marked sample data for review.
+- **Views and keys.** `1`–`5`: Topics, Groups, Schemas, Nodes, Clusters (Schemas
+  sits before Nodes). `s` sorts lists (seek in Messages), `i` internal topics,
+  `m` messages, `T` theme, `y` copy (OSC 52).
+- **Messages.** A follow-mode consume stream decoded with the Schema Registry
+  when the cluster has one (`schema-registry-url`; `kaf-core`'s `SchemaDecoder`),
+  else JSON. Records live in `kaf-core::browse::RecordBuffer` (100k by default,
+  stable sequence numbers, arrival order or sorted insertion by timestamp across
+  partitions, `O`). Table: time, partition, offset, key, **schema chip**
+  (`avro #42`), value preview; pane: headers, schema (`S` opens the subject) and
+  **foldable JSON** (`tab` focuses the pane; `enter`/space fold, `z`/`Z` fold
+  all/none; clicking a marker folds). `s` seeks (`consume --offset` syntax), `P`
+  picks partitions, `/` **finds** (matches marked, `n`/`N` jump, wrapping),
+  `F` **filters** (hides non-matching rows), `e` exports the visible records as
+  `kaf` jsonl to `kaf-TOPIC-YYYYMMDD-HHMMSS.jsonl`, `p` produces, `c` produces a
+  copy of the selected record. Deviation: `/` is *find* in Messages (vim
+  semantics, needed for `n`/`N`); `/` filters in every other list.
+- **Schemas.** Subjects (fuzzy filter), then versions (newest first) with the
+  schema highlighted (Avro and JSON Schema as JSON, Protobuf with keywords) or, with
+  `d`, a line diff against the previous version with 3 lines of context; the
+  registry's and each subject's compatibility level and mode are shown. Without a
+  registry the tab explains how to configure one.
+- **Mutations** (all honor `read-only: true` clusters: the footer says
+  "read-only", the keys explain themselves in a toast and no form opens):
+  `p` produce (editor pane with live JSON validation naming line and column, key,
+  partition, headers, tombstone), `c` create topic (broker defaults unless
+  given, audit T4), `d` delete topic (type the name), `x` edit a topic config
+  (incremental SET/DELETE only, audit T1/T2), `o` reset a group's offsets: a
+  **plan preview** (old → new offset per partition, change, clamping) from
+  `plan_offset_commit`, applied only after confirmation, and only for the plan the
+  user saw. Failures keep the form open with the broker's reason and hints. A value
+  decoded with a schema is produced as plain JSON text (the form says so);
+  schema-encoded produce from the TUI is a follow-up.
+- **Links and icons.** OSC 8 hyperlinks (cluster provider in the title, console
+  link in Clusters, registry URL in Schemas) where a console URL can be derived
+  from provider and bootstrap address (Confluent, Redpanda Cloud, MSK region,
+  Event Hubs: provider-level, since deep links need account IDs kaf does not
+  know); disable with `KAF_HYPERLINKS=0`. Icons: `unicode` (default), `nerd`
+  (Font Awesome range glyphs in the tabs, lock, dot) and `ascii` (borders,
+  blocks and symbols mapped to ASCII), chosen by `--icons`, `KAF_ICONS` or
+  `ui: {icons: nerd}` in the config.
 - **Clusters view reachability** is a plain TCP connect to the first broker (3 s
   timeout): it needs no credentials and never runs `cmd:` secret commands.
   Tunneled clusters (`via:`) are not probed. Switching clusters in the TUI does
@@ -181,16 +218,17 @@ from the plan above:
   timeout), then `COLORFGBG`, then dark. Color depth from `NO_COLOR`, `TERM`,
   `COLORTERM` and known terminals; 256 colors use the nearest cube/gray-ramp entry
   (never the user-themed 0–15), 16 colors a hand-picked mapping per role, no color
-  uses bold/dim/reverse.
-- **Keys.** `1`–`4` switch Topics/Groups/Nodes/Clusters; `s` cycles sorting in
-  lists and opens *seek* in Messages; `i` toggles internal topics (hidden by
-  default); `m` opens messages; `T` toggles the theme; `<`/`>` (or dragging the
-  divider) resize the record pane; `d` toggles it.
-- **Not yet:** mutations (`p`, `c`, `d`, `o`, `x`), Schemas view, partition
-  picker (`P`), export (`e`), `n`/`N` match navigation, JSON folding, OSC 8 links,
-  Nerd Font icons, per-node leadership counts on live clusters. The record buffer
-  lives in the TUI rather than `kaf-core::browse` (only `Rates` and `History`
-  are there so far). No hi-fi mocks in `docs/design/` yet; instead
+  uses bold/dim/reverse. Sparklines use seven levels (`▁`–`▇`) so a full-height
+  value doesn't merge with the row below (found in foot).
+- **Verified in a real terminal** (foot 1.28 on a headless sway): kitty keyboard
+  protocol (ctrl-k arrives as `CSI 107;5 u`), OSC 52 copy (clipboard checked with
+  `wl-paste`), OSC 11 dark and light detection, synchronized output, mouse
+  reporting and hover, bracketed paste into the editor, live resize, truecolor and
+  Nerd Font glyphs. Not verifiable without a pointer device: click and drag (covered
+  by unit tests on the mouse handler).
+- **Not yet:** schema-encoded produce, Schemas mutations, per-node leadership
+  counts on live clusters, lag-over-time charts beyond the session's own history.
+  No hi-fi mocks in `docs/design/` yet; instead
   `cargo run -p kaf-tui --example screens -- out.html` renders every screen in both
   themes at 80×24 and 160×48 for review.
 

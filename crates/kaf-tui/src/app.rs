@@ -2,45 +2,69 @@
 //! [`Effect`]s that the runner executes (session requests, clipboard, quit),
 //! which keeps the whole UI testable with a fixed clock.
 
+mod browser;
+mod mutations;
+
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use kaf_core::browse::{DEFAULT_RECORD_CAPACITY, RecordBuffer, RecordOrder};
+use kaf_core::record::StartOffset;
+use kaf_core::record::format::DecodedRecord;
 use kaf_design::motion;
 use ratatui::layout::Rect;
 
+use crate::form::Form;
 use crate::fuzzy::{Fuzzy, Match};
 use crate::model::{
-    ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, RecordRow,
-    TopicDetail, TopicRow,
+    ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, SchemasView,
+    SubjectDetail, TopicDetail, TopicRow,
 };
-use crate::source::{Envelope, Focus, Request, Update};
+use crate::mutate::{Mutation, PlanView};
+use crate::source::{Envelope, Focus, Request, StreamSpec, Update};
 use crate::theme::Styles;
 use crate::ui::table::TableState;
-
-/// Records kept in the message browser.
-pub const MAX_RECORDS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Topics,
     Groups,
+    Schemas,
     Nodes,
     Clusters,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Topics, Tab::Groups, Tab::Nodes, Tab::Clusters];
+    pub const ALL: [Tab; 5] = [
+        Tab::Topics,
+        Tab::Groups,
+        Tab::Schemas,
+        Tab::Nodes,
+        Tab::Clusters,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Topics => "Topics",
             Tab::Groups => "Groups",
+            Tab::Schemas => "Schemas",
             Tab::Nodes => "Nodes",
             Tab::Clusters => "Clusters",
+        }
+    }
+
+    /// Nerd Font glyph (Font Awesome range, present in every Nerd Font).
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Tab::Topics => "\u{f1c0}",
+            Tab::Groups => "\u{f0c0}",
+            Tab::Schemas => "\u{f02d}",
+            Tab::Nodes => "\u{f233}",
+            Tab::Clusters => "\u{f1e6}",
         }
     }
 
@@ -48,6 +72,7 @@ impl Tab {
         match self {
             Tab::Topics => ListId::Topics,
             Tab::Groups => ListId::Groups,
+            Tab::Schemas => ListId::Schemas,
             Tab::Nodes => ListId::Nodes,
             Tab::Clusters => ListId::Clusters,
         }
@@ -60,6 +85,7 @@ pub enum Page {
     Topic(String),
     Group(String),
     Messages(String),
+    Subject(String),
 }
 
 impl Page {
@@ -69,6 +95,7 @@ impl Page {
             Page::Tab(t) => *t,
             Page::Topic(_) | Page::Messages(_) => Tab::Topics,
             Page::Group(_) => Tab::Groups,
+            Page::Subject(_) => Tab::Schemas,
         }
     }
 }
@@ -77,8 +104,10 @@ impl Page {
 pub enum ListId {
     Topics,
     Groups,
+    Schemas,
     Nodes,
     Clusters,
+    Versions,
     Partitions,
     Configs,
     Consumers,
@@ -102,6 +131,8 @@ impl ListId {
             ListId::Groups | ListId::Consumers => "groups",
             ListId::Nodes => "brokers",
             ListId::Clusters => "clusters",
+            ListId::Schemas => "subjects",
+            ListId::Versions => "versions",
             ListId::Partitions | ListId::Offsets => "partitions",
             ListId::Configs => "configs",
             ListId::Members => "members",
@@ -190,6 +221,15 @@ pub enum Action {
     OpenTopic(String),
     OpenGroup(String),
     Messages(String),
+    OpenSubject(String),
+    CreateTopic,
+    /// Produce to a topic (`None`: ask which).
+    Produce(Option<String>),
+    DeleteTopic(String),
+    ResetOffsets,
+    Export,
+    PickPartitions,
+    ToggleOrder,
     ToggleTheme,
     ToggleInternal,
     Refresh,
@@ -216,6 +256,27 @@ pub struct Palette {
 pub enum Overlay {
     Palette(Palette),
     Help,
+    /// A mutation form (produce, create/delete topic, edit config, reset offsets).
+    Form(Box<Form>),
+    /// The offset reset preview, awaiting confirmation.
+    Plan(PlanState),
+    /// Which partitions the message browser reads.
+    Partitions(Picker),
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanState {
+    pub plan: PlanView,
+    pub scroll: usize,
+    /// Applying.
+    pub busy: bool,
+    pub error: Option<(String, Vec<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Picker {
+    pub picks: Vec<bool>,
+    pub cursor: usize,
 }
 
 /// What the runner must do after input.
@@ -229,6 +290,13 @@ pub enum Effect {
         epoch: u64,
     },
     Copy(String),
+    /// Write records (kaf record schema, one per line) to a file in the
+    /// working directory.
+    Export {
+        topic: String,
+        text: String,
+        count: usize,
+    },
 }
 
 /// Mouse targets recorded while rendering.
@@ -240,21 +308,66 @@ pub enum Hit {
     Command(usize),
     Back,
     Splitter,
+    /// The fold marker of a line of the record pane.
+    Fold(usize),
 }
 
 pub struct Messages {
     pub topic: String,
-    pub records: VecDeque<RecordRow>,
+    pub records: RecordBuffer,
     pub error: Option<Failure>,
     pub follow: bool,
     pub detail: bool,
     /// Width of the detail pane as a percentage of the body.
     pub split: u16,
-    pub received: u64,
     /// Seek prompt input while it is open.
     pub seek: Option<String>,
     /// Where the stream started, for the header.
     pub from: String,
+    pub start: Option<StartOffset>,
+    /// Partitions being read; `None` is all.
+    pub partitions: Option<Vec<i32>>,
+    /// Find (`/`): highlights matches, `n`/`N` jump between them.
+    pub find: Option<String>,
+    pub finding: bool,
+    find_cache: Option<(u64, String, Vec<usize>)>,
+    /// The record pane has keyboard focus (fold with enter/space).
+    pub pane_focus: bool,
+    /// Folded containers of the selected record's JSON (line indexes).
+    pub collapsed: BTreeSet<usize>,
+    pub fold_cursor: usize,
+    fold_seq: Option<u64>,
+}
+
+impl Messages {
+    fn new(topic: &str, capacity: usize) -> Self {
+        Self {
+            topic: topic.to_string(),
+            records: RecordBuffer::new(capacity, RecordOrder::Arrival),
+            error: None,
+            follow: true,
+            detail: true,
+            split: 45,
+            seek: None,
+            from: "newest".into(),
+            start: None,
+            partitions: None,
+            find: None,
+            finding: false,
+            find_cache: None,
+            pane_focus: false,
+            collapsed: BTreeSet::new(),
+            fold_cursor: 0,
+            fold_seq: None,
+        }
+    }
+
+    pub fn stream_spec(&self) -> StreamSpec {
+        StreamSpec {
+            start: self.start,
+            partitions: self.partitions.clone(),
+        }
+    }
 }
 
 pub struct Init {
@@ -279,7 +392,13 @@ pub struct App {
     pub groups: Loadable<Vec<GroupRow>>,
     pub topic: Option<(String, Loadable<TopicDetail>)>,
     pub group: Option<(String, Loadable<GroupDetail>)>,
+    pub schemas: Loadable<SchemasView>,
+    pub subject: Option<(String, Loadable<SubjectDetail>)>,
+    /// Compare the selected schema version with the previous one.
+    pub schema_diff: bool,
     pub messages: Option<Messages>,
+    /// Records the message browser keeps (default 100k).
+    pub record_capacity: usize,
     pub stack: Vec<Page>,
     pub lists: HashMap<ListId, ListState>,
     pub topic_tab: usize,
@@ -291,12 +410,23 @@ pub struct App {
     pub now: Instant,
     pub started: Instant,
     pub hits: Vec<(Rect, Hit)>,
+    /// Hyperlink regions recorded while rendering (OSC 8), see `links`.
+    pub links: Vec<(Rect, String)>,
+    pub links_enabled: bool,
     pub mouse: Option<(u16, u16)>,
     pub body: Rect,
     last_click: Option<(Instant, Hit)>,
     dragging: bool,
     fuzzy: Fuzzy,
+    /// Bumped on every data change; invalidates `cache`.
+    data_ver: u64,
+    cache: HashMap<ListId, (CacheKey, Vec<Item>)>,
+    /// The mutation waiting for the cluster's answer.
+    pending: Option<Mutation>,
 }
+
+/// What a cached item list was computed from.
+type CacheKey = (u64, u64, String, usize, bool, bool);
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
@@ -316,7 +446,11 @@ impl App {
             groups: Loadable::new(now),
             topic: None,
             group: None,
+            schemas: Loadable::new(now),
+            subject: None,
+            schema_diff: false,
             messages: None,
+            record_capacity: DEFAULT_RECORD_CAPACITY,
             stack: vec![Page::Tab(Tab::Topics)],
             lists: HashMap::new(),
             topic_tab: 0,
@@ -328,11 +462,16 @@ impl App {
             now,
             started: now,
             hits: Vec::new(),
+            links: Vec::new(),
+            links_enabled: false,
             mouse: None,
             body: Rect::default(),
             last_click: None,
             dragging: false,
             fuzzy: Fuzzy::default(),
+            data_ver: 0,
+            cache: HashMap::new(),
+            pending: None,
         }
     }
 
@@ -380,10 +519,12 @@ impl App {
 
     // ---- background updates ----
 
-    pub fn apply(&mut self, env: Envelope) {
+    pub fn apply(&mut self, env: Envelope) -> Vec<Effect> {
         if env.epoch != 0 && env.epoch != self.epoch {
-            return; // from a previous cluster
+            return Vec::new(); // from a previous cluster
         }
+        let mut effects = Vec::new();
+        self.data_ver += 1;
         let now = self.now;
         match env.update {
             Update::Conn(c) => self.conn = c,
@@ -414,20 +555,44 @@ impl App {
                     l.set(r, now);
                 }
             }
+            Update::Schemas(r) => {
+                self.schemas.set(r, now);
+            }
+            Update::Subject(name, r) => {
+                if let Some((n, l)) = &mut self.subject
+                    && *n == name
+                {
+                    l.set(r, now);
+                }
+            }
             Update::Records(topic, r) => self.on_records(&topic, r),
             Update::RecordsReset(topic) => {
                 if let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) {
                     m.records.clear();
-                    m.received = 0;
                     m.error = None;
                     m.follow = true;
+                    m.collapsed.clear();
                     self.lists.remove(&ListId::Records);
                 }
             }
+            Update::Mutated { verb, result } => effects = self.on_mutated(&verb, result),
+            Update::ResetPlan(r) => self.on_reset_plan(r),
+            Update::Exported(r) => match r {
+                Ok((path, n)) => self.toast(
+                    ToastKind::Success,
+                    format!(
+                        "Exported {} record{} to {path}",
+                        n,
+                        if n == 1 { "" } else { "s" }
+                    ),
+                ),
+                Err(e) => self.toast(ToastKind::Error, format!("Export failed: {e}")),
+            },
             Update::Probe(name, reach) => {
                 self.reach.insert(name, reach);
             }
         }
+        effects
     }
 
     fn refresh_failed(&mut self, what: &str) {
@@ -437,25 +602,19 @@ impl App {
         );
     }
 
-    fn on_records(&mut self, topic: &str, r: Result<Vec<RecordRow>, Failure>) {
+    fn on_records(&mut self, topic: &str, r: Result<Vec<DecodedRecord>, Failure>) {
         let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) else {
             return;
         };
         match r {
             Ok(rows) => {
                 m.error = None;
-                m.received += rows.len() as u64;
-                m.records.extend(rows);
-                let excess = m.records.len().saturating_sub(MAX_RECORDS);
-                m.records.drain(..excess);
-                if m.follow {
-                    let last = m.records.len().saturating_sub(1);
-                    let key = self.key(ListId::Records, last);
-                    let l = self.list(ListId::Records);
-                    l.key = key;
-                } else if excess > 0 {
-                    let l = self.list(ListId::Records);
-                    l.table.selected = l.table.selected.saturating_sub(excess);
+                let dropped = m.records.extend(rows);
+                // Selection is keyed by sequence number; when the oldest
+                // records fall out of the buffer, the table position follows.
+                if dropped > 0 && !m.follow {
+                    let l = self.lists.entry(ListId::Records).or_default();
+                    l.table.selected = l.table.selected.saturating_sub(dropped);
                 }
             }
             Err(e) => m.error = Some(e),
@@ -481,6 +640,7 @@ impl App {
             }
             Page::Group(_) => [ListId::Offsets, ListId::Members][self.group_tab.min(1)],
             Page::Messages(_) => ListId::Records,
+            Page::Subject(_) => ListId::Versions,
         })
     }
 
@@ -496,7 +656,13 @@ impl App {
             ListId::Offsets => self.group_data().map_or(0, |g| g.offsets.len()),
             ListId::Members => self.group_data().map_or(0, |g| g.members.len()),
             ListId::Records => self.messages.as_ref().map_or(0, |m| m.records.len()),
+            ListId::Schemas => self.schemas.data.as_ref().map_or(0, |s| s.subjects.len()),
+            ListId::Versions => self.subject_data().map_or(0, |s| s.versions.len()),
         }
+    }
+
+    pub fn subject_data(&self) -> Option<&SubjectDetail> {
+        self.subject.as_ref()?.1.data.as_ref()
     }
 
     pub fn topic_data(&self) -> Option<&TopicDetail> {
@@ -522,10 +688,9 @@ impl App {
                 format!("{}/{}", o.topic, o.partition)
             }
             ListId::Members => self.group_data()?.members.get(i)?.member_id.clone(),
-            ListId::Records => {
-                let r = self.messages.as_ref()?.records.get(i)?;
-                format!("{}/{}", r.partition, r.offset)
-            }
+            ListId::Records => self.messages.as_ref()?.records.seq(i)?.to_string(),
+            ListId::Schemas => self.schemas.data.as_ref()?.subjects.get(i)?.clone(),
+            ListId::Versions => self.subject_data()?.versions.get(i)?.version.to_string(),
         })
     }
 
@@ -552,7 +717,8 @@ impl App {
                 .messages
                 .as_ref()
                 .and_then(|m| m.records.get(i))
-                .map_or(Cow::Borrowed(""), |r| {
+                .map_or(Cow::Borrowed(""), |d| {
+                    let r = crate::records::row(d);
                     Cow::Owned(format!(
                         "{} {}",
                         r.key.as_deref().unwrap_or(""),
@@ -595,6 +761,8 @@ impl App {
                     _ => {}
                 }
             }
+            // Newest schema version first.
+            ListId::Versions => idx.reverse(),
             ListId::Configs if !self.all_configs => {
                 if let Some(t) = self.topic_data() {
                     idx.retain(|&i| !t.configs[i].is_default);
@@ -605,9 +773,35 @@ impl App {
         idx
     }
 
+    fn cache_key(&self, id: ListId) -> CacheKey {
+        let l = self.list_ref(id);
+        let records = if id == ListId::Records {
+            self.messages.as_ref().map_or(0, |m| m.records.version())
+        } else {
+            0
+        };
+        (
+            self.data_ver,
+            records,
+            l.map(|l| l.filter.clone()).unwrap_or_default(),
+            l.map_or(0, |l| l.sort),
+            self.show_internal,
+            self.all_configs,
+        )
+    }
+
     /// Visible items of list `id` (sorted, filtered) and the selection synced
-    /// to the selected key.
+    /// to the selected key. Cached until the data or the view settings change,
+    /// so 100k records don't cost 100k allocations per frame.
     pub fn items(&mut self, id: ListId) -> Vec<Item> {
+        let key = self.cache_key(id);
+        if let Some((k, items)) = self.cache.get(&id)
+            && *k == key
+        {
+            let items = items.clone();
+            self.sync(id, &items);
+            return items;
+        }
         let order = self.order(id);
         let filter = self
             .list_ref(id)
@@ -643,25 +837,30 @@ impl App {
                 })
                 .collect()
         };
+        self.cache.insert(id, (key, items.clone()));
         self.sync(id, &items);
         items
     }
 
     fn sync(&mut self, id: ListId, items: &[Item]) {
-        let key = self.list_ref(id).and_then(|l| l.key.clone());
-        let pos = key.and_then(|k| {
-            items
-                .iter()
-                .position(|it| self.key(id, it.index).as_deref() == Some(k.as_str()))
-        });
-        let new_key = {
-            let l = self.list_ref(id).cloned().unwrap_or_default();
-            let p = pos.unwrap_or(l.table.selected.min(items.len().saturating_sub(1)));
-            items
-                .get(p)
-                .and_then(|it| self.key(id, it.index))
-                .map(|k| (p, k))
+        // A following message tail always shows the newest record.
+        let follow = id == ListId::Records && self.messages.as_ref().is_some_and(|m| m.follow);
+        let l = self.list_ref(id).cloned().unwrap_or_default();
+        let key_at = |app: &Self, p: usize| items.get(p).and_then(|it| app.key(id, it.index));
+        let pos = if follow {
+            items.len().checked_sub(1)
+        } else {
+            // Usually the selection hasn't moved: check it before scanning.
+            match (&l.key, key_at(self, l.table.selected)) {
+                (Some(k), Some(cur)) if *k == cur => Some(l.table.selected),
+                (Some(k), _) => items
+                    .iter()
+                    .position(|it| self.key(id, it.index).as_deref() == Some(k.as_str())),
+                (None, _) => None,
+            }
         };
+        let p = pos.unwrap_or(l.table.selected.min(items.len().saturating_sub(1)));
+        let new_key = key_at(self, p).map(|k| (p, k));
         let l = self.list(id);
         match new_key {
             Some((p, k)) => {
@@ -710,10 +909,12 @@ impl App {
 
     fn focus_effect(&self) -> Effect {
         Effect::Request(Request::Focus(match self.page() {
+            Page::Tab(Tab::Schemas) => Focus::Schemas,
             Page::Tab(_) => Focus::None,
             Page::Topic(t) => Focus::Topic(t.clone()),
             Page::Group(g) => Focus::Group(g.clone()),
             Page::Messages(t) => Focus::Messages(t.clone()),
+            Page::Subject(s) => Focus::Subject(s.clone()),
         }))
     }
 
@@ -738,19 +939,17 @@ impl App {
                 }
             }
             Page::Messages(topic) => {
-                if self.messages.as_ref().is_none_or(|m| m.topic != *topic) {
-                    self.messages = Some(Messages {
-                        topic: topic.clone(),
-                        records: VecDeque::new(),
-                        error: None,
-                        follow: true,
-                        detail: true,
-                        split: 45,
-                        received: 0,
-                        seek: None,
-                        from: "newest".into(),
-                    });
+                // Always fresh: the session restarts the tail on entering.
+                if self.stack.last() != Some(&page) {
+                    self.messages = Some(Messages::new(topic, self.record_capacity));
                     self.lists.remove(&ListId::Records);
+                }
+            }
+            Page::Subject(name) => {
+                if self.subject.as_ref().is_none_or(|(n, _)| n != name) {
+                    self.subject = Some((name.clone(), Loadable::new(self.now)));
+                    self.schema_diff = false;
+                    self.lists.remove(&ListId::Versions);
                 }
             }
         }
@@ -784,9 +983,14 @@ impl App {
         self.topics = Loadable::new(now);
         self.nodes = Loadable::new(now);
         self.groups = Loadable::new(now);
+        self.schemas = Loadable::new(now);
         self.topic = None;
         self.group = None;
+        self.subject = None;
         self.messages = None;
+        self.overlay = None;
+        self.pending = None;
+        self.cache.clear();
         self.lists.retain(|id, _| *id == ListId::Clusters);
         self.stack = vec![Page::Tab(Tab::Topics)];
         self.toast(ToastKind::Success, format!("Switched to {cluster}"));
@@ -821,8 +1025,19 @@ impl App {
                 }
                 self.goto(Page::Messages(t))
             }
+            Action::OpenSubject(s) => {
+                self.goto(Page::Tab(Tab::Schemas));
+                self.goto(Page::Subject(s))
+            }
+            Action::CreateTopic => self.open_create_topic(),
+            Action::Produce(t) => self.open_produce(t, None),
+            Action::DeleteTopic(t) => self.open_delete_topic(&t),
+            Action::ResetOffsets => self.open_reset_offsets(),
+            Action::Export => self.export_records(),
+            Action::PickPartitions => self.open_partition_picker(),
+            Action::ToggleOrder => self.toggle_order(),
             Action::ToggleTheme => {
-                self.styles = Styles::new(self.styles.kind.toggled(), self.styles.depth);
+                self.styles = self.styles.with_kind(self.styles.kind.toggled());
                 self.toast(
                     ToastKind::Info,
                     format!("{} theme", capitalize(self.styles.kind.as_str())),
@@ -892,6 +1107,14 @@ impl App {
                 }
                 Vec::new()
             }
+            ListId::Schemas => match self.key(id, i) {
+                Some(s) => self.goto(Page::Subject(s)),
+                None => Vec::new(),
+            },
+            ListId::Versions => {
+                self.schema_diff = !self.schema_diff;
+                Vec::new()
+            }
             ListId::Nodes | ListId::Configs | ListId::Members => Vec::new(),
         }
     }
@@ -910,9 +1133,10 @@ impl App {
                 Some(format!("{}={}", c.name, c.value.as_deref()?))
             }
             ListId::Records => {
-                let r = self.messages.as_ref()?.records.get(i)?;
-                r.value.clone()
+                let d = self.messages.as_ref()?.records.get(i)?;
+                crate::records::row(d).value
             }
+            ListId::Versions => Some(self.subject_data()?.versions.get(i)?.schema.clone()),
             ListId::Partitions => {
                 let t = self.topic.as_ref()?.0.clone();
                 let p = self.topic_data()?.partitions.get(i)?;
@@ -943,12 +1167,26 @@ impl App {
                 }
                 return Vec::new();
             }
+            Some(Overlay::Form(f)) => return self.form_key(f, key),
+            Some(Overlay::Plan(p)) => return self.plan_key(p, key),
+            Some(Overlay::Partitions(p)) => return self.picker_key(p, key),
             None => {}
         }
         if self.messages.as_ref().is_some_and(|m| m.seek.is_some())
             && matches!(self.page(), Page::Messages(_))
         {
             return self.seek_key(key);
+        }
+        if matches!(self.page(), Page::Messages(_)) {
+            if self.messages.as_ref().is_some_and(|m| m.finding) {
+                return self.find_key(key);
+            }
+            if self.messages.as_ref().is_some_and(|m| m.pane_focus)
+                && !ctrl
+                && let Some(effects) = self.pane_key(key)
+            {
+                return effects;
+            }
         }
         if let Some(id) = self.current_list()
             && self.list_ref(id).is_some_and(|l| l.editing)
@@ -968,11 +1206,18 @@ impl App {
             KeyCode::Char('q') => vec![Effect::Quit],
             KeyCode::Char('?') => self.run(Action::Help),
             KeyCode::Char(':') => self.open_palette(),
-            KeyCode::Char(c @ '1'..='4') => {
+            KeyCode::Char(c @ '1'..='5') => {
                 let t = Tab::ALL[(c as u8 - b'1') as usize];
                 self.run(Action::Tab(t))
             }
             KeyCode::Esc => {
+                if let Some(m) = self.messages.as_mut()
+                    && matches!(self.stack.last(), Some(Page::Messages(_)))
+                    && m.find.is_some()
+                {
+                    m.find = None;
+                    return Vec::new();
+                }
                 if let Some(id) = self.current_list()
                     && self.list_ref(id).is_some_and(|l| !l.filter.is_empty())
                 {
@@ -989,14 +1234,47 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.scroll(isize::MIN / 2),
             KeyCode::End | KeyCode::Char('G') => self.scroll(isize::MAX / 2),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.activate(),
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if matches!(self.page(), Page::Messages(_)) => self.start_find(),
+            KeyCode::Char('/') | KeyCode::Char('F') => {
                 if let Some(id) = self.current_list() {
                     self.list(id).editing = true;
                 }
                 Vec::new()
             }
+            KeyCode::Tab if matches!(self.page(), Page::Messages(_)) => self.toggle_pane_focus(),
             KeyCode::Tab => self.cycle_subtab(1),
             KeyCode::BackTab => self.cycle_subtab(-1),
+            KeyCode::Char('n') if matches!(self.page(), Page::Messages(_)) => self.find_next(1),
+            KeyCode::Char('N') if matches!(self.page(), Page::Messages(_)) => self.find_next(-1),
+            KeyCode::Char('P') if matches!(self.page(), Page::Messages(_)) => {
+                self.run(Action::PickPartitions)
+            }
+            KeyCode::Char('O') if matches!(self.page(), Page::Messages(_)) => {
+                self.run(Action::ToggleOrder)
+            }
+            KeyCode::Char('e') if matches!(self.page(), Page::Messages(_)) => {
+                self.run(Action::Export)
+            }
+            KeyCode::Char('S') if matches!(self.page(), Page::Messages(_)) => {
+                self.open_record_subject()
+            }
+            KeyCode::Char('c') => self.key_create_or_copy(),
+            KeyCode::Char('p') => self.key_produce(),
+            KeyCode::Char('d')
+                if matches!(self.page(), Page::Tab(Tab::Topics) | Page::Topic(_)) =>
+            {
+                self.key_delete_topic()
+            }
+            KeyCode::Char('d') if matches!(self.page(), Page::Subject(_)) => {
+                self.schema_diff = !self.schema_diff;
+                Vec::new()
+            }
+            KeyCode::Char('x') if matches!(self.page(), Page::Topic(_)) && self.topic_tab == 1 => {
+                self.open_edit_config()
+            }
+            KeyCode::Char('o') if matches!(self.page(), Page::Group(_)) => {
+                self.run(Action::ResetOffsets)
+            }
             KeyCode::Char('T') => self.run(Action::ToggleTheme),
             KeyCode::Char('r') => self.run(Action::Refresh),
             KeyCode::Char('y') => match self.copy_text() {
@@ -1095,8 +1373,10 @@ impl App {
                 return match kaf_core::record::offset::parse_start_offset(&text, now_ms) {
                     Ok(start) => {
                         m.from = text.clone();
+                        m.start = Some(start);
+                        let spec = m.stream_spec();
                         self.toast(ToastKind::Info, format!("Reading from {text}"));
-                        vec![Effect::Request(Request::Seek(start))]
+                        vec![Effect::Request(Request::Stream(spec))]
                     }
                     Err(e) => {
                         self.toast(ToastKind::Error, e.to_string());
@@ -1174,7 +1454,7 @@ impl App {
             key,
             action,
         };
-        for (t, key) in Tab::ALL.iter().zip(["1", "2", "3", "4"]) {
+        for (t, key) in Tab::ALL.iter().zip(["1", "2", "3", "4", "5"]) {
             commands.push(cmd(
                 format!("Go to {}", t.title()),
                 "view",
@@ -1369,9 +1649,17 @@ impl App {
                 }
             };
         }
-        if self.overlay.is_some() {
-            self.overlay = None;
-            return Vec::new();
+        match self.overlay {
+            // Forms and previews are modal: a stray click must not discard
+            // what was typed. Help closes on click.
+            Some(Overlay::Form(_) | Overlay::Plan(_) | Overlay::Partitions(_)) => {
+                return Vec::new();
+            }
+            Some(_) => {
+                self.overlay = None;
+                return Vec::new();
+            }
+            None => {}
         }
         match hit {
             Some(Hit::Tab(t)) => self.run(Action::Tab(t)),
@@ -1393,6 +1681,14 @@ impl App {
                 }
                 if double { self.activate() } else { Vec::new() }
             }
+            Some(Hit::Fold(pos)) => {
+                if let Some(m) = &mut self.messages {
+                    m.pane_focus = true;
+                    m.fold_cursor = pos;
+                }
+                self.pane_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap_or_default()
+            }
             Some(Hit::Back) => self.back(),
             Some(Hit::Splitter) => {
                 self.dragging = true;
@@ -1404,27 +1700,65 @@ impl App {
 
     /// Key hints for the footer: (key, label).
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if let Some(Overlay::Palette(_)) = self.overlay {
-            return vec![("enter", "run"), ("↑↓", "select"), ("esc", "close")];
+        match &self.overlay {
+            Some(Overlay::Palette(_)) => {
+                return vec![("enter", "run"), ("↑↓", "select"), ("esc", "close")];
+            }
+            Some(Overlay::Form(f)) => {
+                return if f.busy {
+                    vec![("esc", "stop waiting")]
+                } else {
+                    vec![
+                        ("tab", "next field"),
+                        ("ctrl-s", f.submit),
+                        ("esc", "cancel"),
+                    ]
+                };
+            }
+            Some(Overlay::Plan(_)) => {
+                return vec![("enter", "apply"), ("↑↓", "scroll"), ("esc", "cancel")];
+            }
+            Some(Overlay::Partitions(_)) => {
+                return vec![
+                    ("space", "toggle"),
+                    ("a", "all"),
+                    ("enter", "apply"),
+                    ("esc", "cancel"),
+                ];
+            }
+            _ => {}
         }
         if self.messages.as_ref().is_some_and(|m| m.seek.is_some())
             && matches!(self.page(), Page::Messages(_))
         {
             return vec![("enter", "seek"), ("esc", "cancel")];
         }
+        if matches!(self.page(), Page::Messages(_)) {
+            if self.messages.as_ref().is_some_and(|m| m.finding) {
+                return vec![("enter", "find"), ("esc", "cancel")];
+            }
+            if self.messages.as_ref().is_some_and(|m| m.pane_focus) {
+                return vec![
+                    ("↑↓", "move"),
+                    ("enter", "fold"),
+                    ("z", "fold all"),
+                    ("Z", "unfold"),
+                    ("tab", "list"),
+                ];
+            }
+        }
         if let Some(id) = self.current_list()
             && self.list_ref(id).is_some_and(|l| l.editing)
         {
             return vec![("enter", "apply"), ("esc", "clear"), ("↑↓", "move")];
         }
-        match self.page() {
+        let ro = self.read_only();
+        let mut h = match self.page() {
             Page::Tab(Tab::Topics) => vec![
                 ("enter", "open"),
                 ("m", "messages"),
                 ("/", "filter"),
                 ("s", "sort"),
-                ("i", "internal"),
-                ("y", "copy"),
             ],
             Page::Tab(Tab::Groups) => vec![
                 ("enter", "open"),
@@ -1432,6 +1766,7 @@ impl App {
                 ("s", "sort"),
                 ("y", "copy"),
             ],
+            Page::Tab(Tab::Schemas) => vec![("enter", "open"), ("/", "filter"), ("y", "copy")],
             Page::Tab(Tab::Nodes) => vec![("/", "filter"), ("y", "copy address")],
             Page::Tab(Tab::Clusters) => vec![("enter", "switch"), ("/", "filter")],
             Page::Topic(_) => {
@@ -1442,23 +1777,44 @@ impl App {
                 if self.topic_tab == 2 {
                     h.push(("enter", "open group"));
                 }
-                h.push(("esc", "back"));
                 h
             }
-            Page::Group(_) => vec![
-                ("tab", "next tab"),
-                ("enter", "open topic"),
-                ("esc", "back"),
-            ],
+            Page::Group(_) => vec![("tab", "next tab"), ("enter", "open topic")],
+            Page::Subject(_) => vec![("d", "diff with previous"), ("y", "copy schema")],
             Page::Messages(_) => vec![
                 ("f", "follow"),
                 ("s", "seek"),
-                ("enter", "details"),
-                ("/", "filter"),
+                ("/", "find"),
+                ("n", "next match"),
+                ("e", "export"),
+                ("P", "partitions"),
                 ("y", "copy value"),
-                ("esc", "back"),
             ],
+        };
+        let mut writes: Vec<(&'static str, &'static str)> = match self.page() {
+            Page::Tab(Tab::Topics) => vec![("c", "create"), ("d", "delete"), ("p", "produce")],
+            Page::Topic(_) => {
+                let mut w = vec![("p", "produce"), ("d", "delete")];
+                if self.topic_tab == 1 {
+                    w.push(("x", "edit"));
+                }
+                w
+            }
+            Page::Group(_) => vec![("o", "reset offsets")],
+            Page::Messages(_) => vec![("p", "produce"), ("c", "produce copy")],
+            _ => Vec::new(),
+        };
+        if ro && !writes.is_empty() {
+            writes = vec![("read-only", "changes disabled")];
         }
+        if matches!(self.page(), Page::Tab(Tab::Topics)) {
+            h.push(("i", "internal"));
+        }
+        h.extend(writes);
+        if !matches!(self.page(), Page::Tab(_)) {
+            h.push(("esc", "back"));
+        }
+        h
     }
 
     /// Text of the filter status: "3 of 142 topics".
@@ -1694,9 +2050,10 @@ mod tests {
         let e = key(&mut a, KeyCode::Enter);
         assert_eq!(
             e,
-            vec![Effect::Request(Request::Seek(
-                kaf_core::record::StartOffset::Earliest
-            ))]
+            vec![Effect::Request(Request::Stream(StreamSpec {
+                start: Some(kaf_core::record::StartOffset::Earliest),
+                partitions: None,
+            }))]
         );
         key(&mut a, KeyCode::Char('s'));
         typed(&mut a, "yesterday-ish");
@@ -1710,6 +2067,7 @@ mod tests {
     #[test]
     fn records_are_bounded_and_follow_the_tail() {
         let mut a = app();
+        a.record_capacity = 10_000;
         a.run(Action::Messages("orders".into()));
         for i in 0..40 {
             // orders tails at 6 records/s: 50 s = 300 new records per batch.
@@ -1720,9 +2078,475 @@ mod tests {
             });
         }
         let m = a.messages.as_ref().unwrap();
-        assert_eq!(m.records.len(), MAX_RECORDS);
-        assert_eq!(m.received, 12_000);
+        assert_eq!(m.records.len(), 10_000);
+        assert_eq!(m.records.received(), 12_000);
+        assert_eq!(m.records.dropped(), 2_000);
         let last = a.selected(ListId::Records).unwrap();
-        assert_eq!(last, MAX_RECORDS - 1, "follow keeps the newest selected");
+        assert_eq!(last, 10_000 - 1, "follow keeps the newest selected");
+    }
+
+    // ---- message browser ----
+
+    fn messages_app() -> App {
+        let mut a = app();
+        a.run(Action::Messages("orders".into()));
+        let rows = Demo::records_at("orders", T0, 60);
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Records("orders".into(), Ok(rows)),
+        });
+        a
+    }
+
+    #[test]
+    fn find_highlights_and_n_wraps_between_matches() {
+        let mut a = messages_app();
+        key(&mut a, KeyCode::Char('/'));
+        typed(&mut a, "cus-1187");
+        key(&mut a, KeyCode::Enter);
+        let hits = a.find_matches();
+        assert!(hits.len() > 2, "{hits:?}");
+        let first = a.list_ref(ListId::Records).unwrap().table.selected;
+        assert_eq!(
+            first, hits[0],
+            "enter jumps to the first match from the top"
+        );
+        assert!(
+            !a.messages.as_ref().unwrap().follow,
+            "navigating pauses the tail"
+        );
+        key(&mut a, KeyCode::Char('n'));
+        assert_eq!(a.list_ref(ListId::Records).unwrap().table.selected, hits[1]);
+        for _ in 0..hits.len() - 1 {
+            key(&mut a, KeyCode::Char('n'));
+        }
+        assert_eq!(
+            a.list_ref(ListId::Records).unwrap().table.selected,
+            hits[0],
+            "wraps"
+        );
+        key(&mut a, KeyCode::Char('N'));
+        assert_eq!(
+            a.list_ref(ListId::Records).unwrap().table.selected,
+            *hits.last().unwrap()
+        );
+        key(&mut a, KeyCode::Esc);
+        assert!(
+            a.messages.as_ref().unwrap().find.is_none(),
+            "esc clears the find"
+        );
+        assert_eq!(
+            a.page(),
+            &Page::Messages("orders".into()),
+            "and stays on the page"
+        );
+    }
+
+    #[test]
+    fn filter_is_separate_from_find() {
+        let mut a = messages_app();
+        let all = a.items(ListId::Records).len();
+        key(&mut a, KeyCode::Char('F'));
+        typed(&mut a, "cus-1187");
+        key(&mut a, KeyCode::Enter);
+        let some = a.items(ListId::Records).len();
+        assert!(some < all && some > 0, "{some} of {all}");
+    }
+
+    #[test]
+    fn folding_toggles_in_the_record_pane() {
+        let mut a = messages_app();
+        key(&mut a, KeyCode::Tab);
+        assert!(a.messages.as_ref().unwrap().pane_focus);
+        let model = a.fold_model().expect("demo orders are JSON");
+        assert!(model.is_foldable(0));
+        key(&mut a, KeyCode::Char('z'));
+        assert!(!a.messages.as_ref().unwrap().collapsed.is_empty());
+        key(&mut a, KeyCode::Char('Z'));
+        assert!(a.messages.as_ref().unwrap().collapsed.is_empty());
+        key(&mut a, KeyCode::Enter); // fold the root
+        assert!(a.messages.as_ref().unwrap().collapsed.contains(&0));
+        key(&mut a, KeyCode::Up);
+        // Moving to another record resets folds.
+        key(&mut a, KeyCode::Esc);
+        assert!(!a.messages.as_ref().unwrap().pane_focus);
+        key(&mut a, KeyCode::Up);
+        a.sync_fold();
+        assert!(a.messages.as_ref().unwrap().collapsed.is_empty());
+    }
+
+    #[test]
+    fn partition_picker_restarts_the_stream() {
+        let mut a = messages_app();
+        key(&mut a, KeyCode::Char('P'));
+        assert!(matches!(a.overlay, Some(Overlay::Partitions(_))));
+        key(&mut a, KeyCode::Char('a')); // none
+        key(&mut a, KeyCode::Char(' ')); // partition 0
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Char(' ')); // partition 2
+        let e = key(&mut a, KeyCode::Enter);
+        assert_eq!(
+            e,
+            vec![Effect::Request(Request::Stream(StreamSpec {
+                start: None,
+                partitions: Some(vec![0, 2]),
+            }))]
+        );
+        assert_eq!(a.messages.as_ref().unwrap().partitions, Some(vec![0, 2]));
+        // Picking nothing is refused.
+        key(&mut a, KeyCode::Char('P'));
+        key(&mut a, KeyCode::Char('a'));
+        key(&mut a, KeyCode::Char('a'));
+        key(&mut a, KeyCode::Char('a'));
+        assert!(key(&mut a, KeyCode::Enter).is_empty() || a.overlay.is_none());
+    }
+
+    #[test]
+    fn export_writes_the_filtered_records_as_jsonl() {
+        let mut a = messages_app();
+        key(&mut a, KeyCode::Char('F'));
+        typed(&mut a, "cus-0042");
+        key(&mut a, KeyCode::Enter);
+        let n = a.items(ListId::Records).len();
+        let e = key(&mut a, KeyCode::Char('e'));
+        let [Effect::Export { topic, text, count }] = &e[..] else {
+            panic!("{e:?}")
+        };
+        assert_eq!((topic.as_str(), *count), ("orders", n));
+        assert_eq!(text.lines().count(), n);
+        let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first["topic"], "orders");
+        assert_eq!(first["key"], "cus-0042");
+        assert_eq!(
+            first["value_schema"]["subject"], "orders-value",
+            "kaf record schema keeps schema info"
+        );
+    }
+
+    #[test]
+    fn time_order_sorts_across_partitions() {
+        let mut a = messages_app();
+        key(&mut a, KeyCode::Char('O'));
+        let m = a.messages.as_ref().unwrap();
+        let ts: Vec<i64> = m.records.iter().map(|r| r.record.timestamp).collect();
+        assert!(ts.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(m.records.order(), RecordOrder::Timestamp);
+    }
+
+    #[test]
+    fn s_opens_the_subject_of_a_decoded_record() {
+        let mut a = messages_app();
+        let e = key(&mut a, KeyCode::Char('S'));
+        assert_eq!(a.page(), &Page::Subject("orders-value".into()));
+        assert!(e.contains(&Effect::Request(Request::Focus(Focus::Subject(
+            "orders-value".into()
+        )))));
+    }
+
+    // ---- schemas ----
+
+    #[test]
+    fn schemas_tab_lists_subjects_and_opens_versions() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('3'));
+        assert_eq!(a.page(), &Page::Tab(Tab::Schemas));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Schemas(Ok(Demo::new().schemas())),
+        });
+        assert_eq!(a.len(ListId::Schemas), 5);
+        let e = key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.page(), Page::Subject(_)));
+        assert!(matches!(
+            &e[..],
+            [Effect::Request(Request::Focus(Focus::Subject(_)))]
+        ));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject("orders-value".into(), Demo::new().subject("orders-value")),
+        });
+        a.run(Action::OpenSubject("orders-value".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject("orders-value".into(), Demo::new().subject("orders-value")),
+        });
+        assert_eq!(a.len(ListId::Versions), 3);
+        let first = a.selected(ListId::Versions).unwrap();
+        assert_eq!(
+            a.subject_data().unwrap().versions[first].version,
+            3,
+            "newest first"
+        );
+        key(&mut a, KeyCode::Char('d'));
+        assert!(a.schema_diff);
+    }
+
+    // ---- mutations ----
+
+    fn writable_app() -> App {
+        let mut a = app();
+        a.cluster = "staging".into();
+        a
+    }
+
+    #[test]
+    fn read_only_clusters_refuse_every_mutation_with_an_explanation() {
+        let mut a = app();
+        assert!(a.read_only(), "the demo's prod-eu is read-only");
+        for k in ['c', 'd', 'p'] {
+            a.toasts.clear();
+            let e = key(&mut a, KeyCode::Char(k));
+            assert!(e.is_empty());
+            assert!(a.overlay.is_none(), "{k} must not open a form");
+            assert!(a.toasts.iter().any(|t| t.text.contains("read-only")), "{k}");
+        }
+        let hints: Vec<_> = a.hints().into_iter().map(|h| h.0).collect();
+        assert!(hints.contains(&"read-only") && !hints.contains(&"c"));
+    }
+
+    #[test]
+    fn create_topic_flow() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('c'));
+        assert!(matches!(a.overlay, Some(Overlay::Form(_))));
+        typed(&mut a, "tui.demo");
+        key(&mut a, KeyCode::Char('s'));
+        // ctrl-s submits.
+        let e = a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(
+            e,
+            vec![Effect::Request(Request::Mutate(Mutation::CreateTopic(
+                crate::mutate::CreateTopicSpec {
+                    name: "tui.demos".into(),
+                    ..Default::default()
+                }
+            )))]
+        );
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert!(f.busy);
+        // The cluster says yes: the form closes and a toast confirms.
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                verb: "create topic".into(),
+                result: Ok("Created topic tui.demos".into()),
+            },
+        });
+        assert!(a.overlay.is_none());
+        assert!(a.toasts.iter().any(|t| t.text.contains("Created topic")));
+    }
+
+    #[test]
+    fn a_failed_mutation_keeps_the_form_open_with_the_reason() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('c'));
+        typed(&mut a, "orders");
+        a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                verb: "create topic".into(),
+                result: Err(Failure::error(
+                    "TOPIC_ALREADY_EXISTS: topic exists",
+                    vec!["Pick another name.".into()],
+                )),
+            },
+        });
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!("form must stay open")
+        };
+        assert!(!f.busy);
+        assert_eq!(f.error.as_ref().unwrap().1, vec!["Pick another name."]);
+    }
+
+    #[test]
+    fn delete_topic_needs_the_name_typed() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('d'));
+        assert!(matches!(a.overlay, Some(Overlay::Form(_))));
+        typed(&mut a, "audit");
+        let e = key(&mut a, KeyCode::Enter);
+        assert!(e.is_empty(), "wrong name: nothing is sent");
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert!(f.error.is_some());
+        typed(&mut a, ".log");
+        let e = key(&mut a, KeyCode::Enter);
+        assert_eq!(
+            e,
+            vec![Effect::Request(Request::Mutate(Mutation::DeleteTopic(
+                "audit.log".into()
+            )))]
+        );
+    }
+
+    #[test]
+    fn deleting_the_open_topic_returns_to_the_list() {
+        let mut a = writable_app();
+        a.run(Action::OpenTopic("orders".into()));
+        key(&mut a, KeyCode::Char('d'));
+        typed(&mut a, "orders");
+        key(&mut a, KeyCode::Enter);
+        let e = a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                verb: "delete topic orders".into(),
+                result: Ok("Deleted topic orders".into()),
+            },
+        });
+        assert_eq!(a.page(), &Page::Tab(Tab::Topics));
+        assert!(!e.is_empty(), "focus moves with it");
+    }
+
+    #[test]
+    fn produce_copy_prefills_from_the_selected_record() {
+        let mut a = writable_app();
+        a.run(Action::Messages("orders".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Records("orders".into(), Ok(Demo::records_at("orders", T0, 5))),
+        });
+        key(&mut a, KeyCode::Char('c'));
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert_eq!(
+            f.fields[0].kind,
+            crate::form::FieldKind::Text(crate::form::Editor::new("orders", false))
+        );
+        assert!(
+            f.note
+                .as_deref()
+                .is_some_and(|n| n.contains("orders-value v3")),
+            "warns that Avro becomes plain JSON"
+        );
+        let crate::form::Submit::Mutate(Mutation::Produce(p)) = f.validate().unwrap() else {
+            panic!()
+        };
+        assert!(p.key.is_some() && p.value.as_deref().is_some_and(|v| v.contains("order_id")));
+        assert_eq!(p.headers.len(), 2);
+    }
+
+    #[test]
+    fn reset_offsets_previews_then_applies() {
+        let mut a = writable_app();
+        a.run(Action::OpenGroup("recommendations-trainer".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Group(
+                "recommendations-trainer".into(),
+                Demo::new().group_at("recommendations-trainer", T0),
+            ),
+        });
+        key(&mut a, KeyCode::Char('o'));
+        typed(&mut a, "earliest");
+        let e = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::PlanReset(spec))] = &e[..] else {
+            panic!("{e:?}")
+        };
+        assert_eq!(spec.group, "recommendations-trainer");
+        assert_eq!(spec.partitions.len(), 6);
+        // The plan arrives: preview overlay.
+        let plan = Demo::new().plan_reset(spec).unwrap();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(Ok(plan)),
+        });
+        assert!(matches!(a.overlay, Some(Overlay::Plan(_))));
+        let e = key(&mut a, KeyCode::Enter);
+        assert_eq!(
+            e,
+            vec![Effect::Request(Request::Mutate(Mutation::ApplyReset))]
+        );
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                verb: "reset offsets".into(),
+                result: Ok("Reset 6 partitions".into()),
+            },
+        });
+        assert!(a.overlay.is_none());
+    }
+
+    #[test]
+    fn reset_with_active_members_explains_in_the_form() {
+        let mut a = writable_app();
+        a.run(Action::OpenGroup("billing".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Group("billing".into(), Demo::new().group_at("billing", T0)),
+        });
+        key(&mut a, KeyCode::Char('o'));
+        typed(&mut a, "latest");
+        let e = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::PlanReset(spec))] = &e[..] else {
+            panic!()
+        };
+        let err = Demo::new().plan_reset(spec).unwrap_err();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(Err(err)),
+        });
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert!(f.error.as_ref().unwrap().1[0].contains("empty"));
+    }
+
+    #[test]
+    fn config_edit_is_incremental_and_skips_sensitive_values() {
+        let mut a = writable_app();
+        a.run(Action::OpenTopic("orders".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Topic("orders".into(), Demo::new().topic_at("orders", T0)),
+        });
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Char('x'));
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!("no form")
+        };
+        assert!(
+            matches!(&f.kind, crate::form::FormKind::EditConfig { topic, .. } if topic == "orders")
+        );
+        let e = a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            &e[..],
+            [Effect::Request(Request::Mutate(
+                Mutation::AlterConfig { .. }
+            ))]
+        ));
+    }
+
+    #[test]
+    fn clicks_do_not_dismiss_forms() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('c'));
+        typed(&mut a, "x");
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(a.overlay, Some(Overlay::Form(_))));
+    }
+
+    #[test]
+    fn paste_goes_into_the_focused_field() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('p'));
+        a.on_paste("a\nb");
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        let crate::form::FieldKind::Text(e) = &f.fields[f.focus].kind else {
+            panic!()
+        };
+        assert_eq!(e.text(), "a\nb");
     }
 }

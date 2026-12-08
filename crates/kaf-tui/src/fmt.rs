@@ -87,11 +87,13 @@ pub fn latency(d: Duration) -> String {
     }
 }
 
-const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+/// Seven levels: the tallest is `▇`, not `█`, so a full-height value leaves a
+/// gap to the row below instead of merging with it (checked in foot).
+const SPARK: [char; 7] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇'];
 
 /// The last `width` values as block characters, scaled to the window's
 /// range so the trend is visible (btop-style): zero is always `▁`, the
-/// window's minimum `▂`, its maximum `█`, a steady non-zero series `▄`.
+/// window's minimum `▂`, its maximum `▇`, a steady non-zero series `▄`.
 /// Left-padded with spaces when there are fewer values than `width`.
 pub fn sparkline(values: &[f64], width: usize) -> String {
     let tail = &values[values.len().saturating_sub(width)..];
@@ -105,7 +107,7 @@ pub fn sparkline(values: &[f64], width: usize) -> String {
         } else if hi - lo <= hi * 1e-9 {
             3
         } else {
-            1 + ((v - lo) / (hi - lo) * 6.0).round().clamp(0.0, 6.0) as usize
+            1 + ((v - lo) / (hi - lo) * 5.0).round().clamp(0.0, 5.0) as usize
         };
         out.push(SPARK[level]);
     }
@@ -238,15 +240,15 @@ mod tests {
 
     #[test]
     fn sparklines() {
-        assert_eq!(sparkline(&[0.0, 1.0, 2.0, 4.0, 8.0], 5), "▁▂▃▅█");
+        assert_eq!(sparkline(&[0.0, 1.0, 2.0, 4.0, 8.0], 5), "▁▂▃▄▇");
         assert_eq!(sparkline(&[1.0, 1.0], 4), "  ▄▄", "steady");
         assert_eq!(sparkline(&[0.0, 0.0], 2), "▁▁");
         assert_eq!(
             sparkline(&[5.0, 1.0, 2.0], 2),
-            "▂█",
+            "▂▇",
             "only the window is scaled"
         );
-        assert_eq!(sparkline(&[100.0, 110.0, 90.0], 3), "▅█▂");
+        assert_eq!(sparkline(&[100.0, 110.0, 90.0], 3), "▅▇▂");
         assert_eq!(sparkline(&[f64::NAN, 1.0], 2), "▁▄");
     }
 

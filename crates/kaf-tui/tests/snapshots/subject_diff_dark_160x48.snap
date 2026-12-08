@@ -1,0 +1,101 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                                                                                   │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 3 ─┤
+│ Schemas › orders-value                                                                                                                       avro · BACKWARD │
+│                                                                                                                                                              │
+│      V  ID  TYPE  REFS             ╭ Diff  d schema ───────────────────────────────────────────────────────────────────────────────────────────────────────╮ │
+│ ▌ v3 ●  56  avro                   │ v2 → v3  +15 −1                                                                                                       │ │
+│     v2  49  avro                   │                                                                                                                       │ │
+│     v1  42  avro                   │   ⋯ 16 unchanged lines                                                                                                │ │
+│                                    │       },                                                                                                              │ │
+│                                    │       {                                                                                                               │ │
+│                                    │         "name": "currency",                                                                                           │ │
+│                                    │ -       "type": "string"                                                                                              │ │
+│                                    │ +       "type": "string",                                                                                             │ │
+│                                    │ +       "default": "EUR"                                                                                              │ │
+│                                    │       },                                                                                                              │ │
+│                                    │       {                                                                                                               │ │
+│                                    │         "name": "items",                                                                                              │ │
+│                                    │   ⋯ 14 unchanged lines                                                                                                │ │
+│                                    │             ]                                                                                                         │ │
+│                                    │           }                                                                                                           │ │
+│                                    │         }                                                                                                             │ │
+│                                    │ +     },                                                                                                              │ │
+│                                    │ +     {                                                                                                               │ │
+│                                    │ +       "name": "express",                                                                                            │ │
+│                                    │ +       "type": "boolean",                                                                                            │ │
+│                                    │ +       "default": false                                                                                              │ │
+│                                    │ +     },                                                                                                              │ │
+│                                    │ +     {                                                                                                               │ │
+│                                    │ +       "name": "coupon",                                                                                             │ │
+│                                    │ +       "type": [                                                                                                     │ │
+│                                    │ +         "null",                                                                                                     │ │
+│                                    │ +         "string"                                                                                                    │ │
+│                                    │ +       ],                                                                                                            │ │
+│                                    │ +       "default": null                                                                                               │ │
+│                                    │       }                                                                                                               │ │
+│                                    │     ]                                                                                                                 │ │
+│                                    │   }                                                                                                                   │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    │                                                                                                                       │ │
+│                                    ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯ │
+╰─ d diff with previous · y copy schema · esc back ─────────────────────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-31 #8b94a5 Reset; 32-40 #e8c06f Reset; 41-43 #343a46 Reset; 44-52 #8b94a5 Reset; 53-55 #343a46 Reset; 56-66 #e8c06f Reset REVERSED; 67-143 #343a46 Reset; 144-149 #dce1ea Reset; 150-158 #8b94a5 Reset; 159-159 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-34 #7c9cff Reset UNDERLINED; 35-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-45 #5a6270 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 2: 0-150 #343a46 Reset; 151-156 #8b94a5 Reset; 157-159 #343a46 Reset;
+ 3: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-8 #8b94a5 Reset; 9-11 #5a6270 Reset; 12-23 #dce1ea Reset BOLD; 24-142 #dce1ea Reset; 143-146 #67b7f7 Reset; 147-149 #5a6270 Reset; 150-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 4: 0-0 #343a46 Reset; 1-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 5: 0-0 #343a46 Reset; 1-6 #dce1ea Reset; 7-7 #8b94a5 Reset BOLD; 8-9 #dce1ea Reset; 10-11 #8b94a5 Reset BOLD; 12-13 #dce1ea Reset; 14-17 #8b94a5 Reset BOLD; 18-19 #dce1ea Reset; 20-23 #8b94a5 Reset BOLD; 24-36 #dce1ea Reset; 37-38 #343a46 Reset; 39-42 #dce1ea Reset BOLD; 43-52 #5a6270 Reset; 53-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 6: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #7c9cff #232c45; 3-3 #dce1ea #232c45; 4-7 #dce1ea #232c45 BOLD; 8-9 #dce1ea #232c45; 10-11 #8b94a5 #232c45; 12-13 #dce1ea #232c45; 14-17 #67b7f7 #232c45; 18-35 #dce1ea #232c45; 36-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-47 #dce1ea Reset BOLD; 48-50 #7ed491 Reset; 51-51 #dce1ea Reset; 52-53 #f2727f Reset; 54-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 7: 0-0 #343a46 Reset; 1-9 #dce1ea Reset; 10-11 #8b94a5 Reset; 12-13 #dce1ea Reset; 14-17 #67b7f7 Reset; 18-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 8: 0-0 #343a46 Reset; 1-9 #dce1ea Reset; 10-11 #8b94a5 Reset; 12-13 #dce1ea Reset; 14-17 #67b7f7 Reset; 18-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-60 #5a6270 Reset; 61-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 9: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-46 #8b94a5 Reset; 47-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+10: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-45 #8b94a5 Reset; 46-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+11: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-65 #8b94a5 Reset; 66-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+12: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-62 #f2727f Reset; 63-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+13: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-63 #7ed491 Reset; 64-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+14: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-62 #7ed491 Reset; 63-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+15: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-46 #8b94a5 Reset; 47-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+16: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-45 #8b94a5 Reset; 46-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+17: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-62 #8b94a5 Reset; 63-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+18: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-60 #5a6270 Reset; 61-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+19: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-51 #8b94a5 Reset; 52-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+20: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-49 #8b94a5 Reset; 50-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+21: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-47 #8b94a5 Reset; 48-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+22: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-46 #7ed491 Reset; 47-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+23: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-45 #7ed491 Reset; 46-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+24: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-64 #7ed491 Reset; 65-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+25: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-64 #7ed491 Reset; 65-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+26: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-62 #7ed491 Reset; 63-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+27: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-46 #7ed491 Reset; 47-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+28: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-45 #7ed491 Reset; 46-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+29: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-63 #7ed491 Reset; 64-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+30: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-55 #7ed491 Reset; 56-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+31: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-55 #7ed491 Reset; 56-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+32: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-56 #7ed491 Reset; 57-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+33: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-48 #7ed491 Reset; 49-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+34: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-61 #7ed491 Reset; 62-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+35: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-45 #8b94a5 Reset; 46-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+36: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+37: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-38 #dce1ea Reset; 39-41 #8b94a5 Reset; 42-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+38: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+39: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+40: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+41: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+42: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+43: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+44: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+45: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-37 #343a46 Reset; 38-156 #dce1ea Reset; 157-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+46: 0-0 #343a46 Reset; 1-36 #dce1ea Reset; 37-157 #343a46 Reset; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
+47: 0-2 #343a46 Reset; 3-3 #dce1ea Reset BOLD; 4-22 #8b94a5 Reset; 23-25 #5a6270 Reset; 26-26 #dce1ea Reset BOLD; 27-38 #8b94a5 Reset; 39-41 #5a6270 Reset; 42-44 #dce1ea Reset BOLD; 45-49 #8b94a5 Reset; 50-142 #343a46 Reset; 143-143 #dce1ea Reset BOLD; 144-148 #8b94a5 Reset; 149-151 #5a6270 Reset; 152-152 #dce1ea Reset BOLD; 153-158 #8b94a5 Reset; 159-159 #343a46 Reset;

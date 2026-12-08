@@ -10,7 +10,7 @@ use kaf_core::config::Config;
 use kaf_core::profile::{Overrides, Profile};
 use kaf_core::record::StartOffset;
 use kaf_tui::model::ConnState;
-use kaf_tui::source::{Envelope, Focus, Request, Session, Target, Update};
+use kaf_tui::source::{Envelope, Focus, Request, Session, StreamSpec, Target, Update};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 fn brokers() -> Option<String> {
@@ -181,10 +181,13 @@ async fn session_streams_real_cluster_data() {
     assert!(
         records
             .iter()
-            .all(|r| r.key.as_deref().is_some_and(|k| k.starts_with('k')))
+            .all(|r| r.record.key.as_deref().is_some_and(|k| k.starts_with(b"k")))
     );
 
-    session.send(Request::Seek(StartOffset::Offset(3)));
+    session.send(Request::Stream(StreamSpec {
+        start: Some(StartOffset::Offset(3)),
+        partitions: None,
+    }));
     wait_for(&mut rx, "reset", |u| match u {
         Update::RecordsReset(n) if n == topic => Some(()),
         _ => None,
@@ -199,11 +202,366 @@ async fn session_streams_real_cluster_data() {
         .await;
     }
     assert!(
-        after.iter().all(|r| r.offset >= 3),
+        after.iter().all(|r| r.record.offset >= 3),
         "seek moved every partition"
     );
 
     drop(session);
     let _ = client.delete_group(&group).await;
     let _ = client.delete_topics(&[topic]).await;
+}
+
+async fn mutated(
+    rx: &mut UnboundedReceiver<Envelope>,
+    what: &str,
+) -> Result<String, kaf_tui::model::Failure> {
+    wait_for(rx, what, |u| match u {
+        Update::Mutated { result, .. } => Some(result),
+        _ => None,
+    })
+    .await
+}
+
+/// Every mutation of the TUI against a real broker: create, produce, edit a
+/// config (incrementally), preview and apply an offset reset, delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mutations_against_a_real_broker() {
+    use kaf_tui::mutate::{ConfigEdit, CreateTopicSpec, Mutation, ProduceSpec, ResetSpec};
+
+    let Some(b) = brokers() else { return };
+    let profile = Profile::select(
+        &Config::default(),
+        &Overrides {
+            brokers: Some(vec![b]),
+            ..Overrides::default()
+        },
+    )
+    .expect("profile");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let topic = format!("tui-mut-{nanos}");
+    let group = format!("tui-mut-group-{nanos}");
+    let client = Client::connect(&profile.connect_spec().expect("spec"))
+        .await
+        .expect("connect");
+
+    let (tx, mut rx) = unbounded_channel();
+    let session = Session::spawn(
+        &tokio::runtime::Handle::current(),
+        Target::Live(Box::new(profile)),
+        7,
+        tx,
+    );
+    wait_for(&mut rx, "connection", |u| {
+        matches!(u, Update::Conn(ConnState::Connected { .. })).then_some(())
+    })
+    .await;
+
+    // Create with explicit partitions and a config.
+    session.send(Request::Mutate(Mutation::CreateTopic(CreateTopicSpec {
+        name: topic.clone(),
+        partitions: Some(2),
+        replication_factor: None,
+        configs: vec![("retention.ms".into(), "3600000".into())],
+    })));
+    let msg = mutated(&mut rx, "create").await.expect("create topic");
+    assert_eq!(msg, format!("Created topic {topic}"));
+    // A second create fails with the broker's reason, not a panic.
+    session.send(Request::Mutate(Mutation::CreateTopic(CreateTopicSpec {
+        name: topic.clone(),
+        ..Default::default()
+    })));
+    let err = mutated(&mut rx, "duplicate create")
+        .await
+        .expect_err("already exists");
+    assert!(
+        err.message.contains("TOPIC_ALREADY_EXISTS"),
+        "{}",
+        err.message
+    );
+
+    // Produce keyed records to partition 0, then a tombstone.
+    for i in 0..6 {
+        session.send(Request::Mutate(Mutation::Produce(ProduceSpec {
+            topic: topic.clone(),
+            key: Some(format!("k{i}")),
+            value: Some(format!(r#"{{"n":{i}}}"#)),
+            headers: vec![("h".into(), Some("v".into())), ("null".into(), None)],
+            partition: Some(0),
+        })));
+        let m = mutated(&mut rx, "produce").await.expect("produce");
+        assert!(m.starts_with(&format!("Produced to {topic} [0] @ ")), "{m}");
+    }
+    session.send(Request::Mutate(Mutation::Produce(ProduceSpec {
+        topic: topic.clone(),
+        key: Some("gone".into()),
+        value: None,
+        headers: vec![],
+        partition: Some(1),
+    })));
+    mutated(&mut rx, "tombstone").await.expect("tombstone");
+    let marks = client
+        .watermarks(&topic, &[0, 1])
+        .await
+        .expect("watermarks");
+    assert_eq!(marks[&0].as_ref().expect("p0").high, 6);
+    assert_eq!(marks[&1].as_ref().expect("p1").high, 1);
+
+    // The records are readable with their null value, headers and key.
+    let mut stream = client
+        .consume(&kaf_core::client::records::ConsumeOptions {
+            topic: topic.clone(),
+            partitions: Some(vec![1]),
+            start: StartOffset::Earliest,
+            follow: false,
+            read_committed: false,
+        })
+        .await
+        .expect("consume");
+    let batch = stream.next_batch().await.expect("batch").expect("some");
+    assert_eq!(
+        batch[0].value, None,
+        "a null value is a tombstone, not empty"
+    );
+    assert_eq!(batch[0].key.as_deref(), Some(&b"gone"[..]));
+
+    // Incremental config edit: set one key, others untouched; then reset it.
+    session.send(Request::Mutate(Mutation::AlterConfig {
+        topic: topic.clone(),
+        edit: ConfigEdit::Set {
+            name: "max.message.bytes".into(),
+            value: "2000000".into(),
+        },
+    }));
+    mutated(&mut rx, "set config").await.expect("set config");
+    let cfg = client.topic_configs(&topic).await.expect("configs");
+    let get = |n: &str| {
+        cfg.iter()
+            .find(|c| c.name == n)
+            .and_then(|c| c.value.clone())
+    };
+    assert_eq!(get("max.message.bytes").as_deref(), Some("2000000"));
+    assert_eq!(
+        get("retention.ms").as_deref(),
+        Some("3600000"),
+        "audit T1: other overrides survive"
+    );
+    session.send(Request::Mutate(Mutation::AlterConfig {
+        topic: topic.clone(),
+        edit: ConfigEdit::Reset {
+            name: "max.message.bytes".into(),
+        },
+    }));
+    mutated(&mut rx, "reset config")
+        .await
+        .expect("reset config");
+    let cfg = client.topic_configs(&topic).await.expect("configs");
+    assert!(
+        cfg.iter()
+            .find(|c| c.name == "max.message.bytes")
+            .is_some_and(|c| c.is_default)
+    );
+
+    // Offset reset: commit 3 on partition 0 as a group, plan to earliest, apply.
+    let mut g = client
+        .consume_group(&kaf_core::client::records::GroupConsumeOptions {
+            group: group.clone(),
+            topic: topic.clone(),
+            reset: StartOffset::Earliest,
+            follow: false,
+            read_committed: false,
+        })
+        .await
+        .expect("group consumer");
+    let _ = g.next_batch().await.expect("batch");
+    g.commit(&[(0, 3)]).await.expect("commit");
+    g.close().await.expect("leave");
+    session.send(Request::PlanReset(ResetSpec {
+        group: group.clone(),
+        to: "earliest".into(),
+        partitions: vec![(topic.clone(), 0)],
+    }));
+    let plan = wait_for(&mut rx, "plan", |u| match u {
+        Update::ResetPlan(p) => Some(p),
+        _ => None,
+    })
+    .await
+    .expect("plan");
+    assert_eq!(
+        (plan.rows[0].current, plan.rows[0].new, plan.rows[0].delta),
+        (Some(3), 0, Some(-3))
+    );
+    assert_eq!(plan.changes(), 1);
+    // Nothing changed yet; applying the previewed plan moves it.
+    let committed = client
+        .committed_offsets(&group, None)
+        .await
+        .expect("committed");
+    assert_eq!(committed[0].offset, Some(3));
+    session.send(Request::Mutate(Mutation::ApplyReset));
+    mutated(&mut rx, "apply reset").await.expect("apply");
+    let committed = client
+        .committed_offsets(&group, None)
+        .await
+        .expect("committed");
+    assert_eq!(committed[0].offset, Some(0));
+    // Applying twice has no plan left.
+    session.send(Request::Mutate(Mutation::ApplyReset));
+    assert!(mutated(&mut rx, "second apply").await.is_err());
+    // An unparseable target fails before touching the group.
+    session.send(Request::PlanReset(ResetSpec {
+        group: group.clone(),
+        to: "someday".into(),
+        partitions: vec![(topic.clone(), 0)],
+    }));
+    let bad = wait_for(&mut rx, "bad plan", |u| match u {
+        Update::ResetPlan(p) => Some(p),
+        _ => None,
+    })
+    .await;
+    assert!(bad.is_err());
+
+    // Delete.
+    session.send(Request::Mutate(Mutation::DeleteTopic(topic.clone())));
+    assert_eq!(
+        mutated(&mut rx, "delete").await.expect("delete"),
+        format!("Deleted topic {topic}")
+    );
+    session.send(Request::Mutate(Mutation::DeleteTopic(topic.clone())));
+    assert!(
+        mutated(&mut rx, "delete again").await.is_err(),
+        "unknown topic is an error"
+    );
+    drop(session);
+    let _ = client.delete_group(&group).await;
+}
+
+/// Schemas view data and schema-decoded records, when a registry is
+/// configured: set `KAF_TEST_REGISTRY_URL` (e.g. http://localhost:18081 with
+/// Redpanda).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schemas_and_schema_chips_from_a_real_registry() {
+    use kaf_core::codec::registry::NewSchema;
+    use kaf_core::codec::{RegistryClient, RegistryConfig, SchemaType, Subject};
+
+    let (Some(b), Ok(url)) = (brokers(), std::env::var("KAF_TEST_REGISTRY_URL")) else {
+        eprintln!("KAF_TEST_REGISTRY_URL not set; skipping registry test");
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let topic = format!("tui-sr-{nanos}");
+    let subject_name = format!("{topic}-value");
+    let registry = RegistryClient::new(RegistryConfig::new(&url)).expect("registry");
+    let v1 = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"string"}]}"#;
+    let v2 = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"string"},{"name":"b","type":"int","default":0}]}"#;
+    let subject = Subject::new(subject_name.clone());
+    let id = registry
+        .register(&subject, &NewSchema::new(SchemaType::Avro, v1), false)
+        .await
+        .expect("v1")
+        .id;
+    registry
+        .register(&subject, &NewSchema::new(SchemaType::Avro, v2), false)
+        .await
+        .expect("v2");
+
+    let yaml = format!(
+        "current-cluster: t\nclusters:\n  - name: t\n    brokers: [{b}]\n    schema-registry-url: {url}\n"
+    );
+    let config = Config::parse(&yaml).expect("config");
+    let profile = Profile::select(&config, &Overrides::default()).expect("profile");
+    let client = Client::connect(&profile.connect_spec().expect("spec"))
+        .await
+        .expect("connect");
+    client
+        .create_topic(
+            &NewTopicSpec {
+                name: topic.clone(),
+                partitions: 1,
+                replication_factor: -1,
+                configs: vec![],
+            },
+            false,
+        )
+        .await
+        .expect("create topic");
+    // A Confluent-framed Avro record: magic 0, schema id, avro "a": "hi".
+    let mut payload = vec![0u8];
+    payload.extend(id.to_be_bytes());
+    payload.extend([4, b'h', b'i']);
+    let producer = client
+        .producer(&ProducerOptions::default())
+        .await
+        .expect("producer");
+    producer
+        .enqueue(
+            &topic,
+            ProduceRecord {
+                key: Some(Bytes::from_static(b"k")),
+                value: Some(Bytes::from(payload)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("enqueue")
+        .await
+        .expect("delivered");
+    producer.close().await.expect("close");
+
+    let (tx, mut rx) = unbounded_channel();
+    let session = Session::spawn(
+        &tokio::runtime::Handle::current(),
+        Target::Live(Box::new(profile)),
+        7,
+        tx,
+    );
+
+    session.send(Request::Focus(Focus::Schemas));
+    let view = wait_for(&mut rx, "schemas", |u| match u {
+        Update::Schemas(r) => Some(r),
+        _ => None,
+    })
+    .await
+    .expect("schemas");
+    assert!(view.subjects.contains(&subject_name));
+
+    session.send(Request::Focus(Focus::Subject(subject_name.clone())));
+    let detail = wait_for(&mut rx, "subject", |u| match u {
+        Update::Subject(n, r) if n == subject_name => Some(r),
+        _ => None,
+    })
+    .await
+    .expect("subject");
+    assert_eq!(detail.versions.len(), 2);
+    assert_eq!(detail.versions[0].format, "avro");
+    assert!(detail.versions[1].schema.contains("\"b\""));
+    assert!(detail.compatibility.is_some());
+
+    session.send(Request::Focus(Focus::Messages(topic.clone())));
+    let records = wait_for(&mut rx, "records", |u| match u {
+        Update::Records(n, r) if n == topic => Some(r.expect("consume")),
+        _ => None,
+    })
+    .await;
+    let row = kaf_tui::records::row(&records[0]);
+    assert_eq!(
+        row.value.as_deref(),
+        Some(r#"{"a":"hi"}"#),
+        "decoded through the registry"
+    );
+    let chip = row.value_schema.expect("schema chip");
+    assert_eq!(
+        (chip.format.as_str(), chip.id),
+        ("avro", Some(i64::from(id)))
+    );
+    assert_eq!(chip.subject.as_deref(), Some(subject_name.as_str()));
+
+    drop(session);
+    let _ = client.delete_topics(&[topic]).await;
+    let _ = registry.delete_subject(&subject, false).await;
 }

@@ -4,10 +4,36 @@
 use kaf_design::{Ansi16, ColorDepth, Theme, ThemeKind, Token};
 use ratatui::style::{Color, Modifier, Style};
 
+/// Icons and glyphs (RFC 0003 "Iconography"): Unicode by default, Nerd Font
+/// glyphs opt-in, ASCII for terminals and fonts without box drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IconSet {
+    #[default]
+    Unicode,
+    Nerd,
+    Ascii,
+}
+
+impl std::str::FromStr for IconSet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unicode" | "default" | "" => Ok(Self::Unicode),
+            "nerd" | "nerdfont" | "nerd-font" => Ok(Self::Nerd),
+            "ascii" => Ok(Self::Ascii),
+            other => Err(format!(
+                "unknown icons {other:?}: expected unicode, nerd or ascii"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Styles {
     pub kind: ThemeKind,
     pub depth: ColorDepth,
+    pub icons: IconSet,
     t: &'static Theme,
 }
 
@@ -16,8 +42,31 @@ impl Styles {
         Self {
             kind,
             depth,
+            icons: IconSet::Unicode,
             t: kind.theme(),
         }
+    }
+
+    /// The "connected" dot.
+    pub fn dot(&self) -> &'static str {
+        if self.icons == IconSet::Nerd {
+            "\u{f111}"
+        } else {
+            "●"
+        }
+    }
+
+    /// The same depth and icons with another theme.
+    pub fn with_kind(self, kind: ThemeKind) -> Self {
+        Self {
+            kind,
+            t: kind.theme(),
+            ..self
+        }
+    }
+
+    pub fn with_icons(self, icons: IconSet) -> Self {
+        Self { icons, ..self }
     }
 
     pub fn tokens(&self) -> &'static Theme {

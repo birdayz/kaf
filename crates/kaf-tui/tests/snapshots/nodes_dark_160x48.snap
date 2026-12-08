@@ -3,7 +3,7 @@ source: crates/kaf-tui/tests/snapshots.rs
 expression: snap
 ---
 ╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
-│ Topics 23    Groups 10    Nodes 6    Clusters 5                                                                                                              │
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                                                                                   │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 6 ─┤
 │   Cluster lkc-9x2m7q  ·  controller 2  ·  6 brokers                                           ╭────────────────────────────────────────────────────────────╮ │
 │                                                                                               │ ✓ Copied b2-pkc-4r087.eu-central-1.aws.confluent.cloud:90… │ │
@@ -52,7 +52,7 @@ expression: snap
 ╰─ / filter · y copy address ───────────────────────────────────────────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-31 #8b94a5 Reset; 32-40 #e8c06f Reset; 41-43 #343a46 Reset; 44-52 #8b94a5 Reset; 53-55 #343a46 Reset; 56-66 #e8c06f Reset REVERSED; 67-143 #343a46 Reset; 144-149 #dce1ea Reset; 150-158 #8b94a5 Reset; 159-159 #343a46 Reset;
- 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-32 #7c9cff Reset UNDERLINED; 33-34 #8b94a5 Reset; 35-38 #dce1ea Reset; 39-46 #8b94a5 Reset; 47-48 #5a6270 Reset; 49-158 #dce1ea Reset; 159-159 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-34 #8b94a5 Reset; 35-38 #dce1ea Reset; 39-43 #7c9cff Reset UNDERLINED; 44-45 #8b94a5 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-158 #dce1ea Reset; 159-159 #343a46 Reset;
  2: 0-150 #343a46 Reset; 151-156 #8b94a5 Reset; 157-159 #343a46 Reset;
  3: 0-0 #343a46 Reset; 1-3 #dce1ea Reset; 4-11 #8b94a5 Reset; 12-21 #dce1ea Reset; 22-26 #5a6270 Reset; 27-37 #8b94a5 Reset; 38-38 #dce1ea Reset; 39-43 #5a6270 Reset; 44-52 #8b94a5 Reset; 53-95 #dce1ea Reset; 96-157 #7ed491 #1e222b; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;
  4: 0-0 #343a46 Reset; 1-95 #dce1ea Reset; 96-96 #7ed491 #1e222b; 97-97 #dce1ea #1e222b; 98-98 #7ed491 #1e222b; 99-156 #dce1ea #1e222b; 157-157 #7ed491 #1e222b; 158-158 #dce1ea Reset; 159-159 #343a46 Reset;

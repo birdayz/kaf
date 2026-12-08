@@ -2,9 +2,11 @@
 //! only state written back is layout (table scroll positions, mouse targets).
 
 pub mod detail;
+pub mod form;
 pub mod json;
 pub mod lists;
 pub mod messages;
+pub mod schemas;
 pub mod table;
 
 use kaf_design::motion;
@@ -18,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, Hit, ListId, Overlay, Page, Tab, ToastKind};
 use crate::fmt;
 use crate::model::{ConnState, Failure, FailureKind};
-use crate::theme::Styles;
+use crate::theme::{IconSet, Styles};
 
 pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
     app.hits.clear();
@@ -53,17 +55,19 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
             &s,
             &title,
             &f,
-            &[("r", "retry"), ("4", "choose another cluster")],
+            &[("r", "retry"), ("5", "choose another cluster")],
         );
     } else {
         match page {
             Page::Tab(Tab::Topics) => lists::topics(app, body, buf),
             Page::Tab(Tab::Groups) => lists::groups(app, body, buf),
+            Page::Tab(Tab::Schemas) => schemas::tab(app, body, buf),
             Page::Tab(Tab::Nodes) => lists::nodes(app, body, buf),
             Page::Tab(Tab::Clusters) => lists::clusters(app, body, buf),
             Page::Topic(name) => detail::topic(app, &name, body, buf),
             Page::Group(name) => detail::group(app, &name, body, buf),
             Page::Messages(name) => messages::render(app, &name, body, buf),
+            Page::Subject(name) => schemas::subject(app, &name, body, buf),
         }
     }
 
@@ -71,7 +75,66 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
     match app.overlay.clone() {
         Some(Overlay::Palette(p)) => palette(app, &p, area, buf),
         Some(Overlay::Help) => help(app, area, buf),
+        Some(Overlay::Form(f)) => form::form(app, &f, area, buf),
+        Some(Overlay::Plan(p)) => form::plan(app, &p, area, buf),
+        Some(Overlay::Partitions(p)) => form::partitions(app, &p, area, buf),
         None => {}
+    }
+    if s.icons == IconSet::Ascii {
+        ascii_pass(buf);
+    }
+    if app.links_enabled {
+        let links = std::mem::take(&mut app.links);
+        crate::links::apply(buf, &links);
+    }
+    app.links.clear();
+}
+
+/// The ASCII equivalent of a drawing character, if it has one.
+pub fn ascii_of(sym: &str) -> Option<&'static str> {
+    // Braille spinner frames.
+    if sym.chars().count() == 1 && ('\u{2800}'..='\u{28ff}').contains(&sym.chars().next()?) {
+        return Some("*");
+    }
+    Some(match sym {
+        "─" | "━" => "-",
+        "│" | "┃" | "▏" | "▎" | "▍" | "▌" | "▋" | "▊" | "▉" => "|",
+        "╭" | "╮" | "╯" | "╰" | "├" | "┤" => "+",
+        "●" | "•" => "*",
+        "○" | "◌" => "o",
+        "✓" => "v",
+        "✗" => "x",
+        "▸" | "›" | "→" => ">",
+        "▾" | "↓" => "v",
+        "·" => ".",
+        "…" | "≈" => "~",
+        "—" => "-",
+        "↑" => "^",
+        "−" => "-",
+        "⋯" => "~",
+        "∅" => "0",
+        "▁" => "_",
+        "▂" => ".",
+        "▃" => "-",
+        "▄" | "▅" => "=",
+        "▆" => "+",
+        "▇" | "█" => "#",
+        "❚" => "|",
+        _ => return None,
+    })
+}
+
+/// Replaces box drawing, block and symbol characters by ASCII (`ui.icons:
+/// ascii`) after the frame is drawn.
+fn ascii_pass(buf: &mut Buffer) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            if let Some(a) = ascii_of(cell.symbol()) {
+                cell.set_symbol(a);
+            }
+        }
     }
 }
 
@@ -146,10 +209,11 @@ fn border_line(
     let _ = s;
 }
 
-fn title_line(app: &App, area: Rect, buf: &mut Buffer) {
-    let s = &app.styles;
+fn title_line(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let s = &app.styles.clone();
     let sep = || Span::styled(" ─ ", s.border());
-    let row = app.cluster_row();
+    let row = app.cluster_row().cloned();
+    let row = row.as_ref();
     let cluster_style = row
         .and_then(|r| r.color.as_deref())
         .and_then(|c| s.tokens().named(c))
@@ -158,10 +222,12 @@ fn title_line(app: &App, area: Rect, buf: &mut Buffer) {
         .unwrap_or_else(|| s.strong());
     let (dot, dot_style, status) = match &app.conn {
         ConnState::Connecting => (spinner(app), s.warning(), "connecting…".to_string()),
-        ConnState::Connected { brokers } => {
-            ("●", s.success(), fmt::plural(*brokers, "broker", "brokers"))
-        }
-        ConnState::Failed(_) => ("●", s.danger(), "disconnected".to_string()),
+        ConnState::Connected { brokers } => (
+            s.dot(),
+            s.success(),
+            fmt::plural(*brokers, "broker", "brokers"),
+        ),
+        ConnState::Failed(_) => (s.dot(), s.danger(), "disconnected".to_string()),
     };
     let mut segs = vec![
         Seg {
@@ -186,7 +252,14 @@ fn title_line(app: &App, area: Rect, buf: &mut Buffer) {
         segs.push(Seg {
             spans: vec![
                 Span::styled(" · ", s.muted()),
-                Span::styled("read-only", s.warning()),
+                Span::styled(
+                    if s.icons == IconSet::Nerd {
+                        "\u{f023} read-only"
+                    } else {
+                        "read-only"
+                    },
+                    s.warning(),
+                ),
             ],
             priority: 2,
         });
@@ -210,6 +283,20 @@ fn title_line(app: &App, area: Rect, buf: &mut Buffer) {
     });
     let right_w = 17;
     let left = fit_segments(segs, usize::from(area.width.saturating_sub(4 + right_w)));
+    // The provider links to its cloud console where that can be derived.
+    if let Some(r) = row
+        && let Some(p) = &r.provider
+        && let Some(url) = crate::links::console_url(Some(p), &r.brokers)
+    {
+        let needle = format!(" · {p}");
+        if let Some(i) = left.iter().position(|sp| sp.content == needle) {
+            let before: usize = left[..i].iter().map(|sp| sp.content.width()).sum();
+            app.links.push((
+                Rect::new(area.x + 1 + before as u16 + 3, area.y, p.width() as u16, 1),
+                url,
+            ));
+        }
+    }
     let right = vec![
         Span::raw(" "),
         Span::styled("ctrl-k", s.text()),
@@ -278,6 +365,7 @@ fn tab_count(app: &App, t: Tab) -> Option<usize> {
                 .count()
         }),
         Tab::Groups => app.groups.data.as_ref().map(Vec::len),
+        Tab::Schemas => app.schemas.data.as_ref().map(|s| s.subjects.len()),
         Tab::Nodes => app.nodes.data.as_ref().map(|n| n.nodes.len()),
         Tab::Clusters => Some(app.clusters.len()),
     }
@@ -294,7 +382,14 @@ fn tabs_line(app: &mut App, area: Rect, buf: &mut Buffer) {
         } else {
             (s.muted(), s.subtle())
         };
+        let glyph = if s.icons == IconSet::Nerd {
+            format!("{} ", t.glyph())
+        } else {
+            String::new()
+        };
+        let gw = glyph.chars().count() as u16;
         let line = Line::from(vec![
+            Span::styled(glyph, cs),
             Span::styled(t.title(), ts),
             Span::styled(count.unwrap_or_default(), cs),
         ]);
@@ -306,7 +401,7 @@ fn tabs_line(app: &mut App, area: Rect, buf: &mut Buffer) {
         if t == active {
             // Underline only the title, like a tab indicator.
             buf.set_style(
-                Rect::new(x, area.y, t.title().len() as u16, 1),
+                Rect::new(x + gw, area.y, t.title().len() as u16, 1),
                 Style::new().add_modifier(Modifier::UNDERLINED),
             );
         }
@@ -408,6 +503,7 @@ pub fn failure_state(
     let (icon, title) = match f.kind {
         FailureKind::Error => (Span::styled("✗", s.danger()), title.to_string()),
         FailureKind::Unavailable => (Span::styled("◌", s.info()), "Not available yet".to_string()),
+        FailureKind::NotConfigured => (Span::styled("◌", s.info()), title.to_string()),
     };
     let mut body = vec![Line::styled(f.message.clone(), s.muted())];
     if !f.hints.is_empty() {
@@ -473,8 +569,27 @@ pub fn status_line(app: &mut App, id: ListId, area: Rect, buf: &mut Buffer, deta
             buf.set_string(area.right() - w, area.y, status, s.muted());
         }
     } else {
-        buf.set_line(area.x + 2, area.y, &detail, area.width.saturating_sub(2));
+        let width = usize::from(area.width.saturating_sub(2));
+        buf.set_line(
+            area.x + 2,
+            area.y,
+            &fit_detail(detail, width),
+            area.width.saturating_sub(2),
+        );
     }
+}
+
+/// Fits a status line to `width` by dropping whole trailing `  ·  ` segments
+/// (the least important come last) instead of cutting a number in half.
+pub fn fit_detail(line: Line<'static>, width: usize) -> Line<'static> {
+    let mut spans = line.spans.clone();
+    while Line::from(spans.clone()).width() > width {
+        match spans.iter().rposition(|s| s.content == "  ·  ") {
+            Some(p) if p > 0 => spans.truncate(p),
+            _ => return table::fit_line(&Line::from(spans), width),
+        }
+    }
+    Line::from(spans)
 }
 
 // ---- overlays ----
@@ -510,7 +625,7 @@ fn toasts(app: &App, body: Rect, buf: &mut Buffer) {
     }
 }
 
-fn popup(area: Rect, width: u16, height: u16, top: bool) -> Rect {
+pub(super) fn popup(area: Rect, width: u16, height: u16, top: bool) -> Rect {
     let w = width.min(area.width.saturating_sub(4));
     let h = height.min(area.height.saturating_sub(2));
     let x = area.x + (area.width - w) / 2;
@@ -519,6 +634,8 @@ fn popup(area: Rect, width: u16, height: u16, top: bool) -> Rect {
     } else {
         area.y + (area.height.saturating_sub(h)) / 2
     };
+    // Never below the screen: tall forms slide up on short terminals.
+    let y = y.min(area.bottom().saturating_sub(h));
     Rect::new(x, y, w, h)
 }
 
@@ -661,6 +778,27 @@ fn help(app: &App, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_lines_drop_whole_segments() {
+        let l = Line::from(vec![
+            Span::raw("orders"),
+            Span::raw("  ·  "),
+            Span::raw("12 partitions"),
+            Span::raw("  ·  "),
+            Span::raw("1,234,567 bytes"),
+        ]);
+        assert_eq!(
+            fit_detail(l.clone(), 80).to_string(),
+            "orders  ·  12 partitions  ·  1,234,567 bytes"
+        );
+        assert_eq!(
+            fit_detail(l.clone(), 30).to_string(),
+            "orders  ·  12 partitions"
+        );
+        assert_eq!(fit_detail(l.clone(), 8).to_string(), "orders");
+        assert_eq!(fit_detail(l, 4).to_string(), "ord…");
+    }
 
     #[test]
     fn prod_detection() {

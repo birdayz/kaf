@@ -1,0 +1,34 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: screen
+---
++ kaf - * staging . redpanda - 6 brokers -  DEMO DATA  ---------------------------- ctrl-k palette +
+| Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                       |
++---------------------------------------------------------------------------------------- 1 of 23 -+
+|   NAME                     PARTS  REPL  RECORDS      SIZE  TREND        IN/S                     |
+| | audit.log                   24     3     1.1B   599 GiB  #+===--...   5.9k                     |
+|   cdc.pu+ Delete topic audit.log ------------------------------------------------------+         |
+|   cdc.pu| This permanently deletes audit.log, its 24 partitions and all records. It    |         |
+|   clicks| cannot be undone.                                                            |         |
+|   connec|                                                                              |         |
+|   connec| Confirm      audit.lo                                                        |         |
+|   custom|                                                                              |         |
+|   email.+ tab next field . ctrl-s Delete topic . esc cancel ---------------------------+         |
+|   fraud.alerts                 3     3     290k   210 MiB  ##.#######      3                     |
+|   inventory.updates           12     3    35.9M  17.4 GiB  .-=++#####    326                     |
+|   ledger.entries              12     3    30.1M  24.7 GiB  #+==-.....    208                     |
+|   metrics.raw                 32     2     1.7B   389 GiB  ++++###+=.  15.5k                     |
+|   notifications                6     3    24.3M  14.5 GiB  ##++===--.    197                     |
+|   orders                      12     3    97.4M   104 GiB  ###++==--.    716                     |
+|   orders.retry                 3     3    46.4k  50.9 MiB  =_=_==_=_=      1                     |
+|   payments                     6     3    13.9M  12.0 GiB  .-==++####    184                     |
+|   payments.dlq                 3     3      416   528 KiB  __________      0                     |
+|   pricing.changes              6     3     2.1M   597 MiB  .#........     21                     |
+|   recommendations.v2           6     3    15.1M  36.5 GiB  #####++=-.    105                     |
+|   search.index                12     3     168M   485 GiB  ==-...-==#   2.1k                     |
+|   sessions                    24     3     649M   212 GiB  .-==++####   4.5k                     |
+|   shipments                    6     3     8.7M   8.3 GiB  =#====.===     83                     |
+|   _schemas                     1     3     1.8k   3.0 MiB  __________      0                     |
+|                                                                                                  |
+|   audit.log  .  24 partitions  .  RF 3  .  ~1,054,956,678 records  .  643,523,573,580 bytes      |
++- tab next field . ctrl-s Delete topic . esc cancel ----------------------------- ? help . q quit +

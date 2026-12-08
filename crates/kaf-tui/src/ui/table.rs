@@ -29,6 +29,9 @@ pub struct Column {
     pub priority: u8,
     /// Flexible text column: truncated with `…` (never numbers or IDs).
     pub flex: bool,
+    /// A preview column (record values): it only ever takes the space the
+    /// others leave, so it never makes optional columns drop.
+    pub elastic: bool,
     pub min: u16,
     /// Sort indicator shown next to the title.
     pub sorted: bool,
@@ -41,6 +44,7 @@ impl Column {
             align: Align::Left,
             priority: 0,
             flex: false,
+            elastic: false,
             min: 0,
             sorted: false,
         }
@@ -61,6 +65,14 @@ impl Column {
     /// Makes this the column that gets truncated, down to `min` cells.
     pub fn flex(mut self, min: u16) -> Self {
         self.flex = true;
+        self.min = min;
+        self
+    }
+
+    /// A flexible preview column that fills the remaining width.
+    pub fn preview(mut self, min: u16) -> Self {
+        self.flex = true;
+        self.elastic = true;
         self.min = min;
         self
     }
@@ -115,7 +127,14 @@ pub fn fit(columns: &[Column], natural: &[u16], width: u16) -> Vec<(usize, u16)>
     // Nice-to-have columns (priority >= 3) go before any text is truncated;
     // then other optional columns until the table fits with flexible columns
     // at their minimum (highest number, rightmost first).
-    while total(&shown, &natural_of) > u32::from(width) {
+    let for_drop = |i: usize| {
+        if columns[i].elastic {
+            columns[i].min.min(natural[i])
+        } else {
+            natural[i]
+        }
+    };
+    while total(&shown, &for_drop) > u32::from(width) {
         let Some(pos) = shown
             .iter()
             .enumerate()
@@ -187,9 +206,24 @@ pub fn fit_line(line: &Line<'static>, width: usize) -> Line<'static> {
     Line::from(out).style(line.style)
 }
 
+/// The scroll offset that keeps `selected` visible in `height` rows.
+pub fn scroll_offset(selected: usize, offset: usize, total: usize, height: usize) -> usize {
+    let mut off = offset;
+    if selected < off {
+        off = selected;
+    } else if height > 0 && selected >= off + height {
+        off = selected + 1 - height;
+    }
+    off.min(total.saturating_sub(height))
+}
+
 pub struct TableView<'a> {
     pub columns: &'a [Column],
+    /// All rows, or only the visible ones when `window` is set.
     pub rows: &'a [Row],
+    /// `(first row index, total rows)` when `rows` is just a window of a long
+    /// list (100k records): only visible rows are built.
+    pub window: Option<(usize, usize)>,
     /// Mouse position, for hover highlight.
     pub mouse: Option<(u16, u16)>,
     pub focused: bool,
@@ -211,18 +245,13 @@ impl TableView<'_> {
             height: area.height - 1,
             ..area
         };
-        let len = self.rows.len();
+        let (first, len) = self.window.unwrap_or((0, self.rows.len()));
         let height = usize::from(body.height);
         let scrollbar = len > height;
         let content_width = area.width - GUTTER - u16::from(scrollbar);
 
         state.selected = state.selected.min(len.saturating_sub(1));
-        if state.selected < state.offset {
-            state.offset = state.selected;
-        } else if state.selected >= state.offset + height {
-            state.offset = state.selected + 1 - height;
-        }
-        state.offset = state.offset.min(len.saturating_sub(height));
+        state.offset = scroll_offset(state.selected, state.offset, len, height);
 
         let natural: Vec<u16> = self
             .columns
@@ -255,7 +284,14 @@ impl TableView<'_> {
         }
 
         // Rows.
-        for (i, row) in self.rows.iter().enumerate().skip(state.offset).take(height) {
+        for (i, row) in self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (first + i, r))
+            .skip_while(|(i, _)| *i < state.offset)
+            .take(height)
+        {
             let y = body.y + (i - state.offset) as u16;
             let row_area = Rect::new(area.x, y, area.width - u16::from(scrollbar), 1);
             let selected = i == state.selected;
@@ -372,6 +408,25 @@ mod tests {
         assert_eq!(w, vec![(0, 14), (1, 5), (2, 7)]);
         let w = fit(&cols(), &[20, 5, 7, 10, 8], 17);
         assert_eq!(w, vec![(0, 10), (1, 5)]);
+    }
+
+    #[test]
+    fn preview_columns_never_make_optional_columns_drop() {
+        // A huge JSON preview must not push the schema chip out (seen in foot).
+        let cols = vec![
+            Column::left("TIME"),
+            Column::left("SCHEMA").priority(3),
+            Column::left("VALUE").preview(10),
+        ];
+        let w = fit(&cols, &[12, 8, 4000], 80);
+        assert_eq!(w.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            w[2].1,
+            80 - 12 - 8 - 2 * GAP as usize as u16,
+            "the preview takes what is left"
+        );
+        let narrow = fit(&cols, &[12, 8, 4000], 30);
+        assert!(narrow.iter().all(|(i, _)| *i != 1), "now the chip goes");
     }
 
     #[test]
