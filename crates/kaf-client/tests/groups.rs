@@ -327,6 +327,73 @@ async fn admin_commit_creates_a_new_group() {
     f.cleanup().await;
 }
 
+/// A group that only has admin-committed offsets (no member ever joined) is a
+/// real group on both brokers: listed, described as Empty, deletable. Once its
+/// last offset is deleted Kafka keeps it (Empty) while Redpanda drops it; in
+/// both cases listing, describing and deleting agree with each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn offsets_only_group_lifecycle() {
+    let Some(brokers) = brokers() else { return };
+    let f = Fixture::new(&brokers, "offsets-only").await;
+    let targets: Vec<_> = (0..PARTITIONS)
+        .map(|p| (f.topic.clone(), p, OffsetTarget::Exact(3)))
+        .collect();
+    let plan = f
+        .client
+        .plan_offset_commit(&f.group, &targets)
+        .await
+        .unwrap();
+    f.client.apply_offset_commit(&plan).await.unwrap();
+
+    let listed = f.client.list_groups().await.unwrap();
+    assert!(listed.groups.iter().any(|g| g.name == f.group));
+    let d = f.client.describe_group(&f.group).await.unwrap();
+    assert_eq!(d.state, "Empty");
+    assert!(d.members.is_empty());
+    assert_eq!(
+        f.client
+            .committed_offsets(&f.group, None)
+            .await
+            .unwrap()
+            .len(),
+        PARTITIONS as usize
+    );
+
+    // Delete every offset.
+    let all: Vec<_> = (0..PARTITIONS).map(|p| (f.topic.clone(), p)).collect();
+    let out = f
+        .client
+        .delete_committed_offsets(&f.group, &all)
+        .await
+        .unwrap();
+    assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+
+    let exists = f
+        .client
+        .list_groups()
+        .await
+        .unwrap()
+        .groups
+        .iter()
+        .any(|g| g.name == f.group);
+    match f.client.describe_group(&f.group).await {
+        Ok(d) => {
+            assert!(exists, "described but not listed");
+            assert_eq!(d.state, "Empty");
+            f.client.delete_group(&f.group).await.unwrap();
+        }
+        Err(Error::GroupNotFound(_)) => {
+            assert!(!exists, "listed but not found");
+            assert!(matches!(
+                f.client.delete_group(&f.group).await,
+                Err(Error::GroupNotFound(_))
+            ));
+        }
+        Err(e) => panic!("{e}"),
+    }
+    f.cleanup().await;
+}
+
 /// `group peek` reads: ranges are clamped to the log and end at the snapshot
 /// (audit C3), also when the range reaches past the end.
 #[tokio::test(flavor = "multi_thread")]

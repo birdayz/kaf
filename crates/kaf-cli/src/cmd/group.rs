@@ -869,6 +869,16 @@ async fn delete_offsets(
         "Deleted {with_commit} committed offset{} of group {group}.",
         plural(with_commit)
     ));
+    // Redpanda drops an empty group with its last offset; Kafka keeps it until
+    // it expires. Say so instead of leaving the user to find "not found" later.
+    if matches!(
+        client.describe_group(group).await,
+        Err(ClientError::GroupNotFound(_))
+    ) {
+        note(&format!(
+            "Group {group} no longer exists: this broker removes empty groups without committed offsets."
+        ));
+    }
     Ok(())
 }
 

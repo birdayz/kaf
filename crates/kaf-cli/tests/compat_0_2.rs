@@ -1299,10 +1299,17 @@ fn group_flows() {
         ],
         b"",
     );
-    // delete: refuses on a pipe, then deletes
-    let r = sb.kaf(&["group", "delete", &grp], b"");
-    assert!(!r.ok() && r.err.contains("-y"), "{}", r.err);
-    sb.ok(&["group", "delete", &grp, "--noconfirm"], b"");
+    // delete: refuses on a pipe, then deletes. Kafka keeps an empty group
+    // without offsets until it expires; Redpanda removes it right away, and
+    // deleting a group that doesn't exist is rightly an error.
+    if sb.ok(&["groups"], b"").contains(&grp) {
+        let r = sb.kaf(&["group", "delete", &grp], b"");
+        assert!(!r.ok() && r.err.contains("-y"), "{}", r.err);
+        sb.ok(&["group", "delete", &grp, "--noconfirm"], b"");
+    } else {
+        let r = sb.kaf(&["group", "delete", &grp, "--noconfirm"], b"");
+        assert!(!r.ok() && r.err.contains("not found"), "{}", r.err);
+    }
     assert!(!sb.ok(&["groups"], b"").contains(&grp));
 }
 
