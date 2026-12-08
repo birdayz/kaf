@@ -3,6 +3,7 @@
 //! prints, prompts or exits.
 
 pub mod browse;
+pub mod cache;
 pub mod config;
 pub mod k8s;
 pub mod onboarding;

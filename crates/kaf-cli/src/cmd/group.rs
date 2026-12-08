@@ -659,7 +659,7 @@ async fn peek(
     // Bad flags fail before connecting.
     output.resolve(ctx)?;
     let (decoder, codec) = decode.build(ctx)?;
-    let client = ctx.connect().await?;
+    let client = std::sync::Arc::new(ctx.connect().await?);
     // Unknown groups are an error, not an empty result.
     client
         .describe_group(group)
@@ -706,9 +706,14 @@ async fn peek(
                 (p, start, end.saturating_add(1))
             })
             .collect();
-        let stream = client
-            .consume_ranges(&topic, &ranges, sel.read_committed)
-            .await?;
+        let stream = kaf_core::cache::cached_ranges(
+            &client,
+            ctx.record_cache(true)?,
+            &topic,
+            &ranges,
+            sel.read_committed,
+        )
+        .await?;
         printed +=
             crate::cmd::consume::print_peek(ctx, stream, output.clone(), &decoder, &codec).await?;
     }

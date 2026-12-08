@@ -130,6 +130,7 @@ fn fetch(scan: &Scan, kind: Kind) -> anyhow::Result<Vec<String>> {
         overrides: scan.overrides(),
         out: Out::new(None, true, ColorChoice::Never),
         yes: true,
+        cache_mode: kaf_core::cache::CacheMode::Off,
         kube_context: None,
         kube_namespace: None,
         routes: Default::default(),

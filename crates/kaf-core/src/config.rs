@@ -47,9 +47,39 @@ pub struct Config {
     pub current_cluster: String,
     #[serde(default)]
     pub clusters: Vec<Cluster>,
+    /// Record cache settings (RFC 0010).
+    #[serde(default, skip_serializing_if = "CacheConfig::is_default")]
+    pub cache: CacheConfig,
     /// Unknown keys, preserved on write (e.g. kaf 0.2's `clusteroverride`).
     #[serde(flatten)]
     pub extra: Mapping,
+}
+
+/// `cache:` section of the config (RFC 0010 "Size budget and eviction").
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheConfig {
+    /// Global size budget: bytes, or a size such as `2GiB` / `500MB`.
+    /// Default 2 GiB; `KAF_CACHE_MAX` overrides.
+    #[serde(rename = "max-size", default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<SizeSpec>,
+    /// Cache directory (default: the platform cache dir, `kaf/records`);
+    /// `KAF_CACHE_DIR` overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+}
+
+impl CacheConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A byte count written as a number or a string (`2GiB`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SizeSpec {
+    Bytes(u64),
+    Text(String),
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -94,6 +124,10 @@ pub struct Cluster {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub read_only: bool,
+    /// `false` opts this cluster out of the record cache: its records never
+    /// touch the disk (RFC 0010 "Security").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<bool>,
     /// Default partitioner for produce and key lookups (RFC 0006).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitioner: Option<String>,

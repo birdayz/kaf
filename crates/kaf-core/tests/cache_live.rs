@@ -1,0 +1,689 @@
+//! The record cache against a real broker (RFC 0010 "Testing"): read-through,
+//! windows, search, topic recreation, DeleteRecords, transactions, simulated
+//! truncation, compaction. Skipped unless `KAF_TEST_BROKERS` is set.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kaf_cache::{Isolation, RecordCache};
+use kaf_core::cache::{
+    CachedTopic, Direction, Field, MergeCursor, SearchEvent, SearchPattern, SearchSpec, ViewMode,
+    ViewWindow, cached_consume, cached_ranges,
+};
+use kaf_core::client::produce::{ProduceRecord, ProducerOptions};
+use kaf_core::client::records::{ConsumeOptions, ConsumedRecord, StartOffset};
+use kaf_core::client::{Bytes, Client, NewTopicSpec};
+use kaf_core::config::Config;
+use kaf_core::profile::{Overrides, Profile};
+
+fn brokers() -> Option<String> {
+    match std::env::var("KAF_TEST_BROKERS") {
+        Ok(b) if !b.is_empty() => Some(b),
+        _ => {
+            eprintln!("KAF_TEST_BROKERS not set; skipping broker test");
+            None
+        }
+    }
+}
+
+async fn client(b: String) -> Arc<Client> {
+    let profile = Profile::select(
+        &Config::default(),
+        &Overrides {
+            brokers: Some(vec![b]),
+            ..Overrides::default()
+        },
+    )
+    .expect("profile");
+    Arc::new(
+        Client::connect(&profile.connect_spec().expect("spec"))
+            .await
+            .expect("connect"),
+    )
+}
+
+fn unique(prefix: &str) -> String {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    format!("cache-{prefix}-{n}")
+}
+
+async fn create(c: &Client, name: &str, partitions: i32, configs: Vec<(String, String)>) {
+    c.create_topic(
+        &NewTopicSpec {
+            name: name.to_string(),
+            partitions,
+            replication_factor: -1,
+            configs,
+        },
+        false,
+    )
+    .await
+    .expect("create topic");
+}
+
+async fn produce(c: &Client, topic: &str, n: usize, tag: &str) {
+    let producer = c
+        .producer(&ProducerOptions::default())
+        .await
+        .expect("producer");
+    let mut pending = Vec::new();
+    for i in 0..n {
+        let r = ProduceRecord {
+            key: Some(Bytes::from(format!("k{}", i % 25))),
+            value: Some(Bytes::from(format!(
+                "{tag}-{i}-{}",
+                if i % 100 == 7 { "NEEDLE" } else { "plain" }
+            ))),
+            timestamp: Some(1_700_000_000_000 + i as i64 * 10),
+            ..ProduceRecord::default()
+        };
+        pending.push(producer.enqueue(topic, r).await.expect("enqueue"));
+    }
+    for p in pending {
+        p.await.expect("delivered");
+    }
+    producer.close().await.expect("close");
+}
+
+async fn drain(mut s: kaf_core::cache::RecordSource) -> Vec<ConsumedRecord> {
+    let mut out = Vec::new();
+    while let Some(b) = s.next_batch().await.expect("batch") {
+        out.extend(b);
+    }
+    s.close().await.expect("close");
+    out.sort_by_key(|r| (r.partition, r.offset));
+    out
+}
+
+type Brief = (i32, i64, i64, Option<Bytes>, Option<Bytes>);
+
+fn brief(rs: &[ConsumedRecord]) -> Vec<Brief> {
+    rs.iter()
+        .map(|r| {
+            (
+                r.partition,
+                r.offset,
+                r.timestamp,
+                r.key.clone(),
+                r.value.clone(),
+            )
+        })
+        .collect()
+}
+
+fn opts(topic: &str) -> ConsumeOptions {
+    ConsumeOptions {
+        topic: topic.to_string(),
+        partitions: None,
+        start: StartOffset::Earliest,
+        follow: false,
+        read_committed: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("consume");
+    create(&c, &topic, 3, vec![]).await;
+    produce(&c, &topic, 3000, "v").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+
+    let plain = {
+        let mut s = c.consume(&opts(&topic)).await.expect("consume");
+        let mut out = Vec::new();
+        while let Some(b) = s.next_batch().await.expect("batch") {
+            out.extend(b);
+        }
+        out.sort_by_key(|r| (r.partition, r.offset));
+        out
+    };
+    assert_eq!(plain.len(), 3000);
+
+    let src = cached_consume(&c, Some(cache.clone()), &opts(&topic))
+        .await
+        .expect("cold");
+    assert!(src.is_cached());
+    let cold = drain(src).await;
+
+    assert_eq!(brief(&cold), brief(&plain), "cold read equals the broker");
+
+    // Warm: no broker traffic for the data. Prove it by stats of a CachedTopic.
+    let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    let bounds = ct.offsets().await.expect("offsets");
+    let before = ct.stats().snapshot();
+    for b in &bounds {
+        let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+        assert_eq!(recs.len() as i64, b.high - b.low);
+    }
+    let after = ct.stats().snapshot();
+    assert_eq!(
+        after.broker_fetches, before.broker_fetches,
+        "served from cache"
+    );
+    assert_eq!(after.cached_records, 3000);
+    let warm = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("warm"),
+    )
+    .await;
+    assert_eq!(brief(&warm), brief(&plain), "warm read equals the broker");
+    // group-peek style ranges.
+    let wanted = vec![(1, 10, 50)];
+    let a = drain(
+        cached_ranges(&c, Some(cache.clone()), &topic, &wanted, false)
+            .await
+            .expect("ranges"),
+    )
+    .await;
+    let mut p = c
+        .consume_ranges(&topic, &wanted, false)
+        .await
+        .expect("plain ranges");
+    let mut b = Vec::new();
+    while let Some(x) = p.next_batch().await.expect("b") {
+        b.extend(x);
+    }
+    b.sort_by_key(|r| (r.partition, r.offset));
+    assert_eq!(brief(&a), brief(&b));
+    // Key lookups through the key index equal a filtered plain read.
+    let want: Vec<_> = plain
+        .iter()
+        .filter(|r| r.key.as_deref() == Some(&b"k7"[..]))
+        .cloned()
+        .collect();
+    let got = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("k")
+            .with_key(b"k7"),
+    )
+    .await;
+    assert_eq!(brief(&got), brief(&want));
+    assert_eq!(want.len(), 120);
+
+    c.delete_topics(&[topic]).await.expect("delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_merge_by_time_and_search_finds_everything() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("window");
+    create(&c, &topic, 3, vec![]).await;
+    produce(&c, &topic, 1500, "w").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cache), &topic, false)
+            .await
+            .expect("topic"),
+    );
+    let bounds = ct.offsets().await.expect("offsets");
+
+    // Forward then backward over the merged view returns the same records.
+    let start = MergeCursor::at_start(&bounds);
+    let (first, cur) = ct.merged_forward(&start, 100, &bounds).await.expect("fwd");
+    assert_eq!(first.len(), 100);
+    assert!(
+        first.windows(2).all(|w| w[0].timestamp <= w[1].timestamp),
+        "time ordered"
+    );
+    let (second, cur2) = ct.merged_forward(&cur, 100, &bounds).await.expect("fwd2");
+    assert!(first.last().map(|r| r.timestamp) <= second.first().map(|r| r.timestamp));
+    let (back, cur3) = ct.merged_backward(&cur2, 100, &bounds).await.expect("back");
+    assert_eq!(brief(&back), brief(&second));
+    assert_eq!(cur3, cur);
+    let end = MergeCursor::at_end(&bounds);
+    let (tail, _) = ct.merged_backward(&end, 10, &bounds).await.expect("tail");
+    assert_eq!(
+        tail.last().map(|r| r.timestamp),
+        Some(1_700_000_000_000 + 1499 * 10)
+    );
+
+    // Seeking by time: broker answer first, then local once fully cached.
+    let ts = 1_700_000_000_000 + 700 * 10;
+    let by_broker = ct.seek_time(ts, &bounds).await.expect("seek");
+    for b in &bounds {
+        ct.read(b.partition, b.low..b.high, b).await.expect("fill");
+    }
+    let local = ct.seek_time(ts, &bounds).await.expect("seek local");
+    assert_eq!(by_broker, local);
+    let (at, _) = ct.merged_forward(&local, 1, &bounds).await.expect("at");
+    assert!(at[0].timestamp >= ts && at[0].timestamp < ts + 100);
+
+    // Search: warm cache and a cold one agree.
+    let spec = |pattern| SearchSpec {
+        pattern,
+        direction: Direction::Forward,
+        partitions: vec![],
+        from: BTreeMap::new(),
+        limit: usize::MAX,
+    };
+    async fn collect(ct: &Arc<CachedTopic>, spec: SearchSpec) -> (Vec<ConsumedRecord>, usize) {
+        let mut rx = ct.search(spec);
+        let (mut hits, mut progress) = (Vec::new(), 0);
+        while let Some(e) = rx.recv().await {
+            match e {
+                SearchEvent::Match(r) => hits.push(r),
+                SearchEvent::Progress(_) => progress += 1,
+                SearchEvent::Done => break,
+                SearchEvent::Error(e) => panic!("search failed: {e}"),
+            }
+        }
+        hits.sort_by_key(|r| (r.partition, r.offset));
+        (hits, progress)
+    }
+    let needle = SearchPattern::Substring {
+        needle: b"NEEDLE".to_vec(),
+        field: Field::Value,
+    };
+    let (warm, progress) = collect(&ct, spec(needle.clone())).await;
+    assert_eq!(warm.len(), 15);
+    assert!(progress >= 3);
+    let dir2 = tempfile::tempdir().expect("tmp");
+    let cold_cache = RecordCache::open(dir2.path(), u64::MAX).expect("cache");
+    let cold_ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cold_cache), &topic, false)
+            .await
+            .expect("topic"),
+    );
+    let (cold, _) = collect(&cold_ct, spec(needle)).await;
+    assert_eq!(brief(&cold), brief(&warm));
+    // Now the cold cache is warm too: key search through the key index.
+    let (k, _) = collect(&cold_ct, spec(SearchPattern::Key(b"k3".to_vec()))).await;
+    assert_eq!(k.len(), 60);
+    let re = SearchPattern::Regex {
+        re: regex::bytes::Regex::new(r"^w-1[0-9]{2}-NEEDLE$").expect("re"),
+        field: Field::Value,
+    };
+    let (r, _) = collect(&cold_ct, spec(re)).await;
+    assert_eq!(r.len(), 1, "w-107-NEEDLE");
+    // Backward search with a limit yields the newest matches first.
+    let (newest, _) = collect(
+        &cold_ct,
+        SearchSpec {
+            pattern: SearchPattern::Substring {
+                needle: b"NEEDLE".to_vec(),
+                field: Field::Value,
+            },
+            direction: Direction::Backward,
+            partitions: vec![],
+            from: BTreeMap::new(),
+            limit: 2,
+        },
+    )
+    .await;
+    assert_eq!(newest.len(), 2);
+    c.delete_topics(&[topic]).await.expect("delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("recreate");
+    create(&c, &topic, 1, vec![]).await;
+    produce(&c, &topic, 300, "old").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    let b0 = ct.offsets().await.expect("o")[0];
+    assert_eq!(
+        ct.read(0, b0.low..b0.high, &b0).await.expect("read").len(),
+        300
+    );
+
+    // DeleteRecords moves the log start; cached records stay readable.
+    c.delete_records(&topic, &[(0, 100)])
+        .await
+        .expect("delete records");
+    let b1 = ct.offsets().await.expect("o")[0];
+    assert_eq!(b1.low, 100);
+    let recs = ct.read(0, 0..300, &b1).await.expect("read");
+    assert_eq!(
+        recs.len(),
+        300,
+        "records below the log start still show, from the cache"
+    );
+    // A cold cache (nothing cached) only has what the broker still holds.
+    let dir2 = tempfile::tempdir().expect("tmp");
+    let cold = CachedTopic::open(
+        c.clone(),
+        Some(RecordCache::open(dir2.path(), u64::MAX).expect("c")),
+        &topic,
+        false,
+    )
+    .await
+    .expect("topic");
+    assert_eq!(cold.read(0, 0..300, &b1).await.expect("read").len(), 200);
+
+    // Recreate: same name, new topic ID, new directory.
+    c.delete_topics(std::slice::from_ref(&topic))
+        .await
+        .expect("delete");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    create(&c, &topic, 1, vec![]).await;
+    produce(&c, &topic, 50, "new").await;
+    let ct2 = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    let b2 = ct2.offsets().await.expect("o")[0];
+    let recs = ct2.read(0, b2.low..b2.high, &b2).await.expect("read");
+    assert_eq!(recs.len(), 50);
+    assert!(recs.iter().all(|r| {
+        String::from_utf8_lossy(r.value.as_deref().unwrap_or_default()).starts_with("new-")
+    }));
+    let usage = cache.usage().expect("usage");
+    assert_eq!(
+        usage
+            .iter()
+            .filter(|u| u.topic.as_deref() == Some(&topic))
+            .count(),
+        2,
+        "old and new topic directories"
+    );
+    c.delete_topics(&[topic]).await.expect("delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_committed_cache_equals_the_broker_view_with_transactions() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("txn");
+    create(&c, &topic, 1, vec![]).await;
+    for (i, commit) in [true, false, true, false].into_iter().enumerate() {
+        let p = c
+            .producer(&ProducerOptions {
+                transactional_id: Some(format!("{topic}-{i}")),
+                ..ProducerOptions::default()
+            })
+            .await
+            .expect("txn producer");
+        for j in 0..20 {
+            let r = ProduceRecord {
+                value: Some(Bytes::from(format!("t{i}-{j}"))),
+                partition: Some(0),
+                ..ProduceRecord::default()
+            };
+            p.enqueue(&topic, r).await.expect("enqueue");
+        }
+        p.flush().await.expect("flush");
+        if commit {
+            p.commit().await.expect("commit");
+        } else {
+            p.abort().await.expect("abort");
+        }
+        p.close().await.expect("close");
+    }
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    for rc in [true, false] {
+        let o = ConsumeOptions {
+            read_committed: rc,
+            ..opts(&topic)
+        };
+        let mut plain = c.consume(&o).await.expect("plain");
+        let mut want = Vec::new();
+        while let Some(b) = plain.next_batch().await.expect("b") {
+            want.extend(b);
+        }
+        // Twice: cold then warm.
+        for _ in 0..2 {
+            let got = drain(
+                cached_consume(&c, Some(cache.clone()), &o)
+                    .await
+                    .expect("cached"),
+            )
+            .await;
+            assert_eq!(brief(&got), brief(&want), "read_committed={rc}");
+        }
+        assert_eq!(want.len(), if rc { 40 } else { 80 }, "read_committed={rc}");
+    }
+    let usage = cache.usage().expect("usage");
+    assert_eq!(usage.len(), 1);
+    c.delete_topics(&[topic]).await.expect("delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simulated_log_truncation_is_detected_with_leader_epochs() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("trunc");
+    create(&c, &topic, 1, vec![]).await;
+    produce(&c, &topic, 100, "real").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    let b0 = ct.offsets().await.expect("o")[0];
+    assert_eq!(ct.read(0, 0..100, &b0).await.expect("read").len(), 100);
+
+    // Pretend the cache saw records the broker's log no longer has: a fake
+    // epoch history (epoch 99, offsets 80..140) from a leader that was replaced.
+    let ident = c.topic_identity(&topic).await.expect("ident");
+    let part = cache
+        .partition(
+            &c.cluster_id().await.expect("cluster"),
+            &ident.topic_id.expect("id"),
+            0,
+            Isolation::ReadUncommitted,
+        )
+        .expect("part");
+    let fake: Vec<(ConsumedRecord, Option<i32>)> = (100..140)
+        .map(|o| {
+            (
+                ConsumedRecord {
+                    topic: topic.clone(),
+                    partition: 0,
+                    offset: o,
+                    timestamp: 1,
+                    timestamp_type: Default::default(),
+                    headers: vec![],
+                    key: None,
+                    value: Some(Bytes::from_static(b"GHOST")),
+                },
+                Some(99),
+            )
+        })
+        .collect();
+    kaf_core::cache::testing::append(&part, 100..140, &fake).expect("append ghosts");
+    assert!(part.covers(100..140));
+    // A new session validates the newest epoch and drops the ghosts.
+    let ct2 = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    ct2.validate(0).await;
+    assert!(!part.covers(100..101), "ghost extent dropped");
+    assert!(part.covers(0..100), "real data kept");
+    assert!(part.get(100).is_none());
+    c.delete_topics(&[topic]).await.expect("delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compacted_topics_are_revalidated_each_session() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("compact");
+    create(
+        &c,
+        &topic,
+        1,
+        vec![
+            ("cleanup.policy".into(), "compact".into()),
+            ("segment.ms".into(), "100".into()),
+            ("min.cleanable.dirty.ratio".into(), "0.01".into()),
+            ("min.compaction.lag.ms".into(), "0".into()),
+        ],
+    )
+    .await;
+    produce(&c, &topic, 200, "c").await; // 25 distinct keys, 8 records each
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    assert!(ct.is_compacted());
+    let b0 = ct.offsets().await.expect("o")[0];
+    assert_eq!(
+        ct.read(0, b0.low..b0.high, &b0).await.expect("read").len(),
+        200
+    );
+    // Let the cleaner run (it needs a rolled segment: write a bit more).
+    let mut compacted = false;
+    for _ in 0..24 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        produce(&c, &topic, 5, "c2").await;
+        let mut s = c.consume(&opts(&topic)).await.expect("consume");
+        let mut n = 0;
+        while let Some(b) = s.next_batch().await.expect("b") {
+            n += b.len();
+        }
+        if n < 200 {
+            compacted = true;
+            break;
+        }
+    }
+    if !compacted {
+        eprintln!("the broker's log cleaner did not compact within 2 minutes; skipping the check");
+        c.delete_topics(&[topic]).await.expect("delete");
+        return;
+    }
+    // A new session sees exactly what the broker has now.
+    let ct2 = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+        .await
+        .expect("topic");
+    let b1 = ct2.offsets().await.expect("o")[0];
+    let got = ct2.read(0, b1.low..b1.high, &b1).await.expect("read");
+    let mut plain = c.consume(&opts(&topic)).await.expect("plain");
+    let mut want = Vec::new();
+    while let Some(b) = plain.next_batch().await.expect("b") {
+        want.extend(b);
+    }
+    assert_eq!(brief(&got), brief(&want));
+    c.delete_topics(&[topic]).await.expect("delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("view");
+    create(&c, &topic, 3, vec![]).await;
+    produce(&c, &topic, 2000, "x").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cache), &topic, false)
+            .await
+            .expect("topic"),
+    );
+
+    // Ground truth: every record in merged order.
+    let bounds = ct.offsets().await.expect("offsets");
+    let mut all = Vec::new();
+    for b in &bounds {
+        all.extend(ct.read(b.partition, b.low..b.high, b).await.expect("read"));
+    }
+    all.sort_by_key(|r| (r.timestamp, r.partition, r.offset));
+    assert_eq!(all.len(), 2000);
+    let ids = |rs: &[ConsumedRecord]| {
+        rs.iter()
+            .map(|r| (r.partition, r.offset))
+            .collect::<Vec<_>>()
+    };
+
+    let mut w = ViewWindow::open_tail(ct.clone(), ViewMode::Merged, 40)
+        .await
+        .expect("open");
+    assert!(w.at_end());
+    assert_eq!(ids(w.rows()), ids(&all[1960..]));
+    // Scroll up 100, then down 30.
+    assert!(w.scroll(-100).await.expect("up"));
+    assert_eq!(ids(w.rows()), ids(&all[1860..1900]));
+    w.scroll(30).await.expect("down");
+    assert_eq!(ids(w.rows()), ids(&all[1890..1930]));
+    // Scrolling past the end keeps a full last screen.
+    w.scroll(10_000).await.expect("far down");
+    assert_eq!(ids(w.rows()), ids(&all[1960..]));
+    // Top and far up.
+    w.scroll(-100_000).await.expect("far up");
+    assert_eq!(ids(w.rows()), ids(&all[..40]));
+    // Jump by time lands on the first record at or after it.
+    let ts = all[1234].timestamp;
+    w.jump_time(ts).await.expect("time");
+    assert!(w.rows()[0].timestamp >= ts && w.rows()[0].timestamp < ts + 20);
+    // Jump by offset in a partition view.
+    let mut p1 = ViewWindow::open_tail(ct.clone(), ViewMode::Partition(1), 10)
+        .await
+        .expect("p1");
+    let b1 = bounds
+        .iter()
+        .find(|b| b.partition == 1)
+        .copied()
+        .expect("p1 bounds");
+    p1.jump_offset(1, b1.low + 100).await.expect("offset");
+    assert_eq!(p1.rows()[0].offset, b1.low + 100);
+    assert_eq!(p1.rows().len(), 10);
+    p1.jump_fraction(0.5).await.expect("fraction");
+    assert!((p1.fraction() - 0.5).abs() < 0.02, "{}", p1.fraction());
+    // Find next / previous over the whole topic (needles every 100th).
+    w.go_start().await.expect("start");
+    let needle = || SearchPattern::Substring {
+        needle: b"NEEDLE".to_vec(),
+        field: Field::Value,
+    };
+    let mut seen = 0;
+    while w
+        .find(needle(), Direction::Forward)
+        .await
+        .expect("find")
+        .is_some()
+    {
+        seen += 1;
+        assert!(
+            w.rows()[0]
+                .value
+                .as_deref()
+                .is_some_and(|v| v.ends_with(b"NEEDLE"))
+        );
+        if seen > 40 {
+            break;
+        }
+    }
+    let visible = all[..40]
+        .iter()
+        .filter(|r| r.value.as_deref().is_some_and(|v| v.ends_with(b"NEEDLE")))
+        .count();
+    assert_eq!(
+        seen + visible,
+        20,
+        "every NEEDLE after the window found exactly once going forward"
+    );
+    let mut back = 0;
+    while w
+        .find(needle(), Direction::Backward)
+        .await
+        .expect("find back")
+        .is_some()
+    {
+        back += 1;
+        if back > 40 {
+            break;
+        }
+    }
+    assert!(back >= 19, "walking back finds the earlier ones ({back})");
+    c.delete_topics(&[topic]).await.expect("delete");
+}

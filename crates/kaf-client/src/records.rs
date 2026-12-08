@@ -244,6 +244,15 @@ impl Client {
 
     /// Reads `opts.topic` without joining a group.
     pub async fn consume(&self, opts: &ConsumeOptions) -> Result<RecordStream> {
+        let ranges = self.plan_consume(opts).await?;
+        self.open_stream(&opts.topic, ranges, opts.follow, opts.read_committed)
+            .await
+    }
+
+    /// Resolves where each partition starts and ends for `opts` (offsets,
+    /// timestamps, tails, end snapshots) without reading anything. The record
+    /// cache serves what it has of these ranges and fetches the rest.
+    pub async fn plan_consume(&self, opts: &ConsumeOptions) -> Result<Vec<PartitionRange>> {
         let offsets = self
             .partition_offsets(&opts.topic, opts.partitions.as_deref(), opts.read_committed)
             .await?;
@@ -281,9 +290,7 @@ impl Client {
                 end: (!opts.follow).then_some(o.high),
             });
         }
-
-        self.open_stream(&opts.topic, ranges, opts.follow, opts.read_committed)
-            .await
+        Ok(ranges)
     }
 
     /// Reads explicit `[start, end)` offset ranges of `topic` without a
@@ -315,7 +322,9 @@ impl Client {
         self.open_stream(topic, ranges, false, read_committed).await
     }
 
-    async fn open_stream(
+    /// Opens a group-less stream over resolved `ranges` (see
+    /// [`plan_consume`](Self::plan_consume)).
+    pub async fn open_stream(
         &self,
         topic: &str,
         ranges: Vec<PartitionRange>,
@@ -464,10 +473,44 @@ impl RecordStream {
         &self.topic
     }
 
+    /// The next offset the stream will read, per assigned partition. After a
+    /// batch, `[previous position, position)` is exactly what the broker
+    /// answered for that partition, including offsets without a record
+    /// (compaction gaps, transaction markers, aborted batches), which is what
+    /// the record cache marks as covered (RFC 0010 "Extents").
+    pub async fn positions(&self) -> BTreeMap<i32, i64> {
+        let mut out = BTreeMap::new();
+        let assigned: std::collections::HashSet<i32> = self
+            .consumer
+            .assignment()
+            .await
+            .get(&self.topic)
+            .map(|ps| ps.iter().copied().collect())
+            .unwrap_or_default();
+        for &p in self.partitions.keys().filter(|p| assigned.contains(p)) {
+            if let Some(pos) = self.consumer.position(&self.topic, p).await {
+                out.insert(p, pos);
+            }
+        }
+        out
+    }
+
     /// The next batch of records in offset order per partition; may be
     /// empty while waiting. `Ok(None)` once every partition is done (never
     /// when following).
     pub async fn next_batch(&mut self) -> Result<Option<Vec<ConsumedRecord>>> {
+        Ok(self
+            .next_batch_with_epochs()
+            .await?
+            .map(|b| b.into_iter().map(|(r, _)| r).collect()))
+    }
+
+    /// Like [`next_batch`](Self::next_batch), with each record's leader
+    /// epoch (what the record cache stores for truncation checks, RFC 0010);
+    /// `None` for old message formats.
+    pub async fn next_batch_with_epochs(
+        &mut self,
+    ) -> Result<Option<Vec<(ConsumedRecord, Option<i32>)>>> {
         if self.is_finished().await {
             return Ok(None);
         }
@@ -484,7 +527,8 @@ impl RecordStream {
                 None => self.follow,
             };
             if keep {
-                out.push(ConsumedRecord::from_krafka(r));
+                let epoch = r.leader_epoch.filter(|&e| e >= 0);
+                out.push((ConsumedRecord::from_krafka(r), epoch));
             }
         }
         self.update_done().await;

@@ -25,7 +25,7 @@ use crate::model::{
     SubjectDetail, TopicDetail, TopicRow,
 };
 use crate::mutate::{Mutation, PlanView};
-use crate::source::{Envelope, Focus, Request, StreamSpec, Update};
+use crate::source::{Envelope, Focus, OlderSpec, Request, StreamSpec, Update};
 use crate::theme::Styles;
 use crate::ui::table::TableState;
 
@@ -312,6 +312,18 @@ pub enum Hit {
     Fold(usize),
 }
 
+/// Loading records above the top of the message browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OlderState {
+    Idle,
+    Loading,
+    /// The start of the log is in the buffer.
+    Exhausted,
+}
+
+/// Records fetched per history page.
+const OLDER_PAGE: usize = 500;
+
 pub struct Messages {
     pub topic: String,
     pub records: RecordBuffer,
@@ -330,6 +342,8 @@ pub struct Messages {
     /// Find (`/`): highlights matches, `n`/`N` jump between them.
     pub find: Option<String>,
     pub finding: bool,
+    /// History paging above the top row (RFC 0010).
+    pub older: OlderState,
     find_cache: Option<(u64, String, Vec<usize>)>,
     /// The record pane has keyboard focus (fold with enter/space).
     pub pane_focus: bool,
@@ -354,6 +368,7 @@ impl Messages {
             partitions: None,
             find: None,
             finding: false,
+            older: OlderState::Idle,
             find_cache: None,
             pane_focus: false,
             collapsed: BTreeSet::new(),
@@ -586,10 +601,12 @@ impl App {
                 }
             }
             Update::Records(topic, r) => self.on_records(&topic, r),
+            Update::Older(topic, r) => self.on_older(&topic, r),
             Update::RecordsReset(topic) => {
                 if let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) {
                     m.records.clear();
                     m.error = None;
+                    m.older = OlderState::Idle;
                     m.follow = true;
                     m.collapsed.clear();
                     self.lists.remove(&ListId::Records);
@@ -639,6 +656,57 @@ impl App {
             }
             Err(e) => m.error = Some(e),
         }
+    }
+
+    /// History arrived: place it above the top row and keep the selection on
+    /// the record it was on.
+    fn on_older(&mut self, topic: &str, r: Result<Vec<DecodedRecord>, Failure>) {
+        let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) else {
+            return;
+        };
+        match r {
+            Ok(rows) if rows.is_empty() => {
+                m.older = OlderState::Exhausted;
+                self.toast(ToastKind::Info, "Reached the start of the log");
+            }
+            Ok(rows) => {
+                m.older = OlderState::Idle;
+                let n = m.records.prepend(rows);
+                let l = self.lists.entry(ListId::Records).or_default();
+                // The selected record moved down by what was added above it.
+                l.table.selected = l.table.selected.saturating_add(n);
+            }
+            Err(e) => {
+                m.older = OlderState::Idle;
+                m.error = Some(e);
+            }
+        }
+    }
+
+    /// Asks the session for older records when the selection reached the top
+    /// of the buffer and there may be more (RFC 0010 "browse model").
+    fn older_effect(&mut self) -> Vec<Effect> {
+        let Some(m) = self.messages.as_mut() else {
+            return Vec::new();
+        };
+        if m.older != OlderState::Idle || m.records.is_empty() {
+            return Vec::new();
+        }
+        let mut lowest: std::collections::BTreeMap<i32, i64> = std::collections::BTreeMap::new();
+        let mut oldest_ts = i64::MAX;
+        for r in m.records.iter() {
+            let e = lowest.entry(r.record.partition).or_insert(r.record.offset);
+            *e = (*e).min(r.record.offset);
+            oldest_ts = oldest_ts.min(r.record.timestamp);
+        }
+        m.older = OlderState::Loading;
+        vec![Effect::Request(Request::Older(OlderSpec {
+            topic: m.topic.clone(),
+            partitions: m.partitions.clone(),
+            before: lowest.into_iter().collect(),
+            before_ts: oldest_ts,
+            count: OLDER_PAGE,
+        }))]
     }
 
     // ---- lists ----
@@ -1417,8 +1485,17 @@ impl App {
     }
 
     fn scroll(&mut self, delta: isize) -> Vec<Effect> {
-        if let Some(id) = self.current_list() {
-            self.move_by(id, delta);
+        let Some(id) = self.current_list() else {
+            return Vec::new();
+        };
+        self.move_by(id, delta);
+        // Scrolling up into the top row of the message browser pages in
+        // older history from the record cache / broker.
+        if id == ListId::Records
+            && delta < 0
+            && self.list_ref(id).is_some_and(|l| l.table.selected == 0)
+        {
+            return self.older_effect();
         }
         Vec::new()
     }
@@ -2272,6 +2349,53 @@ mod tests {
             update: Update::Records("orders".into(), Ok(rows)),
         });
         a
+    }
+
+    #[test]
+    fn scrolling_above_the_top_pages_in_history_and_keeps_the_selection() {
+        let mut a = messages_app();
+        let first = a
+            .messages
+            .as_ref()
+            .unwrap()
+            .records
+            .get(0)
+            .unwrap()
+            .record
+            .offset;
+        let e = key(&mut a, KeyCode::Char('g'));
+        let [Effect::Request(Request::Older(spec))] = &e[..] else {
+            panic!("expected an Older request, got {e:?}");
+        };
+        assert_eq!(spec.topic, "orders");
+        assert!(spec.before.iter().any(|&(_, o)| o <= first));
+        assert!(
+            key(&mut a, KeyCode::Char('k')).is_empty(),
+            "one page in flight at a time"
+        );
+        let older = Demo::records_at("orders", T0 - 600.0, 30);
+        let n = older.len();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Older("orders".into(), Ok(older)),
+        });
+        let m = a.messages.as_ref().unwrap();
+        assert_eq!(m.records.len(), 60 + n);
+        assert_eq!(
+            a.selected(ListId::Records),
+            Some(n),
+            "the selected record is still the one that was on top"
+        );
+        // Nothing older: told once, and no more requests.
+        let again = key(&mut a, KeyCode::Char('g'));
+        assert!(matches!(&again[..], [Effect::Request(Request::Older(_))]));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Older("orders".into(), Ok(Vec::new())),
+        });
+        assert!(a.toasts.iter().any(|t| t.text.contains("start of the log")));
+        key(&mut a, KeyCode::Char('g'));
+        assert!(key(&mut a, KeyCode::Char('k')).is_empty());
     }
 
     #[test]

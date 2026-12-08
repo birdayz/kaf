@@ -98,6 +98,17 @@ struct Cli {
     #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
     verbose: u8,
 
+    /// Use the local record cache: auto (interactive reads, query, group peek), on, off
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_CACHE",
+        value_name = "MODE",
+        default_value = "auto",
+        value_parser = clap::value_parser!(kaf_core::cache::CacheMode)
+    )]
+    cache: kaf_core::cache::CacheMode,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -143,6 +154,9 @@ enum Command {
     /// Interactive terminal UI
     #[cfg(feature = "tui")]
     Ui(cmd::ui::UiArgs),
+    /// Inspect and manage the local record cache
+    #[command(subcommand)]
+    Cache(cmd::cache::CacheCmd),
     /// Generate shell completions (also of cluster, topic and group names)
     Completion {
         #[arg(value_enum)]
@@ -169,6 +183,8 @@ pub struct Ctx {
     /// `--kube-context` / `--kube-namespace`: where Kubernetes discovery looks.
     pub kube_context: Option<String>,
     pub kube_namespace: Option<String>,
+    /// `--cache`: whether reads go through the record cache (RFC 0010).
+    pub cache_mode: kaf_core::cache::CacheMode,
     /// Started tunnels (RFC 0007), one per `via`; they live as long as the command.
     pub routes: std::sync::Mutex<std::collections::HashMap<String, Arc<Route>>>,
 }
@@ -176,6 +192,22 @@ pub struct Ctx {
 impl Ctx {
     pub fn profile(&self) -> anyhow::Result<Profile> {
         Ok(Profile::select(&self.config, &self.overrides)?)
+    }
+
+    /// The record cache for the selected cluster when this read should use
+    /// it: `--cache` and the cluster's `cache:` setting decide, `auto_default`
+    /// is the caller's answer for `--cache auto` (RFC 0010).
+    pub fn record_cache(
+        &self,
+        auto_default: bool,
+    ) -> anyhow::Result<Option<kaf_core::cache::RecordCache>> {
+        let profile = self.profile()?;
+        let settings = kaf_core::cache::CacheSettings::resolve(&self.config, &profile.cluster)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(settings
+            .enabled(self.cache_mode, auto_default)
+            .then(|| settings.open())
+            .flatten())
     }
 
     pub async fn connect(&self) -> anyhow::Result<kaf_core::client::Client> {
@@ -326,6 +358,7 @@ fn needs_cluster(c: &Command) -> bool {
         | Command::K8s(_)
         | Command::Completion { .. }
         | Command::Generate(_) => false,
+        Command::Cache(c) => c.needs_cluster(),
         #[cfg(feature = "mcp")]
         Command::Mcp(_) => false,
         _ => true,
@@ -371,6 +404,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
         },
         out: Out::new(cli.output, cli.no_headers, cli.color).with_arrange(cli.columns, cli.sort),
         yes: cli.yes,
+        cache_mode: cli.cache,
         kube_context: cli.kube_context.clone(),
         kube_namespace: cli.kube_namespace.clone(),
         routes: Default::default(),
@@ -401,6 +435,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             Command::Doctor(a) => cmd::doctor::run(&ctx, a).await,
             Command::Groups(a) => cmd::group::list(&ctx, a).await,
             Command::Group(c) => cmd::group::run(&ctx, c).await,
+            Command::Cache(c) => cmd::cache::run(&ctx, c).await,
             Command::Consume(a) => cmd::consume::consume(&ctx, a).await,
             Command::Produce(a) => cmd::produce::produce(&ctx, a).await,
             Command::Query(a) => cmd::consume::query(&ctx, a).await,

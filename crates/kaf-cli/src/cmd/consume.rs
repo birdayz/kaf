@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
 
 use clap::Args;
-use kaf_core::client::{ConsumeOptions, GroupConsumeOptions, RecordStream, StartOffset};
+use kaf_core::cache::{RecordSource, cached_consume};
+use kaf_core::client::{ConsumeOptions, GroupConsumeOptions, StartOffset};
 use kaf_core::codec::Decoder;
 use kaf_core::record::decode::DecoderChain;
 use kaf_core::record::filter::{HeaderFilter, RecordFilter};
@@ -103,6 +105,10 @@ pub struct ConsumeArgs {
     output: OutputArgs,
     #[command(flatten)]
     decode: DecodeArgs,
+    /// What `--cache auto` means for this command (RFC 0010); `None`: on for
+    /// a terminal.
+    #[arg(skip)]
+    cache_auto: Option<bool>,
 }
 
 #[derive(Args)]
@@ -171,6 +177,8 @@ pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
             },
             output: OutputArgs::default(),
             decode: a.decode,
+            // Key lookups repeat; the key index makes them cheap (RFC 0010).
+            cache_auto: Some(true),
         },
     )
     .await
@@ -180,7 +188,7 @@ pub async fn query(ctx: &Ctx, a: QueryArgs) -> anyhow::Result<()> {
 /// same formats (`-o`), decoders and C1 termination. Returns records printed.
 pub async fn print_peek(
     ctx: &Ctx,
-    mut stream: RecordStream,
+    mut stream: RecordSource,
     output: OutputArgs,
     decoder: &DecoderChain,
     codec: &Decoder,
@@ -236,6 +244,7 @@ impl ConsumeArgs {
             },
             output: OutputArgs::default(),
             decode: DecodeArgs::default(),
+            cache_auto: None,
         }
     }
 }
@@ -288,7 +297,7 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     // Before connecting: bad .proto files or proto types fail fast.
     let (decoder, codec) = a.decode.build(ctx)?;
 
-    let client = ctx.connect().await?;
+    let client = Arc::new(ctx.connect().await?);
     let mut partitions = (!a.partitions.is_empty()).then(|| a.partitions.clone());
     let mut routed = None;
     if let Some(key) = &a.filter.key
@@ -342,26 +351,42 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
                     "note: consuming as group {group:?} without --commit; the group's offsets will not move"
                 );
             }
-            client
-                .consume_group(&GroupConsumeOptions {
-                    group: group.clone(),
-                    topic: a.topic.clone(),
-                    reset,
-                    follow: a.follow,
-                    read_committed: a.read_committed,
-                })
-                .await?
+            RecordSource::Plain(Box::new(
+                client
+                    .consume_group(&GroupConsumeOptions {
+                        group: group.clone(),
+                        topic: a.topic.clone(),
+                        reset,
+                        follow: a.follow,
+                        read_committed: a.read_committed,
+                    })
+                    .await?,
+            ))
         }
         None => {
-            client
-                .consume(&ConsumeOptions {
+            // RFC 0010: bounded reads go through the record cache (never
+            // `-f`, which is unbounded and would only fill it).
+            let cache = if a.follow {
+                None
+            } else {
+                ctx.record_cache(a.cache_auto.unwrap_or_else(|| io::stdout().is_terminal()))?
+            };
+            let source = cached_consume(
+                &client,
+                cache,
+                &ConsumeOptions {
                     topic: a.topic.clone(),
                     partitions,
                     start,
                     follow: a.follow,
                     read_committed: a.read_committed,
-                })
-                .await?
+                },
+            )
+            .await?;
+            match &a.filter.key {
+                Some(k) => source.with_key(k.as_bytes()),
+                None => source,
+            }
         }
     };
     if let Some((p, strategy)) = routed
@@ -404,7 +429,7 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
 
 /// Reads until the end snapshot, a limit, or Ctrl-C; returns records printed.
 async fn run(
-    stream: &mut RecordStream,
+    stream: &mut RecordSource,
     writer: &RecordWriter<'_>,
     filter: &RecordFilter,
     a: &ConsumeArgs,
@@ -469,7 +494,7 @@ async fn run(
 }
 
 async fn commit(
-    stream: &RecordStream,
+    stream: &RecordSource,
     a: &ConsumeArgs,
     consumed: &BTreeMap<i32, i64>,
 ) -> anyhow::Result<()> {

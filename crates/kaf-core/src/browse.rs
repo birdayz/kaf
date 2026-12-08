@@ -51,7 +51,9 @@ impl RecordBuffer {
             items: VecDeque::new(),
             capacity: capacity.max(1),
             order,
-            next_seq: 0,
+            // Room below for `prepend` (history paging): sequence numbers
+            // of older records count down from the oldest one.
+            next_seq: 1 << 40,
             received: 0,
             dropped: 0,
             version: 0,
@@ -159,6 +161,40 @@ impl RecordBuffer {
             self.version += 1;
         }
         excess
+    }
+
+    /// Adds records older than everything in the buffer (history paging,
+    /// RFC 0010), given oldest first. They get sequence numbers just below the
+    /// current oldest, so existing numbers stay valid. When the buffer is
+    /// full the newest records are dropped to make room. Timestamp order
+    /// inserts them where they sort. Returns how many were added.
+    pub fn prepend(&mut self, records: impl IntoIterator<Item = DecodedRecord>) -> usize {
+        let rows: Vec<DecodedRecord> = records.into_iter().collect();
+        let n = rows.len();
+        if n == 0 {
+            return 0;
+        }
+        if self.order == RecordOrder::Timestamp {
+            self.extend(rows);
+            return n;
+        }
+        let front = self.items.front().map_or(self.next_seq, |(s, _)| *s);
+        for (i, r) in rows.into_iter().rev().enumerate() {
+            self.items.push_front((front - 1 - i as u64, r));
+        }
+        self.received += n as u64;
+        let excess = self.items.len().saturating_sub(self.capacity);
+        if excess > 0 {
+            let keep = self.items.len() - excess;
+            self.items.truncate(keep);
+            self.dropped += excess as u64;
+            // Keep sequence numbers contiguous for `index_of`.
+            if let Some((s, _)) = self.items.back() {
+                self.next_seq = s + 1;
+            }
+        }
+        self.version += 1;
+        n
     }
 
     pub fn clear(&mut self) {
@@ -315,6 +351,21 @@ mod tests {
         assert_eq!(b.index_of(seq1), None, "dropped records are gone");
         let seq4 = b.seq(2).unwrap();
         assert_eq!(b.index_of(seq4), Some(2));
+    }
+
+    #[test]
+    fn prepend_adds_older_records_with_stable_sequence_numbers() {
+        let mut b = RecordBuffer::new(5, RecordOrder::Arrival);
+        b.extend((10..13).map(|i| rec(0, i, i)));
+        let seq = b.seq(1).unwrap();
+        assert_eq!(b.prepend((7..10).map(|i| rec(0, i, i))), 3);
+        let offsets: Vec<i64> = b.iter().map(|r| r.record.offset).collect();
+        assert_eq!(offsets, [7, 8, 9, 10, 11], "newest dropped at capacity");
+        assert_eq!(b.get(b.index_of(seq).unwrap()).unwrap().record.offset, 11);
+        // Appending after a prepend keeps sequence numbers contiguous.
+        b.extend([rec(0, 13, 13)]);
+        let seqs: Vec<u64> = (0..b.len()).map(|i| b.seq(i).unwrap()).collect();
+        assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
     }
 
     #[test]
