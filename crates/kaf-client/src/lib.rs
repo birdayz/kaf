@@ -7,6 +7,7 @@
 mod auth;
 #[cfg(feature = "aws")]
 mod aws;
+mod cache_support;
 mod cluster;
 mod error;
 mod groups;
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use krafka::admin::AdminClient;
 
+pub use cache_support::{EpochEnd, TopicIdentity};
 pub use error::{Error, Result};
 pub use groups::{
     BrokerFailure, CommittedOffset, GroupDescription, GroupLag, GroupListing, GroupListings,

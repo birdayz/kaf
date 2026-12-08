@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod cluster;
 pub mod codec_args;
 pub mod completion;

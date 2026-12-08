@@ -20,6 +20,8 @@ dirs.workspace = true
 fastrand.workspace = true
 futures.workspace = true
 jiff.workspace = true
+kaf-cache.workspace = true
+memchr.workspace = true
 kaf-client.workspace = true
 kaf-k8s.workspace = true
 kaf-tunnel.workspace = true
@@ -40,7 +42,6 @@ tokio.workspace = true
 kaf-testkit.workspace = true
 krafka.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

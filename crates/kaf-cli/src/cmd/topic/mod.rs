@@ -173,7 +173,7 @@ fn hint(e: ClientError) -> anyhow::Error {
 }
 
 /// `3.4 GiB`: binary units, one decimal from KiB up.
-fn human_bytes(n: i64) -> String {
+pub(crate) fn human_bytes(n: i64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     if n.abs() < 1024 {
         return format!("{n} B");

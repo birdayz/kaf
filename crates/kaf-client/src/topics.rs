@@ -949,7 +949,7 @@ fn topic_error(topic: &str, e: KrafkaError) -> Error {
 }
 
 /// Kafka's textual topic ID: URL-safe base64 without padding (`Uuid.toString`).
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
