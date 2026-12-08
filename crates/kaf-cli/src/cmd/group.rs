@@ -15,6 +15,7 @@ use serde::Serialize;
 use super::topic::ensure_writable;
 use crate::Ctx;
 use crate::cmd::codec_args::DecodeArgs;
+use crate::cmd::consume::OutputArgs;
 use crate::output::{Cell, Column, Style, Table, bar, group_digits};
 
 /// Width of inline lag bars.
@@ -127,6 +128,8 @@ pub enum GroupCmd {
         #[arg(long)]
         read_committed: bool,
         #[command(flatten)]
+        output: OutputArgs,
+        #[command(flatten)]
         decode: DecodeArgs,
     },
     /// Delete consumer groups (they must have no active members)
@@ -198,6 +201,7 @@ pub async fn run(ctx: &Ctx, cmd: GroupCmd) -> anyhow::Result<()> {
             before,
             after,
             read_committed,
+            output,
             decode,
         } => {
             let sel = PeekSelection {
@@ -207,7 +211,7 @@ pub async fn run(ctx: &Ctx, cmd: GroupCmd) -> anyhow::Result<()> {
                 after,
                 read_committed,
             };
-            peek(ctx, &group, &sel, &decode).await
+            peek(ctx, &group, &sel, output, &decode).await
         }
         GroupCmd::Delete { groups } => delete(ctx, &groups).await,
         GroupCmd::DeleteOffsets {
@@ -642,9 +646,11 @@ async fn peek(
     ctx: &Ctx,
     group: &str,
     sel: &PeekSelection,
+    output: OutputArgs,
     decode: &DecodeArgs,
 ) -> anyhow::Result<()> {
-    // Bad decoder flags fail before connecting.
+    // Bad flags fail before connecting.
+    output.resolve(ctx)?;
     let (decoder, codec) = decode.build(ctx)?;
     let client = ctx.connect().await?;
     // Unknown groups are an error, not an empty result.
@@ -696,7 +702,8 @@ async fn peek(
         let stream = client
             .consume_ranges(&topic, &ranges, sel.read_committed)
             .await?;
-        printed += crate::cmd::consume::print_peek(ctx, stream, &decoder, &codec).await?;
+        printed +=
+            crate::cmd::consume::print_peek(ctx, stream, output.clone(), &decoder, &codec).await?;
     }
     if printed == 0 {
         note("No records at the committed offsets (the group may be caught up).");
