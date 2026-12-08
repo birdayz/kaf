@@ -172,7 +172,11 @@ fn only_the_cli_main_exits_the_process() {
             if l.starts_with("//") {
                 continue;
             }
-            if (l.contains("process::exit(") || l.contains("unsafe {")) && !is_main {
+            // The one reviewed `unsafe`: the mmap wrapper (RFC 0010).
+            let is_mmap = f.ends_with("kaf-cache/src/mmap.rs");
+            if (l.contains("process::exit(") && !is_main)
+                || (l.contains("unsafe {") && !is_main && !is_mmap)
+            {
                 offenders.push(format!("{}:{}", f.display(), i + 1));
             }
         }

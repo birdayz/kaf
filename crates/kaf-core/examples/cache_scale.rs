@@ -75,7 +75,10 @@ async fn produce(c: &Client, topic: &str, n: u64, partitions: i32) {
             name: topic.into(),
             partitions,
             replication_factor: -1,
-            configs: vec![("retention.ms".into(), "-1".into()), ("retention.bytes".into(), "-1".into())],
+            configs: vec![
+                ("retention.ms".into(), "-1".into()),
+                ("retention.bytes".into(), "-1".into()),
+            ],
         },
         false,
     )
