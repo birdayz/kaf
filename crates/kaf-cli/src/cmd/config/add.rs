@@ -11,6 +11,7 @@ use kaf_core::onboarding::{
     self, ConfluentInput, Imported, MskAuth, MskInput, RedpandaInput, SecretStore, Stored,
 };
 use kaf_core::profile::Profile;
+use kaf_core::sr_probe::{self, Detected, DetectedAuth, ProbeOptions};
 
 use crate::Ctx;
 use crate::output::Style;
@@ -30,6 +31,9 @@ pub struct AddCommon {
     /// Replace an existing cluster with the same name
     #[arg(long)]
     pub force: bool,
+    /// Don't look for a Schema Registry next to the brokers when none is given
+    #[arg(long)]
+    pub no_sr_probe: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -464,6 +468,7 @@ pub async fn add(
     for w in warnings {
         warn(ctx, w);
     }
+    detect_registry(ctx, &mut cluster, common).await;
     let stored = onboarding::store_secrets(&mut cluster, common.secret_store.into())?;
     report_stored(ctx, &stored);
     let replaced = ctx.config.upsert_cluster(cluster.clone());
@@ -481,6 +486,59 @@ pub async fn add(
         check(ctx, &cluster).await;
     }
     Ok(())
+}
+
+/// Looks for a Schema Registry when the cluster has none and uses what it
+/// finds, saying so on stderr (RFC 0005). Never fails the command.
+async fn detect_registry(ctx: &Ctx, cluster: &mut Cluster, common: &AddCommon) {
+    if common.no_sr_probe || sr_probe::skip_reason(cluster).is_some() {
+        return;
+    }
+    if let Some(found) = sr_probe::detect(cluster, &probe_options()).await {
+        report_detected(ctx, &found, "Detected");
+        found.apply(cluster);
+    }
+}
+
+/// Probe settings; `KAF_SR_PROBE_PORTS=18081,8081` overrides the registry ports
+/// (for setups that publish the registry on another port, and for tests).
+pub fn probe_options() -> ProbeOptions {
+    let mut opts = ProbeOptions::default();
+    if let Ok(v) = std::env::var("KAF_SR_PROBE_PORTS") {
+        let ports: Vec<u16> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if !ports.is_empty() {
+            opts.ports = ports;
+        }
+    }
+    opts
+}
+
+/// One-line description of a detection result; `verb` is "Detected" or "Found".
+pub fn report_detected(ctx: &Ctx, found: &Detected, verb: &str) {
+    match found.auth {
+        DetectedAuth::None => eprintln!(
+            "{} {verb} Schema Registry at {}{}",
+            ctx.out.paint("✓", Style::Good),
+            found.url,
+            if verb == "Detected" {
+                " (--no-sr-probe skips this check)."
+            } else {
+                "."
+            }
+        ),
+        DetectedAuth::KafkaCredentials => eprintln!(
+            "{} {verb} Schema Registry at {}, using the cluster's SASL user as its login.",
+            ctx.out.paint("✓", Style::Good),
+            found.url
+        ),
+        DetectedAuth::Required => warn(
+            ctx,
+            &format!(
+                "{verb} Schema Registry at {}, but it requires credentials kaf doesn't have; set schema-registry-credentials with `kaf config edit`.",
+                found.url
+            ),
+        ),
+    }
 }
 
 pub fn validate(c: &Cluster) -> anyhow::Result<()> {
@@ -681,6 +739,7 @@ async fn upsert(
         for w in &warnings {
             warn(ctx, w);
         }
+        detect_registry(ctx, &mut cluster, common).await;
         let stored = onboarding::store_secrets(&mut cluster, common.secret_store.into())?;
         report_stored(ctx, &stored);
         let replaced = ctx.config.upsert_cluster(cluster.clone());

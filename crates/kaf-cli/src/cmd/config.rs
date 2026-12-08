@@ -9,6 +9,7 @@ use kaf_core::config::{Cluster, Config, Credentials};
 use kaf_core::onboarding;
 use kaf_core::profile::Profile;
 use kaf_core::secret;
+use kaf_core::sr_probe;
 use serde::Serialize;
 
 use self::add::{AddCommon, AddProvider, AuthArgs, ImportCmd};
@@ -39,6 +40,8 @@ pub enum ConfigCmd {
     Import(Box<ImportCmd>),
     /// Open the config in $EDITOR and validate it before saving
     Edit,
+    /// Look for a Schema Registry next to a cluster's brokers
+    DetectSr(DetectSr),
     /// Print the config with secrets redacted
     View,
 }
@@ -50,6 +53,27 @@ pub struct AddCmd {
     provider: Option<AddProvider>,
     #[command(flatten)]
     common: AddCommon,
+}
+
+#[derive(Args)]
+pub struct DetectSr {
+    /// Cluster to probe [default: the selected cluster]
+    name: Option<String>,
+    /// Registry port to try, repeatable [default: 8081]
+    #[arg(long = "port", value_name = "PORT")]
+    ports: Vec<u16>,
+    /// Write the detected URL (and credentials) into the config
+    #[arg(long)]
+    save: bool,
+}
+
+#[derive(Serialize)]
+struct DetectedRow {
+    cluster: String,
+    url: String,
+    /// none | kafka-credentials | required
+    auth: &'static str,
+    saved: bool,
 }
 
 #[derive(Args)]
@@ -157,6 +181,7 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
         }
         ConfigCmd::Import(c) => add::import(ctx, *c).await,
         ConfigCmd::Edit => edit(ctx),
+        ConfigCmd::DetectSr(a) => detect_sr(ctx, a).await,
         ConfigCmd::View => {
             let mut c = ctx.config.clone();
             for cl in &mut c.clusters {
@@ -246,6 +271,60 @@ fn get_clusters(ctx: &Ctx) -> anyhow::Result<()> {
         ]);
     }
     ctx.out.list(&rows, t, |r| r.name.clone())?;
+    Ok(())
+}
+
+/// `kaf config detect-sr`: the same probe as when adding a cluster, for an
+/// existing one. The URL goes to stdout, diagnostics to stderr.
+async fn detect_sr(ctx: &mut Ctx, a: DetectSr) -> anyhow::Result<()> {
+    let name = a
+        .name
+        .or_else(|| ctx.overrides.cluster.clone())
+        .or_else(|| Some(ctx.config.current_cluster.clone()).filter(|c| !c.is_empty()))
+        .context("no cluster selected; pass NAME or run `kaf config use-cluster NAME`")?;
+    let Some(existing) = ctx.config.cluster(&name) else {
+        bail!("cluster {name:?} not found in config; run `kaf config get-clusters`");
+    };
+    let mut probe = existing.clone();
+    if !probe.schema_registry_url.is_empty() {
+        eprintln!("Currently configured: {}", probe.schema_registry_url);
+        probe.schema_registry_url.clear();
+    }
+    if let Some(why) = sr_probe::skip_reason(&probe) {
+        bail!("not probing {name:?}: {why}");
+    }
+    let mut opts = add::probe_options();
+    if !a.ports.is_empty() {
+        opts.ports = a.ports;
+    }
+    let Some(found) = sr_probe::detect(&probe, &opts).await else {
+        let tried = sr_probe::candidates(&probe, &[], &opts.ports).join(", ");
+        bail!(
+            "no Schema Registry found for {name:?} (tried {tried}); if it runs elsewhere set schema-registry-url with `kaf config edit`, or try another port with --port"
+        );
+    };
+    add::report_detected(ctx, &found, "Found");
+    let saved = a.save;
+    if saved {
+        let mut updated = existing.clone();
+        found.apply(&mut updated);
+        ctx.config.upsert_cluster(updated);
+        ctx.config.save(&ctx.config_path)?;
+        eprintln!("Saved to cluster {name:?}.");
+    } else {
+        eprintln!("Not saved; add --save to write it to the config.");
+    }
+    let row = DetectedRow {
+        cluster: name,
+        url: found.url.clone(),
+        auth: match found.auth {
+            sr_probe::DetectedAuth::None => "none",
+            sr_probe::DetectedAuth::KafkaCredentials => "kafka-credentials",
+            sr_probe::DetectedAuth::Required => "required",
+        },
+        saved,
+    };
+    ctx.out.object(&row, |w| writeln!(w, "{}", row.url))?;
     Ok(())
 }
 
