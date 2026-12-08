@@ -2,7 +2,7 @@
 
 mod config;
 mod create;
-mod describe;
+pub(crate) mod describe;
 mod partition_check;
 mod partitions;
 
@@ -167,7 +167,7 @@ fn hint(e: ClientError) -> anyhow::Error {
         _ => None,
     };
     match hint {
-        Some(h) => anyhow::anyhow!("{e}\nhint: {h}"),
+        Some(h) => crate::exit::with_message(e.clone(), format!("{e}\nhint: {h}")),
         None => e.into(),
     }
 }

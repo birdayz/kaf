@@ -80,6 +80,7 @@ unicode-width.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+kaf-testkit.workspace = true
 krafka.workspace = true
 tempfile.workspace = true
 

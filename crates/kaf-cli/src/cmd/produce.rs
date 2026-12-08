@@ -298,6 +298,18 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
     // Resolve schemas before connecting: typos and missing subjects fail fast.
     let encoder = a.encode.build(ctx, &a.topic).await?;
     let client = ctx.connect().await?;
+    // Metadata-only check first: asking the producer waits out the whole metadata
+    // timeout (60 s) for a topic that does not exist. A topic created a moment
+    // ago may not be visible on every broker yet, so allow a short grace.
+    let partitions = partition_count_with_grace(&client, &a.topic)
+        .await
+        .map_err(|e| match e {
+            kaf_core::client::Error::TopicNotFound(_) => crate::exit::with_message(
+                e.clone(),
+                format!("{e}; create it with `kaf topic create {}`", a.topic),
+            ),
+            e => e.into(),
+        })?;
     let producer = client
         .producer(&ProducerOptions {
             acks: match a.acks {
@@ -317,10 +329,6 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
             transactional_id: a.transactional_id.clone(),
         })
         .await?;
-    let partitions = producer
-        .partition_count(&a.topic)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}; create it with `kaf topic create {}`", a.topic))?;
 
     let recipe = Recipe {
         format: match a.input {
@@ -691,4 +699,22 @@ fn strip_line(e: &RecordError, line: u64) -> String {
     s.strip_prefix(&format!("line {line}: "))
         .map(str::to_string)
         .unwrap_or(s)
+}
+
+/// Partitions of `topic`; a missing topic is retried for a few seconds, since
+/// metadata of a freshly created topic reaches the brokers asynchronously.
+async fn partition_count_with_grace(
+    client: &kaf_core::client::Client,
+    topic: &str,
+) -> Result<i32, kaf_core::client::Error> {
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        match client.partition_count(topic).await {
+            Err(kaf_core::client::Error::TopicNotFound(_)) if start.elapsed() < GRACE => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            other => return other,
+        }
+    }
 }

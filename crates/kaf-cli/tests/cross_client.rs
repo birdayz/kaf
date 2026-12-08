@@ -18,6 +18,8 @@ struct Env {
     registry: String,
     dir: tempfile::TempDir,
     script: PathBuf,
+    /// Deletes topics and subjects when the test ends, also on failure.
+    cleanup: kaf_testkit::Cleanup,
 }
 
 fn env() -> Option<Env> {
@@ -54,11 +56,13 @@ fn env() -> Option<Env> {
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config"), "clusters: []\n").unwrap();
+    let cleanup = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
     Some(Env {
         brokers,
         registry,
         dir,
         script,
+        cleanup,
     })
 }
 
@@ -140,6 +144,7 @@ fn confluent_serializers_to_kaf_and_back() {
         .map(|s| format!("{base}-{s}"))
         .collect();
     for t in &topics {
+        e.cleanup.topic(t.as_str());
         e.ok(&["topic", "create", t, "-p", "1", "-y"], b"");
     }
     e.confluent(&["produce", &base]);
@@ -180,6 +185,7 @@ fn confluent_serializers_to_kaf_and_back() {
     // same registered schemas, and let Confluent's deserializers read them.
     let copies: Vec<String> = topics.iter().map(|t| format!("{t}-copy")).collect();
     for (src, dst) in topics.iter().zip(&copies) {
+        e.cleanup.topic(dst.as_str());
         e.ok(&["topic", "create", dst, "-p", "1", "-y"], b"");
         let lines = e.ok(&["consume", src, "-o", "jsonl"], b"");
         e.ok(&["produce", dst, "--input", "jsonl"], lines.as_bytes());
@@ -209,6 +215,7 @@ fn confluent_serializers_to_kaf_and_back() {
 
     // Fresh records written by kaf from JSON with the subject's schema.
     let fresh = format!("{base}-fresh");
+    e.cleanup.topic(fresh.as_str());
     e.ok(&["topic", "create", &fresh, "-p", "1", "-y"], b"");
     e.ok(
         &["produce", &fresh, "--value-schema", &format!("{}-value", topics[0])],

@@ -1,7 +1,7 @@
 //! Consume/produce against a real broker. Skipped unless KAF_TEST_BROKERS is
 //! set (e.g. `localhost:9092`).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kaf_client::{
     Bytes, Client, ConnectSpec, ConsumeOptions, ConsumedRecord, Header, ProduceRecord,
@@ -20,15 +20,17 @@ fn brokers() -> Option<String> {
 }
 
 fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("records-it-{name}-{nanos}")
+    kaf_testkit::unique(&format!("records-it-{name}"))
 }
 
-async fn setup(brokers: &str, name: &str, partitions: i32) -> (Client, krafka::Kafka, String) {
-    let topic = unique(name);
+/// The topic is deleted when the returned guard drops (also on failure).
+async fn setup(
+    brokers: &str,
+    name: &str,
+    partitions: i32,
+) -> (Client, krafka::Kafka, String, kaf_testkit::Cleanup) {
+    let guard = kaf_testkit::Cleanup::new(brokers);
+    let topic = guard.topic(unique(name));
     let kafka = krafka::Kafka::builder(brokers).connect().await.unwrap();
     let created = kafka
         .admin()
@@ -59,7 +61,7 @@ async fn setup(brokers: &str, name: &str, partitions: i32) -> (Client, krafka::K
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    (client, kafka, topic)
+    (client, kafka, topic, guard)
 }
 
 /// Reads until the stream ends; fails if it doesn't within 30 s (audit C1).
@@ -96,7 +98,7 @@ fn values(rs: &[ConsumedRecord]) -> Vec<String> {
 #[tokio::test]
 async fn terminates_when_log_ends_with_transaction_markers() {
     let Some(b) = brokers() else { return };
-    let (client, kafka, topic) = setup(&b, "txn", 1).await;
+    let (client, kafka, topic, _guard) = setup(&b, "txn", 1).await;
     let txn = kafka
         .producer()
         .build_transactional(unique("txn-id"))
@@ -133,7 +135,7 @@ async fn terminates_when_log_ends_with_transaction_markers() {
 #[tokio::test]
 async fn offsets_at_or_past_the_end_terminate_empty() {
     let Some(b) = brokers() else { return };
-    let (client, _kafka, topic) = setup(&b, "end", 2).await;
+    let (client, _kafka, topic, _guard) = setup(&b, "end", 2).await;
     assert!(
         read_all(&client, opts(&topic, StartOffset::Earliest, false))
             .await
@@ -178,7 +180,7 @@ async fn offsets_at_or_past_the_end_terminate_empty() {
 #[tokio::test]
 async fn produce_preserves_nulls_empties_headers_and_timestamps() {
     let Some(b) = brokers() else { return };
-    let (client, _kafka, topic) = setup(&b, "nulls", 1).await;
+    let (client, _kafka, topic, _guard) = setup(&b, "nulls", 1).await;
     let producer = client.producer(&ProducerOptions::default()).await.unwrap();
     let sent = vec![
         ProduceRecord {

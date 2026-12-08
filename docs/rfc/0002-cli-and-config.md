@@ -27,7 +27,9 @@ Redpanda Cloud, Amazon MSK and Azure Event Hubs.
 | `-v` / `-vv` | `KAF_LOG` | Debug / protocol trace to stderr (`tracing`; `KAF_LOG` is an `EnvFilter` directive and wins over `-v`). kaf 0.2's `-v` switched on sarama logging |
 | `--color auto\|always\|never` | `NO_COLOR` | Color control |
 
-`--timeout` is specified here but not implemented yet.
+`--timeout` is specified here but not implemented yet (each operation has its own deadline).
+Added by the 2026-12 review: `--columns NAMES` and `--sort [-]COLUMN` (RFC 0009) apply to every table
+(`table`, `wide`, `tsv`); JSON/YAML output is never reshaped.
 
 Resolution order for every setting: flag → env → selected cluster in config →
 built-in default (`localhost:9092`, no auth).
@@ -133,8 +135,8 @@ Implementation notes (records, amended with the implementation):
 | kaf 0.2 | kaf 2 | | Notes |
 |---------|-------|-|-------|
 | `nodes`, `node ls` | same | = | adds rack, `-o` |
-| | `node describe ID` | + | broker configs (*not implemented yet*) |
-| | `cluster info` | + | cluster ID, controller, broker version/flavor (Kafka / Redpanda / MSK / Confluent) (*not implemented yet*) |
+| | `node describe ID [--all-configs]` | + | broker configs (non-default ones unless `--all-configs`); implemented in the 2026-12 review |
+| | `cluster info` | + | cluster ID, controller, broker version/flavor (Kafka / Redpanda / MSK / Confluent). *Not implemented yet*: `kaf nodes -o json` and `kaf doctor` (flavor) cover the pieces; the MCP `cluster` tool has the combined view |
 | | `doctor` | + | connectivity diagnosis, see below |
 | `config add-cluster N -b ... [--broker-version]` | same | Δ | gains auth flags (`--security-protocol --sasl-mechanism --username --password --token --client-id --client-secret --token-url --scopes --ca-file --client-cert --client-key --insecure --aws-profile --aws-region`); `--broker-version` accepted and ignored (ApiVersions negotiation); runs the connectivity check |
 | `config add-eventhub N --eh-connstring` | same | = | |

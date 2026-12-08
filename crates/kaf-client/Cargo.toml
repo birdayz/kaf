@@ -26,6 +26,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+kaf-testkit.workspace = true
 
 [lints]
 workspace = true

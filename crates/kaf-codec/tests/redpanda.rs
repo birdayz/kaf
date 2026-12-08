@@ -3,7 +3,6 @@
 //! e.g. `http://localhost:18081`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryConfig, SchemaType};
 use kaf_codec::{
@@ -12,7 +11,9 @@ use kaf_codec::{
 };
 use serde_json::json;
 
-fn registry(context: &str) -> Option<Arc<RegistryClient>> {
+/// The client and a guard that deletes the registered subjects when the test
+/// ends (also on failure).
+fn registry(context: &str) -> Option<(Arc<RegistryClient>, kaf_testkit::Cleanup)> {
     let url = match std::env::var("KAF_TEST_SCHEMA_REGISTRY") {
         Ok(u) if !u.is_empty() => u,
         _ => {
@@ -22,15 +23,12 @@ fn registry(context: &str) -> Option<Arc<RegistryClient>> {
     };
     let mut cfg = RegistryConfig::new(&url);
     cfg.context = context.to_string();
-    Some(Arc::new(RegistryClient::new(cfg).unwrap()))
+    let guard = kaf_testkit::Cleanup::registry_only(&url);
+    Some((Arc::new(RegistryClient::new(cfg).unwrap()), guard))
 }
 
 fn unique(name: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("schema-it-{name}-{n}")
+    kaf_testkit::unique(&format!("schema-it-{name}"))
 }
 
 type Headers = Vec<(String, Option<Vec<u8>>)>;
@@ -45,9 +43,11 @@ async fn cleanup(reg: &RegistryClient, subjects: &[Subject]) {
 
 #[tokio::test]
 async fn json_schema_with_references_and_validation() {
-    let Some(reg) = registry(".") else { return };
-    let addr = Subject::new(unique("address"));
-    let user = Subject::new(unique("user-value"));
+    let Some((reg, guard)) = registry(".") else {
+        return;
+    };
+    let addr = Subject::new(guard.subject(unique("address")));
+    let user = Subject::new(guard.subject(unique("user-value")));
     let r = reg
         .register(
             &addr,
@@ -119,8 +119,12 @@ async fn json_schema_with_references_and_validation() {
 #[tokio::test]
 async fn contexts_scope_ids_and_subjects() {
     let ctx = format!(".{}", unique("ctx"));
-    let Some(reg) = registry(&ctx) else { return };
-    let subject = Subject::in_context(unique("ctx-value"), &ctx);
+    let Some((reg, guard)) = registry(&ctx) else {
+        return;
+    };
+    let name = unique("ctx-value");
+    guard.subject(format!(":{ctx}:{name}"));
+    let subject = Subject::in_context(name, &ctx);
     let r = reg
         .register(
             &subject,
@@ -167,9 +171,11 @@ async fn contexts_scope_ids_and_subjects() {
 
 #[tokio::test]
 async fn protobuf_references_nested_messages_and_compat() {
-    let Some(reg) = registry(".") else { return };
-    let money = Subject::new(unique("money"));
-    let pay = Subject::new(unique("pay-value"));
+    let Some((reg, guard)) = registry(".") else {
+        return;
+    };
+    let money = Subject::new(guard.subject(unique("money")));
+    let pay = Subject::new(guard.subject(unique("pay-value")));
     reg.register(
         &money,
         &NewSchema::new(
@@ -262,8 +268,10 @@ async fn protobuf_references_nested_messages_and_compat() {
 
 #[tokio::test]
 async fn config_mode_and_deletion() {
-    let Some(reg) = registry(".") else { return };
-    let s = Subject::new(unique("cfg-value"));
+    let Some((reg, guard)) = registry(".") else {
+        return;
+    };
+    let s = Subject::new(guard.subject(unique("cfg-value")));
     reg.register(
         &s,
         &NewSchema::new(SchemaType::Avro, r#"{"type":"int"}"#),
@@ -313,7 +321,9 @@ async fn config_mode_and_deletion() {
 
 #[tokio::test]
 async fn text_that_looks_framed_falls_through() {
-    let Some(reg) = registry(".") else { return };
+    let Some((reg, _guard)) = registry(".") else {
+        return;
+    };
     let d = Decoder::new(Some(reg), DecoderOptions::default()).unwrap();
     // 0x00 + an ID that doesn't exist: shown as raw, reported once.
     let mut v = vec![0, 0x7f, 0xff, 0xff, 0xf0];

@@ -35,6 +35,7 @@ serde_yaml_ng.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+kaf-testkit.workspace = true
 krafka.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

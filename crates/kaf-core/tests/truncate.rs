@@ -1,17 +1,13 @@
 //! `topic truncate` plan/apply against a real broker. Skipped unless
 //! `KAF_TEST_BROKERS` is set (e.g. `localhost:9092`).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kaf_client::{Client, ConnectSpec, NewTopicSpec, SecurityProtocol};
 use kaf_core::topics::{TruncateBefore, apply_truncate, now_ms, plan_truncate};
 
 fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("topics-it-{name}-{nanos}")
+    kaf_testkit::unique(&format!("topics-it-{name}"))
 }
 
 /// Produces `n` records to each of `partitions` with the engine directly
@@ -47,7 +43,8 @@ async fn truncate_plan_and_apply() {
     })
     .await
     .unwrap();
-    let topic = unique("truncate");
+    let guard = kaf_testkit::Cleanup::new(&brokers);
+    let topic = guard.topic(unique("truncate"));
     c.create_topic(
         &NewTopicSpec {
             name: topic.clone(),

@@ -179,6 +179,7 @@ mod tests {
             color,
             tty: true,
             width: None,
+            arrange: Default::default(),
         }
     }
 

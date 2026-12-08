@@ -62,19 +62,6 @@ impl ToolError {
         Self::new(ErrorKind::InvalidArgument, message)
     }
 
-    /// The tool is specified (schema, tier, annotations) but the operation
-    /// behind it has not landed in kaf-client yet.
-    pub fn unavailable(tool: &str, cli: &str) -> Self {
-        Self::new(
-            ErrorKind::Unavailable,
-            format!("{tool} is not available in this build of kaf yet"),
-        )
-        .hint(format!(
-            "this operation is still being implemented (`{cli}` in the CLI); \
-             don't retry, use the other tools or ask the user to run the CLI command"
-        ))
-    }
-
     /// Text shown to the agent: the message plus the hint on its own line.
     pub fn text(&self) -> String {
         match &self.hint {

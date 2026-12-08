@@ -2,13 +2,15 @@
 //! `KAF_TEST_BROKERS` is set (e.g. `localhost:9092`).
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kaf_client::{
     Client, ConfigChange, ConfigSource, ConnectSpec, Error, NewTopicSpec, SecurityProtocol,
 };
 
-async fn client() -> Option<Client> {
+/// The client and a guard that deletes the registered topics when the test ends
+/// (also on failure).
+async fn client() -> Option<(Client, kaf_testkit::Cleanup)> {
     let Ok(brokers) = std::env::var("KAF_TEST_BROKERS") else {
         eprintln!("KAF_TEST_BROKERS not set; skipping");
         return None;
@@ -22,15 +24,12 @@ async fn client() -> Option<Client> {
         timeout: Duration::from_secs(30),
         proxy: None,
     };
-    Some(Client::connect(&spec).await.expect("connect"))
+    let guard = kaf_testkit::Cleanup::new(&brokers);
+    Some((Client::connect(&spec).await.expect("connect"), guard))
 }
 
 fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("topics-it-{name}-{nanos}")
+    kaf_testkit::unique(&format!("topics-it-{name}"))
 }
 
 /// Topic-level overrides only (source = topic).
@@ -94,8 +93,10 @@ async fn wait_for_topic(c: &Client, topic: &str) {
 
 #[tokio::test]
 async fn create_describe_configs_delete() {
-    let Some(c) = client().await else { return };
-    let topic = unique("lifecycle");
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let topic = guard.topic(unique("lifecycle"));
     c.create_topic(
         &NewTopicSpec {
             name: topic.clone(),
@@ -203,8 +204,10 @@ async fn create_describe_configs_delete() {
 
 #[tokio::test]
 async fn create_existing_topic_fails_with_code() {
-    let Some(c) = client().await else { return };
-    let topic = unique("exists");
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let topic = guard.topic(unique("exists"));
     let spec = NewTopicSpec {
         name: topic.clone(),
         partitions: 1,
@@ -225,7 +228,9 @@ async fn create_existing_topic_fails_with_code() {
 
 #[tokio::test]
 async fn missing_topic_is_not_found() {
-    let Some(c) = client().await else { return };
+    let Some((c, _guard)) = client().await else {
+        return;
+    };
     let topic = unique("missing");
     assert!(matches!(
         c.describe_topic(&topic).await,
@@ -239,8 +244,10 @@ async fn missing_topic_is_not_found() {
 
 #[tokio::test]
 async fn new_partitions_with_assignments() {
-    let Some(c) = client().await else { return };
-    let topic = unique("assign");
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let topic = guard.topic(unique("assign"));
     c.create_topic(
         &NewTopicSpec {
             name: topic.clone(),

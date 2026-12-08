@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["net", "sync"] }
 unicode-width.workspace = true
 
 [dev-dependencies]
+kaf-testkit.workspace = true
 insta.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 

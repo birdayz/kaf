@@ -2589,6 +2589,7 @@ dependencies = [
  "kaf-doctor",
  "kaf-k8s",
  "kaf-mcp",
+ "kaf-testkit",
  "kaf-tui",
  "krafka",
  "regex",
@@ -2614,6 +2615,7 @@ dependencies = [
  "bytes",
  "futures",
  "jiff 1.1.0",
+ "kaf-testkit",
  "krafka",
  "serde",
  "thiserror 2.0.21",
@@ -2629,6 +2631,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "jsonschema",
+ "kaf-testkit",
  "prost",
  "prost-reflect",
  "protox",
@@ -2656,6 +2659,7 @@ dependencies = [
  "kaf-client",
  "kaf-codec",
  "kaf-k8s",
+ "kaf-testkit",
  "kaf-tunnel",
  "keyring",
  "krafka",
@@ -2729,6 +2733,7 @@ dependencies = [
  "insta",
  "kaf-core",
  "kaf-doctor",
+ "kaf-testkit",
  "rmcp",
  "schemars",
  "serde",
@@ -2736,6 +2741,15 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "kaf-testkit"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "krafka",
+ "reqwest",
  "tokio",
 ]
 
@@ -2750,6 +2764,7 @@ dependencies = [
  "insta",
  "kaf-core",
  "kaf-design",
+ "kaf-testkit",
  "nucleo-matcher",
  "ratatui",
  "serde_json",

@@ -205,6 +205,93 @@ impl Table {
         debug_assert_eq!(cells.len(), self.columns.len());
         self.rows.push(cells);
     }
+
+    /// Applies `--sort` and `--columns` (RFC 0009 "Formats"). Names are
+    /// matched case-insensitively; unknown ones are errors listing the valid
+    /// columns. Selected columns are shown even when they are `wide_only`.
+    pub fn arrange(&mut self, columns: &[String], sort: Option<&str>) -> Result<(), String> {
+        let find = |name: &str| -> Result<usize, String> {
+            let want = normalize_column(name);
+            self.columns
+                .iter()
+                .position(|c| normalize_column(c.name) == want)
+                .ok_or_else(|| {
+                    let valid: Vec<String> = self
+                        .columns
+                        .iter()
+                        .map(|c| c.name.to_ascii_lowercase())
+                        .collect();
+                    format!(
+                        "unknown column {name:?}; valid columns: {}",
+                        valid.join(", ")
+                    )
+                })
+        };
+        let sort_by = match sort {
+            Some(spec) => {
+                let (desc, name) = match spec.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, spec),
+                };
+                Some((find(name)?, desc))
+            }
+            None => None,
+        };
+        let mut order: Vec<usize> = Vec::new();
+        for name in columns {
+            let i = find(name)?;
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+        if let Some((i, desc)) = sort_by {
+            self.rows.sort_by(|a, b| {
+                let ord = compare_cells(&a[i].exact, &b[i].exact);
+                if desc { ord.reverse() } else { ord }
+            });
+        }
+        if order.is_empty() {
+            return Ok(());
+        }
+        let mut old: Vec<Option<Column>> = std::mem::take(&mut self.columns)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.columns = order
+            .iter()
+            .filter_map(|&i| old[i].take())
+            .map(|c| Column {
+                wide_only: false,
+                ..c
+            })
+            .collect();
+        for row in &mut self.rows {
+            let mut cells: Vec<Option<Cell>> = std::mem::take(row).into_iter().map(Some).collect();
+            *row = order.iter().filter_map(|&i| cells[i].take()).collect();
+        }
+        Ok(())
+    }
+}
+
+fn normalize_column(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| {
+            if c == '_' || c == '-' {
+                ' '
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Numbers compare numerically, everything else as text.
+fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => x.total_cmp(&y),
+        _ => a.cmp(b),
+    }
 }
 
 /// Output settings for one invocation.
@@ -214,6 +301,14 @@ pub struct Out {
     pub color: bool,
     pub tty: bool,
     pub width: Option<usize>,
+    /// `--columns` and `--sort` for tables (RFC 0009).
+    pub arrange: Arrange,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Arrange {
+    pub columns: Vec<String>,
+    pub sort: Option<String>,
 }
 
 impl Out {
@@ -241,7 +336,14 @@ impl Out {
             color,
             tty,
             width,
+            arrange: Arrange::default(),
         }
+    }
+
+    /// Sets `--columns` and `--sort`.
+    pub fn with_arrange(mut self, columns: Vec<String>, sort: Option<String>) -> Self {
+        self.arrange = Arrange { columns, sort };
+        self
     }
 
     /// Prints a list: `items` feed json/jsonl/yaml, `table` the tabular formats,
@@ -252,6 +354,10 @@ impl Out {
         table: Table,
         name: impl Fn(&T) -> String,
     ) -> io::Result<()> {
+        let mut table = table;
+        table
+            .arrange(&self.arrange.columns, self.arrange.sort.as_deref())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut w = io::stdout().lock();
         match self.format.unwrap_or(Format::Table) {
             Format::Json => {
@@ -345,10 +451,9 @@ impl Out {
             .collect();
         let text = |row: &[Cell], i: usize| -> String {
             let c = &row[i];
-            if human {
-                c.human.clone().unwrap_or_else(|| c.exact.clone())
-            } else {
-                c.exact.clone()
+            match &c.human {
+                Some(h) if human => h.clone(),
+                _ => c.exact.clone(),
             }
         };
         let gap = 3;
@@ -540,6 +645,7 @@ mod tests {
             color: false,
             tty,
             width,
+            arrange: Arrange::default(),
         }
     }
 
@@ -612,5 +718,39 @@ mod tests {
         assert_eq!(group_digits(-1234567), "-1,234,567");
         assert_eq!(truncate("abcdefgh", 5), "abcd…");
         assert_eq!(truncate("abc", 5), "abc");
+    }
+
+    #[test]
+    fn columns_and_sort() {
+        let mut t = sample();
+        t.arrange(&["count".into(), "NAME".into()], Some("-count"))
+            .unwrap();
+        assert_eq!(
+            t.columns.iter().map(|c| c.name).collect::<Vec<_>>(),
+            ["COUNT", "NAME"]
+        );
+        assert_eq!(t.rows[0][1].exact, "orders");
+        assert_eq!(t.rows[1][0].exact, "7");
+        // Numbers sort numerically: 7 < 1204332 although "7" > "1204332" as text.
+        let mut t = sample();
+        t.arrange(&[], Some("count")).unwrap();
+        assert_eq!(t.rows[0][1].exact, "7");
+        assert_eq!(t.columns.len(), 3);
+    }
+
+    #[test]
+    fn unknown_column_lists_valid_ones() {
+        let e = sample().arrange(&["bogus".into()], None).unwrap_err();
+        assert!(e.contains("unknown column \"bogus\""), "{e}");
+        assert!(e.contains("valid columns: name, count, note"), "{e}");
+        assert!(sample().arrange(&[], Some("-nope")).is_err());
+    }
+
+    #[test]
+    fn selected_wide_column_is_shown() {
+        let mut t = Table::new(vec![Column::left("A"), Column::left("B").wide_only()]);
+        t.row(vec!["1".into(), "2".into()]);
+        t.arrange(&["b".into()], None).unwrap();
+        assert!(!t.columns[0].wide_only);
     }
 }

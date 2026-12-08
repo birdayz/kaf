@@ -176,7 +176,10 @@ Rules:
   commands to keep startup cheap.
 - Libraries: `thiserror` enums with Kafka error codes preserved. CLI: `miette`-style
   rendering with hints. Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 auth,
-  5 partial failure.
+  5 partial failure. (Implemented in `kaf-cli/src/exit.rs`, 2026-12: 3 for a missing
+  topic/group/registry subject, 4 for authentication or authorization failures, 5 for
+  `groups`/`group describe` results that are incomplete; errors keep their code when a hint
+  is added to the message. `miette` rendering is not used: plain `error:`/`hint:` lines.)
 - `tracing`; `-v` = debug, `-vv` = protocol trace (request/response summaries,
   secrets redacted).
 

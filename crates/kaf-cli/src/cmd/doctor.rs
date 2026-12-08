@@ -28,21 +28,17 @@ pub struct DoctorArgs {
     step_timeout: Duration,
 }
 
+/// A positive duration (`5s`, `500ms`, `1m30s`); a bare number is seconds.
+/// Shares the parser of `--since`-style flags (`kaf_core::time`).
 fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
-    let (num, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
-        Some(i) => s.split_at(i),
-        None => (s, "s"),
+    let text = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{s}s")
+    } else {
+        s.to_string()
     };
-    let n: u64 = num
-        .parse()
-        .map_err(|_| format!("invalid duration {s:?}; use e.g. 10s or 500ms"))?;
-    let d = match unit {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n * 60),
-        _ => return Err(format!("invalid duration unit in {s:?}; use ms, s or m")),
-    };
+    let d = kaf_core::time::parse_duration(&text)
+        .ok_or_else(|| format!("invalid duration {s:?}; use e.g. 10s, 500ms or 1m30s"))?;
     if d.is_zero() {
         return Err("duration must be positive".into());
     }
@@ -382,7 +378,8 @@ mod tests {
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
         assert_eq!(parse_duration("7").unwrap(), Duration::from_secs(7));
         assert!(parse_duration("0s").is_err());
-        assert!(parse_duration("5h").is_err());
+        assert_eq!(parse_duration("1m30s").unwrap(), Duration::from_secs(90));
+        assert!(parse_duration("5x").is_err());
         assert!(parse_duration("x").is_err());
     }
 

@@ -5,12 +5,9 @@
 //! async function per tool. [`CATALOG`] holds the metadata agents see; tool
 //! descriptions are prompt surface and are snapshot-tested.
 
-// Arguments and outputs of tools whose kaf-client operation is still pending
-// are declared (schemas, tests) but not read yet.
 mod cluster;
 mod groups;
 mod records;
-#[allow(dead_code, reason = "adapters pending: see ToolError::unavailable")]
 mod schemas;
 mod topics;
 

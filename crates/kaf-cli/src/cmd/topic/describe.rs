@@ -326,7 +326,7 @@ fn render(
     Ok(())
 }
 
-fn config_table(configs: &[TopicConfig]) -> Table {
+pub(crate) fn config_table(configs: &[TopicConfig]) -> Table {
     let any_flags = configs.iter().any(|c| c.read_only || c.is_sensitive);
     let mut cols = vec![
         Column::left("NAME"),

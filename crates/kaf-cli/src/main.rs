@@ -3,6 +3,7 @@
 mod cmd;
 mod compat;
 mod confirm;
+mod exit;
 mod help;
 mod output;
 mod plugin;
@@ -63,6 +64,14 @@ struct Cli {
     /// Omit the header row of tables
     #[arg(long, global = true)]
     no_headers: bool,
+
+    /// Select and order table columns, e.g. name,partitions (see -o wide for all)
+    #[arg(long, global = true, value_delimiter = ',', value_name = "NAMES")]
+    columns: Vec<String>,
+
+    /// Sort tables by a column; prefix with - for descending
+    #[arg(long, global = true, value_name = "COLUMN", allow_hyphen_values = true)]
+    sort: Option<String>,
 
     /// When to use colors
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
@@ -238,7 +247,12 @@ impl Ctx {
             if let Some(t) = tunnel_error {
                 msg.push_str(&format!("; tunnel: {t}"));
             }
-            anyhow::anyhow!(msg)
+            let doctor = match &profile.name {
+                Some(name) => format!("kaf doctor -c {name}"),
+                None => "kaf doctor".to_string(),
+            };
+            msg.push_str(&format!("\nhint: run `{doctor}` to find the failing step"));
+            crate::exit::with_message(e, msg)
         })
     }
 }
@@ -275,7 +289,7 @@ fn main() -> ExitCode {
                 "error:"
             };
             eprintln!("{label} {e:#}");
-            ExitCode::FAILURE
+            ExitCode::from(exit::code(&e))
         }
     }
 }
@@ -337,6 +351,15 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
         }
         other => other?,
     };
+    if let Some(mode) = config_path.loose_permissions()
+        && config.has_inline_secrets()
+    {
+        eprintln!(
+            "warning: {} has inline secrets and is readable by other users (mode {mode:o}); run: chmod 600 {}",
+            config_path.path.display(),
+            config_path.path.display()
+        );
+    }
     let mut ctx = Ctx {
         config_path,
         config,
@@ -346,7 +369,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             via: cli.via,
             schema_registry: cli.schema_registry,
         },
-        out: Out::new(cli.output, cli.no_headers, cli.color),
+        out: Out::new(cli.output, cli.no_headers, cli.color).with_arrange(cli.columns, cli.sort),
         yes: cli.yes,
         kube_context: cli.kube_context.clone(),
         kube_namespace: cli.kube_namespace.clone(),
@@ -406,7 +429,7 @@ fn with_tunnel_error(ctx: &Ctx, e: anyhow::Error) -> anyhow::Error {
         .ok()
         .and_then(|r| r.values().find_map(|r| r.last_error()));
     match last {
-        Some(t) => anyhow::anyhow!("{msg}; tunnel: {t}"),
+        Some(t) => crate::exit::with_message(e, format!("{msg}; tunnel: {t}")),
         None => e,
     }
 }

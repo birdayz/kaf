@@ -62,6 +62,9 @@ with `-o` and `--color`.
 
 Also `--columns name,partitions` to select and order columns and `--sort COLUMN`
 (prefix `-` for descending). Unknown columns are errors listing the valid ones.
+(Implemented 2026-12 as global flags on every list command: names are case-insensitive;
+numbers sort numerically; a selected `wide` column is shown without `-o wide`;
+`json`/`jsonl`/`yaml`/`name` output is not reshaped.)
 
 ### Rich tables on a terminal
 

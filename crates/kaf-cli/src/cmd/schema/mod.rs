@@ -577,7 +577,8 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
         let ctx = sr.id_context();
         let s = reg.schema_by_id(&ctx, n).await.map_err(|e| {
             if e.is_not_found() {
-                anyhow!("{e}; schema IDs are unique per context, try --context")
+                let message = format!("{e}; schema IDs are unique per context, try --context");
+                crate::exit::with_message(e, message)
             } else {
                 e.into()
             }
@@ -1661,15 +1662,21 @@ fn key_values(out: &Out, w: &mut dyn Write, kv: &[(&str, String)]) -> std::io::R
 
 fn not_found_hint(e: RegistryError, subject: &Subject) -> anyhow::Error {
     match e.error_code() {
-        Some(40401) => anyhow!(
-            "{e}; run 'kaf schemas' to list subjects{}",
-            if subject.is_default_context() {
-                ""
-            } else {
-                " (with --context)"
-            }
-        ),
-        Some(40402) => anyhow!("{e}; run 'kaf schema versions {subject}'"),
+        Some(40401) => {
+            let message = format!(
+                "{e}; run 'kaf schemas' to list subjects{}",
+                if subject.is_default_context() {
+                    ""
+                } else {
+                    " (with --context)"
+                }
+            );
+            crate::exit::with_message(e, message)
+        }
+        Some(40402) => {
+            let message = format!("{e}; run 'kaf schema versions {subject}'");
+            crate::exit::with_message(e, message)
+        }
         _ => e.into(),
     }
 }
