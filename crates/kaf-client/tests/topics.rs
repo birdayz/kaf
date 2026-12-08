@@ -286,3 +286,125 @@ async fn new_partitions_with_assignments() {
     assert!(parts.iter().all(|p| p.replicas == vec![broker]));
     c.delete_topics(&[topic]).await.unwrap();
 }
+
+/// `alter_topic_configs_and_wait` returns the settled state, so a plain read
+/// right after it already shows the change (no polling in the caller).
+#[tokio::test]
+async fn alter_and_wait_returns_before_and_settled_after() {
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let topic = unique("alterwait");
+    guard.topic(&topic);
+    c.create_topic_and_wait(
+        &NewTopicSpec {
+            name: topic.clone(),
+            partitions: 1,
+            replication_factor: -1,
+            configs: vec![("retention.ms".into(), "86400000".into())],
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let value = |l: &Option<Vec<kaf_client::TopicConfig>>, n: &str| {
+        l.as_ref()?.iter().find(|e| e.name == n)?.value.clone()
+    };
+
+    let a = c
+        .alter_topic_configs_and_wait(&topic, &[set("segment.bytes", "10485760")], false)
+        .await
+        .unwrap();
+    assert!(a.settled);
+    // The broker default (it differs between Kafka and Redpanda), not our value.
+    assert!(value(&a.before, "segment.bytes").is_some_and(|v| v != "10485760"));
+    assert_eq!(
+        value(&a.after, "segment.bytes").as_deref(),
+        Some("10485760")
+    );
+    assert_eq!(
+        value(&a.after, "retention.ms").as_deref(),
+        Some("86400000"),
+        "audit T1"
+    );
+    // No sleeping or retrying here: the change is already visible.
+    assert_eq!(overrides(&c, &topic).await["segment.bytes"], "10485760");
+
+    // DELETE settles to "no topic override".
+    let a = c
+        .alter_topic_configs_and_wait(
+            &topic,
+            &[ConfigChange::Delete {
+                name: "segment.bytes".into(),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(a.settled);
+    assert!(!overrides(&c, &topic).await.contains_key("segment.bytes"));
+
+    // Dry run: validated, nothing changed, nothing awaited.
+    let a = c
+        .alter_topic_configs_and_wait(&topic, &[set("retention.ms", "1000")], true)
+        .await
+        .unwrap();
+    assert!(a.settled && a.after.is_none());
+    assert_eq!(overrides(&c, &topic).await["retention.ms"], "86400000");
+
+    // Unknown topics are a clear error before anything is sent.
+    let err = c
+        .alter_topic_configs_and_wait(&unique("nope"), &[set("retention.ms", "1")], false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::TopicNotFound(_)), "{err}");
+    // Invalid values still carry the broker's code.
+    let err = c
+        .alter_topic_configs_and_wait(&topic, &[set("retention.ms", "abc")], false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err.kafka_code(), Some(40 | 42)), "{err}");
+}
+
+/// `create_topic_and_wait`: the topic is listed with leaders right away.
+#[tokio::test]
+async fn create_and_wait_lists_the_topic_immediately() {
+    let Some((c, guard)) = client().await else {
+        return;
+    };
+    let topic = unique("createwait");
+    guard.topic(&topic);
+    let spec = NewTopicSpec {
+        name: topic.clone(),
+        partitions: 3,
+        replication_factor: -1,
+        configs: vec![],
+    };
+    assert!(c.create_topic_and_wait(&spec, false).await.unwrap());
+    let parts = c.describe_partitions(&topic).await.unwrap();
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.leader.is_some()));
+    assert!(
+        c.list_topics(false)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == topic)
+    );
+    // A duplicate still fails with the broker's error instead of waiting.
+    let err = c.create_topic_and_wait(&spec, false).await.unwrap_err();
+    assert_eq!(err.kafka_code(), Some(36), "{err}");
+    // Dry runs create nothing and wait for nothing.
+    let ghost = NewTopicSpec {
+        name: unique("ghost"),
+        ..spec
+    };
+    assert!(c.create_topic_and_wait(&ghost, true).await.unwrap());
+    assert!(
+        !c.list_topics(false)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == ghost.name)
+    );
+}

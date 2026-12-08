@@ -32,7 +32,8 @@ pub use spec::{
     AwsIamSpec, ConnectSpec, OidcSpec, PemIdentity, ProxySpec, SaslSpec, SecurityProtocol, TlsSpec,
 };
 pub use topics::{
-    ConfigChange, ConfigSource, NewTopicSpec, PartitionDetail, TopicConfig, TopicDetail, Watermarks,
+    ConfigAlteration, ConfigChange, ConfigSource, NewTopicSpec, PartitionDetail, TopicConfig,
+    TopicDetail, Watermarks, changes_visible,
 };
 pub use types::{BrokerInfo, ClusterInfo, TopicSummary};
 

@@ -2,7 +2,7 @@
 //! SET/DELETE, so configs that are not named stay untouched (audit T1, T2, T3).
 
 use clap::Args;
-use kaf_core::client::{Client, ConfigChange, ConfigSource, Error as ClientError, TopicConfig};
+use kaf_core::client::{ConfigChange, ConfigSource, TopicConfig};
 use kaf_core::topics::{delete_changes, parse_config_names, parse_set_config_args, set_changes};
 use serde::Serialize;
 
@@ -116,9 +116,19 @@ async fn apply(
         ensure_writable(ctx)?;
     }
     let client = ctx.connect().await?;
-    // Reading configs first also gives a clear "topic not found"; without
-    // DescribeConfigs permission the change still goes ahead.
-    let before = current(&client, topic).await?;
+    // Reads the configs first (a clear "topic not found"; without
+    // DescribeConfigs permission the change still goes ahead), alters, and
+    // waits until the change is visible: brokers apply it asynchronously.
+    let altered = client
+        .alter_topic_configs_and_wait(topic, &changes, dry_run)
+        .await
+        .map_err(hint)?;
+    let (before, after) = (altered.before, altered.after);
+    if !altered.settled {
+        eprintln!(
+            "warning: the change was accepted but is not visible yet; the values shown may be stale"
+        );
+    }
     if let Some(before) = &before {
         for c in &changes {
             if let ConfigChange::Delete { name } = c {
@@ -133,15 +143,6 @@ async fn apply(
             }
         }
     }
-    client
-        .alter_topic_configs(topic, &changes, dry_run)
-        .await
-        .map_err(hint)?;
-    let after = if dry_run {
-        None
-    } else {
-        settled(&client, topic, &changes).await?
-    };
 
     let find = |list: &Option<Vec<TopicConfig>>, name: &str| {
         list.as_ref()
@@ -184,49 +185,4 @@ async fn apply(
         },
     )?;
     Ok(())
-}
-
-/// Configs after a change. Brokers apply config changes asynchronously
-/// (KRaft metadata log), so poll briefly until the change is visible.
-async fn settled(
-    client: &Client,
-    topic: &str,
-    changes: &[ConfigChange],
-) -> anyhow::Result<Option<Vec<TopicConfig>>> {
-    let visible = |configs: &[TopicConfig]| {
-        changes.iter().all(|c| {
-            let e = configs.iter().find(|e| e.name == c.name());
-            match c {
-                ConfigChange::Set { value, .. } => e.is_some_and(|e| {
-                    e.source == ConfigSource::Topic
-                        && (e.is_sensitive || e.value.as_ref() == Some(value))
-                }),
-                ConfigChange::Delete { .. } => e.is_none_or(|e| e.source != ConfigSource::Topic),
-            }
-        })
-    };
-    let mut last = None;
-    for _ in 0..20 {
-        last = current(client, topic).await?;
-        match &last {
-            Some(c) if !visible(c) => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await
-            }
-            _ => break,
-        }
-    }
-    Ok(last)
-}
-
-/// The topic's configs, or `None` when they cannot be read for a reason other
-/// than the topic not existing (e.g. missing DescribeConfigs ACL).
-async fn current(client: &Client, topic: &str) -> anyhow::Result<Option<Vec<TopicConfig>>> {
-    match client.topic_configs(topic).await {
-        Ok(c) => Ok(Some(c)),
-        Err(e @ ClientError::TopicNotFound(_)) => Err(hint(e)),
-        Err(ClientError::Broker { code: 3, .. }) => {
-            Err(hint(ClientError::TopicNotFound(topic.to_string())))
-        }
-        Err(_) => Ok(None),
-    }
 }

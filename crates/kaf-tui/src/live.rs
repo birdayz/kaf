@@ -397,7 +397,8 @@ pub async fn mutate(
             })
         }
         Mutation::CreateTopic(t) => {
-            c.create_topic(
+            // Waits until metadata lists it, so the refreshed list shows it.
+            c.create_topic_and_wait(
                 &client::NewTopicSpec {
                     name: t.name.clone(),
                     partitions: t.partitions.unwrap_or(-1),
@@ -428,12 +429,20 @@ pub async fn mutate(
                 },
                 ConfigEdit::Reset { name } => client::ConfigChange::Delete { name: name.clone() },
             };
-            c.alter_topic_configs(&topic, &[change], false)
+            // Waits until the change shows in DescribeConfigs, so the view that
+            // refreshes right after never shows the stale value.
+            let altered = c
+                .alter_topic_configs_and_wait(&topic, &[change], false)
                 .await
                 .map_err(err)?;
-            Ok(match edit {
+            let msg = match edit {
                 ConfigEdit::Set { name, value } => format!("Set {name}={value} on {topic}"),
                 ConfigEdit::Reset { name } => format!("Reset {name} on {topic}"),
+            };
+            Ok(if altered.settled {
+                msg
+            } else {
+                format!("{msg} (accepted; not visible yet)")
             })
         }
         Mutation::ApplyReset => {

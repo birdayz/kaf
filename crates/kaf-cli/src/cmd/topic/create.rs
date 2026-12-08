@@ -85,7 +85,11 @@ pub async fn create(ctx: &Ctx, a: CreateArgs) -> anyhow::Result<()> {
         configs: configs.clone(),
     };
     let client = ctx.connect().await?;
-    client.create_topic(&spec, a.dry_run).await.map_err(hint)?;
+    // Waits until metadata lists the topic, so `create && produce` works.
+    client
+        .create_topic_and_wait(&spec, a.dry_run)
+        .await
+        .map_err(hint)?;
     let what = |o: Option<String>| o.unwrap_or_else(|| "broker default".into());
     notice(format!(
         "{} topic {} (partitions: {}, replication factor: {}{}).",
