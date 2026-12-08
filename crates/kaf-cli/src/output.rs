@@ -451,10 +451,9 @@ impl Out {
             .collect();
         let text = |row: &[Cell], i: usize| -> String {
             let c = &row[i];
-            if human {
-                c.human.clone().unwrap_or_else(|| c.exact.clone())
-            } else {
-                c.exact.clone()
+            match &c.human {
+                Some(h) if human => h.clone(),
+                _ => c.exact.clone(),
             }
         };
         let gap = 3;

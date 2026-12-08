@@ -430,7 +430,7 @@ fn with_tunnel_error(ctx: &Ctx, e: anyhow::Error) -> anyhow::Error {
         .ok()
         .and_then(|r| r.values().find_map(|r| r.last_error()));
     match last {
-        Some(t) => anyhow::anyhow!("{msg}; tunnel: {t}"),
+        Some(t) => crate::exit::with_message(e, format!("{msg}; tunnel: {t}")),
         None => e,
     }
 }
