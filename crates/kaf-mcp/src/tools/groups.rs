@@ -178,8 +178,9 @@ pub struct ResetGroupOffsetsArgs {
     #[serde(default)]
     pub partitions: Option<Vec<i32>>,
     /// Target: "earliest", "latest", an offset ("1500"), a relative shift
-    /// ("+100" / "-100"), or an RFC 3339 timestamp ("2026-01-31T12:00:00Z";
-    /// first offset at or after it, the end offset if none).
+    /// ("+100" / "-100"), an RFC 3339 timestamp ("2026-01-31T12:00:00Z") or a
+    /// time ago ("-1h", "-30m", "-7d"); times resolve to the first offset at or
+    /// after them, the end offset if none.
     pub to: String,
     /// Only return the plan. Set to false to apply it.
     #[serde(default = "yes")]
@@ -203,7 +204,7 @@ impl ResetTarget {
         let bad = || {
             ToolError::invalid(format!("invalid target {s:?}")).hint(
                 "use earliest, latest, an offset like 1500, a shift like +100 or -100, \
-                 or an RFC 3339 timestamp like 2026-01-31T12:00:00Z",
+                 an RFC 3339 timestamp like 2026-01-31T12:00:00Z or a time ago like -1h",
             )
         };
         match s.to_ascii_lowercase().as_str() {
@@ -211,75 +212,18 @@ impl ResetTarget {
             "latest" | "newest" | "end" => return Ok(Self::Latest),
             _ => {}
         }
-        if let Some(rest) = s.strip_prefix(['+', '-']) {
+        if let Some(rest) = s.strip_prefix(['+', '-'])
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
             let n: i64 = rest.parse().map_err(|_| bad())?;
             return Ok(Self::Shift(if s.starts_with('-') { -n } else { n }));
         }
         if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
             return s.parse().map(Self::Offset).map_err(|_| bad());
         }
-        parse_rfc3339_millis(s).map(Self::Timestamp).ok_or_else(bad)
+        util::parse_time_ms(s).map(Self::Timestamp).ok_or_else(bad)
     }
-}
-
-/// Parses `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]` to epoch milliseconds.
-pub(crate) fn parse_rfc3339_millis(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    let num = |r: std::ops::Range<usize>| -> Option<i64> {
-        let t = s.get(r)?;
-        t.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| t.parse().ok())?
-    };
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    if b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
-        return None;
-    }
-    let mut i = 19;
-    let mut millis = 0;
-    if b[i] == b'.' {
-        let start = i + 1;
-        i = start;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return None;
-        }
-        let frac = &s[start..i.min(start + 3)];
-        millis = frac.parse::<i64>().ok()? * 10_i64.pow(3 - frac.len() as u32);
-    }
-    let offset_min = match &s[i..] {
-        "Z" | "z" => 0,
-        tz if tz.len() == 6
-            && matches!(tz.as_bytes()[0], b'+' | b'-')
-            && tz.as_bytes()[3] == b':' =>
-        {
-            let m = num(i + 1..i + 3)? * 60 + num(i + 4..i + 6)?;
-            if tz.starts_with('-') { -m } else { m }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(y, mo as u32, d as u32);
-    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_min * 60;
-    Some(secs * 1000 + millis)
-}
-
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -466,37 +410,10 @@ mod tests {
             ResetTarget::parse("1970-01-01T00:00:01Z").unwrap(),
             Timestamp(1000)
         );
+        assert!(matches!(ResetTarget::parse("-1h").unwrap(), Timestamp(_)));
         for bad in ["", "soon", "+x", "12abc", "2026-13-01T00:00:00Z"] {
             let e = ResetTarget::parse(bad).unwrap_err();
             assert!(e.hint.is_some(), "{bad}");
         }
-    }
-
-    #[test]
-    fn rfc3339() {
-        assert_eq!(
-            parse_rfc3339_millis("2000-02-29T00:00:00Z"),
-            Some(951_782_400_000)
-        );
-        assert_eq!(
-            parse_rfc3339_millis("2026-11-18T11:06:40.123Z"),
-            Some(1_795_000_000_123)
-        );
-        assert_eq!(
-            parse_rfc3339_millis("2026-11-18T13:06:40.1+02:00"),
-            Some(1_795_000_000_100)
-        );
-        assert_eq!(
-            parse_rfc3339_millis("2026-11-19T07:46:40"),
-            None,
-            "needs a zone"
-        );
-        assert_eq!(parse_rfc3339_millis("2026-11-19"), None);
-        // Round trip with the formatter.
-        let ms = 1_234_567_890_123;
-        assert_eq!(
-            parse_rfc3339_millis(&util::rfc3339_from_millis(ms)),
-            Some(ms)
-        );
     }
 }

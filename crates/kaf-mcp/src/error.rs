@@ -4,6 +4,7 @@
 use std::fmt;
 
 use kaf_core::client::Error as ClientError;
+use kaf_core::topics::TopicOpError;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -115,6 +116,20 @@ impl ToolError {
             ClientError::Timeout(_) => Self::new(ErrorKind::Timeout, msg(e.to_string()))
                 .hint("the cluster is slow or unreachable; retry once, then call diagnose"),
             ClientError::Other(_) => Self::new(ErrorKind::Kafka, msg(e.to_string())),
+        }
+    }
+}
+
+impl ToolError {
+    /// Converts an error of a kaf-core topic operation.
+    pub fn from_topic_op(e: TopicOpError, cluster: &str) -> Self {
+        match e {
+            TopicOpError::Invalid(m) => Self::invalid(m),
+            TopicOpError::NotFound(_) => {
+                Self::new(ErrorKind::NotFound, format!("cluster {cluster}: {e}"))
+                    .hint("call list_topics to see the topics that exist")
+            }
+            TopicOpError::Client(c) => Self::from_client(c, cluster),
         }
     }
 }

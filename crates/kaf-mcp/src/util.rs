@@ -6,38 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// pattern must match the whole name; without wildcards it is a
 /// case-insensitive substring match (what agents usually mean by "filter").
 pub fn matches_filter(filter: &str, name: &str) -> bool {
-    if filter.contains(['*', '?']) {
-        glob(filter.as_bytes(), name.as_bytes())
+    if kaf_core::topics::is_glob(filter) {
+        kaf_core::topics::glob_match(filter, name)
     } else {
         name.to_lowercase().contains(&filter.to_lowercase())
     }
-}
-
-fn glob(p: &[u8], s: &[u8]) -> bool {
-    // Iterative wildcard matching with single-star backtracking: O(p*s).
-    let (mut pi, mut si) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while si < s.len() {
-        match p.get(pi) {
-            Some(b'*') => {
-                star = Some((pi, si));
-                pi += 1;
-            }
-            Some(&c) if c == b'?' || c == s[si] => {
-                pi += 1;
-                si += 1;
-            }
-            _ => match star {
-                Some((sp, ss)) => {
-                    pi = sp + 1;
-                    si = ss + 1;
-                    star = Some((sp, ss + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[pi..].iter().all(|&c| c == b'*')
 }
 
 /// One page of a name-sorted list. The cursor is the last name of the previous
@@ -75,6 +48,16 @@ pub fn paginate<T>(
 /// Clamps a requested limit to `1..=max`, with a default.
 pub fn limit(requested: Option<u32>, default: u32, max: u32) -> usize {
     requested.unwrap_or(default).clamp(1, max) as usize
+}
+
+/// Parses an absolute (RFC 3339) or relative (`-1h`) time to epoch
+/// milliseconds, with kaf-core's parser so every front end agrees.
+pub fn parse_time_ms(s: &str) -> Option<i64> {
+    use kaf_core::topics::{TruncateBefore, now_ms};
+    match TruncateBefore::parse(s, now_ms()) {
+        Ok(TruncateBefore::Timestamp(t)) => Some(t),
+        _ => None,
+    }
 }
 
 /// Current UTC time as RFC 3339 with milliseconds.
@@ -162,5 +145,9 @@ mod tests {
             rfc3339_from_millis(951_782_400_000),
             "2000-02-29T00:00:00.000Z"
         );
+        let ms = 1_234_567_890_123;
+        assert_eq!(parse_time_ms(&rfc3339_from_millis(ms)), Some(ms));
+        assert_eq!(parse_time_ms("1500"), None, "integers are offsets");
+        assert_eq!(parse_time_ms("end"), None);
     }
 }

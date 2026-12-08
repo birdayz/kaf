@@ -275,7 +275,7 @@ async fn errors_are_tool_errors_with_hints() {
     assert!(text(&r).contains("hint:"), "{}", text(&r));
 
     // Operations whose kaf-client support has not landed yet.
-    let r = call(&c, "describe_topic", json!({"topic": "x"})).await;
+    let r = call(&c, "describe_group", json!({"group": "x"})).await;
     assert_eq!(r.is_error, Some(true));
     assert!(text(&r).contains("not available"), "{}", text(&r));
 
@@ -358,75 +358,127 @@ fn brokers() -> Option<String> {
     b
 }
 
-#[tokio::test]
-async fn list_topics_against_broker() {
-    let Some(brokers) = brokers() else { return };
-    let topic = format!("mcp-it-{}", std::process::id());
-    let kafka = krafka::Kafka::builder(brokers.clone())
-        .connect()
-        .await
-        .expect("connect to KAF_TEST_BROKERS");
-    let admin = kafka.admin();
-    admin
-        .create_topics(
-            [krafka::admin::NewTopic::new(topic.clone(), 3, 1).unwrap()],
-            krafka::admin::CreateTopicsOptions::default(),
-        )
-        .await
-        .expect("create topic");
-
+async fn broker_client(tier: Tier) -> Option<Client> {
+    let brokers = brokers()?;
     let sel = Selection {
         brokers: Some(vec![brokers]),
         ..Default::default()
     };
-    let c = connect("", sel, Tier::Read).await;
+    Some(connect("", sel, tier).await)
+}
 
-    // Topic metadata can take a moment to propagate.
-    let mut found = None;
+fn ok(r: &CallToolResult) -> Value {
+    assert_eq!(r.is_error, Some(false), "{}", text(r));
+    r.structured_content.clone().expect("structured content")
+}
+
+#[tokio::test]
+async fn topic_tools_against_broker() {
+    let Some(c) = broker_client(Tier::Admin).await else {
+        return;
+    };
+    let topic = format!("mcp-it-{}", std::process::id());
+
+    // Dry run validates on the broker and creates nothing.
+    let s = ok(&call(
+        &c,
+        "create_topic",
+        json!({"name": topic, "partitions": 3, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(s["created"], false);
+    let s = ok(&call(&c, "list_topics", json!({"filter": topic})).await);
+    assert_eq!(s["total"], 0);
+
+    let s = ok(&call(
+        &c,
+        "create_topic",
+        json!({"name": topic, "partitions": 3, "configs": {"retention.ms": "3600000"}}),
+    )
+    .await);
+    assert_eq!(s["created"], true);
+    assert_eq!(s["partitions"], 3);
+    let r = call(&c, "create_topic", json!({"name": topic})).await;
+    assert_eq!(r.is_error, Some(true), "already exists");
+
+    // Metadata can take a moment to propagate.
+    let mut listed = Value::Null;
     for _ in 0..20 {
-        let r = call(&c, "list_topics", json!({"filter": topic})).await;
-        assert_eq!(r.is_error, Some(false), "{}", text(&r));
-        let s = r.structured_content.unwrap();
-        if s["total"] == 1 {
-            found = Some(s);
+        listed = ok(&call(&c, "list_topics", json!({"filter": topic})).await);
+        if listed["total"] == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    let s = found.expect("topic listed");
-    assert_eq!(s["topics"][0]["name"], topic.as_str());
-    assert_eq!(s["topics"][0]["partitions"], 3);
-    assert_eq!(s["truncated"], false);
-    assert_eq!(s["cluster"], "local");
+    assert_eq!(listed["topics"][0]["name"], topic.as_str());
+    assert_eq!(listed["topics"][0]["partitions"], 3);
+    assert_eq!(listed["truncated"], false);
+    assert_eq!(listed["cluster"], "local");
 
-    // Pagination with a limit of 1 over a glob.
-    let r = call(&c, "list_topics", json!({"filter": "*", "limit": 1})).await;
-    let s = r.structured_content.unwrap();
+    // Pagination with a limit of 1.
+    let s = ok(&call(&c, "list_topics", json!({"filter": "*", "limit": 1})).await);
     if s["total"].as_u64().unwrap() > 1 {
         assert_eq!(s["truncated"], true);
         let cursor = s["next_cursor"].as_str().unwrap().to_string();
-        let r = call(
+        let s2 = ok(&call(
             &c,
             "list_topics",
             json!({"filter": "*", "limit": 1, "cursor": cursor}),
         )
-        .await;
-        let s2 = r.structured_content.unwrap();
+        .await);
         assert!(s2["topics"][0]["name"].as_str().unwrap() > cursor.as_str());
     }
 
-    let r = call(&c, "partition_for", json!({"topic": topic, "key": "k"})).await;
-    assert_eq!(r.is_error, Some(false), "{}", text(&r));
-    assert_eq!(r.structured_content.unwrap()["partitions"], 3);
+    let s = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    assert_eq!(s["partitions"].as_array().unwrap().len(), 3);
+    assert_eq!(s["approx_records"], 0);
+    let retention = s["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "retention.ms")
+        .expect("override listed");
+    assert_eq!(retention["value"], "3600000");
+    assert_eq!(retention["source"], "topic");
 
-    let r = call(&c, "cluster_info", json!({})).await;
-    assert_eq!(r.is_error, Some(false), "{}", text(&r));
-    assert!(
-        !r.structured_content.unwrap()["brokers"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let s = ok(&call(
+        &c,
+        "alter_topic_config",
+        json!({"topic": topic, "set": {"retention.ms": "7200000"}, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(s["changes"][0]["before"], "3600000");
+    assert_eq!(s["changes"][0]["after"], "7200000");
+    let s = ok(&call(
+        &c,
+        "alter_topic_config",
+        json!({"topic": topic, "set": {"cleanup.policy": "compact,delete"}, "delete": ["retention.ms"]}),
+    )
+    .await);
+    assert_eq!(s["applied"], true);
+    let d = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    let names: Vec<&str> = d["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["source"] == "topic")
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["cleanup.policy"], "incremental: audit T1/T2");
+
+    let s = ok(&call(&c, "partition_for", json!({"topic": topic, "key": "k"})).await);
+    assert_eq!(s["partitions"], 3);
+    let s = ok(&call(&c, "cluster_info", json!({})).await);
+    assert!(!s["brokers"].as_array().unwrap().is_empty());
+
+    let s = ok(&call(
+        &c,
+        "delete_records",
+        json!({"topic": topic, "before": "end"}),
+    )
+    .await);
+    assert_eq!(s["dry_run"], true);
+    assert_eq!(s["partitions"].as_array().unwrap().len(), 3);
 
     let r = call(
         &c,
@@ -435,11 +487,28 @@ async fn list_topics_against_broker() {
     )
     .await;
     assert_eq!(r.is_error, Some(true));
+    let r = call(&c, "describe_topic", json!({"topic": "mcp-does-not-exist"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("list_topics"), "{}", text(&r));
 
-    let _ = admin
-        .delete_topics(
-            [topic.as_str()],
-            krafka::admin::DeleteTopicsOptions::default(),
-        )
-        .await;
+    // Deletion defaults to a dry run.
+    let s = ok(&call(&c, "delete_topic", json!({"topic": topic})).await);
+    assert_eq!(s["deleted"], false);
+    assert!(
+        ok(&call(&c, "describe_topic", json!({"topic": topic})).await)["name"] == topic.as_str()
+    );
+    let s = ok(&call(
+        &c,
+        "delete_topic",
+        json!({"topic": topic, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    let r = call(
+        &c,
+        "delete_topic",
+        json!({"topic": "__consumer_offsets", "dry_run": false}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
 }

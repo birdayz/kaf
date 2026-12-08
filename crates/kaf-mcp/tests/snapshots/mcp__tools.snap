@@ -344,15 +344,18 @@ expression: tools
       "required": [
         "cluster",
         "name",
+        "topic_id",
         "internal",
+        "replication_factor",
         "partitions",
         "approx_records",
         "size_bytes",
         "configs",
-        "groups"
+        "groups",
+        "warnings"
       ],
       "$defs": {
-        "PartitionDetail": {
+        "PartitionInfo": {
           "type": "object",
           "properties": {
             "partition": {
@@ -360,8 +363,11 @@ expression: tools
               "format": "int32"
             },
             "leader": {
-              "description": "-1 when the partition has no leader.",
-              "type": "integer",
+              "description": "Null while the partition has no leader.",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int32"
             },
             "replicas": {
@@ -378,12 +384,28 @@ expression: tools
                 "format": "int32"
               }
             },
+            "under_replicated": {
+              "type": "boolean"
+            },
             "low_watermark": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64"
             },
             "high_watermark": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "size_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64"
             }
           },
@@ -392,8 +414,10 @@ expression: tools
             "leader",
             "replicas",
             "isr",
+            "under_replicated",
             "low_watermark",
-            "high_watermark"
+            "high_watermark",
+            "size_bytes"
           ]
         },
         "ConfigEntry": {
@@ -410,7 +434,7 @@ expression: tools
               ]
             },
             "source": {
-              "description": "dynamic_topic, dynamic_broker, static_broker, default, ...",
+              "description": "topic, dynamic_broker, dynamic_default_broker, static_broker, default, unknown.",
               "type": "string"
             },
             "sensitive": {
@@ -459,13 +483,23 @@ expression: tools
         "name": {
           "type": "string"
         },
+        "topic_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "internal": {
           "type": "boolean"
+        },
+        "replication_factor": {
+          "type": "integer",
+          "format": "int32"
         },
         "partitions": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/PartitionDetail"
+            "$ref": "#/$defs/PartitionInfo"
           }
         },
         "approx_records": {
@@ -474,24 +508,35 @@ expression: tools
           "format": "int64"
         },
         "size_bytes": {
-          "description": "Total size on disk across replicas' leaders, if the broker reports it.",
+          "description": "Sum of the leader replicas' log sizes; null when unavailable.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint64",
-          "minimum": 0
+          "format": "int64"
         },
         "configs": {
+          "description": "Configs overridden on the topic or broker (all with include_default_configs).\nSensitive values are null.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ConfigEntry"
           }
         },
         "groups": {
-          "type": "array",
+          "description": "Consumer groups with lag; null until this build can compute it (use topic_lag).",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/$defs/GroupLag"
+          }
+        },
+        "warnings": {
+          "description": "Parts that could not be read (e.g. missing permissions), with reasons.",
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       }
@@ -1031,7 +1076,7 @@ expression: tools
           "type": "string"
         },
         "start": {
-          "description": "Where to start: \"earliest\" (default), \"latest\", an offset (\"1500\", needs\npartitions), \"-N\" for the last N offsets of each partition, or an RFC 3339\ntimestamp. To continue, pass next_offset from positions as an offset.",
+          "description": "Where to start: \"earliest\" (default), \"latest\", an offset (\"1500\", needs\npartitions), \"-N\" for the last N offsets of each partition, an RFC 3339\ntimestamp, or a time ago (\"-1h\", \"-30m\"). To continue, pass next_offset\nfrom positions as an offset.",
           "type": [
             "string",
             "null"
@@ -1933,14 +1978,19 @@ expression: tools
           "type": "string"
         },
         "partitions": {
-          "type": "integer",
+          "description": "Null when left to the broker default and not yet known (dry runs).",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "int32"
         },
         "replication_factor": {
-          "type": "integer",
-          "format": "int16",
-          "minimum": -32768,
-          "maximum": 32767
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
         },
         "configs": {
           "type": "object",
@@ -1987,7 +2037,7 @@ expression: tools
       "type": "object",
       "properties": {
         "dry_run": {
-          "description": "Return the before/after without changing anything.",
+          "description": "Validate on the broker and return the before/after without changing anything.",
           "type": "boolean",
           "default": false
         },
@@ -2021,21 +2071,25 @@ expression: tools
         "applied"
       ],
       "$defs": {
-        "ConfigChange": {
+        "ConfigDiff": {
           "type": "object",
           "properties": {
             "name": {
               "type": "string"
             },
+            "op": {
+              "description": "\"set\" or \"delete\".",
+              "type": "string"
+            },
             "before": {
-              "description": "Null when unset or sensitive.",
+              "description": "Effective value before; null when unset or sensitive.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "after": {
-              "description": "Null for deletions (back to default) or sensitive values.",
+              "description": "Effective value after (for deletions: the default, once applied); null\nwhen sensitive or not known for dry runs.",
               "type": [
                 "string",
                 "null"
@@ -2044,6 +2098,7 @@ expression: tools
           },
           "required": [
             "name",
+            "op",
             "before",
             "after"
           ]
@@ -2060,7 +2115,7 @@ expression: tools
         "changes": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/ConfigChange"
+            "$ref": "#/$defs/ConfigDiff"
           }
         },
         "dry_run": {
@@ -2121,7 +2176,7 @@ expression: tools
           "default": null
         },
         "to": {
-          "description": "Target: \"earliest\", \"latest\", an offset (\"1500\"), a relative shift\n(\"+100\" / \"-100\"), or an RFC 3339 timestamp (\"2026-01-31T12:00:00Z\";\nfirst offset at or after it, the end offset if none).",
+          "description": "Target: \"earliest\", \"latest\", an offset (\"1500\"), a relative shift\n(\"+100\" / \"-100\"), an RFC 3339 timestamp (\"2026-01-31T12:00:00Z\") or a\ntime ago (\"-1h\", \"-30m\", \"-7d\"); times resolve to the first offset at or\nafter them, the end offset if none.",
           "type": "string"
         }
       }
@@ -2223,6 +2278,7 @@ expression: tools
           "default": true
         },
         "topic": {
+          "description": "Exact topic name (no globs).",
           "type": "string"
         }
       }
@@ -2301,7 +2357,7 @@ expression: tools
           "default": null
         },
         "before": {
-          "description": "Delete records before this point: an offset (e.g. \"1500\", applied to\nevery selected partition), an RFC 3339 timestamp, or \"latest\" (everything).",
+          "description": "Delete records before this point: an offset (\"1500\", applied to every\nselected partition), an RFC 3339 timestamp, a time ago (\"-7d\"), or\n\"end\" (everything).",
           "type": "string"
         }
       }
@@ -2326,20 +2382,34 @@ expression: tools
               "type": "integer",
               "format": "int64"
             },
+            "high_watermark": {
+              "type": "integer",
+              "format": "int64"
+            },
             "new_low_watermark": {
+              "description": "Log start offset after deletion.",
               "type": "integer",
               "format": "int64"
             },
             "records_deleted": {
               "type": "integer",
               "format": "int64"
+            },
+            "error": {
+              "description": "Set when applying failed for this partition.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "partition",
             "low_watermark",
+            "high_watermark",
             "new_low_watermark",
-            "records_deleted"
+            "records_deleted",
+            "error"
           ]
         }
       },

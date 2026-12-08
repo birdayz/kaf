@@ -5,7 +5,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::cluster::plural;
-use super::groups::parse_rfc3339_millis;
 use super::{Ctx, Output};
 use crate::access::Tier;
 use crate::error::ToolError;
@@ -69,7 +68,7 @@ impl Start {
         let bad = || {
             ToolError::invalid(format!("invalid start {s:?}")).hint(
                 "use earliest, latest, an offset like 1500, -N for the last N offsets of \
-                 each partition, or an RFC 3339 timestamp like 2026-01-31T12:00:00Z",
+                 each partition, an RFC 3339 timestamp like 2026-01-31T12:00:00Z or a time ago like -1h",
             )
         };
         match s.to_ascii_lowercase().as_str() {
@@ -77,13 +76,16 @@ impl Start {
             "latest" | "newest" | "end" => return Ok(Self::Latest),
             _ => {}
         }
-        if let Some(n) = s.strip_prefix('-') {
+        if let Some(n) = s.strip_prefix('-')
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
             return n.parse().map(Self::Last).map_err(|_| bad());
         }
         if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
             return s.parse().map(Self::Offset).map_err(|_| bad());
         }
-        parse_rfc3339_millis(s).map(Self::Timestamp).ok_or_else(bad)
+        util::parse_time_ms(s).map(Self::Timestamp).ok_or_else(bad)
     }
 }
 
@@ -97,8 +99,9 @@ pub struct ConsumeArgs {
     pub cluster: Option<String>,
     pub topic: String,
     /// Where to start: "earliest" (default), "latest", an offset ("1500", needs
-    /// partitions), "-N" for the last N offsets of each partition, or an RFC 3339
-    /// timestamp. To continue, pass next_offset from positions as an offset.
+    /// partitions), "-N" for the last N offsets of each partition, an RFC 3339
+    /// timestamp, or a time ago ("-1h", "-30m"). To continue, pass next_offset
+    /// from positions as an offset.
     #[serde(default)]
     pub start: Option<String>,
     /// Only these partitions (default: all).
@@ -341,6 +344,7 @@ mod tests {
             Start::parse("1970-01-01T00:00:00.5Z").unwrap(),
             Start::Timestamp(500)
         );
+        assert!(matches!(Start::parse("-2h").unwrap(), Start::Timestamp(_)));
         assert!(Start::parse("+5").is_err());
         assert!(Start::parse("yesterday").is_err());
     }
