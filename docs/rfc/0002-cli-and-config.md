@@ -93,6 +93,22 @@ Legend: **=** same behavior, **Δ** intentional change (documented in migration 
 | | `--compression`, `--acks` | + | |
 | `query T -k K --grep G` | same | = | |
 
+Implementation notes (records, amended with the implementation):
+
+- `consume --offset` accepts `oldest|earliest`, `newest|latest`, an offset, an RFC 3339
+  time, a local date/time, `@EPOCH_MS` and relative times (`-1h`). A bare negative
+  integer is an error that points to `-n` (kaf 0.2's `-1`/`-2` keep meaning newest/oldest).
+  With `-g` only `oldest|newest` apply (partitions without a commit); the group starts at its
+  committed offsets. `-n/--tail N` means "the last N offsets" (audit C6).
+- `consume --key`/`query` read only the key's partition unless `-p` or `--all-partitions`.
+- `-o value` (pipe default) prints null values as an empty line; use `-o jsonl` to tell null
+  from empty. `--header KEY` (no value) matches on presence.
+- `produce --input` is `lines|jsonl|hex|base64` (`default` and `json-each-row` are aliases);
+  `--acks 0|1|all`; `--acks` below `all` disables idempotence (Kafka requires `acks=all`).
+- `produce --template` also exposes `line` (input line number) and `now_ms()`.
+- The decode hook is `kaf_core::record::decode::ValueDecoder` (`prepare` is awaited before
+  `decode`, so Schema Registry lookups can be async); decoders are chained in `DecoderChain`.
+
 ### Groups
 
 | kaf 0.2 | kaf 2 | | Notes |
