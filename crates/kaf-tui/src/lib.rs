@@ -10,6 +10,7 @@ pub mod app;
 pub mod demo;
 pub mod fmt;
 pub mod fuzzy;
+mod live;
 pub mod model;
 #[doc(hidden)]
 pub mod screens;

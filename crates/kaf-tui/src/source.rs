@@ -14,8 +14,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use crate::demo::Demo;
+use crate::live;
 use crate::model::{
-    ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodeRow, NodesView, Reach, RecordRow,
+    ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, RecordRow,
     TopicDetail, TopicRow,
 };
 
@@ -193,7 +194,7 @@ fn interval(b: &Backend, r: &Resource) -> Duration {
         (Backend::Demo(_), Resource::Nodes) => 5.0,
         (Backend::Demo(_), _) => 1.0,
         (Backend::Live(_), Resource::Detail(_)) => 3.0,
-        (Backend::Live(_), Resource::Topics) => 10.0,
+        (Backend::Live(_), Resource::Topics | Resource::Groups) => 5.0,
         (Backend::Live(_), _) => 15.0,
     };
     Duration::from_secs_f64(secs)
@@ -280,50 +281,16 @@ async fn fetch_live(c: &Client, r: &Resource) -> Update {
     let bootstrap = c.spec().bootstrap.join(",");
     let err = |e: client::Error| failure(&e, &bootstrap);
     match r {
-        Resource::Topics => Update::Topics(c.list_topics(true).await.map_err(err).map(|ts| {
-            ts.into_iter()
-                .map(|t| TopicRow {
-                    name: t.name,
-                    partitions: t.partitions,
-                    replication_factor: t.replication_factor,
-                    uneven_replication: t.uneven_replication,
-                    internal: t.is_internal,
-                    ..TopicRow::default()
-                })
-                .collect()
-        })),
-        Resource::Nodes => Update::Nodes(c.describe_cluster().await.map_err(err).map(|ci| {
-            NodesView {
-                cluster_id: ci.cluster_id,
-                controller_id: ci.controller_id,
-                nodes: ci
-                    .brokers
-                    .into_iter()
-                    .map(|b| NodeRow {
-                        id: b.id,
-                        host: b.host,
-                        port: b.port,
-                        rack: b.rack,
-                        is_controller: b.is_controller,
-                        is_fenced: b.is_fenced,
-                        leaders: None,
-                        replicas: None,
-                    })
-                    .collect(),
-            }
-        })),
-        // Not in kaf-client yet; the views are ready for it (see `model`).
-        Resource::Groups => Update::Groups(Err(Failure::unavailable("Consumer groups"))),
-        Resource::Detail(Focus::Topic(t)) => Update::Topic(
-            t.clone(),
-            Err(Failure::unavailable(
-                "Topic details (partitions, configs, consumers)",
-            )),
-        ),
-        Resource::Detail(Focus::Group(g)) => Update::Group(
-            g.clone(),
-            Err(Failure::unavailable("Consumer group details")),
-        ),
+        Resource::Topics => Update::Topics(live::topics(c).await.map_err(err)),
+        Resource::Nodes => Update::Nodes(live::nodes(c).await.map_err(err)),
+        Resource::Groups => Update::Groups(live::groups(c).await.map_err(err)),
+        Resource::Detail(Focus::Topic(t)) => {
+            Update::Topic(t.clone(), live::topic(c, t).await.map_err(err))
+        }
+        Resource::Detail(Focus::Group(g)) => {
+            Update::Group(g.clone(), live::group(c, g).await.map_err(err))
+        }
+        // Consume streams are not in kaf-client yet; the view is ready (see `model::RecordRow`).
         Resource::Detail(Focus::Messages(t)) => {
             Update::Records(t.clone(), Err(Failure::unavailable("Messages")))
         }
@@ -350,7 +317,8 @@ fn fetch_demo(d: &Demo, r: &Resource) -> Update {
 struct Derived {
     rates: Option<Rates<String>>,
     lag: HashMap<String, History>,
-    warmed_up: bool,
+    topics_warm: bool,
+    groups_warm: bool,
 }
 
 const HISTORY: usize = 60;
@@ -361,7 +329,8 @@ impl Derived {
         match u {
             Update::Topics(Ok(mut rows)) => {
                 let rates = self.rates.get_or_insert_with(|| Rates::new(HISTORY));
-                if let (Backend::Demo(d), false) = (backend, self.warmed_up) {
+                if let (Backend::Demo(d), false) = (backend, self.topics_warm) {
+                    self.topics_warm = true;
                     // Demo only: pre-roll a minute so sparklines aren't empty.
                     for back in (1..=40u32).rev() {
                         let at = d.now() - f64::from(back);
@@ -387,7 +356,8 @@ impl Derived {
                 Update::Topics(Ok(rows))
             }
             Update::Groups(Ok(mut rows)) => {
-                if let (Backend::Demo(d), false) = (backend, self.warmed_up) {
+                if let (Backend::Demo(d), false) = (backend, self.groups_warm) {
+                    self.groups_warm = true;
                     for back in (1..=40u32).rev() {
                         for g in d.groups_at(d.now() - f64::from(back)) {
                             if let Some(l) = g.lag {
@@ -398,7 +368,6 @@ impl Derived {
                             }
                         }
                     }
-                    self.warmed_up = true;
                 }
                 for row in &mut rows {
                     if let Some(l) = row.lag {
