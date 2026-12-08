@@ -31,10 +31,10 @@ pub struct DecodeArgs {
     #[arg(long)]
     decode_msgpack: bool,
     /// Directory with .proto files (repeatable); compiled without protoc
-    #[arg(long = "proto-include", value_name = "DIR")]
+    #[arg(long = "proto-include", value_name = "DIR", value_delimiter = ',')]
     proto_include: Vec<PathBuf>,
     /// Skip .proto files under this path or matching this glob (repeatable)
-    #[arg(long = "proto-exclude", value_name = "PATH")]
+    #[arg(long = "proto-exclude", value_name = "PATH", value_delimiter = ',')]
     proto_exclude: Vec<String>,
     /// Protobuf message type of values, e.g. pkg.Order (needs --proto-include)
     #[arg(long, value_name = "TYPE")]
@@ -189,10 +189,10 @@ pub struct EncodeArgs {
     #[arg(long)]
     validate: bool,
     /// Directory with .proto files (repeatable)
-    #[arg(long = "proto-include", value_name = "DIR")]
+    #[arg(long = "proto-include", value_name = "DIR", value_delimiter = ',')]
     proto_include: Vec<PathBuf>,
     /// Skip .proto files under this path or matching this glob (repeatable)
-    #[arg(long = "proto-exclude", value_name = "PATH")]
+    #[arg(long = "proto-exclude", value_name = "PATH", value_delimiter = ',')]
     proto_exclude: Vec<String>,
     /// Protobuf message type of values: picks the message of a registry schema,
     /// or encodes unframed with --proto-include (kaf 0.2)
