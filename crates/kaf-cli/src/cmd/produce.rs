@@ -298,6 +298,18 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
     // Resolve schemas before connecting: typos and missing subjects fail fast.
     let encoder = a.encode.build(ctx, &a.topic).await?;
     let client = ctx.connect().await?;
+    // Metadata-only check first: asking the producer waits out the whole metadata
+    // timeout (60 s) for a topic that does not exist.
+    let partitions = client
+        .partition_count(&a.topic)
+        .await
+        .map_err(|e| match e {
+            kaf_core::client::Error::TopicNotFound(_) => crate::exit::with_message(
+                e.clone(),
+                format!("{e}; create it with `kaf topic create {}`", a.topic),
+            ),
+            e => e.into(),
+        })?;
     let producer = client
         .producer(&ProducerOptions {
             acks: match a.acks {
@@ -317,10 +329,6 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
             transactional_id: a.transactional_id.clone(),
         })
         .await?;
-    let partitions = producer
-        .partition_count(&a.topic)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}; create it with `kaf topic create {}`", a.topic))?;
 
     let recipe = Recipe {
         format: match a.input {

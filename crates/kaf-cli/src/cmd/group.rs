@@ -1098,11 +1098,12 @@ fn partial(warnings: &[String]) -> anyhow::Result<()> {
     for w in warnings {
         eprintln!("warning: {w}");
     }
-    bail!(
+    Err(crate::exit::PartialFailure(format!(
         "result is incomplete: {} problem{} (see warnings above)",
         warnings.len(),
         plural(warnings.len())
-    )
+    ))
+    .into())
 }
 
 /// Asks on the terminal (`-y` skips); declining aborts the command.
@@ -1117,9 +1118,10 @@ fn confirm(ctx: &Ctx, question: &str) -> anyhow::Result<()> {
 /// Adds a hint to group-level errors.
 fn group_hint(e: ClientError, group: &str) -> anyhow::Error {
     match e {
-        ClientError::GroupNotFound(_) => {
-            anyhow::anyhow!("consumer group {group} not found; list groups with `kaf groups`")
-        }
+        ClientError::GroupNotFound(_) => crate::exit::with_message(
+            e,
+            format!("consumer group {group} not found; list groups with `kaf groups`"),
+        ),
         e => e.into(),
     }
 }

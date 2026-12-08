@@ -1,0 +1,151 @@
+//! Process exit codes (RFC 0001 "Runtime, errors, logging"): 0 ok, 1 error,
+//! 2 usage (clap), 3 not found, 4 authentication or authorization, 5 partial
+//! failure (audit X2: kaf 0.2 always exited 1).
+
+use kaf_core::client::Error as ClientError;
+use kaf_core::codec::registry::RegistryError;
+
+/// A command printed a partial result and then failed (exit code 5).
+#[derive(Debug)]
+pub struct PartialFailure(pub String);
+
+impl std::fmt::Display for PartialFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PartialFailure {}
+
+pub const ERROR: u8 = 1;
+pub const NOT_FOUND: u8 = 3;
+pub const AUTH: u8 = 4;
+pub const PARTIAL: u8 = 5;
+
+// Kafka error codes that mean "not found" or "not allowed".
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+const GROUP_AUTHORIZATION_FAILED: i16 = 30;
+const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+const SASL_AUTHENTICATION_FAILED: i16 = 58;
+const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
+const GROUP_ID_NOT_FOUND: i16 = 69;
+const UNKNOWN_TOPIC_ID: i16 = 100;
+
+/// An error whose message was extended with a hint but whose exit code must
+/// stay that of the original (see [`with_message`]).
+#[derive(Debug)]
+struct Coded {
+    message: String,
+    code: u8,
+}
+
+impl std::fmt::Display for Coded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Coded {}
+
+/// Replaces the message of `e` (typically with `"{e}; try ..."`) and keeps its
+/// exit code.
+pub fn with_message(e: impl Into<anyhow::Error>, message: String) -> anyhow::Error {
+    let code = code(&e.into());
+    anyhow::Error::new(Coded { message, code })
+}
+
+/// The exit code for an error, from the first typed cause in its chain.
+pub fn code(e: &anyhow::Error) -> u8 {
+    for cause in e.chain() {
+        if let Some(c) = cause.downcast_ref::<Coded>() {
+            return c.code;
+        }
+        if cause.downcast_ref::<PartialFailure>().is_some() {
+            return PARTIAL;
+        }
+        if let Some(c) = cause.downcast_ref::<ClientError>() {
+            return match c {
+                ClientError::TopicNotFound(_) | ClientError::GroupNotFound(_) => NOT_FOUND,
+                ClientError::Auth(_) => AUTH,
+                ClientError::Broker { code, .. } => match *code {
+                    UNKNOWN_TOPIC_OR_PARTITION | GROUP_ID_NOT_FOUND | UNKNOWN_TOPIC_ID => NOT_FOUND,
+                    TOPIC_AUTHORIZATION_FAILED
+                    | GROUP_AUTHORIZATION_FAILED
+                    | CLUSTER_AUTHORIZATION_FAILED
+                    | TRANSACTIONAL_ID_AUTHORIZATION_FAILED
+                    | SASL_AUTHENTICATION_FAILED => AUTH,
+                    _ => ERROR,
+                },
+                _ => ERROR,
+            };
+        }
+        if let Some(RegistryError::Api { status, .. }) = cause.downcast_ref::<RegistryError>() {
+            return match status {
+                404 => NOT_FOUND,
+                401 | 403 => AUTH,
+                _ => ERROR,
+            };
+        }
+    }
+    ERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker(code: i16) -> anyhow::Error {
+        ClientError::Broker {
+            code,
+            name: "X".into(),
+            message: "m".into(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn codes() {
+        assert_eq!(code(&anyhow::anyhow!("plain")), ERROR);
+        assert_eq!(
+            code(&ClientError::TopicNotFound("t".into()).into()),
+            NOT_FOUND
+        );
+        assert_eq!(
+            code(&ClientError::GroupNotFound("g".into()).into()),
+            NOT_FOUND
+        );
+        assert_eq!(code(&ClientError::Auth("bad".into()).into()), AUTH);
+        assert_eq!(code(&broker(3)), NOT_FOUND);
+        assert_eq!(code(&broker(29)), AUTH);
+        assert_eq!(code(&broker(36)), ERROR);
+        assert_eq!(code(&ClientError::Network("down".into()).into()), ERROR);
+        assert_eq!(
+            code(&anyhow::Error::new(PartialFailure("x".into()))),
+            PARTIAL
+        );
+    }
+
+    #[test]
+    fn hinted_errors_keep_their_code() {
+        let e = with_message(
+            ClientError::TopicNotFound("t".into()),
+            "topic t not found\nhint: x".into(),
+        );
+        assert_eq!(code(&e), NOT_FOUND);
+        assert_eq!(e.to_string(), "topic t not found\nhint: x");
+    }
+
+    #[test]
+    fn context_does_not_hide_the_cause() {
+        let e = anyhow::Error::new(ClientError::Auth("bad".into())).context("while listing");
+        assert_eq!(code(&e), AUTH);
+        let e = anyhow::Error::new(RegistryError::Api {
+            status: 404,
+            code: Some(40401),
+            message: "m".into(),
+            url: "u".into(),
+        });
+        assert_eq!(code(&e), NOT_FOUND);
+    }
+}

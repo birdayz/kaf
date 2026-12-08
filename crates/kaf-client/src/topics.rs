@@ -124,7 +124,7 @@ impl ConfigSource {
 }
 
 impl TopicConfig {
-    fn from_entry(e: ConfigEntry) -> Self {
+    pub(crate) fn from_entry(e: ConfigEntry) -> Self {
         let source = ConfigSource::from_wire(e.config_source, e.is_default);
         Self {
             value: if e.is_sensitive { None } else { e.value },

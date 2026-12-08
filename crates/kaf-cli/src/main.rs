@@ -3,11 +3,13 @@
 mod cmd;
 mod compat;
 mod confirm;
+mod exit;
 mod help;
 mod output;
 mod plugin;
 mod record_out;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -246,7 +248,12 @@ impl Ctx {
             if let Some(t) = tunnel_error {
                 msg.push_str(&format!("; tunnel: {t}"));
             }
-            anyhow::anyhow!(msg)
+            let doctor = match &profile.name {
+                Some(name) => format!("kaf doctor -c {name}"),
+                None => "kaf doctor".to_string(),
+            };
+            msg.push_str(&format!("\nhint: run `{doctor}` to find the failing step"));
+            crate::exit::with_message(e, msg)
         })
     }
 }
@@ -283,7 +290,7 @@ fn main() -> ExitCode {
                 "error:"
             };
             eprintln!("{label} {e:#}");
-            ExitCode::FAILURE
+            ExitCode::from(exit::code(&e))
         }
     }
 }
