@@ -298,13 +298,15 @@ impl<'a> RecordWriter<'a> {
             Some([]) => writeln!(w, "{}", self.paint("(empty)", Style::Muted))?,
             Some(v) => match (&d.value, std::str::from_utf8(v)) {
                 (Some(dec), _) => self.pretty_json(w, dec.json.get())?,
-                (None, Ok(text)) => {
+                // Control characters (other than whitespace) could drive the
+                // terminal; show such values as a hex dump.
+                (None, Ok(text)) if !has_control(text) => {
                     w.write_all(text.as_bytes())?;
                     if !text.ends_with('\n') {
                         writeln!(w)?;
                     }
                 }
-                (None, Err(_)) => self.hexdump(w, v)?,
+                (None, _) => self.hexdump(w, v)?,
             },
         }
         writeln!(w)
@@ -412,10 +414,15 @@ fn inline(b: &[u8], decoded: Option<&Decoded>) -> String {
     }
     match std::str::from_utf8(b) {
         Ok("") => "\"\"".to_string(),
-        Ok(s) if !s.contains(['\n', '\r']) => s.to_string(),
+        Ok(s) if !s.contains(['\n', '\r', '\t']) && !has_control(s) => s.to_string(),
         Ok(s) => format!("{s:?}"),
         Err(_) => format!("0x{}", hex_encode(b)),
     }
+}
+
+fn has_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn len(b: Option<&[u8]>) -> i64 {
