@@ -309,3 +309,51 @@ async fn unreachable_registry_has_a_helpful_error() {
     );
     assert!(msg.contains("schema-registry-url"), "{msg}");
 }
+
+#[tokio::test]
+async fn encrypted_fields_are_marked_and_reported_once() {
+    let schema = r#"{"type":"record","name":"U","fields":[{"name":"id","type":"long"},{"name":"ssn","type":"string","confluent:tags":["PII"]}]}"#;
+    let body = json!({
+        "schema": schema, "schemaType": "AVRO",
+        "ruleSet": {"domainRules": [{"name": "enc", "kind": "TRANSFORM", "type": "ENCRYPT", "mode": "WRITEREAD", "tags": ["PII"]}]}
+    })
+    .to_string();
+    let m = serve(vec![
+        route("GET", "/schemas/ids/9", 200, &body),
+        route(
+            "GET",
+            "/schemas/ids/9/versions",
+            200,
+            r#"[{"subject":"u-value","version":1}]"#,
+        ),
+    ])
+    .await;
+    let d = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+    // id=1, ssn="QUJD" (ciphertext as written by the Confluent serializer)
+    let mut rec = vec![0, 0, 0, 0, 9, 0x02, 0x08];
+    rec.extend_from_slice(b"QUJD");
+    let none: Vec<(String, Option<Vec<u8>>)> = vec![];
+    for _ in 0..3 {
+        let got = d.decode("u", &none, &rec, false).await.unwrap().unwrap();
+        assert_eq!(got.value, json!({"id": 1, "ssn": "<encrypted>"}));
+        assert_eq!(got.schema.unwrap().encrypted, ["ssn"]);
+    }
+    let w = d.take_warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains("U.ssn") && w[0].contains("does not decrypt"),
+        "{w:?}"
+    );
+
+    // ENCRYPT_PAYLOAD: the payload is not decodable at all.
+    let body = json!({"schema": schema, "ruleSet": {"domainRules": [{"type": "ENCRYPT_PAYLOAD"}]}})
+        .to_string();
+    let m = serve(vec![route("GET", "/schemas/ids/4", 200, &body)]).await;
+    let d = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+    let got = d
+        .decode("u", &none, &[0, 0, 0, 0, 4, 0xde, 0xad], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, json!("<encrypted>"));
+}

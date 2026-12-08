@@ -7,6 +7,7 @@
 
 pub mod avro;
 mod compiled;
+mod contract;
 mod decoder;
 mod encoder;
 mod error;
@@ -20,6 +21,7 @@ pub mod wire;
 
 pub use avro::AvroJson;
 pub use compiled::Compiled;
+pub use contract::{Contract, ENCRYPTED};
 pub use decoder::{DecodeAs, Decoded, Decoder, DecoderOptions, SchemaRef, SchemaSource};
 pub use encoder::{
     EncodeSchema, Encoded, Encoder, EncoderOptions, IdPlacement, SchemaSelector, SubjectStrategy,

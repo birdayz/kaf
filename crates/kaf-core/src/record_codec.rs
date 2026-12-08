@@ -30,6 +30,7 @@ pub fn schema_info(s: &SchemaRef) -> SchemaInfo {
         context: s.context.clone(),
         source: Some(source_name(s.source).to_string()),
         message_type: s.message_type.clone(),
+        encrypted: s.encrypted.clone(),
     }
 }
 
@@ -224,6 +225,14 @@ impl RecordEncoder {
             let Some(b) = bytes else { continue };
             let fixed = if is_key { &self.key } else { &self.value };
             let what = if is_key { "key" } else { "value" };
+            if fixed.is_none()
+                && let Some(info) = info.filter(|i| !i.encrypted.is_empty())
+            {
+                return Err(CodecError::Usage(format!(
+                    "the {what} has fields shown as <encrypted> ({}): kaf cannot decrypt or re-encrypt them, so it cannot re-encode the record; copy the original bytes with consume --exact",
+                    info.encrypted.join(", ")
+                )));
+            }
             let (encoded, header) = match (fixed, info) {
                 (Some(Fixed::Local(desc)), _) => {
                     let json = parse_json(b, what)?;
