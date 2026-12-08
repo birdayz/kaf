@@ -330,13 +330,31 @@ expression: tools
       ],
       "type": "object",
       "properties": {
+        "cursor": {
+          "description": "next_cursor from a previous call (a partition number): partitions after it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "topic": {
+          "type": "string"
+        },
         "include_default_configs": {
           "description": "Also return configs that are at their default value.",
           "type": "boolean",
           "default": false
         },
-        "topic": {
-          "type": "string"
+        "limit": {
+          "description": "Partitions per page (default 200, max 1000); topics can have thousands.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
         }
       }
     },
@@ -348,10 +366,16 @@ expression: tools
         "internal",
         "replication_factor",
         "partitions",
+        "partitions_total",
+        "truncated",
+        "next_cursor",
+        "under_replicated_partitions",
         "approx_records",
         "size_bytes",
         "configs",
         "groups",
+        "groups_total",
+        "groups_total_lag",
         "warnings"
       ],
       "$defs": {
@@ -514,10 +538,32 @@ expression: tools
           "format": "int32"
         },
         "partitions": {
+          "description": "One page, ordered by partition; see next_cursor.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/PartitionInfo"
           }
+        },
+        "partitions_total": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "truncated": {
+          "description": "True when more partitions follow; pass next_cursor as cursor to get them.",
+          "type": "boolean"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "under_replicated_partitions": {
+          "description": "Under-replicated partitions over all pages.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
         },
         "approx_records": {
           "description": "Sum of (high - low watermark): approximate, compaction and transaction\nmarkers make the real count lower.",
@@ -540,7 +586,7 @@ expression: tools
           }
         },
         "groups": {
-          "description": "Consumer groups with offsets on the topic and their lag; null when\nthey could not be read (see warnings).",
+          "description": "Consumer groups with offsets on the topic and their lag, the most\nbehind first, at most 100 (see groups_total); null when they could not\nbe read (see warnings).",
           "type": [
             "array",
             "null"
@@ -548,6 +594,16 @@ expression: tools
           "items": {
             "$ref": "#/$defs/GroupLag"
           }
+        },
+        "groups_total": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "groups_total_lag": {
+          "description": "Sum of lag over all groups, not just the listed ones.",
+          "type": "integer",
+          "format": "int64"
         },
         "warnings": {
           "description": "Parts that could not be read (e.g. missing permissions), with reasons.",
@@ -921,6 +977,17 @@ expression: tools
       ],
       "type": "object",
       "properties": {
+        "cursor": {
+          "description": "next_cursor from a previous call, to get the next page of offsets.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "group": {
+          "type": "string"
+        },
         "topics": {
           "description": "Only offsets of these topics (default: all topics the group has offsets for).",
           "type": [
@@ -932,8 +999,15 @@ expression: tools
           },
           "default": null
         },
-        "group": {
-          "type": "string"
+        "limit": {
+          "description": "Partition offsets per page (default 200, max 1000). Groups can span\nthousands of partitions; page with next_cursor.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
         }
       }
     },
@@ -946,7 +1020,12 @@ expression: tools
         "protocol_type",
         "assignor",
         "members",
+        "members_total",
         "offsets",
+        "offsets_total",
+        "truncated",
+        "next_cursor",
+        "lagging_partitions",
         "total_lag"
       ],
       "$defs": {
@@ -1111,20 +1190,48 @@ expression: tools
           ]
         },
         "members": {
+          "description": "At most 100; see members_total.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Member"
           }
         },
+        "members_total": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
         "offsets": {
-          "description": "Per partition, ordered by topic and partition.",
+          "description": "Per partition, ordered by topic and partition: one page, see next_cursor.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/PartitionOffset"
           }
         },
+        "offsets_total": {
+          "description": "Partitions the group has offsets for or is assigned.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "truncated": {
+          "description": "True when more offsets follow; pass next_cursor as cursor to get them.",
+          "type": "boolean"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lagging_partitions": {
+          "description": "Partitions with lag, over all pages.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
         "total_lag": {
-          "description": "Sum of partition lags, against the last stable offset.",
+          "description": "Sum of partition lags over all pages, against the last stable offset.",
           "type": "integer",
           "format": "int64"
         }

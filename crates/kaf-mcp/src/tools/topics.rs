@@ -265,7 +265,16 @@ pub struct DescribeTopicArgs {
     /// Also return configs that are at their default value.
     #[serde(default)]
     pub include_default_configs: bool,
+    /// Partitions per page (default 200, max 1000); topics can have thousands.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// next_cursor from a previous call (a partition number): partitions after it.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
+
+/// Consumer groups listed by describe_topic (the most behind first).
+const MAX_GROUPS: usize = 100;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DescribeTopicOutput {
@@ -274,7 +283,14 @@ pub struct DescribeTopicOutput {
     pub topic_id: Option<String>,
     pub internal: bool,
     pub replication_factor: i32,
+    /// One page, ordered by partition; see next_cursor.
     pub partitions: Vec<PartitionInfo>,
+    pub partitions_total: usize,
+    /// True when more partitions follow; pass next_cursor as cursor to get them.
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+    /// Under-replicated partitions over all pages.
+    pub under_replicated_partitions: usize,
     /// Sum of (high - low watermark): approximate, compaction and transaction
     /// markers make the real count lower.
     pub approx_records: i64,
@@ -283,9 +299,13 @@ pub struct DescribeTopicOutput {
     /// Configs overridden on the topic or broker (all with include_default_configs).
     /// Sensitive values are null.
     pub configs: Vec<ConfigEntry>,
-    /// Consumer groups with offsets on the topic and their lag; null when
-    /// they could not be read (see warnings).
+    /// Consumer groups with offsets on the topic and their lag, the most
+    /// behind first, at most 100 (see groups_total); null when they could not
+    /// be read (see warnings).
     pub groups: Option<Vec<GroupLag>>,
+    pub groups_total: usize,
+    /// Sum of lag over all groups, not just the listed ones.
+    pub groups_total_lag: i64,
     /// Parts that could not be read (e.g. missing permissions), with reasons.
     pub warnings: Vec<String>,
 }
@@ -342,16 +362,20 @@ impl From<kaf_core::client::TopicGroupLag> for GroupLag {
 
 impl Output for DescribeTopicOutput {
     fn summary(&self) -> String {
-        let under = self
-            .partitions
-            .iter()
-            .filter(|p| p.under_replicated)
-            .count();
+        let under = self.under_replicated_partitions;
         let mut s = format!(
-            "{}: {} partition{}, RF {}, ≈{} records",
+            "{}: {} partition{}{}, RF {}, ≈{} records",
             self.name,
-            self.partitions.len(),
-            plural(self.partitions.len()),
+            self.partitions_total,
+            plural(self.partitions_total),
+            if self.truncated {
+                format!(
+                    " (showing {}; more: pass next_cursor as cursor)",
+                    self.partitions.len()
+                )
+            } else {
+                String::new()
+            },
             self.replication_factor,
             self.approx_records,
         );
@@ -370,12 +394,12 @@ impl Output for DescribeTopicOutput {
         if !overrides.is_empty() {
             s.push_str(&format!("; overrides: {}", overrides.join(", ")));
         }
-        if let Some(g) = &self.groups {
-            let lag: i64 = g.iter().map(|g| g.lag).sum();
+        if self.groups.is_some() {
             s.push_str(&format!(
-                "; {} consumer group{}, total lag {lag}",
-                g.len(),
-                plural(g.len())
+                "; {} consumer group{}, total lag {}",
+                self.groups_total,
+                plural(self.groups_total),
+                self.groups_total_lag
             ));
         }
         s
@@ -392,10 +416,16 @@ pub async fn describe_topic(
         .await
         .map_err(|e| ToolError::from_client(e, &c.name))?;
     let mut warnings = Vec::new();
+    let (mut groups_total, mut groups_total_lag) = (0, 0);
     let groups = match client.topic_lag(&args.topic, LagBasis::default()).await {
         Ok(l) => {
             warnings.extend(l.failures);
-            Some(l.groups.into_iter().map(GroupLag::from).collect())
+            let mut groups: Vec<GroupLag> = l.groups.into_iter().map(GroupLag::from).collect();
+            groups_total = groups.len();
+            groups_total_lag = groups.iter().map(|g| g.lag).sum();
+            groups.sort_by(|a, b| b.lag.cmp(&a.lag).then_with(|| a.group.cmp(&b.group)));
+            groups.truncate(MAX_GROUPS);
+            Some(groups)
         }
         Err(e) => {
             warnings.push(format!("consumer groups unavailable: {e}"));
@@ -408,13 +438,35 @@ pub async fn describe_topic(
     if let Some(w) = t.configs_unavailable {
         warnings.push(format!("configs unavailable: {w}"));
     }
+    let partitions_total = t.partitions.len();
+    let under_replicated_partitions = t
+        .partitions
+        .iter()
+        .filter(|p| p.is_under_replicated())
+        .count();
+    let after: Option<i32> = args.cursor.as_deref().and_then(|c| c.parse().ok());
+    let limit = util::limit(args.limit, 200, 1000);
+    let mut page: Vec<_> = t
+        .partitions
+        .into_iter()
+        .filter(|p| after.is_none_or(|a| p.partition > a))
+        .collect();
+    let next_cursor = (page.len() > limit).then(|| {
+        page.truncate(limit);
+        page.last().map_or(0, |p| p.partition).to_string()
+    });
     Ok(DescribeTopicOutput {
         cluster: c.name.clone(),
         topic_id: t.topic_id,
         internal: t.is_internal,
         replication_factor: t.replication_factor,
-        partitions: t
-            .partitions
+        partitions_total,
+        truncated: next_cursor.is_some(),
+        next_cursor,
+        under_replicated_partitions,
+        groups_total,
+        groups_total_lag,
+        partitions: page
             .into_iter()
             .map(|p| PartitionInfo {
                 under_replicated: p.is_under_replicated(),
