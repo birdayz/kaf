@@ -387,8 +387,15 @@ impl Client {
         groups: &[GroupDescription],
         basis: LagBasis,
     ) -> Result<Vec<Result<GroupLag>>> {
-        let committed: Vec<_> = stream::iter(groups)
-            .map(|g| async move { self.fetch_committed(&g.name, None).await })
+        // Futures are built before streaming them: a closure returning a
+        // borrowing future makes the whole future non-Send (rustc's
+        // higher-ranked lifetime limitation), so multi-threaded front ends
+        // (kaf mcp) could not await it.
+        let fetches: Vec<_> = groups
+            .iter()
+            .map(|g| self.fetch_committed(&g.name, None))
+            .collect();
+        let committed: Vec<_> = stream::iter(fetches)
             .buffered(FETCH_CONCURRENCY)
             .collect()
             .await;
@@ -429,11 +436,12 @@ impl Client {
             .map(|g| g.name.clone())
             .collect();
         let descriptions = self.describe_groups(&names).await?;
-        let committed: Vec<_> = stream::iter(&names)
-            .map(|g| {
-                let partitions = &partitions;
-                async move { self.fetch_committed(g, Some(partitions)).await }
-            })
+        // Built up front so the future stays Send (see groups_lag).
+        let fetches: Vec<_> = names
+            .iter()
+            .map(|g| self.fetch_committed(g, Some(&partitions)))
+            .collect();
+        let committed: Vec<_> = stream::iter(fetches)
             .buffered(FETCH_CONCURRENCY)
             .collect()
             .await;

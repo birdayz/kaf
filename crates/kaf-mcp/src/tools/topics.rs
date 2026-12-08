@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use kaf_core::client::{ConfigChange, NewTopicSpec};
+use kaf_core::client::{ConfigChange, LagBasis, NewTopicSpec};
 use kaf_core::partition::Partitioner;
 use kaf_core::topics::{self as topic_ops, TruncateBefore};
 use schemars::JsonSchema;
@@ -283,7 +283,8 @@ pub struct DescribeTopicOutput {
     /// Configs overridden on the topic or broker (all with include_default_configs).
     /// Sensitive values are null.
     pub configs: Vec<ConfigEntry>,
-    /// Consumer groups with lag; null until this build can compute it (use topic_lag).
+    /// Consumer groups with offsets on the topic and their lag; null when
+    /// they could not be read (see warnings).
     pub groups: Option<Vec<GroupLag>>,
     /// Parts that could not be read (e.g. missing permissions), with reasons.
     pub warnings: Vec<String>,
@@ -317,9 +318,26 @@ pub struct ConfigEntry {
 pub struct GroupLag {
     pub group: String,
     /// Stable, Empty, PreparingRebalance, CompletingRebalance, Dead, ...
-    pub state: String,
-    /// Sum over partitions; uncommitted partitions count from the log start.
+    pub state: Option<String>,
+    /// Members with partitions of the topic assigned.
+    pub members: usize,
+    /// Partitions with a committed offset.
+    pub committed_partitions: usize,
+    /// Sum over partitions against the last stable offset; uncommitted
+    /// partitions count from the log start.
     pub lag: i64,
+}
+
+impl From<kaf_core::client::TopicGroupLag> for GroupLag {
+    fn from(g: kaf_core::client::TopicGroupLag) -> Self {
+        Self {
+            group: g.group,
+            state: g.state,
+            members: g.members,
+            committed_partitions: g.committed_partitions,
+            lag: g.lag,
+        }
+    }
 }
 
 impl Output for DescribeTopicOutput {
@@ -352,6 +370,14 @@ impl Output for DescribeTopicOutput {
         if !overrides.is_empty() {
             s.push_str(&format!("; overrides: {}", overrides.join(", ")));
         }
+        if let Some(g) = &self.groups {
+            let lag: i64 = g.iter().map(|g| g.lag).sum();
+            s.push_str(&format!(
+                "; {} consumer group{}, total lag {lag}",
+                g.len(),
+                plural(g.len())
+            ));
+        }
         s
     }
 }
@@ -366,6 +392,16 @@ pub async fn describe_topic(
         .await
         .map_err(|e| ToolError::from_client(e, &c.name))?;
     let mut warnings = Vec::new();
+    let groups = match client.topic_lag(&args.topic, LagBasis::default()).await {
+        Ok(l) => {
+            warnings.extend(l.failures);
+            Some(l.groups.into_iter().map(GroupLag::from).collect())
+        }
+        Err(e) => {
+            warnings.push(format!("consumer groups unavailable: {e}"));
+            None
+        }
+    };
     if let Some(w) = t.size_unavailable {
         warnings.push(format!("sizes unavailable: {w}"));
     }
@@ -405,8 +441,7 @@ pub async fn describe_topic(
                 read_only: c.read_only,
             })
             .collect(),
-        // Group lag comes from the groups area (kaf-client groups operations).
-        groups: None,
+        groups,
         warnings,
         name: t.name,
     })
@@ -428,24 +463,55 @@ pub struct TopicLagOutput {
     pub cluster: String,
     pub topic: String,
     pub groups: Vec<GroupLag>,
+    /// Brokers or groups that could not be queried; their groups are missing.
+    pub warnings: Vec<String>,
 }
 
 impl Output for TopicLagOutput {
     fn summary(&self) -> String {
-        let total: i64 = self.groups.iter().map(|g| g.lag).sum();
+        let list: Vec<String> = self
+            .groups
+            .iter()
+            .map(|g| {
+                format!(
+                    "{} ({}, lag {})",
+                    g.group,
+                    g.state.as_deref().unwrap_or("unknown"),
+                    g.lag
+                )
+            })
+            .collect();
         format!(
-            "{}: {} group{}, total lag {total}",
+            "{}: {} group{}{}{}",
             self.topic,
             self.groups.len(),
-            plural(self.groups.len())
+            plural(self.groups.len()),
+            if list.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", list.join(", "))
+            },
+            if self.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} warnings)", self.warnings.len())
+            }
         )
     }
 }
 
 pub async fn topic_lag(ctx: &Ctx, args: TopicLagArgs) -> Result<TopicLagOutput, ToolError> {
-    ctx.cluster(args.cluster.as_deref(), Tier::Read)?;
-    // Adapter: client.topic_lag(&args.topic)
-    Err(ToolError::unavailable("topic_lag", "kaf topic lag"))
+    let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Read).await?;
+    let l = client
+        .topic_lag(&args.topic, LagBasis::default())
+        .await
+        .map_err(|e| ToolError::from_client(e, &c.name))?;
+    Ok(TopicLagOutput {
+        cluster: c.name.clone(),
+        topic: l.topic,
+        groups: l.groups.into_iter().map(GroupLag::from).collect(),
+        warnings: l.failures,
+    })
 }
 
 // ------------------------------------------------------------- create_topic
