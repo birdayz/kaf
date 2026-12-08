@@ -27,7 +27,7 @@ pub use groups::{
     GroupMember, LagBasis, OffsetPlan, OffsetTarget, PartitionLag, PartitionOutcome, PlannedOffset,
     TopicGroupLag, TopicLag, TopicPartitions, format_rfc3339_ms,
 };
-pub use spec::{AwsIamSpec, ConnectSpec, OidcSpec, SaslSpec, SecurityProtocol, TlsSpec};
+pub use spec::{AwsIamSpec, ConnectSpec, OidcSpec, ProxySpec, SaslSpec, SecurityProtocol, TlsSpec};
 pub use topics::{
     ConfigChange, ConfigSource, NewTopicSpec, PartitionDetail, TopicConfig, TopicDetail, Watermarks,
 };
@@ -57,14 +57,18 @@ impl Client {
     /// Connects to the cluster described by `spec`.
     pub async fn connect(spec: &ConnectSpec) -> Result<Self> {
         let auth = auth::auth_config(spec).await?;
-        let kafka = krafka::Kafka::builder(spec.bootstrap.join(","))
+        let mut builder = krafka::Kafka::builder(spec.bootstrap.join(","))
             .client_id(spec.client_id.clone())
             .security(auth)
             .connect_timeout(spec.timeout)
-            .request_timeout(spec.timeout)
-            .connect()
-            .await
-            .map_err(Error::from_krafka)?;
+            .request_timeout(spec.timeout);
+        if let Some(p) = &spec.proxy {
+            builder = builder.proxy(match &p.credentials {
+                Some((user, pass)) => krafka::ProxyConfig::with_credentials(&p.address, user, pass),
+                None => krafka::ProxyConfig::new(&p.address),
+            });
+        }
+        let kafka = builder.connect().await.map_err(Error::from_krafka)?;
         let admin = kafka.admin().default_api_timeout(spec.timeout);
         Ok(Self {
             kafka,

@@ -48,6 +48,7 @@ async fn setup(brokers: &str, name: &str, partitions: i32) -> (Client, krafka::K
         tls: None,
         sasl: None,
         timeout: Duration::from_secs(20),
+        proxy: None,
     })
     .await
     .unwrap();

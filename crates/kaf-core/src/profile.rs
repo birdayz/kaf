@@ -4,6 +4,7 @@ use kaf_client::{AwsIamSpec, ConnectSpec, OidcSpec, SaslSpec, SecurityProtocol, 
 
 use crate::config::{Cluster, Config};
 use crate::secret::{self, SecretError};
+use crate::via::Via;
 
 pub const DEFAULT_BROKER: &str = "localhost:9092";
 
@@ -25,6 +26,8 @@ pub enum ProfileError {
 pub struct Overrides {
     pub cluster: Option<String>,
     pub brokers: Option<Vec<String>>,
+    /// `--via`: replaces the cluster's tunnel (`direct` disables it).
+    pub via: Option<String>,
 }
 
 /// The cluster selected for this invocation.
@@ -66,7 +69,25 @@ impl Profile {
         if let Some(b) = &o.brokers {
             profile.cluster.brokers = b.clone();
         }
+        if let Some(v) = &o.via {
+            profile.cluster.via = Some(v.clone());
+        }
         Ok(profile)
+    }
+
+    /// The tunnel for broker connections (RFC 0007); `None` = direct.
+    pub fn via(&self) -> Result<Option<Via>, ProfileError> {
+        match self.cluster.via.as_deref() {
+            None => Ok(None),
+            Some(v) => match v.parse::<Via>() {
+                Ok(Via::Direct) => Ok(None),
+                Ok(via) => Ok(Some(via)),
+                Err(e) => Err(ProfileError::Invalid {
+                    cluster: self.display_name().to_string(),
+                    message: e.to_string(),
+                }),
+            },
+        }
     }
 
     pub fn display_name(&self) -> &str {
@@ -79,38 +100,44 @@ impl Profile {
     /// when SSL is configured, audit S1) and the SASL mechanism is never
     /// downgraded (audit S2).
     pub fn connect_spec(&self) -> Result<ConnectSpec, ProfileError> {
-        self.build_spec(&|v| secret::resolve(v))
+        // k8s-secret: references are read in the tunnel's kube context.
+        let kube_context = self
+            .via()?
+            .and_then(|v| v.kube_context().map(str::to_string));
+        let ctx = kube_context.as_deref();
+        self.build_spec(&|v| secret::resolve_in(v, ctx), &|f| {
+            secret::resolve_file(f, ctx)
+        })
     }
 
     /// Checks that the cluster entry is complete and consistent without
     /// resolving secrets (no commands run, no keychain access).
     pub fn validate(&self) -> Result<(), ProfileError> {
-        self.build_spec(&|v| Ok(v.to_string())).map(drop)
+        self.build_spec(&|v| Ok(v.to_string()), &|f| Ok(f.to_string()))
+            .map(drop)
     }
 
+    /// `resolve` resolves secret values, `resolve_file` settings that name
+    /// files (which may be `k8s-secret:` references too).
     fn build_spec(
         &self,
         resolve: &dyn Fn(&str) -> Result<String, SecretError>,
+        resolve_file: &dyn Fn(&str) -> Result<String, SecretError>,
     ) -> Result<ConnectSpec, ProfileError> {
         let c = &self.cluster;
         let invalid = |message: String| ProfileError::Invalid {
             cluster: self.display_name().to_string(),
             message,
         };
-        let secret = |v: &str| {
-            resolve(v).map_err(|source| ProfileError::Secret {
-                cluster: self.display_name().to_string(),
-                source,
-            })
+        self.via()?;
+        let secret_err = |source| ProfileError::Secret {
+            cluster: self.display_name().to_string(),
+            source,
         };
+        let secret = |v: &str| resolve(v).map_err(secret_err);
 
         if c.brokers.is_empty() {
             return Err(invalid("no brokers configured".into()));
-        }
-        if let Some(via) = &c.via {
-            return Err(invalid(format!(
-                "tunnels (via: {via}) are not implemented yet"
-            )));
         }
 
         let mechanism = c
@@ -154,7 +181,9 @@ impl Profile {
             let t = c.tls.clone().unwrap_or_default();
             let opt = |s: String| (!s.is_empty()).then_some(s);
             let spec = TlsSpec {
-                ca_file: opt(t.cafile),
+                ca_file: opt(t.cafile)
+                    .map(|f| resolve_file(&f).map_err(secret_err))
+                    .transpose()?,
                 client_cert_file: opt(t.clientfile),
                 client_key_file: opt(t.clientkeyfile),
                 insecure: t.insecure,
@@ -258,6 +287,8 @@ impl Profile {
             tls,
             sasl,
             timeout: kaf_client::DEFAULT_TIMEOUT,
+            // Set by the front end once the via route is started.
+            proxy: None,
         })
     }
 }
@@ -307,7 +338,7 @@ mod tests {
             &Config::default(),
             &Overrides {
                 cluster: Some("prod".into()),
-                brokers: None,
+                ..Default::default()
             },
         );
         assert!(matches!(err, Err(ProfileError::UnknownCluster(_))));
@@ -354,8 +385,8 @@ mod tests {
     #[test]
     fn brokers_override() {
         let o = Overrides {
-            cluster: None,
             brokers: Some(vec!["b:1".into()]),
+            ..Default::default()
         };
         let p = Profile::select(&Config::default(), &o).unwrap();
         assert_eq!(p.cluster.brokers, vec!["b:1"]);
@@ -518,5 +549,38 @@ mod tests {
             .validate()
             .unwrap_err();
         assert!(err.to_string().contains("GSSAPI"));
+    }
+
+    #[test]
+    fn via_from_config_and_flag() {
+        let yaml = "current-cluster: a\nclusters: [{name: a, brokers: [kafka-0.kafka.ns.svc:9092], via: 'k8s://kind-dev/ns'}]";
+        let p = Profile::select(&cfg(yaml), &Overrides::default()).unwrap();
+        assert_eq!(
+            p.via().unwrap(),
+            Some(Via::K8s {
+                context: Some("kind-dev".into()),
+                namespace: Some("ns".into())
+            })
+        );
+        assert!(p.connect_spec().unwrap().proxy.is_none());
+
+        let direct = Overrides {
+            via: Some("direct".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            Profile::select(&cfg(yaml), &direct).unwrap().via().unwrap(),
+            None
+        );
+
+        let bad = Overrides {
+            via: Some("http://x".into()),
+            ..Default::default()
+        };
+        let err = Profile::select(&cfg(yaml), &bad)
+            .unwrap()
+            .connect_spec()
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid via"), "{err}");
     }
 }

@@ -43,6 +43,7 @@ async fn truncate_plan_and_apply() {
         tls: None,
         sasl: None,
         timeout: Duration::from_secs(30),
+        proxy: None,
     })
     .await
     .unwrap();

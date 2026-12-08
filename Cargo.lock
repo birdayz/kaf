@@ -2185,6 +2185,8 @@ dependencies = [
  "fastrand",
  "jiff 1.1.0",
  "kaf-client",
+ "kaf-k8s",
+ "kaf-tunnel",
  "keyring",
  "krafka",
  "minijinja",

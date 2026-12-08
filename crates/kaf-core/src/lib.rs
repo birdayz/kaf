@@ -10,5 +10,6 @@ pub mod record;
 pub mod secret;
 pub mod time;
 pub mod topics;
+pub mod via;
 
 pub use kaf_client as client;
