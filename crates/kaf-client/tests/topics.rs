@@ -120,6 +120,7 @@ async fn create_describe_configs_delete() {
     // Topic IDs need Kafka 2.8+; Redpanda before 24.x has none.
     assert!(
         d.topic_id.is_some()
+            || std::env::var_os("KAF_TEST_NO_TOPIC_IDS").is_some() // Kafka before 2.8
             || c.describe_cluster()
                 .await
                 .unwrap()

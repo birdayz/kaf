@@ -561,6 +561,67 @@ impl Client {
     /// Creates one topic. With `validate_only` the broker checks the request
     /// without creating anything.
     pub async fn create_topic(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
+        match self.create_topic_once(spec, validate_only).await {
+            // Brokers before Kafka 2.4 (KIP-464) reject -1 ("use the broker
+            // default"): look the defaults up and ask for them explicitly.
+            Err(Error::Broker { code: 37 | 38, .. })
+                if spec.partitions < 1 || spec.replication_factor < 1 =>
+            {
+                let (partitions, replicas) = self.broker_topic_defaults().await?;
+                let spec = NewTopicSpec {
+                    partitions: if spec.partitions < 1 {
+                        partitions
+                    } else {
+                        spec.partitions
+                    },
+                    replication_factor: if spec.replication_factor < 1 {
+                        replicas
+                    } else {
+                        spec.replication_factor
+                    },
+                    ..spec.clone()
+                };
+                self.create_topic_once(&spec, validate_only).await
+            }
+            r => r,
+        }
+    }
+
+    /// `num.partitions` and `default.replication.factor` of the first broker.
+    async fn broker_topic_defaults(&self) -> Result<(i32, i16)> {
+        let broker = self
+            .describe_cluster()
+            .await?
+            .brokers
+            .first()
+            .map(|b| b.id)
+            .ok_or_else(|| Error::Other("the cluster reports no brokers".into()))?;
+        let resource = ConfigResource::broker(broker);
+        let mut res = self
+            .admin
+            .describe_configs([resource.clone()], DescribeConfigsOptions::default())
+            .await
+            .map_err(Error::from_krafka)?;
+        let entries = res
+            .remove(&resource)
+            .ok_or_else(|| Error::Other(format!("no configs returned for broker {broker}")))?
+            .map_err(Error::from_krafka)?;
+        let get = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.value.as_deref())
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        let partitions = get("num.partitions").unwrap_or(1);
+        let replicas = get("default.replication.factor").unwrap_or(1);
+        Ok((
+            i32::try_from(partitions).unwrap_or(1),
+            i16::try_from(replicas).unwrap_or(1),
+        ))
+    }
+
+    async fn create_topic_once(&self, spec: &NewTopicSpec, validate_only: bool) -> Result<()> {
         let mut topic = NewTopic::new(&spec.name, spec.partitions, spec.replication_factor)
             .map_err(|e| Error::Config(e.to_string()))?;
         for (k, v) in &spec.configs {

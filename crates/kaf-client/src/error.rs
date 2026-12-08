@@ -69,6 +69,10 @@ impl Error {
 /// "needs Kafka X.Y+" errors. Measured against docs/broker-compat.md.
 const API_SINCE: &[(&str, &str)] = &[
     ("DescribeCluster", "2.8"),
+    ("JoinGroup", "2.2"),
+    ("SyncGroup", "2.3"),
+    ("Heartbeat", "2.3"),
+    ("LeaveGroup", "2.3"),
     ("DescribeTopicPartitions", "3.7"),
     ("ConsumerGroupDescribe", "4.0"),
     ("ConsumerGroupHeartbeat", "4.0"),
@@ -91,13 +95,13 @@ const API_SINCE: &[(&str, &str)] = &[
 /// "Z needs ListOffsets vN, the broker negotiated vM": name the missing API
 /// and the Kafka release that has it.
 fn unsupported_message(raw: &str) -> String {
-    let api = raw
-        .split_once("supports no ")
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .or_else(|| {
-            raw.split_once(" needs ")
-                .and_then(|(_, rest)| rest.split_whitespace().next())
-        });
+    let after = |marker: &str| {
+        raw.split_once(marker)
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+    };
+    let api = after("supports no ")
+        .or_else(|| after(" needs "))
+        .or_else(|| after("does not support "));
     let Some(api) = api else {
         return format!("the broker does not support this request: {raw}");
     };
@@ -141,6 +145,8 @@ mod tests {
             "MaxTimestamp needs ListOffsets v7, the broker negotiated v5",
         );
         assert!(m.contains("MaxTimestamp"), "{m}");
+        let m = super::unsupported_message("broker does not support JoinGroup v4-v9");
+        assert!(m.contains("JoinGroup API (needs Kafka 2.2+"), "{m}");
         assert!(super::unsupported_message("garbled").contains("garbled"));
     }
 

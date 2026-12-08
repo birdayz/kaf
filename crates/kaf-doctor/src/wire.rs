@@ -114,7 +114,17 @@ impl Conn {
                 rh.correlation_id, self.correlation_id
             )));
         }
-        let resp = R::Response::decode(&mut buf, version).map_err(WireError::protocol)?;
+        let v0 = buf.clone();
+        let resp = match R::Response::decode(&mut buf, version) {
+            Ok(r) => r,
+            // A broker before Kafka 2.4 answers an ApiVersions v3+ request with
+            // UNSUPPORTED_VERSION in the v0 body layout (KIP-511); the caller
+            // retries with the version it lists.
+            Err(_) if R::KEY == ApiKey::ApiVersions as i16 && version > 0 => {
+                R::Response::decode(&mut v0.clone(), 0).map_err(WireError::protocol)?
+            }
+            Err(e) => return Err(WireError::protocol(e)),
+        };
         if buf.has_remaining() {
             // Trailing bytes are tolerated (newer tagged fields), not fatal.
         }
@@ -156,5 +166,39 @@ mod tests {
         assert!(looks_like_tls(&[0x15, 0x03, 0x03, 0x00]));
         assert!(looks_like_tls(&[0x16, 0x03, 0x01, 0x00]));
         assert!(!looks_like_tls(&[0x00, 0x00, 0x01, 0x2c]));
+    }
+
+    /// Kafka before 2.4 answers ApiVersions v3 with UNSUPPORTED_VERSION in the
+    /// v0 layout, which is not decodable as v3.
+    #[tokio::test]
+    async fn old_broker_unsupported_version_reply_is_decoded_as_v0() {
+        use kafka_protocol::messages::ApiVersionsRequest;
+        use kafka_protocol::messages::api_versions_response::ApiVersion;
+        use tokio::io::AsyncWriteExt;
+
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut reply = BytesMut::new();
+        ResponseHeader::default()
+            .with_correlation_id(1)
+            .encode(&mut reply, 0)
+            .unwrap();
+        kafka_protocol::messages::ApiVersionsResponse::default()
+            .with_error_code(35)
+            .with_api_keys(vec![
+                ApiVersion::default()
+                    .with_api_key(18)
+                    .with_min_version(0)
+                    .with_max_version(2),
+            ])
+            .encode(&mut reply, 0)
+            .unwrap();
+        let mut frame = (reply.len() as i32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&reply);
+        server.write_all(&frame).await.unwrap();
+
+        let mut conn = Conn::new(Box::new(client), "test", Duration::from_secs(5));
+        let resp = conn.call(&ApiVersionsRequest::default(), 3).await.unwrap();
+        assert_eq!(resp.error_code, 35);
+        assert_eq!(resp.api_keys[0].max_version, 2);
     }
 }
