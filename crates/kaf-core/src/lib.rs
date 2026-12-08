@@ -6,5 +6,6 @@ pub mod config;
 pub mod partition;
 pub mod profile;
 pub mod secret;
+pub mod topics;
 
 pub use kaf_client as client;
