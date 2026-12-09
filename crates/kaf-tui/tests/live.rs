@@ -563,12 +563,12 @@ async fn schemas_and_schema_chips_from_a_real_registry() {
     assert!(detail.compatibility.is_some());
 
     session.send(Request::Focus(Focus::Messages(topic.clone())));
-    let records = wait_for(&mut rx, "records", |u| match u {
-        Update::Records(n, r) if n == topic => Some(r.expect("consume")),
+    let window = wait_for(&mut rx, "window", |u| match u {
+        Update::Window(w) if w.topic == topic && !w.append && !w.rows.is_empty() => Some(w),
         _ => None,
     })
     .await;
-    let row = kaf_tui::records::row(&records[0]);
+    let row = kaf_tui::records::row(&window.rows[0]);
     assert_eq!(
         row.value.as_deref(),
         Some(r#"{"a":"hi"}"#),
