@@ -102,6 +102,10 @@ pub struct Fake {
     pub sasl: Option<Vec<&'static str>>,
     /// Address advertised in Metadata; `None` = the fake's own address.
     pub advertise: Option<(String, i32)>,
+    /// Cluster ID in Metadata responses.
+    pub cluster_id: &'static str,
+    /// Also advertise Redpanda's vendor API key 15000 in ApiVersions.
+    pub vendor_key: bool,
 }
 
 pub const USER: &str = "doctor-user";
@@ -113,6 +117,8 @@ impl Fake {
             tls: false,
             sasl: None,
             advertise: None,
+            cluster_id: "doctor-fake",
+            vendor_key: false,
         }
     }
 
@@ -186,14 +192,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(fake: Arc<Fake>, addr: SocketA
                         .with_min_version(min)
                         .with_max_version(max)
                 };
+                let vendor = fake.vendor_key.then(|| {
+                    ApiVersion::default()
+                        .with_api_key(15000)
+                        .with_min_version(0)
+                        .with_max_version(0)
+                });
                 ApiVersionsResponse::default()
-                    .with_api_keys(vec![
-                        range(ApiKey::Fetch, 4, 13),
-                        range(ApiKey::Metadata, 1, 12),
-                        range(ApiKey::SaslHandshake, 0, 1),
-                        range(ApiKey::ApiVersions, 0, 3),
-                        range(ApiKey::SaslAuthenticate, 0, 2),
-                    ])
+                    .with_api_keys(
+                        [
+                            range(ApiKey::Fetch, 4, 13),
+                            range(ApiKey::Metadata, 1, 12),
+                            range(ApiKey::SaslHandshake, 0, 1),
+                            range(ApiKey::ApiVersions, 0, 3),
+                            range(ApiKey::SaslAuthenticate, 0, 2),
+                        ]
+                        .into_iter()
+                        .chain(vendor)
+                        .collect(),
+                    )
                     .encode(&mut body, version)
             }
             ApiKey::SaslHandshake => {
@@ -238,7 +255,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(fake: Arc<Fake>, addr: SocketA
                     .clone()
                     .unwrap_or_else(|| ("localhost".to_string(), i32::from(addr.port())));
                 MetadataResponse::default()
-                    .with_cluster_id(Some(StrBytes::from_static_str("doctor-fake")))
+                    .with_cluster_id(Some(StrBytes::from_static_str(fake.cluster_id)))
                     .with_controller_id(BrokerId(1))
                     .with_brokers(vec![
                         MetadataResponseBroker::default()

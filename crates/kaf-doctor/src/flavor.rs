@@ -67,6 +67,16 @@ pub(crate) fn broker_apis(
         None if metadata_version.is_some() => Flavor::ApacheKafka,
         None => Flavor::Kafka,
     };
+    let mut evidence = Vec::new();
+    match (&flavor, provider) {
+        (Flavor::Redpanda, None) => {
+            if let Some(k) = apis.iter().find(|a| a.key >= VENDOR_API_KEYS) {
+                evidence.push(format!("vendor API key {}", k.key));
+            }
+        }
+        (_, Some(p)) => evidence.push(format!("{} host name", p.name())),
+        _ => {}
+    }
     let version_hint = match &flavor {
         Flavor::Redpanda | Flavor::AzureEventHubs => None,
         _ => metadata_version
@@ -79,9 +89,58 @@ pub(crate) fn broker_apis(
         version_hint,
         kraft: (!vendor_apis && metadata_version.is_some()).then_some(true),
         api_versions_version: version,
+        evidence,
         apis,
         features,
     }
+}
+
+/// Cluster IDs of Redpanda brokers are `redpanda.<uuid>` (or the configured
+/// `cluster_id`, which defaults to that form). Apache Kafka's are random
+/// base64 UUIDs, so the prefix is decisive.
+const REDPANDA_CLUSTER_PREFIX: &str = "redpanda";
+
+/// Refines the flavor with what only an answered Metadata request (cluster
+/// ID) or the Redpanda admin API tell. ApiVersions alone is not enough:
+/// current Redpanda releases do not necessarily advertise a vendor API key,
+/// and then look like any other Kafka-compatible broker.
+///
+/// Returns true when the flavor changed.
+pub(crate) fn refine(apis: &mut BrokerApis, cluster_id: Option<&str>, admin_api: bool) -> bool {
+    if matches!(apis.flavor, Flavor::Redpanda) {
+        return false;
+    }
+    let by_cluster = cluster_id
+        .and_then(|id| id.strip_prefix(REDPANDA_CLUSTER_PREFIX))
+        .is_some_and(|rest| rest.starts_with('.') || rest.is_empty());
+    // The admin API is only a tie-breaker for brokers we could not identify.
+    let by_admin = admin_api && matches!(apis.flavor, Flavor::Kafka);
+    if !by_cluster && !by_admin {
+        return false;
+    }
+    if by_cluster && let Some(id) = cluster_id {
+        apis.evidence.push(format!("cluster ID {id}"));
+    }
+    if by_admin {
+        apis.evidence
+            .push("Redpanda admin API (Seastar httpd) answers on port 9644".into());
+    }
+    apis.flavor = Flavor::Redpanda;
+    apis.version_hint = None;
+    apis.kraft = None;
+    true
+}
+
+/// Whether an HTTP response from port 9644 is Redpanda's admin API: it is
+/// served by Seastar's `httpd` and `/v1/status/ready` answers
+/// `{"status":"ready"}`.
+pub(crate) fn is_redpanda_admin_response(response: &str) -> bool {
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((response, ""));
+    head.starts_with("HTTP/1.")
+        && head
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("server: seastar httpd"))
+        && body.contains("\"status\"")
 }
 
 /// Apache Kafka release that introduced `metadata.version` level `level`
@@ -204,5 +263,125 @@ mod tests {
         let b = broker_apis(&resp(&[(1, 0, 12), (60, 0, 0)], None), 3, None);
         assert!(matches!(b.flavor, Flavor::Kafka));
         assert_eq!(b.version_hint.as_deref(), Some("API level 2.8"));
+    }
+
+    /// ApiVersions of Redpanda v26.2.7 (recorded from the local compose
+    /// broker) minus the vendor key 15000, which not every release advertises.
+    fn redpanda_without_vendor_key() -> ApiVersionsResponse {
+        let keys: Vec<(i16, i16, i16)> = [
+            (0, 0, 7),
+            (1, 4, 13),
+            (2, 0, 6),
+            (3, 0, 12),
+            (8, 1, 8),
+            (9, 1, 8),
+            (10, 0, 4),
+            (11, 0, 6),
+            (12, 0, 4),
+            (13, 0, 4),
+            (14, 0, 4),
+            (15, 0, 5),
+            (16, 0, 4),
+            (17, 0, 1),
+            (18, 0, 4),
+            (19, 0, 7),
+            (20, 0, 6),
+            (21, 0, 2),
+            (22, 0, 3),
+            (23, 0, 4),
+            (24, 0, 3),
+            (25, 0, 1),
+            (26, 0, 3),
+            (28, 0, 3),
+            (29, 0, 2),
+            (30, 0, 2),
+            (31, 0, 2),
+            (32, 0, 4),
+            (33, 0, 2),
+            (35, 0, 2),
+            (36, 0, 2),
+            (37, 0, 3),
+            (42, 0, 2),
+            (44, 0, 1),
+            (45, 0, 0),
+            (46, 0, 0),
+            (47, 0, 0),
+            (48, 0, 1),
+            (49, 0, 1),
+            (50, 0, 0),
+            (51, 0, 0),
+            (60, 0, 0),
+            (61, 0, 0),
+            (65, 0, 0),
+            (66, 0, 0),
+        ]
+        .into();
+        assert_eq!(keys.len(), 45);
+        resp(&keys, None)
+    }
+
+    #[test]
+    fn redpanda_without_vendor_key_is_found_by_cluster_id() {
+        let mut b = broker_apis(&redpanda_without_vendor_key(), 3, None);
+        // ApiVersions alone cannot tell: no vendor key, no feature levels.
+        assert!(matches!(b.flavor, Flavor::Kafka), "{:?}", b.flavor);
+        assert!(
+            !refine(&mut b, Some("5L6g3nShT-eMCtK--X86sw"), false),
+            "Kafka-style ID"
+        );
+        assert!(matches!(b.flavor, Flavor::Kafka));
+        assert!(refine(
+            &mut b,
+            Some("redpanda.9a9863d7-5f13-43b9-9a21-75cc853533f9"),
+            false
+        ));
+        assert!(matches!(b.flavor, Flavor::Redpanda));
+        assert_eq!((b.version_hint, b.kraft), (None, None));
+        assert_eq!(
+            b.evidence,
+            ["cluster ID redpanda.9a9863d7-5f13-43b9-9a21-75cc853533f9"]
+        );
+    }
+
+    #[test]
+    fn custom_redpanda_cluster_id_prefix_only_matches_exactly() {
+        let mut b = broker_apis(&redpanda_without_vendor_key(), 3, None);
+        assert!(!refine(&mut b, Some("redpandafoo"), false));
+        assert!(!refine(&mut b, None, false));
+        assert!(refine(&mut b, Some("redpanda"), false));
+    }
+
+    #[test]
+    fn admin_api_identifies_unlabelled_brokers_only() {
+        let mut b = broker_apis(&redpanda_without_vendor_key(), 3, None);
+        assert!(refine(&mut b, Some("custom-id"), true));
+        assert!(matches!(b.flavor, Flavor::Redpanda));
+        assert!(b.evidence[0].contains("9644"));
+        // A real Kafka (feature levels) is never relabelled by a port that
+        // merely answers.
+        let mut k = broker_apis(&resp(&[(1, 4, 18)], Some(27)), 3, None);
+        assert!(!refine(&mut k, Some("abc"), true));
+        assert!(matches!(k.flavor, Flavor::ApacheKafka));
+    }
+
+    #[test]
+    fn already_identified_brokers_are_left_alone() {
+        let mut b = broker_apis(&resp(&[(15000, 0, 0)], None), 3, None);
+        assert_eq!(b.evidence, ["vendor API key 15000"]);
+        assert!(!refine(&mut b, Some("redpanda.x"), true));
+        assert_eq!(b.evidence.len(), 1);
+    }
+
+    #[test]
+    fn recognizes_the_redpanda_admin_response() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nContent-Type: application/json\r\nDate: Wed, 09 Dec 2026 23:41:01 GMT\r\nServer: Seastar httpd\r\n\r\n{\"status\":\"ready\"}";
+        assert!(is_redpanda_admin_response(ok));
+        assert!(!is_redpanda_admin_response(
+            &ok.replace("Seastar httpd", "nginx")
+        ));
+        assert!(!is_redpanda_admin_response(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(!is_redpanda_admin_response("garbage"));
     }
 }

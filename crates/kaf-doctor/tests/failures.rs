@@ -297,3 +297,56 @@ async fn json_report_has_no_secrets() {
     assert!(!json.contains(PASSWORD), "{json}");
     assert!(json.contains("\"sasl_mechanism\":\"PLAIN\""), "{json}");
 }
+
+async fn flavor_of(fake: Fake) -> (kaf_doctor::Report, kaf_doctor::Flavor) {
+    let addr = Fake {
+        advertise: Some(("doctor-stop".into(), 1)),
+        ..fake
+    }
+    .start()
+    .await;
+    let r = diagnose(&format!("brokers: ['{addr}']")).await;
+    let s = step(&r, Check::ApiVersions);
+    let Some(StepData::ApiVersions(apis)) = &s.data else {
+        panic!("no ApiVersions data: {s:#?}")
+    };
+    let flavor = apis.flavor.clone();
+    (r, flavor)
+}
+
+/// Newer Redpanda releases need not advertise a vendor API key; the
+/// Metadata cluster ID (`redpanda.<uuid>`) identifies them, and the earlier
+/// ApiVersions step is updated.
+#[tokio::test]
+async fn redpanda_is_found_by_cluster_id_without_vendor_key() {
+    let (r, flavor) = flavor_of(Fake {
+        cluster_id: "redpanda.9a9863d7-5f13-43b9-9a21-75cc853533f9",
+        ..Fake::plain()
+    })
+    .await;
+    assert!(matches!(flavor, kaf_doctor::Flavor::Redpanda), "{flavor:?}");
+    let s = step(&r, Check::ApiVersions);
+    assert!(s.summary.starts_with("Redpanda"), "{s:#?}");
+    assert!(
+        s.details
+            .iter()
+            .any(|d| d.contains("identified as Redpanda by cluster ID redpanda.9a98")),
+        "{s:#?}"
+    );
+}
+
+#[tokio::test]
+async fn redpanda_with_vendor_key_needs_no_cluster_id() {
+    let (_, flavor) = flavor_of(Fake {
+        vendor_key: true,
+        ..Fake::plain()
+    })
+    .await;
+    assert!(matches!(flavor, kaf_doctor::Flavor::Redpanda), "{flavor:?}");
+}
+
+#[tokio::test]
+async fn unlabelled_broker_stays_generic() {
+    let (_, flavor) = flavor_of(Fake::plain()).await;
+    assert!(matches!(flavor, kaf_doctor::Flavor::Kafka), "{flavor:?}");
+}

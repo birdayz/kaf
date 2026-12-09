@@ -72,6 +72,16 @@ async fn redpanda_is_recognized() {
     };
     let r = all_ok(&format!("brokers: [{b}]")).await;
     assert!(matches!(flavor(&r), Flavor::Redpanda), "{:?}", flavor(&r));
+    // The Metadata cluster ID agrees with the ApiVersions-based detection.
+    let Some(StepData::Metadata(m)) = &step(&r, Check::Metadata).data else {
+        panic!("no metadata: {:#?}", r.steps)
+    };
+    assert!(
+        m.cluster_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("redpanda.")),
+        "{m:?}"
+    );
 }
 
 #[tokio::test]

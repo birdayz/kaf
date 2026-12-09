@@ -19,8 +19,8 @@ mod registry;
 
 use crate::hints::{self, ApiFailure, ListenerFailure, TcpFailure, TlsFailure};
 use crate::report::{
-    BrokerAddr, BrokerApis, Check, ListenerCheck, MetadataInfo, Pending, Report, Settings, Status,
-    Step, StepData, TlsSettings, millis, overall,
+    BrokerAddr, BrokerApis, Check, Flavor, ListenerCheck, MetadataInfo, Pending, Report, Settings,
+    Status, Step, StepData, TlsSettings, millis, overall,
 };
 use crate::target::{Provider, Target};
 use crate::tls::{EXPIRY_WARN_DAYS, TlsSetup};
@@ -596,6 +596,7 @@ impl Runner<'_> {
                     ));
                 }
                 self.record(step.data(StepData::Metadata(info.clone())));
+                self.refine_flavor(ctx, session, &info).await;
                 Some(info)
             }
             Err(e) => {
@@ -611,6 +612,36 @@ impl Runner<'_> {
                 self.record(step);
                 None
             }
+        }
+    }
+
+    /// ApiVersions cannot always tell Redpanda from other Kafka-compatible
+    /// brokers; the cluster ID (and, as a tie-breaker, the admin API) can.
+    /// Updates the earlier ApiVersions step in place.
+    async fn refine_flavor(&mut self, ctx: &Ctx, session: &mut Session, meta: &MetadataInfo) {
+        let apis = &mut session.apis;
+        let mut changed = flavor::refine(apis, meta.cluster_id.as_deref(), false);
+        if !changed && ctx.provider.is_none() && matches!(apis.flavor, Flavor::Kafka) {
+            let admin = redpanda_admin_answers(&session.target.host, self.opts.timeout).await;
+            changed = flavor::refine(apis, meta.cluster_id.as_deref(), admin);
+        }
+        if !changed {
+            return;
+        }
+        let name = Some(session.target.raw.as_str());
+        if let Some(step) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.check == Check::ApiVersions && s.target.as_deref() == name)
+        {
+            step.summary = api_summary(apis);
+            step.details.push(format!(
+                "identified as {} by {}",
+                apis.flavor.label(),
+                apis.evidence.join(", ")
+            ));
+            step.data = Some(StepData::ApiVersions(apis.clone()));
         }
     }
 
@@ -916,7 +947,7 @@ async fn api_versions(
     Ok(flavor::broker_apis(&resp, version, provider))
 }
 
-fn api_versions_step(p: Pending, apis: &BrokerApis) -> Step {
+fn api_summary(apis: &BrokerApis) -> String {
     let mut summary = apis.flavor.label().to_string();
     if let Some(v) = &apis.version_hint {
         summary.push(' ');
@@ -926,6 +957,33 @@ fn api_versions_step(p: Pending, apis: &BrokerApis) -> Step {
         summary.push_str(" (KRaft)");
     }
     summary.push_str(&format!(" · {} APIs", apis.apis.len()));
+    summary
+}
+
+/// Whether `host` serves Redpanda's admin API on its default port 9644.
+async fn redpanda_admin_answers(host: &str, timeout: Duration) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let timeout = timeout.min(Duration::from_secs(2));
+    let Ok(Ok(mut tcp)) = tokio::time::timeout(timeout, TcpStream::connect((host, 9644))).await
+    else {
+        return false;
+    };
+    let request =
+        format!("GET /v1/status/ready HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let exchange = async {
+        tcp.write_all(request.as_bytes()).await?;
+        let mut buf = Vec::new();
+        tcp.take(8192).read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    };
+    match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(buf)) => flavor::is_redpanda_admin_response(&String::from_utf8_lossy(&buf)),
+        _ => false,
+    }
+}
+
+fn api_versions_step(p: Pending, apis: &BrokerApis) -> Step {
+    let summary = api_summary(apis);
     let key_ranges: Vec<String> = [
         (0, "Produce"),
         (1, "Fetch"),
