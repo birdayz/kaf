@@ -2853,6 +2853,7 @@ dependencies = [
  "kaf-testkit",
  "nucleo-matcher",
  "ratatui",
+ "regex",
  "serde_json",
  "similar",
  "tokio",

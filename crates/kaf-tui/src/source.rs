@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kaf_core::browse::{History, Rates};
-use kaf_core::cache::{CachedTopic, LiveWriter, MergeCursor, cached_consume};
 use kaf_core::client::{self, Client};
 use kaf_core::codec::RegistryClient;
 use kaf_core::profile::Profile;
@@ -23,6 +22,7 @@ use crate::model::{
     ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, SchemasView,
     SubjectDetail, TopicDetail, TopicRow,
 };
+use crate::msgs::{FindUpdate, WindowCmd, WindowUpdate, spawn_messages};
 use crate::mutate::{Mutation, PlanView, ResetSpec};
 
 /// What the UI asks the session for.
@@ -43,22 +43,9 @@ pub enum Request {
     /// watermarks (records, throughput); the list is refetched when the set
     /// gains a topic that has none yet.
     Marks(Vec<String>),
-    /// Records older than what the message browser holds (history paging
-    /// through the record cache, RFC 0010); answered by [`Update::Older`].
-    Older(OlderSpec),
-}
-
-/// Which records to load above the top of the message browser.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OlderSpec {
-    pub topic: String,
-    /// `None`: all partitions.
-    pub partitions: Option<Vec<i32>>,
-    /// The lowest offset the browser holds, per partition that has records.
-    pub before: Vec<(i32, i64)>,
-    /// Oldest timestamp held (ms), to place partitions without records.
-    pub before_ts: i64,
-    pub count: usize,
+    /// Move the message browser's window (scroll edge, jump, find); the
+    /// answer arrives as [`Update::Window`] / [`Update::Find`].
+    Window(WindowCmd),
 }
 
 /// Where the message stream starts and which partitions it reads.
@@ -100,9 +87,10 @@ pub enum Update {
     Subject(String, Result<SubjectDetail, Failure>),
     /// New records for the message browser (appended).
     Records(String, Result<Vec<DecodedRecord>, Failure>),
-    /// Older records for the message browser (oldest first), to be placed
-    /// above what it holds. Empty: the start of the log was reached.
-    Older(String, Result<Vec<DecodedRecord>, Failure>),
+    /// New viewport rows for the message browser (virtual window).
+    Window(WindowUpdate),
+    /// Progress and result of a whole-topic find.
+    Find(String, FindUpdate),
     /// The message stream restarted: drop what was shown. Ordered after every
     /// batch of the previous stream.
     RecordsReset(String),
@@ -161,14 +149,14 @@ enum Resource {
 /// A live cluster: the Kafka client, the optional Schema Registry and the
 /// offset plan awaiting confirmation.
 #[derive(Clone)]
-struct Live {
-    client: Arc<Client>,
-    registry: Option<Arc<RegistryClient>>,
+pub(crate) struct Live {
+    pub(crate) client: Arc<Client>,
+    pub(crate) registry: Option<Arc<RegistryClient>>,
     /// Why the registry could not be set up (bad config), shown in Schemas.
-    registry_error: Option<String>,
-    plan: Arc<Mutex<Option<client::OffsetPlan>>>,
+    pub(crate) registry_error: Option<String>,
+    pub(crate) plan: Arc<Mutex<Option<client::OffsetPlan>>>,
     /// The record cache for this cluster (RFC 0010); `None` when disabled.
-    cache: Option<kaf_core::cache::RecordCache>,
+    pub(crate) cache: Option<kaf_core::cache::RecordCache>,
 }
 
 #[derive(Clone)]
@@ -183,6 +171,16 @@ struct Done {
     resource: Option<Resource>,
     update: Update,
     refresh: bool,
+}
+
+/// The `cache:` section of the config the UI was started with (so `--config`
+/// is honored); set once before the first session.
+static CACHE_CONFIG: std::sync::OnceLock<kaf_core::config::CacheConfig> =
+    std::sync::OnceLock::new();
+
+/// Tells sessions which cache settings to use (RFC 0010).
+pub fn set_cache_config(c: kaf_core::config::CacheConfig) {
+    let _ = CACHE_CONFIG.set(c);
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -233,6 +231,8 @@ async fn run(
     // Live message browser: a follow-mode consume task, not polling.
     let mut tail: Option<JoinHandle<()>> = None;
     let mut tailing: Option<String> = None;
+    // Commands to the running message session (virtual window, find).
+    let mut msg_tx: Option<UnboundedSender<WindowCmd>> = None;
 
     loop {
         let want_tail = match (&backend, &focus) {
@@ -243,13 +243,17 @@ async fn run(
             if let Some(h) = tail.take() {
                 h.abort();
             }
+            msg_tx = None;
             if let (Backend::Live(l), Some(t)) = (&backend, &want_tail) {
-                tail = Some(spawn_tail(
+                let (tx, rx) = unbounded_channel();
+                msg_tx = Some(tx);
+                tail = Some(spawn_messages(
                     l.clone(),
                     t.clone(),
                     StreamSpec::default(),
                     epoch,
                     out.clone(),
+                    rx,
                 ));
             }
             tailing = want_tail.clone();
@@ -328,7 +332,16 @@ async fn run(
                         send(Update::RecordsReset(t.clone()));
                         match &backend {
                             Backend::Live(l) => {
-                                tail = Some(spawn_tail(l.clone(), t.clone(), spec, epoch, out.clone()));
+                                let (tx, rx) = unbounded_channel();
+                                msg_tx = Some(tx);
+                                tail = Some(spawn_messages(
+                                    l.clone(),
+                                    t.clone(),
+                                    spec,
+                                    epoch,
+                                    out.clone(),
+                                    rx,
+                                ));
                             }
                             Backend::Demo(d) => {
                                 d.reset_cursor(t);
@@ -350,21 +363,10 @@ async fn run(
                         });
                     });
                 }
-                Some(Request::Older(spec)) => {
-                    let (b, tx) = (backend.clone(), done_tx.clone());
-                    tokio::spawn(async move {
-                        let topic = spec.topic.clone();
-                        let update = match &b {
-                            Backend::Live(l) => Update::Older(topic, load_older(l, spec).await),
-                            // The demo has no history beyond what it generated.
-                            Backend::Demo(_) => Update::Older(topic, Ok(Vec::new())),
-                        };
-                        let _ = tx.send(Done {
-                            resource: None,
-                            update,
-                            refresh: false,
-                        });
-                    });
+                Some(Request::Window(cmd)) => {
+                    if let Some(tx) = &msg_tx {
+                        let _ = tx.send(cmd);
+                    }
                 }
                 Some(Request::PlanReset(spec)) => {
                     let (b, tx) = (backend.clone(), done_tx.clone());
@@ -382,188 +384,6 @@ async fn run(
     }
 }
 
-/// Records kept when opening the message browser: the newest ~500 across
-/// partitions (RFC 0003 "Messages").
-const TAIL_RECORDS: i64 = 500;
-
-/// Streams `topic` in follow mode into the UI until aborted, decoding with
-/// the Schema Registry when one is configured.
-///
-/// With the record cache (RFC 0010) the history part (the newest records, or
-/// the range from a seek) is read through the cache and the live part is
-/// written through to it; without it the whole thing is one follow-mode
-/// consume.
-fn spawn_tail(
-    l: Live,
-    topic: String,
-    spec: StreamSpec,
-    epoch: u64,
-    out: UnboundedSender<Envelope>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let send = |u: Update| {
-            let _ = out.send(Envelope { epoch, update: u });
-        };
-        let c = &l.client;
-        let bootstrap = c.spec().bootstrap.join(",");
-        let decoder = live::decoder(l.registry.clone());
-        let fail = |e: &client::Error| Update::Records(topic.clone(), Err(failure(e, &bootstrap)));
-        let parts = match &spec.partitions {
-            Some(p) => p.len() as i64,
-            None => i64::from(c.partition_count(&topic).await.unwrap_or(1).max(1)),
-        };
-
-        let cached = match &l.cache {
-            Some(_) => CachedTopic::open(l.client.clone(), l.cache.clone(), &topic, false)
-                .await
-                .ok()
-                .filter(CachedTopic::is_cached)
-                .map(Arc::new),
-            None => None,
-        };
-        // Where the live part starts, per partition (cached path only).
-        let mut live_from: Vec<(i32, i64)> = Vec::new();
-        if let Some(ct) = &cached {
-            let history = async {
-                let bounds: Vec<_> = ct
-                    .offsets()
-                    .await?
-                    .into_iter()
-                    .filter(|b| {
-                        spec.partitions
-                            .as_ref()
-                            .is_none_or(|p| p.contains(&b.partition))
-                    })
-                    .collect();
-                match spec.start {
-                    None => {
-                        let end = MergeCursor::at_end(&bounds);
-                        let n = usize::try_from(TAIL_RECORDS).unwrap_or(500);
-                        let (rows, _) = ct.merged_backward(&end, n, &bounds).await?;
-                        Ok::<_, client::Error>((Some(rows), bounds))
-                    }
-                    Some(_) => Ok((None, bounds)),
-                }
-            }
-            .await;
-            match history {
-                Ok((rows, bounds)) => {
-                    live_from = bounds.iter().map(|b| (b.partition, b.high)).collect();
-                    if let Some(rows) = rows {
-                        let mut out = Vec::with_capacity(rows.len());
-                        for r in rows {
-                            out.push(DecodedRecord::decode(r, &decoder).await);
-                        }
-                        send(Update::Records(topic.clone(), Ok(out)));
-                    }
-                }
-                Err(e) => {
-                    send(fail(&e));
-                    return;
-                }
-            }
-            if let Some(start) = spec.start {
-                // A seek: read from there to the end through the cache.
-                let opts = client::records::ConsumeOptions {
-                    topic: topic.clone(),
-                    partitions: spec.partitions.clone(),
-                    start,
-                    follow: false,
-                    read_committed: false,
-                };
-                match cached_consume(&l.client, l.cache.clone(), &opts).await {
-                    Ok(mut src) => {
-                        let ends: Vec<(i32, i64)> = src
-                            .ranges()
-                            .iter()
-                            .map(|r| (r.partition, r.end.unwrap_or(r.low)))
-                            .collect();
-                        loop {
-                            match src.next_batch().await {
-                                Ok(Some(batch)) if batch.is_empty() => {}
-                                Ok(Some(batch)) => {
-                                    let mut out = Vec::with_capacity(batch.len());
-                                    for r in batch {
-                                        out.push(DecodedRecord::decode(r, &decoder).await);
-                                    }
-                                    send(Update::Records(topic.clone(), Ok(out)));
-                                }
-                                Ok(None) => break,
-                                Err(e) => {
-                                    send(fail(&e));
-                                    return;
-                                }
-                            }
-                        }
-                        live_from = ends;
-                    }
-                    Err(e) => {
-                        send(fail(&e));
-                        return;
-                    }
-                }
-            }
-        }
-
-        // The live part: everything from `live_from` (cached path) or from the
-        // requested start (plain).
-        let opened = if cached.is_some() {
-            let ranges: Vec<client::records::PartitionRange> = live_from
-                .iter()
-                .map(|&(p, from)| client::records::PartitionRange {
-                    partition: p,
-                    low: 0,
-                    start: Some(from),
-                    end: None,
-                })
-                .collect();
-            c.open_stream(&topic, ranges, true, false).await
-        } else {
-            let start = spec
-                .start
-                .unwrap_or(StartOffset::Tail((TAIL_RECORDS / parts.max(1)).max(1)));
-            c.consume(&client::records::ConsumeOptions {
-                topic: topic.clone(),
-                partitions: spec.partitions.clone(),
-                start,
-                follow: true,
-                read_committed: false,
-            })
-            .await
-        };
-        let mut stream = match opened {
-            Ok(s) => s,
-            Err(e) => {
-                send(fail(&e));
-                return;
-            }
-        };
-        let mut writer = cached
-            .as_ref()
-            .map(|ct| LiveWriter::new(ct.clone(), live_from.iter().copied()));
-        loop {
-            match stream.next_batch_with_epochs().await {
-                Ok(Some(batch)) if batch.is_empty() => {}
-                Ok(Some(batch)) => {
-                    if let Some(w) = &mut writer {
-                        w.push(&batch, &stream.positions().await).await;
-                    }
-                    let mut out = Vec::with_capacity(batch.len());
-                    for (r, _) in batch {
-                        out.push(DecodedRecord::decode(r, &decoder).await);
-                    }
-                    send(Update::Records(topic.clone(), Ok(out)));
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    send(fail(&e));
-                    break;
-                }
-            }
-        }
-    })
-}
-
 /// Big group lists cost one OffsetFetch per group per poll: poll them less
 /// often (every 30 s above [`BIG_GROUP_LIST`] groups instead of every 5 s).
 fn slowdown(state: &Derived, r: &Resource) -> u32 {
@@ -575,49 +395,6 @@ fn slowdown(state: &Derived, r: &Resource) -> u32 {
 }
 
 const BIG_GROUP_LIST: usize = 500;
-
-/// Loads `spec.count` records older than what the browser holds, through the
-/// cache, decoded.
-async fn load_older(l: &Live, spec: OlderSpec) -> Result<Vec<DecodedRecord>, Failure> {
-    let bootstrap = l.client.spec().bootstrap.join(",");
-    let fail = |e: client::Error| failure(&e, &bootstrap);
-    let ct = CachedTopic::open(l.client.clone(), l.cache.clone(), &spec.topic, false)
-        .await
-        .map_err(fail)?;
-    let bounds: Vec<_> = ct
-        .offsets()
-        .await
-        .map_err(fail)?
-        .into_iter()
-        .filter(|b| {
-            spec.partitions
-                .as_ref()
-                .is_none_or(|p| p.contains(&b.partition))
-        })
-        .collect();
-    // Partitions the browser holds nothing of sit at the oldest time it holds.
-    let by_time = ct.seek_time(spec.before_ts, &bounds).await.map_err(fail)?;
-    let next = bounds
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            spec.before
-                .iter()
-                .find(|(p, _)| *p == b.partition)
-                .map_or(by_time.next[i], |&(_, o)| o)
-        })
-        .collect();
-    let (rows, _) = ct
-        .merged_backward(&MergeCursor { next }, spec.count, &bounds)
-        .await
-        .map_err(fail)?;
-    let decoder = live::decoder(l.registry.clone());
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(DecodedRecord::decode(r, &decoder).await);
-    }
-    Ok(out)
-}
 
 fn interval(b: &Backend, r: &Resource) -> Duration {
     let secs = match (b, r) {
@@ -674,7 +451,10 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
             match connected {
                 Ok(Ok((c, n))) => Ok((
                     Backend::Live(Live {
-                        cache: kaf_core::cache::cache_for_cluster(&cluster),
+                        cache: kaf_core::cache::cache_for_cluster(
+                            CACHE_CONFIG.get().unwrap_or(&Default::default()),
+                            &cluster,
+                        ),
                         client: Arc::new(c),
                         registry,
                         registry_error,

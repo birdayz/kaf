@@ -35,6 +35,12 @@ impl MergeCursor {
 
 type HeapKey = (i64, i32, i64);
 
+/// Records to read from each partition first when merging `n` records of
+/// `partitions`: twice the even share.
+fn initial_share(n: usize, partitions: usize) -> usize {
+    (n.div_ceil(partitions.max(1)) * 2).clamp(8, n.max(8))
+}
+
 /// Order of the merged view: timestamp, then partition, then offset.
 fn key(r: &ConsumedRecord) -> (i64, i32, i64) {
     (r.timestamp, r.partition, r.offset)
@@ -87,75 +93,129 @@ impl CachedTopic {
 
     /// The next `n` records of the time-merged view at `cursor`, and the
     /// cursor after them.
+    ///
+    /// Only about `n / partitions` records per partition are read at first
+    /// (twice the even share); a partition whose list runs out before `n`
+    /// records are merged has its list doubled and the merge redone, so
+    /// skewed topics stay exact and even ones read a fraction of the data.
     pub async fn merged_forward(
         &self,
         cursor: &MergeCursor,
         n: usize,
         bounds: &[PartitionOffsets],
     ) -> Result<(Vec<ConsumedRecord>, MergeCursor)> {
-        let lists = futures::future::try_join_all(bounds.iter().enumerate().map(|(i, b)| {
-            let from = cursor.next.get(i).copied().unwrap_or(b.high);
-            async move { self.forward(b.partition, from, n, b).await }
-        }))
-        .await?;
-        // k-way merge of the per-partition lists.
-        let mut heap: BinaryHeap<Reverse<(HeapKey, usize, usize)>> = BinaryHeap::new();
-        for (i, l) in lists.iter().enumerate() {
-            if let Some(r) = l.first() {
-                heap.push(Reverse((key(r), i, 0)));
+        let p = bounds.len();
+        let mut want = vec![initial_share(n, p); p];
+        let mut lists: Vec<Vec<ConsumedRecord>> = vec![Vec::new(); p];
+        let mut complete = vec![false; p];
+        loop {
+            let todo: Vec<usize> = (0..p)
+                .filter(|&i| !complete[i] && lists[i].len() < want[i])
+                .collect();
+            let fetched = futures::future::try_join_all(todo.iter().map(|&i| {
+                let b = bounds[i];
+                let from = cursor.next.get(i).copied().unwrap_or(b.high);
+                let n = want[i];
+                async move { self.forward(b.partition, from, n, &b).await }
+            }))
+            .await?;
+            for (&i, list) in todo.iter().zip(fetched) {
+                complete[i] = list.len() < want[i];
+                lists[i] = list;
+            }
+            let mut heap: BinaryHeap<Reverse<(HeapKey, usize, usize)>> = BinaryHeap::new();
+            for (i, l) in lists.iter().enumerate() {
+                if let Some(r) = l.first() {
+                    heap.push(Reverse((key(r), i, 0)));
+                }
+            }
+            let mut next = cursor.next.clone();
+            next.resize(p, 0);
+            let mut out = Vec::with_capacity(n);
+            let mut blocked = None;
+            while out.len() < n {
+                let Some(Reverse((_, i, j))) = heap.pop() else {
+                    break;
+                };
+                let r = lists[i][j].clone();
+                next[i] = r.offset + 1;
+                out.push(r);
+                match lists[i].get(j + 1) {
+                    Some(r) => heap.push(Reverse((key(r), i, j + 1))),
+                    // The list ran out but the partition has more: what
+                    // follows is unknown, so stop here and read more.
+                    None if !complete[i] => {
+                        blocked = Some(i);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            match blocked {
+                Some(i) if out.len() < n => want[i] *= 2,
+                _ => return Ok((out, MergeCursor { next })),
             }
         }
-        let mut next = cursor.next.clone();
-        next.resize(bounds.len(), 0);
-        let mut out = Vec::with_capacity(n);
-        while out.len() < n {
-            let Some(Reverse((_, i, j))) = heap.pop() else {
-                break;
-            };
-            let r = lists[i][j].clone();
-            next[i] = r.offset + 1;
-            out.push(r);
-            if let Some(r) = lists[i].get(j + 1) {
-                heap.push(Reverse((key(r), i, j + 1)));
-            }
-        }
-        Ok((out, MergeCursor { next }))
     }
 
     /// The `n` records of the time-merged view before `cursor` (ascending),
-    /// and the cursor at the first of them.
+    /// and the cursor at the first of them. Reads lists adaptively like
+    /// [`merged_forward`](Self::merged_forward).
     pub async fn merged_backward(
         &self,
         cursor: &MergeCursor,
         n: usize,
         bounds: &[PartitionOffsets],
     ) -> Result<(Vec<ConsumedRecord>, MergeCursor)> {
-        let lists = futures::future::try_join_all(bounds.iter().enumerate().map(|(i, b)| {
-            let before = cursor.next.get(i).copied().unwrap_or(b.high);
-            async move { self.backward(b.partition, before, n, b).await }
-        }))
-        .await?;
-        let mut heap: BinaryHeap<(HeapKey, usize, usize)> = BinaryHeap::new();
-        for (i, l) in lists.iter().enumerate() {
-            if let Some(r) = l.last() {
-                heap.push((key(r), i, l.len() - 1));
+        let p = bounds.len();
+        let mut want = vec![initial_share(n, p); p];
+        let mut lists: Vec<Vec<ConsumedRecord>> = vec![Vec::new(); p];
+        let mut complete = vec![false; p];
+        loop {
+            let todo: Vec<usize> = (0..p)
+                .filter(|&i| !complete[i] && lists[i].len() < want[i])
+                .collect();
+            let fetched = futures::future::try_join_all(todo.iter().map(|&i| {
+                let b = bounds[i];
+                let before = cursor.next.get(i).copied().unwrap_or(b.high);
+                let n = want[i];
+                async move { self.backward(b.partition, before, n, &b).await }
+            }))
+            .await?;
+            for (&i, list) in todo.iter().zip(fetched) {
+                complete[i] = list.len() < want[i];
+                lists[i] = list;
+            }
+            let mut heap: BinaryHeap<(HeapKey, usize, usize)> = BinaryHeap::new();
+            for (i, l) in lists.iter().enumerate() {
+                if let Some(r) = l.last() {
+                    heap.push((key(r), i, l.len() - 1));
+                }
+            }
+            let mut next = cursor.next.clone();
+            next.resize(p, 0);
+            let mut out = Vec::with_capacity(n);
+            let mut blocked = None;
+            while out.len() < n {
+                let Some((_, i, j)) = heap.pop() else { break };
+                let r = lists[i][j].clone();
+                next[i] = r.offset;
+                out.push(r);
+                if j > 0 {
+                    heap.push((key(&lists[i][j - 1]), i, j - 1));
+                } else if !complete[i] {
+                    blocked = Some(i);
+                    break;
+                }
+            }
+            match blocked {
+                Some(i) if out.len() < n => want[i] *= 2,
+                _ => {
+                    out.reverse();
+                    return Ok((out, MergeCursor { next }));
+                }
             }
         }
-        let mut next = cursor.next.clone();
-        next.resize(bounds.len(), 0);
-        let mut out = Vec::with_capacity(n);
-        while out.len() < n {
-            let Some((_, i, j)) = heap.pop() else { break };
-            let r = lists[i][j].clone();
-            next[i] = r.offset;
-            out.push(r);
-            if j > 0 {
-                let r = &lists[i][j - 1];
-                heap.push((key(r), i, j - 1));
-            }
-        }
-        out.reverse();
-        Ok((out, MergeCursor { next }))
     }
 
     /// The first offset with a timestamp at or after `ts` in each partition

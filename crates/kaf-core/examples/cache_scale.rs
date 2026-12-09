@@ -65,6 +65,7 @@ async fn main() {
             .await
         }
         Some("bench") => bench(c, &args[2], &args[3]).await,
+        Some("probe") => probe(c, &args[2], &args[3]).await,
         _ => eprintln!("usage: cache_scale produce TOPIC N [P] | bench TOPIC CACHE_DIR"),
     }
 }
@@ -326,4 +327,90 @@ async fn topic_id(c: &Client, topic: &str) -> String {
         .expect("ident")
         .topic_id
         .expect("topic id")
+}
+
+/// Times the primitives of a cold jump (empty cache): where does the time go?
+async fn probe(c: Arc<Client>, topic: &str, dir: &str) {
+    let cache = RecordCache::open(dir, u64::MAX).expect("cache");
+    let ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cache), topic, false)
+            .await
+            .expect("open"),
+    );
+    let t = Instant::now();
+    let bounds = ct.offsets().await.expect("offsets");
+    println!("offsets(): {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    let t = Instant::now();
+    let at = ct
+        .seek_time(1_700_000_000_000 + 60_000_000, &bounds)
+        .await
+        .expect("seek");
+    println!(
+        "seek_time via broker (12 partitions): {:.0} ms -> {:?}",
+        t.elapsed().as_secs_f64() * 1000.0,
+        &at.next[..3]
+    );
+    let b = bounds[3];
+    let t = Instant::now();
+    let rows = ct
+        .forward(b.partition, 700_000, 240, &b)
+        .await
+        .expect("fwd");
+    println!(
+        "cold forward(240) one partition: {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        rows.len()
+    );
+    let t = Instant::now();
+    let (rows, _) = ct.merged_forward(&at, 240, &bounds).await.expect("merged");
+    println!(
+        "cold merged_forward(240) 12 partitions: {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        rows.len()
+    );
+    let t = Instant::now();
+    let (rows, _) = ct.merged_backward(&at, 240, &bounds).await.expect("merged");
+    println!(
+        "cold merged_backward(240) 12 partitions: {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        rows.len()
+    );
+    let mut w = ViewWindow::open(ct.clone(), ViewMode::Merged, None, 240)
+        .await
+        .expect("open");
+    let t = Instant::now();
+    let l = w.load_end(240).await.expect("end");
+    println!(
+        "load_end(240): {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        l.rows.len()
+    );
+    let t = Instant::now();
+    let l = w.load_around(5, 123_456, 120, 120).await.expect("around");
+    println!(
+        "load_around(5, 123456, 120, 120): {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        l.rows.len()
+    );
+    let t = Instant::now();
+    let l = w.load_start(240).await.expect("start");
+    println!(
+        "load_start(240): {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        l.rows.len()
+    );
+    let t = Instant::now();
+    let l = w.load_rank(0.5, 80, 160).await.expect("rank");
+    println!(
+        "load_rank(0.5): {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        l.rows.len()
+    );
+    let t = Instant::now();
+    let l = w.load_rank(0.31, 80, 160).await.expect("rank");
+    println!(
+        "load_rank(0.31): {:.0} ms ({} rows)",
+        t.elapsed().as_secs_f64() * 1000.0,
+        l.rows.len()
+    );
 }

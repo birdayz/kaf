@@ -34,6 +34,7 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
         find,
         finding,
         pane_focus,
+        window,
     )) = app.messages.as_ref().map(|m| {
         (
             m.follow,
@@ -48,6 +49,7 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
             m.find.clone(),
             m.finding,
             m.pane_focus,
+            m.window.clone(),
         )
     })
     else {
@@ -66,10 +68,13 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
     app.hits.push((Rect::new(area.x, area.y, 6, 1), Hit::Back));
     // The status on the right degrades with the width: everything, then
     // without the origin and partitions, then just live/paused.
-    let mut parts: Vec<String> = vec![
-        format!("{} received", fmt::grouped(received as i64)),
-        format!("from {from}"),
-    ];
+    let mut parts: Vec<String> = vec![match &window {
+        Some(w) => format!("{} records", fmt::grouped(w.total)),
+        None => format!("{} received", fmt::grouped(received as i64)),
+    }];
+    if window.is_none() {
+        parts.push(format!("from {from}"));
+    }
     if let Some(p) = &partitions {
         parts.push(format!(
             "partitions {}",
@@ -269,9 +274,29 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
             table_area,
             buf,
         );
+        if let Some(w) = &window {
+            let offset = app.list_ref(ListId::Records).map_or(0, |l| l.table.offset);
+            draw_topic_scrollbar(app, w, offset, height, table_area, buf);
+        }
     }
     // Find status, or the filter line.
-    if find.is_some() {
+    if let Some((done, total, matches)) = window.as_ref().and_then(|w| w.searching) {
+        let pct = if total > 0 { done * 100 / total } else { 0 };
+        let line = Line::from(vec![
+            Span::styled(spinner(app), s.accent()),
+            Span::styled(" searching the whole topic ", s.text()),
+            Span::styled(
+                format!(
+                    "{pct}% · {} of {} offsets · {matches} found",
+                    fmt::grouped(done),
+                    fmt::grouped(total)
+                ),
+                s.muted(),
+            ),
+            Span::styled("  esc cancels", s.subtle()),
+        ]);
+        buf.set_line(status.x, status.y, &line, status.width);
+    } else if find.is_some() {
         let cur = app
             .list_ref(ListId::Records)
             .map_or(0, |l| l.table.selected);
@@ -302,6 +327,43 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
         let row = app.selected_row();
         record_pane(app, row.as_ref(), pane_focus, pane, buf);
     }
+}
+
+/// The scrollbar of the virtual window: the thumb is the viewport's place in
+/// the whole topic (records before it / records in the topic), drawn over the
+/// table's own (buffer-sized) scrollbar and draggable.
+fn draw_topic_scrollbar(
+    app: &mut App,
+    w: &crate::app::WindowState,
+    offset: usize,
+    visible: usize,
+    table_area: Rect,
+    buf: &mut Buffer,
+) {
+    if (w.at_start && w.at_end) || w.total <= 0 || table_area.height < 3 {
+        return;
+    }
+    let s = app.styles;
+    let track = usize::from(table_area.height - 1);
+    let total = w.total.max(1) as usize;
+    let first = (w.rank_top.max(0) as usize + offset).min(total.saturating_sub(1));
+    let thumb = (track * visible / total).clamp(1, track);
+    let pos = (first * (track - thumb))
+        .checked_div(total.saturating_sub(visible).max(1))
+        .unwrap_or(0)
+        .min(track - thumb);
+    let x = table_area.right() - 1;
+    let y0 = table_area.y + 1;
+    for i in 0..track {
+        let (sym, st) = if i >= pos && i < pos + thumb {
+            ("┃", s.accent())
+        } else {
+            ("│", s.border())
+        };
+        buf.set_string(x, y0 + i as u16, sym, st);
+    }
+    app.hits
+        .push((Rect::new(x, y0, 1, track as u16), Hit::Scrollbar));
 }
 
 fn preview(value: Option<&str>, s: &Styles) -> Line<'static> {

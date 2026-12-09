@@ -139,6 +139,36 @@ Notes and caveats:
   `crates/kaf-core/tests/cache_live.rs`; the storage engine's randomized model tests,
   multi-process and SIGKILL tests are in `crates/kaf-cache/tests/`.
 
+### TUI message browser at 24M records
+
+`crates/kaf-tui/examples/tui_scale.rs` drives the real `App` and a real `Session`
+against the local broker and renders into a 200×50 ratatui buffer (no terminal, no
+GPU). Topic: 24M records over 12 partitions (as above), release build, cache empty
+("cold": every window is fetched) or fully pre-warmed (2.8 GB, "warm").
+
+| Measure | Cold cache | Warm cache |
+|---|---|---|
+| Open the browser: first rows on screen | 12 ms | 10 ms |
+| Frame (render only), idle / scrolling | p50 0.36 / 0.45 ms, p99 0.4 / 0.64 ms | p50 0.36 / 0.48 ms, p99 0.57 / 0.78 ms |
+| Key press → handled + rendered (400 `k` presses at 30/s) | p50 0.45 ms, max 0.74 ms | p50 0.49 ms, max 1.3 ms |
+| Window requests / stalls while holding `k` for 400 rows | 4 / 0 | 4 / 0 |
+| Jump to oldest / `P:OFFSET` / time / newest | 35 / 42 / 11 / 4 ms | 8 / 11 / 8 / 4 ms |
+| Scrollbar click anywhere (rank jump) | p50 38 ms, max 41 ms | p50 7 ms, max 8 ms |
+| Find next of a rare needle (1 in 1M) across the topic, from the selection | 470–780 ms | 70–106 ms |
+| Worst frame while a find ran | 5 ms | 0.9 ms |
+| Memory (RSS): start → open → after the whole run | 8 → 18 → 251 MiB | 82 → 84 → 86 MiB |
+| Rows held by the UI | 240 (480 cap) | 240 |
+
+Notes: the cold RSS growth comes from the page cache pages mapped while find scanned
+and from write-through buffers; it is file-backed memory, not heap. Cold find speed is
+fetch-bound (12 partitions fetched in parallel in rounds). The first version of this
+screen had 4–22 s cold jumps: the live tail long-polling shared a broker connection
+with the window's fetches (500 ms steps) and the scrollbar bisected on time with
+broker round trips; the tail now has its own connection and the scrollbar positions
+partitions by offset fraction. Other limits: the topic had 12 partitions, a single local
+broker, 75-byte values; decoding went through the JSON decoder only (no Schema
+Registry), where decoded rows are LRU-cached (4096) to avoid repeat work.
+
 ## Startup, throughput and footprint
 
 RFC 0001 principle 6: startup under 20 ms, `kaf topics` on a local broker under 100 ms, one

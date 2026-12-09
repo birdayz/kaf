@@ -389,7 +389,7 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
     }
     let mut stream = Box::pin(cached_consume(
         &client,
-        cache_for_cluster(&c.profile.cluster),
+        cache_for_cluster(ctx.scope.cache_config(), &c.profile.cluster),
         &ConsumeOptions {
             topic: args.topic.clone(),
             partitions,
@@ -542,7 +542,7 @@ pub async fn get_record(ctx: &Ctx, args: GetRecordArgs) -> Result<GetRecordOutpu
         .map_err(err)?;
     let (found, source) = fetch_one(
         &client,
-        cache_for_cluster(&c.profile.cluster),
+        cache_for_cluster(ctx.scope.cache_config(), &c.profile.cluster),
         &args.topic,
         args.partition,
         args.offset,

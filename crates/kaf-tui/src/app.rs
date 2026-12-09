@@ -24,8 +24,9 @@ use crate::model::{
     ClusterRow, ConnState, Failure, GroupDetail, GroupRow, NodesView, Reach, SchemasView,
     SubjectDetail, TopicDetail, TopicRow,
 };
+use crate::msgs::{FindUpdate, WINDOW_ROWS, WindowCmd, WindowUpdate};
 use crate::mutate::{Mutation, PlanView};
-use crate::source::{Envelope, Focus, OlderSpec, Request, StreamSpec, Update};
+use crate::source::{Envelope, Focus, Request, StreamSpec, Update};
 use crate::theme::Styles;
 use crate::ui::table::TableState;
 
@@ -310,19 +311,34 @@ pub enum Hit {
     Splitter,
     /// The fold marker of a line of the record pane.
     Fold(usize),
+    /// The scrollbar of the message browser: position in the whole topic.
+    Scrollbar,
 }
 
-/// Loading records above the top of the message browser.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OlderState {
-    Idle,
-    Loading,
-    /// The start of the log is in the buffer.
-    Exhausted,
+/// The message browser as a virtual window over the whole topic (RFC 0010):
+/// `records` holds only the rows around the viewport; the rest of the topic
+/// is reached through [`WindowCmd`]s. `None` for the demo, which streams.
+#[derive(Clone, Debug, Default)]
+pub struct WindowState {
+    /// Records in the topic.
+    pub total: i64,
+    /// Records before the first row of the buffer.
+    pub rank_top: i64,
+    pub at_start: bool,
+    pub at_end: bool,
+    /// A window request is in flight.
+    pub pending: bool,
+    /// A whole-topic find is running: (offsets done, offsets total, matches).
+    pub searching: Option<(i64, i64, usize)>,
 }
 
-/// Records fetched per history page.
-const OLDER_PAGE: usize = 500;
+/// Rows the viewport buffer may hold (a window plus live appends).
+const WINDOW_CAP: usize = WINDOW_ROWS * 2;
+
+/// Stable identity of a record in the list: partition and offset.
+fn record_key(partition: i32, offset: i64) -> String {
+    format!("{partition}:{offset}")
+}
 
 pub struct Messages {
     pub topic: String,
@@ -342,8 +358,8 @@ pub struct Messages {
     /// Find (`/`): highlights matches, `n`/`N` jump between them.
     pub find: Option<String>,
     pub finding: bool,
-    /// History paging above the top row (RFC 0010).
-    pub older: OlderState,
+    /// The virtual window state (live backends).
+    pub window: Option<WindowState>,
     find_cache: Option<(u64, String, Vec<usize>)>,
     /// The record pane has keyboard focus (fold with enter/space).
     pub pane_focus: bool,
@@ -368,7 +384,7 @@ impl Messages {
             partitions: None,
             find: None,
             finding: false,
-            older: OlderState::Idle,
+            window: None,
             find_cache: None,
             pane_focus: false,
             collapsed: BTreeSet::new(),
@@ -432,6 +448,10 @@ pub struct App {
     pub body: Rect,
     last_click: Option<(Instant, Hit)>,
     dragging: bool,
+    /// Dragging the message browser's scrollbar.
+    scroll_dragging: bool,
+    /// A drag position was skipped while a request was in flight.
+    scroll_dirty: bool,
     fuzzy: Fuzzy,
     /// Bumped on every data change; invalidates `cache`.
     data_ver: u64,
@@ -486,6 +506,8 @@ impl App {
             body: Rect::default(),
             last_click: None,
             dragging: false,
+            scroll_dragging: false,
+            scroll_dirty: false,
             fuzzy: Fuzzy::default(),
             data_ver: 0,
             marks_wanted: Vec::new(),
@@ -601,12 +623,13 @@ impl App {
                 }
             }
             Update::Records(topic, r) => self.on_records(&topic, r),
-            Update::Older(topic, r) => self.on_older(&topic, r),
+            Update::Window(u) => self.on_window(u),
+            Update::Find(topic, u) => self.on_find(&topic, u),
             Update::RecordsReset(topic) => {
                 if let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) {
                     m.records.clear();
                     m.error = None;
-                    m.older = OlderState::Idle;
+                    m.window = None;
                     m.follow = true;
                     m.collapsed.clear();
                     self.lists.remove(&ListId::Records);
@@ -658,54 +681,123 @@ impl App {
         }
     }
 
-    /// History arrived: place it above the top row and keep the selection on
-    /// the record it was on.
-    fn on_older(&mut self, topic: &str, r: Result<Vec<DecodedRecord>, Failure>) {
+    /// New viewport rows from the session (RFC 0010 virtual window).
+    fn on_window(&mut self, u: WindowUpdate) {
+        let Some(m) = self.messages.as_mut().filter(|m| m.topic == u.topic) else {
+            return;
+        };
+        m.error = None;
+        let last = u.rows.last().map(|d| (d.record.partition, d.record.offset));
+        let w = m.window.get_or_insert_with(WindowState::default);
+        w.total = u.total;
+        w.at_end = u.at_end;
+        if !u.at_end {
+            m.follow = false;
+        }
+        if u.append {
+            // The live tail: rows after the ones shown.
+            if !u.rows.is_empty() {
+                let dropped = m.records.extend(u.rows);
+                w.rank_top += dropped as i64;
+            }
+            return;
+        }
+        w.pending = false;
+        w.rank_top = u.rank;
+        w.at_start = u.at_start;
+        // A fresh viewport buffer (the first load sizes it).
+        if m.records.capacity() != WINDOW_CAP {
+            m.records = RecordBuffer::new(WINDOW_CAP, RecordOrder::Arrival);
+        }
+        m.records.clear();
+        m.records.extend(u.rows);
+        m.collapsed.clear();
+        let l = self.lists.entry(ListId::Records).or_default();
+        if let Some((p, o)) = u.select {
+            l.key = Some(record_key(p, o));
+            // Jumping to the newest record resumes following the tail.
+            m.follow = u.at_end && last == Some((p, o));
+        }
+        // The jump target is the key; `items()` finds its row.
+        self.cache.remove(&ListId::Records);
+    }
+
+    /// Progress and outcome of a whole-topic find.
+    fn on_find(&mut self, topic: &str, u: FindUpdate) {
         let Some(m) = self.messages.as_mut().filter(|m| m.topic == topic) else {
             return;
         };
-        match r {
-            Ok(rows) if rows.is_empty() => {
-                m.older = OlderState::Exhausted;
-                self.toast(ToastKind::Info, "Reached the start of the log");
+        let w = m.window.get_or_insert_with(WindowState::default);
+        match u {
+            FindUpdate::Progress {
+                done,
+                total,
+                matches,
+            } => w.searching = Some((done, total, matches)),
+            FindUpdate::Found { wrapped, .. } => {
+                w.searching = None;
+                if wrapped {
+                    self.toast(ToastKind::Info, "Search wrapped around");
+                }
             }
-            Ok(rows) => {
-                m.older = OlderState::Idle;
-                let n = m.records.prepend(rows);
-                let l = self.lists.entry(ListId::Records).or_default();
-                // The selected record moved down by what was added above it.
-                l.table.selected = l.table.selected.saturating_add(n);
+            FindUpdate::NotFound => {
+                w.searching = None;
+                self.toast(ToastKind::Info, "No matches in the whole topic");
             }
-            Err(e) => {
-                m.older = OlderState::Idle;
-                m.error = Some(e);
+            FindUpdate::Cancelled => {
+                w.searching = None;
+                self.toast(ToastKind::Info, "Search cancelled");
+            }
+            FindUpdate::Error(e) => {
+                w.searching = None;
+                self.toast(ToastKind::Error, format!("Search failed: {e}"));
             }
         }
     }
 
-    /// Asks the session for older records when the selection reached the top
-    /// of the buffer and there may be more (RFC 0010 "browse model").
-    fn older_effect(&mut self) -> Vec<Effect> {
+    /// Whether the viewport shows the newest records (a live tail follows).
+    fn window_at_end(&self) -> bool {
+        self.messages
+            .as_ref()
+            .is_none_or(|m| m.window.as_ref().is_none_or(|w| w.at_end))
+    }
+
+    /// Keeps the buffer around the selection: near its first or last row,
+    /// asks the session to recentre the window on the selected record (the
+    /// virtual window, RFC 0010).
+    fn window_edge(&mut self) -> Vec<Effect> {
+        let margin = (self.page_size().max(10) as usize).max(WINDOW_ROWS / 4);
+        let Some(i) = self.selected(ListId::Records) else {
+            return Vec::new();
+        };
         let Some(m) = self.messages.as_mut() else {
             return Vec::new();
         };
-        if m.older != OlderState::Idle || m.records.is_empty() {
+        let n = m.records.len();
+        let Some(w) = m.window.as_mut() else {
+            return Vec::new();
+        };
+        if w.pending {
             return Vec::new();
         }
-        let mut lowest: std::collections::BTreeMap<i32, i64> = std::collections::BTreeMap::new();
-        let mut oldest_ts = i64::MAX;
-        for r in m.records.iter() {
-            let e = lowest.entry(r.record.partition).or_insert(r.record.offset);
-            *e = (*e).min(r.record.offset);
-            oldest_ts = oldest_ts.min(r.record.timestamp);
+        let near_top = i < margin && !w.at_start;
+        let near_bottom = i + margin >= n && !w.at_end;
+        if !(near_top || near_bottom) {
+            return Vec::new();
         }
-        m.older = OlderState::Loading;
-        vec![Effect::Request(Request::Older(OlderSpec {
-            topic: m.topic.clone(),
-            partitions: m.partitions.clone(),
-            before: lowest.into_iter().collect(),
-            before_ts: oldest_ts,
-            count: OLDER_PAGE,
+        let Some(r) = m
+            .records
+            .get(i)
+            .map(|d| (d.record.partition, d.record.offset))
+        else {
+            return Vec::new();
+        };
+        w.pending = true;
+        vec![Effect::Request(Request::Window(WindowCmd::Around {
+            partition: r.0,
+            offset: r.1,
+            before: WINDOW_ROWS / 2,
+            after: WINDOW_ROWS / 2,
         }))]
     }
 
@@ -776,7 +868,10 @@ impl App {
                 format!("{}/{}", o.topic, o.partition)
             }
             ListId::Members => self.group_data()?.members.get(i)?.member_id.clone(),
-            ListId::Records => self.messages.as_ref()?.records.seq(i)?.to_string(),
+            ListId::Records => {
+                let r = &self.messages.as_ref()?.records.get(i)?.record;
+                record_key(r.partition, r.offset)
+            }
             ListId::Schemas => self.schemas.data.as_ref()?.subjects.get(i)?.clone(),
             ListId::Versions => self.subject_data()?.versions.get(i)?.version.to_string(),
         })
@@ -976,8 +1071,9 @@ impl App {
         self.select_pos(id, &items, pos);
         if id == ListId::Records {
             let last = pos + 1 == items.len();
+            let at_end = self.window_at_end();
             if let Some(m) = &mut self.messages {
-                m.follow = last && delta > 0;
+                m.follow = last && delta > 0 && at_end;
             }
         }
     }
@@ -1301,6 +1397,12 @@ impl App {
             KeyCode::Esc => {
                 if let Some(m) = self.messages.as_mut()
                     && matches!(self.stack.last(), Some(Page::Messages(_)))
+                    && m.window.as_ref().is_some_and(|w| w.searching.is_some())
+                {
+                    return vec![Effect::Request(Request::Window(WindowCmd::CancelFind))];
+                }
+                if let Some(m) = self.messages.as_mut()
+                    && matches!(self.stack.last(), Some(Page::Messages(_)))
                     && m.find.is_some()
                 {
                     m.find = None;
@@ -1455,26 +1557,61 @@ impl App {
                 if text.is_empty() {
                     return Vec::new();
                 }
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
-                return match kaf_core::record::offset::parse_start_offset(&text, now_ms) {
-                    Ok(start) => {
-                        m.from = text.clone();
-                        m.start = Some(start);
-                        let spec = m.stream_spec();
-                        self.toast(ToastKind::Info, format!("Reading from {text}"));
-                        vec![Effect::Request(Request::Stream(spec))]
-                    }
-                    Err(e) => {
-                        self.toast(ToastKind::Error, e.to_string());
-                        Vec::new()
-                    }
-                };
+                return self.seek_to(&text);
             }
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Jumps to `text`: `oldest`, `newest`, an offset (`1234`, or `P:1234` for
+    /// partition P), or a time (`-15m`, RFC 3339, `@EPOCH_MS`). With the virtual
+    /// window this lands anywhere in the topic; the demo restarts its stream.
+    fn seek_to(&mut self, text: &str) -> Vec<Effect> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        // `P:OFFSET` names the partition.
+        let (partition, rest) = match text.split_once(':') {
+            Some((p, o)) if p.trim().parse::<i32>().is_ok() && o.trim().parse::<i64>().is_ok() => {
+                (p.trim().parse::<i32>().ok(), o.trim())
+            }
+            _ => (None, text),
+        };
+        let start = match kaf_core::record::offset::parse_start_offset(rest, now_ms) {
+            Ok(s) => s,
+            Err(e) => {
+                self.toast(ToastKind::Error, e.to_string());
+                return Vec::new();
+            }
+        };
+        if self.messages.as_ref().is_some_and(|m| m.window.is_some()) {
+            let rows = WINDOW_ROWS;
+            let sel_partition = self.selected_row().map(|r| r.partition);
+            let cmd = match start {
+                StartOffset::Earliest => WindowCmd::Start { rows },
+                StartOffset::Latest | StartOffset::Tail(_) => WindowCmd::End { rows },
+                StartOffset::Offset(offset) => WindowCmd::Offset {
+                    partition: partition.or(sel_partition),
+                    offset,
+                    rows,
+                },
+                StartOffset::Timestamp(ts) => WindowCmd::Time { ts, rows },
+            };
+            if let Some(w) = self.messages.as_mut().and_then(|m| m.window.as_mut()) {
+                w.pending = true;
+            }
+            self.toast(ToastKind::Info, format!("Jumping to {text}"));
+            return vec![Effect::Request(Request::Window(cmd))];
+        }
+        let Some(m) = self.messages.as_mut() else {
+            return Vec::new();
+        };
+        m.from = text.to_string();
+        m.start = Some(start);
+        let spec = m.stream_spec();
+        self.toast(ToastKind::Info, format!("Reading from {text}"));
+        vec![Effect::Request(Request::Stream(spec))]
     }
 
     fn resize_split(&mut self, delta: i16) -> Vec<Effect> {
@@ -1489,15 +1626,32 @@ impl App {
             return Vec::new();
         };
         self.move_by(id, delta);
-        // Scrolling up into the top row of the message browser pages in
-        // older history from the record cache / broker.
-        if id == ListId::Records
-            && delta < 0
-            && self.list_ref(id).is_some_and(|l| l.table.selected == 0)
-        {
-            return self.older_effect();
+        if id != ListId::Records || self.messages.as_ref().is_none_or(|m| m.window.is_none()) {
+            return Vec::new();
         }
-        Vec::new()
+        // Home / End jump to the ends of the whole topic.
+        if delta <= isize::MIN / 2 || delta >= isize::MAX / 2 {
+            return self.window_ends(delta > 0);
+        }
+        self.window_edge()
+    }
+
+    /// `g` / `G`: the first or last records of the topic.
+    fn window_ends(&mut self, end: bool) -> Vec<Effect> {
+        let Some(w) = self.messages.as_mut().and_then(|m| m.window.as_mut()) else {
+            return Vec::new();
+        };
+        let at = if end { w.at_end } else { w.at_start };
+        if at {
+            return Vec::new();
+        }
+        w.pending = true;
+        let rows = WINDOW_ROWS;
+        vec![Effect::Request(Request::Window(if end {
+            WindowCmd::End { rows }
+        } else {
+            WindowCmd::Start { rows }
+        }))]
     }
 
     fn cycle_subtab(&mut self, delta: isize) -> Vec<Effect> {
@@ -1716,12 +1870,48 @@ impl App {
                 }
                 Vec::new()
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.scroll_dragging => {
+                self.scrollbar_to(m.row, false)
+            }
             MouseEventKind::Up(_) => {
                 self.dragging = false;
+                if std::mem::take(&mut self.scroll_dragging)
+                    && std::mem::take(&mut self.scroll_dirty)
+                {
+                    return self.scrollbar_to(m.row, true);
+                }
                 Vec::new()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Dragging or clicking the scrollbar: jump to that fraction of the
+    /// topic's records. While dragging, one request is in flight at a time;
+    /// letting go always sends the final position.
+    fn scrollbar_to(&mut self, y: u16, release: bool) -> Vec<Effect> {
+        let Some(rect) = self
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Scrollbar)
+            .map(|(r, _)| *r)
+        else {
+            return Vec::new();
+        };
+        let Some(w) = self.messages.as_mut().and_then(|m| m.window.as_mut()) else {
+            return Vec::new();
+        };
+        if w.pending && !release {
+            self.scroll_dirty = true;
+            return Vec::new();
+        }
+        w.pending = true;
+        let span = rect.height.saturating_sub(1).max(1);
+        let f = f64::from(y.saturating_sub(rect.y).min(span)) / f64::from(span);
+        vec![Effect::Request(Request::Window(WindowCmd::Rank {
+            micros: (f * 1e6) as u32,
+            rows: WINDOW_ROWS,
+        }))]
     }
 
     fn wheel(&mut self, delta: isize) -> Vec<Effect> {
@@ -1760,6 +1950,10 @@ impl App {
         }
         match hit {
             Some(Hit::Tab(t)) => self.run(Action::Tab(t)),
+            Some(Hit::Scrollbar) => {
+                self.scroll_dragging = true;
+                self.scrollbar_to(self.mouse.map_or(0, |m| m.1), false)
+            }
             Some(Hit::SubTab(i)) => {
                 match self.page() {
                     Page::Topic(_) => self.topic_tab = i,
@@ -2351,51 +2545,332 @@ mod tests {
         a
     }
 
+    // ---- virtual window ----
+
+    fn window_update(rows: Vec<DecodedRecord>, rank: i64, at_start: bool, at_end: bool) -> Update {
+        Update::Window(WindowUpdate {
+            topic: "orders".into(),
+            rows,
+            append: false,
+            select: None,
+            rank,
+            total: 24_000_000,
+            at_start,
+            at_end,
+        })
+    }
+
+    /// A message browser in window mode, in the middle of a huge topic.
+    fn window_app() -> App {
+        let mut a = app();
+        a.run(Action::Messages("orders".into()));
+        let rows = Demo::records_at("orders", T0, 200);
+        a.apply(Envelope {
+            epoch: 1,
+            update: window_update(rows, 12_000_000, false, false),
+        });
+        a
+    }
+
+    fn only_window_cmd(e: Vec<Effect>) -> WindowCmd {
+        match &e[..] {
+            [Effect::Request(Request::Window(c))] => c.clone(),
+            other => panic!("expected one window command, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn scrolling_above_the_top_pages_in_history_and_keeps_the_selection() {
-        let mut a = messages_app();
-        let first = a
+    fn nearing_the_edge_recentres_the_window_on_the_selection() {
+        let mut a = window_app();
+        // The selection starts at the top of the 200 rows: near the edge.
+        let sel = a.selected_row().unwrap();
+        let WindowCmd::Around {
+            partition, offset, ..
+        } = only_window_cmd(key(&mut a, KeyCode::Char('j')))
+        else {
+            panic!("expected Around");
+        };
+        let now = a.selected_row().unwrap();
+        assert_eq!((partition, offset), (now.partition, now.offset));
+        let _ = sel;
+        assert!(
+            key(&mut a, KeyCode::Char('j')).is_empty(),
+            "one request in flight at a time"
+        );
+        // The reply puts the selection mid-buffer: no more requests.
+        let rows = Demo::records_at("orders", T0, 200);
+        let mid = (rows[100].record.partition, rows[100].record.offset);
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Window(WindowUpdate {
+                topic: "orders".into(),
+                rows,
+                append: false,
+                select: Some(mid),
+                rank: 11_999_900,
+                total: 24_000_000,
+                at_start: false,
+                at_end: false,
+            }),
+        });
+        let now = a.selected_row().unwrap();
+        assert_eq!((now.partition, now.offset), mid);
+        assert!(key(&mut a, KeyCode::Char('j')).is_empty());
+    }
+
+    #[test]
+    fn the_scrollbar_shows_the_place_in_the_whole_topic() {
+        let mut a = window_app();
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        crate::ui::render(&mut a, area, &mut buf);
+        let text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("24,000,000 records"), "{text}");
+        let (rect, _) = a
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Scrollbar)
+            .cloned()
+            .expect("a topic scrollbar");
+        // Rank 12M of 24M: the thumb sits in the middle of the track.
+        let thumb: Vec<u16> = (rect.y..rect.bottom())
+            .filter(|&y| buf[(rect.x, y)].symbol() == "┃")
+            .collect();
+        assert!(!thumb.is_empty());
+        let mid = rect.y + rect.height / 2;
+        assert!(
+            thumb.iter().any(|&y| y.abs_diff(mid) <= 2),
+            "{thumb:?} vs {mid}"
+        );
+        // Clicking near the bottom asks for that fraction of the records.
+        let e = a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.bottom() - 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let WindowCmd::Rank { micros, .. } = only_window_cmd(e) else {
+            panic!("expected a rank jump");
+        };
+        assert!(micros >= 990_000, "{micros}");
+    }
+
+    #[test]
+    fn a_window_reply_keeps_the_selected_record_selected() {
+        let mut a = window_app();
+        for _ in 0..30 {
+            key(&mut a, KeyCode::Char('j'));
+        }
+        let before = a.selected_row().unwrap();
+        // The same record, now in the middle of a differently placed window.
+        let mut rows = Demo::records_at("orders", T0 - 100.0, 40);
+        rows.extend(Demo::records_at("orders", T0, 200));
+        a.apply(Envelope {
+            epoch: 1,
+            update: window_update(rows, 11_999_960, false, false),
+        });
+        let after = a.selected_row().unwrap();
+        assert_eq!(
+            (after.partition, after.offset),
+            (before.partition, before.offset)
+        );
+        assert_eq!(
+            a.messages
+                .as_ref()
+                .unwrap()
+                .window
+                .as_ref()
+                .unwrap()
+                .rank_top,
+            11_999_960
+        );
+    }
+
+    #[test]
+    fn home_end_and_seek_move_anywhere_in_the_topic() {
+        let mut a = window_app();
+        assert_eq!(
+            only_window_cmd(key(&mut a, KeyCode::Char('g'))),
+            WindowCmd::Start { rows: WINDOW_ROWS }
+        );
+        a.messages
+            .as_mut()
+            .unwrap()
+            .window
+            .as_mut()
+            .unwrap()
+            .pending = false;
+        assert_eq!(
+            only_window_cmd(key(&mut a, KeyCode::Char('G'))),
+            WindowCmd::End { rows: WINDOW_ROWS }
+        );
+        let seek = |a: &mut App, text: &str| {
+            a.messages
+                .as_mut()
+                .unwrap()
+                .window
+                .as_mut()
+                .unwrap()
+                .pending = false;
+            key(a, KeyCode::Char('s'));
+            typed(a, text);
+            only_window_cmd(key(a, KeyCode::Enter))
+        };
+        let sel_partition = a.selected_row().unwrap().partition;
+        assert_eq!(
+            seek(&mut a, "1234567"),
+            WindowCmd::Offset {
+                partition: Some(sel_partition),
+                offset: 1_234_567,
+                rows: WINDOW_ROWS
+            }
+        );
+        assert_eq!(
+            seek(&mut a, "3:42"),
+            WindowCmd::Offset {
+                partition: Some(3),
+                offset: 42,
+                rows: WINDOW_ROWS
+            }
+        );
+        assert_eq!(
+            seek(&mut a, "oldest"),
+            WindowCmd::Start { rows: WINDOW_ROWS }
+        );
+        assert_eq!(seek(&mut a, "newest"), WindowCmd::End { rows: WINDOW_ROWS });
+        assert!(matches!(seek(&mut a, "-15m"), WindowCmd::Time { .. }));
+    }
+
+    #[test]
+    fn find_searches_the_whole_topic_with_progress_and_cancel() {
+        let mut a = window_app();
+        key(&mut a, KeyCode::Char('/'));
+        typed(&mut a, "no-such-text-in-the-window");
+        let e = key(&mut a, KeyCode::Enter);
+        let WindowCmd::Find(f) = only_window_cmd(e) else {
+            panic!("expected a find");
+        };
+        assert!(f.forward);
+        assert_eq!(f.text, "no-such-text-in-the-window");
+        assert!(f.anchor.is_some(), "searches from the selected record");
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Find(
+                "orders".into(),
+                FindUpdate::Progress {
+                    done: 5_000_000,
+                    total: 24_000_000,
+                    matches: 1,
+                },
+            ),
+        });
+        let searching = a
             .messages
             .as_ref()
             .unwrap()
-            .records
-            .get(0)
+            .window
+            .as_ref()
             .unwrap()
-            .record
-            .offset;
-        let e = key(&mut a, KeyCode::Char('g'));
-        let [Effect::Request(Request::Older(spec))] = &e[..] else {
-            panic!("expected an Older request, got {e:?}");
-        };
-        assert_eq!(spec.topic, "orders");
-        assert!(spec.before.iter().any(|&(_, o)| o <= first));
-        assert!(
-            key(&mut a, KeyCode::Char('k')).is_empty(),
-            "one page in flight at a time"
-        );
-        let older = Demo::records_at("orders", T0 - 600.0, 30);
-        let n = older.len();
-        a.apply(Envelope {
-            epoch: 1,
-            update: Update::Older("orders".into(), Ok(older)),
-        });
-        let m = a.messages.as_ref().unwrap();
-        assert_eq!(m.records.len(), 60 + n);
+            .searching;
+        assert_eq!(searching, Some((5_000_000, 24_000_000, 1)));
         assert_eq!(
-            a.selected(ListId::Records),
-            Some(n),
-            "the selected record is still the one that was on top"
+            only_window_cmd(key(&mut a, KeyCode::Esc)),
+            WindowCmd::CancelFind
         );
-        // Nothing older: told once, and no more requests.
-        let again = key(&mut a, KeyCode::Char('g'));
-        assert!(matches!(&again[..], [Effect::Request(Request::Older(_))]));
         a.apply(Envelope {
             epoch: 1,
-            update: Update::Older("orders".into(), Ok(Vec::new())),
+            update: Update::Find("orders".into(), FindUpdate::Cancelled),
         });
-        assert!(a.toasts.iter().any(|t| t.text.contains("start of the log")));
-        key(&mut a, KeyCode::Char('g'));
-        assert!(key(&mut a, KeyCode::Char('k')).is_empty());
+        assert!(
+            a.messages
+                .as_ref()
+                .unwrap()
+                .window
+                .as_ref()
+                .unwrap()
+                .searching
+                .is_none()
+        );
+        // N searches backwards.
+        let WindowCmd::Find(f) = only_window_cmd(key(&mut a, KeyCode::Char('N'))) else {
+            panic!("expected a find");
+        };
+        assert!(!f.forward);
+    }
+
+    #[test]
+    fn live_rows_append_only_at_the_end_and_total_grows() {
+        let mut a = window_app();
+        let n = a.messages.as_ref().unwrap().records.len();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Window(WindowUpdate {
+                topic: "orders".into(),
+                rows: Vec::new(),
+                append: true,
+                select: None,
+                rank: 0,
+                total: 24_000_010,
+                at_start: false,
+                at_end: false,
+            }),
+        });
+        let w = a.messages.as_ref().unwrap().window.clone().unwrap();
+        assert_eq!(w.total, 24_000_010);
+        assert_eq!(a.messages.as_ref().unwrap().records.len(), n);
+        let mut at_end = Demo::records_at("orders", T0 + 500.0, 10);
+        let m = at_end.len();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Window(WindowUpdate {
+                topic: "orders".into(),
+                rows: std::mem::take(&mut at_end),
+                append: true,
+                select: None,
+                rank: 0,
+                total: 24_000_020,
+                at_start: false,
+                at_end: true,
+            }),
+        });
+        assert_eq!(a.messages.as_ref().unwrap().records.len(), n + m);
+    }
+
+    #[test]
+    fn the_buffer_never_grows_past_the_window_cap() {
+        let mut a = window_app();
+        a.apply(Envelope {
+            epoch: 1,
+            update: window_update(Demo::records_at("orders", T0, 200), 100, false, true),
+        });
+        for i in 0..50 {
+            a.apply(Envelope {
+                epoch: 1,
+                update: Update::Window(WindowUpdate {
+                    topic: "orders".into(),
+                    rows: Demo::records_at("orders", T0 + f64::from(i), 100),
+                    append: true,
+                    select: None,
+                    rank: 0,
+                    total: 24_000_000 + i64::from(i) * 100,
+                    at_start: false,
+                    at_end: true,
+                }),
+            });
+        }
+        let m = a.messages.as_ref().unwrap();
+        assert_eq!(m.records.len(), WINDOW_ROWS * 2);
+        assert!(
+            m.window.as_ref().unwrap().rank_top >= 100,
+            "front trimming advances the rank"
+        );
     }
 
     #[test]

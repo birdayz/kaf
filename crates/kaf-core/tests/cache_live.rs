@@ -178,7 +178,7 @@ async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
     .await;
     assert_eq!(brief(&warm), brief(&plain), "warm read equals the broker");
     // group-peek style ranges.
-    let wanted = vec![(1, 10, 50)];
+    let wanted = vec![(1, 10, 50), (2, 0, 5)];
     let a = drain(
         cached_ranges(&c, Some(cache.clone()), &topic, &wanted, false)
             .await
@@ -267,6 +267,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
         direction: Direction::Forward,
         partitions: vec![],
         from: BTreeMap::new(),
+        until: BTreeMap::new(),
         limit: usize::MAX,
     };
     async fn collect(ct: &Arc<CachedTopic>, spec: SearchSpec) -> (Vec<ConsumedRecord>, usize) {
@@ -319,6 +320,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
             direction: Direction::Backward,
             partitions: vec![],
             from: BTreeMap::new(),
+            until: BTreeMap::new(),
             limit: 2,
         },
     )
@@ -639,6 +641,40 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     assert_eq!(p1.rows().len(), 10);
     p1.jump_fraction(0.5).await.expect("fraction");
     assert!((p1.fraction() - 0.5).abs() < 0.02, "{}", p1.fraction());
+    // Stateless loads: around a record, start, end, time, rank.
+    let mid = &all[1000];
+    let l = w
+        .load_around(mid.partition, mid.offset, 30, 50)
+        .await
+        .expect("around");
+    assert_eq!(l.rows.len(), 80);
+    assert_eq!(
+        (l.rows[l.anchor].partition, l.rows[l.anchor].offset),
+        (mid.partition, mid.offset)
+    );
+    assert_eq!(l.total, 2000);
+    assert!(!l.at_start && !l.at_end);
+    assert!((l.rank - 970).abs() <= 3, "rank {}", l.rank);
+    let s = w.load_start(40).await.expect("start");
+    assert!(s.at_start && s.rank == 0);
+    assert_eq!(ids(&s.rows), ids(&all[..40]));
+    let e = w.load_end(40).await.expect("end");
+    assert!(e.at_end);
+    assert_eq!(ids(&e.rows), ids(&all[1960..]));
+    assert_eq!(e.rank, 1960);
+    let r = w.load_rank(0.25, 20, 60).await.expect("rank");
+    assert!((r.rank + 20 - 500).abs() <= 40, "rank {}", r.rank);
+    let tm = w.load_time(all[700].timestamp, 10, 10).await.expect("time");
+    assert!(tm.rows[tm.anchor].timestamp >= all[700].timestamp);
+    // Live records: appended only at the end, and never twice.
+    let end = w.load_end(40).await.expect("end");
+    let last = end.rows.last().cloned().expect("last");
+    let mut fake = last.clone();
+    fake.offset += 1;
+    assert_eq!(w.accept_live(vec![last.clone()]).len(), 0, "already shown");
+    assert_eq!(w.accept_live(vec![fake.clone()]).len(), 1);
+    assert_eq!(w.accept_live(vec![fake.clone()]).len(), 0, "not twice");
+    assert_eq!(w.total(), 2001);
     // Find next / previous over the whole topic (needles every 100th).
     w.go_start().await.expect("start");
     let needle = || SearchPattern::Substring {
