@@ -279,6 +279,9 @@ pub struct BrokerApis {
     pub kraft: Option<bool>,
     /// Version of ApiVersions that was used.
     pub api_versions_version: i16,
+    /// What identified the flavor (vendor API key, cluster ID, admin API ...).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
     pub apis: Vec<ApiRange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<FeatureLevel>,
