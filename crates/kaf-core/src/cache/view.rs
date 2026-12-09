@@ -497,8 +497,16 @@ impl ViewWindow {
         before: usize,
         after: usize,
     ) -> Result<WindowLoad> {
-        let (mut rows, top) = self.step_backward(&at, before).await?;
-        let (after_rows, bottom) = self.step_forward(&at, after).await?;
+        let (mut rows, top) = if before == 0 {
+            (Vec::new(), at.clone())
+        } else {
+            self.step_backward(&at, before).await?
+        };
+        let (after_rows, bottom) = if after == 0 {
+            (Vec::new(), at.clone())
+        } else {
+            self.step_forward(&at, after).await?
+        };
         let anchor = rows.len();
         rows.extend(after_rows);
         self.top = top;
@@ -553,8 +561,8 @@ impl ViewWindow {
     }
 
     /// Records around the `f`-th fraction (0..=1) of the topic's records, by
-    /// rank: what dragging a scrollbar means. In the merged view the time
-    /// whose rank is that fraction is found by bisection (a few time seeks).
+    /// rank: what dragging a scrollbar means. In the merged view every
+    /// partition is positioned at that fraction of its own offsets.
     pub async fn load_rank(&mut self, f: f64, before: usize, after: usize) -> Result<WindowLoad> {
         let f = f.clamp(0.0, 1.0);
         let total = self.total();
@@ -566,32 +574,16 @@ impl ViewWindow {
                     .first()
                     .map_or_else(Vec::new, |b| vec![b.low + target]),
             },
-            ViewMode::Merged => {
-                if self.span.is_none() {
-                    self.span = self.topic.time_span(&self.bounds).await?;
-                }
-                let Some((lo, hi)) = self.span else {
-                    return self.load_start(after).await;
-                };
-                let (mut a, mut b) = (lo, hi + 1);
-                let tolerance = i64::try_from(after / 4).unwrap_or(1).max(1);
-                let mut best = self.topic.seek_time((a + b) / 2, &self.bounds).await?;
-                for _ in 0..18 {
-                    let mid = a + (b - a) / 2;
-                    let c = self.topic.seek_time(mid, &self.bounds).await?;
-                    let r = self.rank_of(&c);
-                    best = c;
-                    if (r - target).abs() <= tolerance || b - a <= 1 {
-                        break;
-                    }
-                    if r < target {
-                        a = mid;
-                    } else {
-                        b = mid;
-                    }
-                }
-                best
-            }
+            // The f-th fraction of every partition: a rank of exactly
+            // `target` records before the position, in O(1) (no time seeks),
+            // and close to a point in time when partitions fill evenly.
+            ViewMode::Merged => MergeCursor {
+                next: self
+                    .bounds
+                    .iter()
+                    .map(|b| b.low + ((b.high - b.low) as f64 * f) as i64)
+                    .collect(),
+            },
         };
         self.load_at(at, before, after).await
     }
@@ -641,6 +633,7 @@ impl ViewWindow {
             direction,
             partitions: self.bounds.iter().map(|b| b.partition).collect(),
             from,
+            until: Default::default(),
             // One candidate per partition is enough to pick the nearest.
             limit: self.bounds.len().max(1),
         };

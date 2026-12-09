@@ -450,6 +450,8 @@ pub struct App {
     dragging: bool,
     /// Dragging the message browser's scrollbar.
     scroll_dragging: bool,
+    /// A drag position was skipped while a request was in flight.
+    scroll_dirty: bool,
     fuzzy: Fuzzy,
     /// Bumped on every data change; invalidates `cache`.
     data_ver: u64,
@@ -505,6 +507,7 @@ impl App {
             last_click: None,
             dragging: false,
             scroll_dragging: false,
+            scroll_dirty: false,
             fuzzy: Fuzzy::default(),
             data_ver: 0,
             marks_wanted: Vec::new(),
@@ -1872,7 +1875,9 @@ impl App {
             }
             MouseEventKind::Up(_) => {
                 self.dragging = false;
-                if std::mem::take(&mut self.scroll_dragging) {
+                if std::mem::take(&mut self.scroll_dragging)
+                    && std::mem::take(&mut self.scroll_dirty)
+                {
                     return self.scrollbar_to(m.row, true);
                 }
                 Vec::new()
@@ -1897,6 +1902,7 @@ impl App {
             return Vec::new();
         };
         if w.pending && !release {
+            self.scroll_dirty = true;
             return Vec::new();
         }
         w.pending = true;
@@ -2610,6 +2616,50 @@ mod tests {
         let now = a.selected_row().unwrap();
         assert_eq!((now.partition, now.offset), mid);
         assert!(key(&mut a, KeyCode::Char('j')).is_empty());
+    }
+
+    #[test]
+    fn the_scrollbar_shows_the_place_in_the_whole_topic() {
+        let mut a = window_app();
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        crate::ui::render(&mut a, area, &mut buf);
+        let text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("24,000,000 records"), "{text}");
+        let (rect, _) = a
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Scrollbar)
+            .cloned()
+            .expect("a topic scrollbar");
+        // Rank 12M of 24M: the thumb sits in the middle of the track.
+        let thumb: Vec<u16> = (rect.y..rect.bottom())
+            .filter(|&y| buf[(rect.x, y)].symbol() == "┃")
+            .collect();
+        assert!(!thumb.is_empty());
+        let mid = rect.y + rect.height / 2;
+        assert!(
+            thumb.iter().any(|&y| y.abs_diff(mid) <= 2),
+            "{thumb:?} vs {mid}"
+        );
+        // Clicking near the bottom asks for that fraction of the records.
+        let e = a.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.bottom() - 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let WindowCmd::Rank { micros, .. } = only_window_cmd(e) else {
+            panic!("expected a rank jump");
+        };
+        assert!(micros >= 990_000, "{micros}");
     }
 
     #[test]

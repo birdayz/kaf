@@ -267,6 +267,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
         direction: Direction::Forward,
         partitions: vec![],
         from: BTreeMap::new(),
+        until: BTreeMap::new(),
         limit: usize::MAX,
     };
     async fn collect(ct: &Arc<CachedTopic>, spec: SearchSpec) -> (Vec<ConsumedRecord>, usize) {
@@ -319,6 +320,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
             direction: Direction::Backward,
             partitions: vec![],
             from: BTreeMap::new(),
+            until: BTreeMap::new(),
             limit: 2,
         },
     )

@@ -17,7 +17,7 @@ use super::topic::{CachedTopic, to_consumed};
 /// Offsets examined per step (and per progress event).
 const SEARCH_CHUNK: i64 = 50_000;
 /// Partitions searched at the same time.
-const PARALLEL_PARTITIONS: usize = 4;
+const PARALLEL_PARTITIONS: usize = 12;
 
 /// What to look for.
 #[derive(Clone)]
@@ -90,6 +90,10 @@ pub struct SearchSpec {
     /// start there (inclusive), backward ones end just before it. `None` is
     /// the log start / end.
     pub from: std::collections::BTreeMap<i32, i64>,
+    /// Per-partition far end of the range (exclusive for forward searches,
+    /// inclusive lower bound for backward ones); a partition without an entry
+    /// is searched to its end. Lets callers search in rounds.
+    pub until: std::collections::BTreeMap<i32, i64>,
     /// Stop after this many matches in total.
     pub limit: usize,
 }
@@ -176,11 +180,17 @@ impl CachedTopic {
         found: &AtomicUsize,
     ) -> Result<()> {
         self.validate(b.partition).await;
-        let (lo, hi) = match (spec.direction, spec.from.get(&b.partition)) {
+        let (mut lo, mut hi) = match (spec.direction, spec.from.get(&b.partition)) {
             (Direction::Forward, Some(&f)) => (f.clamp(b.low, b.high), b.high),
             (Direction::Backward, Some(&f)) => (b.low, f.clamp(b.low, b.high)),
             _ => (b.low, b.high),
         };
+        if let Some(&u) = spec.until.get(&b.partition) {
+            match spec.direction {
+                Direction::Forward => hi = hi.min(u.max(lo)),
+                Direction::Backward => lo = lo.max(u.min(hi)),
+            }
+        }
         let total = hi - lo;
         let mut done = 0i64;
         let mut from_cache = 0i64;

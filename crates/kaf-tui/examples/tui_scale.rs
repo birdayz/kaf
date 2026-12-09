@@ -383,6 +383,10 @@ async fn main() {
     }
     report("scrollbar jump", &bar);
 
+    if std::env::var_os("SKIP_FIND").is_some() {
+        println!("final: rows held {}; rss {:.0} MiB", h.rows(), rss_mib());
+        return;
+    }
     // 5. Find across the whole topic.
     h.until("idle", |a| {
         !a.messages

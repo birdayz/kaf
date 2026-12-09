@@ -275,7 +275,8 @@ is dropped, and fall back to the segment's mtime. Eviction runs after writes
 to 90% of the budget, forgets the evicted segment's coverage and unlinks its
 files; stores locked by a writer are skipped.
 
-**Settings.** `cache.max-size` (bytes or `2GiB`) and `cache.dir` in the config,
+**Settings.** (MCP and the TUI take them from the config they were started with, so
+`--config` is honored; `KAF_CACHE=off` disables the cache there.) `cache.max-size` (bytes or `2GiB`) and `cache.dir` in the config,
 `cache: false` per cluster, env `KAF_CACHE_MAX`, `KAF_CACHE_DIR`, `KAF_CACHE`, and the
 global `--cache auto|on|off`. `auto` is on for `query`, `group peek` and `consume`
 to a terminal, off for `consume` into a pipe and for `-f`. A cluster with
@@ -285,25 +286,44 @@ add` prompt are not implemented.
 **Front ends.**
 
 - CLI: `consume`/`query`/`group peek` read through `RecordSource` (cache-first,
-  missing ranges fetched in chunks and written through). A cached read visits
-  partitions one after another rather than in poll order; `query -k` answers cached
+  missing ranges fetched in chunks and written through). A cached read gives each
+  partition a batch in turn (2000 cached records or 8192 offsets fetched), like a
+  consumer's polls interleave them; `query -k` answers cached
   ranges from the key index. `kaf cache ls|clear|warm`.
 - MCP: `consume` and `get_record` go through the cache and report
   `"source": "cache" | "broker"`.
-- Browse model: `kaf_core::cache::ViewWindow` is the virtual window (scroll,
-  jump to offset/time/scrollbar fraction, find next/previous over the whole
-  topic, merged-by-time or single partition) with a decoded-row LRU
-  (`RowCache`). The TUI message browser reads its initial tail and seeks
-  through the cache, writes the live tail through, and pages older history in
-  when the selection reaches the top row (`Request::Older`). It still holds
-  decoded rows in its `RecordBuffer` (default capacity 100k, not just a
-  viewport) and its `/` find still searches the buffer; moving the TUI to
-  `ViewWindow` completely (and the app) is open work.
+- Browse model: `kaf_core::cache::ViewWindow` is the virtual window: stateless
+  loads around a record, the start/end, a time or a rank fraction (`WindowLoad`
+  with the rank of its first row and the topic's size), find next/previous over
+  the whole topic, merged-by-time or single partition, and a decoded-row LRU
+  (`RowCache`). The merged view reads about `n / partitions` records per
+  partition (doubling a partition's list only when the merge runs dry).
+- TUI message browser (`kaf-tui`, `msgs.rs` is its session half): the UI holds
+  only a viewport buffer (two windows of 240 rows), never the topic. Near the
+  buffer's edges it asks the session to recentre the window on the selected
+  record; `g`/`G`, the seek prompt (`oldest`, `newest`, `1234`, `P:1234`, a time) and
+  the scrollbar (click or drag; the thumb is the viewport's rank among all
+  records) jump anywhere. The live tail is a separate stream (on its own
+  connection: it long-polls, and sharing the window's connection made every
+  window load wait for it in 500 ms steps) written through to the cache.
+  `/` + `n`/`N` find a match in the buffer at once and otherwise search the whole
+  topic from the selected record: cache-first, uncached ranges fetched in
+  rounds over all partitions at once, progress in the status line, `esc`
+  cancels, wrapping around once. Find compares raw key/value bytes,
+  case-insensitively (schema-encoded binary values are not searched by their
+  decoded text). The merged order is by (timestamp, partition, offset); with
+  non-monotonic timestamps or very uneven partitions the "next" match can
+  differ from the strict next one by the skew within one search round. The
+  demo still streams into a plain buffer.
+- Scrollbar position in the merged view positions every partition at the same
+  fraction of its own offsets, so the thumb and the rank agree exactly; for
+  partitions that fill unevenly the window lands near, not at, that point in
+  time.
 - Search (`CachedTopic::search`): cached ranges are scanned in place (key
   index, `memmem` with a window prefilter, regex or predicate), uncached ranges are
   fetched in 50k-offset chunks and matched on the fly; matches and progress stream out
   per partition, 4 partitions at a time.
 
 **Open issues.** See the report in the change that introduced this section:
-compacted topics refetch per session; `read_committed` is a separate store; the
-TUI is only partly virtualized; no per-cluster budgets; no offline mode.
+compacted topics refetch per session; `read_committed` is a separate store; no
+per-cluster budgets; no offline mode; whole-topic find searches bytes, not decoded text.

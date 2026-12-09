@@ -192,11 +192,19 @@ pub(crate) fn spawn_messages(
             })
             .collect();
         let starts: Vec<(i32, i64)> = vw.bounds().iter().map(|b| (b.partition, b.high)).collect();
-        let live_task = match l.client.open_stream(&topic, ranges, true, false).await {
+        // The tail long-polls the brokers (fetch.max.wait); on a connection
+        // shared with the window's own fetches they would queue behind it
+        // (500 ms steps), so it gets its own client.
+        let live_client = match client::Client::connect(l.client.spec()).await {
+            Ok(c) => Arc::new(c),
+            Err(_) => l.client.clone(),
+        };
+        let live_task = match live_client.open_stream(&topic, ranges, true, false).await {
             Ok(mut stream) => {
                 let ct = ct.clone();
                 let tx = ev_tx.clone();
                 Some(tokio::spawn(async move {
+                    let _keep_alive = live_client;
                     let mut writer = LiveWriter::new(ct, starts);
                     while let Ok(Some(batch)) = stream.next_batch_with_epochs().await {
                         if batch.is_empty() {
@@ -245,7 +253,12 @@ pub(crate) fn spawn_messages(
                             ));
                         }
                         other => {
+                            let t0 = std::time::Instant::now();
+                            let label = format!("{other:?}");
                             let result = run_cmd(&mut vw, other).await;
+                            if std::env::var_os("KAF_TUI_TRACE").is_some() {
+                                eprintln!("[trace] {label}: {} ms", t0.elapsed().as_millis());
+                            }
                             match result {
                                 Ok((load, select)) => {
                                     send(Update::Window(
@@ -419,9 +432,17 @@ fn find_pattern(text: &str) -> SearchPattern {
     }
 }
 
+/// First round size per partition (offsets); rounds double up to
+/// `MAX_ROUND`, so a nearby match is found fast and a far one at full speed.
+const FIRST_ROUND: i64 = 16_384;
+const MAX_ROUND: i64 = 262_144;
+
 /// The whole-topic find: cache-first, fetch-ahead, progress in the status
-/// line. Picks the nearest hit after (or before) `anchor` in time order and,
-/// when nothing is found, once more from the other end.
+/// line. The search advances in rounds over all partitions at once and
+/// stops after the first round with a hit, taking the hit nearest the anchor
+/// in (time, partition, offset) order, so the match found is the next one
+/// (up to the time skew between partitions within one round); when nothing is
+/// found it wraps around once.
 fn spawn_find(
     ct: Arc<CachedTopic>,
     bounds: Vec<client::records::PartitionOffsets>,
@@ -438,77 +459,113 @@ fn spawn_find(
                 update: Update::Find(topic.clone(), u),
             });
         };
-        let dir = if f.forward {
-            Direction::Forward
-        } else {
-            Direction::Backward
-        };
-        // Per-partition start positions from the anchor.
-        let mut from = std::collections::BTreeMap::new();
+        let key = |r: &client::records::ConsumedRecord| (r.timestamp, r.partition, r.offset);
+        // Where each partition's search starts.
+        let mut start: std::collections::BTreeMap<i32, i64> = Default::default();
         if let Some((p, o, ts)) = f.anchor
             && let Ok(at) = ct.seek_time(ts, &bounds).await
         {
             for (b, &n) in bounds.iter().zip(&at.next) {
-                from.insert(b.partition, n);
+                start.insert(b.partition, n);
             }
-            from.insert(p, if f.forward { o + 1 } else { o });
+            start.insert(p, if f.forward { o + 1 } else { o });
         }
         let mut wrapped = false;
-        let mut from = Some(from);
         loop {
-            let spec = SearchSpec {
-                pattern: find_pattern(&f.text),
-                direction: dir,
-                partitions: bounds.iter().map(|b| b.partition).collect(),
-                from: from.take().unwrap_or_default(),
-                limit: bounds.len().max(1) * 2,
+            let begin = |b: &client::records::PartitionOffsets| {
+                start
+                    .get(&b.partition)
+                    .copied()
+                    .unwrap_or(if f.forward { b.low } else { b.high })
+                    .clamp(b.low, b.high)
             };
-            let mut rx = ct.search(spec);
-            let mut hits = Vec::new();
-            let mut prog: std::collections::BTreeMap<i32, (i64, i64)> = Default::default();
-            let mut last_sent = (0i64, 0usize);
-            let mut error = None;
-            while let Some(e) = rx.recv().await {
-                match e {
-                    SearchEvent::Match(r) => hits.push(r),
-                    SearchEvent::Progress(p) => {
-                        prog.insert(p.partition, (p.done, p.total));
-                        let done: i64 = prog.values().map(|v| v.0).sum();
-                        let total: i64 = prog.values().map(|v| v.1).sum();
-                        if (done, hits.len()) != last_sent {
-                            last_sent = (done, hits.len());
+            let mut pos: std::collections::BTreeMap<i32, i64> =
+                bounds.iter().map(|b| (b.partition, begin(b))).collect();
+            let total: i64 = bounds
+                .iter()
+                .map(|b| {
+                    if f.forward {
+                        b.high - pos[&b.partition]
+                    } else {
+                        pos[&b.partition] - b.low
+                    }
+                })
+                .sum();
+            let mut done_base = 0i64;
+            let mut round = FIRST_ROUND;
+            let best = 'rounds: loop {
+                // This round: `round` offsets from each partition's position.
+                let mut until = std::collections::BTreeMap::new();
+                let mut any = false;
+                for b in &bounds {
+                    let p = pos[&b.partition];
+                    let to = if f.forward {
+                        (p + round).min(b.high)
+                    } else {
+                        (p - round).max(b.low)
+                    };
+                    any |= to != p;
+                    until.insert(b.partition, to);
+                }
+                if !any {
+                    break None;
+                }
+                let spec = SearchSpec {
+                    pattern: find_pattern(&f.text),
+                    direction: if f.forward {
+                        Direction::Forward
+                    } else {
+                        Direction::Backward
+                    },
+                    partitions: bounds.iter().map(|b| b.partition).collect(),
+                    from: pos.clone(),
+                    until: until.clone(),
+                    limit: bounds.len().max(1) * 4,
+                };
+                let mut rx = ct.search(spec);
+                let mut hits = Vec::new();
+                let mut part_done: std::collections::BTreeMap<i32, i64> = Default::default();
+                while let Some(e) = rx.recv().await {
+                    match e {
+                        SearchEvent::Match(r) => hits.push(r),
+                        SearchEvent::Progress(p) => {
+                            part_done.insert(p.partition, p.done);
                             send(FindUpdate::Progress {
-                                done,
+                                done: done_base + part_done.values().sum::<i64>(),
                                 total,
                                 matches: hits.len(),
                             });
                         }
-                    }
-                    SearchEvent::Error(e) => error = Some(e),
-                    SearchEvent::Done => break,
-                }
-            }
-            if let Some(e) = error {
-                send(FindUpdate::Error(e));
-                return;
-            }
-            // Nearest to the anchor in (time, partition, offset) order.
-            let key = |r: &client::records::ConsumedRecord| (r.timestamp, r.partition, r.offset);
-            let after_anchor = |r: &client::records::ConsumedRecord| match f.anchor {
-                Some((p, o, ts)) if !wrapped => {
-                    if f.forward {
-                        key(r) > (ts, p, o)
-                    } else {
-                        key(r) < (ts, p, o)
+                        SearchEvent::Error(e) => {
+                            send(FindUpdate::Error(e));
+                            return;
+                        }
+                        SearchEvent::Done => break,
                     }
                 }
-                _ => true,
-            };
-            hits.retain(after_anchor);
-            let best = if f.forward {
-                hits.into_iter().min_by_key(key)
-            } else {
-                hits.into_iter().max_by_key(key)
+                // Hits strictly after (before) the anchor, nearest first.
+                let beyond = |r: &client::records::ConsumedRecord| match f.anchor {
+                    Some((p, o, ts)) if !wrapped => {
+                        if f.forward {
+                            key(r) > (ts, p, o)
+                        } else {
+                            key(r) < (ts, p, o)
+                        }
+                    }
+                    _ => true,
+                };
+                hits.retain(beyond);
+                let best = if f.forward {
+                    hits.into_iter().min_by_key(key)
+                } else {
+                    hits.into_iter().max_by_key(key)
+                };
+                if best.is_some() {
+                    break 'rounds best;
+                }
+                done_base += part_done.values().sum::<i64>().max(0);
+                pos = until;
+                round = (round * 2).min(MAX_ROUND);
             };
             match best {
                 Some(r) => {
@@ -517,7 +574,7 @@ fn spawn_find(
                 }
                 None if !wrapped && f.anchor.is_some() => {
                     wrapped = true;
-                    from = Some(Default::default());
+                    start.clear();
                 }
                 None => {
                     let _ = ev.send(Ev::Found(None, wrapped));
