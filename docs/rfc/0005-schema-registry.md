@@ -78,8 +78,11 @@ decoder. `auto` (default):
    The framing is only *accepted* if the lookup succeeds and the payload decodes; a
    plain-text value that happens to start with `0x00` falls through. A lookup failure
    on a well-formed frame is reported once per schema ID, not per record.
+   Once an encryption contract is known, format, framing or payload failures
+   mask the entire key or value instead of falling through.
 2. Local Protobuf if `--proto-type` / `--key-proto-type` is given (also used for
-   SR-framed Protobuf when the registry is unreachable).
+   SR-framed Protobuf when the registry is unreachable). With a recognized
+   schema header, a failed local decode never retries as unframed Protobuf.
 3. UTF-8 JSON → pretty JSON; other UTF-8 → text; else hex/base64 per output format.
 
 Formats: Avro (`apache-avro`, including references and logical types; output as
@@ -248,8 +251,9 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   (`ValueDecoder`) cannot fail a record. Ordinary failures, including failed
   JSON Schema validation, fall back to JSON, text or binary rendering. This
   can compact JSON. Use `consume --exact -o jsonl` for the original bytes.
-  Invalid public indexes on an encrypted payload are reported without
-  displaying the ciphertext.
+  For schemas with an encryption contract, even field-level encryption,
+  failures mask the entire side. Diagnostics may identify invalid public
+  header indexes but omit payload-derived details.
 - **Bearer auth** reads `schema-registry.token`. **`auth: oauth`** is the OAuth 2.0
   client credentials grant: `schema-registry.client-id`, `client-secret` (secret
   reference allowed), `token-url` and optional `scope`, plus `logical-cluster` and
@@ -279,9 +283,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
   (incl. `message_type` for Protobuf). For registry-resolved keys and values,
   `produce --input jsonl` uses the same ID and placement. Explicit schema
-  selectors and `--schema-id-in` override the recorded settings. A numeric
-  lookup must match the input GUID, or the input context when no GUID was
-  recorded. Replacing a key also removes its inherited schema headers.
+  selectors and `--schema-id-in` override the recorded settings. On automatic
+  replay a numeric lookup must match the input GUID, or the input context
+  when no GUID was recorded. An explicit schema selector replaces that
+  identity check. Replacing ordinary headers with `-H` preserves each replayed
+  schema header's ID kind. Replacing a key removes its inherited schema headers.
   Use `consume --exact -o jsonl` for byte-for-byte copies: re-encoding can
   change JSON whitespace or the placement of legacy Protobuf indexes.
   When a local descriptor decoded a framed Protobuf message, kaf cannot infer

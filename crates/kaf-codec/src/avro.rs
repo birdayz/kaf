@@ -8,6 +8,8 @@
 //! `bytes`/`fixed` are strings of code points 0–255 in both styles (Avro spec), so
 //! decoded output can always be produced again.
 
+mod unique_keys;
+
 use std::collections::HashMap;
 
 use apache_avro::schema::{InnerDecimalSchema, Name, RecordSchema, UuidSchema};
@@ -26,12 +28,21 @@ pub enum AvroJson {
     Avro,
 }
 
+/// Schema defaults use physical logical-type values but never union wrappers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputStyle {
+    Plain,
+    Avro,
+    SchemaDefault,
+}
+
 /// A parsed Avro schema with its referenced schemas.
 #[derive(Debug)]
 pub struct AvroCodec {
     schema: Schema,
     // Read big-decimals as bytes so validation sees the full physical field.
     wire_schema: Option<Box<Schema>>,
+    check_map_keys: bool,
     schemata: Vec<Schema>,
     names: HashMap<Name, Schema>,
 }
@@ -53,13 +64,16 @@ impl AvroCodec {
             collect_names(s, &mut names);
         }
         let mut wire = schema.clone();
-        let wire_schema = physical_big_decimals(&mut wire)?.then(|| Box::new(wire));
+        let mut has_map = false;
+        let mut has_decimal = physical_big_decimals(&mut wire, &mut has_map)?;
+        let wire_schema = has_decimal.then(|| Box::new(wire));
         for reference in &mut schemata {
-            physical_big_decimals(reference)?;
+            has_decimal |= physical_big_decimals(reference, &mut has_map)?;
         }
         Ok(Self {
             schema,
             wire_schema,
+            check_map_keys: has_map && has_decimal,
             schemata,
             names,
         })
@@ -118,6 +132,13 @@ impl AvroCodec {
                 cursor.len()
             ));
         }
+        if self.check_map_keys {
+            // read_value bounds the datum but its HashMap could hide a malformed
+            // big-decimal. Check for collisions before accepting the result.
+            reader
+                .read_deser::<unique_keys::UniqueKeys>(&mut &bytes[..])
+                .map_err(|e| e.to_string())?;
+        }
         self.to_json(&value, &self.schema, style)
     }
 
@@ -128,6 +149,10 @@ impl AvroCodec {
 
     /// In Avro JSON, even a decimal string like "1" denotes physical bytes.
     pub fn encode_with_style(&self, json: &Json, style: AvroJson) -> Result<Vec<u8>, String> {
+        let style = match style {
+            AvroJson::Plain => InputStyle::Plain,
+            AvroJson::Avro => InputStyle::Avro,
+        };
         let value = self.json_to_avro(json, &self.schema, "$", style)?;
         Self::payload(self.wire_schema(), &self.schemata, value)
     }
@@ -329,7 +354,7 @@ impl AvroCodec {
         j: &Json,
         s: &Schema,
         path: &str,
-        style: AvroJson,
+        style: InputStyle,
     ) -> Result<AV, String> {
         let s = self.resolve(s)?;
         let mismatch = |what: &str| format!("{path}: expected {what}, got {}", describe(j));
@@ -413,8 +438,10 @@ impl AvroCodec {
                         .map(|i| AV::Union(i as u32, Box::new(AV::Null)))
                         .ok_or_else(|| mismatch("a non-null value"));
                 }
-                // Avro JSON: {"branch": value}.
-                if let Json::Object(o) = j
+                // Avro JSON: {"branch": value}. Plain input also accepts this
+                // shorthand, but the object itself may be a record or map.
+                if style != InputStyle::SchemaDefault
+                    && let Json::Object(o) = j
                     && o.len() == 1
                     && let Some((k, inner)) = o.iter().next()
                 {
@@ -434,14 +461,15 @@ impl AvroCodec {
                         }
                     }
                     if exact.is_none() && ambiguous {
-                        return Err(format!(
-                            "{path}: ambiguous union branch {k:?}; use the full name"
-                        ));
-                    }
-                    if let Some(i) = exact.or(short) {
+                        if style == InputStyle::Avro {
+                            return Err(format!(
+                                "{path}: ambiguous union branch {k:?}; use the full name"
+                            ));
+                        }
+                    } else if let Some(i) = exact.or(short) {
                         match self.json_to_avro(inner, &variants[i], path, style) {
                             Ok(x) => return Ok(AV::Union(i as u32, Box::new(x))),
-                            Err(e) if style == AvroJson::Avro => return Err(e),
+                            Err(e) if style == InputStyle::Avro => return Err(e),
                             Err(_) => {} // Plain JSON may be an unwrapped record.
                         }
                     }
@@ -485,7 +513,7 @@ impl AvroCodec {
                     let v = match (o.get(&f.name), &f.default) {
                         (Some(v), _) => self.json_to_avro(v, &f.schema, &fpath, style)?,
                         (None, Some(d)) => {
-                            self.json_to_avro(d, &f.schema, &fpath, AvroJson::Avro)?
+                            self.json_to_avro(d, &f.schema, &fpath, InputStyle::SchemaDefault)?
                         }
                         (None, None) if self.nullable(&f.schema) => {
                             self.json_to_avro(&Json::Null, &f.schema, &fpath, style)?
@@ -499,7 +527,7 @@ impl AvroCodec {
             Schema::Decimal(d) => {
                 let mut bytes = match j {
                     Json::Number(n) => decimal_from_str(&n.to_string(), d.scale)?,
-                    Json::String(_) if style == AvroJson::Avro => from_code_points(j)
+                    Json::String(_) if style != InputStyle::Plain => from_code_points(j)
                         .ok_or_else(|| mismatch("decimal bytes (code points 0-255)"))?,
                     Json::String(s) => match decimal_from_str(s, d.scale) {
                         Ok(b) => b,
@@ -512,7 +540,7 @@ impl AvroCodec {
                     _ => return Err(mismatch("a decimal (string or number)")),
                 };
                 if let InnerDecimalSchema::Fixed(f) = &d.inner {
-                    if style == AvroJson::Avro && j.is_string() && bytes.len() != f.size {
+                    if style != InputStyle::Plain && j.is_string() && bytes.len() != f.size {
                         return Err(mismatch(&format!("a fixed decimal of {} bytes", f.size)));
                     }
                     bytes = sign_extend(&bytes, f.size).ok_or_else(|| {
@@ -526,7 +554,7 @@ impl AvroCodec {
                     .map(AV::Decimal)
                     .map_err(|e| format!("{path}: {e}"))
             }
-            Schema::BigDecimal if style == AvroJson::Avro => {
+            Schema::BigDecimal if style != InputStyle::Plain => {
                 let bytes = from_code_points(j).ok_or_else(|| mismatch("big-decimal bytes"))?;
                 resolve_bytes(&bytes, s).map_err(|e| format!("{path}: {e}"))?;
                 Ok(AV::Bytes(bytes))
@@ -542,7 +570,9 @@ impl AvroCodec {
                     .map_err(|e| format!("{path}: invalid decimal {s:?}: {e}"))?;
                 Self::payload(&Schema::BigDecimal, &[], AV::BigDecimal(decimal)).map(AV::Bytes)
             }
-            Schema::Uuid(UuidSchema::Bytes | UuidSchema::Fixed(_)) if style == AvroJson::Avro => {
+            Schema::Uuid(UuidSchema::Bytes | UuidSchema::Fixed(_))
+                if style != InputStyle::Plain =>
+            {
                 from_code_points(j)
                     .and_then(|b| uuid::Uuid::from_slice(&b).ok())
                     .map(AV::Uuid)
@@ -625,7 +655,7 @@ impl AvroCodec {
 
 /// Replace big-decimal wherever it appears in the datum reader/writer schemas.
 /// Keep the original logical types in the JSON conversion schema and name map.
-fn physical_big_decimals(schema: &mut Schema) -> Result<bool, String> {
+fn physical_big_decimals(schema: &mut Schema, has_map: &mut bool) -> Result<bool, String> {
     let mut changed = false;
     match schema {
         Schema::BigDecimal => {
@@ -634,15 +664,18 @@ fn physical_big_decimals(schema: &mut Schema) -> Result<bool, String> {
         }
         Schema::Record(r) => {
             for field in &mut r.fields {
-                changed |= physical_big_decimals(&mut field.schema)?;
+                changed |= physical_big_decimals(&mut field.schema, has_map)?;
             }
         }
-        Schema::Array(a) => changed = physical_big_decimals(&mut a.items)?,
-        Schema::Map(m) => changed = physical_big_decimals(&mut m.types)?,
+        Schema::Array(a) => changed = physical_big_decimals(&mut a.items, has_map)?,
+        Schema::Map(m) => {
+            *has_map = true;
+            changed = physical_big_decimals(&mut m.types, has_map)?;
+        }
         Schema::Union(u) => {
             let mut variants = u.variants().to_vec();
             for v in &mut variants {
-                changed |= physical_big_decimals(v)?;
+                changed |= physical_big_decimals(v, has_map)?;
             }
             if changed {
                 *u = apache_avro::schema::UnionSchema::new(variants).map_err(|e| e.to_string())?;
@@ -1179,6 +1212,42 @@ mod tests {
     }
 
     #[test]
+    fn plain_union_maps_and_defaults_are_not_explicit_tags() {
+        let c = AvroCodec::parse(
+            r#"[
+            {"type":"fixed","name":"ns.D","size":1},
+            {"type":"fixed","name":"other.D","size":1},
+            {"type":"map","values":"int"}]"#,
+            &[],
+        )
+        .unwrap();
+        let wire = [4, 2, 2, b'D', 84, 0];
+        let plain = c.decode(&wire, AvroJson::Plain).unwrap();
+        assert_eq!(plain, json!({"D":42}));
+        assert_eq!(c.encode(&plain).unwrap(), wire);
+
+        let c = AvroCodec::parse(
+            r#"[{"type":"fixed","name":"F","size":2},{"type":"map","values":"string"}]"#,
+            &[],
+        )
+        .unwrap();
+        let input = json!({"F":"x"});
+        assert_eq!(c.encode(&input).unwrap(), [2, 2, 2, b'F', 2, b'x', 0]);
+        let err = c.encode_with_style(&input, AvroJson::Avro).unwrap_err();
+        assert!(err.contains("fixed F of 2 bytes"), "{err}");
+
+        let c = AvroCodec::parse(r#"{"type":"record","name":"R","fields":[
+            {"name":"m","type":[{"type":"map","values":"string"},"null"],"default":{"map":"hello"}}]}"#, &[]).unwrap();
+        for style in [AvroJson::Plain, AvroJson::Avro] {
+            let wire = c.encode_with_style(&json!({}), style).unwrap();
+            assert_eq!(
+                c.decode(&wire, AvroJson::Plain).unwrap(),
+                json!({"m":{"map":"hello"}})
+            );
+        }
+    }
+
+    #[test]
     fn big_decimal_validates_lengths_scale_and_nested_bytes() {
         let root =
             AvroCodec::parse(r#"{"type":"bytes","logicalType":"big-decimal"}"#, &[]).unwrap();
@@ -1227,6 +1296,42 @@ mod tests {
     }
 
     #[test]
+    fn inline_big_decimal_checks_every_map_entry() {
+        let map = r#"{"type":"map","values":{"type":"bytes","logicalType":"big-decimal"}}"#;
+        let c = AvroCodec::parse(map, &[]).unwrap();
+        // First k has a truncated integer; a later valid k must not hide it.
+        for wire in [
+            &[4, 2, b'k', 2, 2, 2, b'k', 6, 2, 1, 0, 0][..],
+            &[2, 2, b'k', 2, 2, 2, 2, b'k', 6, 2, 1, 0, 0], // across blocks
+        ] {
+            for style in [AvroJson::Plain, AvroJson::Avro] {
+                let err = c.decode(wire, style).unwrap_err();
+                assert!(err.contains("duplicate Avro map key"), "{err}");
+            }
+        }
+        let c = AvroCodec::parse(&format!(r#"{{"type":"array","items":{map}}}"#), &[]).unwrap();
+        let trailing = [2, 2, 2, b'k', 8, 2, 1, 0, 255, 0, 0];
+        for style in [AvroJson::Plain, AvroJson::Avro] {
+            let err = c.decode(&trailing, style).unwrap_err();
+            assert!(
+                err.contains("unexpected bytes after the big-decimal scale"),
+                "{err}"
+            );
+        }
+        let wire = [2, 2, 2, b'k', 8, 4, 0, 1, 0, 0, 0]; // redundant sign byte
+        assert_eq!(
+            c.decode(&wire, AvroJson::Plain).unwrap(),
+            json!([{"k":"1"}])
+        );
+        let physical = json!([{"k":code_points(&[4,0,1,0])}]);
+        assert_eq!(c.decode(&wire, AvroJson::Avro).unwrap(), physical);
+        assert_eq!(
+            c.encode_with_style(&physical, AvroJson::Avro).unwrap(),
+            wire
+        );
+    }
+
+    #[test]
     fn referenced_big_decimal_in_union_and_collections() {
         let reference = r#"{"type":"record","name":"Amount","fields":[
             {"name":"n","type":["null",{"type":"bytes","logicalType":"big-decimal"}]}]}"#;
@@ -1241,6 +1346,23 @@ mod tests {
         assert_eq!(c.decode(&bytes, AvroJson::Plain).unwrap(), plain);
         assert_eq!(c.decode(&bytes, AvroJson::Avro).unwrap(), avro);
         assert_eq!(c.encode_with_style(&avro, AvroJson::Avro).unwrap(), bytes);
+        let duplicate = [2, 4, 2, b'k', 2, 2, 2, 2, b'k', 0, 0, 0];
+        let err = c.decode(&duplicate, AvroJson::Plain).unwrap_err();
+        assert!(err.contains("duplicate Avro map key"), "{err}");
+    }
+
+    #[test]
+    fn big_decimal_map_check_accepts_unrelated_record_fields() {
+        let c = AvroCodec::parse(r#"{"type":"record","name":"Mixed","fields":[
+            {"name":"amounts","type":{"type":"map","values":{"type":"bytes","logicalType":"big-decimal"}}},
+            {"name":"state","type":{"type":"enum","name":"State","symbols":["OPEN"]}},
+            {"name":"flag","type":"boolean"},{"name":"label","type":"string"},
+            {"name":"i","type":"int"},{"name":"l","type":"long"},
+            {"name":"f","type":"float"},{"name":"d","type":"double"},
+            {"name":"none","type":"null"}]}"#, &[]).unwrap();
+        let value = json!({"amounts":{"n":"1"}, "state":"OPEN", "flag":true, "label":"n", "i":2, "l":3, "f":1.25, "d":2.25, "none":null});
+        let wire = c.encode(&value).unwrap();
+        assert_eq!(c.decode(&wire, AvroJson::Plain).unwrap(), value);
     }
 
     #[test]

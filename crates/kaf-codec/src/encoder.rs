@@ -228,14 +228,35 @@ impl Encoder {
                 )
             }
             SchemaSelector::Guid(g) => {
-                let s = reg.schema_by_guid(*g).await?;
-                let context = crate::subject::DEFAULT_CONTEXT.to_string();
+                let source = reg.schema_by_guid(*g).await?;
+                // The GUID endpoint is global. Its numeric ID may identify a
+                // different schema in the producer's configured context.
+                let (context, s) = if matches!(
+                    self.opts.placement,
+                    IdPlacement::Prefix | IdPlacement::HeaderId
+                ) && let Some(id) = source.id
+                {
+                    let (ctx, destination) = reg.schema_by_id_any_context(id).await?;
+                    if destination
+                        .guid
+                        .as_deref()
+                        .and_then(|v| Uuid::parse_str(v).ok())
+                        != Some(*g)
+                    {
+                        return Err(CodecError::Usage(format!(
+                            "schema ID {id} in destination context {ctx} does not verify GUID {g}; check schema-registry.context or use --schema-id-in prefix-guid or header"
+                        )));
+                    }
+                    (ctx, destination)
+                } else {
+                    (crate::subject::DEFAULT_CONTEXT.to_string(), source.clone())
+                };
                 (
                     s.schema_type,
                     s.schema.clone(),
                     s.references.clone(),
                     context,
-                    s.id,
+                    source.id,
                     Some(g.to_string()),
                     None,
                     None,

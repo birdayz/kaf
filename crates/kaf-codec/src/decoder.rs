@@ -5,7 +5,9 @@
 //! decodes; otherwise it falls through, so a text value that happens to start with
 //! `0x00` is shown as text. Lookup failures are reported once per schema ID (see
 //! [`Decoder::take_warnings`]), not per record. Explicit formats turn every
-//! failure into an error.
+//! failure into an error. Once an encryption contract is known, format, framing
+//! and payload failures mask the whole key or value instead of falling through.
+//! Strict errors carry the same mask for callers that display the record.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -355,8 +357,7 @@ impl Decoder {
                                             frame.id
                                         );
                                         if entry.contract.is_some() {
-                                            // A bad public header must not cause ciphertext to
-                                            // fall through to a local decoder or raw rendering.
+                                            // Never pass protected data to local or raw rendering.
                                             let masked = Decoded {
                                                 value: Json::String(ENCRYPTED.into()),
                                                 schema: Some(self.schema_ref(
@@ -413,28 +414,42 @@ impl Decoder {
                     None => {}
                 }
                 // Local Protobuf for framed payloads (e.g. registry unreachable).
-                if let Some(desc) = local
-                    && let Ok((_, rest)) = frame.protobuf_parts()
-                    && let Ok(value) = protobuf::decode(desc, rest)
-                {
-                    let id = match frame.id {
-                        SchemaId::Id(i) => (Some(i), None),
-                        SchemaId::Guid(g) => (None, Some(g.to_string())),
-                    };
-                    return Ok(Some(Decoded {
-                        value,
-                        schema: Some(SchemaRef {
-                            format: SchemaType::Protobuf,
-                            id: id.0,
-                            guid: id.1,
-                            subject: None,
-                            version: None,
-                            context: None,
-                            source: SchemaSource::Local,
-                            message_type: Some(desc.full_name().to_string()),
-                            encrypted: Vec::new(),
-                        }),
-                    }));
+                if let Some(desc) = local {
+                    let decoded = frame
+                        .protobuf_parts()
+                        .map_err(|e| e.to_string())
+                        .and_then(|(_, rest)| protobuf::decode(desc, rest));
+                    // A payload prefix might be coincidental. A recognized ID
+                    // header must never be downgraded to unframed local data.
+                    if let Err(e) = &decoded
+                        && frame.source == IdSource::Header
+                    {
+                        return Err(CodecError::Decode(format!(
+                            "{what} of topic {topic} with schema header {} is not a framed {}: {e}",
+                            frame.id,
+                            desc.full_name()
+                        )));
+                    }
+                    if let Ok(value) = decoded {
+                        let id = match frame.id {
+                            SchemaId::Id(i) => (Some(i), None),
+                            SchemaId::Guid(g) => (None, Some(g.to_string())),
+                        };
+                        return Ok(Some(Decoded {
+                            value,
+                            schema: Some(SchemaRef {
+                                format: SchemaType::Protobuf,
+                                id: id.0,
+                                guid: id.1,
+                                subject: None,
+                                version: None,
+                                context: None,
+                                source: SchemaSource::Local,
+                                message_type: Some(desc.full_name().to_string()),
+                                encrypted: Vec::new(),
+                            }),
+                        }));
+                    }
                 }
                 if self.registry.is_none() {
                     self.warn_once(
@@ -571,6 +586,16 @@ impl Decoder {
     fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
         let payload = frame.payload;
         let encrypted_payload = entry.contract.as_ref().is_some_and(|c| c.payload);
+        // Validators and decoders may include offending values in errors. Drop
+        // those details before they reach warnings, tracing or strict callers.
+        let payload_error = |error: String| {
+            if entry.contract.is_some() {
+                "protected payload failed decoding or validation; check the writer schema"
+                    .to_string()
+            } else {
+                error
+            }
+        };
         if !frame.header_indexes.is_empty() && !matches!(entry.compiled, Compiled::Protobuf(_)) {
             return Err("unexpected bytes after a non-Protobuf schema header ID".into());
         }
@@ -590,18 +615,26 @@ impl Decoder {
                     };
                     (Json::Null, message_type)
                 } else {
-                    let (desc, rest) = selected?;
-                    protobuf::decode(&desc, rest)
-                        .map(|v| (v, Some(desc.full_name().to_string())))?
+                    let (desc, rest) = if frame.header_indexes.is_empty() {
+                        selected.map_err(payload_error)?
+                    } else {
+                        selected?
+                    };
+                    let v = protobuf::decode(&desc, rest).map_err(payload_error)?;
+                    (v, Some(desc.full_name().to_string()))
                 }
             }
             _ if encrypted_payload => (Json::Null, None),
-            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None))?,
+            Compiled::Avro(a) => (
+                a.decode(payload, self.opts.avro_json)
+                    .map_err(payload_error)?,
+                None,
+            ),
             Compiled::Json(j) => {
-                let v = json_schema::decode(payload)?;
+                let v = json_schema::decode(payload).map_err(payload_error)?;
                 // Validate the ciphertext as written: it is what the schema describes.
                 if self.opts.validate {
-                    j.validate(&v)?;
+                    j.validate(&v).map_err(payload_error)?;
                 }
                 (v, None)
             }

@@ -76,6 +76,33 @@ async fn replay_keeps_mixed_header_kinds_and_id_only_metadata() {
     assert_eq!(r.key.as_deref(), Some(&[8, 42][..]));
     assert_eq!(r.value.as_deref(), Some(&[8, 99][..]));
 
+    // -H replaces ordinary headers, not the kind of ID on either side.
+    for numeric_key in [true, false] {
+        let mut r = value(br#"{"n":99}"#);
+        r.key = Some(Bytes::from_static(br#"{"n":42}"#));
+        r.headers = headers.clone();
+        if !numeric_key {
+            let (k, v) = r.headers.split_at_mut(1);
+            std::mem::swap(&mut k[0].value, &mut v[0].value);
+        }
+        let trace = Header::new("trace", Some(Bytes::from_static(b"new")));
+        let mut expected = vec![trace.clone()];
+        expected.extend(r.headers.clone());
+        r.headers.push(Header::new("old", None));
+        enc.encode_with_headers(
+            "t",
+            &mut r,
+            Some(&infos[0]),
+            Some(&infos[1]),
+            Some(&[trace]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.headers, expected);
+        assert_eq!(r.key.as_deref(), Some(&[8, 42][..]));
+        assert_eq!(r.value.as_deref(), Some(&[8, 99][..]));
+    }
+
     let mut r = value(br#"{"n":1}"#);
     infos[1].guid = None;
     enc.encode("t", &mut r, None, Some(&infos[1]))
@@ -93,17 +120,32 @@ async fn replay_keeps_mixed_header_kinds_and_id_only_metadata() {
 
 #[tokio::test]
 async fn prefix_override_resolves_guid_only_rows_or_reports_missing_id() {
-    for id in [Some(7), None] {
+    for (id, destination) in [
+        (Some(7), Some(GUID)),
+        (Some(7), Some(OTHER)),
+        (Some(7), None),
+        (None, Some(GUID)),
+    ] {
         let body = json!({"schemaType":"PROTOBUF","schema":COUNT,"id":id,"guid":GUID});
-        let m = serve(vec![route(
-            "GET",
-            &format!("/schemas/guids/{GUID}"),
-            200,
-            &body.to_string(),
-        )])
+        let numeric = json!({"schemaType":"PROTOBUF","schema":COUNT,"guid":destination});
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{GUID}"),
+                200,
+                &body.to_string(),
+            ),
+            route("GET", "/schemas/ids/7", 200, &body.to_string()),
+            route(
+                "GET",
+                "/contexts/.other/schemas/ids/7",
+                200,
+                &numeric.to_string(),
+            ),
+        ])
         .await;
         let enc = RecordEncoder::new(
-            Some(client(&m.url, ".")),
+            Some(client(&m.url, ".other")),
             "t",
             EncodeSettings {
                 placement_override: Some(IdPlacement::Prefix),
@@ -124,13 +166,18 @@ async fn prefix_override_resolves_guid_only_rows_or_reports_missing_id() {
             Some(Bytes::from([&[1; 17][..], &[0]].concat())),
         ));
         let result = enc.encode("t", &mut r, None, Some(&info)).await;
-        if id.is_some() {
+        if id.is_some() && destination == Some(GUID) {
             result.unwrap();
             assert_eq!(r.value.as_deref(), Some(&[0, 0, 0, 0, 7, 0, 8, 42][..]));
             assert!(r.headers.is_empty());
         } else {
             let err = result.unwrap_err();
-            assert!(err.to_string().contains("no numeric ID"), "{err}");
+            let reason = if id.is_none() {
+                "no numeric ID"
+            } else {
+                "does not verify GUID"
+            };
+            assert!(err.to_string().contains(reason), "{err}");
         }
     }
 }
@@ -222,10 +269,51 @@ async fn numeric_replay_checks_guid_across_contexts_including_cache_hits() {
             let result = enc.encode("t", &mut r, None, Some(&replay)).await;
             if guid == Some(OTHER) {
                 result.unwrap();
+                if placement_override.is_none() {
+                    assert_eq!(r.value.as_deref(), Some(b"1".as_slice()));
+                    assert_eq!(r.headers, headers);
+                } else {
+                    assert_eq!(r.value.as_deref(), Some(&[0, 0, 0, 0, 7, 0x31][..]));
+                    assert!(r.headers.is_empty());
+                }
             } else {
                 let err = result.unwrap_err();
                 assert!(
                     err.to_string().contains("registry context mismatch"),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_context_and_id_do_not_prove_identity_between_registries() {
+    for destination in [Some(OTHER), None] {
+        let body = json!({"schemaType":"PROTOBUF","schema":COUNT,"guid":destination});
+        let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+        let enc = RecordEncoder::new(Some(client(&m.url, ".")), "t", EncodeSettings::default())
+            .await
+            .unwrap();
+        for guid in [Some(GUID), destination, Some(GUID)] {
+            let info = SchemaInfo {
+                format: "protobuf".into(),
+                id: Some(7),
+                guid: guid.map(str::to_string),
+                source: Some("prefix-v0".into()),
+                context: Some(".".into()),
+                ..Default::default()
+            };
+            let mut r = value(br#"{"n":42}"#);
+            let result = enc.encode("t", &mut r, None, Some(&info)).await;
+            if guid == destination {
+                result.unwrap();
+                assert_eq!(r.value.as_deref(), Some(&[0, 0, 0, 0, 7, 0, 8, 42][..]));
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("GUID or registry context mismatch"),
                     "{err}"
                 );
             }
@@ -243,18 +331,48 @@ async fn framed_local_protobuf_cannot_be_silently_replayed_unframed() {
             None,
             DecoderOptions {
                 local_protos: Some(local.clone()),
+                key_proto_type: Some("Count".into()),
                 value_proto_type: Some("Count".into()),
                 ..Default::default()
             },
         )
         .unwrap(),
     ));
-    for placement_override in [None, Some(IdPlacement::Header)] {
+    for (key, name) in [
+        (true, wire::KEY_SCHEMA_ID_HEADER),
+        (false, wire::VALUE_SCHEMA_ID_HEADER),
+    ] {
+        let headers = [Header::new(
+            name,
+            Some(Bytes::from_static(&[0, 0, 0, 0, 7, 128])),
+        )];
+        assert!(dec.decode("t", &headers, &[8, 42], key).is_none());
+        let warnings = dec.0.take_warnings().join(" ");
+        assert!(warnings.contains("truncated message indexes"), "{warnings}");
+    }
+    let body = json!({"schemaType":"PROTOBUF","schema":r#"syntax = "proto3"; message First {} message Count { int32 n = 1; }"#});
+    let m = serve(vec![route("GET", "/schemas/ids/9", 200, &body.to_string())]).await;
+    let registered = RecordEncoder::new(
+        Some(client(&m.url, ".")),
+        "t",
+        EncodeSettings {
+            value_schema: Some(SchemaSelector::Id(9)),
+            value_proto_type: Some("Count".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for (placement_override, value_proto_type) in [
+        (None, None),
+        (Some(IdPlacement::Header), Some("Count".into())),
+    ] {
         let enc = RecordEncoder::new(
             None,
             "t",
             EncodeSettings {
                 local_protos: Some(local.clone()),
+                value_proto_type,
                 placement_override,
                 ..Default::default()
             },
@@ -275,6 +393,13 @@ async fn framed_local_protobuf_cannot_be_silently_replayed_unframed() {
                 .unwrap_err();
             assert!(err.to_string().contains("consume --exact"), "{err}");
             assert_eq!(r.headers, headers);
+            registered
+                .encode("t", &mut r, None, d.schema.as_ref())
+                .await
+                .unwrap();
+            // Count is the second registered type (index 1), not the local default.
+            assert_eq!(r.value.as_deref(), Some(&[0, 0, 0, 0, 9, 2, 2, 8, 42][..]));
+            assert!(r.headers.is_empty());
         }
     }
     let d = dec.decode("t", &[], &[8, 42], false).unwrap();
@@ -343,6 +468,93 @@ async fn explicit_schema_cannot_publish_masked_protobuf_fields() {
             "{err}"
         );
     }
+}
+
+#[tokio::test]
+async fn field_encryption_masks_payload_and_diagnostics_on_failure() {
+    let schema = json!({"type":"object", "properties":{
+        "ssn":{"type":"string","confluent:tags":["PII"], "minLength":16}
+    }});
+    let body = json!({"schemaType":"JSON", "schema":schema.to_string(),
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]}});
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+    let payload = br#"{"ssn":"QUJD"}"#;
+    for (header, reason) in [
+        (&NUMERIC[..5], "protected payload"),
+        (NUMERIC, "unexpected bytes after"),
+    ] {
+        for mode in [DecodeAs::Auto, DecodeAs::JsonSchema] {
+            let dec = SchemaDecoder(Arc::new(
+                Decoder::new(
+                    Some(client(&m.url, ".")),
+                    DecoderOptions {
+                        value: mode,
+                        validate: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            ));
+            let headers = [Header::new(
+                wire::VALUE_SCHEMA_ID_HEADER,
+                Some(Bytes::copy_from_slice(header)),
+            )];
+            dec.prepare("t", &headers, payload, false).await;
+            let d = dec.decode("t", &headers, payload, false).unwrap();
+            assert_eq!(d.json.get(), r#""<encrypted>""#);
+            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+            let warnings = dec.0.take_warnings().join(" ");
+            assert!(
+                warnings.contains(reason) && !warnings.contains("QUJD"),
+                "{warnings}"
+            );
+            if mode == DecodeAs::JsonSchema {
+                let err = dec
+                    .0
+                    .decode_prepared(
+                        "t",
+                        &[(wire::VALUE_SCHEMA_ID_HEADER, Some(header))],
+                        payload,
+                        false,
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(reason) && !format!("{err:?}").contains("QUJD"),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_legacy_encrypted_payload_does_not_require_readable_indexes() {
+    let body = json!({"schemaType":"PROTOBUF", "schema":COUNT,
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]}});
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+    let dec = Decoder::new(
+        Some(client(&m.url, ".")),
+        DecoderOptions {
+            value: DecodeAs::Protobuf,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(&NUMERIC[..5]))];
+    let d = dec
+        .decode("t", &headers, &[0x80], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.value, "<encrypted>");
+    let info = d.schema.unwrap();
+    assert_eq!(info.encrypted, ["$"]);
+    assert_eq!(info.message_type, None);
+    let warnings = dec.take_warnings().join(" ");
+    assert!(
+        !warnings.contains("indexes") && !warnings.contains("does not decode"),
+        "{warnings}"
+    );
 }
 
 #[tokio::test]

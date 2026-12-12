@@ -14,8 +14,8 @@ pub enum CodecError {
     },
     #[error("{0}")]
     Decode(String),
-    /// A known encrypted frame with invalid public metadata. Render the
-    /// supplied mask, not the underlying ciphertext, on a non-fatal error.
+    /// A format, framing or payload error after resolving an encryption
+    /// contract. On non-fatal errors render the supplied whole-side mask.
     #[error("{message}")]
     EncryptedFrame {
         message: String,

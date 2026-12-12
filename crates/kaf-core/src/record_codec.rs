@@ -171,6 +171,7 @@ impl RecordEncoder {
                 "--key-schema/--value-schema need a schema registry; set schema-registry-url or pass --schema-registry URL".into(),
             )
         };
+        let encoder = registry.map(|reg| Encoder::new(reg, s.options.clone()));
         let mut sides = [None, None];
         for (slot, (selector, file, proto_type, is_key)) in sides.iter_mut().zip([
             (&s.key_schema, &s.key_schema_file, &s.key_proto_type, true),
@@ -183,16 +184,14 @@ impl RecordEncoder {
         ]) {
             *slot = match (selector, file) {
                 (Some(sel), _) => {
-                    let reg = registry.clone().ok_or_else(need_registry)?;
-                    let enc = Encoder::new(reg, s.options.clone());
+                    let enc = encoder.as_ref().ok_or_else(need_registry)?;
                     Some(Fixed::Registry(Box::new(
                         enc.resolve(topic, sel, is_key, proto_type.as_deref())
                             .await?,
                     )))
                 }
                 (None, Some((schema, subject))) => {
-                    let reg = registry.clone().ok_or_else(need_registry)?;
-                    let enc = Encoder::new(reg, s.options.clone());
+                    let enc = encoder.as_ref().ok_or_else(need_registry)?;
                     Some(Fixed::Registry(Box::new(
                         enc.from_file(
                             topic,
@@ -220,7 +219,7 @@ impl RecordEncoder {
         }
         let [key, value] = sides;
         Ok(Self {
-            encoder: registry.map(|reg| Encoder::new(reg, s.options.clone())),
+            encoder,
             options: s.options,
             placement_override: s.placement_override,
             local: s.local_protos,
@@ -240,6 +239,21 @@ impl RecordEncoder {
         key_schema: Option<&SchemaInfo>,
         value_schema: Option<&SchemaInfo>,
     ) -> Result<(), CodecError> {
+        self.encode_with_headers(topic, record, key_schema, value_schema, None)
+            .await
+    }
+
+    /// Like [Self::encode], but replace the input headers (produce -H) without
+    /// losing the original ID kind needed to regenerate each schema header.
+    pub async fn encode_with_headers(
+        &self,
+        topic: &str,
+        record: &mut ProduceRecord,
+        key_schema: Option<&SchemaInfo>,
+        value_schema: Option<&SchemaInfo>,
+        headers: Option<&[Header]>,
+    ) -> Result<(), CodecError> {
+        let original = headers.map(|h| std::mem::replace(&mut record.headers, h.to_vec()));
         for (is_key, info) in [(true, key_schema), (false, value_schema)] {
             let bytes = if is_key { &record.key } else { &record.value };
             let Some(b) = bytes else { continue };
@@ -282,7 +296,12 @@ impl RecordEncoder {
                     self.encode_registry(schema, b, what, style)?
                 }
                 (None, Some(info)) => match self
-                    .input_schema(topic, info, &record.headers, is_key)
+                    .input_schema(
+                        topic,
+                        info,
+                        original.as_deref().unwrap_or(&record.headers),
+                        is_key,
+                    )
                     .await?
                 {
                     Some(InputSchema::Registry(schema)) => {

@@ -205,9 +205,6 @@ impl Recipe {
         } else if !input.has_key {
             r.key = None; // audit P1: no -k means a null key
         }
-        if let Some(h) = &self.headers {
-            r.headers = h.clone();
-        }
         if self.ignore_partition {
             r.partition = None;
         }
@@ -700,11 +697,12 @@ async fn pipeline(
                 for input in records {
                     let mut r = input.record;
                     if let Err(e) = encoder
-                        .encode(
+                        .encode_with_headers(
                             &a.topic,
                             &mut r,
                             input.key_schema.as_ref(),
                             input.value_schema.as_ref(),
+                            recipe.headers.as_deref(),
                         )
                         .await
                     {

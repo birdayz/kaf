@@ -367,6 +367,10 @@ fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
     assert_eq!(row["value_schema"]["source"], "header");
     e.ok(&["produce", &dst, "--input", "jsonl"], line.as_bytes());
     e.ok(
+        &["produce", &dst, "--input", "jsonl", "-H", "trace:new"],
+        line.as_bytes(),
+    );
+    e.ok(
         &[
             "produce",
             &dst,
@@ -382,14 +386,19 @@ fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
         .lines()
         .map(|l| parse_record_object(l.as_bytes(), 1).unwrap().record)
         .collect();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].value.as_deref(), Some(&[8, 42][..]));
     assert_eq!(rows[0].headers.len(), 1);
     assert_eq!(rows[0].headers[0].key, "__value_schema_id");
     assert_eq!(rows[0].headers[0].value.as_deref(), Some(header.as_slice()));
-    assert!(rows[1].headers.is_empty());
+    assert_eq!(rows[1].value, rows[0].value);
+    assert_eq!(rows[1].headers.len(), 2);
+    assert_eq!(rows[1].headers[0].key, "trace");
+    assert_eq!(rows[1].headers[0].value.as_deref(), Some(b"new".as_slice()));
+    assert_eq!(rows[1].headers[1], rows[0].headers[0]);
+    assert!(rows[2].headers.is_empty());
     assert_eq!(
-        rows[1].value.as_deref().unwrap(),
+        rows[2].value.as_deref().unwrap(),
         [header.as_slice(), &[8, 42]].concat()
     );
 }
