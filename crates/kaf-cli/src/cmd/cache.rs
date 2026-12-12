@@ -106,7 +106,7 @@ fn ls(ctx: &Ctx) -> anyhow::Result<()> {
             Cell::text(u.bytes.to_string())
                 .human(human_bytes(i64::try_from(u.bytes).unwrap_or(i64::MAX))),
             Cell::int(u.segments as i64),
-            Cell::text(u.last_access.to_string()).human(ago(now - u.last_access, u.last_access)),
+            Cell::text(rfc3339(u.last_access)).human(ago(now - u.last_access, u.last_access)),
             Cell::text(&u.topic_id).style(Style::Muted),
         ]);
     }
@@ -128,7 +128,9 @@ fn ls(ctx: &Ctx) -> anyhow::Result<()> {
             }
         );
     }
-    ctx.out.list(&usage, t, |u: &TopicUsage| {
+    // Machine formats get exact RFC 3339 times, not epoch seconds (RFC 0009).
+    let rows: Vec<UsageRow> = usage.iter().map(UsageRow::from).collect();
+    ctx.out.list(&rows, t, |u: &UsageRow| {
         format!(
             "{}/{}",
             u.cluster_id,
@@ -136,6 +138,44 @@ fn ls(ctx: &Ctx) -> anyhow::Result<()> {
         )
     })?;
     Ok(())
+}
+
+/// UTC RFC 3339 of Unix seconds; empty when never accessed.
+fn rfc3339(secs: i64) -> String {
+    if secs == 0 {
+        String::new()
+    } else {
+        kaf_core::time::format_utc(secs.saturating_mul(1000))
+    }
+}
+
+/// `TopicUsage` as printed by `-o json|jsonl|yaml`.
+#[derive(serde::Serialize)]
+struct UsageRow {
+    cluster_id: String,
+    topic_id: String,
+    topic: Option<String>,
+    partitions: usize,
+    bytes: u64,
+    segments: usize,
+    offsets: i64,
+    /// RFC 3339, UTC; null when never accessed.
+    last_access: Option<String>,
+}
+
+impl From<&TopicUsage> for UsageRow {
+    fn from(u: &TopicUsage) -> Self {
+        Self {
+            cluster_id: u.cluster_id.clone(),
+            topic_id: u.topic_id.clone(),
+            topic: u.topic.clone(),
+            partitions: u.partitions,
+            bytes: u.bytes,
+            segments: u.segments,
+            offsets: u.offsets,
+            last_access: Some(rfc3339(u.last_access)).filter(|s| !s.is_empty()),
+        }
+    }
 }
 
 fn ago(secs: i64, at: i64) -> String {
@@ -254,4 +294,17 @@ async fn warm(ctx: &Ctx, a: WarmArgs) -> anyhow::Result<()> {
         human_bytes(i64::try_from(topic.stats().snapshot().fetched_bytes).unwrap_or(i64::MAX)),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_access_is_rfc3339_not_epoch() {
+        assert_eq!(rfc3339(1_797_035_368), "2026-12-12T00:29:28.000Z");
+        assert_eq!(rfc3339(0), "");
+        assert_eq!(ago(30, 5), "just now");
+        assert_eq!(ago(7200, 5), "2h ago");
+    }
 }

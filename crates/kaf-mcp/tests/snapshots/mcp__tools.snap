@@ -893,8 +893,11 @@ expression: tools
               "type": "string"
             },
             "protocol_type": {
-              "description": "Classic protocol type: consumer, connect, ... (may be empty).",
-              "type": "string"
+              "description": "Classic protocol type: consumer, connect, ...; null when unknown (as in\ndescribe_group).",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "members": {
               "description": "Null when the group could not be described.",

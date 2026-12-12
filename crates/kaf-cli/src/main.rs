@@ -250,7 +250,22 @@ impl Ctx {
     pub fn registry(&self) -> anyhow::Result<Option<Arc<kaf_core::codec::RegistryClient>>> {
         let profile = self.profile()?;
         let route = self.route(&profile)?;
-        Ok(profile.schema_registry_via(route.as_deref())?)
+        let Some(mut cfg) = profile.schema_registry_config_via(route.as_deref())? else {
+            return Ok(None);
+        };
+        // A stalled registry is retried; say so instead of looking hung.
+        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            cfg.on_retry = Some(kaf_core::codec::RetryNotice(Arc::new(|m| {
+                eprintln!("note: {m}");
+            })));
+        }
+        let client = kaf_core::codec::RegistryClient::new(cfg).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid schema registry config of {}: {e}",
+                profile.display_name()
+            )
+        })?;
+        Ok(Some(Arc::new(client)))
     }
 
     /// Connects to `profile`, through its `via` tunnel if it has one.

@@ -20,7 +20,10 @@ pub use target::OffsetTarget;
 use crate::{Client, Error, Result};
 
 /// Concurrent OffsetFetch requests when looking at many groups.
-const FETCH_CONCURRENCY: usize = 16;
+/// Requests are multiplexed on one connection per broker, so a high number
+/// only costs memory. 16 made listing lag of thousands of groups take one
+/// round trip per 16 groups (QA report C3).
+const FETCH_CONCURRENCY: usize = 128;
 
 /// `(topic, partition)`, ordered by topic then partition.
 type Tp = (String, i32);
