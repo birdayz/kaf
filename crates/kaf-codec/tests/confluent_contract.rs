@@ -3,7 +3,6 @@
 //! Deliberately separate from mock_registry's synthetic faults and variants.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kaf_codec::registry::{
@@ -13,46 +12,16 @@ use kaf_codec::{
     Decoder, DecoderOptions, Encoder, EncoderOptions, IdPlacement, SchemaSelector, SchemaSource,
     Subject, Version,
 };
-use kaf_testkit::{Cleanup, registry::serve_with, unique};
-use serde::Deserialize;
+use kaf_testkit::{Cleanup, unique};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "common/confluent.rs"]
+mod confluent;
+use confluent::{ACCEPT, Exchange, MEDIA, replay};
+
 const RECORDING: &str = include_str!("fixtures/confluent-8.4.1.json");
 const CONTEXT: &str = ".schema-cli-ctx-1797097219101218619";
-const MEDIA: &str = "application/vnd.schemaregistry.v1+json";
-const ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/vnd.schemaregistry+json; q=0.9, application/json; q=0.5";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Exchange {
-    method: String,
-    path: String,
-    request: Option<Value>,
-    status: u16,
-    response: Value,
-}
-
-impl Exchange {
-    fn matches(&self, method: &str, target: &str, head: &str, body: &str) -> bool {
-        let header = |name: &str| {
-            head.lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.trim())
-        };
-        self.method == method
-            && self.path == target
-            && header("accept") == Some(ACCEPT)
-            && match &self.request {
-                Some(expected) => {
-                    header("content-type") == Some(MEDIA)
-                        && serde_json::from_str::<Value>(body).as_ref().ok() == Some(expected)
-                }
-                None => body.is_empty(),
-            }
-    }
-}
 
 #[test]
 fn replay_requires_the_recorded_request_not_just_the_path() {
@@ -85,30 +54,7 @@ fn assert_missing<T: std::fmt::Debug>(result: Result<T, RegistryError>, expected
 
 #[tokio::test]
 async fn confluent_client_contract() {
-    let tape: Vec<Exchange> = serde_json::from_str(RECORDING).unwrap();
-    let total = tape.len();
-    let cursor = Arc::new(AtomicUsize::new(0));
-    let pos = cursor.clone();
-    let mismatch = Arc::new(AtomicBool::new(false));
-    let failed = mismatch.clone();
-    // Strict order matters: a missing subject becomes readable only after
-    // registration. Never return a success for a wrong body, query or retry.
-    let server = serve_with(move |method, target, head, body| {
-        let i = pos.fetch_add(1, Ordering::SeqCst);
-        if let Some(step) = tape.get(i)
-            && step.matches(method, target, head, body)
-        {
-            return (step.status, step.response.to_string(), vec![]);
-        }
-        failed.store(true, Ordering::SeqCst);
-        eprintln!("unexpected registry exchange {i}: {method} {target}");
-        (
-            400,
-            r#"{"error_code":400,"message":"unexpected contract request"}"#.into(),
-            vec![],
-        )
-    })
-    .await;
+    let server = replay(RECORDING).await;
     let mut config = RegistryConfig::new(&server.url);
     config.context = CONTEXT.into();
     let client = Arc::new(RegistryClient::new(config).unwrap());
@@ -223,8 +169,7 @@ async fn confluent_client_contract() {
             }
         }
     }
-    assert!(!mismatch.load(Ordering::SeqCst));
-    assert_eq!(cursor.load(Ordering::SeqCst), total);
+    server.assert_complete();
 }
 
 #[tokio::test]

@@ -73,12 +73,13 @@ impl Compiled {
         context: &str,
     ) -> Result<(String, std::sync::Arc<Schema>), CodecError> {
         let mut schema = reg.schema_by_guid(guid).await?;
-        let ctx = Self::verify_guid(
+        let mut ctx = context.to_owned();
+        Self::verify_guid(
             reg,
             guid,
             std::sync::Arc::make_mut(&mut schema),
             false,
-            context,
+            &mut ctx,
         )
         .await?;
         Ok((ctx, schema))
@@ -92,21 +93,15 @@ impl Compiled {
         guid: uuid::Uuid,
         schema: &mut Schema,
         numeric: bool,
-        context: &str,
-    ) -> Result<String, CodecError> {
+        context: &mut String,
+    ) -> Result<(), CodecError> {
         let id = schema.id.take();
-        reg.protect_input(
-            context,
-            None,
-            Some(guid),
-            Contract::enabled(schema.rule_set.as_ref()),
-        );
         let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
         if !matches(schema) {
             return Err(CodecError::Usage("the registry returned an invalid or mismatched schema GUID; check the registry URL".into()));
         }
         let Some(id) = id else {
-            return Ok(context.to_string());
+            return Ok(());
         };
         let required = numeric
             || schema
@@ -117,7 +112,7 @@ impl Compiled {
             Ok((ctx, s)) if matches(&s) => (ctx, s),
             // Without local references, a GUID frame is self-sufficient.
             // Do not attribute another context's subjects to this schema.
-            _ if !required => return Ok(context.to_string()),
+            _ if !required => return Ok(()),
             Err(e) => return Err(e.into()),
             Ok((ctx, _)) => {
                 return Err(CodecError::Usage(format!(
@@ -125,16 +120,13 @@ impl Compiled {
                 )));
             }
         };
-        reg.protect_input(
-            &ctx,
-            Some(id),
-            Some(guid),
-            Contract::enabled(destination.rule_set.as_ref()),
-        );
-        Self::reconcile(schema, &[&destination])?;
-        schema.guid = Some(guid.to_string());
+        // The association is now confirmed for protection even if metadata
+        // disagrees. Public output still requires successful reconciliation.
+        *context = ctx;
         schema.id = Some(id);
-        Ok(ctx)
+        schema.guid = Some(guid.to_string());
+        reg.protect_input(context, Some(id), Some(guid), false);
+        Self::reconcile(schema, &[&destination])
     }
 
     fn guid(schema: &Schema) -> Result<Option<uuid::Uuid>, CodecError> {

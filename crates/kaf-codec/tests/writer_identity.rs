@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryConfig, SchemaType};
-use kaf_codec::{EncodeSchema, Encoder, EncoderOptions, IdPlacement, SchemaSelector, Subject};
+use kaf_codec::{
+    Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
+    Subject,
+};
 use kaf_testkit::registry::{route, serve};
 use serde_json::{Value, json};
 
@@ -475,6 +478,180 @@ async fn qualified_file_subject_scopes_unqualified_references() {
 }
 
 #[tokio::test]
+async fn a_disagreeing_endpoint_still_protects_its_own_requested_identity() {
+    let h = "02020202-0202-0202-0202-020202020202";
+    for from_guid in [true, false] {
+        let public = json!({"subject":"a","version":1,"id":7,"schemaType":"JSON","schema":PII});
+        let claimed =
+            json!({"subject":"b","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":PII});
+        let id8 = json!({"guid":G,"schemaType":"JSON","schema":PII});
+        let mut local = json!({"guid":h,"schemaType":"JSON","schema":PII});
+        let mut global = claimed.clone();
+        if from_guid {
+            local["ruleSet"] = rules();
+        } else {
+            global["ruleSet"] = rules();
+        }
+        let mut numeric = route("GET", "/schemas/ids/7", 200, &local.to_string());
+        let mut guid = route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &global.to_string(),
+        );
+        let first = if from_guid { &mut numeric } else { &mut guid };
+        first.responses.push_front((
+            403,
+            r#"{"error_code":403,"message":"denied"}"#.to_owned(),
+            vec![],
+        ));
+        let m = serve(vec![
+            numeric,
+            guid,
+            route(
+                "GET",
+                "/subjects/a/versions/latest",
+                200,
+                &public.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/b/versions/latest",
+                200,
+                &claimed.to_string(),
+            ),
+            route("GET", "/schemas/ids/8", 200, &id8.to_string()),
+        ])
+        .await;
+        let enc = encoder(&reg(&m.url), IdPlacement::Prefix);
+        let (one, two, reason) = if from_guid {
+            (sel("a"), sel(&format!("guid:{G}")), "does not verify GUID")
+        } else {
+            (sel("id:8"), sel("b"), "mismatched schema GUIDs")
+        };
+        let cached = enc.resolve("t", &one, true, None).await.unwrap();
+        check(&enc, &cached, false);
+        let err = enc.resolve("t", &two, false, None).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        check(&enc, &cached, true);
+    }
+}
+
+#[tokio::test]
+async fn only_the_last_agreeing_reply_supplies_the_rule_before_metadata_fails() {
+    for from_guid in [true, false] {
+        let public = json!({"subject":"a","version":1,"id":7,"schemaType":"JSON","schema":PII});
+        let mut subject = public.clone();
+        subject["subject"] = json!("b");
+        subject["guid"] = json!(G);
+        subject["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
+        let mut local = json!({"guid":G,"schemaType":"JSON","schema":PII,"metadata":{}});
+        let mut global = subject.clone();
+        if from_guid {
+            local["ruleSet"] = rules();
+        } else {
+            global["ruleSet"] = rules();
+        }
+        let mut numeric = route("GET", "/schemas/ids/7", 200, &local.to_string());
+        numeric.responses.push_front((
+            403,
+            r#"{"error_code":403,"message":"denied"}"#.to_owned(),
+            vec![],
+        ));
+        let m = serve(vec![
+            numeric,
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &global.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/a/versions/latest",
+                200,
+                &public.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/b/versions/latest",
+                200,
+                &subject.to_string(),
+            ),
+        ])
+        .await;
+        let enc = encoder(&reg(&m.url), IdPlacement::Prefix);
+        let cached = enc.resolve("t", &sel("a"), true, None).await.unwrap();
+        assert_eq!(cached.info.guid, None);
+        check(&enc, &cached, false);
+        let two = if from_guid {
+            sel(&format!("guid:{G}"))
+        } else {
+            sel("b")
+        };
+        let err = enc.resolve("t", &two, false, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting protection metadata"),
+            "{err}"
+        );
+        check(&enc, &cached, true);
+    }
+}
+
+#[tokio::test]
+async fn decoder_discovery_protects_the_cached_encoder_only_in_its_context() {
+    let local = json!({"schemaType":"JSON","schema":PII,"ruleSet":rules()});
+    let mut routes = vec![];
+    for ctx in ["billing", "other"] {
+        let subject = format!(":.{ctx}:a");
+        let writer = json!({"subject":subject,"version":1,"id":7,"schemaType":"JSON","schema":PII});
+        routes.push(route(
+            "GET",
+            &format!("/subjects/{subject}/versions/latest"),
+            200,
+            &writer.to_string(),
+        ));
+        let mut numeric = route(
+            "GET",
+            &format!("/contexts/.{ctx}/schemas/ids/7"),
+            200,
+            &local.to_string(),
+        );
+        numeric.responses.push_front((
+            403,
+            r#"{"error_code":403,"message":"denied"}"#.to_owned(),
+            vec![],
+        ));
+        routes.push(numeric);
+    }
+    let m = serve(routes).await;
+    let mut config = RegistryConfig::new(&m.url);
+    config.context = ".billing".into();
+    let client = Arc::new(RegistryClient::new(config).unwrap());
+    let enc = encoder(&client, IdPlacement::Prefix);
+    let billing = enc
+        .resolve("t", &sel(":.billing:a"), true, None)
+        .await
+        .unwrap();
+    let other = enc
+        .resolve("t", &sel(":.other:a"), true, None)
+        .await
+        .unwrap();
+    check(&enc, &billing, false);
+    check(&enc, &other, false);
+    let dec = Decoder::new(Some(client), DecoderOptions::default()).unwrap();
+    let frame = [("__value_schema_id", Some(&[0_u8, 0, 0, 0, 7][..]))];
+    let decoded = dec
+        .decode("t", &frame, br#"{"ssn":"private-123"}"#, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.value, "<encrypted>");
+    check(&enc, &billing, true);
+    check(&enc, &other, false);
+}
+
+#[tokio::test]
 async fn normalized_files_keep_their_verified_identity() {
     for (ty,source,normalized,input) in [
         (SchemaType::Json,PII,serde_json::to_string_pretty(&serde_json::from_str::<Value>(PII).unwrap()).unwrap(),json!({})),
@@ -483,20 +660,25 @@ async fn normalized_files_keep_their_verified_identity() {
         (SchemaType::Protobuf,r#"syntax="proto3"; message X{string city=1;}"#,
             "syntax = \"proto3\";\nmessage X { string city = 1; }".into(),json!({"city":"Berlin"})),
     ] {
-        let numeric = json!({"schemaType":ty.registry_name(),"schema":normalized,"guid":G});
+        for guid in [Some(G), None] {
+        let mut numeric = json!({"schemaType":ty.registry_name(),"schema":normalized});
+        if let Some(g) = guid { numeric["guid"] = json!(g); }
         let version = json!({"schemaType":ty.registry_name(),"schema":normalized,"subject":"t-value","id":7,"version":1});
         let m = serve(vec![route("POST","/subjects/t-value/versions",200,r#"{"id":7}"#),
             route("POST","/subjects/t-value",200,&version.to_string()),
             route("GET","/schemas/ids/7",200,&numeric.to_string()),
             route("GET",&format!("/schemas/guids/{G}"),200,&numeric.to_string())]).await;
-        let enc = encoder(&reg(&m.url),IdPlacement::Header);
+        let enc = encoder(&reg(&m.url),if guid.is_some() { IdPlacement::Header } else { IdPlacement::Prefix });
         let registered = enc.resolve("t",&sel("id:7"),false,None).await.unwrap();
         let expected = enc.encode(&registered,&input).unwrap();
         for register in [false,true] {
             let file = NewSchema::new(ty,source);
             let result = enc.from_file("t",&file,None,register,false,None).await.unwrap();
-            assert_eq!(result.info.guid.as_deref(),Some(G));
+            assert_eq!(result.info.guid.as_deref(),guid);
+            assert_eq!(result.info.id,Some(7));
             assert_eq!(enc.encode(&result,&input).unwrap(),expected);
+            if guid.is_none(){ assert!(expected.bytes.starts_with(&[0,0,0,0,7])); }
+        }
         }
     }
 }

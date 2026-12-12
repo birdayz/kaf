@@ -58,32 +58,44 @@ To reproduce on a dedicated broker: `KAF_TEST_BROKERS=localhost:9092 cargo test 
 
 ### Schema Registry contracts
 
-The [Confluent contract](../crates/kaf-codec/tests/confluent_contract.rs) uses a
-[recording from Schema Registry 8.4.1](../crates/kaf-codec/tests/fixtures/confluent-8.4.1.json).
-Offline, kaf registers and looks up all three formats over loopback HTTP. The fake matches
-requests in order, including query strings, media types and JSON bodies. It returns the
-recorded errors, canonical schemas, references and ID, GUID and version responses.
-Separate fault-injection tests cover denials and inconsistent or incomplete metadata.
+Two contracts use recordings from stock Confluent Schema Registry 8.4.1:
 
-CI sends the same requests to the pinned Confluent container in a fresh context. It checks
-status, media type and full response bodies. Only the context name, timestamps, GUIDs that
-depend on the context and the order of the schema type list can vary. When upgrading the
-container, compare the recording with real responses before updating expectations.
+- [Codecs](../crates/kaf-codec/tests/confluent_contract.rs): [33 exchanges](../crates/kaf-codec/tests/fixtures/confluent-8.4.1.json)
+  for Avro, Protobuf and JSON Schema with references in a non-default context. The tests
+  compare canonical schemas, IDs, GUIDs, versions and framed records.
+- [Subject lifecycle](../crates/kaf-codec/tests/confluent_lifecycle.rs): [78 exchanges](../crates/kaf-codec/tests/fixtures/confluent-lifecycle-8.4.1.json)
+  for discovery, normalization, compatibility, modes, reference queries, metadata, soft
+  and permanent deletion, including errors 40401–40409, 40901 and 42201–42206. The stock
+  image accepts a CEL rule set but omits it on reads. This is not a test of rule execution.
+
+Offline, a loopback server checks each request in order, including query strings, media
+types and JSON bodies. Separate fault tests cover authorization, transient errors, retries,
+conflicting metadata and protected fields.
+
+CI sends the same requests to the pinned Confluent container in fresh contexts. It checks
+status, media type and full response bodies, accounting for context names, timestamps,
+context-dependent GUIDs and schema type list order. Global listings exclude unrelated test
+namespaces. The lifecycle test changes settings only on its own subjects. Run provider
+tests only against a disposable registry with default settings. When upgrading the image,
+compare the recordings with real responses before updating expectations.
 
 ```sh
-cargo test --locked -p kaf-codec --test confluent_contract
+cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle
 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
-  cargo test --locked -p kaf-codec --test confluent_contract -- --include-ignored --nocapture
+  cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle \
+    --test redpanda -- --include-ignored --nocapture
 ```
 
 The cross-client test checks `GET /schemas/types`, then uses Confluent's Python serializers and
 kaf to exchange Avro, Protobuf and JSON Schema keys and values in both directions. It compares
 the actual bytes and headers after JSONL replay for numeric prefixes, GUID prefixes and GUID
-headers. To run it against a disposable Confluent registry with GUID support:
+headers. The CLI suite also migrates referenced schemas between contexts, checks a changed
+dependency version and replays GUID headers from several contexts on one topic. To run both
+suites against a disposable Confluent registry with GUID support:
 
 ```sh
 KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
-  cargo test --locked -p kaf --test cross_client -- --ignored --exact confluent_registry_codec_matrix --nocapture
+  cargo test --locked -p kaf --test schema --test cross_client -- --include-ignored --nocapture
 ```
 
 ## Kubernetes tests

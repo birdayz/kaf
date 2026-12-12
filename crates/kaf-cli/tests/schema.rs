@@ -100,6 +100,178 @@ impl Env {
     }
 }
 
+/// Three contexts assign ID 2 to three different writers. Export each
+/// reference graph to a fourth context and exercise both sets of GUIDs on
+/// the same topic. No numeric ID or context hint is supplied to consume.
+#[test]
+#[ignore = "requires Confluent Schema Registry with contexts and GUIDs; run in CI"]
+fn confluent_context_migration_and_header_replay() {
+    let Some(e) = env() else { return };
+    let topic = e.topic("ctx");
+    let copy = e.topic("ctx-copy");
+    let target = format!(".{topic}-target");
+    let run = |args: &[&str]| -> Value {
+        let mut cmd = vec!["schema"];
+        cmd.extend_from_slice(args);
+        cmd.extend(["-o", "json"]);
+        serde_json::from_str(&e.ok(&cmd, b"")).unwrap()
+    };
+    let mut expected = Vec::new();
+    let input = br#"{"to":{"city":"Berlin"}}"#;
+    for (ext, fmt, name, dep, main, bytes) in [
+        (
+            "avsc",
+            "avro",
+            "shop.Address",
+            r#"{"type":"record","name":"Address","namespace":"shop","fields":[{"name":"city","type":"string"}]}"#,
+            r#"{"type":"record","name":"Payment","namespace":"shop","fields":[{"name":"to","type":"shop.Address"}]}"#,
+            &b"\x0cBerlin"[..],
+        ),
+        (
+            "proto",
+            "protobuf",
+            "address.proto",
+            r#"syntax="proto3"; package shop; message Address { string city=1; }"#,
+            r#"syntax="proto3"; package shop; import "address.proto"; message Payment { Address to=1; }"#,
+            &b"\x0a\x08\x0a\x06Berlin"[..],
+        ),
+        (
+            "json",
+            "json",
+            "address.json",
+            r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
+            r#"{"type":"object","properties":{"to":{"$ref":"address.json"}},"required":["to"]}"#,
+            &input[..],
+        ),
+    ] {
+        let src = format!(".{topic}-{ext}");
+        let writer = format!("writer-{ext}");
+        let address = format!("dep-{ext}");
+        for ctx in [&src, &target] {
+            e.cleanup.subject(format!(":{ctx}:{writer}"));
+            e.cleanup.subject(format!(":{ctx}:{address}"));
+        }
+        let dep_file = e.file(&format!("dep.{ext}"), dep);
+        let main_file = e.file(&format!("writer.{ext}"), main);
+        let registered = run(&["register", &address, "-f", &dep_file, "--context", &src]);
+        assert_eq!(registered["id"], 1);
+        let binding = format!("{name}={address}@1");
+        let original = run(&[
+            "register",
+            &writer,
+            "-f",
+            &main_file,
+            "--ref",
+            &binding,
+            "--context",
+            &src,
+        ]);
+        assert_eq!(original["id"], 2);
+        let id = run(&["get", "id:2", "--context", &src]);
+        assert_eq!(id["guid"], original["guid"]);
+        assert_eq!(id["schema_type"], fmt);
+        assert_eq!(
+            id["used_by"],
+            json!([{"subject":format!(":{src}:{writer}"),"version":1}])
+        );
+        let dir = e.dir.path().join(ext).display().to_string();
+        let backup = run(&["export", &dir, "--context", &src]);
+        assert_eq!(backup.as_array().unwrap().len(), 2);
+        assert_eq!(backup[1]["guid"], original["guid"]);
+        assert_eq!(
+            backup[1]["references"][0]["subject"],
+            format!(":{src}:{address}")
+        );
+        // Force a real reference-version rewrite rather than a 1 -> 1 copy.
+        let mapped = if ext == "avsc" {
+            let prior = e.file("prior.avsc",r#"{"type":"record","name":"Address","namespace":"shop","fields":[{"name":"city","type":"string"},{"name":"country","type":"string","default":""}]}"#);
+            run(&["register", &address, "-f", &prior, "--context", &target]);
+            2
+        } else {
+            1
+        };
+        let plan = run(&["import", &dir, "--context", &target, "--dry-run"]);
+        assert_eq!(plan.as_array().unwrap().len(), 2);
+        assert!(
+            plan.as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["status"] == "would-register")
+        );
+        for status in ["registered", "exists"] {
+            let rows = run(&["import", &dir, "--context", &target]);
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["version"], mapped);
+            assert_eq!(rows[0]["subject"], format!(":{target}:{address}"));
+            assert_eq!(rows[1]["subject"], format!(":{target}:{writer}"));
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["status"] == status)
+            );
+        }
+        if mapped == 2 {
+            let diff = run(&["diff", &format!("{address}@1"), "2", "--context", &target]);
+            assert_eq!(diff["identical"], false);
+            assert!(diff["unified"].as_str().unwrap().contains("country"));
+        }
+        let dest = run(&["describe", &writer, "--context", &target]);
+        assert_eq!(
+            dest["references"],
+            json!([{"name":name,"subject":format!(":{target}:{address}"),"version":mapped}])
+        );
+        assert_ne!(dest["guid"], original["guid"]);
+        for version in [original, dest] {
+            let subject = version["subject"].as_str().unwrap();
+            let guid = uuid::Uuid::parse_str(version["guid"].as_str().unwrap()).unwrap();
+            let mut header = [&[1][..], guid.as_bytes()].concat();
+            if ext == "proto" {
+                header.push(0);
+            }
+            expected.push((fmt, guid, bytes, header));
+            e.ok(
+                &[
+                    "produce",
+                    &topic,
+                    "--value-schema",
+                    subject,
+                    "--schema-id-in",
+                    "header",
+                    "--validate",
+                ],
+                input,
+            );
+        }
+    }
+    let data = e.ok(&["consume", &topic, "--validate", "-o", "jsonl"], b"");
+    e.ok(
+        &["produce", &copy, "--input", "jsonl", "--validate"],
+        data.as_bytes(),
+    );
+    for t in [&topic, &copy] {
+        let rows = e.jsonl(t);
+        let exact = e.ok(&["consume", t, "--exact", "-o", "jsonl"], b"");
+        assert_eq!(rows.len(), 6);
+        assert_eq!(exact.lines().count(), 6);
+        for ((decoded, line), (fmt, guid, bytes, header)) in
+            rows.iter().zip(exact.lines()).zip(&expected)
+        {
+            let raw = parse_record_object(line.as_bytes(), 1).unwrap().record;
+            assert_eq!(raw.value.as_deref(), Some(*bytes));
+            assert_eq!(raw.headers.len(), 1);
+            assert_eq!(raw.headers[0].key, "__value_schema_id");
+            assert_eq!(raw.headers[0].value.as_deref(), Some(header.as_slice()));
+            assert_eq!(decoded["value"], json!({"to":{"city":"Berlin"}}));
+            let info = &decoded["value_schema"];
+            assert_eq!(info["source"], "header");
+            assert_eq!(info["format"], *fmt);
+            assert_eq!(info["guid"], guid.to_string());
+            assert!(info["id"].is_null());
+        }
+    }
+}
+
 #[test]
 fn avro_with_references_round_trips_through_jsonl() {
     let Some(e) = env() else { return };

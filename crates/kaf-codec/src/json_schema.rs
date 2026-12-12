@@ -1,5 +1,7 @@
 //! JSON Schema: payloads are JSON; validation is optional (`--validate`).
 
+#[cfg(test)]
+mod limit_tests;
 mod limits;
 
 use std::collections::HashMap;
@@ -96,7 +98,7 @@ impl References {
         self.queue
             .lock()
             .map_err(|_| "reference budget unavailable")?
-            .document(doc, base, self.draft.detect(doc).unwrap_or(self.draft))
+            .document(doc, base, self.draft)
             .map_err(|e| e.to_string())
     }
 
@@ -432,6 +434,13 @@ mod tests {
             .map(|i| json!({"$ref":format!("{i}/leaf.json")}))
             .collect();
         let parent = json!({"allOf":refs});
+        let text = parent.to_string();
+        let docs = References::parse([("parent.json", text.as_str())]).unwrap();
+        let err = docs
+            .retrieve(&uri::from_str(&base).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expanded bytes"), "{err}");
         let mut nested = parent.clone();
         nested["$id"] = json!(base);
         for root in [json!({"$ref":base}), json!({"allOf":[nested]})] {
@@ -506,6 +515,11 @@ mod tests {
         let mut pointed = json!({"examples":[{"allOf":data}]});
         JsonSchemaCodec::parse(&pointed.to_string(), &[]).unwrap();
         pointed["$ref"] = json!("#/examples/0");
+        let err = References::parse([])
+            .unwrap()
+            .preflight(&pointed, &uri::from_str("").unwrap())
+            .unwrap_err();
+        assert!(err.contains("1024 references"), "{err}");
         let err = JsonSchemaCodec::parse(&pointed.to_string(), &[]).unwrap_err();
         assert!(err.contains("1024 references"), "{err}");
         let root = json!({"$ref":"https://example.test/doc.json#/examples/0"});

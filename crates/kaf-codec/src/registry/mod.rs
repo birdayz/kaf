@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 pub use types::*;
 
+use crate::contract::Contract;
 use crate::subject::{DEFAULT_CONTEXT, Subject, Version, normalize_context};
 
 /// Default timeout of a single request. Short, so a stalled registry is
@@ -612,6 +613,11 @@ impl RegistryClient {
         let id_s = id.to_string();
         let path = context_path(&ctx, &["schemas", "ids", &id_s]);
         let schema: Schema = self.get(&path, &[]).await?;
+        // Record protection on the requested identity, before checking any
+        // claimed alias. Even a contradictory reply can protect a cached row.
+        if Contract::enabled(schema.rule_set.as_ref()) {
+            self.protect_input(&ctx, Some(id), None, true);
+        }
         let schema = Arc::new(schema);
         lock(&self.by_id).insert((ctx, id), schema.clone());
         Ok(schema)
@@ -660,6 +666,9 @@ impl RegistryClient {
             }
             Err(e) => return Err(e),
         };
+        if Contract::enabled(schema.rule_set.as_ref()) {
+            self.protect_input(&self.context, None, Some(guid), true);
+        }
         let mut schema = schema;
         if schema.guid.is_none() {
             schema.guid = Some(g);

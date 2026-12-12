@@ -138,12 +138,14 @@ jobs:
             exit 1
           fi
           grep -Fxq 'test confluent_client_contract ... ok' integration.log
+          grep -Fxq 'test confluent_lifecycle_client_contract ... ok' integration.log
           grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' integration.log
           grep -Fxq 'test compacted_topics_are_revalidated_each_session ... ok' integration.log
       - name: Confluent Schema Registry (Avro, JSON Schema and Protobuf, including GUID headers)
         shell: bash
         env:
           KAF_TEST_SCHEMA_REGISTRY: http://127.0.0.1:28081
+          KAF_TEST_REGISTRY_URL: http://127.0.0.1:28081
         run: |
           # The disposable broker advertises localhost:9092. Use the runner's
           # network and bind only to loopback. Redpanda has no GUID endpoint.
@@ -156,14 +158,17 @@ jobs:
           trap 'docker rm -fv "$container"' EXIT
           curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
             "$KAF_TEST_SCHEMA_REGISTRY/schemas/types" || { docker logs --tail 100 "$container"; exit 1; }
-          cargo test --locked -p kaf-codec --test confluent_contract -- --ignored --exact confluent_provider_contract \
-            --nocapture --color never 2>&1 | tee provider.log
+          # Run the portable registry tests here as well as on Redpanda.
+          cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle --test redpanda \
+            -- --include-ignored --show-output --color never 2>&1 | tee provider.log
           grep -Fxq 'test confluent_provider_contract ... ok' provider.log
-          if grep -F '; skipping' provider.log; then exit 1; fi
-          cargo test --locked -p kaf --test cross_client -- --ignored --exact confluent_registry_codec_matrix \
-            --nocapture --color never 2>&1 | tee confluent.log
+          grep -Fxq 'test confluent_lifecycle_provider_contract ... ok' provider.log
+          grep -Fxq 'test contexts_scope_ids_and_subjects ... ok' provider.log
+          cargo test --locked -p kaf --test schema --test cross_client \
+            -- --include-ignored --show-output --color never 2>&1 | tee confluent.log
           grep -Fxq 'test confluent_registry_codec_matrix ... ok' confluent.log
-          if grep -F '; skipping' confluent.log; then exit 1; fi
+          grep -Fxq 'test confluent_context_migration_and_header_replay ... ok' confluent.log
+          if grep -F '; skipping' provider.log confluent.log; then exit 1; fi
       - name: Verify the README and user guide examples
         run: |
           python3 scripts/test_check_readme.py

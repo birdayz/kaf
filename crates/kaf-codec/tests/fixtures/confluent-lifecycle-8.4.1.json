@@ -1,0 +1,947 @@
+[
+  {
+    "method": "GET",
+    "path": "/config",
+    "status": 200,
+    "response": {
+      "compatibilityLevel": "BACKWARD"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode",
+    "status": 200,
+    "response": {
+      "mode": "READWRITE"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/subjects?deleted=true",
+    "status": 200,
+    "response": []
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions?normalize=true",
+    "request": {
+      "schema": "{ \"name\": \"billing.Address\", \"type\": \"record\", \"fields\": [{\"type\":\"string\",\"name\":\"city\"}] }",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "ruleSet": {
+        "domainRules": [
+          {
+            "name": "notEmpty",
+            "kind": "CONDITION",
+            "mode": "WRITE",
+            "type": "CEL",
+            "expr": "message.city.size() > 0"
+          }
+        ]
+      }
+    },
+    "status": 200,
+    "response": {
+      "id": 1,
+      "version": 1,
+      "guid": "6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value?normalize=true",
+    "request": {
+      "schema": "{ \"name\": \"billing.Address\", \"type\": \"record\", \"fields\": [{\"type\":\"string\",\"name\":\"city\"}] }",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "ruleSet": {
+        "domainRules": [
+          {
+            "name": "notEmpty",
+            "kind": "CONDITION",
+            "mode": "WRITE",
+            "type": "CEL",
+            "expr": "message.city.size() > 0"
+          }
+        ]
+      }
+    },
+    "status": 404,
+    "response": {
+      "error_code": 40403,
+      "message": "Schema not found"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value?normalize=true",
+    "request": {
+      "schema": "{ \"name\": \"billing.Address\", \"type\": \"record\", \"fields\": [{\"type\":\"string\",\"name\":\"city\"}] }",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      }
+    },
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+      "version": 1,
+      "id": 1,
+      "guid": "6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value?normalize=true",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"int\"}]}"
+    },
+    "status": 404,
+    "response": {
+      "error_code": 40403,
+      "message": "Schema not found"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+      "version": 1,
+      "id": 1,
+      "guid": "6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
+      "ts": 1797104255136,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/7",
+    "status": 404,
+    "response": {
+      "error_code": 40402,
+      "message": "Version 7 not found."
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/schemas/ids/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+      "version": 1,
+      "guid": "6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+      "schemaType": "AVRO",
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "ts": 1797104255136,
+      "deleted": false
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions",
+    "request": {
+      "schema": "not-an-avro-schema"
+    },
+    "status": 422,
+    "response": {
+      "error_code": 42201,
+      "message": "Invalid schema of type AVRO, details: Invalid schema {subject=:.schema-it-lifecycle-1797104255105209052:address-value,version=null,id=null,guid=a97a5cba-82f5-dfc4-e6a0-80273ee501f3,schemaType=AVRO,references=[],metadata=null,ruleSet=null,schema=not-an-avro-schema,schemaTags=null,ts=null,createTs=null,deleted=null} with refs [] of type AVRO, details: com.fasterxml.jackson.core.JsonParseException: Unrecognized token 'not': was expecting (JSON String, Number, Array, Object or token 'null', 'true' or 'false')\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: 1]"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/0",
+    "status": 422,
+    "response": {
+      "error_code": 42202,
+      "message": "The specified version '0' is not a valid version id. Allowed values are between [1, 2^31-1] and the string \"latest\""
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts",
+    "status": 200,
+    "response": [
+      ".",
+      ".schema-it-lifecycle-1797104255105209052"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects",
+    "status": 200,
+    "response": [
+      ":.schema-it-lifecycle-1797104255105209052:address-value"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 404,
+    "response": {
+      "error_code": 40408,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' does not have subject-level compatibility configured"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value?defaultToGlobal=true",
+    "status": 200,
+    "response": {
+      "compatibilityLevel": "BACKWARD"
+    }
+  },
+  {
+    "method": "PUT",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "request": {
+      "compatibility": "INVALID"
+    },
+    "status": 422,
+    "response": {
+      "error_code": 42203,
+      "message": "Invalid compatibility level. Valid values are none, backward, forward, full, backward_transitive, forward_transitive, and full_transitive"
+    }
+  },
+  {
+    "method": "PUT",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "request": {
+      "compatibility": "FULL_TRANSITIVE"
+    },
+    "status": 200,
+    "response": {
+      "compatibility": "FULL_TRANSITIVE"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 200,
+    "response": {
+      "compatibilityLevel": "FULL_TRANSITIVE"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value?defaultToGlobal=true",
+    "status": 200,
+    "response": {
+      "compatibilityLevel": "FULL_TRANSITIVE"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/compatibility/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/latest?verbose=true&normalize=true",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"country\",\"type\":\"string\",\"default\":\"\"}]}"
+    },
+    "status": 200,
+    "response": {
+      "is_compatible": true,
+      "messages": []
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/compatibility/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1?verbose=true",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"int\"}]}"
+    },
+    "status": 200,
+    "response": {
+      "is_compatible": false,
+      "messages": [
+        "{errorType:\"TYPE_MISMATCH\", description:\"The type (path '/fields/0/type') of a field in the old schema does not match with the new schema\", additionalInfo:\"reader type: STRING not compatible with writer type: INT\"}",
+        "{errorType:\"TYPE_MISMATCH\", description:\"The type (path '/fields/0/type') of a field in the new schema does not match with the old schema\", additionalInfo:\"reader type: INT not compatible with writer type: STRING\"}",
+        "{oldSchemaVersion: 1}",
+        "{oldSchema: '{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}'}",
+        "{validateFields: 'false', compatibility: 'FULL_TRANSITIVE'}"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"int\"}]}"
+    },
+    "status": 409,
+    "response": {
+      "error_code": 40901,
+      "message": "Schema being registered is incompatible with an earlier schema for subject \":.schema-it-lifecycle-1797104255105209052:address-value\", details: [{errorType:\"TYPE_MISMATCH\", description:\"The type (path '/fields/0/type') of a field in the old schema does not match with the new schema\", additionalInfo:\"reader type: STRING not compatible with writer type: INT\"}, {errorType:\"TYPE_MISMATCH\", description:\"The type (path '/fields/0/type') of a field in the new schema does not match with the old schema\", additionalInfo:\"reader type: INT not compatible with writer type: STRING\"}, {oldSchemaVersion: 1}, {oldSchema: '{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}'}, {validateFields: 'false', compatibility: 'FULL_TRANSITIVE'}]"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 404,
+    "response": {
+      "error_code": 40409,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' does not have subject-level mode configured"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value?defaultToGlobal=true",
+    "status": 200,
+    "response": {
+      "mode": "READWRITE"
+    }
+  },
+  {
+    "method": "PUT",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "request": {
+      "mode": "INVALID"
+    },
+    "status": 422,
+    "response": {
+      "error_code": 42204,
+      "message": "Invalid mode. Valid values are READWRITE, READONLY, IMPORT and FORWARD."
+    }
+  },
+  {
+    "method": "PUT",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "request": {
+      "mode": "READONLY"
+    },
+    "status": 200,
+    "response": {
+      "mode": "READONLY"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 200,
+    "response": {
+      "mode": "READONLY"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value?defaultToGlobal=true",
+    "status": 200,
+    "response": {
+      "mode": "READONLY"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"country\",\"type\":\"string\",\"default\":\"\"}]}"
+    },
+    "status": 422,
+    "response": {
+      "error_code": 42205,
+      "message": "Subject :.schema-it-lifecycle-1797104255105209052:address-value in context :.schema-it-lifecycle-1797104255105209052: is in read-only mode"
+    }
+  },
+  {
+    "method": "PUT",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value?force=true",
+    "request": {
+      "mode": "READWRITE"
+    },
+    "status": 200,
+    "response": {
+      "mode": "READWRITE"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 200,
+    "response": {
+      "mode": "READWRITE"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 200,
+    "response": {
+      "mode": "READWRITE"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 404,
+    "response": {
+      "error_code": 40409,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' does not have subject-level mode configured"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value?defaultToGlobal=true",
+    "status": 200,
+    "response": {
+      "mode": "READWRITE"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 200,
+    "response": {
+      "compatibilityLevel": "FULL_TRANSITIVE"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 404,
+    "response": {
+      "error_code": 40408,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' does not have subject-level compatibility configured"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value?defaultToGlobal=true",
+    "status": 200,
+    "response": {
+      "compatibilityLevel": "BACKWARD"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"country\",\"type\":\"string\",\"default\":\"\"}]}"
+    },
+    "status": 200,
+    "response": {
+      "id": 2,
+      "version": 2,
+      "guid": "e4250c7b-84df-ecc9-42bf-a52d57855400",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"country\",\"type\":\"string\",\"default\":\"\"}]}"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/latest",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+      "version": 2,
+      "id": 2,
+      "guid": "e4250c7b-84df-ecc9-42bf-a52d57855400",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"country\",\"type\":\"string\",\"default\":\"\"}]}",
+      "ts": 1797104255398,
+      "deleted": false
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value/versions?normalize=true",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Invoice\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"to\",\"type\":\"billing.Address\"}]}",
+      "references": [
+        {
+          "name": "billing.Address",
+          "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 3,
+      "version": 1,
+      "guid": "463e0003-b10e-f117-ab3e-9af52d4e8da3",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "billing.Address",
+          "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Invoice\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value/versions/latest",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:invoice-value",
+      "version": 1,
+      "id": 3,
+      "guid": "463e0003-b10e-f117-ab3e-9af52d4e8da3",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "billing.Address",
+          "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Invoice\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}",
+      "ts": 1797104255418,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/subjects",
+    "status": 200,
+    "response": [
+      ":.schema-it-lifecycle-1797104255105209052:address-value",
+      ":.schema-it-lifecycle-1797104255105209052:invoice-value"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/schemas/ids/1/versions",
+    "status": 200,
+    "response": [
+      {
+        "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+        "version": 1
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/schemas/ids/3/versions",
+    "status": 200,
+    "response": [
+      {
+        "subject": ":.schema-it-lifecycle-1797104255105209052:invoice-value",
+        "version": 1
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/schemas/ids/99/versions",
+    "status": 404,
+    "response": {
+      "error_code": 40403,
+      "message": "Schema not found"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1/referencedby",
+    "status": 200,
+    "response": [
+      3
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/latest/referencedby",
+    "status": 200,
+    "response": []
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 422,
+    "response": {
+      "error_code": 42206,
+      "message": "One or more references exist to the schema {magic=1,keytype=SCHEMA,subject=:.schema-it-lifecycle-1797104255105209052:address-value,version=1}."
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 422,
+    "response": {
+      "error_code": 42206,
+      "message": "One or more references exist to the schema {magic=1,keytype=SCHEMA,subject=:.schema-it-lifecycle-1797104255105209052:address-value,version=1}."
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value?permanent=true",
+    "status": 404,
+    "response": {
+      "error_code": 40405,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:invoice-value' was not deleted first before being permanently deleted"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:invoice-value",
+      "version": 1,
+      "id": 3,
+      "guid": "463e0003-b10e-f117-ab3e-9af52d4e8da3",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "billing.Address",
+          "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Invoice\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}",
+      "ts": 1797104255418,
+      "deleted": false
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value",
+    "status": 200,
+    "response": [
+      1
+    ]
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value",
+    "status": 404,
+    "response": {
+      "error_code": 40404,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:invoice-value' was soft deleted.Set permanent=true to delete permanently"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value/versions/1",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:invoice-value' not found."
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value/versions/1?deleted=true",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:invoice-value",
+      "version": 1,
+      "id": 3,
+      "guid": "463e0003-b10e-f117-ab3e-9af52d4e8da3",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "billing.Address",
+          "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Invoice\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}",
+      "ts": 1797104255418,
+      "deleted": true
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/subjects",
+    "status": 200,
+    "response": [
+      ":.schema-it-lifecycle-1797104255105209052:address-value"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/subjects?deleted=true",
+    "status": 200,
+    "response": [
+      ":.schema-it-lifecycle-1797104255105209052:address-value",
+      ":.schema-it-lifecycle-1797104255105209052:invoice-value"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects?deleted=true",
+    "status": 200,
+    "response": [
+      ":.schema-it-lifecycle-1797104255105209052:address-value",
+      ":.schema-it-lifecycle-1797104255105209052:invoice-value"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1/referencedby",
+    "status": 200,
+    "response": []
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value?permanent=true",
+    "status": 200,
+    "response": [
+      1
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:invoice-value/versions/1?deleted=true",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:invoice-value' not found."
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions",
+    "status": 200,
+    "response": [
+      1,
+      2
+    ]
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1?permanent=true",
+    "status": 404,
+    "response": {
+      "error_code": 40407,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' Version 1 was not deleted first before being permanently deleted"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+      "version": 1,
+      "id": 1,
+      "guid": "6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
+      "ts": 1797104255136,
+      "deleted": false
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 200,
+    "response": 1
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions",
+    "status": 200,
+    "response": [
+      2
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions?deleted=true",
+    "status": 200,
+    "response": [
+      1,
+      2
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 404,
+    "response": {
+      "error_code": 40402,
+      "message": "Version 1 not found."
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1?deleted=true",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-it-lifecycle-1797104255105209052:address-value",
+      "version": 1,
+      "id": 1,
+      "guid": "6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+      "schemaType": "AVRO",
+      "metadata": {
+        "tags": {
+          "billing.Address.city": [
+            "LOCATION"
+          ]
+        },
+        "properties": {
+          "owner": "billing"
+        }
+      },
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"billing\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
+      "ts": 1797104255595,
+      "deleted": true,
+      "createTs": 1797104255136
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 404,
+    "response": {
+      "error_code": 40402,
+      "message": "Version 1 not found."
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1",
+    "status": 404,
+    "response": {
+      "error_code": 40406,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' Version 1 was soft deleted.Set permanent=true to delete permanently"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1?permanent=true",
+    "status": 200,
+    "response": 1
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions/1?deleted=true",
+    "status": 404,
+    "response": {
+      "error_code": 40402,
+      "message": "Version 1 not found."
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value/versions?deleted=true",
+    "status": 200,
+    "response": [
+      2
+    ]
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 200,
+    "response": [
+      2
+    ]
+  },
+  {
+    "method": "DELETE",
+    "path": "/subjects/:.schema-it-lifecycle-1797104255105209052:address-value?permanent=true",
+    "status": 200,
+    "response": [
+      2
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-it-lifecycle-1797104255105209052/subjects?deleted=true",
+    "status": 200,
+    "response": []
+  }
+]

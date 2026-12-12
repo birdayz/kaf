@@ -320,6 +320,163 @@ fn versions_deleted_fails_when_the_active_lookup_fails() {
     assert_eq!(rows[0]["deleted"], true);
 }
 
+/// A relative reference belongs to its source context, even when the import
+/// remaps the whole chain to a different context.
+fn import_fixture(root: &Path, subject: &str, dependency: Option<(&str, i32)>) {
+    use serde_json::json;
+    let mut entry = json!({
+        "subject":format!(":.src:{subject}"), "version":1, "id":1,
+        "schema_type":"json", "schema":r#"{"type":"string"}"#
+    });
+    if let Some((name, version)) = dependency {
+        entry["references"] = json!([{"name":"dep.json", "subject":name, "version":version}]);
+        entry["schema"] = json!(r#"{"$ref":"dep.json"}"#);
+    }
+    let sub = root.join(subject);
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("v1.json"), entry.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_plans_transitive_dependencies_but_checks_external_references() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    let root = dir.path().join("export");
+    import_fixture(&root, "top", Some(("middle", 1)));
+    import_fixture(&root, "middle", Some(("leaf", 1)));
+    // leaf@2 is not part of this backup. Its lookup must still reach the server.
+    import_fixture(&root, "leaf", Some((":.:leaf", 2)));
+    let registry = serve(vec![route(
+        "POST",
+        "/subjects/:.src:leaf",
+        404,
+        r#"{"error_code":40401,"message":"Subject not found"}"#,
+    )])
+    .await;
+    let out = run(
+        dir.path(),
+        &registry.url,
+        &[
+            "schema",
+            "import",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, name) in rows.iter().zip(["leaf", "middle", "top"]) {
+        assert_eq!(row["subject"], format!(":.src:{name}"));
+        assert_eq!(row["status"], "would-register");
+        assert!(row["version"].is_null());
+    }
+    let requests = registry.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+    let schema: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(schema["references"][0]["subject"], ":.:leaf");
+    assert_eq!(schema["references"][0]["version"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_never_guesses_a_dependency_version_after_id_only_registration() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    let root = dir.path().join("export");
+    import_fixture(&root, "child", Some(("parent", 1)));
+    import_fixture(&root, "parent", None);
+    let version = |subject: &str, id: i32, version: i32| {
+        serde_json::json!({
+        "subject":subject, "id":id, "version":version, "schemaType":"JSON", "schema":r#"{"type":"string"}"#
+    }).to_string()
+    };
+    for (code, response, confirmed) in [
+        (
+            403,
+            r#"{"error_code":40301,"message":"Access denied"}"#.to_owned(),
+            false,
+        ),
+        (200, version(":.dst:parent", 41, 7), false),
+        (200, version(":.src:parent", 42, 7), false),
+        (200, version(":.dst:parent", 42, 0), false),
+        (200, version(":.dst:parent", 42, 7), true),
+    ] {
+        let mut lookup = route(
+            "POST",
+            "/subjects/:.dst:parent",
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#,
+        );
+        lookup.responses.push_back((code, response, vec![]));
+        let registry = serve(vec![
+            lookup,
+            route(
+                "POST",
+                "/subjects/:.dst:parent/versions",
+                200,
+                r#"{"id":42}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/:.dst:child",
+                404,
+                r#"{"error_code":40401,"message":"Subject not found"}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/:.dst:child/versions",
+                200,
+                r#"{"id":43,"version":1}"#,
+            ),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &registry.url,
+            &[
+                "schema",
+                "import",
+                root.to_str().unwrap(),
+                "--context",
+                "dst",
+            ],
+        );
+        let requests = registry.recorded.requests.lock().unwrap();
+        if confirmed {
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert_eq!(requests.len(), 5);
+            for request in &requests[3..] {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let schema: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(schema["references"][0]["subject"], ":.dst:parent");
+                assert_eq!(schema["references"][0]["version"], 7);
+            }
+            continue;
+        }
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("destination version of :.src:parent@1 is unknown"),
+            "{}",
+            stderr(&out)
+        );
+        let paths: Vec<_> = requests
+            .iter()
+            .map(|req| req.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/subjects/:.dst:parent",
+                "/subjects/:.dst:parent/versions",
+                "/subjects/:.dst:parent"
+            ]
+        );
+    }
+}
+
 /// An export is a backup: a failed lookup aborts it before anything is
 /// written, instead of recording live versions as deleted.
 #[test]

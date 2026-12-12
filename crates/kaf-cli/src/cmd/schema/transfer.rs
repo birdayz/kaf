@@ -198,7 +198,17 @@ fn import_order(items: Vec<Exported>) -> anyhow::Result<Vec<Exported>> {
     let mut pending: BTreeMap<(String, i32), Exported> = items
         .into_iter()
         .filter(|e| !e.deleted)
-        .map(|e| ((e.subject.clone(), e.version), e))
+        .map(|mut e| {
+            // Resolve relative subjects in the source context before ordering
+            // or moving them. A default-context subject may have the same name.
+            let owner = Subject::parse(&e.subject, None);
+            for reference in &mut e.references {
+                reference.subject =
+                    Subject::parse(&reference.subject, Some(&owner.context)).qualified();
+            }
+            e.subject = owner.qualified();
+            ((e.subject.clone(), e.version), e)
+        })
         .collect();
     let mut done: Vec<Exported> = Vec::new();
     while !pending.is_empty() {
@@ -257,26 +267,43 @@ pub(super) async fn import(sr: &Sr<'_>, dir: &Path, dry_run: bool) -> anyhow::Re
             None => parsed,
         }
     };
-    let mut versions: HashMap<(String, i32), i32> = HashMap::new();
+    // A missing entry is an external reference. An entry without a version
+    // is an imported dependency whose destination number is still unknown.
+    let mut versions: HashMap<(String, i32), Option<i32>> = HashMap::new();
     let mut results = Vec::new();
     for e in &ordered {
         let subject = target(&e.subject);
-        let references = e
-            .references
-            .iter()
-            .map(|r| {
-                let t = target(&r.subject);
-                let version = versions
-                    .get(&(r.subject.clone(), r.version))
-                    .copied()
-                    .unwrap_or(r.version);
-                Reference {
-                    name: r.name.clone(),
-                    subject: t.qualified(),
-                    version,
+        let mut references = Vec::new();
+        let mut planned_dependency = false;
+        for r in &e.references {
+            let version = match versions.get(&(r.subject.clone(), r.version)) {
+                None => r.version,
+                Some(Some(v)) => *v,
+                Some(None) if dry_run => {
+                    // Confluent validates references even on lookup. The source
+                    // version might not exist or might name a different writer.
+                    planned_dependency = true;
+                    break;
                 }
-            })
-            .collect();
+                Some(None) => bail!(
+                    "cannot import {}@{}: destination version of {}@{} is unknown; check the registered dependency and retry",
+                    e.subject,
+                    e.version,
+                    r.subject,
+                    r.version
+                ),
+            };
+            let dependency = target(&r.subject);
+            references.push(Reference {
+                name: r.name.clone(),
+                subject: if !subject.is_default_context() && dependency.is_default_context() {
+                    format!(":.:{}", dependency.name)
+                } else {
+                    dependency.qualified()
+                },
+                version,
+            });
+        }
         let schema = NewSchema {
             schema_type: e.schema_type,
             schema: e.schema.clone(),
@@ -284,10 +311,17 @@ pub(super) async fn import(sr: &Sr<'_>, dir: &Path, dry_run: bool) -> anyhow::Re
             metadata: e.metadata.clone(),
             rule_set: e.rule_set.clone(),
         };
-        let existing = match reg.lookup(&subject, &schema, false).await {
-            Ok(v) => Some(v),
-            Err(err) if err.is_not_found() => None,
-            Err(err) => return Err(anyhow!("{}@{}: {err}", e.subject, e.version)),
+        let existing = if planned_dependency {
+            None
+        } else {
+            match reg.lookup(&subject, &schema, false).await {
+                Ok(v) if v.subject == subject.qualified() && v.version > 0 => Some(v),
+                Ok(_) => bail!(
+                    "invalid lookup result for {subject}; check the registry subject and version"
+                ),
+                Err(err) if err.is_not_found() => None,
+                Err(err) => return Err(anyhow!("{}@{}: {err}", e.subject, e.version)),
+            }
         };
         let (status, version, id) = match (existing, dry_run) {
             (Some(v), _) => ("exists", Some(v.version), Some(v.id)),
@@ -298,19 +332,20 @@ pub(super) async fn import(sr: &Sr<'_>, dir: &Path, dry_run: bool) -> anyhow::Re
                     .await
                     .map_err(|err| anyhow!("{}@{}: {err}", e.subject, e.version))?;
                 let v = match r.version {
-                    Some(v) => Some(v),
-                    None => reg
+                    Some(v) if v > 0 => Some(v),
+                    _ => reg
                         .lookup(&subject, &schema, false)
                         .await
                         .ok()
+                        .filter(|v| {
+                            v.id == r.id && v.subject == subject.qualified() && v.version > 0
+                        })
                         .map(|v| v.version),
                 };
                 ("registered", v, Some(r.id))
             }
         };
-        if let Some(v) = version {
-            versions.insert((e.subject.clone(), e.version), v);
-        }
+        versions.insert((e.subject.clone(), e.version), version);
         results.push(Imported {
             subject: subject.qualified(),
             source_version: e.version,

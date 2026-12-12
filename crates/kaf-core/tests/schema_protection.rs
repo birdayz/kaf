@@ -1207,7 +1207,16 @@ async fn json_null_and_canonical_protobuf_wrappers_require_payload_masks() {
         message Envelope { google.protobuf.StringValue ssn = 1; }"#;
     let inline = r#"syntax="proto3"; package google.protobuf; import "confluent/meta.proto";
         message StringValue { string value = 1 [(confluent.field_meta).tags = "PII"]; }"#;
+    let nested = format!("{inline} message Envelope {{ StringValue ssn = 1; string name = 2; }}");
     for (mode, ty, doc, path, input, header) in [
+        (
+            DecodeAs::Protobuf,
+            "PROTOBUF",
+            nested.as_str(),
+            "",
+            &b"\x0a\x08\x0a\x06secret\x12\x03Ada"[..],
+            &[0, 0, 0, 0, 7, 2, 2][..],
+        ),
         (
             DecodeAs::Protobuf,
             "PROTOBUF",
@@ -1321,6 +1330,55 @@ async fn a_denied_primary_lookup_cannot_downgrade_a_later_verified_alias() {
             assert_eq!(info.id, None);
             assert_eq!(info.subject, None);
         }
+    }
+}
+
+#[tokio::test]
+async fn confirmed_alias_masks_a_previous_failure_even_when_metadata_disagrees() {
+    let mut global = tagged("JSON", PII);
+    global["id"] = json!(7);
+    global["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
+    let mut numeric = route(
+        "GET",
+        "/schemas/ids/7",
+        403,
+        r#"{"error_code":403,"message":"denied"}"#,
+    );
+    let local = json!({"schemaType":"JSON","schema":PII,"guid":G,"metadata":{}});
+    numeric
+        .responses
+        .push_back((200, local.to_string(), vec![]));
+    let m = serve(vec![
+        numeric,
+        route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &global.to_string(),
+        ),
+    ])
+    .await;
+    let dec = decoder(&m.url, DecodeAs::Auto);
+    for (i, header) in [ID, GUID_HEADER, ID, GUID_HEADER].into_iter().enumerate() {
+        let result = dec
+            .0
+            .decode(
+                "t",
+                &[(HEADER, Some(header))],
+                br#"{"ssn":"clearly-private-123"}"#,
+                false,
+            )
+            .await
+            .unwrap();
+        if i == 0 {
+            assert!(result.is_none());
+            continue;
+        }
+        let record = result.unwrap();
+        assert_eq!(record.value, "<encrypted>");
+        let info = record.schema.unwrap();
+        assert_eq!(info.encrypted, ["$"]);
+        assert_eq!(info.id, (header == ID).then_some(7));
     }
 }
 

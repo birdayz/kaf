@@ -287,7 +287,9 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   paths and allows for escaping. The latter counts each reference target
   (including repeated and local references) and each node's base URI and
   escaped JSON pointer. These costs can multiply even for a small schema.
-  The compilation walk stops at 128 nested schema objects. Instance data in
+  The compilation walk stops at 128 nested schema objects. It also accounts
+  for the extra validators built by `unevaluatedItems` and `unevaluatedProperties`
+  and rejects recursive filters that it cannot bound. Instance data in
   examples, defaults, constants and enumerations is not a schema unless a
   reference selects it.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
@@ -350,6 +352,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   version, id, guid, type, schema, references, metadata, rule set). **`import`**
   registers versions references-first and rewrites reference versions to the
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
+  Relative reference subjects resolve in the source context before remapping.
+  On `--dry-run`, a dependent of a planned registration is also shown as
+  `would-register`. Looking it up with the source version would either fail
+  or check the wrong schema. A real import stops if it cannot determine a
+  destination version needed by a dependent.
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
   (incl. `message_type` for Protobuf). For registry-resolved keys and values,
   `produce --input jsonl` uses the same ID and placement. Explicit schema

@@ -198,9 +198,8 @@ impl Aliases {
                 g
             }
             SchemaId::Guid(g) => {
-                if let Some(n) = schema.id
-                    && verified
-                {
+                // verify_guid clears any ID that did not match locally.
+                if let Some(n) = schema.id {
                     self.numeric.entry(n).or_insert_with(|| (g, context.into()));
                 }
                 g
@@ -655,22 +654,16 @@ impl Decoder {
             }
             SchemaId::Guid(g) => {
                 let mut schema = reg.schema_by_guid(g).await?;
-                match Compiled::verify_guid(
-                    reg,
-                    g,
-                    Arc::make_mut(&mut schema),
-                    false,
-                    reg.context(),
-                )
-                .await
-                {
-                    Ok(ctx) => (ctx, schema, Ok(())),
-                    Err(e) => (reg.context().to_string(), schema, Err(e)),
-                }
+                let mut ctx = reg.context().to_owned();
+                let verified =
+                    Compiled::verify_guid(reg, g, Arc::make_mut(&mut schema), false, &mut ctx)
+                        .await;
+                (ctx, schema, verified)
             }
         };
         lock(&self.aliases).observe(id, &schema, &context, verified.is_ok());
         let protected = Contract::enabled(schema.rule_set.as_ref());
+        let public_id = schema.id.filter(|_| verified.is_ok());
         let failure = if verified.is_err() {
             VERIFY_FAILURE
         } else {
@@ -706,7 +699,7 @@ impl Decoder {
         };
         let (num, guid) = match id {
             SchemaId::Id(i) => (Some(i), schema.guid.clone()),
-            SchemaId::Guid(g) => (schema.id, Some(g.to_string())),
+            SchemaId::Guid(g) => (public_id, Some(g.to_string())),
         };
         if let Some(c) = &contract {
             let scope = if c.payload {

@@ -514,9 +514,12 @@ fn json_mask(ctx: &mut Ctx, schema: &str, references: &[(&str, &str)]) -> Result
     let root = serde_json::from_str(schema).map_err(|_| ())?;
     let docs = References::parse(references.iter().copied()).map_err(|_| ())?;
     // A pointer can skip the node that introduces a different base URI.
+    let default = referencing::Draft::default()
+        .detect(&root)
+        .map_err(|_| ())?;
     if std::iter::once(&root)
         .chain(docs.documents())
-        .any(has_resource_id)
+        .any(|node| has_resource_id(node, default))
     {
         return Err(());
     }
@@ -543,14 +546,20 @@ fn json_mask(ctx: &mut Ctx, schema: &str, references: &[(&str, &str)]) -> Result
     Ok(Some(Mask::All(masks)))
 }
 
-fn has_resource_id(node: &Json) -> bool {
-    match node {
-        Json::Array(a) => a.iter().any(has_resource_id),
-        Json::Object(o) => o.iter().any(|(k, v)| {
-            (matches!(k.as_str(), "$id" | "id") && v.is_string()) || has_resource_id(v)
-        }),
-        _ => false,
-    }
+fn declares_resource(node: &Json) -> bool {
+    ["$id", "id"]
+        .iter()
+        .any(|key| node.get(key).is_some_and(Json::is_string))
+}
+
+fn has_resource_id(node: &Json, default: referencing::Draft) -> bool {
+    let Ok(draft) = default.detect(node) else {
+        return true;
+    };
+    declares_resource(node)
+        || draft
+            .subresources_of(node)
+            .any(|s| has_resource_id(s, draft))
 }
 
 #[derive(Clone, Copy)]
@@ -573,7 +582,8 @@ fn json_mask_node(
     let Some(o) = s.as_object() else {
         return Ok(None);
     };
-    if instance == "$" && ctx.metadata("$") {
+    // A JSON pointer may enter an otherwise non-schema location.
+    if declares_resource(s) || (instance == "$" && ctx.metadata("$")) {
         return Err(());
     }
     if ctx.covers_json(s, budget)? {
@@ -1250,6 +1260,19 @@ mod tests {
             let c = Contract::of_named(&s, &[(name, "{}")]).unwrap();
             assert!(c.payload);
         }
+    }
+
+    #[test]
+    fn instance_identifiers_do_not_hide_public_json_fields() {
+        let data = json!({"id":"A","$id":"not-a-resource"});
+        let mut doc = json!({"properties":{"ssn":{"confluent:tags":["PII"]},"name":{}},
+            "examples":[data],"default":data,"const":data,"enum":[data]});
+        let mask = protected_json(doc.clone());
+        let mut value = json!({"ssn":"secret","name":"Ada"});
+        assert_eq!(mask.mask(&mut value), ["ssn"]);
+        assert_eq!(value, json!({"ssn":ENCRYPTED,"name":"Ada"}));
+        doc["$ref"] = json!("#/examples/0");
+        assert!(protected_json(doc).payload);
     }
 
     #[test]

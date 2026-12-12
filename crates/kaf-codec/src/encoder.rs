@@ -252,8 +252,8 @@ impl Encoder {
                     self.opts.placement,
                     IdPlacement::Prefix | IdPlacement::HeaderId
                 );
-                let context =
-                    Compiled::verify_guid(reg, *g, &mut schema, numeric, reg.context()).await?;
+                let mut context = reg.context().to_owned();
+                Compiled::verify_guid(reg, *g, &mut schema, numeric, &mut context).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
