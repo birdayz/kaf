@@ -128,6 +128,78 @@ async fn dynamic_protobuf_any_values_do_not_escape_static_masks() {
     let mut paths = result.schema.unwrap().encrypted;
     paths.sort();
     assert_eq!(paths, ["byName[x]", "item", "many[0]"]);
+
+    // Unknown, malformed and recursively packed Any payloads must not be
+    // unpacked at all, even if a public sibling can be shown.
+    let opaque = dec
+        .0
+        .decode(
+            "t",
+            &[(HEADER, Some([0, 0, 0, 0, 7, 0]))],
+            b"\x0a\x04\x0a\x02/x\x22\x06Berlin",
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opaque.value["city"], "Berlin");
+    assert_eq!(opaque.value["item"], "<encrypted>");
+    assert_eq!(opaque.schema.unwrap().encrypted, ["item"]);
+
+    // [0,0] names Envelope.ByNameEntry in the descriptor pool, not a
+    // selectable writer. Its value would otherwise bypass Envelope's mask.
+    let entry = b"\x0a\x01x\x12\x0f\x0a\x05/User\x12\x06\x0a\x04QUJD";
+    check_failure(
+        &m.url,
+        DecodeAs::Protobuf,
+        &[0, 0, 0, 0, 7, 4, 0, 0],
+        entry,
+        "synthetic map entry",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn protected_extensions_and_unresolved_protobuf_tags_mask_the_whole_side() {
+    let extensions = r#"syntax="proto2"; import "confluent/meta.proto"; import "google/protobuf/any.proto";
+        message Envelope { optional google.protobuf.Any item = 1; extensions 100 to max; }
+        extend Envelope { optional string ssn = 100 [(confluent.field_meta).tags="PII"];
+            optional google.protobuf.Any packed = 101; }
+        message User { optional string ssn = 1 [(confluent.field_meta).tags="PII"]; }"#;
+    let unrelated = r#"syntax="proto3"; import "google/protobuf/any.proto";
+        message User { string ssn = 1; } message Other { google.protobuf.Any item = 1; }"#;
+    for (doc, input) in [
+        (extensions, &b"\xa2\x06\x04QUJD"[..]),
+        (
+            extensions,
+            &b"\xaa\x06\x0f\x0a\x05/User\x12\x06\x0a\x04QUJD"[..],
+        ),
+        (unrelated, &b"\x0a\x04QUJD"[..]),
+    ] {
+        let m = serve(vec![route(
+            "GET",
+            "/schemas/ids/7",
+            200,
+            &tagged("PROTOBUF", doc).to_string(),
+        )])
+        .await;
+        let dec = decoder(&m.url, DecodeAs::Auto);
+        let d = dec
+            .0
+            .decode("t", &[(HEADER, Some([0, 0, 0, 0, 7, 0]))], input, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.value, "<encrypted>");
+        assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+        let warnings = dec.0.take_warnings().join(" ");
+        assert!(!warnings.contains("cannot prepare"), "{warnings}");
+        assert_eq!(
+            warnings.contains("protected payload failed"),
+            doc == extensions,
+            "{warnings}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -135,11 +207,15 @@ async fn json_metadata_paths_follow_references_compositions_and_arrays() {
     let writer = json!({"title":"User","properties":{"ssn":{},"card":{"confluent:tags":["PII"]},
         "home":{"$ref":"address.json"},"visits":{"items":{"allOf":[{"$ref":"address.json"}]}}}});
     let addr = json!({"schemaType":"JSON","id":8,"subject":"address","version":1,"schema":r#"{"properties":{"ssn":{},"city":{}}}"#});
-    for malformed in [false, true] {
+    for tags in [
+        json!(["PUBLIC"]),
+        json!([7]),
+        json!("PII"),
+        json!(["PII", 7]),
+    ] {
+        let malformed = tags != json!(["PUBLIC"]);
         let mut writer = writer.clone();
-        if malformed {
-            writer["properties"]["extra"] = json!({"confluent:tags":[7]});
-        }
+        writer["properties"]["extra"] = json!({"confluent:tags":tags});
         let mut root = tagged("JSON", &writer.to_string());
         root["references"] = json!([{"name":"address.json","subject":"address","version":1}]);
         root["metadata"] =
@@ -431,16 +507,29 @@ async fn json_reference_pointers_use_the_referenced_document_and_keep_siblings()
 async fn json_reference_aliases_are_bindings_not_extra_fetches() {
     let private = json!({"subject":"private","id":8,"version":1,"schemaType":"JSON","schema":r#"{"type":"string","confluent:tags":["PII"]}"#});
     let public = json!({"subject":"public","id":9,"version":1,"schemaType":"JSON","schema":r#"{"type":"string"}"#});
-    for (name, second, ambiguous) in [
-        ("dir/secret.json", "other.json", false),
-        ("dir/secret.json", "secret.json", true),
-        ("HTTPS://example.org/secret.json", "secret.json", true),
-        ("dir/./secret.json", "secret.json", true),
+    for (name, second, omit_type, ambiguous) in [
+        ("dir/secret.json", "other.json", false, false),
+        ("dir/secret.json", "secret.json", false, true),
+        ("dir/secret.json", "secret.json", true, true),
+        ("dir/secret.json", "other.json", true, true),
+        (
+            "HTTPS://example.org/secret.json",
+            "secret.json",
+            false,
+            true,
+        ),
+        ("dir/./secret.json", "secret.json", false, true),
+        ("./v1:private/secret.json", "secret.json", false, true),
     ] {
+        let mut private = private.clone();
+        if omit_type {
+            private.as_object_mut().unwrap().remove("schemaType");
+        }
         let doc =
             json!({"properties":{"a":{"$ref":"alias.json"},"b":{"$ref":name},"c":{"$ref":second}}});
         let mut writer = tagged("JSON", &doc.to_string());
         writer["references"] = json!([{"name":"alias.json","subject":"private","version":1},
+            {"name":"alias.json","subject":"private","version":1},
             {"name":name,"subject":"private","version":1},{"name":second,"subject":"public","version":1}]);
         let m = serve(vec![
             route("GET", "/schemas/ids/7", 200, &writer.to_string()),
@@ -489,6 +578,40 @@ async fn json_reference_aliases_are_bindings_not_extra_fetches() {
                 .count(),
             1
         );
+    }
+}
+
+#[tokio::test]
+async fn excessive_reference_graphs_fail_before_expanding_aliases() {
+    for (count, fetches) in [(1025, 0), (16, 1)] {
+        let mut writer = tagged("JSON", PII);
+        writer["references"] = Value::Array(
+            (0..count)
+                .map(|i| json!({"name":format!("dep-{i}"),"subject":"dep","version":1}))
+                .collect(),
+        );
+        let dep = json!({"subject":"dep","id":8,"version":1,"schemaType":"JSON",
+            "schema":json!({"description":"x".repeat(512*1024)}).to_string()});
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+            route("GET", "/subjects/dep/versions/1", 200, &dep.to_string()),
+        ])
+        .await;
+        let enc = validator(&m.url);
+        let err = enc
+            .resolve("t", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expanded bytes"), "{err}");
+        assert_eq!(m.recorded.requests.lock().unwrap().len(), fetches + 1);
+        check_failure(
+            &m.url,
+            DecodeAs::JsonSchema,
+            ID,
+            br#"{"ssn":"QUJD"}"#,
+            "cannot prepare protected writer",
+        )
+        .await;
     }
 }
 
@@ -945,6 +1068,8 @@ async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
             Some("protection metadata"),
             Some("encryption rules"),
             Some("protected schemas"),
+            Some("reference version"),
+            Some("format"),
         ] {
             let (mut a, mut b) = (base.clone(), base.clone());
             a["metadata"] = json!({"tags":{"User.ssn":["PII"]}});
@@ -954,6 +1079,10 @@ async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
                 Some("encryption rules") => {
                     a["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]})
                 }
+                Some("reference version") => {
+                    b["references"] = json!([{"name":"id.json","subject":"id","version":2}]);
+                }
+                Some("format") => b["schemaType"] = json!("AVRO"),
                 Some(_) => {
                     let mut extra = schema.clone();
                     extra["properties"]["city"]["confluent:tags"] = json!(["PII"]);
@@ -997,6 +1126,10 @@ async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
                 ] {
                     let resolved = enc.resolve("t", sel, false, None).await;
                     if let Some(reason) = conflict {
+                        let reason = match reason {
+                            "reference version" | "format" => "protected schemas or references",
+                            reason => reason,
+                        };
                         let err = resolved.unwrap_err();
                         assert!(
                             err.to_string().contains(&format!("conflicting {reason}")),
@@ -1056,6 +1189,309 @@ async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
                     }
                 }
             }
+        }
+    }
+}
+
+const G: &str = "01010101-0101-0101-0101-010101010101";
+const GUID_HEADER: &[u8] = &[1; 17];
+
+#[tokio::test]
+async fn missing_id_and_transient_denials_cannot_downgrade_cached_aliases() {
+    let input = br#"{"ssn":"QUJDQUJDQUJDQUJD","city":"Berlin"}"#;
+    for (first, denied) in [
+        (ID, false),
+        (GUID_HEADER, false),
+        (ID, true),
+        (GUID_HEADER, true),
+    ] {
+        let mut numeric = json!({"schemaType":"JSON","schema":PII,"guid":G});
+        let mut global = numeric.clone();
+        let other = if first == ID { GUID_HEADER } else { ID };
+        let protected = if denied { other } else { ID };
+        let rules = tagged("JSON", PII)["ruleSet"].clone();
+        if protected == ID {
+            numeric["ruleSet"] = rules;
+        } else {
+            global["ruleSet"] = rules;
+        }
+        if denied {
+            global["id"] = json!(7);
+        }
+        let mut a = route("GET", "/schemas/ids/7", 200, &numeric.to_string());
+        let mut b = route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &global.to_string(),
+        );
+        if denied {
+            let endpoint = if first == ID { &mut b } else { &mut a };
+            endpoint.responses.push_front((
+                403,
+                r#"{"error_code":403,"message":"denied"}"#.into(),
+                vec![],
+            ));
+        }
+        let m = serve(vec![a, b]).await;
+        let dec = decoder(&m.url, DecodeAs::Auto);
+        for (i, header) in [first, other, first, other].into_iter().enumerate() {
+            let d = dec
+                .0
+                .decode("t", &[(HEADER, Some(header))], input, false)
+                .await
+                .unwrap()
+                .unwrap();
+            let info = d.schema.unwrap();
+            if header == GUID_HEADER && !denied {
+                assert_eq!(info.id, None);
+            }
+            if i == 0 && first != protected {
+                assert_eq!(d.value["ssn"], "QUJDQUJDQUJDQUJD");
+            } else {
+                assert!(!d.value.to_string().contains("QUJD"), "{i}: {}", d.value);
+                assert!(!info.encrypted.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_subject_and_registration_use_all_supplied_protection_evidence() {
+    let file = NewSchema::new(SchemaType::Json, PII);
+    for only in ["registration", "numeric", "global", "registration-guid"] {
+        let mut numeric = json!({"schemaType":"JSON","schema":PII});
+        let mut global = numeric.clone();
+        let mut version =
+            json!({"schemaType":"JSON","schema":PII,"subject":"t-value","id":7,"version":1});
+        let mut registration = version.clone();
+        let rules = tagged("JSON", PII)["ruleSet"].clone();
+        match only {
+            "numeric" => numeric["ruleSet"] = rules,
+            "registration" => {
+                registration["ruleSet"] = rules;
+                numeric["guid"] = json!(G);
+            }
+            _ => {
+                global["ruleSet"] = rules;
+                if only == "registration-guid" {
+                    registration["guid"] = json!(G);
+                    version["guid"] = json!(G);
+                } else {
+                    numeric["guid"] = json!(G);
+                }
+            }
+        }
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &numeric.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &global.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/t-value/versions/latest",
+                200,
+                &version.to_string(),
+            ),
+            route("POST", "/subjects/t-value", 200, &version.to_string()),
+            route(
+                "POST",
+                "/subjects/t-value/versions",
+                200,
+                &registration.to_string(),
+            ),
+        ])
+        .await;
+        for register in [true, false] {
+            let enc = validator(&m.url);
+            let s = enc
+                .from_file("t", &file, None, register, false, None)
+                .await
+                .unwrap();
+            assert_validation(&enc, &s, register || only != "registration");
+            if only != "numeric" {
+                assert_eq!(s.info.guid.as_deref(), Some(G));
+            }
+        }
+        for selector in [
+            SchemaSelector::Auto,
+            SchemaSelector::parse("t-value", None).unwrap(),
+        ] {
+            let enc = validator(&m.url);
+            let s = enc.resolve("t", &selector, false, None).await.unwrap();
+            assert_validation(&enc, &s, only != "registration");
+        }
+        // A cached key must also honor a subsequently discovered value rule.
+        if only == "registration" {
+            let enc = validator(&m.url);
+            let key = enc
+                .resolve("t", &SchemaSelector::Id(7), true, None)
+                .await
+                .unwrap();
+            assert_validation(&enc, &key, false);
+            enc.from_file("t", &file, None, true, false, None)
+                .await
+                .unwrap();
+            assert_validation(&enc, &key, true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn protection_from_the_last_response_still_rejects_earlier_conflicts() {
+    let primary = json!({"schema":PII,"schemaType":"JSON","subject":"s","id":7,"guid":G,"version":1,"metadata":{"tags":{"$.ssn":["PII"]}}});
+    let mut global = primary.clone();
+    global["ruleSet"] = tagged("JSON", PII)["ruleSet"].clone();
+    for (field, value, reason) in [
+        ("metadata", json!({}), "protection metadata"),
+        ("schema", json!("{}"), "protected schemas"),
+        (
+            "references",
+            json!([{"name":"other","subject":"s","version":2}]),
+            "protected schemas",
+        ),
+    ] {
+        let mut local = primary.clone();
+        local[field] = value;
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &local.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &global.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/s/versions/latest",
+                200,
+                &primary.to_string(),
+            ),
+            route(
+                "POST",
+                "/subjects/t-value/versions",
+                200,
+                &primary.to_string(),
+            ),
+        ])
+        .await;
+        let enc = validator(&m.url);
+        let sel = SchemaSelector::parse("s", None).unwrap();
+        for result in [
+            enc.resolve("t", &sel, false, None).await,
+            enc.from_file(
+                "t",
+                &NewSchema::new(SchemaType::Json, PII),
+                None,
+                true,
+                false,
+                None,
+            )
+            .await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("conflicting {reason}")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn guid_identity_is_parsed_across_registration_subject_id_and_global() {
+    let file = NewSchema::new(SchemaType::Json, PII);
+    for variant in ["compact", "different-local", "different-global", "id-only"] {
+        let other = "02020202-0202-0202-0202-020202020202";
+        let mut local = tagged("JSON", PII);
+        local["guid"] = json!(G);
+        let mut global = local.clone();
+        let mut primary = local.clone();
+        primary["subject"] = json!("t-value");
+        primary["version"] = json!(1);
+        primary["id"] = json!(7);
+        match variant {
+            "compact" => local["guid"] = json!(G.replace('-', "")),
+            "different-local" => primary["guid"] = json!(other),
+            "different-global" => global["guid"] = json!(other),
+            _ => {
+                primary.as_object_mut().unwrap().remove("guid");
+            }
+        }
+        let registration = if variant == "id-only" {
+            json!({"id":7})
+        } else {
+            primary.clone()
+        };
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &local.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &global.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/t-value/versions/latest",
+                200,
+                &primary.to_string(),
+            ),
+            route(
+                "POST",
+                "/subjects/t-value/versions",
+                200,
+                &registration.to_string(),
+            ),
+        ])
+        .await;
+        for placement in [IdPlacement::Header, IdPlacement::PrefixGuid] {
+            let enc = Encoder::new(
+                client(&m.url),
+                EncoderOptions {
+                    placement,
+                    ..Default::default()
+                },
+            );
+            for result in [
+                enc.resolve("t", &SchemaSelector::Auto, false, None).await,
+                enc.from_file("t", &file, None, true, false, None).await,
+            ] {
+                if variant.starts_with("different") {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("mismatched schema GUIDs"),
+                        "{error}"
+                    );
+                } else {
+                    let s = result.unwrap();
+                    assert_eq!(s.info.guid.as_deref(), Some(G));
+                    let out = enc.encode(&s, &json!({})).unwrap();
+                    if placement == IdPlacement::Header {
+                        assert_eq!(out.header.unwrap().1, GUID_HEADER);
+                    } else {
+                        assert!(out.bytes.starts_with(GUID_HEADER));
+                    }
+                }
+            }
+        }
+        if variant == "different-global" {
+            let err = validator(&m.url)
+                .resolve("t", &SchemaSelector::Id(7), false, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+            check_failure(
+                &m.url,
+                DecodeAs::JsonSchema,
+                ID,
+                br#"{"ssn":"QUJD"}"#,
+                "cannot verify protected writer schema",
+            )
+            .await;
         }
     }
 }

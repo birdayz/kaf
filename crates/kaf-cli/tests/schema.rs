@@ -338,30 +338,38 @@ async fn protected_input_stays_out_of_produce_jsonl_and_stderr() {
     let schema = json!({"type":"object", "properties":{
         "ssn":{"type":"string","confluent:tags":["PII"], "minLength":16}
     }});
-    let body = json!({"schemaType":"JSON", "schema":schema.to_string(), "id":7, "subject":"s", "version":1,
-        "ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]}}).to_string();
+    let version = json!({"schemaType":"JSON", "schema":schema.to_string(), "id":7, "subject":"s", "version":1});
+    let body = json!({"schemaType":"JSON", "schema":schema.to_string(),
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]}})
+    .to_string();
     let m = serve(vec![
         route("GET", "/schemas/ids/7", 200, &body),
-        route("GET", "/subjects/s/versions/latest", 200, &body),
+        route(
+            "GET",
+            "/subjects/s/versions/latest",
+            200,
+            &version.to_string(),
+        ),
     ])
     .await;
     e.registry = m.url;
-    for (flag, selector) in [("--value-schema", "id:7"), ("--key-schema", "s")] {
-        let input = br#"{"key":{"ssn":"private-123"},"value":{"ssn":"private-123"}}"#;
-        let (out, err, ok) = e.kaf(
-            &[
-                "produce",
-                &topic,
-                "--input",
-                "jsonl",
-                flag,
-                selector,
-                "--validate",
-                "-o",
-                "jsonl",
-            ],
-            input,
-        );
+    for selectors in [
+        &["--value-schema", "id:7"][..],
+        &["--key-schema", "s"],
+        &["--key-schema", "id:7", "--value-schema", "s"],
+    ] {
+        let input = json!({"key":{"ssn": if selectors.len() == 4 {"a-valid-public-key"} else {"private-123"}},"value":{"ssn":"private-123"}});
+        let mut args = vec![
+            "produce",
+            &topic,
+            "--input",
+            "jsonl",
+            "--validate",
+            "-o",
+            "jsonl",
+        ];
+        args.extend_from_slice(selectors);
+        let (out, err, ok) = e.kaf(&args, input.to_string().as_bytes());
         assert!(!ok);
         let row: Value = serde_json::from_str(&out).unwrap();
         assert!(
@@ -476,6 +484,153 @@ async fn guid_inspection_only_uses_subjects_of_a_verified_context_id() {
                 .filter(|r| r.contains("/contexts/.billing/schemas/ids/7/versions"))
                 .count(),
             if verified { 2 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_samples_respect_context_and_count_mixed_placements_once() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(mut e) = env() else { return };
+    let topic = e.topic("inspect-id");
+    let numeric = json!({"value":b64_encode(&[0,0,0,0,7,0,8,42]),"value_encoding":"base64"});
+    e.ok(
+        &["produce", &topic, "--input", "jsonl"],
+        numeric.to_string().as_bytes(),
+    );
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let proto = r#"syntax = "proto3"; message Count { int32 n = 1; }"#;
+    let local = json!({"schemaType":"PROTOBUF","schema":proto,"guid":guid});
+    let global = json!({"schemaType":"PROTOBUF","schema":proto,"guid":guid,"id":7});
+    let denied = r#"{"error_code":403,"message":"denied"}"#;
+    let missing = r#"{"error_code":40403,"message":"Schema 7 not found"}"#;
+    for case in [
+        "local",
+        "empty",
+        "denied versions",
+        "denied ID",
+        "missing ID",
+        "mixed",
+    ] {
+        let (status, body) = match case {
+            "denied ID" => (403, denied.to_owned()),
+            "missing ID" => (404, missing.to_owned()),
+            _ => (200, local.to_string()),
+        };
+        let (versions, subjects) = match case {
+            "denied versions" => (403, denied),
+            "empty" => (200, "[]"),
+            _ => (200, r#"[{"subject":":.billing:Count","version":3}]"#),
+        };
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &global.to_string(),
+            ),
+            route("GET", "/contexts/.billing/schemas/ids/7", status, &body),
+            route(
+                "GET",
+                "/contexts/.billing/schemas/ids/7/versions",
+                versions,
+                subjects,
+            ),
+            route("GET", "/contexts/.billing/subjects", 200, "[]"),
+            route(
+                "GET",
+                "/schemas/ids/7",
+                200,
+                r#"{"schemaType":"JSON","schema":"{}"}"#,
+            ),
+            route(
+                "GET",
+                "/schemas/ids/7/versions",
+                200,
+                r#"[{"subject":"Default","version":4}]"#,
+            ),
+        ])
+        .await;
+        e.registry = m.url;
+        if case == "mixed" {
+            let header = [&[1; 17][..], &[0]].concat();
+            let row = json!({"value":b64_encode(&[8,42]),"value_encoding":"base64",
+                "headers":[{"key":"__value_schema_id","value":b64_encode(&header),"value_encoding":"base64"}]});
+            e.ok(
+                &["produce", &topic, "--input", "jsonl"],
+                format!("{row}\n{row}").as_bytes(),
+            );
+        }
+        let inspect = |cmd, arg| {
+            let (out, err, ok) = e.kaf(
+                &["schema", cmd, arg, "--context", "billing", "-o", "json"],
+                b"",
+            );
+            assert!(ok, "{err}");
+            (serde_json::from_str::<Value>(&out).unwrap(), err)
+        };
+        let (rows, err) = inspect("for-topic", &topic);
+        assert_eq!(
+            err.contains("cannot list subjects for schema id 7 in .billing"),
+            case == "denied versions",
+            "{err}"
+        );
+        assert_eq!(
+            err.contains("cannot resolve schema id 7"),
+            case == "denied ID",
+            "{err}"
+        );
+        assert_eq!(err.contains("no subject has it"), case == "empty", "{err}");
+        match case {
+            "local" | "mixed" | "missing ID" => {
+                let fallback = case == "missing ID";
+                assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+                let row = &rows[0];
+                assert_eq!(
+                    row["subject"],
+                    if fallback {
+                        "Default"
+                    } else {
+                        ":.billing:Count"
+                    }
+                );
+                assert_eq!(
+                    row["schema_type"],
+                    if fallback { "json" } else { "protobuf" }
+                );
+                assert_eq!(row["version"], if fallback { 4 } else { 3 });
+                assert_eq!(row["records"], if case == "mixed" { 3 } else { 1 });
+                assert_eq!(row["role"], "value");
+            }
+            "denied versions" => {
+                assert_eq!(rows, json!([]));
+                let (got, err) = inspect("get", "id:7");
+                assert_eq!(got["used_by"], json!([]));
+                assert!(
+                    err.contains("cannot list subjects for schema ID 7 in .billing"),
+                    "{err}"
+                );
+                assert!(!err.contains("no subject has it"), "{err}");
+            }
+            _ => assert_eq!(rows, json!([])),
+        }
+        let reqs = m.recorded.requests.lock().unwrap();
+        for path in ["GET /schemas/ids/7 ", "GET /schemas/ids/7/versions "] {
+            assert_eq!(
+                reqs.iter().filter(|r| r.starts_with(path)).count(),
+                usize::from(case == "missing ID"),
+                "{case}: {reqs:?}"
+            );
+        }
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.starts_with("GET /contexts/.billing/schemas/ids/7/versions "))
+                .count(),
+            match case {
+                "denied ID" | "missing ID" => 0,
+                "denied versions" => 2,
+                _ => 1,
+            }
         );
     }
 }

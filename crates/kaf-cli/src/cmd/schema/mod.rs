@@ -1449,6 +1449,12 @@ async fn sample_ids(ctx: &Ctx, topic: &str, n: u64) -> anyhow::Result<(Seen, u64
     Ok((seen, records))
 }
 
+fn sample_summary(sampled: u64, framed: bool) -> String {
+    let plural = if sampled == 1 { "" } else { "s" };
+    let framing = if framed { "" } else { ", none registry-framed" };
+    format!("{sampled} record{plural} sampled{framing}")
+}
+
 async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> {
     let reg = &sr.reg;
     let strategy_of = |bare: &str, role: &str| -> &'static str {
@@ -1470,6 +1476,9 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
             Ok((seen, n)) => {
                 sampled = n;
                 framed = !seen.is_empty();
+                // Numeric and GUID frames can identify one subject version.
+                // Count by verified local identity before listing subjects.
+                let mut counts = BTreeMap::new();
                 for ((role, id), count) in seen {
                     let ctx = sr.id_context();
                     let resolved = match id {
@@ -1495,6 +1504,13 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
                             continue;
                         }
                     };
+                    let (_, total) = counts
+                        .entry((role, context, id_num))
+                        .or_insert((schema_type, 0u64));
+                    *total += count;
+                }
+                for ((role, context, id_num), (schema_type, count)) in counts {
+                    let id = SchemaId::Id(id_num);
                     let versions = match reg.subjects_for_id(&context, id_num).await {
                         Ok(v) => v,
                         Err(e) => {
@@ -1583,10 +1599,8 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
     if rows.is_empty() && is_human(sr.out()) {
         if std::io::stderr().is_terminal() {
             eprintln!(
-                "No subjects found for topic {topic}: {} record{} sampled{}, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
-                sampled,
-                if sampled == 1 { "" } else { "s" },
-                if framed { "" } else { ", none registry-framed" }
+                "No subjects found for topic {topic}: {}, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
+                sample_summary(sampled, framed)
             );
         }
         return Ok(());
@@ -1736,6 +1750,15 @@ mod tests {
             message: "timeout".into(),
         };
         assert!(absent_is_empty(Err(transport)).is_err());
+    }
+
+    #[test]
+    fn unresolved_frames_are_not_described_as_unframed() {
+        assert_eq!(sample_summary(1, true), "1 record sampled");
+        assert_eq!(
+            sample_summary(2, false),
+            "2 records sampled, none registry-framed"
+        );
     }
 
     #[test]

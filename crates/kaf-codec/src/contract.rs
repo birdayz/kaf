@@ -78,9 +78,10 @@ impl Contract {
         if tags.is_empty() {
             return Some(Self::whole());
         }
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             tags: &tags,
-            meta: &meta,
+            meta,
+            matched: false,
         };
         match schema.schema_type {
             SchemaType::Avro => {
@@ -90,17 +91,19 @@ impl Contract {
                     .chain([schema.schema.as_str()])
                 {
                     if let Ok(j) = serde_json::from_str::<Json>(text) {
-                        let m = avro_mask(&ctx, &j, "", &mut c.named);
+                        let m = avro_mask(&mut ctx, &j, "", &mut c.named);
                         c.root = m;
                     }
                 }
             }
             SchemaType::Json => {
-                c.root = json_mask(&ctx, &schema.schema, references).ok().flatten();
+                c.root = json_mask(&mut ctx, &schema.schema, references)
+                    .ok()
+                    .flatten();
             }
             SchemaType::Protobuf => {}
         }
-        c.finish()
+        c.finish(ctx)
     }
 
     /// Protobuf contracts need the compiled descriptors; `pool` has the
@@ -112,24 +115,29 @@ impl Contract {
         let Some(meta) = metadata_tags(schema.metadata.as_ref(), &tags) else {
             return Some(Self::whole());
         };
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             tags: &tags,
-            meta: &meta,
+            meta,
+            matched: false,
         };
         if !tags.is_empty() {
             for m in pool.all_messages() {
                 if m.is_map_entry() {
                     continue;
                 }
-                if let Some(mask) = proto_message_mask(&ctx, pool, &m) {
+                if let Some(mask) = proto_message_mask(&mut ctx, pool, &m) {
                     c.named.insert(m.full_name().to_string(), mask);
                 }
             }
         }
-        c.finish()
+        c.finish(ctx)
     }
 
-    fn finish(mut self) -> Option<Self> {
+    fn finish(mut self, ctx: Ctx<'_>) -> Option<Self> {
+        // Precautionary masks (e.g. Any) are not evidence of a tag match.
+        if !ctx.matched || ctx.meta.values().any(|resolved| !resolved) {
+            return Some(Self::whole());
+        }
         let mut walk = Walk::new();
         for (name, mask) in &self.named {
             if collect_paths(mask, name, &mut walk).is_err() {
@@ -276,16 +284,29 @@ impl Budget {
 
 struct Ctx<'a> {
     tags: &'a HashSet<String>,
-    /// Field names selected by the schema's metadata tags.
-    meta: &'a HashSet<String>,
+    /// Every selected metadata path must resolve, even if a sibling has
+    /// inline tags. Keep resolved selectors for repeated references.
+    meta: HashMap<String, bool>,
+    matched: bool,
 }
 
 impl Ctx<'_> {
-    fn covers<'t>(&self, own: impl IntoIterator<Item = &'t str>, key: &str) -> bool {
-        own.into_iter().any(|t| self.tags.contains(t)) || self.meta.contains(key)
+    fn metadata(&mut self, key: &str) -> bool {
+        if let Some(resolved) = self.meta.get_mut(key) {
+            *resolved = true;
+            self.matched = true;
+            return true;
+        }
+        false
     }
 
-    fn covers_json(&self, schema: &Json, budget: &mut Budget) -> Result<bool, ()> {
+    fn covers<'t>(&mut self, own: impl IntoIterator<Item = &'t str>, key: &str) -> bool {
+        let covered = self.metadata(key) || own.into_iter().any(|t| self.tags.contains(t));
+        self.matched |= covered;
+        covered
+    }
+
+    fn covers_json(&mut self, schema: &Json, budget: &mut Budget) -> Result<bool, ()> {
         let mut covered = false;
         if let Some(tags) = schema.get("confluent:tags") {
             for tag in tags.as_array().ok_or(())? {
@@ -294,6 +315,7 @@ impl Ctx<'_> {
                 covered |= self.tags.contains(tag);
             }
         }
+        self.matched |= covered;
         Ok(covered)
     }
 }
@@ -315,7 +337,7 @@ fn encryption_rules(rules: &Json) -> impl Iterator<Item = &Json> {
 fn encrypt_tags(rules: &Json) -> Option<HashSet<String>> {
     let mut tags = HashSet::new();
     for r in encryption_rules(rules) {
-        let selected = str_list(r.get("tags"));
+        let selected = str_list(r.get("tags")).unwrap_or_default();
         if r["type"] == "ENCRYPT_PAYLOAD" || selected.is_empty() {
             return Some(HashSet::new());
         }
@@ -324,27 +346,29 @@ fn encrypt_tags(rules: &Json) -> Option<HashSet<String>> {
     (!tags.is_empty()).then_some(tags)
 }
 
-fn metadata_tags(meta: Option<&Json>, selected: &HashSet<String>) -> Option<HashSet<String>> {
-    let mut out = HashSet::new();
-    if let Some(Json::Object(tags)) = meta.and_then(|m| m.get("tags")) {
-        for (k, v) in tags {
-            if str_list(Some(v)).iter().any(|tag| selected.contains(*tag)) {
+fn metadata_tags(meta: Option<&Json>, selected: &HashSet<String>) -> Option<HashMap<String, bool>> {
+    let mut out = HashMap::new();
+    if let Some(tags) = meta.and_then(|m| m.get("tags")) {
+        for (k, v) in tags.as_object()? {
+            let tags = str_list(Some(v))?;
+            if tags.iter().any(|tag| selected.contains(*tag)) {
                 // Confluent wildcards can cover more than one field. Do not
                 // keep a partial mask when an active pattern is unsupported.
                 if k.contains(['*', '?']) {
                     return None;
                 }
-                out.insert(k.clone());
+                out.insert(k.clone(), false);
             }
         }
     }
     Some(out)
 }
 
-fn str_list(v: Option<&Json>) -> Vec<&str> {
-    v.and_then(Json::as_array)
-        .map(|a| a.iter().filter_map(Json::as_str).collect())
-        .unwrap_or_default()
+fn str_list(v: Option<&Json>) -> Option<Vec<&str>> {
+    match v {
+        None => Some(Vec::new()),
+        Some(tags) => tags.as_array()?.iter().map(Json::as_str).collect(),
+    }
 }
 
 fn collect_paths(m: &Mask, prefix: &str, walk: &mut Walk) -> Result<(), ()> {
@@ -375,7 +399,7 @@ const AVRO_PRIMITIVES: &[&str] = &[
 ];
 
 /// The mask of an Avro schema node; named records are stored in `named`.
-fn avro_mask(ctx: &Ctx, s: &Json, ns: &str, named: &mut HashMap<String, Mask>) -> Option<Mask> {
+fn avro_mask(ctx: &mut Ctx, s: &Json, ns: &str, named: &mut HashMap<String, Mask>) -> Option<Mask> {
     match s {
         Json::String(n) if AVRO_PRIMITIVES.contains(&n.as_str()) => None,
         Json::String(n) => Some(Mask::Named(qualify(n, ns))),
@@ -409,7 +433,7 @@ fn avro_mask(ctx: &Ctx, s: &Json, ns: &str, named: &mut HashMap<String, Mask>) -
                     // Even a masked field can define a named type used by
                     // later, untagged fields. Discover those definitions first.
                     let nested = f.get("type").and_then(|t| avro_mask(ctx, t, ns, named));
-                    if ctx.covers(str_list(f.get("confluent:tags")), &key) {
+                    if str_list(f.get("confluent:tags")).is_none_or(|tags| ctx.covers(tags, &key)) {
                         fields.push((fname.to_string(), Mask::Encrypted));
                     } else if let Some(m) = nested {
                         fields.push((fname.to_string(), m));
@@ -450,7 +474,7 @@ fn qualify(name: &str, ns: &str) -> String {
 
 /// Resolve only registered resources and JSON pointers. If we cannot trace
 /// every branch (e.g. recursive refs), discard the partial mask, not the rule.
-fn json_mask(ctx: &Ctx, schema: &str, references: &[(&str, &str)]) -> Result<Option<Mask>, ()> {
+fn json_mask(ctx: &mut Ctx, schema: &str, references: &[(&str, &str)]) -> Result<Option<Mask>, ()> {
     let root = serde_json::from_str(schema).map_err(|_| ())?;
     let docs = References::parse(references.iter().copied()).map_err(|_| ())?;
     // A pointer can skip the node that introduces a different base URI.
@@ -488,7 +512,7 @@ struct Document<'a> {
 }
 
 fn json_mask_node(
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     s: &Json,
     document: Document<'_>,
     instance: &str,
@@ -500,7 +524,10 @@ fn json_mask_node(
     let Some(o) = s.as_object() else {
         return Ok(None);
     };
-    if ctx.covers_json(s, budget)? || (instance == "$" && ctx.meta.contains("$")) {
+    if instance == "$" && ctx.metadata("$") {
+        return Err(());
+    }
+    if ctx.covers_json(s, budget)? {
         return Ok(Some(Mask::Encrypted));
     }
     if depth > 32 {
@@ -574,7 +601,14 @@ fn json_mask_node(
     {
         budget.charge(instance.len() + title.len() + name.len())?;
         let child = format!("{instance}.{name}");
-        if ctx.meta.contains(&format!("{title}.{name}")) || ctx.meta.contains(&child) {
+        // A dotted property name cannot unambiguously identify a path.
+        if !ctx.meta.is_empty() && name.contains('.') {
+            return Err(());
+        }
+        let by_title = !title.is_empty()
+            && !title.starts_with('$')
+            && ctx.metadata(&format!("{title}.{name}"));
+        if ctx.metadata(&child) || by_title {
             budget.visit()?;
             fields.push((name.clone(), Mask::Encrypted));
         } else if let Some(m) = json_mask_node(ctx, p, document, &child, depth + 1, budget)? {
@@ -615,7 +649,7 @@ fn proto_nested(message: &MessageDescriptor) -> Mask {
     }
 }
 
-fn proto_message_mask(ctx: &Ctx, pool: &DescriptorPool, m: &MessageDescriptor) -> Option<Mask> {
+fn proto_message_mask(ctx: &mut Ctx, pool: &DescriptorPool, m: &MessageDescriptor) -> Option<Mask> {
     let ext = pool.get_extension_by_name("confluent.field_meta");
     let mut fields = Vec::new();
     for f in m.fields() {
@@ -762,12 +796,25 @@ mod tests {
         assert_eq!(c.mask(&mut v), ["$"]);
         assert_eq!(v, ENCRYPTED);
 
-        // The same amplification can occur in schema-derived warnings.
-        let fields: serde_json::Map<_, _> = (0..513)
-            .map(|i| (i.to_string(), json!({"confluent:tags":["PII"]})))
-            .collect();
-        let c = protected_json(json!({"properties":{("k".repeat(8192)):{"properties":fields}}}));
-        assert!(c.payload);
+        // Untagged children expand instance paths but emit no warning paths.
+        for (count, over) in [(128, false), (513, true)] {
+            let fields: serde_json::Map<_, _> =
+                (0..count).map(|i| (i.to_string(), json!({}))).collect();
+            let c = protected_json(json!({"properties":{"card":{"confluent:tags":["PII"]},
+                ("k".repeat(8192)):{"properties":fields}}}));
+            assert_eq!(c.payload, over);
+        }
+        // Conversely, composition expands warning paths without revisiting
+        // the long property name during schema expansion.
+        for (count, over) in [(64, false), (128, true)] {
+            let branches = vec![json!({"confluent:tags":["PII"]}); 5];
+            let fields: serde_json::Map<_, _> = (0..count)
+                .map(|i| (i.to_string(), json!({"allOf":branches})))
+                .collect();
+            let c =
+                protected_json(json!({"properties":{("k".repeat(8192)):{"properties":fields}}}));
+            assert_eq!(c.payload, over);
+        }
     }
 
     #[test]
@@ -842,6 +889,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn json_metadata_must_account_for_every_selected_path() {
+        let source = json!({"title":"User","properties":{"home":{"type":"object"},
+            "card":{"confluent:tags":["PII"]}}, "allOf":[{"properties":{"ssn":{}}}]})
+        .to_string();
+        for path in ["$", "$.home.ssn", "User.ssn", "User.ss?"] {
+            for tag in ["PII", "OTHER"] {
+                let m = json!({"tags":{(path):[tag]}});
+                let s = schema(SchemaType::Json, &source, encrypt_pii(), Some(m));
+                let c = Contract::of(&s, &[]).unwrap();
+                let mut value = json!({"card":"A","ssn":"B","home":{"ssn":"C"}});
+                let paths = c.mask(&mut value);
+                if tag == "PII" {
+                    assert_eq!(paths, ["$"], "{path}");
+                    assert_eq!(value, ENCRYPTED);
+                } else {
+                    assert_eq!(paths, ["card"]);
+                    assert_eq!(value["home"]["ssn"], "C");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tags_cannot_remove_a_mask_and_titles_cannot_claim_instance_paths() {
+        let source = json!({"properties":{"card":{"confluent:tags":["PII"]},
+            "home":{},"other":{"title":"$.home","properties":{"ssn":{}}}}})
+        .to_string();
+        for meta in [
+            json!({"tags":{"$.home.ssn":["PII"]}}),
+            json!({"tags":{"$.card":["PII",7]}}),
+            json!({"tags":"PII"}),
+        ] {
+            let s = schema(SchemaType::Json, &source, encrypt_pii(), Some(meta));
+            assert!(Contract::of(&s, &[]).unwrap().payload);
+        }
+        let mut malformed = encrypt_pii();
+        malformed["domainRules"][0]["tags"] = json!(["PII", 7]);
+        assert!(
+            Contract::of(&schema(SchemaType::Json, &source, malformed, None), &[])
+                .unwrap()
+                .payload
+        );
+        let avro = r#"{"type":"record","name":"User","fields":[
+            {"name":"card","type":"string","confluent:tags":["PII"]},{"name":"ssn","type":"string","confluent:tags":"PII"}]}"#;
+        let c = Contract::of(&schema(SchemaType::Avro, avro, encrypt_pii(), None), &[]).unwrap();
+        let mut v = json!({"card":"A","ssn":"B"});
+        c.mask(&mut v);
+        assert_eq!(v["ssn"], ENCRYPTED);
     }
 
     #[test]
@@ -983,6 +1081,27 @@ mod tests {
             "secret":{"confluent:tags":["PII"]},"public":{"confluent:tags":["x".repeat(8192)]}}}},
             "allOf":vec![json!({"$ref":"#/$defs/node"});300]}));
         assert!(!c.payload);
+    }
+
+    #[test]
+    fn only_a_matching_query_supplies_validation_and_masks() {
+        let public = r#"{"type":"integer"}"#;
+        let private = r#"{"type":"string","confluent:tags":["PII"]}"#;
+        let source = json!({"properties":{"a":{"$ref":"address.json?public"},
+            "b":{"$ref":"address.json?private"}}})
+        .to_string();
+        let refs = [
+            ("address.json?public", public),
+            ("address.json?private", private),
+        ];
+        let codec = crate::json_schema::JsonSchemaCodec::parse_refs(&source, refs).unwrap();
+        let mut v = json!({"a":1,"b":"secret"});
+        codec.validate(&v).unwrap();
+        assert!(codec.validate(&json!({"a":"secret","b":1})).is_err());
+        let s = schema(SchemaType::Json, &source, encrypt_pii(), None);
+        let c = Contract::of_named(&s, &refs).unwrap();
+        assert_eq!(c.mask(&mut v), ["b"]);
+        assert_eq!(v, json!({"a":1,"b":ENCRYPTED}));
     }
 
     #[test]

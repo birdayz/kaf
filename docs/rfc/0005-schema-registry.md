@@ -128,8 +128,13 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   endpoints agree on the GUID but disagree on protection metadata, kaf
   masks protected records and refuses to encode. Numeric selections with
   a GUID also check the global endpoint for protection rules when available.
-  Inconsistent rules, metadata, schema text or references for the same
-  protected GUID cannot establish a safe field mask.
+  Subject and file selectors also check the context-local ID, even if the
+  subject response omits the GUID. Registration can supply rules or a GUID
+  missing from later lookups. kaf compares the available registry responses
+  together: inconsistent rules, metadata, schema text or references for the
+  same protected writer cannot establish a safe field mask. A decoder retains
+  known protection across ID and GUID frames without inferring an ID for
+  a GUID-only response.
 - Auto-registration is **off** by default (`--register` to opt in), matching what
   production registries usually require.
 - Partitioning hashes the **serialized** key bytes (incl. the 5-byte prefix), exactly
@@ -267,9 +272,13 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   the base. Absolute names match normalized URIs exactly. Relative names
   match path segments, never text inside a query. Use plain paths without
   parent segments. Distinct names for the same subject version remain
-  distinct bindings. Empty, duplicate or ambiguous reference names are
-  errors: validation and masking must not choose different documents based
-  on lookup order.
+  distinct bindings. Identical name, subject and version bindings coalesce.
+  Empty, conflicting or ambiguous names are errors: validation and masking
+  must not choose different documents based on lookup order. Dependencies
+  must have the writer's format. To bound memory before parsing and copying
+  documents, kaf allows up to 1,024 references and 8 MiB of expanded reference
+  data per schema, counting aliases. JSON validator retrievals have the same
+  limits.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
   compatibility with early kaf 2 builds, an ID-only Protobuf header (no index
@@ -306,10 +315,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   rule's tags (`confluent:tags` on Avro/JSON Schema fields,
   `(confluent.field_meta).tags` on Protobuf fields, or `metadata.tags` entries keyed
   `full.Record.name.field` or JSON paths like `$.home.ssn`). Selected
-  wildcard patterns mask the whole side. For field encryption, kaf hides
-  each Protobuf `Any` value rather than assuming it knows which fields of
-  its runtime message are safe. `ENCRYPT_PAYLOAD` shows the whole value as
-  `<encrypted>`. kaf follows registered JSON Schema references by name and
+  wildcards and unresolved metadata paths mask the whole side. For field
+  encryption, kaf hides each Protobuf `Any` before unpacking it. It masks the
+  whole side when a message carries a Protobuf extension. Synthetic map
+  entries occupy indexes but cannot be selected as writer messages.
+  `ENCRYPT_PAYLOAD` shows the whole value as `<encrypted>`. kaf follows registered JSON Schema references by name and
   JSON pointer. Ambiguous references (including percent-encoded fragments
   and embedded resource IDs), unsupported schema applicators and excessive
   mask depth or work trigger whole-side masking. Once the registry reports

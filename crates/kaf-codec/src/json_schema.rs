@@ -1,6 +1,9 @@
 //! JSON Schema: payloads are JSON; validation is optional (`--validate`).
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::registry::ReferenceBudget;
 
 use jsonschema::{Retrieve, Uri, Validator};
 use serde_json::Value as Json;
@@ -14,23 +17,36 @@ pub struct JsonSchemaCodec {
 
 /// Serves referenced schemas by their reference name: an absolute URI, or a
 /// relative name resolved against the referencing schema.
-pub(crate) struct References(HashMap<referencing::UriRef<String>, Json>);
+pub(crate) struct References {
+    names: HashMap<referencing::UriRef<String>, usize>,
+    docs: Vec<(Json, usize)>,
+    retrievals: Mutex<ReferenceBudget>,
+}
 
 impl References {
     pub(crate) fn parse<'a>(
         refs: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, String> {
-        let mut docs = HashMap::new();
+        let mut budget = ReferenceBudget::default();
+        let mut names = HashMap::new();
+        let mut docs = Vec::new();
+        let mut parsed = HashMap::new();
         for (name, text) in refs {
-            let doc: Json = serde_json::from_str(text)
-                .map_err(|e| format!("invalid referenced JSON Schema {name}: {e}"))?;
+            budget
+                .charge(1, name.len() + text.len())
+                .map_err(|e| e.to_string())?;
+            let original = referencing::UriRef::parse(name)
+                .map_err(|e| format!("invalid JSON Schema reference name {name:?}: {e}"))?;
+            // Removing ./ must never introduce a scheme or an absolute path.
             let raw = name.strip_prefix("./").unwrap_or(name);
             let key = referencing::UriRef::parse(raw)
                 .map_err(|e| format!("invalid JSON Schema reference name {name:?}: {e}"))?
                 .normalize();
             // Relative dot segments require a retrieval base. Do not ignore
             // such a binding and accidentally match a shorter public suffix.
-            if key.fragment().is_some()
+            if key.has_scheme() != original.has_scheme()
+                || (raw != name && raw.starts_with('/'))
+                || key.fragment().is_some()
                 || (!key.has_scheme()
                     && (key.authority().is_some()
                         || key
@@ -43,24 +59,43 @@ impl References {
                     "use an absolute URI or a plain path for JSON Schema reference {name:?}"
                 ));
             }
-            if raw.is_empty() || docs.insert(key, doc).is_some() {
+            let index = match parsed.get(text) {
+                Some(&index) => index,
+                None => {
+                    let doc = serde_json::from_str(text)
+                        .map_err(|e| format!("invalid referenced JSON Schema {name}: {e}"))?;
+                    let index = docs.len();
+                    parsed.insert(text, index);
+                    docs.push((doc, text.len()));
+                    index
+                }
+            };
+            if key.path().as_str().is_empty() || names.insert(key, index).is_some() {
                 return Err(format!(
                     "empty or duplicate JSON Schema reference name {name:?}"
                 ));
             }
         }
-        Ok(Self(docs))
+        Ok(Self {
+            names,
+            docs,
+            retrievals: Mutex::default(),
+        })
     }
 
     pub(crate) fn documents(&self) -> impl Iterator<Item = &Json> {
-        self.0.values()
+        self.docs.iter().map(|(doc, _)| doc)
     }
 
     /// The validator and field masks must agree. Neither should select a
     /// document by hash iteration order when multiple suffixes match.
     pub(crate) fn lookup(&self, uri: &Uri<String>) -> Result<&Json, String> {
+        self.document(uri).map(|(doc, _)| doc)
+    }
+
+    fn document(&self, uri: &Uri<String>) -> Result<&(Json, usize), String> {
         let u = uri.as_str();
-        let mut matches = self.0.iter().filter(|(name, _)| {
+        let mut matches = self.names.iter().filter(|(name, _)| {
             if name.has_scheme() {
                 return u == name.as_str();
             }
@@ -81,7 +116,7 @@ impl References {
                 "ambiguous JSON Schema reference {u}; use distinct registry reference names"
             ));
         }
-        Ok(doc)
+        Ok(&self.docs[*doc])
     }
 }
 
@@ -90,16 +125,31 @@ impl Retrieve for References {
         &self,
         uri: &Uri<String>,
     ) -> Result<Json, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.lookup(uri)?.clone())
+        let (doc, len) = self.document(uri)?;
+        self.retrievals
+            .lock()
+            .map_err(|_| "reference budget unavailable")?
+            .charge(1, *len)?;
+        Ok(doc.clone())
     }
 }
 
 impl JsonSchemaCodec {
     /// Parses a schema; `references` are `(reference name, schema text)` pairs.
     pub fn parse(schema: &str, references: &[(String, String)]) -> Result<Self, String> {
+        Self::parse_refs(
+            schema,
+            references.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    }
+
+    pub(crate) fn parse_refs<'a>(
+        schema: &str,
+        references: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, String> {
         let schema: Json =
             serde_json::from_str(schema).map_err(|e| format!("invalid JSON Schema: {e}"))?;
-        let docs = References::parse(references.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
+        let docs = References::parse(references)?;
         let validator = jsonschema::options()
             .with_retriever(docs)
             .build(&schema)
@@ -228,6 +278,42 @@ mod tests {
         assert!(
             JsonSchemaCodec::parse(&root.to_string(), &[(absolute.into(), "{}".into())]).is_err()
         );
+    }
+
+    #[test]
+    fn invalid_bindings_fail_before_retrieval() {
+        for name in [
+            "../address.json",
+            "//host/address.json",
+            "address.json#fragment",
+            "./v1:private/address.json",
+            ".//host/address.json",
+        ] {
+            let err = JsonSchemaCodec::parse_refs("{}", [(name, "{}")]).unwrap_err();
+            assert!(err.contains("plain path"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn aliases_share_documents_and_retrieval_cannot_expand_without_limit() {
+        let large = json!({"description":"x".repeat(512*1024)}).to_string();
+        let references = References::parse([("a", large.as_str()), ("b", large.as_str())]).unwrap();
+        assert_eq!(references.documents().count(), 1);
+        let uri = referencing::uri::from_str("https://example.test/a").unwrap();
+        for _ in 0..15 {
+            references.retrieve(&uri).unwrap();
+        }
+        assert!(
+            references
+                .retrieve(&uri)
+                .unwrap_err()
+                .to_string()
+                .contains("expanded bytes")
+        );
+        let names: Vec<_> = (0..16).map(|n| n.to_string()).collect();
+        let bindings = names.iter().map(|name| (name.as_str(), large.as_str()));
+        let err = JsonSchemaCodec::parse_refs("{}", bindings).unwrap_err();
+        assert!(err.contains("expanded bytes"), "{err}");
     }
 
     #[test]

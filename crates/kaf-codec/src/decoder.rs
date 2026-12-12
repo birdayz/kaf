@@ -24,7 +24,7 @@ use crate::compiled::Compiled;
 use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
-use crate::registry::{RegistryClient, SchemaType, SubjectVersionRef};
+use crate::registry::{RegistryClient, Schema, SchemaType, SubjectVersionRef};
 use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
 use crate::{json_schema, msgpack};
@@ -168,10 +168,80 @@ type SubjectLookup = Arc<OnceCell<Option<Vec<SubjectVersionRef>>>>;
 /// A decoded payload: JSON, Protobuf message type, paths shown as `<encrypted>`.
 type Decoding = (Json, Option<String>, Vec<String>);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SchemaKey {
-    Id(i32),
-    Guid(Uuid),
+const VERIFY_FAILURE: &str =
+    "cannot verify protected writer schema; check the registry context and schema identity";
+
+/// A decoder has one ID lookup context. A successful lookup can teach us
+/// about another frame even when its own cache cell was filled much earlier.
+/// Never infer numeric output metadata from this reverse index.
+#[derive(Default)]
+struct Aliases {
+    numeric: HashMap<i32, Uuid>,
+    writers: HashMap<Uuid, Writer>,
+}
+
+struct Writer {
+    first: Arc<Schema>,
+    protected: bool,
+    conflict: bool,
+}
+
+impl Aliases {
+    fn observe(&mut self, id: SchemaId, schema: &Arc<Schema>, verified: bool) {
+        let guid = match id {
+            SchemaId::Id(n) => {
+                let Some(g) = schema.guid.as_deref().and_then(|s| Uuid::parse_str(s).ok()) else {
+                    return;
+                };
+                self.numeric.insert(n, g);
+                g
+            }
+            SchemaId::Guid(g) => {
+                if let Some(n) = schema.id
+                    && verified
+                {
+                    self.numeric.entry(n).or_insert(g);
+                }
+                g
+            }
+        };
+        let writer = self.writers.entry(guid).or_insert_with(|| Writer {
+            first: schema.clone(),
+            protected: false,
+            conflict: false,
+        });
+        writer.protected |= Contract::enabled(schema.rule_set.as_ref());
+        let prior = &writer.first;
+        writer.conflict |= !verified
+            || prior.schema_type != schema.schema_type
+            || prior.schema != schema.schema
+            || prior.references != schema.references
+            || prior.metadata != schema.metadata
+            || prior.rule_set != schema.rule_set;
+    }
+
+    fn fallback(&self, id: SchemaId, entry: Option<&Entry>, context: &str) -> Option<Entry> {
+        let guid = match id {
+            SchemaId::Id(n) => *self.numeric.get(&n)?,
+            SchemaId::Guid(g) => g,
+        };
+        let writer = self.writers.get(&guid)?;
+        if !writer.protected || (entry.is_some_and(|e| e.contract.is_some()) && !writer.conflict) {
+            return None;
+        }
+        // Missing or inconsistent evidence cannot support a selective mask.
+        Some(Entry {
+            format: entry.map_or(writer.first.schema_type, |e| e.format),
+            compiled: entry.map_or(Err(VERIFY_FAILURE), |e| e.compiled.clone()),
+            contract: Some(Contract::whole()),
+            context: entry.map_or_else(|| context.to_string(), |e| e.context.clone()),
+            id: match id {
+                SchemaId::Id(n) => Some(n),
+                SchemaId::Guid(_) => entry.and_then(|e| e.id),
+            },
+            guid: Some(guid.to_string()),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -179,7 +249,7 @@ struct Entry {
     format: SchemaType,
     // Protected entries keep their identity and mask even on preparation
     // failure. Ordinary preparation failures are cached as lookup errors.
-    compiled: Result<Compiled, &'static str>,
+    compiled: Result<Arc<Compiled>, &'static str>,
     /// Encryption rules of the schema (RFC 0005 "Data contracts").
     contract: Option<Contract>,
     context: String,
@@ -198,7 +268,8 @@ pub struct Decoder {
     opts: DecoderOptions,
     key_proto: Option<MessageDescriptor>,
     value_proto: Option<MessageDescriptor>,
-    entries: Mutex<HashMap<SchemaKey, EntryCell>>,
+    entries: Mutex<HashMap<SchemaId, EntryCell>>,
+    aliases: Mutex<Aliases>,
     subjects: Mutex<HashMap<(String, i32), SubjectLookup>>,
     warned: Mutex<HashSet<String>>,
     warnings: Mutex<Vec<String>>,
@@ -229,6 +300,7 @@ impl Decoder {
             key_proto,
             value_proto,
             entries: Mutex::default(),
+            aliases: Mutex::default(),
             subjects: Mutex::default(),
             warned: Mutex::default(),
             warnings: Mutex::default(),
@@ -536,20 +608,25 @@ impl Decoder {
     }
 
     fn cached_entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
-        lock(&self.entries)
-            .get(&schema_key(id))
+        let cached = lock(&self.entries)
+            .get(&id)
             .and_then(|cell| cell.get())
             .cloned()
-            .unwrap_or_else(
-                || Err("schema was not loaded (Decoder::prepare was not called)".into()),
-            )
+            .unwrap_or_else(|| {
+                Err("schema was not loaded (Decoder::prepare was not called)".into())
+            });
+        if let Some(reg) = &self.registry
+            && let Some(masked) =
+                lock(&self.aliases).fallback(id, cached.as_deref().ok(), reg.context())
+        {
+            self.warn_once(format!("alias {id}"), format!("schema {id} has incomplete or conflicting protection information; masking the whole payload"));
+            return Ok(Arc::new(masked));
+        }
+        cached
     }
 
     async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
-        let cell = lock(&self.entries)
-            .entry(schema_key(id))
-            .or_default()
-            .clone();
+        let cell = lock(&self.entries).entry(id).or_default().clone();
         cell.get_or_init(|| async { self.load(id).await.map(Arc::new).map_err(|e| e.to_string()) })
             .await
             .clone()
@@ -562,7 +639,8 @@ impl Decoder {
         let (context, schema, verified) = match id {
             SchemaId::Id(i) => {
                 let (ctx, mut schema) = reg.schema_by_id_any_context(i).await?;
-                let verified = Compiled::verify_numeric(reg, Arc::make_mut(&mut schema)).await;
+                let verified =
+                    Compiled::verify_numeric(reg, Arc::make_mut(&mut schema), None).await;
                 (ctx, schema, verified)
             }
             SchemaId::Guid(g) => {
@@ -581,9 +659,10 @@ impl Decoder {
                 }
             }
         };
+        lock(&self.aliases).observe(id, &schema, verified.is_ok());
         let protected = Contract::enabled(schema.rule_set.as_ref());
         let failure = if verified.is_err() {
-            "cannot verify protected writer schema; check the registry context and schema identity"
+            VERIFY_FAILURE
         } else {
             "cannot prepare protected writer schema; check schema syntax and access to its references"
         };
@@ -611,7 +690,7 @@ impl Decoder {
         }
         .await;
         let (compiled, contract) = match prepared {
-            Ok((compiled, contract)) => (Ok(compiled), contract),
+            Ok((compiled, contract)) => (Ok(Arc::new(compiled)), contract),
             Err(_) if protected => (Err(failure), Some(Contract::whole())),
             Err(e) => return Err(e),
         };
@@ -644,7 +723,7 @@ impl Decoder {
     }
 
     fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
-        let compiled = entry.compiled.as_ref().map_err(|e| e.to_string())?;
+        let compiled = entry.compiled.as_deref().map_err(|e| e.to_string())?;
         let payload = frame.payload;
         let encrypted_payload = entry.contract.as_ref().is_some_and(|c| c.payload);
         // Validators and decoders may include offending values in errors. Drop
@@ -681,7 +760,8 @@ impl Decoder {
                     } else {
                         selected?
                     };
-                    let v = protobuf::decode(&desc, rest).map_err(payload_error)?;
+                    let v = protobuf::decode_message(&desc, rest, entry.contract.is_some())
+                        .map_err(payload_error)?;
                     (v, Some(desc.full_name().to_string()))
                 }
             }
@@ -771,13 +851,6 @@ impl Decoder {
             tracing::warn!("{message}");
             lock(&self.warnings).push(message);
         }
-    }
-}
-
-fn schema_key(id: SchemaId) -> SchemaKey {
-    match id {
-        SchemaId::Id(i) => SchemaKey::Id(i),
-        SchemaId::Guid(g) => SchemaKey::Guid(g),
     }
 }
 

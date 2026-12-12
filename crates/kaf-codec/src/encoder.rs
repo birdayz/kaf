@@ -182,9 +182,15 @@ impl EncodeSchema {
         self.compiled.schema_type()
     }
 
-    fn input_error(&self, detail: String) -> CodecError {
+    fn input_error(&self, reg: &RegistryClient, detail: String) -> CodecError {
         let what = if self.is_key { "key" } else { "value" };
-        let reason = if self.protected {
+        let reason = if self.protected
+            || reg.protect_input(
+                self.info.context.as_deref().unwrap_or_default(),
+                self.info.id,
+                self.info.guid.as_deref(),
+                false,
+            ) {
             "protected input failed encoding or validation; check the input and writer schema"
         } else {
             &detail
@@ -233,7 +239,7 @@ impl Encoder {
             SchemaSelector::Id(id) => {
                 let (context, s) = reg.schema_by_id_any_context(*id).await?;
                 let mut schema = Arc::unwrap_or_clone(s);
-                Compiled::verify_numeric(reg, &mut schema).await?;
+                Compiled::verify_numeric(reg, &mut schema, None).await?;
                 schema.id = Some(*id);
                 (context, schema, None, None)
             }
@@ -322,32 +328,36 @@ impl Encoder {
                 Subject::parse(&name, Some(&ctx))
             }
         };
-        let (id, version, guid, protected) = if register {
+        let (id, version, effective, unreadable) = if register {
             let r = self
                 .registry
                 .register(&subject, schema, self.opts.normalize)
                 .await?;
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
-            let protected = match self.registry.schema_by_id(&subject.context, r.id).await {
-                Ok(s) => {
-                    let mut effective = Arc::unwrap_or_clone(s);
-                    if let Some(guid) = &r.guid {
-                        if effective
-                            .guid
-                            .as_ref()
-                            .is_some_and(|g| !g.eq_ignore_ascii_case(guid))
-                        {
-                            return Err(CodecError::Usage("registration and schema ID returned different GUIDs; check the registry context".into()));
-                        }
-                        effective.guid = Some(guid.clone());
-                    }
-                    Compiled::verify_numeric(&self.registry, &mut effective).await?;
-                    Contract::enabled(effective.rule_set.as_ref())
-                }
-                Err(_) => true,
+            let local = self
+                .registry
+                .schema_by_id(&subject.context, r.id)
+                .await
+                .ok();
+            let mut effective = Schema {
+                id: Some(r.id),
+                guid: r.guid,
+                schema_type: r.schema_type.unwrap_or(schema.schema_type),
+                schema: r.schema.unwrap_or_else(|| {
+                    local.as_ref().map_or(&schema.schema, |s| &s.schema).clone()
+                }),
+                references: r.references.unwrap_or_else(|| {
+                    local
+                        .as_ref()
+                        .map_or(&schema.references, |s| &s.references)
+                        .clone()
+                }),
+                metadata: r.metadata,
+                rule_set: r.rule_set,
             };
-            (r.id, r.version, r.guid, protected)
+            Compiled::verify_numeric(&self.registry, &mut effective, local.as_deref()).await?;
+            (r.id, r.version, effective, local.is_none())
         } else {
             match self
                 .registry
@@ -358,12 +368,7 @@ impl Encoder {
                     let effective = self
                         .verified_version(&subject.context, v.to_schema())
                         .await?;
-                    (
-                        v.id,
-                        Some(v.version),
-                        v.guid,
-                        Contract::enabled(effective.rule_set.as_ref()),
-                    )
+                    (v.id, Some(v.version), effective, false)
                 }
                 Err(e) if e.is_not_found() => {
                     return Err(CodecError::Usage(format!(
@@ -373,17 +378,20 @@ impl Encoder {
                 Err(e) => return Err(e.into()),
             }
         };
-        self.finish(
+        let mut resolved = self.finish(
             compiled,
             is_key,
             message_type,
             subject.context.clone(),
             Some(id),
-            guid,
+            effective.guid,
             Some(subject.qualified()),
             version,
-            protected || Contract::enabled(schema.rule_set.as_ref()),
-        )
+            Contract::enabled(effective.rule_set.as_ref())
+                || Contract::enabled(schema.rule_set.as_ref()),
+        )?;
+        resolved.protected |= unreadable;
+        Ok(resolved)
     }
 
     async fn verified_version(
@@ -391,13 +399,9 @@ impl Encoder {
         context: &str,
         mut schema: Schema,
     ) -> Result<Schema, CodecError> {
-        if schema.guid.is_some()
-            && let Some(id) = schema.id
-        {
-            if let Ok(local) = self.registry.schema_by_id(context, id).await {
-                Compiled::reconcile(&mut schema, &local)?;
-            }
-            Compiled::verify_numeric(&self.registry, &mut schema).await?;
+        if let Some(id) = schema.id {
+            let local = self.registry.schema_by_id(context, id).await.ok();
+            Compiled::verify_numeric(&self.registry, &mut schema, local.as_deref()).await?;
         }
         Ok(schema)
     }
@@ -471,6 +475,9 @@ impl Encoder {
             IdPlacement::PrefixGuid => SchemaSource::PrefixV1,
             IdPlacement::Header | IdPlacement::HeaderId => SchemaSource::Header,
         };
+        let protected = self
+            .registry
+            .protect_input(&context, id, guid.as_deref(), protected);
         let info = SchemaRef {
             format: compiled.schema_type(),
             id,
@@ -509,10 +516,10 @@ impl Encoder {
     ) -> Result<Encoded, CodecError> {
         if let Compiled::Avro(a) = &*schema.compiled {
             a.check_input_keys(bytes)
-                .map_err(|e| schema.input_error(e))?;
+                .map_err(|e| schema.input_error(&self.registry, e))?;
         }
         let value = serde_json::from_slice(bytes)
-            .map_err(|e| schema.input_error(format!("expected JSON: {e}")))?;
+            .map_err(|e| schema.input_error(&self.registry, format!("expected JSON: {e}")))?;
         self.encode_with_style(schema, &value, style)
     }
 
@@ -523,7 +530,7 @@ impl Encoder {
         value: &Json,
         style: AvroJson,
     ) -> Result<Encoded, CodecError> {
-        let fail = |e| schema.input_error(e);
+        let fail = |e| schema.input_error(&self.registry, e);
         let id = match schema.placement {
             IdPlacement::Prefix | IdPlacement::HeaderId => schema
                 .info

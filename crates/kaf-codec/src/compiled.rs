@@ -29,6 +29,15 @@ impl Compiled {
             what: what.to_string(),
             message,
         };
+        if let Some(dep) = references
+            .iter()
+            .find(|r| r.info.schema_type != schema_type)
+        {
+            return Err(err(format!(
+                "reference {:?} has type {}, expected {schema_type}; check the registered dependency",
+                dep.name, dep.info.schema_type
+            )));
+        }
         match schema_type {
             SchemaType::Avro => {
                 let refs: Vec<&str> = references.iter().map(|r| r.info.schema.as_str()).collect();
@@ -45,15 +54,14 @@ impl Compiled {
                     .map(Compiled::Protobuf)
                     .map_err(err)
             }
-            SchemaType::Json => {
-                let refs: Vec<(String, String)> = references
+            SchemaType::Json => JsonSchemaCodec::parse_refs(
+                text,
+                references
                     .iter()
-                    .map(|r| (r.name.clone(), r.info.schema.clone()))
-                    .collect();
-                JsonSchemaCodec::parse(text, &refs)
-                    .map(Compiled::Json)
-                    .map_err(err)
-            }
+                    .map(|r| (r.name.as_str(), r.info.schema.as_str())),
+            )
+            .map(Compiled::Json)
+            .map_err(err),
         }
     }
 
@@ -87,12 +95,7 @@ impl Compiled {
         context: &str,
     ) -> Result<String, CodecError> {
         let id = schema.id.take();
-        let matches = |s: &Schema| {
-            s.guid
-                .as_deref()
-                .and_then(|v| uuid::Uuid::parse_str(v).ok())
-                == Some(guid)
-        };
+        let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
         if !matches(schema) {
             return Err(CodecError::Usage("the registry returned an invalid or mismatched schema GUID; check the registry URL".into()));
         }
@@ -116,59 +119,80 @@ impl Compiled {
                 )));
             }
         };
-        Self::reconcile(schema, &destination)?;
+        Self::reconcile(schema, &[&destination])?;
         schema.id = Some(id);
         Ok(ctx)
     }
 
-    /// Also reconcile in the opposite direction. A numeric selection must
-    /// not bypass tags or conflicts returned by its verified GUID alias.
+    fn guid(schema: &Schema) -> Result<Option<uuid::Uuid>, CodecError> {
+        schema
+            .guid
+            .as_deref()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|_| {
+                CodecError::Usage(
+                    "the registry returned an invalid schema GUID; check the registry context"
+                        .into(),
+                )
+            })
+    }
+
+    /// For versions and registration results, keep the context-local ID
+    /// response until the global endpoint has also supplied its evidence.
     pub(crate) async fn verify_numeric(
         reg: &RegistryClient,
         schema: &mut Schema,
+        local: Option<&Schema>,
     ) -> Result<(), CodecError> {
-        if let Some(guid) = schema
-            .guid
-            .as_deref()
-            .and_then(|g| uuid::Uuid::parse_str(g).ok())
-            && let Ok(global) = reg.schema_by_guid(guid).await
-        {
-            Self::reconcile(schema, &global)?;
-        }
-        Ok(())
+        let guid = Self::guid(schema)?.or(local.map(Self::guid).transpose()?.flatten());
+        let global = match guid {
+            Some(guid) => reg.schema_by_guid(guid).await.ok(),
+            None => None,
+        };
+        let aliases: Vec<_> = local.into_iter().chain(global.as_deref()).collect();
+        Self::reconcile(schema, &aliases)
     }
 
-    pub(crate) fn reconcile(schema: &mut Schema, destination: &Schema) -> Result<(), CodecError> {
-        if Contract::enabled(destination.rule_set.as_ref()) {
-            if Contract::enabled(schema.rule_set.as_ref())
-                && schema.rule_set != destination.rule_set
-            {
-                return Err(CodecError::Usage("schema ID and GUID returned conflicting encryption rules; check the registry context".into()));
+    /// Decide whether the writer is protected *before* checking any pair.
+    /// Keep a learned rule even on a conflict: the decoder must fail closed.
+    fn reconcile(schema: &mut Schema, aliases: &[&Schema]) -> Result<(), CodecError> {
+        for alias in aliases {
+            if Contract::enabled(alias.rule_set.as_ref()) {
+                if Contract::enabled(schema.rule_set.as_ref()) && schema.rule_set != alias.rule_set
+                {
+                    return Err(CodecError::Usage("schema ID and GUID returned conflicting encryption rules; check the registry context".into()));
+                }
+                schema.rule_set.clone_from(&alias.rule_set);
             }
-            schema.rule_set.clone_from(&destination.rule_set);
         }
-        if let Some(meta) = &destination.metadata {
-            if schema.metadata.as_ref().is_some_and(|m| m != meta)
-                && Contract::enabled(schema.rule_set.as_ref())
-            {
-                return Err(CodecError::Usage("schema ID and GUID returned conflicting protection metadata; check the registry context".into()));
+        let protected = Contract::enabled(schema.rule_set.as_ref());
+        let mut guid = Self::guid(schema)?;
+        for alias in aliases {
+            if let Some(other) = Self::guid(alias)? {
+                if guid.is_some_and(|g| g != other) {
+                    return Err(CodecError::Usage(
+                        "the registry returned mismatched schema GUIDs; check the registry context"
+                            .into(),
+                    ));
+                }
+                guid = Some(other);
             }
-            schema.metadata.get_or_insert_with(|| meta.clone());
+            if let Some(meta) = &alias.metadata {
+                if protected && schema.metadata.as_ref().is_some_and(|m| m != meta) {
+                    return Err(CodecError::Usage("schema ID and GUID returned conflicting protection metadata; check the registry context".into()));
+                }
+                schema.metadata.get_or_insert_with(|| meta.clone());
+            }
+            if protected
+                && (schema.schema_type != alias.schema_type
+                    || schema.schema != alias.schema
+                    || schema.references != alias.references)
+            {
+                return Err(CodecError::Usage("schema ID and GUID returned conflicting protected schemas or references; check the registry context".into()));
+            }
         }
-        if Contract::enabled(schema.rule_set.as_ref())
-            && (schema.schema_type != destination.schema_type
-                || schema.schema != destination.schema
-                || schema.references != destination.references)
-        {
-            return Err(CodecError::Usage("schema ID and GUID returned conflicting protected schemas or references; check the registry context".into()));
-        }
-        if let (Some(a), Some(b)) = (&schema.guid, &destination.guid)
-            && !a.eq_ignore_ascii_case(b)
-        {
-            return Err(CodecError::Usage(
-                "the registry returned mismatched schema GUIDs; check the registry context".into(),
-            ));
-        }
+        schema.guid = guid.map(|g| g.to_string());
         Ok(())
     }
 

@@ -34,6 +34,35 @@ const CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
 const ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/vnd.schemaregistry+json; q=0.9, application/json; q=0.5";
 /// References deeper than this are treated as cycles.
 const MAX_REFERENCE_DEPTH: usize = 32;
+const MAX_REFERENCES: usize = 1024;
+const MAX_REFERENCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Count edges before expanding the DFS stack, and charge each document
+/// before copying it. One subject version can have many import names.
+#[derive(Default)]
+pub(crate) struct ReferenceBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl ReferenceBudget {
+    pub(crate) fn charge(&mut self, count: usize, bytes: usize) -> Result<(), RegistryError> {
+        self.count = self.count.saturating_add(count);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.count > MAX_REFERENCES || self.bytes > MAX_REFERENCE_BYTES {
+            return Err(RegistryError::ReferenceLimit);
+        }
+        Ok(())
+    }
+
+    fn edges(&mut self, refs: &[Reference], context: &str) -> Result<(), RegistryError> {
+        self.charge(refs.len(), 0)?;
+        for r in refs {
+            self.charge(0, context.len() + r.name.len() + r.subject.len())?;
+        }
+        Ok(())
+    }
+}
 
 /// How to authenticate against the registry.
 #[derive(Clone, Default)]
@@ -217,6 +246,10 @@ pub enum RegistryError {
         "schema references form a cycle or are nested deeper than {MAX_REFERENCE_DEPTH} levels at {0}"
     )]
     ReferenceDepth(String),
+    #[error(
+        "schema dependencies exceed the limit of {MAX_REFERENCES} references or {MAX_REFERENCE_BYTES} expanded bytes; reduce the number or size of references"
+    )]
+    ReferenceLimit,
 }
 
 fn hint(status: u16) -> &'static str {
@@ -282,7 +315,16 @@ pub struct RegistryClient {
     context: String,
     by_id: Mutex<HashMap<(String, i32), Arc<Schema>>>,
     by_guid: Mutex<HashMap<Uuid, Arc<Schema>>>,
+    // Encoder selectors (including cached replay schemas) share a client.
+    // Never forget protection found on a later key/value lookup.
+    protected_inputs: Mutex<ProtectedInputs>,
     versions: Mutex<HashMap<(String, i32), Arc<SubjectVersionInfo>>>,
+}
+
+#[derive(Default)]
+struct ProtectedInputs {
+    ids: HashSet<(String, i32)>,
+    guids: HashSet<Uuid>,
 }
 
 impl fmt::Debug for RegistryClient {
@@ -402,6 +444,7 @@ impl RegistryClient {
             context: normalize_context(&config.context),
             by_id: Mutex::default(),
             by_guid: Mutex::default(),
+            protected_inputs: Mutex::default(),
             versions: Mutex::default(),
         })
     }
@@ -420,6 +463,27 @@ impl RegistryClient {
     /// Context used first for schema ID lookups.
     pub fn context(&self) -> &str {
         &self.context
+    }
+
+    pub(crate) fn protect_input(
+        &self,
+        context: &str,
+        id: Option<i32>,
+        guid: Option<&str>,
+        enabled: bool,
+    ) -> bool {
+        let mut known = lock(&self.protected_inputs);
+        let id = id.map(|n| (context.to_owned(), n));
+        let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
+        if enabled
+            || id.as_ref().is_some_and(|k| known.ids.contains(k))
+            || guid.is_some_and(|g| known.guids.contains(&g))
+        {
+            known.ids.extend(id);
+            known.guids.extend(guid);
+            return true;
+        }
+        false
     }
 
     // ---- subjects and versions ----
@@ -805,6 +869,8 @@ impl RegistryClient {
         let mut out = Vec::new();
         let mut seen = HashMap::<_, Arc<SubjectVersionInfo>>::new();
         let mut bindings = HashSet::new();
+        let mut budget = ReferenceBudget::default();
+        budget.edges(references, context)?;
         // Iterative DFS with an explicit stack: (reference, depth, children_done).
         let mut stack: Vec<(Reference, String, usize, Option<Arc<SubjectVersionInfo>>)> =
             references
@@ -822,6 +888,7 @@ impl RegistryClient {
                 Some(info) => {
                     let alias = (info.schema_type == SchemaType::Json).then(|| r.name.clone());
                     if bindings.insert((key.clone(), alias)) {
+                        budget.charge(0, info.schema.len())?;
                         seen.insert(key, info.clone());
                         out.push(ResolvedReference {
                             name: r.name,
@@ -837,6 +904,7 @@ impl RegistryClient {
                         Version::Number(r.version)
                     };
                     let info = self.version(&subject, version, false).await?;
+                    budget.edges(&info.references, &subject.context)?;
                     let children: Vec<Reference> = info.references.clone();
                     let sub_ctx = subject.context.clone();
                     stack.push((r, ctx, depth, Some(info)));

@@ -303,11 +303,12 @@ impl AvroCodec {
             (AV::Decimal(d), Schema::Decimal(ds)) => {
                 let bytes = Vec::<u8>::try_from(d).map_err(|e| e.to_string())?;
                 check_decimal_size(bytes.len())?;
-                if decimal_digits(&bytes) > ds.precision.get() {
+                let (negative, digits) = unscaled_digits(&bytes);
+                if digits.len() > ds.precision.get() {
                     return Err(format!("decimal exceeds precision {}", ds.precision));
                 }
                 if plain {
-                    Json::String(decimal_to_string(&bytes, ds.scale))
+                    Json::String(format_decimal(negative, digits, ds.scale))
                 } else {
                     code_points(&bytes)
                 }
@@ -567,7 +568,7 @@ impl AvroCodec {
                     })?;
                 }
                 check_decimal_size(bytes.len())?;
-                if d.precision.get() < decimal_digits(&bytes) {
+                if d.precision.get() < unscaled_digits(&bytes).1.len() {
                     return Err(format!("{path}: decimal exceeds precision {}", d.precision));
                 }
                 Decimal::new(&bytes)
@@ -894,8 +895,8 @@ fn from_code_points(j: &Json) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Unscaled two's-complement big-endian bytes → exact decimal string.
-pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
+/// Sign and magnitude of an unscaled two's-complement big-endian decimal.
+fn unscaled_digits(bytes: &[u8]) -> (bool, String) {
     let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
     let mut mag: Vec<u8> = bytes.to_vec();
     if negative {
@@ -911,7 +912,10 @@ pub(crate) fn decimal_to_string(bytes: &[u8], scale: usize) -> String {
             }
         }
     }
-    let mut digits = magnitude_to_decimal(&mag);
+    (negative, magnitude_to_decimal(&mag))
+}
+
+fn format_decimal(negative: bool, mut digits: String, scale: usize) -> String {
     if digits.len() <= scale {
         digits = format!("{}{digits}", "0".repeat(scale + 1 - digits.len()));
     }
@@ -1035,10 +1039,6 @@ fn sign_extend(bytes: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut v = vec![fill; size - bytes.len()];
     v.extend_from_slice(bytes);
     Some(v)
-}
-
-fn decimal_digits(bytes: &[u8]) -> usize {
-    decimal_to_string(bytes, 0).trim_start_matches('-').len()
 }
 
 #[cfg(test)]
@@ -1816,7 +1816,12 @@ mod tests {
             ),
         ] {
             let b = decimal_from_str(s, scale).unwrap();
-            assert_eq!(decimal_to_string(&b, scale), want, "{s} -> {b:?}");
+            let (negative, digits) = unscaled_digits(&b);
+            assert_eq!(
+                format_decimal(negative, digits, scale),
+                want,
+                "{s} -> {b:?}"
+            );
         }
         assert_eq!(decimal_from_str("128", 0).unwrap(), [0, 128]);
         assert_eq!(decimal_from_str("-128", 0).unwrap(), [0x80]);

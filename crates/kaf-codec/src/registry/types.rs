@@ -196,6 +196,7 @@ impl NewSchema {
 
 /// Result of registering a schema.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
 pub struct Registered {
     pub id: i32,
     /// Returned by newer registries; looked up otherwise.
@@ -203,6 +204,18 @@ pub struct Registered {
     pub version: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guid: Option<String>,
+    // Newer providers can return a full writer. Do not copy contract data
+    // into the registration summary, but retain it for input protection.
+    #[serde(skip_serializing)]
+    pub(crate) schema_type: Option<SchemaType>,
+    #[serde(skip_serializing)]
+    pub(crate) schema: Option<String>,
+    #[serde(skip_serializing)]
+    pub(crate) references: Option<Vec<Reference>>,
+    #[serde(skip_serializing)]
+    pub(crate) metadata: Option<Value>,
+    #[serde(skip_serializing)]
+    pub(crate) rule_set: Option<Value>,
 }
 
 /// Result of a compatibility check.
