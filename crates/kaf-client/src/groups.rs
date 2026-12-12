@@ -659,6 +659,7 @@ impl Client {
         if targets.is_empty() {
             return Err(Error::Config("no partitions to commit".into()));
         }
+        reject_duplicate_targets(targets)?;
         let state = self.empty_group_state(group).await?;
         self.validate_partitions(targets.iter().map(|(t, p, _)| (t.as_str(), *p)))
             .await?;
@@ -850,7 +851,13 @@ impl Client {
         &self,
         tps: impl Iterator<Item = &'a Tp>,
     ) -> Result<HashMap<Tp, Ends>> {
-        let tps: Vec<TopicPartition> = tps.map(krafka_tp).collect();
+        // A partition asked for twice would have its answer consumed by the
+        // first lookup and fail the second (F52).
+        let tps: Vec<TopicPartition> = tps
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(krafka_tp)
+            .collect();
         if tps.is_empty() {
             return Ok(HashMap::new());
         }
@@ -891,6 +898,20 @@ impl Client {
             })
             .collect())
     }
+}
+
+/// A partition may be targeted once: two targets for it would be ambiguous
+/// (`-t t -t t`, or `--offset-map '{"0":5,"00":6}'`).
+fn reject_duplicate_targets(targets: &[(String, i32, OffsetTarget)]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (t, p, _) in targets {
+        if !seen.insert((t.as_str(), *p)) {
+            return Err(Error::Config(format!(
+                "partition {t}/{p} is listed more than once; give each partition one target"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn no_answer((t, p): &Tp) -> Error {
@@ -1320,6 +1341,20 @@ mod tests {
                 .contains("leader")
         );
         assert_eq!(lag.total_lag, 9);
+    }
+
+    #[test]
+    fn duplicate_targets_are_rejected_clearly() {
+        let t = |p, o| ("t".to_string(), p, OffsetTarget::Exact(o));
+        assert!(reject_duplicate_targets(&[t(0, 1), t(1, 1)]).is_ok());
+        let err = reject_duplicate_targets(&[t(0, 1), t(1, 1), t(0, 2)]).unwrap_err();
+        assert!(
+            err.to_string().contains("t/0 is listed more than once"),
+            "{err}"
+        );
+        // Same partition number in another topic is fine.
+        let other = ("u".to_string(), 0, OffsetTarget::Latest);
+        assert!(reject_duplicate_targets(&[t(0, 1), other]).is_ok());
     }
 
     #[test]
