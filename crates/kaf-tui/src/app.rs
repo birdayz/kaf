@@ -677,7 +677,14 @@ impl App {
                     l.table.selected = l.table.selected.saturating_sub(dropped);
                 }
             }
-            Err(e) => m.error = Some(e),
+            Err(e) => {
+                m.error = Some(e);
+                // A failed window request must not leave the in-flight flag
+                // set, or edge scrolling never loads again (review F31).
+                if let Some(w) = m.window.as_mut() {
+                    w.pending = false;
+                }
+            }
         }
     }
 
@@ -1288,6 +1295,10 @@ impl App {
             ListId::Records => {
                 if let Some(m) = &mut self.messages {
                     m.detail = !m.detail;
+                    // A hidden pane cannot keep the keys (review F71).
+                    if !m.detail {
+                        m.pane_focus = false;
+                    }
                 }
                 Vec::new()
             }
@@ -1529,6 +1540,9 @@ impl App {
             KeyCode::Char('d') if matches!(self.page(), Page::Messages(_)) => {
                 if let Some(m) = &mut self.messages {
                     m.detail = !m.detail;
+                    if !m.detail {
+                        m.pane_focus = false;
+                    }
                 }
                 Vec::new()
             }
@@ -1916,7 +1930,12 @@ impl App {
 
     fn wheel(&mut self, delta: isize) -> Vec<Effect> {
         if let Some(Overlay::Palette(p)) = &mut self.overlay {
-            p.selected = p.selected.saturating_add_signed(delta.signum());
+            let mut p2 = p.clone();
+            p2.selected = p.selected.saturating_add_signed(delta.signum());
+            let last = self.palette_matches(&p2).len().saturating_sub(1);
+            if let Some(Overlay::Palette(p)) = &mut self.overlay {
+                p.selected = p2.selected.min(last);
+            }
             return Vec::new();
         }
         self.scroll(delta)
@@ -2543,6 +2562,54 @@ mod tests {
             update: Update::Records("orders".into(), Ok(rows)),
         });
         a
+    }
+
+    #[test]
+    fn failed_window_request_clears_pending() {
+        // review F31
+        let mut a = messages_app();
+        a.messages.as_mut().unwrap().window = Some(WindowState {
+            pending: true,
+            ..WindowState::default()
+        });
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Records("orders".into(), Err(Failure::error("timeout", vec![]))),
+        });
+        let m = a.messages.as_ref().unwrap();
+        assert!(m.error.is_some());
+        assert!(!m.window.as_ref().unwrap().pending);
+    }
+
+    #[test]
+    fn hiding_the_detail_pane_drops_pane_focus() {
+        // review F71
+        let mut a = messages_app();
+        key(&mut a, KeyCode::Tab);
+        assert!(a.messages.as_ref().unwrap().pane_focus);
+        key(&mut a, KeyCode::Char('d'));
+        let m = a.messages.as_ref().unwrap();
+        assert!(!m.detail && !m.pane_focus);
+    }
+
+    #[test]
+    fn palette_wheel_stops_at_the_last_match() {
+        // review F70
+        let mut a = app();
+        key(&mut a, KeyCode::Char(':'));
+        for _ in 0..200 {
+            a.wheel(1);
+        }
+        let Some(Overlay::Palette(p)) = a.overlay.clone() else {
+            panic!("palette open");
+        };
+        let last = a.palette_matches(&p).len() - 1;
+        assert_eq!(p.selected, last);
+        a.wheel(-1);
+        let Some(Overlay::Palette(p)) = &a.overlay else {
+            panic!("palette open");
+        };
+        assert_eq!(p.selected, last - 1);
     }
 
     // ---- virtual window ----
