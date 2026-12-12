@@ -20,6 +20,16 @@ fn brokers() -> Option<String> {
     }
 }
 
+/// Redpanda 23.1/23.3 (the matrix rows set `KAF_TEST_BROKER_ROW`) answer
+/// OffsetDelete with GROUP_SUBSCRIBED_TO_TOPIC for empty admin-only groups
+/// that nobody is subscribed to; later versions and Kafka delete the offsets.
+fn refuses_offset_delete_of_empty_groups() -> bool {
+    matches!(
+        std::env::var("KAF_TEST_BROKER_ROW").as_deref(),
+        Ok("redpanda-23.1" | "redpanda-23.3")
+    )
+}
+
 fn unique(prefix: &str) -> String {
     kaf_testkit::unique(&format!("groups-it-{prefix}"))
 }
@@ -366,6 +376,30 @@ async fn offsets_only_group_lifecycle() {
         .delete_committed_offsets(&f.group, &all)
         .await
         .unwrap();
+    if refuses_offset_delete_of_empty_groups() {
+        // Protocol limitation of old Redpanda: every partition is refused, by
+        // name, and nothing changes; the group stays empty and deletable.
+        assert_eq!(out.len(), PARTITIONS as usize, "{out:?}");
+        for (p, o) in (0..PARTITIONS).zip(&out) {
+            assert_eq!((o.topic.as_str(), o.partition), (f.topic.as_str(), p));
+            let e = o.error.as_deref().unwrap_or_default();
+            assert!(e.starts_with("GROUP_SUBSCRIBED_TO_TOPIC"), "{out:?}");
+        }
+        let kept = f.client.committed_offsets(&f.group, None).await.unwrap();
+        let kept: Vec<_> = kept.iter().map(|c| (c.partition, c.offset)).collect();
+        let want: Vec<_> = (0..PARTITIONS).map(|p| (p, Some(3))).collect();
+        assert_eq!(kept, want, "offsets must be unaffected");
+        let d = f.client.describe_group(&f.group).await.unwrap();
+        assert_eq!(d.state, "Empty");
+        assert!(d.members.is_empty());
+        f.client.delete_group(&f.group).await.unwrap();
+        assert!(matches!(
+            f.client.describe_group(&f.group).await,
+            Err(Error::GroupNotFound(_))
+        ));
+        f.cleanup().await;
+        return;
+    }
     assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
 
     let exists = f

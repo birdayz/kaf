@@ -858,13 +858,7 @@ async fn delete_offsets(
         ),
     )?;
     let outcomes = client.delete_committed_offsets(group, &tps).await?;
-    report(outcomes, |o| {
-        if o.contains("GROUP_SUBSCRIBED_TO_TOPIC") {
-            Some("the group's active members are subscribed to this topic; stop them first")
-        } else {
-            None
-        }
-    })?;
+    report(outcomes, subscribed_hint)?;
     note(&format!(
         "Deleted {with_commit} committed offset{} of group {group}.",
         plural(with_commit)
@@ -1275,6 +1269,15 @@ fn parse_partition(s: &str) -> anyhow::Result<i32> {
         .ok_or_else(|| anyhow::anyhow!("invalid partition {s:?} in --offset-map"))
 }
 
+/// Kafka refuses OffsetDelete while members are subscribed; Redpanda 23.x
+/// also does for empty groups, so "stop them first" may not apply.
+fn subscribed_hint(error: &str) -> Option<&'static str> {
+    error.contains("GROUP_SUBSCRIBED_TO_TOPIC").then_some(
+        "members of the group may still be subscribed to this topic; stop them, or check `kaf group describe`. \
+         Redpanda 23.x refuses this even for empty groups: the offsets stay, `kaf group delete` removes them with the group",
+    )
+}
+
 /// Prints per-partition failures and fails if there were any.
 fn report(
     outcomes: Vec<PartitionOutcome>,
@@ -1338,6 +1341,12 @@ mod tests {
         assert_eq!(s[0], "w0");
         assert!(s[1].starts_with("5014 more problems"), "{}", s[1]);
         assert_eq!(summarize(&many, true).len(), 5015);
+    }
+
+    #[test]
+    fn subscribed_error_gets_a_hint() {
+        assert!(subscribed_hint("GROUP_SUBSCRIBED_TO_TOPIC: x").is_some());
+        assert!(subscribed_hint("UNKNOWN_TOPIC_OR_PARTITION").is_none());
     }
 
     #[test]
