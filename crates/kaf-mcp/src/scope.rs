@@ -31,6 +31,8 @@ pub enum ScopeError {
     Access(#[from] AccessError),
     #[error("--all-clusters: the config has no clusters; add one with `kaf config add-cluster`")]
     NoClusters,
+    #[error("--clusters names no cluster (only blank entries); list at least one cluster name")]
+    EmptyClusters,
     #[error("default cluster {0:?} (-c) is not in --clusters")]
     DefaultNotInScope(String),
     #[error(
@@ -129,6 +131,9 @@ impl Scope {
                 if !n.is_empty() && !names.iter().any(|x: &String| x == n) {
                     names.push(n.to_string());
                 }
+            }
+            if names.is_empty() {
+                return Err(ScopeError::EmptyClusters);
             }
             names
         };
@@ -229,6 +234,20 @@ clusters:
 
     fn sel() -> Selection {
         Selection::default()
+    }
+
+    #[test]
+    fn blank_clusters_list_is_an_error_not_a_panic() {
+        for list in [vec![","], vec![" "], vec!["", " "]] {
+            let clusters = list
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(String::from)
+                .collect();
+            let err =
+                Scope::build(&cfg(), &Selection { clusters, ..sel() }, Tier::Admin).unwrap_err();
+            assert!(matches!(err, ScopeError::EmptyClusters), "{err}");
+        }
     }
 
     #[test]
