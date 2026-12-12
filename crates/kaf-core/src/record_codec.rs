@@ -266,6 +266,15 @@ impl RecordEncoder {
             } else {
                 record.value = encoded;
             }
+            // The side was re-encoded, so a schema ID header that came with
+            // the input describes the old bytes. Readers trust the header
+            // over a payload prefix, so drop it before adding a new one.
+            let stale = if is_key {
+                kaf_codec::wire::KEY_SCHEMA_ID_HEADER
+            } else {
+                kaf_codec::wire::VALUE_SCHEMA_ID_HEADER
+            };
+            record.headers.retain(|h| h.key != stale);
             if let Some((name, value)) = header {
                 record.headers.retain(|h| h.key != name);
                 record
@@ -340,14 +349,7 @@ impl RecordEncoder {
             }),
             _ => return Ok(None),
         };
-        let key = (
-            format!(
-                "{selector:?}{}",
-                info.context.as_deref().unwrap_or_default()
-            ),
-            placement,
-            info.message_type.clone(),
-        );
+        let key = input_key(&selector, info, placement, is_key);
         if let Some(hit) = lock(&self.from_input).get(&key) {
             return Ok(Some(InputSchema::Registry(hit.clone())));
         }
@@ -372,8 +374,27 @@ impl RecordEncoder {
     }
 }
 
-/// (selector and context, placement, message type) of input schema info.
-type InputKey = (String, IdPlacement, Option<String>);
+/// (selector and context, placement, message type, is_key) of input schema
+/// info. `is_key` matters: the resolved schema decides the header name and
+/// error wording, so a key and a value with the same schema must not share it.
+type InputKey = (String, IdPlacement, Option<String>, bool);
+
+fn input_key(
+    selector: &SchemaSelector,
+    info: &SchemaInfo,
+    placement: IdPlacement,
+    is_key: bool,
+) -> InputKey {
+    (
+        format!(
+            "{selector:?}{}",
+            info.context.as_deref().unwrap_or_default()
+        ),
+        placement,
+        info.message_type.clone(),
+        is_key,
+    )
+}
 
 /// Encoded bytes plus the schema ID header for header placement.
 type EncodedParts = (Vec<u8>, Option<(&'static str, Vec<u8>)>);
@@ -444,6 +465,56 @@ mod tests {
         // Explicit-format errors become warnings, not panics.
         assert!(dec.decode("t", &[], &[0x92], false).is_none());
         assert_eq!(dec.0.take_warnings().len(), 1);
+    }
+
+    /// A schema-ID header from jsonl input must not outlive re-encoding of
+    /// its side (it would override the new payload's prefix on read).
+    #[tokio::test]
+    async fn re_encoding_drops_the_stale_schema_id_header() {
+        let enc = RecordEncoder::new(None, "t", EncodeSettings::default())
+            .await
+            .unwrap();
+        let mut r = ProduceRecord {
+            key: Some(Bytes::from_static(br#"{"k":1}"#)),
+            value: Some(Bytes::from_static(br#"{"a":1}"#)),
+            headers: vec![
+                Header::new(
+                    kaf_codec::wire::VALUE_SCHEMA_ID_HEADER,
+                    Some(Bytes::from_static(b"stale")),
+                ),
+                Header::new(
+                    kaf_codec::wire::KEY_SCHEMA_ID_HEADER,
+                    Some(Bytes::from_static(b"keep")),
+                ),
+                Header::new("other", Some(Bytes::from_static(b"x"))),
+            ],
+            ..Default::default()
+        };
+        let info = SchemaInfo {
+            format: "msgpack".into(),
+            ..Default::default()
+        };
+        // Only the value is re-encoded: its header goes, the key's stays.
+        enc.encode("t", &mut r, None, Some(&info)).await.unwrap();
+        let names: Vec<&str> = r.headers.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(names, [kaf_codec::wire::KEY_SCHEMA_ID_HEADER, "other"]);
+        enc.encode("t", &mut r, Some(&info), None).await.unwrap();
+        let names: Vec<&str> = r.headers.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(names, ["other"]);
+    }
+
+    #[test]
+    fn input_schema_cache_key_separates_key_and_value() {
+        let sel = SchemaSelector::Id(7);
+        let info = SchemaInfo {
+            format: "avro".into(),
+            id: Some(7),
+            ..Default::default()
+        };
+        let k = input_key(&sel, &info, IdPlacement::Header, true);
+        let v = input_key(&sel, &info, IdPlacement::Header, false);
+        assert_ne!(k, v);
+        assert_eq!(k, input_key(&sel, &info, IdPlacement::Header, true));
     }
 
     #[tokio::test]
