@@ -27,6 +27,8 @@ kaf-testkit.workspace = true
 insta.workspace = true
 rmcp = { workspace = true, features = ["client"] }
 tempfile.workspace = true
+# Paused clock for the deadline tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
