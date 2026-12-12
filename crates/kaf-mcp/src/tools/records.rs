@@ -219,6 +219,12 @@ struct Decoding {
     decoder: Option<Arc<Decoder>>,
 }
 
+impl AsRef<DecoderChain> for Decoding {
+    fn as_ref(&self) -> &DecoderChain {
+        &self.chain
+    }
+}
+
 impl Decoding {
     fn new(ctx: &Ctx, c: &ScopedCluster) -> Result<Self, ToolError> {
         let Some(registry) = ctx.registry_of(c)? else {
@@ -358,8 +364,51 @@ fn read_deadline(started: tokio::time::Instant) -> tokio::time::Instant {
     started + READ_BUDGET
 }
 
-pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, ToolError> {
+/// What `setup_and_read` hands back: the opened source, whatever else the setup
+/// produced, and the outcome of the read.
+struct Read<S, D, X> {
+    stream: S,
+    decoder: D,
+    extra: X,
+    result: Result<(Vec<Record>, Positions, bool), kaf_core::client::Error>,
+}
+
+/// Runs `setup` (connecting, opening the stream) and then reads, with the read
+/// budget counted from *here*, before the setup starts. This is the only
+/// place that takes the start time, and tests drive it, so the clock can't
+/// drift to after the setup unnoticed.
+async fn setup_and_read<S, D, X>(
+    setup: impl std::future::Future<Output = Result<(S, D, X), ToolError>>,
+    filter: &RecordFilter,
+    exact: bool,
+    max_value: usize,
+    limit: usize,
+) -> Result<Read<S, D, X>, ToolError>
+where
+    S: BatchSource,
+    D: AsRef<DecoderChain>,
+{
     let started = tokio::time::Instant::now();
+    let (mut stream, decoder, extra) = setup.await?;
+    let result = read_records(
+        &mut stream,
+        filter,
+        decoder.as_ref(),
+        exact,
+        max_value,
+        limit,
+        read_deadline(started),
+    )
+    .await;
+    Ok(Read {
+        stream,
+        decoder,
+        extra,
+        result,
+    })
+}
+
+pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, ToolError> {
     let start = args
         .start
         .as_deref()
@@ -386,39 +435,45 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
             .map_err(|e| ToolError::invalid(e.to_string()))?,
     };
     let exact = args.decode == Some(false);
-    let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Read).await?;
-    let err = |e| ToolError::from_client(e, &c.name);
-    let decoding = Decoding::new(ctx, c)?;
-    let mut partitions = args.partitions.clone();
-    if let (Some(key), None) = (&args.key, &partitions) {
-        let n = client.partition_count(&args.topic).await.map_err(err)?;
-        partitions = strategy(c)?
-            .partition_for_key(key.as_bytes(), n)
-            .map(|p| vec![p]);
-    }
-    let mut stream = Box::pin(cached_consume(
-        &client,
-        cache_for_cluster(ctx.scope.cache_config(), &c.profile.cluster),
-        &ConsumeOptions {
-            topic: args.topic.clone(),
-            partitions,
-            start,
-            follow: false,
-            read_committed: false,
+    let Read {
+        mut stream,
+        decoder: decoding,
+        extra: c,
+        result: read,
+    } = setup_and_read(
+        async {
+            let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Read).await?;
+            let err = |e| ToolError::from_client(e, &c.name);
+            let decoding = Decoding::new(ctx, c)?;
+            let mut partitions = args.partitions.clone();
+            if let (Some(key), None) = (&args.key, &partitions) {
+                let n = client.partition_count(&args.topic).await.map_err(err)?;
+                partitions = strategy(c)?
+                    .partition_for_key(key.as_bytes(), n)
+                    .map(|p| vec![p]);
+            }
+            let stream = Box::pin(cached_consume(
+                &client,
+                cache_for_cluster(ctx.scope.cache_config(), &c.profile.cluster),
+                &ConsumeOptions {
+                    topic: args.topic.clone(),
+                    partitions,
+                    start,
+                    follow: false,
+                    read_committed: false,
+                },
+            ))
+            .await
+            .map_err(err)?;
+            Ok((stream, decoding, c))
         },
-    ))
-    .await
-    .map_err(err)?;
-    let read = read_records(
-        &mut stream,
         &filter,
-        &decoding.chain,
         exact,
         max_value,
         limit,
-        read_deadline(started),
     )
-    .await;
+    .await?;
+    let err = |e| ToolError::from_client(e, &c.name);
     let source = stream.source().to_string();
     // Closing releases connections; a failure here doesn't lose the result.
     let _ = stream.close().await;
@@ -1096,28 +1151,38 @@ mod tests {
         assert_eq!(next[&0].0, 6);
     }
 
+    struct Chain(DecoderChain);
+
+    impl AsRef<DecoderChain> for Chain {
+        fn as_ref(&self) -> &DecoderChain {
+            &self.0
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn setup_time_is_charged_to_the_read_budget() {
         let started = tokio::time::Instant::now();
-        // Connecting and opening the stream takes 3 s of the call.
-        tokio::time::sleep(Duration::from_secs(3)).await;
         let three_s = Duration::from_secs(3);
-        let mut src = script(vec![
-            (three_s, vec![rec(5, b"a")]),
-            (three_s, vec![rec(6, b"b")]),
-            (three_s, vec![rec(7, b"c")]),
-        ]);
-        let (out, next, truncated) = read_records(
-            &mut src,
+        // The real entry point: connecting and opening the stream takes 3 s
+        // of the call, then each batch takes 3 s more.
+        let Read { result, .. } = setup_and_read(
+            async {
+                tokio::time::sleep(three_s).await;
+                let src = script(vec![
+                    (three_s, vec![rec(5, b"a")]),
+                    (three_s, vec![rec(6, b"b")]),
+                    (three_s, vec![rec(7, b"c")]),
+                ]);
+                Ok((src, Chain(DecoderChain::default()), ()))
+            },
             &RecordFilter::default(),
-            &DecoderChain::default(),
             true,
             100,
             10,
-            read_deadline(started),
         )
         .await
         .unwrap();
+        let (out, next, truncated) = result.unwrap();
         // Batch 1 arrives at 6 s; batch 2 would arrive at 9 s, after the
         // 8 s cutoff. A clock started after setup would have allowed it.
         assert!(truncated);
