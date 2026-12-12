@@ -1,0 +1,84 @@
+# Services as found in a namespace with a Bitnami chart, a Redpanda Helm
+# release without the operator, a hand-written StatefulSet and a
+# Strimzi-managed Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: bitnami-kafka
+  namespace: data
+  labels: {app.kubernetes.io/name: kafka, app.kubernetes.io/instance: bitnami}
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.12.7
+  selector: {app.kubernetes.io/name: kafka, app.kubernetes.io/instance: bitnami}
+  ports:
+    - {name: tcp-client, port: 9092, protocol: TCP, targetPort: client}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bitnami-kafka-controller-headless
+  namespace: data
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: kafka, app.kubernetes.io/instance: bitnami}
+  ports:
+    - {name: tcp-interbroker, port: 9094, protocol: TCP, targetPort: interbroker}
+    - {name: tcp-client, port: 9092, protocol: TCP, targetPort: client}
+    - {name: tcp-controller, port: 9093, protocol: TCP, targetPort: controller}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rp-helm
+  namespace: data
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: redpanda, app.kubernetes.io/instance: rp-helm}
+  ports:
+    - {name: admin, port: 9644, targetPort: 9644}
+    - {name: http, port: 8082, targetPort: 8082}
+    - {name: kafka, port: 9093, targetPort: 9093}
+    - {name: rpc, port: 33145, targetPort: 33145}
+    - {name: schemaregistry, port: 8081, targetPort: 8081}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: plain-headless
+  namespace: data
+spec:
+  clusterIP: None
+  selector: {app: plain-kafka}
+  ports:
+    - {name: broker, port: 29092}
+    - {name: controller, port: 9093}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: my-cluster-kafka-brokers
+  namespace: kafka
+  labels: {strimzi.io/cluster: my-cluster, strimzi.io/kind: Kafka}
+spec:
+  clusterIP: None
+  ports:
+    - {name: tcp-clients, port: 9092}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: my-cluster-kafka-bootstrap
+  namespace: kafka
+spec:
+  ports:
+    - {name: tcp-clients, port: 9092}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: data
+spec:
+  ports:
+    - {name: pg, port: 5432}

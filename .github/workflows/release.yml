@@ -1,0 +1,333 @@
+# Builds the release artifacts of every platform and drafts the GitHub release.
+#
+#   git tag v2.0.0 && git push origin v2.0.0
+#
+# A tag push builds everything, then creates a *draft* release with the archives, the
+# desktop app (AppImage, dmg; when the desktop crate exists), SHA256SUMS with its Sigstore
+# signature and build provenance, the install scripts and the rendered package files
+# (Homebrew formula and cask, AUR PKGBUILDs). Publishing the draft triggers publish.yml
+# (container image, Homebrew tap, AUR, Krew). Running this workflow by hand
+# (workflow_dispatch) is a dry run: it builds and renders, signs and publishes nothing.
+#
+# No dependency cache in this workflow on purpose: a poisoned cache must not be able to
+# reach a release binary. Why not cargo-dist: see docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      desktop: ${{ steps.v.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Version, tag and changelog must agree
+        id: v
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          cargo metadata --no-deps --locked --format-version 1 > metadata.json
+          version=$(jq -r '.packages[] | select(.name == "kaf") | .version' metadata.json)
+          if [ "$REF_TYPE" = tag ]; then
+            tag="$REF_NAME"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::tag $tag does not match the kaf crate version $version (workspace.package.version)"
+              exit 1
+            fi
+          else
+            tag="v$version"
+          fi
+          cargo run --locked -q -p xtask -- changelog --version "$version" > /dev/null
+          # The desktop app: a workspace crate named kaf-app*. Without one the desktop jobs are skipped.
+          desktop=$(jq -r '[.packages[] | select(.name | test("^kaf-app")) | .name][0] // ""' metadata.json)
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "desktop=$desktop"
+            case "$version" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: plan
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            packages: musl-tools
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            packages: musl-tools
+          - name: darwin-universal
+            os: macos-15
+            target: universal-apple-darwin
+          - name: windows-amd64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: >-
+            ${{ matrix.target == 'universal-apple-darwin' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
+      - name: Install musl-gcc (ring and mimalloc compile C for musl)
+        if: matrix.packages
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: scripts/ci/apt-install.sh "$PACKAGES"
+
+      # Vendored krafka (vendor/krafka, [patch.crates-io]) and the release profile
+      # (opt-level, thin LTO, strip, unwinding panics) come from Cargo.toml; mimalloc is
+      # used on musl automatically.
+      - name: Build
+        if: matrix.target != 'universal-apple-darwin'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          # A static C runtime on Windows: no VC++ redistributable needed.
+          # musl: strip at link time (`strip = true` only strips debug info there).
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || (contains(matrix.target, 'musl') && '-C link-arg=-s' || '') }}
+        run: cargo build --release --locked --target "$TARGET" -p kaf
+
+      - name: Build (macOS, both architectures, then one universal binary)
+        if: matrix.target == 'universal-apple-darwin'
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin -p kaf
+          cargo build --release --locked --target aarch64-apple-darwin -p kaf
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/kaf \
+            target/x86_64-apple-darwin/release/kaf target/aarch64-apple-darwin/release/kaf
+          lipo -info target/universal-apple-darwin/release/kaf
+
+      - name: Smoke test the binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          exe=target/$TARGET/release/kaf
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          "$exe" --version
+          "$exe" --help > /dev/null
+          "$exe" topics --help > /dev/null
+          if command -v file > /dev/null; then file "$exe"; fi
+          ls -l "$exe"
+          if [ "$RUNNER_OS_NAME" = Linux ] && ldd "$exe" 2>&1 | grep -qv "not a dynamic\|statically linked"; then
+            echo "::error::$exe is not statically linked"; exit 1
+          fi
+
+      - name: Archive (binary, LICENSE, README, man pages, completions)
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          exe=target/$TARGET/release/kaf
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          cargo run --locked -q -p xtask -- package --tag "$TAG" --target "$TARGET" --bin "$exe" --out dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archive-${{ matrix.name }}
+          path: dist/kaf_*
+          if-no-files-found: error
+
+  # The desktop app for Linux: built in Ubuntu 22.04 (glibc 2.35) and packed as an AppImage
+  # that bundles its libraries (packaging/desktop/linux/). Skipped while no kaf-app* crate exists.
+  desktop-linux:
+    needs: plan
+    if: needs.plan.outputs.desktop != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build the AppImage in ubuntu:22.04
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e TAG -e APP_PACKAGE -e OUT=dist \
+            ubuntu:22.04 packaging/desktop/linux/build-in-container.sh
+          sudo chown -R "$(id -u):$(id -g)" dist
+      - name: Check the AppImage (glibc floor, bundled libraries, desktop entry)
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: packaging/desktop/linux/check-appimage.sh "dist/kaf-desktop_${TAG}_linux_amd64.AppImage"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-linux
+          path: dist/kaf-desktop_*.AppImage
+          if-no-files-found: error
+
+  # Kaf.app and the dmg, one universal binary. Unsigned unless the Apple secrets are set
+  # (docs/releasing.md, "Signing the macOS app").
+  desktop-macos:
+    needs: plan
+    if: needs.plan.outputs.desktop != ''
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - name: Build both architectures and make one universal binary
+        env:
+          APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin -p "$APP_PACKAGE"
+          cargo build --release --locked --target aarch64-apple-darwin -p "$APP_PACKAGE"
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output "target/universal-apple-darwin/release/$APP_PACKAGE" \
+            "target/x86_64-apple-darwin/release/$APP_PACKAGE" "target/aarch64-apple-darwin/release/$APP_PACKAGE"
+          lipo -info "target/universal-apple-darwin/release/$APP_PACKAGE"
+      - name: Import the signing certificate (only when the secret is set)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          [ -n "$APPLE_CERTIFICATE" ] || { echo "no APPLE_CERTIFICATE: the app will be unsigned"; exit 0; }
+          keychain="$RUNNER_TEMP/kaf.keychain-db"
+          password=$(uuidgen)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain
+          rm "$RUNNER_TEMP/cert.p12"
+      - name: Kaf.app and dmg
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
+          OUT: dist
+          REQUIRE_ICNS: "1"
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: BIN="target/universal-apple-darwin/release/$APP_PACKAGE" packaging/desktop/macos/build-app.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-macos
+          path: dist/kaf-desktop_*.dmg
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build, desktop-linux, desktop-macos]
+    # The desktop jobs may be skipped; the CLI build may not.
+    if: ${{ !cancelled() && needs.build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.desktop-linux.result) && contains(fromJSON('["success", "skipped"]'), needs.desktop-macos.result) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # the draft release
+      id-token: write # keyless signing and provenance
+      attestations: write # build provenance
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      PUBLISH: ${{ github.ref_type == 'tag' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: "{archive-*,desktop-*}"
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS, Homebrew formula and cask, PKGBUILDs, release notes
+        run: |
+          cargo run --locked -q -p xtask -- render --tag "$TAG" --dist dist --out dist --repo .
+          {
+            cargo run --locked -q -p xtask -- changelog --version "$VERSION"
+            echo
+            echo "### Verify your download"
+            echo
+            echo '```sh'
+            echo 'sha256sum --check --ignore-missing SHA256SUMS'
+            echo "cosign verify-blob --bundle SHA256SUMS.sigstore.json \\"
+            echo "  --certificate-identity-regexp '^https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/v' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS"
+            echo "gh attestation verify kaf_${TAG}_linux_amd64.tar.gz --repo $GITHUB_REPOSITORY"
+            echo '```'
+          } > dist/notes.md
+          cp packaging/install.sh dist/kaf-installer.sh
+          cp packaging/install.ps1 dist/kaf-installer.ps1
+          ls -l dist
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        if: env.PUBLISH == 'true'
+      - name: Sign SHA256SUMS (keyless, Sigstore)
+        if: env.PUBLISH == 'true'
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Build provenance for every artifact in SHA256SUMS
+        if: env.PUBLISH == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: dist
+      - name: Draft the GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          [ "$PRERELEASE" = true ] && flags="--prerelease"
+          files=()
+          for f in dist/kaf_* dist/kaf-desktop_* dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/kaf.rb dist/kaf-desktop.rb \
+            dist/kaf-bin.PKGBUILD dist/kaf-desktop-bin.PKGBUILD dist/kaf-installer.sh dist/kaf-installer.ps1; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          # shellcheck disable=SC2086
+          gh release create "$TAG" --draft --verify-tag $flags \
+            --title "kaf $VERSION" --notes-file dist/notes.md "${files[@]}"

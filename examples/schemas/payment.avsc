@@ -1,0 +1,1 @@
+{"type":"record","name":"Payment","namespace":"shop","fields":[{"name":"id","type":"long"},{"name":"order_id","type":"long"},{"name":"amount","type":"double"},{"name":"currency","type":"string"}]}

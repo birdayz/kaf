@@ -1,0 +1,301 @@
+# Everything that ends up on users' machines other than the binary itself, checked on every
+# change to it: the AUR packages (kaf-bin, kaf-desktop-bin, kaf-git: srcinfo, namcap, and a real
+# build of kaf-git from this checkout), Homebrew and Krew files, the install scripts (against a
+# fake release served on localhost), the desktop packaging and the container image.
+# The artifacts are built for real by release.yml; this workflow keeps its inputs honest.
+name: Packaging
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "packaging/**"
+      - "scripts/ci/**"
+      - "crates/xtask/**"
+      - "crates/kaf-app*/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "assets/brand/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/packaging.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/publish.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "scripts/ci/**"
+      - "crates/xtask/**"
+      - "crates/kaf-app*/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "assets/brand/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/packaging.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/publish.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: packaging-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # xtask renders the Homebrew, cask and PKGBUILD templates (with zero checksums) exactly as
+  # the release does; the files are checked here and handed to the AUR jobs.
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: xtask
+          save-if: false
+      - run: cargo test --locked -p xtask
+      - name: Render the templates
+        run: cargo run --locked -q -p xtask -- render --tag v0.0.0-ci --dist dist --out rendered --repo . --placeholder
+      - name: Homebrew formula and cask are valid Ruby; the desktop entry is valid
+        run: |
+          ruby -c rendered/kaf.rb
+          ruby -c rendered/kaf-desktop.rb
+          scripts/ci/apt-install.sh desktop-file-utils
+          desktop-file-validate packaging/desktop/kaf-desktop.desktop
+      - name: The Krew manifest has what the index requires
+        run: python3 scripts/ci/check-krew.py packaging/krew/kaf.yaml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rendered
+          path: rendered
+
+  aur:
+    name: aur (${{ matrix.package }})
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [kaf-bin, kaf-desktop-bin, kaf-git]
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm git namcap sudo rust
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Full history: makepkg clones this checkout (kaf-git) and needs the commit reachable.
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rendered
+          path: rendered
+      - name: A build user (makepkg refuses to run as root)
+        run: |
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          git config --system --add safe.directory '*'
+          mkdir /pkg
+          if [ "${{ matrix.package }}" = kaf-git ]; then
+            cp packaging/aur/kaf-git/PKGBUILD /pkg/PKGBUILD
+            # Build this checkout instead of the published repository: makepkg clones it with
+            # --mirror, so the commit (a PR merge commit, detached) must hang from a branch.
+            git branch -f ci-head HEAD
+            # shellcheck disable=SC2016  # $url is a PKGBUILD variable, not ours
+            sed -i 's|git+$url.git|git+file://'"$PWD"'#commit='"$(git rev-parse HEAD)"'|' /pkg/PKGBUILD
+            grep -q "git+file://" /pkg/PKGBUILD
+          else
+            cp "rendered/${{ matrix.package }}.PKGBUILD" /pkg/PKGBUILD
+          fi
+          chown -R builder /pkg
+      - name: .SRCINFO (what the AUR needs next to the PKGBUILD)
+        working-directory: /pkg
+        run: |
+          su builder -c 'makepkg --printsrcinfo > .SRCINFO'
+          cat .SRCINFO
+          grep -q "^pkgbase = ${{ matrix.package }}$" .SRCINFO
+          grep -q "^\s*pkgdesc = ." .SRCINFO
+          grep -q "^\s*license = " .SRCINFO
+      - name: namcap on the PKGBUILD (errors fail, warnings are shown)
+        working-directory: /pkg
+        run: |
+          namcap PKGBUILD | tee /tmp/namcap.txt
+          if grep -E "(^| )E: " /tmp/namcap.txt; then exit 1; fi
+      # The source package builds here; aur-bin tests the two binary packages from local assets.
+      - name: Build kaf-git from this checkout
+        if: matrix.package == 'kaf-git'
+        working-directory: /pkg
+        run: su builder -c 'makepkg --syncdeps --noconfirm --force'
+      - name: namcap on the built package, install it, run it
+        if: matrix.package == 'kaf-git'
+        working-directory: /pkg
+        run: |
+          namcap ./*.pkg.tar.zst | tee /tmp/namcap-pkg.txt
+          if grep -E "(^| )E: " /tmp/namcap-pkg.txt; then exit 1; fi
+          pacman -U --noconfirm ./*.pkg.tar.zst
+          kaf --version
+          test -L /usr/bin/kubectl-kaf
+          # The Arch container image does not extract man pages (NoExtract): ask the package.
+          files=$(pacman -Ql kaf-git)
+          for f in man/man1/kaf.1.gz bash-completion/completions/kaf zsh/site-functions/_kaf \
+            fish/vendor_completions.d/kaf.fish licenses/kaf-git/LICENSE; do
+            grep -q "/usr/share/$f$" <<< "$files" || { echo "kaf-git lacks $f"; exit 1; }
+          done
+          kaf completion bash | grep -q COMPLETE
+
+  # kaf-bin and kaf-desktop-bin cannot be built from a placeholder render (their sources are release
+  # assets), so this builds a fake release (the static musl kaf packed by xtask, a tiny real AppImage
+  # made by the desktop packaging script), serves it on localhost and runs makepkg, namcap and the
+  # installed binaries in an Arch container (scripts/ci/test-aur-bin.sh).
+  aur-bin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: aur-bin
+          save-if: false
+      - run: scripts/ci/apt-install.sh musl-tools squashfs-tools
+      - run: cargo build --locked --target x86_64-unknown-linux-musl -p kaf
+      - run: KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh
+
+  install-scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: install.sh (Linux, bash and dash)
+        run: |
+          INSTALL_SHELL=bash scripts/ci/test-install.sh
+          scripts/ci/apt-install.sh dash
+          # The installer is POSIX sh: run the same checks under dash.
+          INSTALL_SHELL=dash scripts/ci/test-install.sh
+      - name: install.ps1 (PowerShell on Linux)
+        run: scripts/ci/test-install-ps1.sh
+
+  install-alpine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # musl and busybox: wget/curl, tar and sha256sum from busybox, ash as /bin/sh.
+      - name: install.sh on Alpine
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo alpine:3.21 sh -c \
+            'apk add --no-cache bash curl python3 tar >/dev/null && bash scripts/ci/test-install.sh'
+
+  install-macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: install.sh syntax and help under the system sh
+        run: |
+          /bin/sh -n packaging/install.sh
+          /bin/sh packaging/install.sh --help
+      - name: Kaf.app and the dmg around a fake binary
+        run: scripts/ci/test-macos-app.sh
+
+  install-windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: install.ps1 on Windows
+        shell: bash
+        env:
+          PWSH: ${{ matrix.shell }}
+        run: scripts/ci/test-install-ps1.sh
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build from source (default target)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: kaf:ci
+          cache-from: type=gha,scope=docker
+          cache-to: type=gha,scope=docker,mode=max
+      - name: The image runs as non-root, starts, and is small
+        run: |
+          docker run --rm kaf:ci --version
+          docker run --rm kaf:ci completion bash | grep -q COMPLETE
+          user=$(docker image inspect kaf:ci --format '{{.Config.User}}')
+          [ "$user" != "" ] && [ "$user" != "0" ] && [ "$user" != "root" ] || { echo "image runs as root"; exit 1; }
+          size=$(docker image inspect kaf:ci --format '{{.Size}}')
+          echo "image size: $((size / 1000000)) MB"
+          [ "$size" -lt 90000000 ] || { echo "::error::image is larger than 90 MB"; exit 1; }
+      - name: The prebuilt target (what publish.yml pushes) takes binaries from dist/
+        run: |
+          id=$(docker create kaf:ci)
+          mkdir -p dist/linux_amd64 dist/linux_arm64
+          docker cp "$id:/usr/local/bin/kaf" dist/linux_amd64/kaf
+          docker cp "$id:/usr/local/bin/kaf" dist/linux_arm64/kaf
+          docker rm "$id"
+          docker buildx build --target prebuilt --platform linux/amd64 --load -t kaf:prebuilt .
+          docker run --rm kaf:prebuilt --version
+
+  # The desktop app: the AppImage is built the way release.yml builds it, in ubuntu:22.04.
+  # The desktop crate (kaf-app*) must exist: the job fails without it instead of skipping.
+  desktop-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The desktop crate
+        id: crate
+        run: |
+          app=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '[.packages[] | select(.name | test("^kaf-app")) | .name][0] // ""')
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          [ -n "$app" ] || { echo "::error::no kaf-app* crate in the workspace: nothing to package"; exit 1; }
+      - name: Build and check the AppImage
+        env:
+          APP_PACKAGE: ${{ steps.crate.outputs.app }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e TAG=v0.0.0-ci -e APP_PACKAGE -e OUT=dist \
+            ubuntu:22.04 packaging/desktop/linux/build-in-container.sh
+          sudo chown -R "$(id -u):$(id -g)" dist
+          packaging/desktop/linux/check-appimage.sh dist/kaf-desktop_v0.0.0-ci_linux_amd64.AppImage

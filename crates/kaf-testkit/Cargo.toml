@@ -1,0 +1,19 @@
+[package]
+name = "kaf-testkit"
+description = "Test support for kaf's integration suites: unique names, cleanup guards and a sweeper for leaked resources. Dev-only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+krafka.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

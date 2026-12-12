@@ -1,0 +1,13 @@
+# Keep the build context small.
+.git
+.cargo
+.github
+target
+# dist/ is deliberately NOT ignored: the prebuilt target copies dist/linux_<arch>/kaf.
+docs
+examples
+tests
+scripts
+packaging
+compose.yaml
+**/*.log

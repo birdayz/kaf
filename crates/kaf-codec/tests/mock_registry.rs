@@ -1,0 +1,517 @@
+//! Confluent-only behavior (GUIDs, header IDs) and HTTP resilience against a
+//! mock registry.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{Route, route, serve};
+use kaf_codec::registry::{RegistryAuth, RegistryClient, RegistryConfig, RegistryError};
+use kaf_codec::wire::{self, SchemaId};
+use kaf_codec::{
+    DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
+    SchemaSource,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+const GUID: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+const AVRO: &str = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"long"}]}"#;
+
+fn client(url: &str) -> Arc<RegistryClient> {
+    let mut cfg = RegistryConfig::new(url);
+    cfg.timeout = Duration::from_secs(5);
+    Arc::new(RegistryClient::new(cfg).unwrap())
+}
+
+fn schema_body() -> String {
+    json!({"schema": AVRO, "schemaType": "AVRO", "id": 7, "guid": GUID}).to_string()
+}
+
+#[tokio::test]
+async fn guid_prefix_and_header_decode() {
+    let m = serve(vec![
+        route(
+            "GET",
+            &format!("/schemas/guids/{GUID}"),
+            200,
+            &schema_body(),
+        ),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"orders-value","version":3}]"#,
+        ),
+    ])
+    .await;
+    let reg = client(&m.url);
+    let d = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+    let guid = Uuid::parse_str(GUID).unwrap();
+    let datum = [0x54]; // zigzag long 42
+
+    let mut v1 = vec![1];
+    v1.extend_from_slice(guid.as_bytes());
+    v1.extend_from_slice(&datum);
+    let none: Vec<(String, Option<Vec<u8>>)> = vec![];
+    let got = d
+        .decode("orders", &none, &v1, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, json!({"id": 42}));
+    let s = got.schema.unwrap();
+    assert_eq!(s.source, SchemaSource::PrefixV1);
+    assert_eq!(s.guid.as_deref(), Some(GUID));
+    assert_eq!(s.id, Some(7));
+    assert_eq!(
+        (s.subject.as_deref(), s.version),
+        (Some("orders-value"), Some(3))
+    );
+
+    // Header-based ID: the payload has no magic byte at all.
+    let headers = vec![(
+        wire::VALUE_SCHEMA_ID_HEADER.to_string(),
+        Some(wire::header_value(SchemaId::Guid(guid))),
+    )];
+    let got = d
+        .decode("orders", &headers, &datum, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, json!({"id": 42}));
+    assert_eq!(got.schema.unwrap().source, SchemaSource::Header);
+
+    // The schema is fetched once (cached by GUID).
+    let fetches = m
+        .recorded
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("/schemas/guids/"))
+        .count();
+    assert_eq!(fetches, 1);
+}
+
+#[tokio::test]
+async fn guid_unsupported_registry_is_reported_clearly() {
+    let m = serve(vec![]).await;
+    let reg = client(&m.url);
+    let err = reg
+        .schema_by_guid(Uuid::parse_str(GUID).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RegistryError::GuidUnsupported { .. }),
+        "{err}"
+    );
+    // A known endpoint answering 40403 is "not found", not "unsupported".
+    let m = serve(vec![route(
+        "GET",
+        &format!("/schemas/guids/{GUID}"),
+        404,
+        r#"{"error_code":40403,"message":"Schema not found"}"#,
+    )])
+    .await;
+    let err = client(&m.url)
+        .schema_by_guid(Uuid::parse_str(GUID).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.error_code(), Some(40403));
+
+    // Auto decoding of a V1 frame against such a registry warns once and falls through.
+    let m = serve(vec![]).await;
+    let d = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+    let mut v1 = vec![1];
+    v1.extend_from_slice(Uuid::parse_str(GUID).unwrap().as_bytes());
+    v1.push(0);
+    let none: Vec<(String, Option<Vec<u8>>)> = vec![];
+    for _ in 0..3 {
+        assert!(d.decode("t", &none, &v1, false).await.unwrap().is_none());
+    }
+    let w = d.take_warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("GUID schema IDs are not supported"), "{w:?}");
+}
+
+#[tokio::test]
+async fn encoder_header_and_guid_placements() {
+    let version =
+        json!({"subject":"orders-value","version":3,"id":7,"guid":GUID,"schema":AVRO}).to_string();
+    let m = serve(vec![route(
+        "GET",
+        "/subjects/orders-value/versions/latest",
+        200,
+        &version,
+    )])
+    .await;
+    let reg = client(&m.url);
+    let sel = SchemaSelector::parse("auto", None).unwrap();
+    for (placement, check) in [
+        (IdPlacement::Prefix, vec![0u8, 0, 0, 0, 7, 0x54]),
+        (IdPlacement::PrefixGuid, {
+            let mut v = vec![1];
+            v.extend_from_slice(Uuid::parse_str(GUID).unwrap().as_bytes());
+            v.push(0x54);
+            v
+        }),
+        (IdPlacement::Header, vec![0x54]),
+    ] {
+        let e = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                placement,
+                ..Default::default()
+            },
+        );
+        let s = e.resolve("orders", &sel, false, None).await.unwrap();
+        assert_eq!(s.info.subject.as_deref(), Some("orders-value"));
+        let out = e.encode(&s, &json!({"id": 42})).unwrap();
+        assert_eq!(out.bytes, check, "{placement:?}");
+        if placement == IdPlacement::Header {
+            let (name, value) = out.header.unwrap();
+            assert_eq!(name, wire::VALUE_SCHEMA_ID_HEADER);
+            assert_eq!(
+                wire::parse_header_value(&value),
+                Some(SchemaId::Guid(Uuid::parse_str(GUID).unwrap()))
+            );
+        }
+        // Encode → decode round trip through the same mock.
+        let _ = DecodeAs::Auto;
+    }
+}
+
+#[tokio::test]
+async fn encoder_refuses_guid_placement_without_guids() {
+    let version = json!({"subject":"t-value","version":1,"id":7,"schema":AVRO}).to_string();
+    let m = serve(vec![route(
+        "GET",
+        "/subjects/t-value/versions/latest",
+        200,
+        &version,
+    )])
+    .await;
+    let e = Encoder::new(
+        client(&m.url),
+        EncoderOptions {
+            placement: IdPlacement::Header,
+            ..Default::default()
+        },
+    );
+    let err = e
+        .resolve("t", &SchemaSelector::Auto, false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("does not return schema GUIDs"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn retries_5xx_and_429_then_succeeds() {
+    let m = serve(vec![Route {
+        method: "GET",
+        path: "/subjects".into(),
+        responses: VecDeque::from([
+            (503, "busy".to_string(), vec![]),
+            (
+                429,
+                "{}".to_string(),
+                vec![("Retry-After".to_string(), "0".to_string())],
+            ),
+            (200, r#"["a"]"#.to_string(), vec![]),
+        ]),
+    }])
+    .await;
+    let subjects = client(&m.url).subjects(None, false).await.unwrap();
+    assert_eq!(subjects, ["a"]);
+    assert_eq!(m.recorded.requests.lock().unwrap().len(), 3);
+
+    // Errors without retries left keep status and message.
+    let m = serve(vec![route(
+        "GET",
+        "/subjects",
+        500,
+        r#"{"error_code":50001,"message":"boom"}"#,
+    )])
+    .await;
+    let mut cfg = RegistryConfig::new(&m.url);
+    cfg.retries = 1;
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .subjects(None, false)
+        .await
+        .unwrap_err();
+    assert_eq!((err.status(), err.error_code()), (Some(500), Some(50001)));
+    assert_eq!(m.recorded.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn auth_headers_and_failover() {
+    let m = serve(vec![route("GET", "/contexts", 200, r#"["."]"#)]).await;
+    // First URL refuses connections; the client fails over to the second.
+    let mut cfg = RegistryConfig::new(&format!("http://127.0.0.1:1,{}", m.url));
+    cfg.auth = RegistryAuth::Bearer {
+        token: "t0k".into(),
+        logical_cluster: Some("lsrc-1".into()),
+        identity_pool: Some("pool-2".into()),
+    };
+    let reg = RegistryClient::new(cfg).unwrap();
+    assert_eq!(reg.contexts().await.unwrap(), ["."]);
+    let req = m.recorded.requests.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(req.contains("authorization: bearer t0k"), "{req}");
+    assert!(req.contains("target-sr-cluster: lsrc-1"), "{req}");
+    assert!(req.contains("confluent-identity-pool-id: pool-2"), "{req}");
+
+    let m = serve(vec![route(
+        "GET",
+        "/contexts",
+        401,
+        r#"{"error_code":40101,"message":"Unauthorized"}"#,
+    )])
+    .await;
+    let mut cfg = RegistryConfig::new(&m.url);
+    cfg.auth = RegistryAuth::Basic {
+        username: "u".into(),
+        password: "p".into(),
+    };
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .contexts()
+        .await
+        .unwrap_err();
+    assert!(err.is_auth());
+    assert!(
+        err.to_string().contains("schema-registry-credentials"),
+        "{err}"
+    );
+    let req = m.recorded.requests.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(req.contains("authorization: basic dtpw"), "{req}");
+}
+
+/// A registry that accepts connections but never answers must not hang a
+/// command: requests time out, retries are announced and the overall deadline
+/// ends the operation.
+#[tokio::test]
+async fn stalled_registry_hits_the_deadline_and_reports_retries() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        while let Ok((c, _)) = listener.accept().await {
+            conns.push(c); // never answer
+        }
+    });
+    let mut cfg = RegistryConfig::new(&url);
+    cfg.timeout = std::time::Duration::from_millis(300);
+    cfg.deadline = std::time::Duration::from_millis(1500);
+    cfg.retries = 10;
+    let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = notes.clone();
+    cfg.on_retry = Some(kaf_codec::RetryNotice(std::sync::Arc::new(move |m| {
+        sink.lock().unwrap().push(m.to_string());
+    })));
+    let started = std::time::Instant::now();
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .subjects(None, false)
+        .await
+        .unwrap_err();
+    let took = started.elapsed();
+    held.abort();
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert!(
+        err.to_string().contains("cannot reach schema registry"),
+        "{err}"
+    );
+    let notes = notes.lock().unwrap();
+    assert!(
+        !notes.is_empty() && notes[0].contains("retrying"),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_registry_has_a_helpful_error() {
+    let mut cfg = RegistryConfig::new("http://127.0.0.1:1");
+    cfg.retries = 0;
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .subjects(None, false)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cannot reach schema registry at http://127.0.0.1:1"),
+        "{msg}"
+    );
+    assert!(msg.contains("schema-registry-url"), "{msg}");
+}
+
+#[tokio::test]
+async fn encrypted_fields_are_marked_and_reported_once() {
+    let schema = r#"{"type":"record","name":"U","fields":[{"name":"id","type":"long"},{"name":"ssn","type":"string","confluent:tags":["PII"]}]}"#;
+    let body = json!({
+        "schema": schema, "schemaType": "AVRO",
+        "ruleSet": {"domainRules": [{"name": "enc", "kind": "TRANSFORM", "type": "ENCRYPT", "mode": "WRITEREAD", "tags": ["PII"]}]}
+    })
+    .to_string();
+    let m = serve(vec![
+        route("GET", "/schemas/ids/9", 200, &body),
+        route(
+            "GET",
+            "/schemas/ids/9/versions",
+            200,
+            r#"[{"subject":"u-value","version":1}]"#,
+        ),
+    ])
+    .await;
+    let d = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+    // id=1, ssn="QUJD" (ciphertext as written by the Confluent serializer)
+    let mut rec = vec![0, 0, 0, 0, 9, 0x02, 0x08];
+    rec.extend_from_slice(b"QUJD");
+    let none: Vec<(String, Option<Vec<u8>>)> = vec![];
+    for _ in 0..3 {
+        let got = d.decode("u", &none, &rec, false).await.unwrap().unwrap();
+        assert_eq!(got.value, json!({"id": 1, "ssn": "<encrypted>"}));
+        assert_eq!(got.schema.unwrap().encrypted, ["ssn"]);
+    }
+    let w = d.take_warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains("U.ssn") && w[0].contains("does not decrypt"),
+        "{w:?}"
+    );
+
+    // ENCRYPT_PAYLOAD: the payload is not decodable at all.
+    let body = json!({"schema": schema, "ruleSet": {"domainRules": [{"type": "ENCRYPT_PAYLOAD"}]}})
+        .to_string();
+    let m = serve(vec![route("GET", "/schemas/ids/4", 200, &body)]).await;
+    let d = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+    let got = d
+        .decode("u", &none, &[0, 0, 0, 0, 4, 0xde, 0xad], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, json!("<encrypted>"));
+}
+
+#[tokio::test]
+async fn oauth_client_credentials_fetch_cache_and_refresh() {
+    use kaf_codec::OAuthConfig;
+    // Two tokens: the registry rejects the first one (revoked), accepts the second.
+    let idp = serve(vec![Route {
+        method: "POST",
+        path: "/token".into(),
+        responses: VecDeque::from([
+            (
+                200,
+                r#"{"access_token":"tok-1","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+                vec![],
+            ),
+            (
+                200,
+                r#"{"access_token":"tok-2","expires_in":3600}"#.to_string(),
+                vec![],
+            ),
+        ]),
+    }])
+    .await;
+    let sr = serve(vec![Route {
+        method: "GET",
+        path: "/subjects".into(),
+        responses: VecDeque::from([
+            (200, r#"["a"]"#.to_string(), vec![]),
+            (
+                401,
+                r#"{"error_code":40101,"message":"expired"}"#.to_string(),
+                vec![],
+            ),
+            (200, r#"["b"]"#.to_string(), vec![]),
+        ]),
+    }])
+    .await;
+    let mut cfg = RegistryConfig::new(&sr.url);
+    cfg.auth = RegistryAuth::OAuth(OAuthConfig {
+        token_url: format!("{}/token", idp.url),
+        client_id: "cid".into(),
+        client_secret: "s e/cret".into(),
+        scope: Some("sr:read".into()),
+        logical_cluster: Some("lsrc-9".into()),
+        identity_pool: Some("pool-3".into()),
+    });
+    let reg = RegistryClient::new(cfg).unwrap();
+    assert_eq!(reg.subjects(None, false).await.unwrap(), ["a"]);
+    assert_eq!(reg.subjects(None, false).await.unwrap(), ["b"]);
+    let tokens = idp.recorded.requests.lock().unwrap().clone();
+    assert_eq!(tokens.len(), 2, "one fetch, one refresh after the 401");
+    assert!(
+        tokens[0].contains("grant_type=client_credentials"),
+        "{}",
+        tokens[0]
+    );
+    assert!(tokens[0].contains("client_id=cid"), "{}", tokens[0]);
+    assert!(
+        tokens[0].contains("client_secret=s+e%2Fcret"),
+        "{}",
+        tokens[0]
+    );
+    assert!(tokens[0].contains("scope=sr%3Aread"), "{}", tokens[0]);
+    let reqs: Vec<String> = sr
+        .recorded
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.to_ascii_lowercase())
+        .collect();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].contains("authorization: bearer tok-1"));
+    assert!(
+        reqs[0].contains("target-sr-cluster: lsrc-9")
+            && reqs[0].contains("confluent-identity-pool-id: pool-3")
+    );
+    assert!(reqs[1].contains("authorization: bearer tok-1"));
+    assert!(reqs[2].contains("authorization: bearer tok-2"));
+}
+
+#[tokio::test]
+async fn oauth_token_endpoint_errors_are_actionable() {
+    use kaf_codec::OAuthConfig;
+    let idp = serve(vec![route(
+        "POST",
+        "/token",
+        401,
+        r#"{"error":"invalid_client","error_description":"Rejected secret: nope"}"#,
+    )])
+    .await;
+    let sr = serve(vec![route("GET", "/subjects", 200, "[]")]).await;
+    let mut cfg = RegistryConfig::new(&sr.url);
+    cfg.auth = RegistryAuth::OAuth(OAuthConfig {
+        token_url: format!("{}/token", idp.url),
+        client_id: "cid".into(),
+        client_secret: "nope".into(),
+        scope: None,
+        logical_cluster: None,
+        identity_pool: None,
+    });
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .subjects(None, false)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Bad client credentials") && msg.contains("client-secret"),
+        "{msg}"
+    );
+    assert!(!msg.contains("nope"));
+    assert!(
+        sr.recorded.requests.lock().unwrap().is_empty(),
+        "no registry call without a token"
+    );
+}

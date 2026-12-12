@@ -1,0 +1,57 @@
+# Weekly: advisories published since the last push, and external links in the docs.
+name: Audit
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --workspace
+
+  links:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: lychee
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          args: --include-fragments --no-progress --config .lychee.toml 'README.md' 'CHANGELOG.md' 'docs/**/*.md' 'assets/**/*.md' 'examples/**/*.md'
+          fail: false
+          output: lychee/report.md
+      # A rotting external link is reported, not a red build: one issue, updated in place.
+      - name: Report broken links
+        if: steps.lychee.outputs.exit_code != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Broken links in the documentation"
+          number=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number' || true)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file lychee/report.md
+          else
+            gh issue create --title "$title" --body-file lychee/report.md
+          fi

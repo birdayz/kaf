@@ -1,0 +1,1065 @@
+//! Contract tests through a real rmcp client over an in-process duplex
+//! transport (RFC 0004 "Testing").
+//!
+//! Tests that need a broker read KAF_TEST_BROKERS (e.g. localhost:9092) and
+//! are skipped when it is unset.
+
+use std::collections::BTreeSet;
+
+use kaf_core::config::Config;
+use kaf_mcp::{KafServer, Options, Selection, Tier};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, GetPromptRequestParams, JsonObject, Tool,
+};
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{Value, json};
+
+const CFG: &str = "current-cluster: dev
+clusters:
+  - {name: dev, brokers: ['127.0.0.1:1']}
+  - {name: staging, brokers: ['127.0.0.1:1'], mcp: {access: write}}
+  - {name: prod, brokers: ['127.0.0.1:1'], read-only: true, schema-registry-url: 'http://u:secret@sr:8081'}
+";
+
+type Client = RunningService<RoleClient, ()>;
+
+async fn connect_server(server: KafServer) -> Client {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve(server_io).await {
+            let _ = running.waiting().await;
+        }
+    });
+    ().serve(client_io).await.expect("client handshake")
+}
+
+async fn connect(config: &str, sel: Selection, tier: Tier) -> Client {
+    let config = Config::parse(config).expect("config");
+    let server = KafServer::new(
+        &config,
+        &sel,
+        Options {
+            tier: Some(tier),
+            audit_log: None,
+        },
+    )
+    .expect("server");
+    connect_server(server).await
+}
+
+fn names(tools: &[Tool]) -> BTreeSet<String> {
+    tools.iter().map(|t| t.name.to_string()).collect()
+}
+
+async fn call(client: &Client, name: &'static str, args: Value) -> CallToolResult {
+    let Value::Object(args) = args else {
+        panic!("args must be an object")
+    };
+    client
+        .call_tool(CallToolRequestParams::new(name).with_arguments(args))
+        .await
+        .expect("tools/call")
+}
+
+fn text(r: &CallToolResult) -> String {
+    r.content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const READ: [&str; 14] = [
+    "list_clusters",
+    "cluster_info",
+    "list_topics",
+    "describe_topic",
+    "partition_for",
+    "topic_lag",
+    "list_groups",
+    "describe_group",
+    "consume",
+    "get_record",
+    "list_schemas",
+    "get_schema",
+    "check_compatibility",
+    "diagnose",
+];
+const WRITE: [&str; 5] = [
+    "produce",
+    "create_topic",
+    "alter_topic_config",
+    "reset_group_offsets",
+    "register_schema",
+];
+const ADMIN: [&str; 5] = [
+    "delete_topic",
+    "delete_records",
+    "delete_group",
+    "delete_group_offsets",
+    "delete_schema",
+];
+
+#[tokio::test]
+async fn tools_listed_per_tier() {
+    let set = |groups: &[&[&str]]| -> BTreeSet<String> {
+        groups
+            .iter()
+            .flat_map(|g| g.iter().map(|s| s.to_string()))
+            .collect()
+    };
+    let dev = || Selection::default();
+
+    let c = connect(CFG, dev(), Tier::Read).await;
+    let tools = c.list_all_tools().await.unwrap();
+    assert_eq!(names(&tools), set(&[&READ]));
+    for t in &tools {
+        let a = t.annotations.as_ref().unwrap();
+        assert_eq!(a.read_only_hint, Some(true), "{}", t.name);
+        assert!(t.output_schema.is_some(), "{}", t.name);
+        assert!(t.title.is_some(), "{}", t.name);
+    }
+
+    let c = connect(CFG, dev(), Tier::Write).await;
+    let tools = c.list_all_tools().await.unwrap();
+    assert_eq!(names(&tools), set(&[&READ, &WRITE]));
+
+    let c = connect(CFG, dev(), Tier::Admin).await;
+    let tools = c.list_all_tools().await.unwrap();
+    assert_eq!(names(&tools), set(&[&READ, &WRITE, &ADMIN]));
+    for t in &tools {
+        let a = t.annotations.as_ref().unwrap();
+        if ADMIN.contains(&t.name.as_ref()) {
+            assert_eq!(a.read_only_hint, Some(false));
+            assert_eq!(a.destructive_hint, Some(true), "{}", t.name);
+        }
+    }
+    let produce = tools.iter().find(|t| t.name == "produce").unwrap();
+    let a = produce.annotations.as_ref().unwrap();
+    assert_eq!(
+        (a.read_only_hint, a.destructive_hint, a.idempotent_hint),
+        (Some(false), Some(false), Some(false))
+    );
+}
+
+#[tokio::test]
+async fn cluster_config_caps_the_tier() {
+    // --allow-admin, but prod is read-only and staging allows write.
+    let prod = Selection {
+        cluster: Some("prod".into()),
+        ..Default::default()
+    };
+    let c = connect(CFG, prod, Tier::Admin).await;
+    assert_eq!(c.list_all_tools().await.unwrap().len(), READ.len());
+    // Hidden tools are rejected with an explanation, not executed.
+    let r = call(&c, "delete_topic", json!({"topic": "x"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(
+        text(&r).contains("--allow-admin") || text(&r).contains("tier"),
+        "{}",
+        text(&r)
+    );
+
+    let staging = Selection {
+        cluster: Some("staging".into()),
+        ..Default::default()
+    };
+    let c = connect(CFG, staging, Tier::Admin).await;
+    assert_eq!(
+        c.list_all_tools().await.unwrap().len(),
+        READ.len() + WRITE.len()
+    );
+}
+
+#[tokio::test]
+async fn single_cluster_tools_have_no_cluster_argument() {
+    let c = connect(CFG, Selection::default(), Tier::Admin).await;
+    for t in c.list_all_tools().await.unwrap() {
+        let props = t.input_schema.get("properties").and_then(Value::as_object);
+        assert!(
+            props.is_none_or(|p| !p.contains_key("cluster")),
+            "{} exposes cluster",
+            t.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_cluster_argument_is_restricted_per_tier() {
+    let all = Selection {
+        all_clusters: true,
+        ..Default::default()
+    };
+    let c = connect(CFG, all, Tier::Admin).await;
+    let tools = c.list_all_tools().await.unwrap();
+    let cluster_enum = |name: &str| -> Vec<String> {
+        let t = tools.iter().find(|t| t.name == name).unwrap();
+        t.input_schema["properties"]["cluster"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(cluster_enum("list_topics"), ["dev", "staging", "prod"]);
+    assert_eq!(cluster_enum("produce"), ["dev", "staging"]);
+    assert_eq!(cluster_enum("delete_topic"), ["dev"]);
+
+    // Calling a write tool on the read-only cluster is a tool error.
+    let r = call(
+        &c,
+        "produce",
+        json!({"cluster": "prod", "topic": "t", "records": [{"value": "v"}]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("read-only"), "{}", text(&r));
+
+    let r = call(&c, "list_clusters", json!({})).await;
+    assert_eq!(r.is_error, Some(false));
+    let s = r.structured_content.clone().unwrap();
+    let clusters = s["clusters"].as_array().unwrap();
+    assert_eq!(clusters.len(), 3);
+    assert_eq!(clusters[0]["name"], "dev");
+    assert_eq!(clusters[0]["default"], true);
+    assert_eq!(clusters[1]["access"], "write");
+    assert_eq!(clusters[2]["access"], "read");
+    assert_eq!(clusters[2]["schema_registry"], true);
+    assert!(
+        !s.to_string().contains("secret"),
+        "credentials must never be returned"
+    );
+    assert!(text(&r).contains("3 clusters"));
+}
+
+#[tokio::test]
+async fn partition_for_without_broker() {
+    let c = connect(CFG, Selection::default(), Tier::Read).await;
+    let r = call(
+        &c,
+        "partition_for",
+        json!({"topic": "orders", "key": "customer-42", "partitions": 12}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(false), "{}", text(&r));
+    let s = r.structured_content.clone().unwrap();
+    let java = kaf_core::partition::Partitioner::Java.partition(b"customer-42", 12);
+    let default = s["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["default"] == true)
+        .unwrap();
+    assert_eq!(default["partitioner"], "java");
+    assert_eq!(default["partition"], java);
+    assert!(
+        text(&r).contains(&format!("partition {java} of 12")),
+        "{}",
+        text(&r)
+    );
+
+    let r = call(
+        &c,
+        "partition_for",
+        json!({"topic": "orders", "key": "k", "partitions": 3, "partitioner": "nope"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn errors_are_tool_errors_with_hints() {
+    let c = connect(CFG, Selection::default(), Tier::Admin).await;
+
+    // Invalid arguments.
+    let r = call(&c, "list_topics", json!({"fliter": "x"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("hint:"), "{}", text(&r));
+
+    // Operations whose kaf-client support has not landed yet.
+    let r = call(&c, "list_schemas", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("Schema Registry"), "{}", text(&r));
+
+    // Deletions validate arguments first.
+    let r = call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": "g", "topics": ["t"], "to": "soon"}),
+    )
+    .await;
+    assert!(text(&r).contains("invalid offset"), "{}", text(&r));
+
+    // Unreachable cluster: a connection error with a hint, within the deadline.
+    let r = call(&c, "list_topics", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("hint:"), "{}", text(&r));
+
+    // diagnose reports the failing step as data, not as a tool error.
+    let r = call(&c, "diagnose", json!({})).await;
+    assert_eq!(r.is_error, Some(false), "{}", text(&r));
+    let s = r.structured_content.clone().unwrap();
+    assert_eq!(s["status"], "fail");
+    assert!(text(&r).contains("failed"), "{}", text(&r));
+
+    // Unknown tools are protocol errors.
+    let mut args = JsonObject::new();
+    args.insert("x".into(), Value::Null);
+    assert!(
+        c.call_tool(CallToolRequestParams::new("nope").with_arguments(args))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn connections_go_through_via() {
+    // A SOCKS5 proxy that refuses every connection and records the target:
+    // the broker is reached through it, and the failure is a tool error.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let seen = seen_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                // Greeting: pick "no authentication" (or user/password if offered only).
+                let method = if buf[2..n].contains(&0) { 0 } else { 2 };
+                let _ = sock.write_all(&[5, method]).await;
+                if method == 2 {
+                    let Ok(_) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let _ = sock.write_all(&[1, 0]).await;
+                }
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n > 5 && buf[3] == 3 {
+                    let len = buf[4] as usize;
+                    let host = String::from_utf8_lossy(&buf[5..5 + len]).to_string();
+                    let _ = seen.send(host);
+                }
+                // 0x05: connection refused.
+                let _ = sock.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            });
+        }
+    });
+    let sel = Selection {
+        brokers: Some(vec!["kafka.invalid:9092".into()]),
+        via: Some(format!("socks5://{addr}")),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Read).await;
+    let r = call(&c, "list_topics", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("hint:"), "{}", text(&r));
+    let host = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+        .await
+        .expect("the proxy was used")
+        .unwrap();
+    assert_eq!(host, "kafka.invalid");
+
+    // The Schema Registry goes through the same tunnel.
+    let sel = Selection {
+        brokers: Some(vec!["kafka.invalid:9092".into()]),
+        via: Some(format!("socks5://{addr}")),
+        schema_registry: Some("http://registry.invalid:8081".into()),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Read).await;
+    let r = call(&c, "list_schemas", json!({})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    let mut hosts = Vec::new();
+    while let Ok(Some(h)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv()).await
+    {
+        hosts.push(h);
+        if hosts.iter().any(|h| h == "registry.invalid") {
+            break;
+        }
+    }
+    assert!(hosts.iter().any(|h| h == "registry.invalid"), "{hosts:?}");
+    let sel = Selection {
+        via: Some("carrier-pigeon://x".into()),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Read).await;
+    let r = call(&c, "list_topics", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("via"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn prompts_and_resources() {
+    let c = connect(CFG, Selection::default(), Tier::Read).await;
+    let prompts = c.list_all_prompts().await.unwrap();
+    let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["investigate-lag", "inspect-topic", "debug-connectivity"]
+    );
+
+    let mut args = JsonObject::new();
+    args.insert("topic".into(), "orders".into());
+    let p = c
+        .get_prompt(GetPromptRequestParams::new("inspect-topic").with_arguments(args))
+        .await
+        .unwrap();
+    let body = serde_json::to_string(&p.messages).unwrap();
+    assert!(body.contains("orders") && body.contains("describe_topic"));
+
+    let resources = c.list_all_resources().await.unwrap();
+    let uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    assert_eq!(uris, ["kaf://clusters", "kaf://dev/topics"]);
+    let r = c
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "kaf://clusters",
+        ))
+        .await
+        .unwrap();
+    let json = serde_json::to_string(&r.contents).unwrap();
+    assert!(json.contains("dev"));
+}
+
+#[tokio::test]
+async fn tool_descriptions_snapshot() {
+    // Tool names, descriptions, annotations and schemas are prompt surface:
+    // changes must be reviewed (cargo insta review).
+    let c = connect(CFG, Selection::default(), Tier::Admin).await;
+    let tools = c.list_all_tools().await.unwrap();
+    insta::assert_json_snapshot!("tools", tools);
+    let prompts = c.list_all_prompts().await.unwrap();
+    insta::assert_json_snapshot!("prompts", prompts);
+}
+
+// ------------------------------------------------------------ against a broker
+
+fn brokers() -> Option<String> {
+    let b = std::env::var("KAF_TEST_BROKERS")
+        .ok()
+        .filter(|b| !b.is_empty());
+    if b.is_none() {
+        eprintln!("skipped: set KAF_TEST_BROKERS (e.g. localhost:9092) to run");
+    }
+    b
+}
+
+async fn broker_client(tier: Tier) -> Option<Client> {
+    let brokers = brokers()?;
+    let sel = Selection {
+        brokers: Some(vec![brokers]),
+        ..Default::default()
+    };
+    Some(connect("", sel, tier).await)
+}
+
+fn ok(r: &CallToolResult) -> Value {
+    assert_eq!(r.is_error, Some(false), "{}", text(r));
+    r.structured_content.clone().expect("structured content")
+}
+
+/// RFC 0010: a read that fetches even part of its records reports "broker".
+/// Opening a cache-backed stream does not yet tell us which source it used.
+#[tokio::test]
+async fn consume_reports_cold_warm_and_partial_cache_reads() {
+    let Some(brokers) = brokers() else { return };
+    let guard = kaf_testkit::Cleanup::new(&brokers);
+    let topic = guard.topic(kaf_testkit::unique("mcp-it"));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({"cache": {"dir": dir.path()}}).to_string();
+    let sel = Selection {
+        brokers: Some(vec![brokers]),
+        ..Default::default()
+    };
+    let c = connect(&cfg, sel, Tier::Admin).await;
+    let created = ok(&call(&c, "create_topic", json!({"name": topic, "partitions": 1})).await);
+    assert_eq!(created["created"], true);
+
+    let read = json!({"topic": topic});
+    // The server honors KAF_CACHE even with a cache dir in the config.
+    let mode = std::env::var("KAF_CACHE").ok().and_then(|v| v.parse().ok());
+    let mut warm_source = if mode == Some(kaf_core::cache::CacheMode::Off) {
+        "broker"
+    } else {
+        "cache"
+    };
+    for (count, value) in [(1, "first"), (2, "second")] {
+        let write = json!({"topic": topic, "records": [{"value": value}]});
+        let sent = ok(&call(&c, "produce", write).await);
+        assert_eq!(sent["results"][0]["offset"], count - 1);
+        if count == 1 {
+            let description = ok(&call(&c, "describe_topic", read.clone()).await);
+            if description["topic_id"].is_null() {
+                assert_eq!(std::env::var("KAF_TEST_NO_TOPIC_IDS").as_deref(), Ok("1"));
+                warm_source = "broker";
+            }
+        }
+        // First pass: cold or a cached prefix plus one fresh record.
+        let fresh = ok(&call(&c, "consume", read.clone()).await);
+        assert_eq!(fresh["source"], "broker", "{fresh}");
+        assert_eq!(fresh["records"].as_array().unwrap().len(), count);
+        assert_eq!(fresh["records"][count - 1]["value"], value);
+        let warm = ok(&call(&c, "consume", read.clone()).await);
+        assert_eq!(warm["source"], warm_source, "{warm}");
+        assert_eq!(warm["records"], fresh["records"]);
+    }
+}
+
+#[tokio::test]
+async fn topic_tools_against_broker() {
+    let Some(c) = broker_client(Tier::Admin).await else {
+        return;
+    };
+    // Deletes the topic and group when the test ends, also on failure.
+    let guard = kaf_testkit::Cleanup::new(&std::env::var("KAF_TEST_BROKERS").unwrap_or_default());
+    let topic = guard.topic(kaf_testkit::unique("mcp-it"));
+
+    // Dry run validates on the broker and creates nothing.
+    let s = ok(&call(
+        &c,
+        "create_topic",
+        json!({"name": topic, "partitions": 3, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(s["created"], false);
+    let s = ok(&call(&c, "list_topics", json!({"filter": topic})).await);
+    assert_eq!(s["total"], 0);
+
+    let s = ok(&call(
+        &c,
+        "create_topic",
+        json!({"name": topic, "partitions": 3, "configs": {"retention.ms": "3600000"}}),
+    )
+    .await);
+    assert_eq!(s["created"], true);
+    assert_eq!(s["partitions"], 3);
+    let r = call(&c, "create_topic", json!({"name": topic})).await;
+    assert_eq!(r.is_error, Some(true), "already exists");
+
+    // Metadata can take a moment to propagate.
+    let mut listed = Value::Null;
+    for _ in 0..20 {
+        listed = ok(&call(&c, "list_topics", json!({"filter": topic})).await);
+        if listed["total"] == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(listed["topics"][0]["name"], topic.as_str());
+    assert_eq!(listed["topics"][0]["partitions"], 3);
+    assert_eq!(listed["truncated"], false);
+    assert_eq!(listed["cluster"], "local");
+
+    // Pagination with a limit of 1.
+    let s = ok(&call(&c, "list_topics", json!({"filter": "*", "limit": 1})).await);
+    if s["total"].as_u64().unwrap() > 1 {
+        assert_eq!(s["truncated"], true);
+        let cursor = s["next_cursor"].as_str().unwrap().to_string();
+        let s2 = ok(&call(
+            &c,
+            "list_topics",
+            json!({"filter": "*", "limit": 1, "cursor": cursor}),
+        )
+        .await);
+        assert!(s2["topics"][0]["name"].as_str().unwrap() > cursor.as_str());
+    }
+
+    let s = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    assert_eq!(s["partitions"].as_array().unwrap().len(), 3);
+    assert_eq!(s["approx_records"], 0);
+    let retention = s["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "retention.ms")
+        .expect("override listed");
+    assert_eq!(retention["value"], "3600000");
+    assert_eq!(retention["source"], "topic");
+
+    let s = ok(&call(
+        &c,
+        "alter_topic_config",
+        json!({"topic": topic, "set": {"retention.ms": "7200000"}, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(s["changes"][0]["before"], "3600000");
+    assert_eq!(s["changes"][0]["after"], "7200000");
+    let s = ok(&call(
+        &c,
+        "alter_topic_config",
+        json!({"topic": topic, "set": {"cleanup.policy": "compact,delete"}, "delete": ["retention.ms"]}),
+    )
+    .await);
+    assert_eq!(s["applied"], true);
+    // alter_topic_config waits until the change is visible, so a describe
+    // right after it sees it.
+    let d = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    let names: Vec<&str> = d["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["source"] == "topic")
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["cleanup.policy"], "incremental: audit T1/T2");
+
+    let s = ok(&call(&c, "partition_for", json!({"topic": topic, "key": "k"})).await);
+    assert_eq!(s["partitions"], 3);
+    let s = ok(&call(&c, "diagnose", json!({})).await);
+    assert_ne!(s["status"], "fail", "{s}");
+    let s = ok(&call(&c, "cluster_info", json!({})).await);
+    assert!(!s["brokers"].as_array().unwrap().is_empty());
+
+    let s = ok(&call(
+        &c,
+        "delete_records",
+        json!({"topic": topic, "before": "end"}),
+    )
+    .await);
+    assert_eq!(s["dry_run"], true);
+    assert_eq!(s["partitions"].as_array().unwrap().len(), 3);
+
+    let r = call(
+        &c,
+        "partition_for",
+        json!({"topic": "mcp-does-not-exist", "key": "k"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    let r = call(&c, "describe_topic", json!({"topic": "mcp-does-not-exist"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("list_topics"), "{}", text(&r));
+
+    // Records: produce (keyed, keyless, tombstone, binary), then read back.
+    let s = ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "dry_run": true,
+        "records": [{"key": "k1", "value": "x"}]}),
+    )
+    .await);
+    let k1 = kaf_core::partition::Partitioner::Java.partition(b"k1", 3);
+    let other = (k1 + 1) % 3;
+    assert_eq!(s["results"][0]["partition"], k1);
+    assert!(s["results"][0]["offset"].is_null());
+    let s = ok(&call(&c, "produce", json!({"topic": topic, "records": [
+        {"key": "k1", "value": "{\"amount\": 12.5}", "headers": [{"key": "trace", "value": "abc"}]},
+        {"key": "k1", "value": "hello"},
+        {"key": "k1", "value": null},
+        {"key": "YjE=", "value": "/wA=", "encoding": "base64", "partition": other},
+        // The topic is compacted by now: keys are required.
+        {"key": "big", "value": "x".repeat(10_000)}
+    ]})).await);
+    let results = s["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0]["partition"], k1);
+    assert_eq!(results[3]["partition"], other);
+    assert!(results.iter().all(|r| r["offset"].is_i64()), "{s}");
+    let r = call(
+        &c,
+        "produce",
+        json!({"topic": topic, "records": [{"value": "v", "partition": 9}]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+
+    let s = ok(&call(&c, "consume", json!({"topic": topic, "key": "k1"})).await);
+    let recs = s["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 3, "{s}");
+    assert_eq!(recs[0]["value"]["amount"], 12.5);
+    assert_eq!(recs[0]["value_encoding"], "json");
+    assert_eq!(recs[0]["headers"][0]["value"], "abc");
+    assert_eq!(recs[1]["value"], "hello");
+    assert!(recs[2]["value"].is_null(), "tombstone");
+    assert_eq!(s["truncated"], false);
+    assert_eq!(
+        s["positions"].as_array().unwrap().len(),
+        1,
+        "key routes to one partition"
+    );
+
+    let s = ok(&call(
+        &c,
+        "consume",
+        json!({"topic": topic, "partitions": [other]}),
+    )
+    .await);
+    assert_eq!(s["records"][0]["key"], "b1");
+    assert_eq!(s["records"][0]["value"], "/wA=");
+    assert_eq!(s["records"][0]["value_encoding"], "base64");
+
+    let s = ok(&call(
+        &c,
+        "consume",
+        json!({"topic": topic, "limit": 1, "max_value_bytes": 16, "grep": "^x+$"}),
+    )
+    .await);
+    let big = &s["records"][0];
+    assert_eq!(big["value_truncated"], true);
+    assert_eq!(big["value_bytes"], 10_000);
+    assert_eq!(big["value"].as_str().unwrap().len(), 16);
+
+    let s = ok(&call(&c, "consume", json!({"topic": topic, "limit": 2})).await);
+    assert_eq!(s["records"].as_array().unwrap().len(), 2);
+    assert_eq!(s["truncated"], true);
+
+    let full = ok(&call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": big["partition"], "offset": big["offset"]}),
+    )
+    .await);
+    assert_eq!(full["record"]["value"].as_str().unwrap().len(), 10_000);
+    let r = call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": other, "offset": 99}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("not written yet"), "{}", text(&r));
+
+    // Groups: an admin commit creates the group without joining it.
+    let group = guard.group(kaf_testkit::unique("mcp-it-group"));
+    let s = ok(&call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": group, "topics": [topic], "to": "earliest"}),
+    )
+    .await);
+    assert_eq!(s["dry_run"], true);
+    assert_eq!(s["partitions"].as_array().unwrap().len(), 3);
+    let s = ok(&call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": group, "topics": [topic], "to": "earliest", "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["applied"], true);
+    let s = ok(&call(&c, "describe_group", json!({"group": group})).await);
+    assert_eq!(s["total_lag"], 5, "{s}");
+    assert_eq!(s["offsets"].as_array().unwrap().len(), 3);
+    let s = ok(&call(&c, "topic_lag", json!({"topic": topic})).await);
+    assert_eq!(s["groups"][0]["group"], group.as_str());
+    assert_eq!(s["groups"][0]["lag"], 5);
+    let s = ok(&call(
+        &c,
+        "list_groups",
+        json!({"filter": group, "with_lag": true}),
+    )
+    .await);
+    assert_eq!(s["groups"][0]["lag"], 5, "{s}");
+    let d = ok(&call(&c, "describe_topic", json!({"topic": topic})).await);
+    assert_eq!(d["groups"][0]["group"], group.as_str());
+    let s = ok(&call(
+        &c,
+        "reset_group_offsets",
+        json!({"group": group, "topics": [topic], "to": "+1", "partitions": [2], "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["partitions"][0]["new"], 1);
+    let s = ok(&call(
+        &c,
+        "delete_group_offsets",
+        json!({"group": group, "topic": topic, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    // Brokers before Kafka 3.x drop an empty group together with its last
+    // offsets (docs/broker-compat.md); newer ones keep it until deleted.
+    let r = call(&c, "describe_group", json!({"group": group})).await;
+    if r.is_error != Some(true) {
+        let s = ok(&call(&c, "delete_group", json!({"group": group})).await);
+        assert_eq!(s["deleted"], false);
+        let s = ok(&call(
+            &c,
+            "delete_group",
+            json!({"group": group, "dry_run": false}),
+        )
+        .await);
+        assert_eq!(s["deleted"], true);
+        let r = call(&c, "describe_group", json!({"group": group})).await;
+        assert_eq!(r.is_error, Some(true));
+    }
+
+    // Deletion defaults to a dry run.
+    let s = ok(&call(&c, "delete_topic", json!({"topic": topic})).await);
+    assert_eq!(s["deleted"], false);
+    assert!(
+        ok(&call(&c, "describe_topic", json!({"topic": topic})).await)["name"] == topic.as_str()
+    );
+    let s = ok(&call(
+        &c,
+        "delete_topic",
+        json!({"topic": topic, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    let r = call(
+        &c,
+        "delete_topic",
+        json!({"topic": "__consumer_offsets", "dry_run": false}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+}
+
+// ------------------------------------------------------- Schema Registry
+
+#[tokio::test]
+async fn schema_tools_and_decoding_against_registry() {
+    let (Some(brokers), Some(registry)) = (
+        std::env::var("KAF_TEST_BROKERS")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        std::env::var("KAF_TEST_SCHEMA_REGISTRY")
+            .ok()
+            .filter(|v| !v.is_empty()),
+    ) else {
+        eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
+        return;
+    };
+    // Deletes the topic and subjects when the test ends, also on failure.
+    let guard = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
+    let sel = Selection {
+        brokers: Some(vec![brokers]),
+        schema_registry: Some(registry),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Admin).await;
+    let tools = c.list_all_tools().await.unwrap();
+    assert!(names(&tools).contains("register_schema") && names(&tools).contains("delete_schema"));
+
+    let topic = guard.topic(kaf_testkit::unique("mcp-it-sr"));
+    let subject = format!("{topic}-value");
+    // Unique per run: identical schemas share one registry ID across subjects.
+    let ns = format!("mcp.it{}", std::process::id());
+    let schema = |extra: &str| {
+        format!(
+            r#"{{"type":"record","name":"Order","namespace":"{ns}","fields":[{{"name":"id","type":"long"}},{{"name":"amount","type":"double"}}{extra}]}}"#
+        )
+    };
+    let v1 = schema("");
+    let v2_bad = schema(r#",{"name":"note","type":"string"}"#);
+    let v2_ok = schema(r#",{"name":"note","type":"string","default":""}"#);
+
+    // Registering: dry run first, then for real, then again (idempotent).
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v1, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(
+        (s["registered"].clone(), s["already_registered"].clone()),
+        (json!(false), json!(false))
+    );
+    assert!(s["id"].is_null());
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v1}),
+    )
+    .await);
+    assert_eq!(s["registered"], true);
+    assert_eq!(s["version"], 1);
+    let id = s["id"].as_i64().unwrap();
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v1}),
+    )
+    .await);
+    assert_eq!(
+        (s["already_registered"].clone(), s["registered"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(s["id"], id);
+    let r = call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": "{not json"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+
+    // Listing and reading.
+    let s = ok(&call(&c, "list_schemas", json!({"filter": subject})).await);
+    assert_eq!(s["total"], 1);
+    assert_eq!(s["subjects"][0]["subject"], subject.as_str());
+    assert_eq!(s["subjects"][0]["schema_type"], "avro");
+    assert_eq!(s["subjects"][0]["latest_version"], 1);
+    let s = ok(&call(&c, "get_schema", json!({"subject": subject})).await);
+    assert_eq!(s["id"], id);
+    assert!(s["schema"].as_str().unwrap().contains("Order"));
+    assert_eq!(s["versions"], json!([1]));
+    let s = ok(&call(&c, "get_schema", json!({"id": id})).await);
+    assert_eq!(s["used_by"][0]["subject"], subject.as_str());
+    let r = call(&c, "get_schema", json!({"subject": subject, "version": 9})).await;
+    assert_eq!(r.is_error, Some(true), "version must be a string");
+    let r = call(
+        &c,
+        "get_schema",
+        json!({"subject": subject, "version": "9"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("hint:"), "{}", text(&r));
+    let r = call(&c, "get_schema", json!({"subject": "mcp-no-such-subject"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("list_schemas"), "{}", text(&r));
+    let r = call(&c, "get_schema", json!({})).await;
+    assert_eq!(r.is_error, Some(true));
+
+    // Compatibility.
+    let s = ok(&call(
+        &c,
+        "check_compatibility",
+        json!({"subject": subject, "schema": v2_bad}),
+    )
+    .await);
+    assert_eq!(s["compatible"], false, "{s}");
+    let s = ok(&call(
+        &c,
+        "check_compatibility",
+        json!({"subject": subject, "schema": v2_ok}),
+    )
+    .await);
+    assert_eq!(s["compatible"], true, "{s}");
+    let s = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v2_bad, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(s["compatible"], false);
+    let r = call(
+        &c,
+        "register_schema",
+        json!({"subject": subject, "schema": v2_bad}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("check_compatibility"), "{}", text(&r));
+
+    // Produce with the schema, consume and get_record decode it.
+    ok(&call(&c, "create_topic", json!({"name": topic, "partitions": 1})).await);
+    let s = ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "schema": "auto", "records": [
+            {"key": "k", "value": "{\"id\": 7, \"amount\": 2.5}"}
+        ]}),
+    )
+    .await);
+    let offset = s["results"][0]["offset"].as_i64().unwrap();
+    let r = call(
+        &c,
+        "produce",
+        json!({"topic": topic, "schema": subject, "records": [
+            {"value": "{\"id\": \"not a long\", \"amount\": 1}"}
+        ]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("records[0]"), "{}", text(&r));
+    let r = call(
+        &c,
+        "produce",
+        json!({"topic": topic, "schema": "mcp-no-such-subject", "records": [{"value": "{}"}]}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+
+    let s = ok(&call(&c, "consume", json!({"topic": topic})).await);
+    assert_eq!(s["records"].as_array().unwrap().len(), 1);
+    let rec = &s["records"][0];
+    assert_eq!(rec["value"], json!({"id": 7, "amount": 2.5}));
+    assert_eq!(rec["value_encoding"], "json");
+    assert_eq!(rec["value_schema"]["format"], "avro");
+    assert_eq!(rec["value_schema"]["id"], id);
+    assert_eq!(rec["value_schema"]["subject"], subject.as_str());
+    assert!(
+        rec["value_bytes"].as_u64().unwrap() >= 5,
+        "framed: magic byte + ID"
+    );
+    assert!(rec["key_schema"].is_null());
+    let raw = ok(&call(&c, "consume", json!({"topic": topic, "decode": false})).await);
+    assert_ne!(raw["records"][0]["value_encoding"], "json");
+    assert!(raw["records"][0]["value_schema"].is_null());
+    let s = ok(&call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": 0, "offset": offset}),
+    )
+    .await);
+    assert_eq!(s["record"]["value"]["id"], 7);
+    assert_eq!(s["record"]["value_schema"]["version"], 1);
+
+    // Deletion: dry run by default, soft, then permanent.
+    let s = ok(&call(&c, "delete_schema", json!({"subject": subject})).await);
+    assert_eq!(
+        (s["deleted"].clone(), s["versions"].clone()),
+        (json!(false), json!([1]))
+    );
+    assert_eq!(
+        ok(&call(&c, "list_schemas", json!({"filter": subject})).await)["total"],
+        1
+    );
+    let s = ok(&call(
+        &c,
+        "delete_schema",
+        json!({"subject": subject, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["deleted"], true);
+    assert_eq!(
+        ok(&call(&c, "list_schemas", json!({"filter": subject})).await)["total"],
+        0
+    );
+    let r = call(
+        &c,
+        "delete_schema",
+        json!({"subject": subject, "dry_run": false}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true), "already soft-deleted");
+    assert!(text(&r).contains("permanent"), "{}", text(&r));
+    let s = ok(&call(
+        &c,
+        "delete_schema",
+        json!({"subject": subject, "permanent": true, "dry_run": false}),
+    )
+    .await);
+    assert_eq!(s["permanent"], true);
+
+    // A record framed with an ID the registry doesn't know stays readable as
+    // raw data, with a warning.
+    ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "records": [
+            {"value": "AAAPQj8BAg==", "encoding": "base64"}
+        ]}),
+    )
+    .await);
+    let s = ok(&call(&c, "consume", json!({"topic": topic, "start": "-1"})).await);
+    let rec = &s["records"][0];
+    assert_ne!(rec["value_encoding"], "json", "{s}");
+    assert!(rec["value_schema"].is_null());
+    assert!(!s["warnings"].as_array().unwrap().is_empty(), "{s}");
+
+    ok(&call(
+        &c,
+        "delete_topic",
+        json!({"topic": topic, "dry_run": false}),
+    )
+    .await);
+}

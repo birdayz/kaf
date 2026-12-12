@@ -1,0 +1,20 @@
+[package]
+name = "kaf-tunnel"
+description = "In-process SOCKS5 listener with pluggable dialers (direct, SSH, Kubernetes) for kaf's Kafka connections"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "process", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-socks.workspace = true
+
+[lints]
+workspace = true

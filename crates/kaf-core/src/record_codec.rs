@@ -1,0 +1,549 @@
+//! Schema Registry, Protobuf and MessagePack in the record pipelines (RFC 0005):
+//! a [`ValueDecoder`] for consume and a [`RecordEncoder`] for produce.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use kaf_codec::registry::{NewSchema, RegistryClient};
+use kaf_codec::subject::{SubjectVersion, Version};
+use kaf_codec::wire;
+use kaf_codec::{
+    CodecError, Decoder, EncodeSchema, Encoder, EncoderOptions, IdPlacement, LocalProtos,
+    SchemaRef, SchemaSelector, SchemaSource, Subject, protobuf,
+};
+use prost_reflect::MessageDescriptor;
+use serde_json::Value as Json;
+
+use crate::record::decode::{Decoded, SchemaInfo, ValueDecoder};
+use crate::record::{Bytes, Header, ProduceRecord};
+
+/// kaf's [`SchemaInfo`] for a codec [`SchemaRef`].
+pub fn schema_info(s: &SchemaRef) -> SchemaInfo {
+    SchemaInfo {
+        format: s.format.as_str().to_string(),
+        id: s.id.map(i64::from),
+        guid: s.guid.clone(),
+        subject: s.subject.clone(),
+        version: s.version,
+        context: s.context.clone(),
+        source: Some(source_name(s.source).to_string()),
+        message_type: s.message_type.clone(),
+        encrypted: s.encrypted.clone(),
+    }
+}
+
+fn source_name(s: SchemaSource) -> &'static str {
+    match s {
+        SchemaSource::Header => "header",
+        SchemaSource::PrefixV0 => "prefix-v0",
+        SchemaSource::PrefixV1 => "prefix-v1",
+        SchemaSource::Local => "local",
+    }
+}
+
+/// Only the schema ID headers matter for decoding.
+fn id_headers(headers: &[Header]) -> Vec<(&str, Option<&[u8]>)> {
+    headers
+        .iter()
+        .filter(|h| h.key == wire::KEY_SCHEMA_ID_HEADER || h.key == wire::VALUE_SCHEMA_ID_HEADER)
+        .map(|h| (h.key.as_str(), h.value.as_deref()))
+        .collect()
+}
+
+/// Registry/Protobuf/MessagePack decoding as a [`ValueDecoder`]. Errors of
+/// explicit formats can't fail the record through this hook; they are reported
+/// via [`Decoder::take_warnings`] and the bytes are shown raw.
+pub struct SchemaDecoder(pub Arc<Decoder>);
+
+impl ValueDecoder for SchemaDecoder {
+    fn decode(
+        &self,
+        topic: &str,
+        headers: &[Header],
+        bytes: &[u8],
+        is_key: bool,
+    ) -> Option<Decoded> {
+        match self
+            .0
+            .decode_prepared(topic, &id_headers(headers), bytes, is_key)
+        {
+            Ok(Some(d)) => {
+                let info = match &d.schema {
+                    Some(s) => schema_info(s),
+                    None => SchemaInfo {
+                        format: "msgpack".into(),
+                        ..Default::default()
+                    },
+                };
+                Some(Decoded::from_value(&d.value, Some(info)))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                self.0.report(e.to_string());
+                None
+            }
+        }
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        _topic: &'a str,
+        headers: &'a [Header],
+        bytes: &'a [u8],
+        is_key: bool,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let hs = id_headers(headers);
+            self.0.prepare(&hs, bytes, is_key).await;
+        })
+    }
+}
+
+/// How produce encodes keys and values.
+#[derive(Clone, Debug, Default)]
+pub struct EncodeSettings {
+    /// `--key-schema` / `--value-schema` (`SUBJECT[@V]`, `id:N`, `guid:U`, `auto`).
+    pub key_schema: Option<SchemaSelector>,
+    pub value_schema: Option<SchemaSelector>,
+    /// `--key-schema-file` / `--value-schema-file` with the subject to use
+    /// (`None`: naming strategy).
+    pub key_schema_file: Option<(NewSchema, Option<Subject>)>,
+    pub value_schema_file: Option<(NewSchema, Option<Subject>)>,
+    /// Register schema files (otherwise they must already be registered).
+    pub register: bool,
+    pub options: EncoderOptions,
+    /// Protobuf message types: select the message of a registry schema, or
+    /// encode unframed with local .proto files (kaf 0.2).
+    pub key_proto_type: Option<String>,
+    pub value_proto_type: Option<String>,
+    pub local_protos: Option<Arc<LocalProtos>>,
+}
+
+/// Per-side encoding chosen by flags.
+enum Fixed {
+    Registry(Box<EncodeSchema>),
+    Local(MessageDescriptor),
+}
+
+/// Encodes produce records: flags first, then the `key_schema`/`value_schema`
+/// of jsonl input (so `consume -o jsonl | produce --input jsonl` re-encodes
+/// Schema Registry records with the schema they were read with).
+pub struct RecordEncoder {
+    registry: Option<Arc<RegistryClient>>,
+    options: EncoderOptions,
+    local: Option<Arc<LocalProtos>>,
+    key: Option<Fixed>,
+    value: Option<Fixed>,
+    /// Schemas of input records, by (selector text, placement, message type).
+    from_input: Mutex<HashMap<InputKey, Arc<EncodeSchema>>>,
+}
+
+impl RecordEncoder {
+    /// Resolves the flag schemas once, before any input is read.
+    pub async fn new(
+        registry: Option<Arc<RegistryClient>>,
+        topic: &str,
+        s: EncodeSettings,
+    ) -> Result<Self, CodecError> {
+        let need_registry = || {
+            CodecError::Usage(
+                "--key-schema/--value-schema need a schema registry; set schema-registry-url or pass --schema-registry URL".into(),
+            )
+        };
+        let mut sides = [None, None];
+        for (slot, (selector, file, proto_type, is_key)) in sides.iter_mut().zip([
+            (&s.key_schema, &s.key_schema_file, &s.key_proto_type, true),
+            (
+                &s.value_schema,
+                &s.value_schema_file,
+                &s.value_proto_type,
+                false,
+            ),
+        ]) {
+            *slot = match (selector, file) {
+                (Some(sel), _) => {
+                    let reg = registry.clone().ok_or_else(need_registry)?;
+                    let enc = Encoder::new(reg, s.options.clone());
+                    Some(Fixed::Registry(Box::new(
+                        enc.resolve(topic, sel, is_key, proto_type.as_deref())
+                            .await?,
+                    )))
+                }
+                (None, Some((schema, subject))) => {
+                    let reg = registry.clone().ok_or_else(need_registry)?;
+                    let enc = Encoder::new(reg, s.options.clone());
+                    Some(Fixed::Registry(Box::new(
+                        enc.from_file(
+                            topic,
+                            schema,
+                            subject.clone(),
+                            s.register,
+                            is_key,
+                            proto_type.as_deref(),
+                        )
+                        .await?,
+                    )))
+                }
+                (None, None) => match (proto_type, &s.local_protos) {
+                    (Some(t), Some(p)) => {
+                        Some(Fixed::Local(p.message(t).map_err(CodecError::Usage)?))
+                    }
+                    (Some(_), None) => {
+                        return Err(CodecError::Usage(
+                            "--proto-type/--key-proto-type need --proto-include with your .proto directories".into(),
+                        ));
+                    }
+                    (None, _) => None,
+                },
+            };
+        }
+        let [key, value] = sides;
+        Ok(Self {
+            registry,
+            options: s.options,
+            local: s.local_protos,
+            key,
+            value,
+            from_input: Mutex::default(),
+        })
+    }
+
+    /// Encodes key and value in place. `key_schema`/`value_schema` come from
+    /// jsonl input; flags win over them. Header placement adds the schema ID
+    /// header (replacing one from the input).
+    pub async fn encode(
+        &self,
+        topic: &str,
+        record: &mut ProduceRecord,
+        key_schema: Option<&SchemaInfo>,
+        value_schema: Option<&SchemaInfo>,
+    ) -> Result<(), CodecError> {
+        for (is_key, info) in [(true, key_schema), (false, value_schema)] {
+            let bytes = if is_key { &record.key } else { &record.value };
+            let Some(b) = bytes else { continue };
+            let fixed = if is_key { &self.key } else { &self.value };
+            let what = if is_key { "key" } else { "value" };
+            if fixed.is_none()
+                && let Some(info) = info.filter(|i| !i.encrypted.is_empty())
+            {
+                return Err(CodecError::Usage(format!(
+                    "the {what} has fields shown as <encrypted> ({}): kaf cannot decrypt or re-encrypt them, so it cannot re-encode the record; copy the original bytes with consume --exact",
+                    info.encrypted.join(", ")
+                )));
+            }
+            let (encoded, header) = match (fixed, info) {
+                (Some(Fixed::Local(desc)), _) => {
+                    let json = parse_json(b, what)?;
+                    (
+                        protobuf::encode(desc, &json).map_err(|e| enc_err(what, &e))?,
+                        None,
+                    )
+                }
+                (Some(Fixed::Registry(schema)), _) => self.encode_registry(schema, b, what)?,
+                (None, Some(info)) => match self.input_schema(topic, info, is_key).await? {
+                    Some(InputSchema::Registry(schema)) => {
+                        self.encode_registry(&schema, b, what)?
+                    }
+                    Some(InputSchema::Local(desc)) => {
+                        let json = parse_json(b, what)?;
+                        (
+                            protobuf::encode(&desc, &json).map_err(|e| enc_err(what, &e))?,
+                            None,
+                        )
+                    }
+                    Some(InputSchema::Msgpack) => {
+                        (kaf_codec::msgpack::encode(&parse_json(b, what)?), None)
+                    }
+                    None => continue,
+                },
+                (None, None) => continue,
+            };
+            let encoded = Some(Bytes::from(encoded));
+            if is_key {
+                record.key = encoded;
+            } else {
+                record.value = encoded;
+            }
+            // The side was re-encoded, so a schema ID header that came with
+            // the input describes the old bytes. Readers trust the header
+            // over a payload prefix, so drop it before adding a new one.
+            let stale = if is_key {
+                kaf_codec::wire::KEY_SCHEMA_ID_HEADER
+            } else {
+                kaf_codec::wire::VALUE_SCHEMA_ID_HEADER
+            };
+            record.headers.retain(|h| h.key != stale);
+            if let Some((name, value)) = header {
+                record.headers.retain(|h| h.key != name);
+                record
+                    .headers
+                    .push(Header::new(name, Some(Bytes::from(value))));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_registry(
+        &self,
+        schema: &EncodeSchema,
+        bytes: &[u8],
+        what: &str,
+    ) -> Result<EncodedParts, CodecError> {
+        let json = parse_json(bytes, what)?;
+        let placement = placement_of(schema.info.source);
+        let reg = self
+            .registry
+            .clone()
+            .ok_or_else(|| CodecError::Usage("no schema registry configured".into()))?;
+        let enc = Encoder::new(
+            reg,
+            EncoderOptions {
+                placement,
+                ..self.options.clone()
+            },
+        );
+        let e = enc.encode(schema, &json)?;
+        Ok((e.bytes, e.header))
+    }
+
+    async fn input_schema(
+        &self,
+        topic: &str,
+        info: &SchemaInfo,
+        is_key: bool,
+    ) -> Result<Option<InputSchema>, CodecError> {
+        match info.format.as_str() {
+            "msgpack" => return Ok(Some(InputSchema::Msgpack)),
+            "protobuf" if info.source.as_deref() == Some("local") => {
+                let t = info.message_type.as_deref().unwrap_or_default();
+                return match &self.local {
+                    Some(p) => p
+                        .message(t)
+                        .map(|m| Some(InputSchema::Local(m)))
+                        .map_err(CodecError::Usage),
+                    None => Err(CodecError::Usage(format!(
+                        "input records are local Protobuf ({t}); pass --proto-include and --proto-type to encode them"
+                    ))),
+                };
+            }
+            _ => {}
+        }
+        let placement = match info.source.as_deref() {
+            Some("prefix-v1") => IdPlacement::PrefixGuid,
+            Some("header") => IdPlacement::Header,
+            _ => IdPlacement::Prefix,
+        };
+        let selector = match (placement, &info.guid, info.id, &info.subject) {
+            (IdPlacement::PrefixGuid | IdPlacement::Header, Some(g), _, _) => {
+                SchemaSelector::parse(&format!("guid:{g}"), None).map_err(CodecError::Usage)?
+            }
+            (_, _, Some(id), _) => SchemaSelector::Id(
+                i32::try_from(id)
+                    .map_err(|_| CodecError::Usage(format!("invalid schema id {id} in input")))?,
+            ),
+            (_, _, None, Some(subject)) => SchemaSelector::Subject(SubjectVersion {
+                subject: Subject::parse(subject, info.context.as_deref()),
+                version: info.version.map_or(Version::Latest, Version::Number),
+            }),
+            _ => return Ok(None),
+        };
+        let key = input_key(&selector, info, placement, is_key);
+        if let Some(hit) = lock(&self.from_input).get(&key) {
+            return Ok(Some(InputSchema::Registry(hit.clone())));
+        }
+        let reg = self.registry.clone().ok_or_else(|| {
+            CodecError::Usage(
+                "input records carry Schema Registry info (key_schema/value_schema) but no schema registry is configured; set schema-registry-url, pass --schema-registry URL, or use --exact on consume".into(),
+            )
+        })?;
+        let enc = Encoder::new(
+            reg,
+            EncoderOptions {
+                placement,
+                ..self.options.clone()
+            },
+        );
+        let schema = Arc::new(
+            enc.resolve(topic, &selector, is_key, info.message_type.as_deref())
+                .await?,
+        );
+        lock(&self.from_input).insert(key, schema.clone());
+        Ok(Some(InputSchema::Registry(schema)))
+    }
+}
+
+/// (selector and context, placement, message type, is_key) of input schema
+/// info. `is_key` matters: the resolved schema decides the header name and
+/// error wording, so a key and a value with the same schema must not share it.
+type InputKey = (String, IdPlacement, Option<String>, bool);
+
+fn input_key(
+    selector: &SchemaSelector,
+    info: &SchemaInfo,
+    placement: IdPlacement,
+    is_key: bool,
+) -> InputKey {
+    (
+        format!(
+            "{selector:?}{}",
+            info.context.as_deref().unwrap_or_default()
+        ),
+        placement,
+        info.message_type.clone(),
+        is_key,
+    )
+}
+
+/// Encoded bytes plus the schema ID header for header placement.
+type EncodedParts = (Vec<u8>, Option<(&'static str, Vec<u8>)>);
+
+enum InputSchema {
+    Registry(Arc<EncodeSchema>),
+    Local(MessageDescriptor),
+    Msgpack,
+}
+
+fn placement_of(s: SchemaSource) -> IdPlacement {
+    match s {
+        SchemaSource::PrefixV1 => IdPlacement::PrefixGuid,
+        SchemaSource::Header => IdPlacement::Header,
+        SchemaSource::PrefixV0 | SchemaSource::Local => IdPlacement::Prefix,
+    }
+}
+
+fn parse_json(b: &[u8], what: &str) -> Result<Json, CodecError> {
+    serde_json::from_slice(b).map_err(|e| {
+        CodecError::Encode(format!(
+            "the {what} must be JSON to encode it with a schema: {e}"
+        ))
+    })
+}
+
+fn enc_err(what: &str, e: &str) -> CodecError {
+    CodecError::Encode(format!("cannot encode {what} as protobuf: {e}"))
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaf_codec::{DecodeAs, DecoderOptions};
+
+    #[tokio::test]
+    async fn msgpack_decoder_and_input_round_trip() {
+        let dec = SchemaDecoder(Arc::new(
+            Decoder::new(
+                None,
+                DecoderOptions {
+                    value: DecodeAs::Msgpack,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let packed = kaf_codec::msgpack::encode(&serde_json::json!({"a": 1}));
+        dec.prepare("t", &[], &packed, false).await;
+        let d = dec.decode("t", &[], &packed, false).unwrap();
+        assert_eq!(d.json.get(), r#"{"a":1}"#);
+        let info = d.schema.unwrap();
+        assert_eq!(info.format, "msgpack");
+
+        let enc = RecordEncoder::new(None, "t", EncodeSettings::default())
+            .await
+            .unwrap();
+        let mut r = ProduceRecord {
+            value: Some(Bytes::from_static(br#"{"a":1}"#)),
+            ..Default::default()
+        };
+        enc.encode("t", &mut r, None, Some(&info)).await.unwrap();
+        assert_eq!(r.value.as_deref(), Some(packed.as_slice()));
+        // Explicit-format errors become warnings, not panics.
+        assert!(dec.decode("t", &[], &[0x92], false).is_none());
+        assert_eq!(dec.0.take_warnings().len(), 1);
+    }
+
+    /// A schema-ID header from jsonl input must not outlive re-encoding of
+    /// its side (it would override the new payload's prefix on read).
+    #[tokio::test]
+    async fn re_encoding_drops_the_stale_schema_id_header() {
+        let enc = RecordEncoder::new(None, "t", EncodeSettings::default())
+            .await
+            .unwrap();
+        let mut r = ProduceRecord {
+            key: Some(Bytes::from_static(br#"{"k":1}"#)),
+            value: Some(Bytes::from_static(br#"{"a":1}"#)),
+            headers: vec![
+                Header::new(
+                    kaf_codec::wire::VALUE_SCHEMA_ID_HEADER,
+                    Some(Bytes::from_static(b"stale")),
+                ),
+                Header::new(
+                    kaf_codec::wire::KEY_SCHEMA_ID_HEADER,
+                    Some(Bytes::from_static(b"keep")),
+                ),
+                Header::new("other", Some(Bytes::from_static(b"x"))),
+            ],
+            ..Default::default()
+        };
+        let info = SchemaInfo {
+            format: "msgpack".into(),
+            ..Default::default()
+        };
+        // Only the value is re-encoded: its header goes, the key's stays.
+        enc.encode("t", &mut r, None, Some(&info)).await.unwrap();
+        let names: Vec<&str> = r.headers.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(names, [kaf_codec::wire::KEY_SCHEMA_ID_HEADER, "other"]);
+        enc.encode("t", &mut r, Some(&info), None).await.unwrap();
+        let names: Vec<&str> = r.headers.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(names, ["other"]);
+    }
+
+    #[test]
+    fn input_schema_cache_key_separates_key_and_value() {
+        let sel = SchemaSelector::Id(7);
+        let info = SchemaInfo {
+            format: "avro".into(),
+            id: Some(7),
+            ..Default::default()
+        };
+        let k = input_key(&sel, &info, IdPlacement::Header, true);
+        let v = input_key(&sel, &info, IdPlacement::Header, false);
+        assert_ne!(k, v);
+        assert_eq!(k, input_key(&sel, &info, IdPlacement::Header, true));
+    }
+
+    #[tokio::test]
+    async fn registry_schemas_need_a_registry() {
+        let s = EncodeSettings {
+            value_schema: Some(SchemaSelector::Id(1)),
+            ..Default::default()
+        };
+        assert!(RecordEncoder::new(None, "t", s).await.is_err());
+        let enc = RecordEncoder::new(None, "t", EncodeSettings::default())
+            .await
+            .unwrap();
+        let mut r = ProduceRecord {
+            value: Some(Bytes::from_static(b"{}")),
+            ..Default::default()
+        };
+        let info = SchemaInfo {
+            format: "avro".into(),
+            id: Some(1),
+            source: Some("prefix-v0".into()),
+            ..Default::default()
+        };
+        let e = enc
+            .encode("t", &mut r, None, Some(&info))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("no schema registry is configured"),
+            "{e}"
+        );
+    }
+}

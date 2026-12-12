@@ -1,0 +1,105 @@
+# Continuous integration
+
+Workflows in `.github/workflows/`. Every third-party action is pinned to a commit SHA (the version is
+in the comment next to it; Dependabot updates both), every workflow starts from `permissions: contents: read`
+and jobs ask for more only where needed, superseded PR runs are cancelled, and
+`actionlint` and `zizmor` check all of this (job `workflows` in `ci.yml`).
+
+| Workflow | When | What |
+|---|---|---|
+| `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
+| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app*/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
+| `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
+| `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
+| `release.yml`, `publish.yml` | tags, published releases | [releasing.md](releasing.md) |
+
+## Integration tests
+
+The `integration` job starts the services of `compose.yaml` (the same as local development: `docker
+compose --profile redpanda --profile sasl up -d --wait`): Apache Kafka 4.1 on 9092, Kafka with
+SASL_PLAINTEXT on 9094 (PLAIN, SCRAM-SHA-256/512; user `kaf` / `kaf-secret`), Redpanda on 19092 with its
+Schema Registry on 18081. All suites then run with
+
+```sh
+KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SASL_BROKERS=localhost:9094 \
+KAF_TEST_REDPANDA_BROKERS=localhost:19092 \
+KAF_TEST_SCHEMA_REGISTRY=http://localhost:18081 KAF_TEST_REGISTRY_URL=http://localhost:18081 \
+cargo test --workspace --locked
+```
+
+(without these variables the suites skip; `just test-all` does the same locally). The tests name their
+resources with `kaf-testkit` and delete them when done. The job checks for skip diagnostics and requires
+the cross-client round trip (via `uv`) and actual log compaction. Only Kubernetes skips are allowed here.
+It also runs the marked README examples against the brokers
+(`KAF=target/debug/kaf python3 scripts/check-readme.py` with the same environment), the compatibility
+smoke test and a separate **required** desktop scale test before `kaf-test-sweep` checks for leaks. Creating
+3,000 partitions at once can delay metadata updates for other topics past their timeouts. The ordinary
+suite uses 32 partitions for the same assertions; the scale variant runs alone on the disposable broker.
+To reproduce on a dedicated broker: `KAF_TEST_BROKERS=localhost:9092 cargo test --locked -p kaf-app-gpui -- --ignored --exact it::huge_group_with_thousands_of_partitions`.
+
+## Kubernetes tests
+
+The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live` and `kaf-core` `k8s_tunnel`: discovery,
+port-forward, `k8s://` via, mutual TLS from `k8s-secret:` references, the Schema Registry through the
+tunnel). It installs k3d v5.9.0 (release binary, SHA-256 checked) and creates the cluster with
+`crates/kaf-k8s/tests/k3d/setup.sh` (node image `rancher/k3s:v1.32.5-k3s1` via `KAF_TEST_K3S_IMAGE`; a 3-broker
+KRaft `apache/kafka:4.1.1`, Strimzi-shaped resources, a Schema Registry stand-in), then runs
+`scripts/ci/k8s.sh`. That script sets the `KAF_TEST_K8S_*` variables and, unlike plain `cargo test`, fails when
+a test skipped itself or the exact expected counts changed, so these tests cannot pass green unrun. Locally:
+`crates/kaf-k8s/tests/k3d/setup.sh && scripts/ci/k8s.sh`; `setup.sh delete` removes the cluster.
+
+## Broker compatibility
+
+`scripts/ci/broker.sh names|start|env|mode|stop NAME` starts one row of the compatibility table in
+Docker (Confluent Platform images for Kafka 2.1-3.6, `apache/kafka` for 3.7 and 4.1, Redpanda 23.1, 23.3
+and latest). `compat.yml` runs, per row, `scripts/ci/smoke.sh` (a walk through the CLI) and for Kafka 2.4+
+and Redpanda the suites of `kaf-client kaf-core kaf kaf-mcp kaf-doctor kaf-tui`.
+The script sets `KAF_TEST_BROKER_ROW` so Redpanda 23.1 and 23.3 tests can check
+known protocol and registry rejections, not just skip those operations. On brokers
+without topic IDs the tests require pass-through reads with no records cached on disk.
+To reproduce a row:
+
+```sh
+cargo build -p kaf
+scripts/ci/broker.sh start kafka-3.4
+eval "$(scripts/ci/broker.sh env kafka-3.4 | sed 's/^/export /')"
+KAF=target/debug/kaf scripts/ci/smoke.sh
+cargo test -p kaf-client -p kaf-core -p kaf -p kaf-mcp -p kaf-doctor -p kaf-tui
+scripts/ci/broker.sh stop kafka-3.4
+```
+
+## Rust toolchain, MSRV and dependencies
+
+- CI uses the current stable toolchain; `msrv` builds the whole workspace (all targets) with the
+  `workspace.package.rust-version`, and `lint` fails if a workspace crate does not inherit it
+  (`rust-version.workspace = true`), so the field is never "unused".
+- `deny.toml`: permissive licenses only (MPL-2.0 allowed for unmodified dependencies), RustSec advisories
+  and yanked crates are errors, duplicate versions are warnings, only crates.io as a source.
+  `cargo deny check` locally. A new license or an ignored advisory is a reviewed change to `deny.toml`.
+- Caches (`Swatinem/rust-cache`) are written only by runs on the default branch and never in release
+  builds.
+
+## Desktop app (GPUI)
+
+`kaf-app-gpui` is part of the workspace, so clippy, tests and the MSRV build compile it. On Linux the jobs
+`check`, `integration` and `msrv` first run `scripts/ci/gpui-deps.sh` (X11/Wayland/Vulkan/font/audio/dbus
+development packages; keep it in sync with `packaging/desktop/linux/build-in-container.sh`). The view tests use
+GPUI's headless `TestAppContext`, so no display or GPU is needed. `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+keeps the debug build small enough for the hosted runners. macOS needs no extra packages (shaders are compiled
+at run time, feature `runtime_shaders`).
+
+`packaging.yml` job `desktop-linux` builds the AppImage in `ubuntu:22.04` and runs `check-appimage.sh` on it;
+it fails if there is no `kaf-app*` crate, and it also runs when `Cargo.toml`, `Cargo.lock` or
+`crates/kaf-app*` change. It uses no cargo cache. The AppImage is checked statically and never started:
+that needs a display and a GPU.
+
+## Windows
+
+Windows runs Clippy and unit tests on library and binary targets because some integration tests use
+Unix-only APIs. Packaging also runs the PowerShell installer tests on Windows and Linux.
+
+## Things CI cannot check
+
+First real releases: the signing and attestation steps, the publish workflow (tap, AUR, Krew, ghcr.io) and
+the macOS dmg on a real Mac need a real tag and the repository secrets (see releasing.md). The workflows
+are linted and the scripts they call are tested, but a workflow only proves itself by running.

@@ -1,0 +1,52 @@
+---
+source: crates/kaf-mcp/tests/mcp.rs
+expression: prompts
+---
+[
+  {
+    "name": "investigate-lag",
+    "title": "Investigate consumer lag",
+    "description": "Find out why a consumer group is lagging and what to do about it.",
+    "arguments": [
+      {
+        "name": "group",
+        "description": "Consumer group ID",
+        "required": true
+      },
+      {
+        "name": "cluster",
+        "description": "Cluster name (default: the server's default)",
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "inspect-topic",
+    "title": "Inspect a topic",
+    "description": "Summarize a topic: layout, health, configs, consumers and sample records.",
+    "arguments": [
+      {
+        "name": "topic",
+        "description": "Topic name",
+        "required": true
+      },
+      {
+        "name": "cluster",
+        "description": "Cluster name (default: the server's default)",
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "debug-connectivity",
+    "title": "Debug cluster connectivity",
+    "description": "Diagnose why kaf cannot connect to or use a cluster.",
+    "arguments": [
+      {
+        "name": "cluster",
+        "description": "Cluster name (default: the server's default)",
+        "required": false
+      }
+    ]
+  }
+]

@@ -1,0 +1,312 @@
+# Continuous integration. What runs where:
+#
+#   lint         fmt, MSRV consistency                                    Linux
+#   check        clippy -D warnings + unit tests                          Linux, macOS, Windows
+#   integration  the KAF_TEST_* suites against Kafka 4.1, SASL Kafka,     Linux (docker compose)
+#                Redpanda and its Schema Registry
+#   k8s          Kubernetes live tests on a k3d cluster                   Linux (k3d)
+#   musl         the static release binary builds and runs                Linux
+#   msrv         the workspace builds with rust-version                   Linux
+#   deny         licenses, advisories, bans, sources (deny.toml)          Linux
+#   docs         links and anchors in README.md and docs/                 Linux
+#   workflows    actionlint, zizmor, shellcheck                           Linux
+#
+# Elsewhere: compat.yml (broker versions, weekly), packaging.yml (AUR, installers,
+# Homebrew, Docker; on packaging changes), audit.yml (weekly advisories and external links),
+# release.yml and publish.yml. See docs/ci.md.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  # Smaller debug builds (GPUI is large); backtraces keep their line numbers.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Caches are written by runs on the default branch only; PRs read them.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/master' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - name: Cargo.lock is up to date and every crate inherits rust-version
+        run: |
+          cargo metadata --locked --format-version 1 > metadata.json
+          want=$(jq -r '.packages[] | select(.name == "kaf") | .rust_version' metadata.json)
+          [ -n "$want" ] || { echo "::error::workspace.package.rust-version is not set"; exit 1; }
+          bad=$(jq -r --arg v "$want" '.packages[] | select(.source == null and .rust_version != $v) | .name' metadata.json)
+          if [ -n "$bad" ]; then
+            echo "::error::these workspace crates do not use rust-version.workspace = true: $bad"
+            exit 1
+          fi
+
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: scripts/ci/gpui-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: runner.os != 'Windows'
+      - run: cargo clippy --workspace --lib --bins --locked -- -D warnings
+        if: runner.os == 'Windows'
+      - name: Unit tests and the suites that skip without brokers
+        if: runner.os != 'Windows'
+        run: cargo test --workspace --locked
+      - name: Unit tests (lib and bin targets)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --lib --bins --locked
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KAF_TEST_BROKERS: localhost:9092
+      KAF_TEST_SASL_BROKERS: localhost:9094
+      KAF_TEST_REDPANDA_BROKERS: localhost:19092
+      KAF_TEST_SCHEMA_REGISTRY: http://localhost:18081
+      KAF_TEST_REGISTRY_URL: http://localhost:18081
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: scripts/ci/gpui-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      # cross_client.rs drives other Kafka clients through uv.
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      # The same services as local development (compose.yaml): Apache Kafka 4.1 on 9092,
+      # Kafka with SASL (PLAIN, SCRAM-SHA-256/512; user kaf / kaf-secret) on 9094, Redpanda on
+      # 19092 with its Schema Registry on 18081. --wait uses the compose health checks.
+      - name: Start the brokers
+        run: docker compose --profile redpanda --profile sasl up -d --wait --wait-timeout 300
+      - name: Test suites (kaf-testkit gives every test unique names and cleans up after it)
+        shell: bash
+        run: |
+          : "${KAF_TEST_BROKERS:?}" "${KAF_TEST_SASL_BROKERS:?}" "${KAF_TEST_REDPANDA_BROKERS:?}"
+          : "${KAF_TEST_SCHEMA_REGISTRY:?}" "${KAF_TEST_REGISTRY_URL:?}"
+          # Libtest counts early returns as successes. Check the suites' skip
+          # diagnostics, except the Kubernetes tests handled in the k8s job.
+          cargo test --workspace --locked --no-fail-fast -- --show-output --color never 2>&1 | tee integration.log
+          if grep -E '; skipping|^skipped:' integration.log | grep -v '^skipped: set KAF_TEST_K8S_'; then
+            echo '::error::A live broker test skipped itself'
+            exit 1
+          fi
+          grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' integration.log
+          grep -Fxq 'test compacted_topics_are_revalidated_each_session ... ok' integration.log
+      - name: Verify the README examples
+        run: |
+          python3 scripts/test_check_readme.py
+          KAF=target/debug/kaf python3 scripts/check-readme.py
+      - name: Exercise the weekly compatibility smoke test
+        run: scripts/ci/smoke.sh
+      - name: Desktop scale test (3,000 partitions; run alone on the disposable broker)
+        shell: bash
+        run: |
+          : "${KAF_TEST_BROKERS:?}"
+          cargo test --locked --workspace --bin kaf-app-gpui -- \
+            --ignored --exact it::huge_group_with_thousands_of_partitions --color never --nocapture 2>&1 | tee desktop-scale.log
+          grep -q '^test result: ok. 1 passed; 0 failed' desktop-scale.log
+          if grep -q 'not set; skipping' desktop-scale.log; then exit 1; fi
+      - name: Leaked test resources (kaf-testkit sweep)
+        if: always()
+        shell: bash
+        run: |
+          cargo run --locked -q -p kaf-testkit --bin kaf-test-sweep -- --min-age-minutes 0 | tee leaked.txt
+          if [ -s leaked.txt ]; then
+            echo "::warning title=Tests left resources behind::$(wc -l < leaked.txt) topics/groups matched the test prefixes after the run (see the log)"
+          fi
+      - name: Broker logs
+        if: failure()
+        run: docker compose --profile redpanda --profile sasl logs --no-color --tail 200
+      - name: Stop the brokers
+        if: always()
+        run: docker compose --profile redpanda --profile sasl down -v
+
+  # Kubernetes live tests (RFC 0007): discovery, port-forward, k8s:// via, mutual TLS from
+  # k8s-secret: references and the Schema Registry through the tunnel, on a real k3d cluster.
+  # scripts/ci/k8s.sh fails if any of them skips. kubectl is preinstalled on the runner.
+  k8s:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      K3D_VERSION: v5.9.0
+      K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
+      KAF_TEST_K3S_IMAGE: rancher/k3s:v1.32.5-k3s1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: k8s
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Install k3d (pinned release, checksum verified)
+        run: |
+          curl -fsSL --retry 5 -o /tmp/k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          echo "${K3D_SHA256}  /tmp/k3d" | sha256sum -c -
+          sudo install -m 0755 /tmp/k3d /usr/local/bin/k3d
+          k3d version
+      - name: Create the cluster (3-broker Kafka, Strimzi-shaped resources, Schema Registry stand-in)
+        run: crates/kaf-k8s/tests/k3d/setup.sh
+      - name: Kubernetes live tests
+        run: scripts/ci/k8s.sh
+      - name: Cluster state
+        if: failure()
+        run: |
+          export KUBECONFIG="$PWD/target/kaf-test.kubeconfig"
+          kubectl get pods,svc -A -o wide || true
+          kubectl -n k8s-kafka logs statefulset/kafka --all-containers --tail 100 || true
+      - name: Delete the cluster
+        if: always()
+        run: crates/kaf-k8s/tests/k3d/setup.sh delete
+
+  # The release binary is a static musl build (docs/releasing.md): same target, features,
+  # allocator and link flags as release.yml, in the debug profile to keep it quick.
+  musl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: musl
+          save-if: ${{ env.SAVE_CACHE }}
+      - run: scripts/ci/apt-install.sh musl-tools
+      - run: cargo build --locked --target x86_64-unknown-linux-musl -p kaf
+      - name: The binary is static and starts
+        run: |
+          exe=target/x86_64-unknown-linux-musl/debug/kaf
+          file "$exe" | tee /dev/stderr | grep -E "statically linked|static-pie"
+          "$exe" --version
+          "$exe" generate man /tmp/man > /dev/null
+          "$exe" completion bash > /dev/null
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The toolchain named by workspace.package.rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: scripts/ci/gpui-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+          save-if: ${{ env.SAVE_CACHE }}
+      - run: cargo check --workspace --all-targets --locked
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --workspace
+
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Files and anchors only (offline); audit.yml checks external links weekly.
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          args: --offline --include-fragments --no-progress --config .lychee.toml 'README.md' 'CHANGELOG.md' 'docs/**/*.md' 'assets/**/*.md' 'examples/**/*.md'
+          fail: true
+
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: zizmor (workflow security)
+        run: uvx zizmor@1.33.1 --offline --min-severity medium .github
+      - name: shellcheck
+        run: |
+          # Shell scripts: the installer is POSIX sh, the rest bash.
+          shellcheck -s sh packaging/install.sh
+          shellcheck -x scripts/ci/*.sh packaging/desktop/*/*.sh
+      - name: Check the weekly broker matrix
+        run: |
+          rows=$(scripts/ci/broker.sh names)
+          test -n "$rows"
+          for row in $rows; do
+            scripts/ci/broker.sh mode "$row"
+            scripts/ci/broker.sh env "$row"
+          done

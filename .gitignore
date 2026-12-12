@@ -1,5 +1,2 @@
-/cmd/kaf/kaf
-/dist
-/kaf*
+/target
 .idea
-

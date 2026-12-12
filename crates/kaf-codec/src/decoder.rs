@@ -1,0 +1,762 @@
+//! Record decoding (RFC 0005 "Decoding").
+//!
+//! `auto`: a record's key/value is decoded via the registry when it is
+//! registry-framed (header, V1 or V0 prefix), the lookup succeeds and the payload
+//! decodes; otherwise it falls through, so a text value that happens to start with
+//! `0x00` is shown as text. Lookup failures are reported once per schema ID (see
+//! [`Decoder::take_warnings`]), not per record. Explicit formats turn every
+//! failure into an error.
+
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use prost_reflect::MessageDescriptor;
+use serde::Serialize;
+use serde_json::Value as Json;
+use uuid::Uuid;
+
+use crate::avro::AvroJson;
+use crate::compiled::Compiled;
+use crate::contract::{Contract, ENCRYPTED};
+use crate::error::CodecError;
+use crate::protobuf::{self, LocalProtos};
+use crate::registry::{RegistryClient, SchemaType, SubjectVersionRef};
+use crate::subject::{DEFAULT_CONTEXT, Subject};
+use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
+use crate::{json_schema, msgpack};
+
+/// How to decode a key or value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodeAs {
+    /// Registry wire formats when present, then local Protobuf, else nothing
+    /// (the caller renders JSON/text/binary itself).
+    #[default]
+    Auto,
+    Avro,
+    Protobuf,
+    JsonSchema,
+    Msgpack,
+    /// Never decode; the caller renders the bytes (`string`, `json`, `hex`, ...).
+    Raw,
+}
+
+impl FromStr for DecodeAs {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "avro" => Ok(Self::Avro),
+            "protobuf" | "proto" => Ok(Self::Protobuf),
+            "json-schema" | "jsonschema" => Ok(Self::JsonSchema),
+            "msgpack" | "messagepack" => Ok(Self::Msgpack),
+            "raw" | "none" => Ok(Self::Raw),
+            _ => Err(format!(
+                "unknown format {s:?}: expected auto, avro, protobuf, json-schema, msgpack or raw"
+            )),
+        }
+    }
+}
+
+impl DecodeAs {
+    fn expected(self) -> Option<SchemaType> {
+        match self {
+            DecodeAs::Avro => Some(SchemaType::Avro),
+            DecodeAs::Protobuf => Some(SchemaType::Protobuf),
+            DecodeAs::JsonSchema => Some(SchemaType::Json),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            DecodeAs::Auto => "auto",
+            DecodeAs::Avro => "avro",
+            DecodeAs::Protobuf => "protobuf",
+            DecodeAs::JsonSchema => "json-schema",
+            DecodeAs::Msgpack => "msgpack",
+            DecodeAs::Raw => "raw",
+        }
+    }
+}
+
+/// Decoder settings.
+#[derive(Clone, Debug)]
+pub struct DecoderOptions {
+    pub key: DecodeAs,
+    pub value: DecodeAs,
+    pub avro_json: AvroJson,
+    /// Validate JSON Schema payloads.
+    pub validate: bool,
+    /// Local .proto files (kaf 0.2 `--proto-include`).
+    pub local_protos: Option<Arc<LocalProtos>>,
+    /// `--key-proto-type`.
+    pub key_proto_type: Option<String>,
+    /// `--proto-type`.
+    pub value_proto_type: Option<String>,
+    /// Look up subject and version of schema IDs (one request per ID, cached).
+    pub resolve_subjects: bool,
+}
+
+impl Default for DecoderOptions {
+    fn default() -> Self {
+        Self {
+            key: DecodeAs::Auto,
+            value: DecodeAs::Auto,
+            avro_json: AvroJson::Plain,
+            validate: false,
+            local_protos: None,
+            key_proto_type: None,
+            value_proto_type: None,
+            resolve_subjects: true,
+        }
+    }
+}
+
+/// Where the schema of a decoded record came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaSource {
+    Header,
+    PrefixV0,
+    PrefixV1,
+    /// Local .proto files (`--proto-type`).
+    Local,
+}
+
+impl From<IdSource> for SchemaSource {
+    fn from(s: IdSource) -> Self {
+        match s {
+            IdSource::Header => SchemaSource::Header,
+            IdSource::PrefixV0 => SchemaSource::PrefixV0,
+            IdSource::PrefixV1 => SchemaSource::PrefixV1,
+        }
+    }
+}
+
+/// Schema info carried by decoded records (`value_schema` / `key_schema`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SchemaRef {
+    pub format: SchemaType,
+    pub id: Option<i32>,
+    pub guid: Option<String>,
+    pub subject: Option<String>,
+    pub version: Option<i32>,
+    pub context: Option<String>,
+    pub source: SchemaSource,
+    /// Protobuf message full name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_type: Option<String>,
+    /// Paths of fields shown as `<encrypted>` (data-contract encryption rules).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub encrypted: Vec<String>,
+}
+
+/// A decoded key or value.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Decoded {
+    pub value: Json,
+    pub schema: Option<SchemaRef>,
+}
+
+/// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
+type SubjectLookup = Option<Vec<SubjectVersionRef>>;
+
+/// A decoded payload: JSON, Protobuf message type, paths shown as `<encrypted>`.
+type Decoding = (Json, Option<String>, Vec<String>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SchemaKey {
+    Id(i32),
+    Guid(Uuid),
+}
+
+#[derive(Debug)]
+struct Entry {
+    compiled: Compiled,
+    /// Encryption rules of the schema (RFC 0005 "Data contracts").
+    contract: Option<Contract>,
+    context: String,
+    id: Option<i32>,
+    guid: Option<String>,
+}
+
+/// Decodes record keys and values. Share one per consume session: it caches
+/// schemas, compiled codecs and subject lookups.
+pub struct Decoder {
+    registry: Option<Arc<RegistryClient>>,
+    opts: DecoderOptions,
+    key_proto: Option<MessageDescriptor>,
+    value_proto: Option<MessageDescriptor>,
+    entries: Mutex<HashMap<SchemaKey, Result<Arc<Entry>, String>>>,
+    subjects: Mutex<HashMap<(String, i32), SubjectLookup>>,
+    warned: Mutex<HashSet<String>>,
+    warnings: Mutex<Vec<String>>,
+}
+
+impl Decoder {
+    /// Resolves `--proto-type` / `--key-proto-type` up front so typos fail
+    /// before any record is read.
+    pub fn new(
+        registry: Option<Arc<RegistryClient>>,
+        opts: DecoderOptions,
+    ) -> Result<Self, CodecError> {
+        let resolve =
+            |ty: &Option<String>, flag: &str| -> Result<Option<MessageDescriptor>, CodecError> {
+                match (ty, &opts.local_protos) {
+                    (None, _) => Ok(None),
+                    (Some(t), Some(p)) => p.message(t).map(Some).map_err(CodecError::Usage),
+                    (Some(_), None) => Err(CodecError::Usage(format!(
+                        "{flag} needs --proto-include with the directories of your .proto files"
+                    ))),
+                }
+            };
+        let key_proto = resolve(&opts.key_proto_type, "--key-proto-type")?;
+        let value_proto = resolve(&opts.value_proto_type, "--proto-type")?;
+        Ok(Self {
+            registry,
+            opts,
+            key_proto,
+            value_proto,
+            entries: Mutex::default(),
+            subjects: Mutex::default(),
+            warned: Mutex::default(),
+            warnings: Mutex::default(),
+        })
+    }
+
+    pub fn options(&self) -> &DecoderOptions {
+        &self.opts
+    }
+
+    /// Warnings gathered since the last call (each reported once per decoder).
+    /// Front ends print them to stderr.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.warnings))
+    }
+
+    /// Decodes a key (`is_key`) or value. `Ok(None)` means "not decoded by a
+    /// schema-aware codec": render the bytes as JSON/text/binary.
+    pub async fn decode<K, V>(
+        &self,
+        topic: &str,
+        headers: &[(K, Option<V>)],
+        bytes: &[u8],
+        is_key: bool,
+    ) -> Result<Option<Decoded>, CodecError>
+    where
+        K: AsRef<str>,
+        V: AsRef<[u8]>,
+    {
+        self.prepare(headers, bytes, is_key).await;
+        self.decode_prepared(topic, headers, bytes, is_key)
+    }
+
+    /// Fetches and compiles (and caches) what [`decode_prepared`] needs for this
+    /// key/value: the schema of its registry frame and its subject. Failures are
+    /// cached too and reported by `decode_prepared`.
+    ///
+    /// [`decode_prepared`]: Self::decode_prepared
+    pub async fn prepare<K, V>(&self, headers: &[(K, Option<V>)], bytes: &[u8], is_key: bool)
+    where
+        K: AsRef<str>,
+        V: AsRef<[u8]>,
+    {
+        let mode = if is_key {
+            self.opts.key
+        } else {
+            self.opts.value
+        };
+        if matches!(mode, DecodeAs::Raw | DecodeAs::Msgpack) || self.registry.is_none() {
+            return;
+        }
+        if let Prefix::Registry(frame) = wire::find_frame(headers, bytes, is_key)
+            && let Ok(entry) = self.entry(frame.id).await
+        {
+            self.load_subjects(&entry).await;
+        }
+    }
+
+    /// Decodes with what [`prepare`](Self::prepare) cached, without I/O. A frame
+    /// whose schema was not prepared counts as a failed lookup.
+    pub fn decode_prepared<K, V>(
+        &self,
+        topic: &str,
+        headers: &[(K, Option<V>)],
+        bytes: &[u8],
+        is_key: bool,
+    ) -> Result<Option<Decoded>, CodecError>
+    where
+        K: AsRef<str>,
+        V: AsRef<[u8]>,
+    {
+        let mode = if is_key {
+            self.opts.key
+        } else {
+            self.opts.value
+        };
+        let local = if is_key {
+            &self.key_proto
+        } else {
+            &self.value_proto
+        };
+        let what = if is_key { "key" } else { "value" };
+        let strict = mode != DecodeAs::Auto;
+        match mode {
+            DecodeAs::Raw => return Ok(None),
+            DecodeAs::Msgpack => {
+                return msgpack::decode(bytes)
+                    .map(|value| {
+                        Some(Decoded {
+                            value,
+                            schema: None,
+                        })
+                    })
+                    .map_err(|e| CodecError::Decode(format!("{what} of topic {topic}: {e}")));
+            }
+            _ => {}
+        }
+
+        match wire::find_frame(headers, bytes, is_key) {
+            Prefix::Registry(frame) => {
+                match &self.registry {
+                    Some(_) => match self.cached_entry(frame.id) {
+                        Ok(entry) => {
+                            if let Some(want) = mode.expected()
+                                && want != entry.compiled.schema_type()
+                            {
+                                return Err(CodecError::Decode(format!(
+                                    "{what} of topic {topic} uses a {} schema ({}), not {}; use --{what}-format auto",
+                                    entry.compiled.schema_type(),
+                                    frame.id,
+                                    mode.name()
+                                )));
+                            }
+                            match self.decode_with(&entry, frame.payload) {
+                                Ok((value, message_type, encrypted)) => {
+                                    let schema = self.schema_ref(
+                                        &entry,
+                                        &frame,
+                                        topic,
+                                        is_key,
+                                        message_type,
+                                        encrypted,
+                                    );
+                                    return Ok(Some(Decoded {
+                                        value,
+                                        schema: Some(schema),
+                                    }));
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "{what} of topic {topic}: {} payload does not decode with schema {}: {e}",
+                                        entry.compiled.schema_type(),
+                                        frame.id
+                                    );
+                                    if strict {
+                                        return Err(CodecError::Decode(msg));
+                                    }
+                                    self.warn_once(
+                                        format!("decode {}", frame.id),
+                                        format!("{msg}; showing raw bytes"),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if strict {
+                                return Err(CodecError::Decode(format!(
+                                    "{what} of topic {topic} references schema {}: {e}",
+                                    frame.id
+                                )));
+                            }
+                            self.warn_once(
+                                format!("lookup {}", frame.id),
+                                format!(
+                                    "{what}s of topic {topic} look Schema Registry framed (schema {}), but the lookup failed: {e}",
+                                    frame.id
+                                ),
+                            );
+                        }
+                    },
+                    None if strict && local.is_none() => {
+                        return Err(CodecError::Usage(format!(
+                            "{what} of topic {topic} is Schema Registry framed (schema {}), but no schema registry is configured; set schema-registry-url for the cluster or pass --schema-registry URL",
+                            frame.id
+                        )));
+                    }
+                    None => {}
+                }
+                // Local Protobuf for framed payloads (e.g. registry unreachable).
+                if let Some(desc) = local
+                    && let Ok((_, rest)) = wire::read_message_indexes(frame.payload)
+                    && let Ok(value) = protobuf::decode(desc, rest)
+                {
+                    let id = match frame.id {
+                        SchemaId::Id(i) => (Some(i), None),
+                        SchemaId::Guid(g) => (None, Some(g.to_string())),
+                    };
+                    return Ok(Some(Decoded {
+                        value,
+                        schema: Some(SchemaRef {
+                            format: SchemaType::Protobuf,
+                            id: id.0,
+                            guid: id.1,
+                            subject: None,
+                            version: None,
+                            context: None,
+                            source: SchemaSource::Local,
+                            message_type: Some(desc.full_name().to_string()),
+                            encrypted: Vec::new(),
+                        }),
+                    }));
+                }
+                if self.registry.is_none() {
+                    self.warn_once(
+                        "no registry".into(),
+                        format!(
+                            "{what}s of topic {topic} look Schema Registry framed (schema {}), but no schema registry is configured; set schema-registry-url or pass --schema-registry URL",
+                            frame.id
+                        ),
+                    );
+                }
+                if strict && local.is_none() {
+                    return Err(CodecError::Decode(format!(
+                        "{what} of topic {topic} could not be decoded as {}",
+                        mode.name()
+                    )));
+                }
+            }
+            Prefix::Glue(g) => {
+                let msg = format!(
+                    "{what}s of topic {topic} use AWS Glue Schema Registry framing (schema version {}); Glue decoding is not supported",
+                    g.schema_version_id
+                );
+                if strict {
+                    return Err(CodecError::Decode(msg));
+                }
+                self.warn_once("glue".into(), msg);
+            }
+            Prefix::None => {
+                if strict && local.is_none() {
+                    return Err(CodecError::Decode(format!(
+                        "{what} of topic {topic} is not Schema Registry framed (no schema ID header or prefix); use --{what}-format auto"
+                    )));
+                }
+            }
+        }
+
+        if let Some(desc) = local {
+            return protobuf::decode(desc, bytes)
+                .map(|value| {
+                    Some(Decoded {
+                        value,
+                        schema: Some(SchemaRef {
+                            format: SchemaType::Protobuf,
+                            id: None,
+                            guid: None,
+                            subject: None,
+                            version: None,
+                            context: None,
+                            source: SchemaSource::Local,
+                            message_type: Some(desc.full_name().to_string()),
+                            encrypted: Vec::new(),
+                        }),
+                    })
+                })
+                .map_err(|e| {
+                    CodecError::Decode(format!(
+                        "{what} of topic {topic} is not a {}: {e}",
+                        desc.full_name()
+                    ))
+                });
+        }
+        Ok(None)
+    }
+
+    fn cached_entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
+        lock(&self.entries)
+            .get(&schema_key(id))
+            .cloned()
+            .unwrap_or_else(
+                || Err("schema was not loaded (Decoder::prepare was not called)".into()),
+            )
+    }
+
+    async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
+        let key = schema_key(id);
+        if let Some(hit) = lock(&self.entries).get(&key) {
+            return hit.clone();
+        }
+        let result = self.load(id).await.map(Arc::new).map_err(|e| e.to_string());
+        lock(&self.entries).insert(key, result.clone());
+        result
+    }
+
+    async fn load(&self, id: SchemaId) -> Result<Entry, CodecError> {
+        let Some(reg) = &self.registry else {
+            return Err(CodecError::Usage("no schema registry configured".into()));
+        };
+        let (context, schema) = match id {
+            SchemaId::Id(i) => reg.schema_by_id_any_context(i).await?,
+            SchemaId::Guid(g) => (DEFAULT_CONTEXT.to_string(), reg.schema_by_guid(g).await?),
+        };
+        let compiled = Compiled::from_registry(
+            reg,
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
+            &context,
+            &id.to_string(),
+        )
+        .await?;
+        let (num, guid) = match id {
+            SchemaId::Id(i) => (Some(i), schema.guid.clone()),
+            SchemaId::Guid(g) => (schema.id, Some(g.to_string())),
+        };
+        let contract = if schema.rule_set.is_some() {
+            let refs = reg.resolve_references(&schema.references, &context).await?;
+            let texts: Vec<&str> = refs.iter().map(|r| r.info.schema.as_str()).collect();
+            match &compiled {
+                Compiled::Protobuf(p) => Contract::of_protobuf(&schema, p.file().parent_pool()),
+                _ => Contract::of(&schema, &texts),
+            }
+        } else {
+            None
+        };
+        if let Some(c) = &contract {
+            self.warn_once(
+                format!("encrypted {id}"),
+                format!(
+                    "schema {id} has data-contract encryption rules ({}); {} shown as {ENCRYPTED}, kaf does not decrypt",
+                    if c.payload { "whole payload".to_string() } else { c.fields.join(", ") },
+                    if c.payload { "values are" } else { "those fields are" },
+                ),
+            );
+        }
+        Ok(Entry {
+            compiled,
+            contract,
+            context,
+            id: num,
+            guid,
+        })
+    }
+
+    fn decode_with(&self, entry: &Entry, payload: &[u8]) -> Result<Decoding, String> {
+        if let Some(c) = entry.contract.as_ref().filter(|c| c.payload) {
+            // Ciphertext: nothing to decode.
+            let mut v = Json::Null;
+            let encrypted = c.mask(&mut v);
+            let message_type = match &entry.compiled {
+                Compiled::Protobuf(p) => wire::read_message_indexes(payload)
+                    .ok()
+                    .and_then(|(i, _)| p.message_for_indexes(&i).ok())
+                    .map(|m| m.full_name().to_string()),
+                _ => None,
+            };
+            return Ok((v, message_type, encrypted));
+        }
+        let (mut value, message_type) = match &entry.compiled {
+            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None))?,
+            Compiled::Protobuf(p) => {
+                let (indexes, rest) =
+                    wire::read_message_indexes(payload).map_err(|e| e.to_string())?;
+                let desc = p.message_for_indexes(&indexes)?;
+                protobuf::decode(&desc, rest).map(|v| (v, Some(desc.full_name().to_string())))?
+            }
+            Compiled::Json(j) => {
+                let v = json_schema::decode(payload)?;
+                // Validate the ciphertext as written: it is what the schema describes.
+                if self.opts.validate {
+                    j.validate(&v)?;
+                }
+                (v, None)
+            }
+        };
+        let encrypted = match (&entry.contract, &message_type) {
+            (Some(c), Some(m)) => c.mask_message(&mut value, m),
+            (Some(c), None) => c.mask(&mut value),
+            _ => Vec::new(),
+        };
+        Ok((value, message_type, encrypted))
+    }
+
+    async fn load_subjects(&self, entry: &Entry) {
+        if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
+        {
+            let key = (entry.context.clone(), id);
+            if lock(&self.subjects).contains_key(&key) {
+                return;
+            }
+            let fetched = reg.subjects_for_id(&entry.context, id).await.ok();
+            lock(&self.subjects).insert(key, fetched);
+        }
+    }
+
+    fn schema_ref(
+        &self,
+        entry: &Entry,
+        frame: &Frame<'_>,
+        topic: &str,
+        is_key: bool,
+        message_type: Option<String>,
+        encrypted: Vec<String>,
+    ) -> SchemaRef {
+        let mut r = SchemaRef {
+            format: entry.compiled.schema_type(),
+            id: entry.id,
+            guid: entry.guid.clone(),
+            subject: None,
+            version: None,
+            context: Some(entry.context.clone()),
+            source: frame.source.into(),
+            message_type,
+            encrypted,
+        };
+        let refs = entry.id.and_then(|id| {
+            lock(&self.subjects)
+                .get(&(entry.context.clone(), id))
+                .cloned()
+                .flatten()
+        });
+        if let Some(refs) = refs {
+            let want = format!("{topic}-{}", if is_key { "key" } else { "value" });
+            let pick = refs
+                .iter()
+                .filter(|v| Subject::parse(&v.subject, None).name == want)
+                .max_by_key(|v| v.version)
+                .or_else(|| refs.first());
+            if let Some(p) = pick {
+                r.subject = Some(p.subject.clone());
+                r.version = Some(p.version);
+            }
+        }
+        r
+    }
+
+    /// Records a problem to report once (e.g. errors of explicit formats when the
+    /// caller can only fall back to raw rendering).
+    pub fn report(&self, message: String) {
+        self.warn_once(message.clone(), message);
+    }
+
+    fn warn_once(&self, key: String, message: String) {
+        if lock(&self.warned).insert(key) {
+            tracing::warn!("{message}");
+            lock(&self.warnings).push(message);
+        }
+    }
+}
+
+fn schema_key(id: SchemaId) -> SchemaKey {
+    match id {
+        SchemaId::Id(i) => SchemaKey::Id(i),
+        SchemaId::Guid(g) => SchemaKey::Guid(g),
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Headers = Vec<(String, Option<Vec<u8>>)>;
+
+    #[tokio::test]
+    async fn auto_without_registry_falls_through_and_warns_once() {
+        let d = Decoder::new(None, DecoderOptions::default()).unwrap();
+        let framed = [0, 0, 0, 0, 1, b'x'];
+        for _ in 0..3 {
+            assert_eq!(
+                d.decode("t", &Headers::new(), &framed, false)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        let w = d.take_warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("no schema registry is configured"));
+        assert!(d.take_warnings().is_empty());
+        assert_eq!(
+            d.decode("t", &Headers::new(), b"plain", false)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_formats_are_strict() {
+        let opts = DecoderOptions {
+            value: DecodeAs::Avro,
+            ..Default::default()
+        };
+        let d = Decoder::new(None, opts).unwrap();
+        let e = d
+            .decode("t", &Headers::new(), b"plain", false)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not Schema Registry framed"), "{e}");
+        let e = d
+            .decode("t", &Headers::new(), &[0, 0, 0, 0, 1], false)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no schema registry"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn msgpack_and_raw() {
+        let opts = DecoderOptions {
+            key: DecodeAs::Raw,
+            value: DecodeAs::Msgpack,
+            ..Default::default()
+        };
+        let d = Decoder::new(None, opts).unwrap();
+        let v = d
+            .decode("t", &Headers::new(), &[0x81, 0xa1, b'a', 0x01], false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.value, serde_json::json!({"a": 1}));
+        assert_eq!(
+            d.decode("t", &Headers::new(), b"x", true).await.unwrap(),
+            None
+        );
+        assert!(
+            d.decode("t", &Headers::new(), &[0x92], false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn glue_is_reported() {
+        let d = Decoder::new(None, DecoderOptions::default()).unwrap();
+        let mut b = vec![3, 0];
+        b.extend_from_slice(&[7; 16]);
+        assert_eq!(
+            d.decode("t", &Headers::new(), &b, false).await.unwrap(),
+            None
+        );
+        assert!(d.take_warnings()[0].contains("AWS Glue"));
+    }
+
+    #[test]
+    fn proto_type_requires_includes() {
+        let opts = DecoderOptions {
+            value_proto_type: Some("x.Y".into()),
+            ..Default::default()
+        };
+        assert!(Decoder::new(None, opts).is_err());
+        assert_eq!(
+            "json-schema".parse::<DecodeAs>().unwrap(),
+            DecodeAs::JsonSchema
+        );
+        assert!("bogus".parse::<DecodeAs>().is_err());
+    }
+}

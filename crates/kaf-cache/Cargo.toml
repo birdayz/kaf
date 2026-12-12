@@ -1,0 +1,31 @@
+[package]
+name = "kaf-cache"
+description = "kaf's disk-backed record cache: mmap'd append-only segments with sparse indexes (RFC 0010)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+crc32fast.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+regex.workspace = true
+fastrand.workspace = true
+tempfile.workspace = true
+
+# Not `workspace = true`: the workspace forbids unsafe code, and `forbid` cannot be
+# relaxed per module. This crate denies it and allows it in exactly one module
+# (`mmap`), which wraps memmap2 behind a safe read-only slice API.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,101 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                                                                                   │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1 of 4 ─┤
+│ Groups › fraud-detector                                                                                                        ● Stable · consumer · uniform │
+│ Lag 57    Members 4    Topics 3    Partitions 21    Coordinator 3                                                                                            │
+│                                                                                                                                                              │
+│ Lag · last 60s                                                                                                                                        max 77 │
+│                         ▃▃▃▇▇███▆▆▆▁▁                                ▃▃▇▇▇███▆▆▁▁▁                               ▃▃▃▇▇▇██▆▆▆▁▁▁                              │
+│                       ▄▄█████████████▂▂▂                          ▄▄▄█████████████▂▂▂                          ▄▄██████████████▂▂                          ▄ │
+│                    ▄▄▄██████████████████▂▂▂                     ▄▄███████████████████▂▂                     ▄▄▄██████████████████▂▂▂                     ▄▄█ │
+│                 ▃▃▃████████████████████████▁▁                ▃▃▃███████████████████████▁▁▁                ▃▃████████████████████████▁▁                ▃▃▃███ │
+│ ▁▁▁           ▃▃█████████████████████████████▁▁▁          ▃▃▃█████████████████████████████▁▁           ▃▃▃████████████████████████████▁▁▁           ▃▃██████ │
+│ ███▄▄▄▁▁▂▂▂▅▅▅██████████████████████████████████▄▄▁▁▁▂▂▂▅▅██████████████████████████████████▄▄▄▁▁▁▂▂▅▅▅██████████████████████████████████▄▄▄▁▁▂▂▂▅▅▅████████ │
+│                                                                                                                                                              │
+│ Partitions 21   Members 4                                                                                                                                    │
+│ ────────────────━━━━━━━━━─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+│                                                                                                                                                              │
+│   CLIENT ID              HOST        PARTITIONS  ASSIGNMENT                                   MEMBER ID                                                      │
+│ ▌ fraud-detector-a58a-0  /10.0.3.14           6  fraud.alerts[0] orders[1,5,9] payments[1,5]  fraud-detector-a58a-0-85923faff851cd3d                         │
+│   fraud-detector-a58a-1  /10.0.4.21           5  fraud.alerts[1] orders[2,6,10] payments[2]   fraud-detector-a58a-1-85923eaff851cb8a                         │
+│   fraud-detector-a58a-2  /10.0.5.28           5  fraud.alerts[2] orders[3,7,11] payments[3]   fraud-detector-a58a-2-85923daff851c9d7                         │
+│   fraud-detector-a58a-3  /10.0.6.35           5  orders[0,4,8] payments[0,4]                  fraud-detector-a58a-3-85923caff851c824                         │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+╰─ tab next tab · enter open topic · read-only changes disabled · esc back ─────────────────────────────────────────────────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-31 #57606a Reset; 32-40 #9a6700 Reset; 41-43 #cfd4dc Reset; 44-52 #57606a Reset; 53-55 #cfd4dc Reset; 56-66 #9a6700 Reset REVERSED; 67-143 #cfd4dc Reset; 144-149 #1f2328 Reset; 150-158 #57606a Reset; 159-159 #cfd4dc Reset;
+ 1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-14 #1f2328 Reset; 15-20 #3556d6 Reset UNDERLINED; 21-23 #57606a Reset; 24-27 #1f2328 Reset; 28-34 #57606a Reset; 35-38 #1f2328 Reset; 39-43 #57606a Reset; 44-45 #8c959f Reset; 46-49 #1f2328 Reset; 50-57 #57606a Reset; 58-59 #8c959f Reset; 60-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 2: 0-150 #cfd4dc Reset; 151-156 #57606a Reset; 157-159 #cfd4dc Reset;
+ 3: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-24 #1f2328 Reset BOLD; 25-128 #1f2328 Reset; 129-136 #1a7f37 Reset; 137-157 #57606a Reset; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 4: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-5 #57606a Reset; 6-7 #1f2328 Reset BOLD; 8-11 #1f2328 Reset; 12-19 #57606a Reset; 20-24 #1f2328 Reset; 25-31 #57606a Reset; 32-36 #1f2328 Reset; 37-47 #57606a Reset; 48-53 #1f2328 Reset; 54-65 #57606a Reset; 66-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 5: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 6: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-4 #57606a Reset; 5-15 #8c959f Reset; 16-151 #1f2328 Reset; 152-157 #8c959f Reset; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 7: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 8: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 9: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+10: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+11: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+12: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+13: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+14: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-11 #57606a Reset; 12-14 #8c959f Reset; 15-17 #1f2328 Reset; 18-24 #3556d6 Reset; 25-26 #57606a Reset; 27-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+15: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-17 #cfd4dc Reset; 18-26 #3556d6 Reset; 27-157 #cfd4dc Reset; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+16: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+17: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-12 #57606a Reset BOLD; 13-26 #1f2328 Reset; 27-30 #57606a Reset BOLD; 31-38 #1f2328 Reset; 39-48 #57606a Reset BOLD; 49-50 #1f2328 Reset; 51-60 #57606a Reset BOLD; 61-95 #1f2328 Reset; 96-104 #57606a Reset BOLD; 105-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+18: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-26 #1f2328 #e2e9ff; 27-36 #57606a #e2e9ff; 37-50 #1f2328 #e2e9ff; 51-93 #57606a #e2e9ff; 94-95 #1f2328 #e2e9ff; 96-133 #8c959f #e2e9ff; 134-157 #1f2328 #e2e9ff; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+19: 0-0 #cfd4dc Reset; 1-26 #1f2328 Reset; 27-36 #57606a Reset; 37-50 #1f2328 Reset; 51-92 #57606a Reset; 93-95 #1f2328 Reset; 96-133 #8c959f Reset; 134-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+20: 0-0 #cfd4dc Reset; 1-26 #1f2328 Reset; 27-36 #57606a Reset; 37-50 #1f2328 Reset; 51-92 #57606a Reset; 93-95 #1f2328 Reset; 96-133 #8c959f Reset; 134-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+21: 0-0 #cfd4dc Reset; 1-26 #1f2328 Reset; 27-36 #57606a Reset; 37-50 #1f2328 Reset; 51-77 #57606a Reset; 78-95 #1f2328 Reset; 96-133 #8c959f Reset; 134-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+23: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+24: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+25: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+26: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+27: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+28: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+29: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+30: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+31: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+32: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+33: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+34: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+35: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+36: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+37: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+38: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+39: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+40: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+41: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+42: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+43: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+44: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+45: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+46: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+47: 0-2 #cfd4dc Reset; 3-5 #1f2328 Reset BOLD; 6-14 #57606a Reset; 15-17 #8c959f Reset; 18-22 #1f2328 Reset BOLD; 23-33 #57606a Reset; 34-36 #8c959f Reset; 37-45 #1f2328 Reset BOLD; 46-62 #57606a Reset; 63-65 #8c959f Reset; 66-68 #1f2328 Reset BOLD; 69-73 #57606a Reset; 74-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;

@@ -1,0 +1,105 @@
+# Broker compatibility (docs/broker-compat.md): the integration suites, or for the oldest
+# brokers the CLI smoke test, against one real broker per matrix row. Weekly and on demand;
+# a failing row means a broker version regressed, or the document is out of date.
+#
+# Reproduce a row locally: scripts/ci/broker.sh start kafka-3.4 (see the script header).
+name: Broker compatibility
+
+on:
+  schedule:
+    - cron: "43 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      brokers:
+        description: "Rows to run, space separated (default: all). See scripts/ci/broker.sh names."
+        required: false
+        default: ""
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  PORT: 9194
+
+jobs:
+  rows:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: m
+        env:
+          WANT: ${{ inputs.brokers }}
+        run: |
+          if [ -n "$WANT" ]; then rows=$(tr -s ' ,' '\n' <<< "$WANT"); else rows=$(scripts/ci/broker.sh names); fi
+          echo "matrix=$(jq -R . <<< "$rows" | jq -sc '{broker: .}')" >> "$GITHUB_OUTPUT"
+
+  compat:
+    name: ${{ matrix.broker }}
+    needs: rows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.rows.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: compat
+          save-if: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        if: startsWith(matrix.broker, 'redpanda-')
+      - name: Build kaf
+        run: cargo build --locked -p kaf
+      - name: Start ${{ matrix.broker }}
+        env:
+          BROKER: ${{ matrix.broker }}
+        run: |
+          scripts/ci/broker.sh start "$BROKER"
+          scripts/ci/broker.sh env "$BROKER" >> "$GITHUB_ENV"
+          echo "MODE=$(scripts/ci/broker.sh mode "$BROKER")" >> "$GITHUB_ENV"
+      - name: CLI smoke test
+        env:
+          KAF: target/debug/kaf
+          # docs/broker-compat.md: Redpanda 23.1 has no DeleteRecords; Kafka 2.1 has no
+          # IncrementalAlterConfigs and no consume -g, 2.3 leaves the member in the group.
+          SMOKE_SKIP: ${{ (matrix.broker == 'kafka-2.1' && 'configs,groups') || (matrix.broker == 'kafka-2.3' && 'groups') || (matrix.broker == 'redpanda-23.1' && 'truncate') || '' }}
+        run: scripts/ci/smoke.sh
+      - name: Test suites
+        if: env.MODE == 'full'
+        shell: bash
+        run: |
+          cargo test --locked --no-fail-fast -p kaf-client -p kaf-core -p kaf -p kaf-mcp -p kaf-doctor -p kaf-tui -- --show-output --color never 2>&1 | tee compat.log
+          if [[ "$KAF_TEST_BROKER_ROW" == redpanda-* ]]; then
+            : "${KAF_TEST_SCHEMA_REGISTRY:?}" "${KAF_TEST_REGISTRY_URL:?}"
+            grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' compat.log
+            if grep -F 'confluent-kafka is not available through uv; skipping' compat.log || grep -F 'uv not found (' compat.log; then
+              echo '::error::The Confluent serializer round trip did not run'
+              exit 1
+            fi
+          fi
+      - name: Broker log
+        if: failure()
+        env:
+          BROKER: ${{ matrix.broker }}
+        run: docker logs --tail 100 kaf-ci-broker || true
+      - name: Stop the broker
+        if: always()
+        env:
+          BROKER: ${{ matrix.broker }}
+        run: scripts/ci/broker.sh stop "$BROKER"

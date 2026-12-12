@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Kaf
+GenericName=Kafka explorer
+Comment=Explore Kafka topics, consumer groups and schemas
+Exec=kaf-desktop
+Icon=kaf-desktop
+Terminal=false
+Categories=Development;
+Keywords=kafka;redpanda;streaming;topics;schema registry;
+# The window's app_id (kaf-app-gpui is the spike's); keep in sync with the app.
+StartupWMClass=kaf-app-gpui

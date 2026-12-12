@@ -1,0 +1,36 @@
+[package]
+name = "kaf-doctor"
+description = "Step-by-step connectivity diagnosis for Kafka clusters (kaf doctor)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+kaf-codec.workspace = true
+kaf-core.workspace = true
+kafka-protocol.workspace = true
+pbkdf2.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
+tokio-rustls.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+kaf-tunnel.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "io-util", "net"] }
+
+[lints]
+workspace = true

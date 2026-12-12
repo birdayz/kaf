@@ -1,0 +1,34 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: screen
+---
++ kaf - * prod-eu . confluent . read-only - 6 brokers -  DEMO DATA  --------------- ctrl-k palette +
+| Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                       |
++----------------------------------------------------------------------------------------- 1 of 3 -+
+| Schemas > orders-value                                                           avro . BACKWARD |
+|                                                                                                  |
+|      V  ID  TYPE  REFS           + Diff  d schema ---------------------------------------------+ |
+| | v3 *  56  avro                 | v2 > v3  +15 -1                                             | |
+|     v2  49  avro                 |                                                             | |
+|     v1  42  avro                 |   ~ 16 unchanged lines                                      | |
+|                                  |       },                                                    | |
+|                                  |       {                                                     | |
+|                                  |         "name": "currency",                                 | |
+|                                  | -       "type": "string"                                    | |
+|                                  | +       "type": "string",                                   | |
+|                                  | +       "default": "EUR"                                    | |
+|                                  |       },                                                    | |
+|                                  |       {                                                     | |
+|                                  |         "name": "items",                                    | |
+|                                  |   ~ 14 unchanged lines                                      | |
+|                                  |             ]                                               | |
+|                                  |           }                                                 | |
+|                                  |         }                                                   | |
+|                                  | +     },                                                    | |
+|                                  | +     {                                                     | |
+|                                  | +       "name": "express",                                  | |
+|                                  | +       "type": "boolean",                                  | |
+|                                  | +       "default": false                                    | |
+|                                  | +     },                                                    | |
+|                                  +---------------------------------------------~ 10 more lines-+ |
++- d diff with previous . y copy schema . esc back ------------------------------- ? help . q quit +

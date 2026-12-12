@@ -1,0 +1,53 @@
+[package]
+name = "kaf-core"
+description = "kaf configuration, cluster profiles and operations shared by all front ends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+aws = ["kaf-client/aws"]
+# keyring: secret references (OS keychain).
+keyring = ["dep:keyring"]
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+dirs.workspace = true
+fastrand.workspace = true
+futures.workspace = true
+jiff.workspace = true
+kaf-cache.workspace = true
+memchr.workspace = true
+kaf-client.workspace = true
+kaf-k8s.workspace = true
+kaf-tunnel.workspace = true
+keyring = { workspace = true, optional = true }
+minijinja.workspace = true
+regex.workspace = true
+kaf-codec.workspace = true
+prost-reflect.workspace = true
+serde.workspace = true
+# raw_value: record values embed JSON text exactly (no float/bigint rounding).
+serde_json = { workspace = true, features = ["raw_value"] }
+uuid.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+kaf-testkit.workspace = true
+krafka.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "records"
+harness = false
+
+[lints]
+workspace = true

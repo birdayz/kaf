@@ -1,0 +1,392 @@
+//! `kaf schema` and Schema Registry consume/produce end to end. Skipped unless
+//! both KAF_TEST_BROKERS (any broker) and KAF_TEST_SCHEMA_REGISTRY (e.g.
+//! `http://localhost:18081`, Redpanda's registry) are set.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+struct Env {
+    brokers: String,
+    registry: String,
+    dir: tempfile::TempDir,
+    /// Deletes topics and subjects when the test ends, also on failure.
+    cleanup: kaf_testkit::Cleanup,
+}
+
+fn env() -> Option<Env> {
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    match (get("KAF_TEST_BROKERS"), get("KAF_TEST_SCHEMA_REGISTRY")) {
+        (Some(brokers), Some(registry)) => {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config"), "clusters: []\n").unwrap();
+            let cleanup = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
+            Some(Env {
+                brokers,
+                registry,
+                dir,
+                cleanup,
+            })
+        }
+        _ => {
+            eprintln!("KAF_TEST_BROKERS or KAF_TEST_SCHEMA_REGISTRY not set; skipping");
+            None
+        }
+    }
+}
+
+fn unique(name: &str) -> String {
+    kaf_testkit::unique(&format!("schema-cli-{name}"))
+}
+
+impl Env {
+    fn kaf(&self, args: &[&str], input: &[u8]) -> (String, String, bool) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kaf"))
+            .args([
+                "-b",
+                &self.brokers,
+                "--schema-registry",
+                &self.registry,
+                "--color",
+                "never",
+            ])
+            .args(args)
+            .env("KAF_CONFIG", self.dir.path().join("config"))
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.success(),
+        )
+    }
+
+    fn ok(&self, args: &[&str], input: &[u8]) -> String {
+        let (out, err, ok) = self.kaf(args, input);
+        assert!(ok, "kaf {args:?} failed: {err}");
+        out
+    }
+
+    fn file(&self, name: &str, text: &str) -> String {
+        let p = self.dir.path().join(name);
+        std::fs::write(&p, text).unwrap();
+        p.display().to_string()
+    }
+
+    fn topic(&self, name: &str) -> String {
+        let t = self.cleanup.topic(unique(name));
+        self.ok(&["topic", "create", &t, "-p", "1", "-y"], b"");
+        t
+    }
+
+    fn jsonl(&self, topic: &str) -> Vec<Value> {
+        self.ok(&["consume", topic, "-o", "jsonl"], b"")
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn avro_with_references_round_trips_through_jsonl() {
+    let Some(e) = env() else { return };
+    let address = e.cleanup.subject(unique("address"));
+    let orders = e.topic("orders");
+    let copy = e.topic("orders-copy");
+    let subject = format!("{orders}-value");
+    let a = e.file(
+        "address.avsc",
+        r#"{"type":"record","name":"Address","namespace":"shop","fields":[{"name":"city","type":"string"}]}"#,
+    );
+    let o = e.file(
+        "order.avsc",
+        r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"id","type":"long"},
+            {"name":"to","type":"shop.Address"},
+            {"name":"amount","type":{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}},
+            {"name":"note","type":["null","string"],"default":null}]}"#,
+    );
+    e.ok(&["schema", "register", &address, "-f", &a], b"");
+    let reg: Value = serde_json::from_str(&e.ok(
+        &[
+            "schema",
+            "register",
+            &subject,
+            "-f",
+            &o,
+            "--ref",
+            &format!("shop.Address={address}@1"),
+            "-o",
+            "json",
+        ],
+        b"",
+    ))
+    .unwrap();
+    let id = reg["id"].as_i64().unwrap();
+    assert_eq!(reg["version"], 1);
+    assert_eq!(reg["existing"], false);
+    let again: Value = serde_json::from_str(&e.ok(
+        &[
+            "schema",
+            "register",
+            &subject,
+            "-f",
+            &o,
+            "--ref",
+            &format!("shop.Address={address}"),
+            "-o",
+            "json",
+        ],
+        b"",
+    ))
+    .unwrap();
+    assert_eq!(again["existing"], true);
+
+    let input = b"{\"id\":1,\"to\":{\"city\":\"Berlin\"},\"amount\":\"12.50\",\"note\":\"x\"}\n{\"id\":2,\"to\":{\"city\":\"Paris\"},\"amount\":\"-0.01\"}\n";
+    e.ok(&["produce", &orders, "--value-schema", "auto"], input);
+    e.ok(&["produce", &orders], b"not avro\n");
+
+    let recs = e.jsonl(&orders);
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[0]["value"]["to"]["city"], "Berlin");
+    assert_eq!(recs[1]["value"]["amount"], "-0.01");
+    assert_eq!(recs[1]["value"]["note"], Value::Null);
+    let schema = &recs[0]["value_schema"];
+    assert_eq!(schema["format"], "avro");
+    assert_eq!(schema["id"], id);
+    assert_eq!(schema["subject"], subject.as_str());
+    assert_eq!(schema["source"], "prefix-v0");
+    assert_eq!(recs[2]["value"], "not avro");
+    assert!(recs[2].get("value_schema").is_none());
+
+    // consume -o jsonl | produce --input jsonl re-encodes with the same schema,
+    // byte for byte.
+    let lines = e.ok(&["consume", &orders, "-o", "jsonl"], b"");
+    e.ok(&["produce", &copy, "--input", "jsonl"], lines.as_bytes());
+    let hex = |t: &str| e.ok(&["consume", t, "-o", "hex"], b"");
+    assert_eq!(hex(&orders), hex(&copy));
+    assert!(hex(&copy).starts_with(&format!("00{id:08x}")));
+
+    // Pipes get the schema text only; describe -o json has the details.
+    let text = e.ok(&["schema", "describe", &subject], b"");
+    assert!(text.contains("\"Order\""));
+    let d: Value =
+        serde_json::from_str(&e.ok(&["schema", "describe", &subject, "-o", "json"], b"")).unwrap();
+    assert_eq!(d["references"][0]["subject"], address.as_str());
+    assert_eq!(d["versions"], serde_json::json!([1]));
+
+    // An incompatible change fails check with exit 1.
+    let bad = e.file("bad.avsc", r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"id","type":"string"}]}"#);
+    let (out, _, ok) = e.kaf(
+        &["schema", "check", &subject, "-f", &bad, "-o", "json"],
+        b"",
+    );
+    assert!(!ok);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["is_compatible"],
+        false
+    );
+
+    // Delete refuses without a terminal, works with -y.
+    let (_, err, ok) = e.kaf(&["schema", "delete", &subject], b"");
+    assert!(!ok && err.contains("-y"), "{err}");
+    e.ok(&["schema", "delete", &subject, "--permanent", "-y"], b"");
+    e.ok(&["schema", "delete", &address, "--permanent", "-y"], b"");
+    let (_, err, ok) = e.kaf(&["schema", "versions", &subject], b"");
+    assert!(!ok && err.contains("not found"), "{err}");
+}
+
+#[test]
+fn protobuf_message_types_and_local_protos() {
+    let Some(e) = env() else { return };
+    let topic = e.topic("pay");
+    let subject = format!("{topic}-value");
+    let proto = "syntax = \"proto3\";\npackage pay;\nmessage Payment { string id = 1; int64 cents = 2; }\nmessage Refund { string payment_id = 1; }\n";
+    let f = e.file("pay.proto", proto);
+    e.ok(&["schema", "register", &subject, "-f", &f], b"");
+    e.ok(
+        &["produce", &topic, "--value-schema", &subject],
+        b"{\"id\":\"p1\",\"cents\":\"250\"}\n",
+    );
+    e.ok(
+        &[
+            "produce",
+            &topic,
+            "--value-schema",
+            &subject,
+            "--proto-type",
+            "pay.Refund",
+        ],
+        b"{\"paymentId\":\"p1\"}\n",
+    );
+    let protos = e.dir.path().join("protos");
+    std::fs::create_dir_all(&protos).unwrap();
+    std::fs::write(protos.join("pay.proto"), proto).unwrap();
+    let inc = protos.display().to_string();
+    // kaf 0.2 style: unframed, local .proto files.
+    e.ok(
+        &[
+            "produce",
+            &topic,
+            "--proto-include",
+            &inc,
+            "--proto-type",
+            "pay.Refund",
+        ],
+        b"{\"paymentId\":\"p2\"}\n",
+    );
+
+    let recs = e.jsonl(&topic);
+    assert_eq!(recs[0]["value"]["cents"], "250");
+    assert_eq!(recs[0]["value_schema"]["message_type"], "pay.Payment");
+    assert_eq!(recs[1]["value"]["paymentId"], "p1");
+    assert_eq!(recs[1]["value_schema"]["message_type"], "pay.Refund");
+    let local: Vec<Value> = e
+        .ok(
+            &[
+                "consume",
+                &topic,
+                "--offset",
+                "2",
+                "-o",
+                "jsonl",
+                "--proto-include",
+                &inc,
+                "--proto-type",
+                "pay.Refund",
+            ],
+            b"",
+        )
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(local[0]["value"]["paymentId"], "p2");
+    assert_eq!(local[0]["value_schema"]["source"], "local");
+
+    // Round trip keeps the message type (message indexes).
+    let copy = e.topic("pay-copy");
+    let lines = e.ok(&["consume", &topic, "-o", "jsonl", "-l", "2"], b"");
+    e.ok(&["produce", &copy, "--input", "jsonl"], lines.as_bytes());
+    let back = e.jsonl(&copy);
+    assert_eq!(back[1]["value_schema"]["message_type"], "pay.Refund");
+
+    // Explicit formats are strict: a non-framed value is reported.
+    let (_, err, _) = e.kaf(
+        &[
+            "consume",
+            &topic,
+            "--value-format",
+            "protobuf",
+            "--offset",
+            "2",
+        ],
+        b"",
+    );
+    assert!(err.contains("not Schema Registry framed"), "{err}");
+    e.ok(&["schema", "delete", &subject, "--permanent", "-y"], b"");
+}
+
+#[test]
+fn msgpack_and_listing() {
+    let Some(e) = env() else { return };
+    let topic = e.topic("mp");
+    // {"a":1} as MessagePack, produced as hex.
+    e.ok(&["produce", &topic, "--input", "hex"], b"81a16101\n");
+    let v: Value = serde_json::from_str(
+        e.ok(&["consume", &topic, "--decode-msgpack", "-o", "jsonl"], b"")
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(v["value"], serde_json::json!({"a": 1}));
+    assert_eq!(v["value_schema"]["format"], "msgpack");
+
+    let ctx = unique("ctx");
+    let subject = unique("listed");
+    if kaf_testkit::redpanda_23() {
+        // No contexts: listing a context is a 404. Flat subjects still list and delete.
+        let (_, err, ok) = e.kaf(&["schemas", "--context", &ctx, "-o", "name"], b"");
+        assert!(!ok && err.contains("HTTP 404"), "{err}");
+        e.cleanup.subject(subject.as_str());
+        let f = e.file("s.avsc", r#"{"type":"record","name":"R","fields":[]}"#);
+        e.ok(&["schema", "register", &subject, "-f", &f], b"");
+        let names = e.ok(&["schemas", &subject, "-o", "name"], b"");
+        assert_eq!(names.trim(), subject);
+        e.ok(&["schema", "delete", &subject, "--permanent", "-y"], b"");
+        assert_eq!(e.ok(&["schemas", &subject, "-o", "name"], b"").trim(), "");
+        return;
+    }
+    // The subject lives in the context: register it qualified so a failing
+    // test still cleans it up.
+    e.cleanup.subject(format!(":.{ctx}:{subject}"));
+    let f = e.file("s.avsc", r#"{"type":"record","name":"R","fields":[]}"#);
+    e.ok(
+        &["schema", "register", &subject, "-f", &f, "--context", &ctx],
+        b"",
+    );
+    let names = e.ok(&["schemas", "--context", &ctx, "-o", "name"], b"");
+    assert_eq!(names.trim(), format!(":.{ctx}:{subject}"));
+    let contexts = e.ok(&["schema", "contexts", "-o", "name"], b"");
+    assert!(
+        contexts.lines().any(|c| c == format!(".{ctx}")),
+        "{contexts}"
+    );
+    e.ok(
+        &[
+            "schema",
+            "delete",
+            &subject,
+            "--context",
+            &ctx,
+            "--permanent",
+            "-y",
+        ],
+        b"",
+    );
+}
+
+#[test]
+fn for_topic_finds_record_strategy_subjects_by_sampling() {
+    let Some(e) = env() else { return };
+    let topic = e.topic("fortopic");
+    let record_subject = e.cleanup.subject(unique("shop.Event"));
+    // A unique schema, so no subject of another run shares its ID.
+    let rec = format!("Event{}", unique("r").replace('-', ""));
+    let f = e.file(
+        "ev.avsc",
+        &format!(r#"{{"type":"record","name":"{rec}","namespace":"shop","fields":[{{"name":"n","type":"int"}}]}}"#),
+    );
+    e.ok(&["schema", "register", &record_subject, "-f", &f], b"");
+    e.ok(
+        &["produce", &topic, "--value-schema", &record_subject],
+        b"{\"n\":1}\n{\"n\":2}\n",
+    );
+    // Not named after the topic: only sampling finds it.
+    let by_name = e.ok(
+        &["schema", "for-topic", &topic, "--sample", "0", "-o", "json"],
+        b"",
+    );
+    assert_eq!(by_name.trim(), "[]");
+    let rows: Vec<Value> =
+        serde_json::from_str(&e.ok(&["schema", "for-topic", &topic, "-o", "json"], b"")).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["subject"], record_subject.as_str());
+    assert_eq!(rows[0]["role"], "value");
+    assert_eq!(rows[0]["strategy"], "record");
+    assert_eq!(rows[0]["records"], 2);
+    assert_eq!(rows[0]["found_by"], "sample");
+    e.ok(
+        &["schema", "delete", &record_subject, "--permanent", "-y"],
+        b"",
+    );
+}

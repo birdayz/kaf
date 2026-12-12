@@ -1,16 +1,28 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://help.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
-
 version: 2
 updates:
-  - package-ecosystem: "gomod" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: cargo
+    directory: "/"
     schedule:
-      interval: "daily"
-  - package-ecosystem: "docker"
-    directories:
-      - "/"
+      interval: weekly
+    # New releases wait a week before a PR: yanked and compromised versions are usually caught by then.
+    cooldown:
+      default-days: 7
+    groups:
+      rust-minor-and-patch:
+        update-types: [minor, patch]
+  # The pinned action SHAs of .github/workflows (each pin carries its version as a comment).
+  - package-ecosystem: github-actions
+    directory: "/"
     schedule:
-      interval: "daily"
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

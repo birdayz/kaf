@@ -1,0 +1,160 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/birdayz/kaf"
+
+[workspace.dependencies]
+kaf-cache = { path = "crates/kaf-cache" }
+kaf-client = { path = "crates/kaf-client" }
+kaf-core = { path = "crates/kaf-core" }
+kaf-design = { path = "crates/kaf-design" }
+kaf-doctor = { path = "crates/kaf-doctor" }
+kaf-mcp = { path = "crates/kaf-mcp" }
+kaf-k8s = { path = "crates/kaf-k8s" }
+kaf-tunnel = { path = "crates/kaf-tunnel" }
+kaf-codec = { path = "crates/kaf-codec" }
+kaf-tui = { path = "crates/kaf-tui" }
+kaf-testkit = { path = "crates/kaf-testkit" }
+
+anyhow = "1"
+apache-avro = "0.23"
+base64 = "0.22"
+jsonschema = { version = "0.33", default-features = false }
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+protox = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "socks", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+rmpv = "1.3"
+similar = "2.7"
+# No default-https-client: that one brings rustls on aws-lc-rs (+1.5 MB of C crypto next to ring).
+# kaf-client::aws passes an HTTP client on ring instead.
+aws-config = { version = "1.6", default-features = false, features = ["credentials-process", "rt-tokio", "sso"] }
+aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
+aws-credential-types = "1.2.2"
+crossterm = { version = "0.29", features = ["event-stream"] }
+nucleo-matcher = "0.3"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "underline-color", "layout-cache"] }
+unicode-width = "0.2"
+x509-parser = "0.18"
+bytes = "1"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+memchr = "2"
+memmap2 = "0.9"
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
+clap_mangen = "0.3"
+crc32fast = "1.5"
+dirs = "7"
+fastrand = "2"
+futures = "0.3"
+getrandom = "0.3"
+hmac = "0.13"
+inquire = { version = "0.9", features = ["editor"] }
+kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"] }
+# Pure-Rust Secret Service (zbus on its own executor), macOS Keychain, Windows Credential Manager.
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+krafka = { version = "=0.33.1", features = ["native-tls-roots", "oauth-oidc"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+jiff = "1"
+minijinja = "3"
+regex = "1"
+criterion = { version = "0.5", default-features = false }
+mimalloc = { version = "0.1", default-features = false }
+insta = { version = "1", features = ["json"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+schemars = "1"
+k8s-openapi = { version = "0.29", features = ["v1_33"] }
+kube = { version = "5.3", default-features = false, features = ["client", "rustls-tls", "ring", "ws"] }
+rustix = { version = "1.1", features = ["event", "termios"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.11"
+tempfile = "3"
+zeroize = "1"
+tokio-socks = "0.5"
+terminal_size = "0.4"
+thiserror = "2"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# krafka 0.33.1 with the patches in vendor/krafka/PATCHES.md. `list_topics_recent`
+# lets kaf reuse the fetch made by `connect` instead of waiting out the 100 ms backoff.
+[patch.crates-io]
+krafka = { path = "vendor/krafka" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Keep debug builds small: several worktrees share one target dir.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Release builds trade a little speed outside the data path for a much smaller
+# binary (docs/performance.md): dependencies are built for size ("s") and the
+# crates that touch every record are built for speed. Panics unwind (not abort):
+# a bug hit by one odd record must not take down a long-running `kaf mcp` or
+# `kaf ui` session; that robustness is worth the ~6 MB of unwind tables.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
+
+[profile.release.package.kaf]
+opt-level = 3
+[profile.release.package.kaf-core]
+opt-level = 3
+[profile.release.package.kaf-client]
+opt-level = 3
+[profile.release.package.kaf-codec]
+opt-level = 3
+[profile.release.package.krafka]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.serde]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.crc32c]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.itoa]
+opt-level = 3
+[profile.release.package.ryu]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.jiff]
+opt-level = 3
+
+# Symbols kept, for binary size and profiling work (docs/performance.md):
+# cargo build --profile release-sym
+[profile.release-sym]
+inherits = "release"
+strip = false
+debug = 0

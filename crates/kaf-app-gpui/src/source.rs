@@ -1,0 +1,1774 @@
+//! Data sources: real clusters through kaf-core/kaf-client, or a synthetic
+//! generator for scale tests. Runs on a Tokio runtime owned by the app, never
+//! on the UI thread (RFC 0003 "Architecture constraints"); the UI receives
+//! messages over a channel and coalesces them per frame.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use kaf_core::client::{Client, ConsumeOptions, StartOffset};
+use kaf_core::config::{Cluster, Config, ConfigPath};
+use kaf_core::profile::{Overrides, Profile};
+use kaf_core::via::Route;
+pub(crate) use kaf_core::via::Routes;
+use tokio::sync::mpsc;
+
+use crate::admin::{self, Ctx, RegistryFault, RegistryHandle, Synth};
+use crate::model::*;
+use crate::store::Batch;
+
+#[derive(Clone, Debug)]
+pub struct ClusterEntry {
+    pub name: String,
+    pub detail: String,
+    /// Environment hint for the per-cluster accent (RFC 0003): prod = danger.
+    pub env: Env,
+    /// `read-only: true` in the cluster config: mutations are refused.
+    pub read_only: bool,
+    pub has_registry: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Env {
+    Prod,
+    Staging,
+    Dev,
+}
+
+#[derive(Clone, Debug)]
+pub enum Status {
+    Connecting,
+    Ok { brokers: usize, latency_ms: u64 },
+    Err(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct TopicRow {
+    pub name: String,
+    pub partitions: i32,
+    pub replicas: i32,
+    pub records: Option<u64>,
+    pub rate: Option<f32>,
+    pub spark: [u8; 12],
+}
+
+pub enum Msg {
+    Status {
+        cluster: usize,
+        status: Status,
+    },
+    Topics {
+        cluster: usize,
+        result: Result<Vec<TopicRow>, String>,
+        elapsed: Duration,
+    },
+    Records {
+        session: u64,
+        batch: Batch,
+    },
+    Loaded {
+        session: u64,
+    },
+    StreamError {
+        session: u64,
+        error: String,
+    },
+    /// The stream ended without an error: no more records will arrive for this
+    /// session. The records already delivered stay available.
+    Stopped {
+        session: u64,
+        reason: StopReason,
+    },
+    Groups {
+        cluster: usize,
+        result: Result<GroupsSnapshot, String>,
+    },
+    GroupDetail {
+        cluster: usize,
+        name: String,
+        result: Result<GroupDetail, String>,
+    },
+    Plan {
+        cluster: usize,
+        group: String,
+        /// The preview request this answers (see `Cmd::PlanReset`).
+        req: u64,
+        result: Result<PlanView, String>,
+    },
+    Mutation {
+        cluster: usize,
+        kind: MutationKind,
+        group: String,
+        /// The mutation request this answers (see `Cmd::ApplyReset`).
+        req: u64,
+        result: Result<String, String>,
+    },
+    Subjects {
+        cluster: usize,
+        context: Option<String>,
+        result: Result<SubjectsSnapshot, Failure>,
+    },
+    SubjectInfos {
+        cluster: usize,
+        generation: u64,
+        infos: Vec<(String, SubjectInfo)>,
+    },
+    SubjectDetail {
+        cluster: usize,
+        name: String,
+        result: Result<SubjectDetail, Failure>,
+    },
+}
+
+#[derive(Debug)]
+pub enum Cmd {
+    Probe(usize),
+    ListTopics(usize),
+    Open {
+        session: u64,
+        cluster: usize,
+        topic: String,
+        partitions: i32,
+        /// Read only this partition from `offset - context` (jump from a group).
+        focus: Option<(i32, i64)>,
+    },
+    SetLive(bool),
+    Close,
+    ListGroups(usize),
+    GroupDetail(usize, String),
+    /// Cluster, request id (echoed in the answer), spec.
+    PlanReset(usize, u64, ResetSpec),
+    /// Cluster, request id, plan id, group.
+    ApplyReset(usize, u64, u64, String),
+    /// Cluster, request id, group, partitions.
+    DeleteOffsets(usize, u64, String, Vec<(String, i32)>),
+    /// Cluster, request id, group.
+    DeleteGroup(usize, u64, String),
+    ListSubjects(usize, Option<String>),
+    EnrichSubjects(usize, Vec<String>, u64),
+    SubjectDetail(usize, String, bool),
+}
+
+/// Why a record stream stopped without failing. Never used for errors
+/// ([`Msg::StreamError`]); both mean "no more records will arrive".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The buffer limit was reached: this many records / bytes (0 = not
+    /// measured) are buffered and the tail is not running any more.
+    Limit { records: usize, bytes: usize },
+    /// The source has nothing more to deliver (stream closed, or a synthetic
+    /// tail with rate 0).
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SyntheticOpts {
+    pub topics: usize,
+    pub records: usize,
+    pub rate: u32,
+    pub groups: usize,
+    pub subjects: usize,
+    pub fault: Option<RegistryFault>,
+}
+
+pub enum Mode {
+    Kafka,
+    Synthetic(SyntheticOpts),
+}
+
+pub struct Backend {
+    /// Where the clusters came from, for the sidebar footer (`~/.kaf/config`, `--config`, `KAF_CONFIG`).
+    pub config_label: String,
+    pub clusters: Vec<ClusterEntry>,
+    pub tx: mpsc::UnboundedSender<Cmd>,
+    pub rx: mpsc::Receiver<Msg>,
+}
+
+/// Starts the backend thread and its runtime.
+///
+/// `via` is the `--via` override (RFC 0007): it replaces every cluster's own `via`
+/// (`direct` disables it). Without it each cluster uses its configured route.
+pub fn start(
+    mode: Mode,
+    config: Option<std::path::PathBuf>,
+    via: Option<String>,
+    selected: &mut Option<String>,
+) -> Result<Backend, String> {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    // Bounded: a slow UI applies backpressure to fetchers instead of growing memory.
+    let (msg_tx, msg_rx) = mpsc::channel(256);
+    let (clusters, profiles, config_label) = match &mode {
+        Mode::Synthetic(_) => (
+            synthetic_clusters(),
+            Vec::new(),
+            "Synthetic data".to_string(),
+        ),
+        Mode::Kafka => kafka_clusters(config, via, selected)?,
+    };
+    // Never open the first cluster when a different one was requested.
+    if let Some(name) = selected
+        && !clusters.iter().any(|c| &c.name == name)
+    {
+        return Err(format!(
+            "unknown cluster {name:?}; check --cluster and the kaf config"
+        ));
+    }
+    let entries = clusters.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start runtime: {e}"))?;
+    std::thread::Builder::new()
+        .name("kaf-backend".into())
+        .spawn(move || {
+            rt.block_on(run(mode, entries, profiles, cmd_rx, msg_tx));
+        })
+        .map_err(|e| format!("cannot start backend: {e}"))?;
+    Ok(Backend {
+        config_label,
+        clusters,
+        tx: cmd_tx,
+        rx: msg_rx,
+    })
+}
+
+fn synthetic_clusters() -> Vec<ClusterEntry> {
+    vec![
+        ClusterEntry {
+            name: "prod-eu-1".into(),
+            detail: "confluent · eu-central-1".into(),
+            env: Env::Prod,
+            read_only: true,
+            has_registry: true,
+        },
+        ClusterEntry {
+            name: "staging".into(),
+            detail: "msk · eu-west-1".into(),
+            env: Env::Staging,
+            read_only: false,
+            has_registry: true,
+        },
+        ClusterEntry {
+            name: "local".into(),
+            detail: "localhost:9092".into(),
+            env: Env::Dev,
+            read_only: false,
+            has_registry: true,
+        },
+        ClusterEntry {
+            name: "dr-us-east".into(),
+            detail: "redpanda · us-east-1".into(),
+            env: Env::Prod,
+            read_only: true,
+            has_registry: false,
+        },
+    ]
+}
+
+fn env_of(name: &str) -> Env {
+    let n = name.to_ascii_lowercase();
+    if n.contains("prod") || n.contains("prd") {
+        Env::Prod
+    } else if n.contains("stag") || n.contains("qa") {
+        Env::Staging
+    } else {
+        Env::Dev
+    }
+}
+
+/// Clusters from the kaf config, with the CLI's contract: `--config` / `KAF_CONFIG` (a
+/// missing file is an error), else `~/.kaf/config` (missing = built-in local defaults).
+fn kafka_clusters(
+    explicit: Option<std::path::PathBuf>,
+    via: Option<String>,
+    selected: &mut Option<String>,
+) -> Result<(Vec<ClusterEntry>, Vec<Profile>, String), String> {
+    let at = ConfigPath::resolve(explicit).map_err(|e| e.to_string())?;
+    let config = Config::load(&at).map_err(|e| e.to_string())?;
+    if selected.is_none() && !config.current_cluster.is_empty() {
+        *selected = Some(config.current_cluster);
+    }
+    let label =
+        match dirs_home().and_then(|h| at.path.strip_prefix(&h).ok().map(|p| p.to_path_buf())) {
+            Some(rel) => format!("~/{}", rel.display()),
+            None => at.path.display().to_string(),
+        };
+    let mut clusters = config.clusters;
+    if clusters.is_empty() {
+        for (name, broker) in [("local", "localhost:9092"), ("redpanda", "localhost:19092")] {
+            clusters.push(Cluster {
+                name: name.into(),
+                brokers: vec![broker.into()],
+                ..Default::default()
+            });
+        }
+    }
+    let mut entries = Vec::new();
+    let mut profiles = Vec::new();
+    for c in clusters {
+        let detail = match &c.provider {
+            Some(p) => format!("{p} · {}", c.brokers.join(",")),
+            None => c.brokers.join(","),
+        };
+        entries.push(ClusterEntry {
+            name: c.name.clone(),
+            detail,
+            env: env_of(&c.name),
+            read_only: c.read_only,
+            has_registry: !c.schema_registry_url.trim().is_empty(),
+        });
+        let cfg = Config {
+            clusters: vec![c.clone()],
+            ..Default::default()
+        };
+        let profile = Profile::select(
+            &cfg,
+            &Overrides {
+                cluster: Some(c.name.clone()),
+                via: via.clone(),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        profiles.push(profile);
+    }
+    Ok((entries, profiles, label))
+}
+
+fn dirs_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(std::path::PathBuf::from)
+}
+
+struct State {
+    mode: Mode,
+    clusters: Vec<ClusterEntry>,
+    profiles: Vec<Profile>,
+    clients: Vec<Option<Arc<Client>>>,
+    registries: Vec<Option<RegistryHandle>>,
+    /// Started tunnels, one per `via`; they live as long as the backend.
+    routes: Arc<Routes>,
+    synth: Option<Arc<Synth>>,
+    plans: Arc<kaf_core::plans::PlanStore<kaf_core::client::OffsetPlan>>,
+    next_plan: Arc<std::sync::atomic::AtomicU64>,
+    tx: mpsc::Sender<Msg>,
+    live: Arc<AtomicBool>,
+    stream: Option<tokio::task::JoinHandle<()>>,
+}
+
+async fn run(
+    mode: Mode,
+    clusters: Vec<ClusterEntry>,
+    profiles: Vec<Profile>,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    tx: mpsc::Sender<Msg>,
+) {
+    let n = clusters.len();
+    let synth = match &mode {
+        Mode::Synthetic(o) => Some(Arc::new(Synth::new(o.groups, o.subjects, o.fault))),
+        Mode::Kafka => None,
+    };
+    let state = Arc::new(tokio::sync::Mutex::new(State {
+        mode,
+        registries: vec![None; n],
+        routes: Arc::default(),
+        synth,
+        plans: Arc::default(),
+        next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        clusters,
+        profiles,
+        clients: vec![None; n],
+        tx,
+        live: Arc::new(AtomicBool::new(false)),
+        stream: None,
+    }));
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Cmd::Probe(i) => {
+                let st = state.clone();
+                tokio::spawn(async move { probe(st, i).await });
+            }
+            Cmd::ListTopics(i) => {
+                let st = state.clone();
+                tokio::spawn(async move { list_topics(st, i).await });
+            }
+            Cmd::Open {
+                session,
+                cluster,
+                topic,
+                partitions,
+                focus,
+            } => {
+                let mut s = state.lock().await;
+                if let Some(h) = s.stream.take() {
+                    h.abort();
+                }
+                let tx = s.tx.clone();
+                let live = s.live.clone();
+                let handle = match &s.mode {
+                    Mode::Synthetic(opts) => {
+                        let opts = *opts;
+                        tokio::spawn(synthetic_stream(session, topic, partitions, opts, live, tx))
+                    }
+                    Mode::Kafka => {
+                        let client = s.clients.get(cluster).cloned().flatten();
+                        let registry = s
+                            .registries
+                            .get(cluster)
+                            .cloned()
+                            .flatten()
+                            .and_then(Result::ok);
+                        tokio::spawn(kafka_stream(session, client, registry, topic, focus, tx))
+                    }
+                };
+                s.stream = Some(handle);
+            }
+            Cmd::SetLive(on) => {
+                state.lock().await.live.store(on, Ordering::Relaxed);
+            }
+            Cmd::Close => {
+                if let Some(h) = state.lock().await.stream.take() {
+                    h.abort();
+                }
+            }
+            Cmd::ListGroups(i) => spawn_admin(&state, i, |c| Box::pin(admin::list_groups(c))).await,
+            Cmd::GroupDetail(i, n) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::group_detail(c, n))).await
+            }
+            Cmd::PlanReset(i, req, spec) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::plan_reset_req(c, req, spec))
+                })
+                .await
+            }
+            Cmd::ApplyReset(i, req, id, g) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::apply_reset_req(c, req, id, g))
+                })
+                .await
+            }
+            Cmd::DeleteOffsets(i, req, g, p) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::delete_offsets_req(c, req, g, p))
+                })
+                .await
+            }
+            Cmd::DeleteGroup(i, req, g) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::delete_group_req(c, req, g))
+                })
+                .await
+            }
+            Cmd::ListSubjects(i, ctx) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::list_subjects(c, ctx))).await
+            }
+            Cmd::EnrichSubjects(i, names, g) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::enrich_subjects(c, names, g))
+                })
+                .await
+            }
+            Cmd::SubjectDetail(i, n, d) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::subject_detail(c, n, d))).await
+            }
+        }
+    }
+}
+
+type AdminFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Builds the per-cluster context and runs one admin operation as a task.
+async fn spawn_admin(
+    st: &Arc<tokio::sync::Mutex<State>>,
+    cluster: usize,
+    f: impl FnOnce(Ctx) -> AdminFuture,
+) {
+    let ctx = {
+        let s = st.lock().await;
+        Ctx {
+            tx: s.tx.clone(),
+            cluster,
+            cluster_name: s.clusters[cluster].name.clone(),
+            read_only: s.clusters[cluster].read_only,
+            no_registry: !s.clusters[cluster].has_registry,
+            // The synthetic DR cluster is unreachable: its admin calls fail like a dead broker.
+            synth: s
+                .synth
+                .clone()
+                .filter(|_| s.clusters[cluster].name != "dr-us-east"),
+            client: s.clients.get(cluster).cloned().flatten(),
+            registry: s.registries.get(cluster).cloned().flatten(),
+            plans: s.plans.clone(),
+            next_plan: s.next_plan.clone(),
+        }
+    };
+    tokio::spawn(f(ctx));
+}
+
+/// The route of `profile`'s `via`, started on first use (no network I/O).
+/// `Ok(None)` only when the profile is direct; an invalid or unstartable `via`
+/// is an error, never a silent direct connection. Messages show the `via` with
+/// credentials masked.
+pub(crate) fn route_for(routes: &Routes, profile: &Profile) -> Result<Option<Arc<Route>>, String> {
+    let via = profile.via().map_err(|e| e.to_string())?;
+    let Some(via) = via else {
+        return Ok(None);
+    };
+    routes.get(&via).map(Some).map_err(|e| {
+        format!(
+            "cannot set up via {via} for {}: {e}",
+            profile.display_name()
+        )
+    })
+}
+
+/// Schema Registry settings of `profile`, reaching the registry through the
+/// cluster's route like the CLI does. Fails closed: when the route cannot be
+/// set up there is no registry handle, not a direct one.
+fn registry_config(
+    profile: &Profile,
+    routes: &Routes,
+) -> Result<Option<kaf_core::codec::registry::RegistryConfig>, Failure> {
+    let route = route_for(routes, profile).map_err(|e| {
+        Failure::error(
+            format!("Schema Registry route is invalid: {e}"),
+            vec!["Fix via in ~/.kaf/config or pass --via.".into()],
+        )
+    })?;
+    profile
+        .schema_registry_config_via(route.as_deref())
+        .map_err(|e| {
+            Failure::error(
+                format!("Schema Registry config is invalid: {e}"),
+                vec!["Fix schema-registry in ~/.kaf/config.".into()],
+            )
+        })
+}
+
+fn registry_handle(profile: &Profile, routes: &Routes) -> Option<RegistryHandle> {
+    match registry_config(profile, routes) {
+        Ok(None) => None,
+        Ok(Some(cfg)) => Some(
+            kaf_core::codec::RegistryClient::new(cfg)
+                .map(Arc::new)
+                .map_err(|e| {
+                    Failure::error(
+                        format!("Schema Registry config is invalid: {e}"),
+                        vec!["Fix schema-registry in ~/.kaf/config.".into()],
+                    )
+                }),
+        ),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
+    let (tx, synthetic, profile, routes) = {
+        let s = st.lock().await;
+        (
+            s.tx.clone(),
+            matches!(s.mode, Mode::Synthetic(_)),
+            s.profiles.get(i).cloned(),
+            s.routes.clone(),
+        )
+    };
+    let _ = tx
+        .send(Msg::Status {
+            cluster: i,
+            status: Status::Connecting,
+        })
+        .await;
+    if let Some(p) = &profile {
+        st.lock().await.registries[i] = registry_handle(p, &routes);
+    }
+    let started = Instant::now();
+    let status = if synthetic {
+        tokio::time::sleep(Duration::from_millis(250 + 200 * i as u64)).await;
+        let name = st.lock().await.clusters[i].name.clone();
+        if name == "dr-us-east" {
+            Status::Err(
+                "connection refused (b-1.dr-us-east:9092); check VPN or run kaf doctor".into(),
+            )
+        } else {
+            Status::Ok {
+                brokers: [6, 3, 1][i % 3],
+                latency_ms: [24, 41, 1][i % 3],
+            }
+        }
+    } else {
+        let profile = profile.expect("profile");
+        match connect(&profile, &routes).await {
+            Ok(client) => match client.describe_cluster().await {
+                Ok(info) => {
+                    st.lock().await.clients[i] = Some(Arc::new(client));
+                    Status::Ok {
+                        brokers: info.brokers.len(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                    }
+                }
+                Err(e) => Status::Err(e.to_string()),
+            },
+            Err(e) => Status::Err(e),
+        }
+    };
+    let _ = tx.send(Msg::Status { cluster: i, status }).await;
+}
+
+/// Connects to `profile` through its `via` route if it has one (like the CLI). A
+/// route that cannot be set up fails the connection; it never falls back to direct.
+pub(crate) async fn connect(profile: &Profile, routes: &Routes) -> Result<Client, String> {
+    let mut spec = profile.connect_spec().map_err(|e| e.to_string())?;
+    spec.timeout = Duration::from_secs(5);
+    let route = route_for(routes, profile)?;
+    let path = route
+        .as_ref()
+        .map(|r| format!(" through {}", r.description()))
+        .unwrap_or_default();
+    let attempt = async {
+        if let Some(r) = &route {
+            r.ready().await.map_err(|e| {
+                format!(
+                    "cannot set up {} for {}: {e}",
+                    r.description(),
+                    profile.display_name()
+                )
+            })?;
+        }
+        spec.proxy = route.as_ref().and_then(|r| r.proxy());
+        Client::connect(&spec).await.map_err(|e| {
+            let mut msg = format!("cannot connect to {}{path}: {e}", spec.bootstrap.join(","));
+            if let Some(t) = route.as_ref().and_then(|r| r.last_error()) {
+                msg.push_str(&format!("; tunnel: {t}"));
+            }
+            msg
+        })
+    };
+    match tokio::time::timeout(Duration::from_secs(6), attempt).await {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "timed out connecting to {}{path}",
+            profile.cluster.brokers.join(",")
+        )),
+    }
+}
+
+async fn list_topics(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
+    let started = Instant::now();
+    let (tx, synthetic, client) = {
+        let s = st.lock().await;
+        let synthetic = match s.mode {
+            Mode::Synthetic(o) => Some(o),
+            Mode::Kafka => None,
+        };
+        (s.tx.clone(), synthetic, s.clients.get(i).cloned().flatten())
+    };
+    let result = match (synthetic, client) {
+        (Some(opts), _) => {
+            let n = match i {
+                0 => opts.topics,
+                1 => opts.topics / 4,
+                _ => 40,
+            };
+            Ok(synthetic_topics(n, i as u64))
+        }
+        (None, Some(client)) => client
+            .list_topics(false)
+            .await
+            .map(|ts| {
+                ts.into_iter()
+                    .map(|t| TopicRow {
+                        name: t.name,
+                        partitions: t.partitions,
+                        replicas: t.replication_factor,
+                        records: None,
+                        rate: None,
+                        spark: [0; 12],
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string()),
+        (None, None) => Err("not connected".into()),
+    };
+    let _ = tx
+        .send(Msg::Topics {
+            cluster: i,
+            result,
+            elapsed: started.elapsed(),
+        })
+        .await;
+}
+
+const TEAMS: &[&str] = &[
+    "payments",
+    "orders",
+    "checkout",
+    "inventory",
+    "shipping",
+    "identity",
+    "search",
+    "billing",
+    "fraud",
+    "catalog",
+    "pricing",
+    "notifications",
+    "analytics",
+    "ledger",
+    "risk",
+    "growth",
+];
+const ENTITIES: &[&str] = &[
+    "order", "payment", "customer", "invoice", "refund", "shipment", "session", "cart", "account",
+    "price", "sku", "event", "audit", "click", "transfer", "user",
+];
+const VERBS: &[&str] = &[
+    "created",
+    "updated",
+    "deleted",
+    "snapshot",
+    "changelog",
+    "dlq",
+    "retry",
+    "enriched",
+    "compacted",
+    "requested",
+    "settled",
+    "failed",
+];
+
+fn synthetic_topics(n: usize, seed: u64) -> Vec<TopicRow> {
+    let mut rng = fastrand::Rng::with_seed(42 + seed);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(n);
+    for name in ["orders", "payments.settled", "audit.log"] {
+        seen.insert(name.to_string());
+        out.push(topic_row(&mut rng, name.to_string(), true));
+    }
+    while out.len() < n {
+        let team = TEAMS[rng.usize(..TEAMS.len())];
+        let ent = ENTITIES[rng.usize(..ENTITIES.len())];
+        let verb = VERBS[rng.usize(..VERBS.len())];
+        let name = match rng.u8(..4) {
+            0 => format!("{team}.{ent}.{verb}"),
+            1 => format!("{team}.{ent}-{verb}.v{}", rng.u8(1..4)),
+            2 => format!("{team}-{ent}-{verb}-{}", rng.u16(..1000)),
+            _ => format!("{team}.{ent}.{verb}.{}", rng.u16(..1000)),
+        };
+        if seen.insert(name.clone()) {
+            out.push(topic_row(&mut rng, name, false));
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn topic_row(rng: &mut fastrand::Rng, name: String, big: bool) -> TopicRow {
+    let records = if big {
+        rng.u64(1_000_000..90_000_000)
+    } else {
+        10u64.pow(rng.u32(1..8)) * rng.u64(1..10)
+    };
+    let rate = if rng.u8(..4) == 0 {
+        0.0
+    } else {
+        rng.f32() * 2000.0
+    };
+    let mut spark = [0u8; 12];
+    let mut v = rng.u8(2..6) as i32;
+    for s in &mut spark {
+        v = (v + rng.i32(-2..=2)).clamp(0, 7);
+        *s = if rate == 0.0 { 0 } else { v as u8 };
+    }
+    TopicRow {
+        name,
+        partitions: [1, 3, 6, 12, 24, 48][rng.usize(..6)],
+        replicas: if rng.u8(..10) == 0 { 1 } else { 3 },
+        records: Some(records),
+        rate: Some(rate),
+        spark,
+    }
+}
+
+const NAMES: &[&str] = &[
+    "Ada Lovelace",
+    "Alan Turing",
+    "Grace Hopper",
+    "Edsger Dijkstra",
+    "Barbara Liskov",
+    "Ken Thompson",
+    "Margaret Hamilton",
+    "Donald Knuth",
+    "Radia Perlman",
+    "Leslie Lamport",
+];
+const STATUS: &[&str] = &[
+    "created",
+    "paid",
+    "packed",
+    "shipped",
+    "delivered",
+    "refunded",
+];
+const TIERS: &[&str] = &["free", "pro", "gold", "enterprise"];
+const CURRENCIES: &[&str] = &["EUR", "USD", "GBP", "CHF"];
+
+fn synthetic_value(rng: &mut fastrand::Rng, ts: i64, out: &mut Vec<u8>) {
+    use std::io::Write;
+    let items = rng.usize(1..4);
+    let mut total = 0.0;
+    let _ = write!(
+        out,
+        r#"{{"order_id":"ord_{:016x}","customer":{{"id":"cus_{:08x}","name":"{}","tier":"{}"}},"items":["#,
+        rng.u64(..),
+        rng.u32(..),
+        NAMES[rng.usize(..NAMES.len())],
+        TIERS[rng.usize(..TIERS.len())]
+    );
+    for i in 0..items {
+        let price = rng.u32(199..19999) as f64 / 100.0;
+        let qty = rng.u32(1..5);
+        total += price * qty as f64;
+        if i > 0 {
+            out.push(b',');
+        }
+        let _ = write!(
+            out,
+            r#"{{"sku":"SKU-{:05}","qty":{qty},"price":{price:.2}}}"#,
+            rng.u32(..99999)
+        );
+    }
+    let _ = write!(
+        out,
+        r#"],"total":{total:.2},"currency":"{}","status":"{}","gift":{},"coupon":{},"created_at":{ts}}}"#,
+        CURRENCIES[rng.usize(..CURRENCIES.len())],
+        STATUS[rng.usize(..STATUS.len())],
+        rng.bool(),
+        if rng.u8(..5) == 0 {
+            "\"WELCOME10\""
+        } else {
+            "null"
+        },
+    );
+}
+
+#[cfg(test)]
+fn synthetic_batch(
+    rng: &mut fastrand::Rng,
+    n: usize,
+    partitions: i32,
+    offsets: &mut [i64],
+    ts: impl FnMut(usize) -> i64,
+) -> Batch {
+    synthetic_batch_chips(rng, n, partitions, offsets, ts, &[], |_| 0)
+}
+
+/// Schema chips of the synthetic "orders" topic: three versions of `orders-value`.
+fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
+    if topic != "orders" && !topic.starts_with("payments.") {
+        return Vec::new();
+    }
+    (1..=3)
+        .map(|v| {
+            Arc::new(crate::store::Chip {
+                format: "avro".into(),
+                id: Some(100 + i64::from(v)),
+                subject: Some(format!("{topic}-value")),
+                version: Some(v),
+            })
+        })
+        .collect()
+}
+
+fn synthetic_batch_chips(
+    rng: &mut fastrand::Rng,
+    n: usize,
+    partitions: i32,
+    offsets: &mut [i64],
+    mut ts: impl FnMut(usize) -> i64,
+    chips: &[Arc<crate::store::Chip>],
+    chip_ix: impl Fn(usize) -> usize,
+) -> Batch {
+    let mut batch = Batch::with_capacity(n, n * 330);
+    let mut val = Vec::with_capacity(512);
+    for i in 0..n {
+        let p = rng.i32(0..partitions);
+        let t = ts(i);
+        val.clear();
+        synthetic_value(rng, t, &mut val);
+        let key = format!("customer-{}", rng.u32(..50_000));
+        let headers = (rng.u8(..8) == 0).then(|| {
+            vec![
+                ("trace-id".to_string(), format!("{:032x}", rng.u128(..))),
+                ("source".to_string(), "checkout-api".to_string()),
+            ]
+            .into_boxed_slice()
+        });
+        let o = offsets[p as usize];
+        offsets[p as usize] += 1;
+        let chip = chips.get(chip_ix(i)).cloned();
+        batch.push_chip(t, p, o, Some(key.as_bytes()), Some(&val), headers, chip);
+    }
+    batch
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+async fn synthetic_stream(
+    session: u64,
+    topic: String,
+    partitions: i32,
+    opts: SyntheticOpts,
+    live: Arc<AtomicBool>,
+    tx: mpsc::Sender<Msg>,
+) {
+    let partitions = partitions.max(1);
+    let mut rng = fastrand::Rng::with_seed(session);
+    let mut offsets = vec![0i64; partitions as usize];
+    let start = now_ms() - opts.records as i64 * 11;
+    let chips = synthetic_chips(&topic);
+    let mut done = 0usize;
+    // Backfill: generate on a blocking thread in batches so the UI shows progress.
+    while done < opts.records {
+        let n = (opts.records - done).min(25_000);
+        let mut r = rng.clone();
+        let mut offs = std::mem::take(&mut offsets);
+        let base = done;
+        let total = opts.records.max(1);
+        let chips2 = chips.clone();
+        let (batch, r, offs) = tokio::task::spawn_blocking(move || {
+            let b = synthetic_batch_chips(
+                &mut r,
+                n,
+                partitions,
+                &mut offs,
+                |i| start + (base + i) as i64 * 11,
+                &chips2,
+                |i| ((base + i) * 3 / total).min(2),
+            );
+            (b, r, offs)
+        })
+        .await
+        .expect("generator");
+        rng = r;
+        offsets = offs;
+        done += n;
+        if tx.send(Msg::Records { session, batch }).await.is_err() {
+            return;
+        }
+    }
+    let _ = tx.send(Msg::Loaded { session }).await;
+    // Live tail: opts.rate records/s (0 = none), paced by elapsed time so any
+    // rate is honoured (also below 100/s and across skipped ticks).
+    if opts.rate == 0 {
+        let _ = tx
+            .send(Msg::Stopped {
+                session,
+                reason: StopReason::Ended,
+            })
+            .await;
+        return;
+    }
+    // Backfill plus live never buffer more than this (bounded memory).
+    // Allow a full tail window after the requested backfill, even at the 1M default.
+    let limit = opts.records.saturating_add(MAX_RECORDS);
+    let mut buffered = done;
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pacer = Pacer::new(opts.rate);
+    loop {
+        tick.tick().await;
+        if !live.load(Ordering::Relaxed) {
+            pacer.pause();
+            continue;
+        }
+        if buffered >= limit {
+            let reason = StopReason::Limit {
+                records: buffered,
+                bytes: 0,
+            };
+            let _ = tx.send(Msg::Stopped { session, reason }).await;
+            return;
+        }
+        let n = pacer.take(Instant::now()).min(limit - buffered);
+        if n == 0 {
+            continue;
+        }
+        buffered += n;
+        let now = now_ms();
+        let batch = synthetic_batch_chips(
+            &mut rng,
+            n,
+            partitions,
+            &mut offsets,
+            |_| now,
+            &chips,
+            |_| 2,
+        );
+        if tx.send(Msg::Records { session, batch }).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Paces the synthetic live tail from elapsed time: fractional records carry
+/// over, so rates below 100/s work and skipped ticks are made up (bounded).
+#[derive(Debug)]
+struct Pacer {
+    rate: f64,
+    carry: f64,
+    last: Option<Instant>,
+}
+
+impl Pacer {
+    /// Longest interval credited at once, so a stall never causes a burst.
+    const MAX_STEP: Duration = Duration::from_millis(250);
+
+    fn new(rate: u32) -> Self {
+        Self {
+            rate: rate as f64,
+            carry: 0.0,
+            last: None,
+        }
+    }
+
+    /// Whole records due at `now` (the first call only starts the clock).
+    fn take(&mut self, now: Instant) -> usize {
+        let dt = self
+            .last
+            .map_or(Duration::ZERO, |l| now.saturating_duration_since(l))
+            .min(Self::MAX_STEP);
+        self.last = Some(now);
+        self.carry += self.rate * dt.as_secs_f64();
+        let n = self.carry as usize;
+        self.carry -= n as f64;
+        n
+    }
+
+    /// Live is off: time passing earns nothing.
+    fn pause(&mut self) {
+        self.last = None;
+        self.carry = 0.0;
+    }
+}
+
+/// Upper bound of buffered records for a real topic (no eviction). When it is
+/// reached the stream stops and reports [`StopReason::Limit`]; the buffered
+/// records stay browsable, the tail does not continue.
+const MAX_RECORDS: usize = 1_000_000;
+
+/// Upper bound of buffered payload bytes (keys, values, headers plus a fixed
+/// per-record overhead) for a real topic, so a few huge records cannot exhaust
+/// memory long before `MAX_RECORDS`.
+const MAX_BYTES: usize = 512 << 20;
+
+/// Fixed bookkeeping cost charged per record on top of its payload.
+const RECORD_OVERHEAD: usize = 64;
+
+/// Cost charged per header: the `(String, String)` pair plus allocator slack.
+const HEADER_OVERHEAD: usize = 48;
+
+/// Cost charged for a schema chip (the `Arc<Chip>` and its fields).
+const CHIP_OVERHEAD: usize = 64;
+
+/// Admits records into the bounded buffer of a real stream. Sizes are what is
+/// actually stored (decoded JSON or raw value, key, header strings, schema chip,
+/// fixed overheads), not the bytes fetched from the broker.
+#[derive(Debug)]
+struct StreamBudget {
+    max_records: usize,
+    max_bytes: usize,
+    records: usize,
+    bytes: usize,
+}
+
+impl StreamBudget {
+    fn new(max_records: usize, max_bytes: usize) -> Self {
+        Self {
+            max_records,
+            max_bytes,
+            records: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Whether one more record of `size` bytes fits.
+    fn fits(&self, size: usize) -> bool {
+        self.records < self.max_records && size <= self.max_bytes.saturating_sub(self.bytes)
+    }
+
+    /// Charges one record of `size` bytes; `false` (nothing charged) when it
+    /// does not fit.
+    fn admit(&mut self, size: usize) -> bool {
+        if !self.fits(size) {
+            return false;
+        }
+        self.records += 1;
+        self.bytes += size;
+        true
+    }
+
+    /// No further record can be admitted: the record limit is reached or not even
+    /// a minimal record (overhead only) fits in the remaining bytes.
+    fn full(&self) -> bool {
+        !self.fits(RECORD_OVERHEAD)
+    }
+
+    /// Bytes still available, to cap up-front allocations.
+    fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.bytes)
+    }
+
+    fn reason(&self) -> StopReason {
+        StopReason::Limit {
+            records: self.records,
+            bytes: self.bytes,
+        }
+    }
+}
+
+/// Stored size of a record: key and value bytes as buffered, headers (strings plus
+/// per-header overhead), the schema chip, and the per-record overhead.
+fn stored_size(
+    key: usize,
+    value: usize,
+    headers: Option<&[(String, String)]>,
+    chip: Option<&crate::store::Chip>,
+) -> usize {
+    RECORD_OVERHEAD
+        .saturating_add(key)
+        .saturating_add(value)
+        .saturating_add(headers.map_or(0, |hs| {
+            hs.iter().fold(0usize, |n, (k, v)| {
+                n.saturating_add(HEADER_OVERHEAD + k.len() + v.len())
+            })
+        }))
+        .saturating_add(chip.map_or(0, |c| {
+            CHIP_OVERHEAD + c.format.len() + c.subject.as_ref().map_or(0, |s| s.len())
+        }))
+}
+
+/// Lower bound of the stored header size, computed without allocating (lossy
+/// conversion never shrinks below the raw length; a missing value is `"null"`).
+fn headers_lower_bound(headers: &[kaf_core::client::Header]) -> usize {
+    headers.iter().fold(0usize, |n, h| {
+        n.saturating_add(HEADER_OVERHEAD + h.key.len() + h.value.as_ref().map_or(4, |v| v.len()))
+    })
+}
+
+/// Schema-aware decoding of values (Confluent wire format, schema ID headers),
+/// as in the TUI: the first decoder that recognizes a value wins; records no
+/// decoder recognizes keep their raw bytes.
+fn schema_decoder(
+    registry: Option<Arc<kaf_core::codec::RegistryClient>>,
+) -> Option<kaf_core::record_codec::SchemaDecoder> {
+    let registry = registry?;
+    let opts = kaf_core::codec::DecoderOptions {
+        resolve_subjects: true,
+        ..Default::default()
+    };
+    kaf_core::codec::Decoder::new(Some(registry), opts)
+        .ok()
+        .map(|d| kaf_core::record_codec::SchemaDecoder(Arc::new(d)))
+}
+
+async fn kafka_stream(
+    session: u64,
+    client: Option<Arc<Client>>,
+    registry: Option<Arc<kaf_core::codec::RegistryClient>>,
+    topic: String,
+    focus: Option<(i32, i64)>,
+    tx: mpsc::Sender<Msg>,
+) {
+    use kaf_core::record::decode::ValueDecoder;
+    let decoder = schema_decoder(registry);
+    let Some(client) = client else {
+        let _ = tx
+            .send(Msg::StreamError {
+                session,
+                error: "not connected to this cluster".into(),
+            })
+            .await;
+        return;
+    };
+    let (partitions, start) = match focus {
+        // A little context before the committed offset.
+        Some((p, o)) => (Some(vec![p]), StartOffset::Offset((o - 200).max(0))),
+        None => (None, StartOffset::Earliest),
+    };
+    let opts = ConsumeOptions {
+        topic: topic.clone(),
+        partitions,
+        start,
+        follow: true,
+        read_committed: false,
+    };
+    let mut stream = match client.consume(&opts).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tx
+                .send(Msg::StreamError {
+                    session,
+                    error: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+    let mut budget = StreamBudget::new(MAX_RECORDS, MAX_BYTES);
+    let mut idle = 0;
+    loop {
+        match stream.next_batch().await {
+            Ok(Some(recs)) => {
+                if recs.is_empty() {
+                    idle += 1;
+                    if idle == 1 {
+                        let _ = tx.send(Msg::Loaded { session }).await;
+                    }
+                    continue;
+                }
+                // Admit by the size of what is stored (decoded JSON or raw value,
+                // key, headers, chip), record by record (audit: no silent
+                // truncation, bounded memory); the rest is reported via Stopped.
+                let raw: usize = recs
+                    .iter()
+                    .map(|r| {
+                        r.value.as_ref().map_or(0, |v| v.len())
+                            + r.key.as_ref().map_or(0, |k| k.len())
+                    })
+                    .sum();
+                let mut batch = Batch::with_capacity(recs.len(), raw.min(budget.remaining_bytes()));
+                let mut rejected = false;
+                for r in &recs {
+                    let key_len = r.key.as_ref().map_or(0, |k| k.len());
+                    // Cheap pre-check before decoding or allocating anything.
+                    let min_size = RECORD_OVERHEAD + key_len + headers_lower_bound(&r.headers);
+                    if !budget.fits(min_size) {
+                        rejected = true;
+                        break;
+                    }
+                    // Schema decoding: only values that look schema-framed (magic byte 0
+                    // or schema ID headers) are sent through the registry.
+                    let mut decoded: Option<(String, crate::store::Chip)> = None;
+                    if let (Some(dec), Some(v)) = (&decoder, &r.value)
+                        && (v.first() == Some(&0)
+                            || r.headers
+                                .iter()
+                                .any(|h| h.key.starts_with("__") && h.key.ends_with("schema_id")))
+                    {
+                        dec.prepare(&topic, &r.headers, v, false).await;
+                        if let Some(d) = dec.decode(&topic, &r.headers, v, false) {
+                            let chip = d.schema.map(|i| crate::store::Chip {
+                                format: i.format,
+                                id: i.id,
+                                subject: i.subject,
+                                version: i.version,
+                            });
+                            decoded = chip.map(|c| (d.json.get().to_string(), c));
+                        }
+                    }
+                    let value_len = match &decoded {
+                        Some((json, _)) => json.len(),
+                        None => r.value.as_ref().map_or(0, |v| v.len()),
+                    };
+                    // Value (decoded or raw) and key alone already too big: skip
+                    // building header strings.
+                    if !budget.fits(min_size + value_len) {
+                        rejected = true;
+                        break;
+                    }
+                    let headers = (!r.headers.is_empty()).then(|| {
+                        r.headers
+                            .iter()
+                            .map(|h| {
+                                (
+                                    h.key.clone(),
+                                    h.value
+                                        .as_ref()
+                                        .map(|v| String::from_utf8_lossy(v).into_owned())
+                                        .unwrap_or_else(|| "null".into()),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice()
+                    });
+                    let size = stored_size(
+                        key_len,
+                        value_len,
+                        headers.as_deref(),
+                        decoded.as_ref().map(|(_, c)| c),
+                    );
+                    if !budget.admit(size) {
+                        rejected = true;
+                        break;
+                    }
+                    match decoded {
+                        Some((json, chip)) => batch.push_chip(
+                            r.timestamp,
+                            r.partition,
+                            r.offset,
+                            r.key.as_deref(),
+                            Some(json.as_bytes()),
+                            headers,
+                            Some(Arc::new(chip)),
+                        ),
+                        None => batch.push(
+                            r.timestamp,
+                            r.partition,
+                            r.offset,
+                            r.key.as_deref(),
+                            r.value.as_deref(),
+                            headers,
+                        ),
+                    }
+                }
+                // Admitted records are always delivered before Stopped, in order.
+                if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err()
+                {
+                    return;
+                }
+                if rejected || budget.full() {
+                    let reason = budget.reason();
+                    let _ = tx.send(Msg::Stopped { session, reason }).await;
+                    return;
+                }
+            }
+            Ok(None) => {
+                let _ = tx
+                    .send(Msg::Stopped {
+                        session,
+                        reason: StopReason::Ended,
+                    })
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(Msg::StreamError {
+                        session,
+                        error: e.to_string(),
+                    })
+                    .await;
+                return;
+            }
+        }
+    }
+}
+
+/// Test hook: runs the app's real stream (with schema decoding) from the start of a topic.
+#[cfg(test)]
+pub(crate) async fn kafka_stream_for_test(
+    session: u64,
+    client: Arc<Client>,
+    registry: Option<Arc<kaf_core::codec::RegistryClient>>,
+    topic: String,
+    tx: mpsc::Sender<Msg>,
+) {
+    kafka_stream(session, Some(client), registry, topic, None, tx).await;
+}
+
+#[cfg(test)]
+pub(crate) fn kafka_clusters_for_test(
+    path: std::path::PathBuf,
+) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
+    kafka_clusters(Some(path), None, &mut None).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn kafka_clusters_via_for_test(
+    path: std::path::PathBuf,
+    via: Option<String>,
+) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
+    kafka_clusters(Some(path), via, &mut None).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaf_core::client::{Bytes, Header, NewTopicSpec, ProduceRecord, ProducerOptions};
+
+    #[test]
+    fn startup_respects_current_cluster_and_rejects_unknown_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, "current-cluster: b\nclusters: [{name: a, brokers: ['a:9092']}, {name: b, brokers: ['b:9092']}]\n").unwrap();
+        let mut selected = None;
+        kafka_clusters(Some(path.clone()), None, &mut selected).unwrap();
+        assert_eq!(selected.as_deref(), Some("b"));
+        selected = Some("missing".into());
+        let err = start(Mode::Kafka, Some(path), None, &mut selected)
+            .err()
+            .unwrap();
+        assert!(err.contains("unknown cluster"));
+    }
+
+    #[test]
+    fn synthetic_values_are_json() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let mut offsets = vec![0; 4];
+        let b = synthetic_batch(&mut rng, 100, 4, &mut offsets, |i| i as i64);
+        assert_eq!(b.recs.len(), 100);
+        assert_eq!(offsets.iter().sum::<i64>(), 100);
+        for r in &b.recs {
+            let v = &b.arena[r.val_off as usize..(r.val_off + r.val_len) as usize];
+            serde_json::from_slice::<serde_json::Value>(v).expect("valid JSON");
+        }
+    }
+
+    #[test]
+    fn budget_limits_records_and_bytes() {
+        let mut b = StreamBudget::new(3, 224);
+        assert!(b.admit(80) && b.admit(80));
+        assert!(!b.admit(80), "byte limit");
+        assert!(!b.full(), "64 bytes left still fit a minimal record");
+        assert!(b.admit(RECORD_OVERHEAD));
+        assert!(b.full());
+        assert!(!b.admit(0), "record limit");
+        assert_eq!(
+            b.reason(),
+            StopReason::Limit {
+                records: 3,
+                bytes: 224
+            }
+        );
+    }
+
+    #[test]
+    fn budget_is_full_when_no_minimal_record_fits() {
+        let mut b = StreamBudget::new(10, 170);
+        assert!(b.admit(80));
+        assert!(!b.full());
+        assert!(b.admit(80), "10 bytes left");
+        assert!(b.full(), "less than the per-record overhead is left");
+        assert_eq!(b.remaining_bytes(), 10);
+    }
+
+    #[test]
+    fn stored_size_counts_everything_stored() {
+        assert_eq!(stored_size(0, 0, None, None), RECORD_OVERHEAD);
+        let headers = [("ab".to_string(), "cde".to_string())];
+        let chip = crate::store::Chip {
+            format: "avro".into(),
+            id: Some(1),
+            subject: Some("s-value".into()),
+            version: Some(1),
+        };
+        assert_eq!(
+            stored_size(3, 10, Some(&headers), Some(&chip)),
+            RECORD_OVERHEAD + 3 + 10 + HEADER_OVERHEAD + 5 + CHIP_OVERHEAD + 4 + 7
+        );
+    }
+
+    #[test]
+    fn header_lower_bound_never_exceeds_stored_size() {
+        let hs = vec![
+            Header::new("k", None),
+            Header::new("bin", Some(Bytes::from_static(&[0xff, 0xfe]))),
+        ];
+        let stored: Vec<(String, String)> = hs
+            .iter()
+            .map(|h| {
+                (
+                    h.key.clone(),
+                    h.value
+                        .as_ref()
+                        .map(|v| String::from_utf8_lossy(v).into_owned())
+                        .unwrap_or_else(|| "null".into()),
+                )
+            })
+            .collect();
+        assert!(
+            headers_lower_bound(&hs) <= stored_size(0, 0, Some(&stored), None) - RECORD_OVERHEAD
+        );
+        assert_eq!(headers_lower_bound(&hs[..1]), HEADER_OVERHEAD + 1 + 4);
+    }
+
+    #[test]
+    fn pacer_honours_rates() {
+        let t0 = Instant::now();
+        let run = |rate: u32, secs: u64| {
+            let mut p = Pacer::new(rate);
+            let mut n = p.take(t0);
+            for i in 1..=secs * 100 {
+                n += p.take(t0 + Duration::from_millis(i * 10));
+            }
+            n
+        };
+        assert_eq!(run(0, 10), 0, "rate 0 produces nothing");
+        // Float carry may lose one record at the very end.
+        assert!(
+            (99..=100).contains(&run(10, 10)),
+            "sub-100 rates are not rounded up"
+        );
+        assert!((9..=10).contains(&run(1, 10)));
+        assert!((4_999..=5_000).contains(&run(5_000, 1)));
+        // A stall is credited at most MAX_STEP, and pausing earns nothing.
+        let mut p = Pacer::new(1_000);
+        p.take(t0);
+        assert_eq!(p.take(t0 + Duration::from_secs(60)), 250);
+        p.pause();
+        assert_eq!(p.take(t0 + Duration::from_secs(120)), 0);
+    }
+
+    #[test]
+    fn synthetic_topics_are_unique() {
+        let t = synthetic_topics(10_000, 0);
+        let names: std::collections::HashSet<_> = t.iter().map(|t| &t.name).collect();
+        assert_eq!(names.len(), 10_000);
+        assert!(t.iter().any(|t| t.name == "orders"));
+    }
+
+    /// Headless timings of the data path:
+    /// `cargo test --release -p kaf-app-gpui -- --ignored --nocapture headless_timings`.
+    #[test]
+    #[ignore]
+    fn headless_timings() {
+        use crate::store::{Filter, Store, fuzzy};
+        let t = Instant::now();
+        let mut rng = fastrand::Rng::with_seed(3);
+        let mut offsets = vec![0; 24];
+        let mut store = Store::default();
+        for _ in 0..40 {
+            store.append(synthetic_batch(&mut rng, 25_000, 24, &mut offsets, |i| {
+                i as i64
+            }));
+        }
+        eprintln!(
+            "generate+append 1M: {:?}, heap {} MiB",
+            t.elapsed(),
+            store.heap_bytes() >> 20
+        );
+        let t = Instant::now();
+        let mut f = Filter::new("Grace");
+        assert!(f.advance(&store, Duration::from_secs(60)));
+        eprintln!(
+            "substring filter over 1M (smart case): {:?}, {} matches",
+            t.elapsed(),
+            f.matches.len()
+        );
+        let topics = synthetic_topics(10_000, 0);
+        let t = Instant::now();
+        let n = topics
+            .iter()
+            .filter(|x| fuzzy("pay.stl", &x.name).is_some())
+            .count();
+        eprintln!("fuzzy over 10k topics: {:?}, {n} matches", t.elapsed());
+    }
+
+    /// Real-data path against a broker: consume through the same stream the app uses.
+    #[tokio::test]
+    async fn kafka_stream_reads_records_and_headers() {
+        let Ok(brokers) = std::env::var("KAF_TEST_BROKERS") else {
+            eprintln!("KAF_TEST_BROKERS not set; skipping broker test");
+            return;
+        };
+        let cluster = Cluster {
+            name: "test".into(),
+            brokers: brokers.split(',').map(str::to_string).collect(),
+            ..Default::default()
+        };
+        let cfg = Config {
+            clusters: vec![cluster],
+            ..Default::default()
+        };
+        let profile = Profile::select(
+            &cfg,
+            &Overrides {
+                cluster: Some("test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let client = Arc::new(
+            connect(&profile, &Routes::default())
+                .await
+                .expect("connect"),
+        );
+        let guard = kaf_testkit::Cleanup::new(&brokers);
+        let topic = guard.topic(kaf_testkit::unique("gpui-it-stream"));
+        client
+            .create_topic(
+                &NewTopicSpec {
+                    name: topic.clone(),
+                    partitions: 3,
+                    replication_factor: 1,
+                    configs: vec![],
+                },
+                false,
+            )
+            .await
+            .expect("create topic");
+        let producer = client
+            .producer(&ProducerOptions::default())
+            .await
+            .expect("producer");
+        let mut pending = Vec::new();
+        for i in 0..50 {
+            let rec = ProduceRecord {
+                key: Some(Bytes::from(format!("k{i}"))),
+                value: Some(Bytes::from(format!(r#"{{"n":{i}}}"#))),
+                headers: vec![Header::new("h", Some(Bytes::from_static(b"v")))],
+                ..Default::default()
+            };
+            pending.push(producer.enqueue(&topic, rec).await.expect("enqueue"));
+        }
+        producer.flush().await.expect("flush");
+        for delivery in pending {
+            delivery.await.expect("delivered");
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let task = tokio::spawn(kafka_stream(
+            7,
+            Some(client.clone()),
+            None,
+            topic.clone(),
+            None,
+            tx,
+        ));
+        let mut got = 0;
+        let mut headers = 0;
+        while got < 50 {
+            match tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("records in time")
+            {
+                Some(Msg::Records { session, batch }) => {
+                    assert_eq!(session, 7);
+                    got += batch.recs.len();
+                    headers += batch.recs.iter().filter(|r| r.headers.is_some()).count();
+                }
+                Some(Msg::StreamError { error, .. }) => panic!("{error}"),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        task.abort();
+        assert_eq!(got, 50);
+        assert_eq!(headers, 50);
+    }
+
+    /// A "broker" that must never be reached directly.
+    async fn trap() -> (tokio::net::TcpListener, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        (l, addr)
+    }
+
+    async fn nothing_accepted(l: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(200), l.accept())
+            .await
+            .is_err()
+    }
+
+    fn profile_of(yaml: &str, via: Option<&str>) -> Profile {
+        // A private 0700 directory, removed on drop.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.yaml");
+        std::fs::write(&p, yaml).unwrap();
+        let (_, mut profiles, _) = kafka_clusters_via_for_test(p, via.map(Into::into));
+        profiles.remove(0)
+    }
+
+    #[tokio::test]
+    async fn configured_via_is_never_bypassed() {
+        let (l, addr) = trap().await;
+        // A dead SOCKS5 proxy: connecting must fail through it, not reach the broker directly.
+        let yaml = format!(
+            "clusters:\n- name: a\n  brokers: [\"{addr}\"]\n  via: socks5://me:s3cret@127.0.0.1:1\n"
+        );
+        let profile = profile_of(&yaml, None);
+        let err = connect(&profile, &Routes::default())
+            .await
+            .err()
+            .expect("must fail");
+        assert!(err.contains("SOCKS5 proxy 127.0.0.1:1"), "{err}");
+        assert!(!err.contains("s3cret"), "secret leaked: {err}");
+        assert!(nothing_accepted(&l).await, "connected directly");
+    }
+
+    #[tokio::test]
+    async fn invalid_via_fails_closed_for_broker_and_registry() {
+        let (l, addr) = trap().await;
+        let yaml = format!(
+            "clusters:\n- name: a\n  brokers: [\"{addr}\"]\n  via: \"http://u:s3cret@proxy:1\"\n  schema-registry-url: http://127.0.0.1:1\n"
+        );
+        let profile = profile_of(&yaml, None);
+        let routes = Routes::default();
+        let err = connect(&profile, &routes).await.err().expect("must fail");
+        assert!(err.contains("invalid via"), "{err}");
+        assert!(!err.contains("s3cret"));
+        assert!(nothing_accepted(&l).await, "connected directly");
+        let Some(Err(f)) = registry_handle(&profile, &routes) else {
+            panic!("registry must fail, not go direct");
+        };
+        assert!(format!("{f:?}").contains("route is invalid"), "{f:?}");
+        assert!(!format!("{f:?}").contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn registry_goes_through_the_cluster_route() {
+        let yaml = "clusters:\n- name: a\n  brokers: [\"b:9092\"]\n  via: ssh://bastion.invalid\n  schema-registry-url: http://sr.internal:8081\n  schema-registry-credentials: {username: u, password: s3cret}\n";
+        let profile = profile_of(yaml, None);
+        let routes = Routes::default();
+        let cfg = registry_config(&profile, &routes).unwrap().unwrap();
+        let proxy = cfg.proxy.expect("registry must use the tunnel");
+        assert!(proxy.address.starts_with("127.0.0.1:"), "{}", proxy.address);
+        // The broker connection shares that tunnel.
+        let a = route_for(&routes, &profile).unwrap().unwrap();
+        assert_eq!(a.proxy().unwrap().address, proxy.address);
+        assert!(Arc::ptr_eq(
+            &a,
+            &route_for(&routes, &profile).unwrap().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn different_credentials_never_share_a_route() {
+        // Both display as socks5://me:***@127.0.0.1:1080.
+        let route = |pw: &str| {
+            let yaml = format!(
+                "clusters:\n- name: a\n  brokers: [\"b:9092\"]\n  via: socks5://me:{pw}@127.0.0.1:1080\n"
+            );
+            profile_of(&yaml, None)
+        };
+        let routes = Routes::default();
+        let (p1, p2, p3) = (route("one"), route("two"), route("one"));
+        let r1 = route_for(&routes, &p1).unwrap().unwrap();
+        let r2 = route_for(&routes, &p2).unwrap().unwrap();
+        let r3 = route_for(&routes, &p3).unwrap().unwrap();
+        assert_eq!(r1.proxy().unwrap().credentials.unwrap().1, "one");
+        assert_eq!(r2.proxy().unwrap().credentials.unwrap().1, "two");
+        assert!(Arc::ptr_eq(&r1, &r3));
+        assert!(!Arc::ptr_eq(&r1, &r2));
+    }
+
+    #[tokio::test]
+    async fn via_override_replaces_and_direct_disables() {
+        let yaml = "clusters:\n- name: a\n  brokers: [\"b:9092\"]\n  via: ssh://bastion.invalid\n  schema-registry-url: http://sr:8081\n";
+        let routes = Routes::default();
+        let over = profile_of(yaml, Some("socks5://127.0.0.1:1080"));
+        let r = route_for(&routes, &over).unwrap().unwrap();
+        assert_eq!(r.description(), "SOCKS5 proxy 127.0.0.1:1080");
+        let cfg = registry_config(&over, &routes).unwrap().unwrap();
+        assert_eq!(cfg.proxy.unwrap().address, "127.0.0.1:1080");
+        let direct = profile_of(yaml, Some("direct"));
+        assert!(route_for(&routes, &direct).unwrap().is_none());
+        assert!(
+            registry_config(&direct, &routes)
+                .unwrap()
+                .unwrap()
+                .proxy
+                .is_none()
+        );
+        let bad = profile_of(yaml, Some("ftp://x"));
+        assert!(
+            route_for(&routes, &bad)
+                .unwrap_err()
+                .contains("invalid via")
+        );
+    }
+}

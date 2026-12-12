@@ -1,0 +1,34 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: screen
+---
++ kaf - * prod-eu . confluent . read-only - 6 brokers -  DEMO DATA  --------------- ctrl-k palette +
+| Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                       |
++--------------------------------------------------------------------------------------- 58 of 60 -+
+| Topics > orders > Messages                                 || paused . 60 received . from newest |
+|                                                                                                  |
+|   TIME (UTC)    P     OFFSET  KEY       SCHEMA    VALUE                                          |
+|   09:00:22.833  3  1,205,811  cus-0815  avro #42  {"order_id":"ord-21737","customer_id":"cus-0~| |
+|   09:00:23.000  6  1,205,811  cus-1187  avro #42  {"order_id":"ord-21738","customer_id":"cus-1~| |
+|   09:00:23.166  5  1,205,811  cus-1999  avro #42  {"order_id":"ord-21739","customer_id":"cus-1~| |
+|   09:00:23.333  5  1,205,811  cus-1999  avro #42  {"order_id":"ord-21740","customer_id":"cus-1~| |
+|   09:00:23.500  6  1,205,811  cus-1187  avro #42  {"order_id":"ord-21741","customer_id":"cus-1~| |
+|   09:00:23.666  7  1,205,811  cus-0042  avro #42  {"order_id":"ord-21742","customer_id":"cus-0~| |
+|   09:00:23.833  4  1,205,811  cus-2210  avro #42  {"order_id":"ord-21743","customer_id":"cus-2~| |
+|   09:00:24.000  8  1,205,812  cus-0007  avro #42  {"order_id":"ord-21744","customer_id":"cus-0~| |
+|   09:00:24.166  2  1,205,812  cus-3141  avro #42  {"order_id":"ord-21745","customer_id":"cus-3~| |
+|   09:00:24.333  3  1,205,812  cus-0815  avro #42  {"order_id":"ord-21746","customer_id":"cus-0~| |
+| | 09:00:24.500  1  1,205,812  cus-0404  avro #42  {"order_id":"ord-21747","customer_id":"cus-0~| |
+|                                                                                                  |
+|                                                                                                  |
+| + Record --------------------------------------------------------------------------------------+ |
+| | partition 1                                                                                  | |
+| | offset    1,205,812                                                                          | |
+| | time      2026-12-08 09:00:24.500 UTC                                                        | |
+| | key       cus-0404                                                                           | |
+| | schema    avro . orders-value v3 . id 42  S open                                             | |
+| |                                                                                              | |
+| | Headers                                                                                      | |
+| | trace-id: 35d4e527d22766df                                                                   | |
+| +----------------------------------------------------------------------------------------------+ |
++- f follow . s seek . / find . n next match . e export . P partitions ----------- ? help . q quit +

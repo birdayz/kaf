@@ -1,0 +1,53 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: "render(name, ThemeKind::Dark, ColorDepth::Ansi16, 80, 24)"
+---
+╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                   │
+├──────────────────────────────────────────────────────────────────── 1 of 72 ─┤
+│ Groups › analytics                                        ● Empty · consumer │
+│ Lag 1,303,692    Members 0    Topics 2    Partitions 72    Coordinator 6     │
+│                                                                              │
+│ Lag · last 60s                                                 max 1,303,692 │
+│                                                  ▁▁▁▁▂▂▂▃▃▃▃▄▄▄▄▅▅▅▆▆▆▇▇▇▇██ │
+│                      ▁▁▁▁▂▂▃▃▃▃▄▄▄▄▅▅▅▅▆▆▆▇▇▇███████████████████████████████ │
+│ ▃▃▃▄▄▄▅▅▅▆▆▆▆▇▇▇▇███████████████████████████████████████████████████████████ │
+│                                                                              │
+│ Partitions 72   Members 0                                                    │
+│ ━━━━━━━━━━━━━─────────────────────────────────────────────────────────────── │
+│                                                                              │
+│   TOPIC         P    COMMITTED          END      LAG  MEMBER                 │
+│ ▌ clickstream   0   57,566,355   57,576,026    9,671  unassigned           ┃ │
+│   clickstream   1   90,630,377   90,645,602   15,225  unassigned           │ │
+│   clickstream   2  101,534,315  101,551,372   17,057  unassigned           │ │
+│   clickstream   3   65,660,470   65,671,500   11,030  unassigned           │ │
+│   clickstream   4   64,000,825   64,011,577   10,752  unassigned           │ │
+│   clickstream   5  100,302,344  100,319,194   16,850  unassigned           │ │
+│                                                                              │
+│   * no committed offset: lag counted from the log start                      │
+╰─ tab next tab · enter open topic ─────────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 DarkGray Reset; 2-4 LightBlue Reset; 5-7 DarkGray Reset; 8-9 Green Reset; 10-16 Red Reset; 17-19 DarkGray Reset; 20-28 Yellow Reset; 29-43 DarkGray Reset; 44-54 Yellow Reset REVERSED; 55-63 DarkGray Reset; 70-79 DarkGray Reset;
+ 1: 0-0 DarkGray Reset; 2-10 DarkGray Reset; 15-20 LightBlue Reset UNDERLINED; 21-23 DarkGray Reset; 28-34 DarkGray Reset; 39-45 DarkGray Reset; 50-59 DarkGray Reset; 79-79 DarkGray Reset;
+ 2: 0-79 DarkGray Reset;
+ 3: 0-0 DarkGray Reset; 2-10 DarkGray Reset; 11-19 Reset Reset BOLD; 60-77 DarkGray Reset; 79-79 DarkGray Reset;
+ 4: 0-0 DarkGray Reset; 2-5 DarkGray Reset; 6-14 Red Reset BOLD; 19-26 DarkGray Reset; 32-38 DarkGray Reset; 44-54 DarkGray Reset; 61-72 DarkGray Reset; 79-79 DarkGray Reset;
+ 5: 0-0 DarkGray Reset; 79-79 DarkGray Reset;
+ 6: 0-0 DarkGray Reset; 2-15 DarkGray Reset; 65-77 DarkGray Reset; 79-79 DarkGray Reset;
+ 7: 0-0 DarkGray Reset; 51-77 Red Reset; 79-79 DarkGray Reset;
+ 8: 0-0 DarkGray Reset; 23-77 Red Reset; 79-79 DarkGray Reset;
+ 9: 0-0 DarkGray Reset; 2-77 Red Reset; 79-79 DarkGray Reset;
+10: 0-0 DarkGray Reset; 79-79 DarkGray Reset;
+11: 0-0 DarkGray Reset; 2-11 LightBlue Reset; 12-14 DarkGray Reset; 18-26 DarkGray Reset; 79-79 DarkGray Reset;
+12: 0-0 DarkGray Reset; 2-14 LightBlue Reset; 15-77 DarkGray Reset; 79-79 DarkGray Reset;
+13: 0-0 DarkGray Reset; 79-79 DarkGray Reset;
+14: 0-0 DarkGray Reset; 4-8 DarkGray Reset BOLD; 18-18 DarkGray Reset BOLD; 23-31 DarkGray Reset BOLD; 42-44 DarkGray Reset BOLD; 51-53 DarkGray Reset BOLD; 56-61 DarkGray Reset BOLD; 79-79 DarkGray Reset;
+15: 0-0 DarkGray Reset; 2-2 LightBlue DarkGray; 3-17 Reset DarkGray; 18-18 Reset DarkGray BOLD; 19-21 Reset DarkGray; 22-31 DarkGray DarkGray; 32-34 Reset DarkGray; 35-44 DarkGray DarkGray; 45-55 Reset DarkGray; 56-65 DarkGray DarkGray; 66-76 Reset DarkGray; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
+16: 0-0 DarkGray Reset; 18-18 Reset Reset BOLD; 22-31 DarkGray Reset; 35-44 DarkGray Reset; 48-53 Yellow Reset; 56-65 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
+17: 0-0 DarkGray Reset; 18-18 Reset Reset BOLD; 21-31 DarkGray Reset; 34-44 DarkGray Reset; 48-53 Yellow Reset; 56-65 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
+18: 0-0 DarkGray Reset; 18-18 Reset Reset BOLD; 22-31 DarkGray Reset; 35-44 DarkGray Reset; 48-53 Yellow Reset; 56-65 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
+19: 0-0 DarkGray Reset; 18-18 Reset Reset BOLD; 22-31 DarkGray Reset; 35-44 DarkGray Reset; 48-53 Yellow Reset; 56-65 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
+20: 0-0 DarkGray Reset; 18-18 Reset Reset BOLD; 21-31 DarkGray Reset; 34-44 DarkGray Reset; 48-53 Yellow Reset; 56-65 DarkGray Reset; 77-77 DarkGray Reset; 79-79 DarkGray Reset;
+21: 0-0 DarkGray Reset; 79-79 DarkGray Reset;
+22: 0-0 DarkGray Reset; 4-5 Yellow Reset; 6-56 DarkGray Reset; 79-79 DarkGray Reset;
+23: 0-2 DarkGray Reset; 3-5 Reset Reset BOLD; 6-17 DarkGray Reset; 18-22 Reset Reset BOLD; 23-62 DarkGray Reset; 63-63 Reset Reset BOLD; 64-71 DarkGray Reset; 72-72 Reset Reset BOLD; 73-79 DarkGray Reset;

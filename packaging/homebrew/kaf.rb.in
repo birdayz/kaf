@@ -1,0 +1,41 @@
+# Homebrew formula for the tap birdayz/homebrew-tap (Formula/kaf.rb).
+# Rendered by `cargo run -p xtask -- render` on every release: @TAG@ and the
+# checksums are filled in from the release archives. Do not edit the rendered file.
+class Kaf < Formula
+  desc "Kafka CLI, terminal UI and MCP server, inspired by kubectl and docker"
+  homepage "https://github.com/birdayz/kaf"
+  version "@VERSION@"
+  license "Apache-2.0"
+
+  on_macos do
+    url "https://github.com/birdayz/kaf/releases/download/@TAG@/kaf_@TAG@_darwin_universal.tar.gz"
+    sha256 "@SHA256_DARWIN_UNIVERSAL@"
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/birdayz/kaf/releases/download/@TAG@/kaf_@TAG@_linux_amd64.tar.gz"
+      sha256 "@SHA256_LINUX_AMD64@"
+    end
+    on_arm do
+      url "https://github.com/birdayz/kaf/releases/download/@TAG@/kaf_@TAG@_linux_arm64.tar.gz"
+      sha256 "@SHA256_LINUX_ARM64@"
+    end
+  end
+
+  def install
+    bin.install "kaf"
+    # kubectl runs kubectl-kaf for `kubectl kaf ...`; kaf then shows "kubectl kaf" in its usage.
+    bin.install_symlink "kaf" => "kubectl-kaf"
+    man1.install Dir["man/*.1"]
+    bash_completion.install "completions/kaf.bash" => "kaf"
+    zsh_completion.install "completions/_kaf"
+    fish_completion.install "completions/kaf.fish"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/kaf --version")
+    # Zero config: no cluster is needed to render help or the config view.
+    assert_match "kaf topics", shell_output("#{bin}/kaf --help")
+  end
+end
