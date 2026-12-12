@@ -1,0 +1,868 @@
+//! Consumer group and Schema Registry operations for the app: the real
+//! backends use kaf-client / kaf-codec through kaf-core (the same calls as the
+//! CLI and TUI), the synthetic one serves scale-test data. Every function runs
+//! on the backend runtime and answers with a [Msg].
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use kaf_core::client::{Client, GroupDescription, LagBasis, OffsetPlan, OffsetTarget};
+use kaf_core::codec::registry::RegistryError;
+use kaf_core::codec::{RegistryClient, Subject, Version};
+use tokio::sync::mpsc;
+
+use crate::model::*;
+use crate::source::Msg;
+use crate::synth::{self, Overrides, SynthGroups, SynthRegistry};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryFault {
+    /// Connection refused.
+    Down,
+    /// HTTP 401.
+    Unauthorized,
+    /// No schema-registry-url configured.
+    Missing,
+}
+
+pub struct Synth {
+    pub groups: SynthGroups,
+    pub registry: SynthRegistry,
+    pub started: Instant,
+    pub overrides: Mutex<Overrides>,
+    pub deleted_groups: Mutex<std::collections::HashSet<String>>,
+    pub plans: Mutex<HashMap<u64, PlanView>>,
+    pub fault: Option<RegistryFault>,
+}
+
+impl Synth {
+    pub fn new(groups: usize, subjects: usize, fault: Option<RegistryFault>) -> Self {
+        Self {
+            groups: synth::build_groups(groups),
+            registry: synth::build_registry(subjects),
+            started: Instant::now(),
+            overrides: Mutex::default(),
+            deleted_groups: Mutex::default(),
+            plans: Mutex::default(),
+            fault,
+        }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() + 600.0
+    }
+}
+
+pub type RegistryHandle = Result<Arc<RegistryClient>, Failure>;
+
+/// Everything an operation needs about one cluster.
+#[derive(Clone)]
+pub struct Ctx {
+    pub tx: mpsc::Sender<Msg>,
+    pub cluster: usize,
+    pub cluster_name: String,
+    pub read_only: bool,
+    /// Synthetic mode: this cluster has no Schema Registry configured.
+    pub no_registry: bool,
+    pub synth: Option<Arc<Synth>>,
+    pub client: Option<Arc<Client>>,
+    pub registry: Option<RegistryHandle>,
+    pub plans: Arc<Mutex<HashMap<u64, OffsetPlan>>>,
+    pub next_plan: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn not_connected() -> String {
+    "Not connected to this cluster. Check the cluster status in the sidebar.".into()
+}
+
+// ---- groups: list ------------------------------------------------------------
+
+fn kind_of(group_type: &str, protocol_type: Option<&str>) -> String {
+    match (group_type, protocol_type) {
+        ("classic", Some(p)) if !p.is_empty() && p != "consumer" => p.to_string(),
+        (t, _) => t.to_string(),
+    }
+}
+
+pub async fn list_groups(ctx: Ctx) {
+    let started = Instant::now();
+    let result = if let Some(s) = &ctx.synth {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        Ok(synth::group_rows(
+            &s.groups,
+            s.now(),
+            &lock(&s.deleted_groups),
+        ))
+    } else if let Some(c) = ctx.client.clone() {
+        live_groups(&c).await.map_err(|e| e.to_string())
+    } else {
+        Err(not_connected())
+    };
+    let result = result.map(|mut s| {
+        s.elapsed = started.elapsed();
+        s
+    });
+    let _ = ctx
+        .tx
+        .send(Msg::Groups {
+            cluster: ctx.cluster,
+            result,
+        })
+        .await;
+}
+
+async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
+    let listings = c.list_groups().await?;
+    let failures = listings
+        .failures
+        .iter()
+        .map(|f| format!("broker {}: {}", f.broker, f.error))
+        .collect();
+    let described = c.describe_listed(&listings.groups).await?;
+    let mut ok: Vec<GroupDescription> = Vec::new();
+    let mut share: Vec<String> = Vec::new();
+    for (l, d) in listings.groups.iter().zip(&described) {
+        if let Ok(d) = d {
+            if l.group_type == "share" {
+                share.push(d.name.clone());
+            } else {
+                ok.push(d.clone());
+            }
+        }
+    }
+    let lags = c.groups_lag(&ok, LagBasis::default()).await?;
+    let mut lag_by_name: HashMap<String, (i64, u32, BTreeSet<String>)> = lags
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|l| {
+            let topics = l.partitions.iter().map(|p| p.topic.clone()).collect();
+            (
+                l.group.clone(),
+                (l.total_lag, l.partitions.len() as u32, topics),
+            )
+        })
+        .collect();
+    for name in share {
+        if let Ok(l) = c.share_group_lag(&name, LagBasis::default()).await {
+            let topics = l.partitions.iter().map(|p| p.topic.clone()).collect();
+            lag_by_name.insert(name, (l.total_lag, l.partitions.len() as u32, topics));
+        }
+    }
+    let rows = listings
+        .groups
+        .iter()
+        .zip(described)
+        .map(|(g, d)| {
+            let d = d.ok();
+            let lag = lag_by_name.get(&g.name);
+            GroupRow {
+                name: g.name.clone(),
+                state: d
+                    .as_ref()
+                    .map(|d| d.state.clone())
+                    .or_else(|| g.state.clone())
+                    .unwrap_or_else(|| "Unknown".into()),
+                kind: kind_of(&g.group_type, Some(&g.protocol_type)),
+                members: d.as_ref().map_or(0, |d| d.members.len() as u32),
+                topics: lag.map_or(0, |l| l.2.len() as u32),
+                partitions: lag.map_or(0, |l| l.1),
+                lag: lag.map(|l| l.0),
+                history: Vec::new(),
+            }
+        })
+        .collect();
+    Ok(GroupsSnapshot {
+        rows,
+        failures,
+        elapsed: Duration::ZERO,
+    })
+}
+
+// ---- groups: detail ----------------------------------------------------------
+
+pub async fn group_detail(ctx: Ctx, name: String) {
+    let started = Instant::now();
+    let result = if let Some(s) = &ctx.synth {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if lock(&s.deleted_groups).contains(&name) {
+            Err(format!("Group {name} no longer exists."))
+        } else {
+            let ov = lock(&s.overrides).clone();
+            synth::group_detail(&s.groups, &name, s.now(), &ov)
+                .ok_or_else(|| format!("Group {name} no longer exists."))
+        }
+    } else if let Some(c) = ctx.client.clone() {
+        live_group_detail(&c, &name).await.map_err(|e| match e {
+            kaf_core::client::Error::GroupNotFound(_) => format!(
+                "Group {name} no longer exists. Redpanda and Kafka remove empty groups after their offset retention."
+            ),
+            e => e.to_string(),
+        })
+    } else {
+        Err(not_connected())
+    };
+    let result = result.map(|mut d| {
+        d.elapsed = started.elapsed();
+        d
+    });
+    let _ = ctx
+        .tx
+        .send(Msg::GroupDetail {
+            cluster: ctx.cluster,
+            name,
+            result,
+        })
+        .await;
+}
+
+async fn live_group_detail(c: &Client, name: &str) -> kaf_core::client::Result<GroupDetail> {
+    let d = c.describe_group(name).await?;
+    let lag = if d.group_type == "share" {
+        c.share_group_lag(name, LagBasis::default()).await?
+    } else {
+        c.group_lag(&d, &[], LagBasis::default()).await?
+    };
+    let client_of: HashMap<&str, &str> = d
+        .members
+        .iter()
+        .map(|m| (m.member_id.as_str(), m.client_id.as_str()))
+        .collect();
+    let mut warnings = Vec::new();
+    let offsets = lag
+        .partitions
+        .iter()
+        .map(|p| {
+            if let Some(e) = &p.error {
+                warnings.push(format!("{}-{}: {e}", p.topic, p.partition));
+            }
+            OffsetRow {
+                topic: p.topic.clone(),
+                partition: p.partition,
+                committed: p.committed,
+                log_start: p.log_start.unwrap_or(0),
+                end: p.last_stable.or(p.high_watermark).unwrap_or(0),
+                lag: p.lag,
+                member: p
+                    .member_id
+                    .as_deref()
+                    .map(|m| client_of.get(m).copied().unwrap_or(m).to_string()),
+                open_txn: p.open_transaction(),
+                error: p.error.clone(),
+            }
+        })
+        .collect();
+    if d.has_opaque_assignments() {
+        warnings.push(
+            "Some members use a protocol whose assignment kaf can't decode (e.g. Kafka Connect)."
+                .into(),
+        );
+    }
+    Ok(GroupDetail {
+        name: d.name.clone(),
+        state: d.state.clone(),
+        kind: kind_of(&d.group_type, d.protocol_type.as_deref()),
+        assignor: d.assignor.clone(),
+        epoch: d.group_epoch,
+        members: d
+            .members
+            .iter()
+            .map(|m| MemberRow {
+                member_id: m.member_id.clone(),
+                client_id: m.client_id.clone(),
+                host: m.client_host.clone(),
+                instance_id: m.instance_id.clone(),
+                rack: m.rack.clone(),
+                subscribed: m.subscribed_topics.clone(),
+                assignment: m.assignment.as_ref().map(|a| {
+                    a.iter()
+                        .map(|tp| (tp.topic.clone(), tp.partitions.clone()))
+                        .collect()
+                }),
+            })
+            .collect(),
+        offsets,
+        streams: d.streams.as_ref().map(|s| StreamsInfo {
+            topology_epoch: s.topology_epoch,
+            subtopologies: s
+                .subtopologies
+                .iter()
+                .map(|t| (t.id.clone(), t.source_topics.clone()))
+                .collect(),
+            members: s
+                .members
+                .iter()
+                .map(|m| {
+                    (
+                        m.member_id.clone(),
+                        m.active.clone(),
+                        m.standby.clone(),
+                        m.warmup.clone(),
+                    )
+                })
+                .collect(),
+        }),
+        warnings,
+        elapsed: Duration::ZERO,
+        history: Vec::new(),
+    })
+}
+
+// ---- groups: mutations -------------------------------------------------------
+
+fn read_only_error(ctx: &Ctx) -> String {
+    format!(
+        "Cluster {} is read-only in your kaf config; this change was not sent. Remove read-only: true from the cluster to allow changes.",
+        ctx.cluster_name
+    )
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn non_empty_message(group: &str, members: usize, state: &str) -> String {
+    format!(
+        "NON_EMPTY_GROUP: group {group} has {members} active member{} (state {state}); offsets can only be changed while the group is empty. Stop its consumers first.",
+        if members == 1 { "" } else { "s" }
+    )
+}
+
+pub async fn plan_reset(ctx: Ctx, spec: ResetSpec) {
+    let result = plan_reset_inner(&ctx, &spec).await;
+    let _ = ctx
+        .tx
+        .send(Msg::Plan {
+            cluster: ctx.cluster,
+            group: spec.group.clone(),
+            result,
+        })
+        .await;
+}
+
+async fn plan_reset_inner(ctx: &Ctx, spec: &ResetSpec) -> Result<PlanView, String> {
+    if ctx.read_only {
+        return Err(read_only_error(ctx));
+    }
+    let target = OffsetTarget::parse_at(&spec.to, now_ms()).map_err(|e| e.to_string())?;
+    if spec.partitions.is_empty() {
+        return Err("Select at least one partition to reset.".into());
+    }
+    if let Some(s) = &ctx.synth {
+        let ov = lock(&s.overrides).clone();
+        let d = synth::group_detail(&s.groups, &spec.group, s.now(), &ov)
+            .ok_or_else(|| format!("Group {} no longer exists.", spec.group))?;
+        if !d.is_empty() {
+            return Err(non_empty_message(&d.name, d.members.len(), &d.state));
+        }
+        let wanted: std::collections::HashSet<_> = spec.partitions.iter().collect();
+        let mut rows = Vec::new();
+        for o in d
+            .offsets
+            .iter()
+            .filter(|o| wanted.contains(&(o.topic.clone(), o.partition)))
+        {
+            let raw = match target {
+                OffsetTarget::Earliest => o.log_start,
+                OffsetTarget::Latest => o.end,
+                OffsetTarget::Exact(n) => n,
+                OffsetTarget::Shift(n) => {
+                    o.committed.ok_or_else(|| {
+                        format!(
+                            "{}-{} has no committed offset to shift from.",
+                            o.topic, o.partition
+                        )
+                    })? + n
+                }
+                OffsetTarget::Timestamp(ms) => {
+                    // Synthetic logs: 1 offset per 10 ms, ending now.
+                    let ago = (now_ms() - ms).max(0) / 10;
+                    (o.end - ago).max(o.log_start)
+                }
+            };
+            let new = raw.clamp(o.log_start, o.end);
+            rows.push(PlanRow {
+                topic: o.topic.clone(),
+                partition: o.partition,
+                current: o.committed,
+                new,
+                delta: o.committed.map(|c| new - c),
+                log_start: o.log_start,
+                end: o.end,
+                clamped: new != raw,
+            });
+        }
+        let id = ctx
+            .next_plan
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let view = PlanView {
+            id,
+            group: spec.group.clone(),
+            to: spec.to.clone(),
+            state: Some(d.state),
+            rows,
+        };
+        lock(&s.plans).insert(id, view.clone());
+        return Ok(view);
+    }
+    let c = ctx.client.clone().ok_or_else(not_connected)?;
+    let targets: Vec<(String, i32, OffsetTarget)> = spec
+        .partitions
+        .iter()
+        .map(|(t, p)| (t.clone(), *p, target))
+        .collect();
+    let plan = c
+        .plan_offset_commit(&spec.group, &targets)
+        .await
+        .map_err(|e| e.to_string())?;
+    let view = PlanView {
+        id: ctx
+            .next_plan
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        group: spec.group.clone(),
+        to: spec.to.clone(),
+        state: plan.state.clone(),
+        rows: plan
+            .offsets
+            .iter()
+            .map(|o| PlanRow {
+                topic: o.topic.clone(),
+                partition: o.partition,
+                current: o.current,
+                new: o.new,
+                delta: o.delta,
+                log_start: o.log_start,
+                end: o.end,
+                clamped: o.clamped,
+            })
+            .collect(),
+    };
+    lock(&ctx.plans).insert(view.id, plan);
+    Ok(view)
+}
+
+pub async fn apply_reset(ctx: Ctx, plan_id: u64, group: String) {
+    let result = apply_reset_inner(&ctx, plan_id).await;
+    let _ = ctx
+        .tx
+        .send(Msg::Mutation {
+            cluster: ctx.cluster,
+            kind: MutationKind::ResetOffsets,
+            group,
+            result,
+        })
+        .await;
+}
+
+async fn apply_reset_inner(ctx: &Ctx, plan_id: u64) -> Result<String, String> {
+    if ctx.read_only {
+        return Err(read_only_error(ctx));
+    }
+    if let Some(s) = &ctx.synth {
+        let plan = lock(&s.plans)
+            .remove(&plan_id)
+            .ok_or("The plan expired; preview it again.")?;
+        let ov = lock(&s.overrides).clone();
+        let d = synth::group_detail(&s.groups, &plan.group, s.now(), &ov)
+            .ok_or_else(|| format!("Group {} no longer exists.", plan.group))?;
+        if !d.is_empty() {
+            return Err(non_empty_message(&d.name, d.members.len(), &d.state));
+        }
+        let mut ov = lock(&s.overrides);
+        for r in &plan.rows {
+            ov.insert(
+                (plan.group.clone(), r.topic.clone(), r.partition),
+                Some(r.new),
+            );
+        }
+        return Ok(format!(
+            "Reset {} partitions of {}",
+            plan.rows.len(),
+            plan.group
+        ));
+    }
+    let c = ctx.client.clone().ok_or_else(not_connected)?;
+    let plan = lock(&ctx.plans)
+        .remove(&plan_id)
+        .ok_or("The plan expired; preview it again.")?;
+    let outcomes = c
+        .apply_offset_commit(&plan)
+        .await
+        .map_err(|e| e.to_string())?;
+    summarize(&outcomes, "Reset", &plan.group)
+}
+
+fn summarize(
+    outcomes: &[kaf_core::client::PartitionOutcome],
+    verb: &str,
+    group: &str,
+) -> Result<String, String> {
+    let failed: Vec<_> = outcomes.iter().filter(|o| o.error.is_some()).collect();
+    if failed.is_empty() {
+        Ok(format!("{verb} {} partitions of {group}", outcomes.len()))
+    } else {
+        let first = failed[0];
+        Err(format!(
+            "{} of {} partitions failed; first: {}-{}: {}",
+            failed.len(),
+            outcomes.len(),
+            first.topic,
+            first.partition,
+            first.error.clone().unwrap_or_default()
+        ))
+    }
+}
+
+pub async fn delete_offsets(ctx: Ctx, group: String, partitions: Vec<(String, i32)>) {
+    let result = delete_offsets_inner(&ctx, &group, &partitions).await;
+    let _ = ctx
+        .tx
+        .send(Msg::Mutation {
+            cluster: ctx.cluster,
+            kind: MutationKind::DeleteOffsets,
+            group,
+            result,
+        })
+        .await;
+}
+
+async fn delete_offsets_inner(
+    ctx: &Ctx,
+    group: &str,
+    partitions: &[(String, i32)],
+) -> Result<String, String> {
+    if ctx.read_only {
+        return Err(read_only_error(ctx));
+    }
+    if let Some(s) = &ctx.synth {
+        let ov = lock(&s.overrides).clone();
+        let d = synth::group_detail(&s.groups, group, s.now(), &ov)
+            .ok_or_else(|| format!("Group {group} no longer exists."))?;
+        let subscribed: BTreeSet<String> = d
+            .members
+            .iter()
+            .flat_map(|m| m.subscribed.iter().flatten().cloned())
+            .collect();
+        if let Some((t, _)) = partitions.iter().find(|(t, _)| subscribed.contains(t)) {
+            return Err(format!(
+                "GROUP_SUBSCRIBED_TO_TOPIC: group {group} is still subscribed to {t}; offsets of subscribed topics can't be deleted. Stop its consumers first."
+            ));
+        }
+        let mut ov = lock(&s.overrides);
+        for (t, p) in partitions {
+            ov.insert((group.to_string(), t.clone(), *p), None);
+        }
+        return Ok(format!(
+            "Deleted offsets of {} partitions of {group}",
+            partitions.len()
+        ));
+    }
+    let c = ctx.client.clone().ok_or_else(not_connected)?;
+    let outcomes = c
+        .delete_committed_offsets(group, partitions)
+        .await
+        .map_err(|e| e.to_string())?;
+    summarize(&outcomes, "Deleted offsets of", group)
+}
+
+pub async fn delete_group(ctx: Ctx, group: String) {
+    let result = delete_group_inner(&ctx, &group).await;
+    let _ = ctx
+        .tx
+        .send(Msg::Mutation {
+            cluster: ctx.cluster,
+            kind: MutationKind::DeleteGroup,
+            group,
+            result,
+        })
+        .await;
+}
+
+async fn delete_group_inner(ctx: &Ctx, group: &str) -> Result<String, String> {
+    if ctx.read_only {
+        return Err(read_only_error(ctx));
+    }
+    if let Some(s) = &ctx.synth {
+        let ov = lock(&s.overrides).clone();
+        let d = synth::group_detail(&s.groups, group, s.now(), &ov)
+            .ok_or_else(|| format!("Group {group} no longer exists."))?;
+        if !d.is_empty() {
+            return Err(non_empty_message(&d.name, d.members.len(), &d.state)
+                .replace("offsets can only be changed", "a group can only be deleted"));
+        }
+        lock(&s.deleted_groups).insert(group.to_string());
+        return Ok(format!("Deleted group {group}"));
+    }
+    let c = ctx.client.clone().ok_or_else(not_connected)?;
+    c.delete_group(group).await.map_err(|e| e.to_string())?;
+    Ok(format!("Deleted group {group}"))
+}
+
+// ---- schemas -----------------------------------------------------------------
+
+fn registry_failure(e: &RegistryError, r: &RegistryClient) -> Failure {
+    let url = r.url();
+    let (kind, hints) = if e.is_auth() {
+        (
+            FailureKind::Auth,
+            vec![
+                "Check schema-registry-credentials of this cluster.".to_string(),
+                "Run kaf doctor to see which step fails.".to_string(),
+            ],
+        )
+    } else if e.is_not_found() {
+        (
+            FailureKind::Error,
+            vec![format!(
+                "Is {url} a Schema Registry? Check schema-registry-url."
+            )],
+        )
+    } else {
+        (
+            FailureKind::Error,
+            vec![
+                format!("Is the Schema Registry at {url} reachable?"),
+                "Check schema-registry-url and credentials in ~/.kaf/config.".to_string(),
+            ],
+        )
+    };
+    Failure {
+        kind,
+        message: e.to_string(),
+        hints,
+    }
+}
+
+fn no_registry_failure() -> Failure {
+    Failure {
+        kind: FailureKind::NotConfigured,
+        message: "This cluster has no Schema Registry configured.".into(),
+        hints: vec![
+            "Add schema-registry-url to the cluster in ~/.kaf/config.".into(),
+            "Confluent Cloud and Redpanda Cloud: kaf config add sets it up.".into(),
+        ],
+    }
+}
+
+fn synth_fault(s: &Synth, no_registry: bool) -> Option<Failure> {
+    if no_registry {
+        return Some(no_registry_failure());
+    }
+    match s.fault? {
+        RegistryFault::Missing => Some(no_registry_failure()),
+        RegistryFault::Down => Some(Failure::error(
+            "cannot reach schema registry at http://schema-registry.local:8081: connection refused; check schema-registry-url and that the registry is running",
+            vec![
+                "Is the Schema Registry at http://schema-registry.local:8081 reachable?".into(),
+                "Check schema-registry-url and credentials in ~/.kaf/config.".into(),
+            ],
+        )),
+        RegistryFault::Unauthorized => Some(Failure {
+            kind: FailureKind::Auth,
+            message: "schema registry: Unauthorized (HTTP 401); check schema-registry-credentials (or schema-registry.auth) for this cluster".into(),
+            hints: vec![
+                "Check schema-registry-credentials of this cluster.".into(),
+                "Run kaf doctor to see which step fails.".into(),
+            ],
+        }),
+    }
+}
+
+fn registry_of(ctx: &Ctx) -> Result<Arc<RegistryClient>, Failure> {
+    match &ctx.registry {
+        None => Err(no_registry_failure()),
+        Some(Err(f)) => Err(f.clone()),
+        Some(Ok(r)) => Ok(r.clone()),
+    }
+}
+
+pub async fn list_subjects(ctx: Ctx, context: Option<String>) {
+    let started = Instant::now();
+    let result = list_subjects_inner(&ctx, context.as_deref())
+        .await
+        .map(|mut s| {
+            s.elapsed = started.elapsed();
+            s
+        });
+    let _ = ctx
+        .tx
+        .send(Msg::Subjects {
+            cluster: ctx.cluster,
+            context,
+            result,
+        })
+        .await;
+}
+
+async fn list_subjects_inner(
+    ctx: &Ctx,
+    context: Option<&str>,
+) -> Result<SubjectsSnapshot, Failure> {
+    if let Some(s) = &ctx.synth {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Some(f) = synth_fault(s, ctx.no_registry) {
+            return Err(f);
+        }
+        return Ok(s.registry.snapshot(context));
+    }
+    let r = registry_of(ctx)?;
+    let fail = |e: RegistryError| registry_failure(&e, &r);
+    let mut subjects = r.subjects(context, false).await.map_err(fail)?;
+    subjects.sort();
+    Ok(SubjectsSnapshot {
+        url: r.url(),
+        subjects,
+        compatibility: r.compatibility_level(None, true).await.ok(),
+        mode: r.mode(None, true).await.ok(),
+        contexts: r.contexts().await.unwrap_or_default(),
+        elapsed: Duration::ZERO,
+    })
+}
+
+/// Fills the list's type / latest version / id / references columns in the
+/// background, in chunks, newest answers first on screen (the UI shows "—" and
+/// a shimmer until a row arrives). Stops when the UI drops the generation.
+pub async fn enrich_subjects(ctx: Ctx, names: Vec<String>, generation: u64) {
+    const CHUNK: usize = 200;
+    for chunk in names.chunks(CHUNK) {
+        let infos: Vec<(String, SubjectInfo)> = if let Some(s) = &ctx.synth {
+            chunk
+                .iter()
+                .filter_map(|n| s.registry.info(n).map(|i| (n.clone(), i)))
+                .collect()
+        } else if let Ok(r) = registry_of(&ctx) {
+            futures::stream::iter(chunk.iter().cloned())
+                .map(|n| {
+                    let r = r.clone();
+                    async move {
+                        let subject = Subject::parse(&n, None);
+                        let v = r.version(&subject, Version::Latest, false).await.ok()?;
+                        Some((
+                            n,
+                            SubjectInfo {
+                                format: v.schema_type.as_str().to_string(),
+                                latest: v.version,
+                                id: v.id,
+                                references: v.references.len(),
+                            },
+                        ))
+                    }
+                })
+                .buffer_unordered(24)
+                .filter_map(|x| async move { x })
+                .collect()
+                .await
+        } else {
+            return;
+        };
+        if ctx
+            .tx
+            .send(Msg::SubjectInfos {
+                cluster: ctx.cluster,
+                generation,
+                infos,
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if ctx.synth.is_some() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+}
+
+pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool) {
+    let started = Instant::now();
+    let result = subject_detail_inner(&ctx, &name, show_deleted)
+        .await
+        .map(|mut d| {
+            d.elapsed = started.elapsed();
+            d
+        });
+    let _ = ctx
+        .tx
+        .send(Msg::SubjectDetail {
+            cluster: ctx.cluster,
+            name,
+            result,
+        })
+        .await;
+}
+
+/// Versions loaded per subject (newest); older ones stay in the registry.
+const MAX_VERSIONS: usize = 60;
+
+async fn subject_detail_inner(
+    ctx: &Ctx,
+    name: &str,
+    show_deleted: bool,
+) -> Result<SubjectDetail, Failure> {
+    if let Some(s) = &ctx.synth {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if let Some(f) = synth_fault(s, ctx.no_registry) {
+            return Err(f);
+        }
+        return s.registry.detail(name, show_deleted).ok_or_else(|| {
+            Failure::error(
+                format!("Subject {name} was not found (it may have been deleted)."),
+                vec!["Go back to the list; it refreshes when you open it.".into()],
+            )
+        });
+    }
+    let r = registry_of(ctx)?;
+    let fail = |e: RegistryError| registry_failure(&e, &r);
+    let subject = Subject::parse(name, None);
+    let mut live = r.versions(&subject, false).await.map_err(fail)?;
+    live.sort_unstable();
+    let mut all = live.clone();
+    if show_deleted {
+        all = r.versions(&subject, true).await.map_err(fail)?;
+        all.sort_unstable();
+    }
+    let skip = all.len().saturating_sub(MAX_VERSIONS);
+    let mut versions = Vec::new();
+    for n in &all[skip..] {
+        let deleted = !live.contains(n);
+        let v = r
+            .version(&subject, Version::Number(*n), deleted)
+            .await
+            .map_err(fail)?;
+        versions.push(SchemaVersion {
+            version: v.version,
+            id: v.id,
+            format: v.schema_type.as_str().to_string(),
+            schema: v.schema.clone(),
+            references: v
+                .references
+                .iter()
+                .map(|x| (x.name.clone(), x.subject.clone(), x.version))
+                .collect(),
+            deleted,
+        });
+    }
+    let own = r.compatibility_level(Some(&subject), false).await.ok();
+    Ok(SubjectDetail {
+        compatibility: match &own {
+            Some(c) => Some(c.clone()),
+            None => r.compatibility_level(Some(&subject), true).await.ok(),
+        },
+        compatibility_own: own.is_some(),
+        mode: r.mode(Some(&subject), true).await.ok(),
+        versions,
+        referenced_by: r
+            .referenced_by(&subject, Version::Latest)
+            .await
+            .unwrap_or_default(),
+        elapsed: Duration::ZERO,
+    })
+}

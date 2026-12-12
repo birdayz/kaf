@@ -12,6 +12,8 @@ use kaf_core::config::{Cluster, Config, ConfigPath};
 use kaf_core::profile::{Overrides, Profile};
 use tokio::sync::mpsc;
 
+use crate::admin::{self, Ctx, RegistryFault, RegistryHandle, Synth};
+use crate::model::*;
 use crate::store::Batch;
 
 #[derive(Clone, Debug)]
@@ -20,6 +22,9 @@ pub struct ClusterEntry {
     pub detail: String,
     /// Environment hint for the per-cluster accent (RFC 0003): prod = danger.
     pub env: Env,
+    /// `read-only: true` in the cluster config: mutations are refused.
+    pub read_only: bool,
+    pub has_registry: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +72,41 @@ pub enum Msg {
         session: u64,
         error: String,
     },
+    Groups {
+        cluster: usize,
+        result: Result<GroupsSnapshot, String>,
+    },
+    GroupDetail {
+        cluster: usize,
+        name: String,
+        result: Result<GroupDetail, String>,
+    },
+    Plan {
+        cluster: usize,
+        group: String,
+        result: Result<PlanView, String>,
+    },
+    Mutation {
+        cluster: usize,
+        kind: MutationKind,
+        group: String,
+        result: Result<String, String>,
+    },
+    Subjects {
+        cluster: usize,
+        context: Option<String>,
+        result: Result<SubjectsSnapshot, Failure>,
+    },
+    SubjectInfos {
+        cluster: usize,
+        generation: u64,
+        infos: Vec<(String, SubjectInfo)>,
+    },
+    SubjectDetail {
+        cluster: usize,
+        name: String,
+        result: Result<SubjectDetail, Failure>,
+    },
 }
 
 pub enum Cmd {
@@ -77,9 +117,20 @@ pub enum Cmd {
         cluster: usize,
         topic: String,
         partitions: i32,
+        /// Read only this partition from `offset - context` (jump from a group).
+        focus: Option<(i32, i64)>,
     },
     SetLive(bool),
     Close,
+    ListGroups(usize),
+    GroupDetail(usize, String),
+    PlanReset(usize, ResetSpec),
+    ApplyReset(usize, u64, String),
+    DeleteOffsets(usize, String, Vec<(String, i32)>),
+    DeleteGroup(usize, String),
+    ListSubjects(usize, Option<String>),
+    EnrichSubjects(usize, Vec<String>, u64),
+    SubjectDetail(usize, String, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +138,9 @@ pub struct SyntheticOpts {
     pub topics: usize,
     pub records: usize,
     pub rate: u32,
+    pub groups: usize,
+    pub subjects: usize,
+    pub fault: Option<RegistryFault>,
 }
 
 pub enum Mode {
@@ -134,21 +188,29 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             name: "prod-eu-1".into(),
             detail: "confluent · eu-central-1".into(),
             env: Env::Prod,
+            read_only: true,
+            has_registry: true,
         },
         ClusterEntry {
             name: "staging".into(),
             detail: "msk · eu-west-1".into(),
             env: Env::Staging,
+            read_only: false,
+            has_registry: true,
         },
         ClusterEntry {
             name: "local".into(),
             detail: "localhost:9092".into(),
             env: Env::Dev,
+            read_only: false,
+            has_registry: true,
         },
         ClusterEntry {
             name: "dr-us-east".into(),
             detail: "redpanda · us-east-1".into(),
             env: Env::Prod,
+            read_only: true,
+            has_registry: false,
         },
     ]
 }
@@ -190,6 +252,8 @@ fn kafka_clusters() -> (Vec<ClusterEntry>, Vec<Profile>) {
             name: c.name.clone(),
             detail,
             env: env_of(&c.name),
+            read_only: c.read_only,
+            has_registry: !c.schema_registry_url.trim().is_empty(),
         });
         let cfg = Config {
             clusters: vec![c.clone()],
@@ -213,6 +277,10 @@ struct State {
     clusters: Vec<ClusterEntry>,
     profiles: Vec<Profile>,
     clients: Vec<Option<Arc<Client>>>,
+    registries: Vec<Option<RegistryHandle>>,
+    synth: Option<Arc<Synth>>,
+    plans: Arc<std::sync::Mutex<std::collections::HashMap<u64, kaf_core::client::OffsetPlan>>>,
+    next_plan: Arc<std::sync::atomic::AtomicU64>,
     tx: mpsc::Sender<Msg>,
     live: Arc<AtomicBool>,
     stream: Option<tokio::task::JoinHandle<()>>,
@@ -226,8 +294,16 @@ async fn run(
     tx: mpsc::Sender<Msg>,
 ) {
     let n = clusters.len();
+    let synth = match &mode {
+        Mode::Synthetic(o) => Some(Arc::new(Synth::new(o.groups, o.subjects, o.fault))),
+        Mode::Kafka => None,
+    };
     let state = Arc::new(tokio::sync::Mutex::new(State {
         mode,
+        registries: vec![None; n],
+        synth,
+        plans: Arc::default(),
+        next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         clusters,
         profiles,
         clients: vec![None; n],
@@ -250,6 +326,7 @@ async fn run(
                 cluster,
                 topic,
                 partitions,
+                focus,
             } => {
                 let mut s = state.lock().await;
                 if let Some(h) = s.stream.take() {
@@ -260,11 +337,17 @@ async fn run(
                 let handle = match &s.mode {
                     Mode::Synthetic(opts) => {
                         let opts = *opts;
-                        tokio::spawn(synthetic_stream(session, partitions, opts, live, tx))
+                        tokio::spawn(synthetic_stream(session, topic, partitions, opts, live, tx))
                     }
                     Mode::Kafka => {
                         let client = s.clients.get(cluster).cloned().flatten();
-                        tokio::spawn(kafka_stream(session, client, topic, tx))
+                        let registry = s
+                            .registries
+                            .get(cluster)
+                            .cloned()
+                            .flatten()
+                            .and_then(Result::ok);
+                        tokio::spawn(kafka_stream(session, client, registry, topic, focus, tx))
                     }
                 };
                 s.stream = Some(handle);
@@ -277,7 +360,85 @@ async fn run(
                     h.abort();
                 }
             }
+            Cmd::ListGroups(i) => spawn_admin(&state, i, |c| Box::pin(admin::list_groups(c))).await,
+            Cmd::GroupDetail(i, n) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::group_detail(c, n))).await
+            }
+            Cmd::PlanReset(i, spec) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::plan_reset(c, spec))).await
+            }
+            Cmd::ApplyReset(i, id, g) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::apply_reset(c, id, g))).await
+            }
+            Cmd::DeleteOffsets(i, g, p) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::delete_offsets(c, g, p))).await
+            }
+            Cmd::DeleteGroup(i, g) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::delete_group(c, g))).await
+            }
+            Cmd::ListSubjects(i, ctx) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::list_subjects(c, ctx))).await
+            }
+            Cmd::EnrichSubjects(i, names, g) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::enrich_subjects(c, names, g))
+                })
+                .await
+            }
+            Cmd::SubjectDetail(i, n, d) => {
+                spawn_admin(&state, i, move |c| Box::pin(admin::subject_detail(c, n, d))).await
+            }
         }
+    }
+}
+
+type AdminFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Builds the per-cluster context and runs one admin operation as a task.
+async fn spawn_admin(
+    st: &Arc<tokio::sync::Mutex<State>>,
+    cluster: usize,
+    f: impl FnOnce(Ctx) -> AdminFuture,
+) {
+    let ctx = {
+        let s = st.lock().await;
+        Ctx {
+            tx: s.tx.clone(),
+            cluster,
+            cluster_name: s.clusters[cluster].name.clone(),
+            read_only: s.clusters[cluster].read_only,
+            no_registry: !s.clusters[cluster].has_registry,
+            // The synthetic DR cluster is unreachable: its admin calls fail like a dead broker.
+            synth: s
+                .synth
+                .clone()
+                .filter(|_| s.clusters[cluster].name != "dr-us-east"),
+            client: s.clients.get(cluster).cloned().flatten(),
+            registry: s.registries.get(cluster).cloned().flatten(),
+            plans: s.plans.clone(),
+            next_plan: s.next_plan.clone(),
+        }
+    };
+    tokio::spawn(f(ctx));
+}
+
+fn registry_handle(profile: &Profile) -> Option<RegistryHandle> {
+    match profile.schema_registry_config() {
+        Ok(None) => None,
+        Ok(Some(cfg)) => Some(
+            kaf_core::codec::RegistryClient::new(cfg)
+                .map(Arc::new)
+                .map_err(|e| {
+                    Failure::error(
+                        format!("Schema Registry config is invalid: {e}"),
+                        vec!["Fix schema-registry in ~/.kaf/config.".into()],
+                    )
+                }),
+        ),
+        Err(e) => Some(Err(Failure::error(
+            format!("Schema Registry config is invalid: {e}"),
+            vec!["Fix schema-registry in ~/.kaf/config.".into()],
+        ))),
     }
 }
 
@@ -296,6 +457,9 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
             status: Status::Connecting,
         })
         .await;
+    if let Some(p) = &profile {
+        st.lock().await.registries[i] = registry_handle(p);
+    }
     let started = Instant::now();
     let status = if synthetic {
         tokio::time::sleep(Duration::from_millis(250 + 200 * i as u64)).await;
@@ -543,12 +707,42 @@ fn synthetic_value(rng: &mut fastrand::Rng, ts: i64, out: &mut Vec<u8>) {
     );
 }
 
+#[cfg(test)]
 fn synthetic_batch(
     rng: &mut fastrand::Rng,
     n: usize,
     partitions: i32,
     offsets: &mut [i64],
+    ts: impl FnMut(usize) -> i64,
+) -> Batch {
+    synthetic_batch_chips(rng, n, partitions, offsets, ts, &[], |_| 0)
+}
+
+/// Schema chips of the synthetic "orders" topic: three versions of `orders-value`.
+fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
+    if topic != "orders" && !topic.starts_with("payments.") {
+        return Vec::new();
+    }
+    (1..=3)
+        .map(|v| {
+            Arc::new(crate::store::Chip {
+                format: "avro".into(),
+                id: Some(100 + i64::from(v)),
+                subject: Some(format!("{topic}-value")),
+                version: Some(v),
+            })
+        })
+        .collect()
+}
+
+fn synthetic_batch_chips(
+    rng: &mut fastrand::Rng,
+    n: usize,
+    partitions: i32,
+    offsets: &mut [i64],
     mut ts: impl FnMut(usize) -> i64,
+    chips: &[Arc<crate::store::Chip>],
+    chip_ix: impl Fn(usize) -> usize,
 ) -> Batch {
     let mut batch = Batch::with_capacity(n, n * 330);
     let mut val = Vec::with_capacity(512);
@@ -567,7 +761,8 @@ fn synthetic_batch(
         });
         let o = offsets[p as usize];
         offsets[p as usize] += 1;
-        batch.push(t, p, o, Some(key.as_bytes()), Some(&val), headers);
+        let chip = chips.get(chip_ix(i)).cloned();
+        batch.push_chip(t, p, o, Some(key.as_bytes()), Some(&val), headers, chip);
     }
     batch
 }
@@ -581,6 +776,7 @@ fn now_ms() -> i64 {
 
 async fn synthetic_stream(
     session: u64,
+    topic: String,
     partitions: i32,
     opts: SyntheticOpts,
     live: Arc<AtomicBool>,
@@ -590,6 +786,7 @@ async fn synthetic_stream(
     let mut rng = fastrand::Rng::with_seed(session);
     let mut offsets = vec![0i64; partitions as usize];
     let start = now_ms() - opts.records as i64 * 11;
+    let chips = synthetic_chips(&topic);
     let mut done = 0usize;
     // Backfill: generate on a blocking thread in batches so the UI shows progress.
     while done < opts.records {
@@ -597,10 +794,18 @@ async fn synthetic_stream(
         let mut r = rng.clone();
         let mut offs = std::mem::take(&mut offsets);
         let base = done;
+        let total = opts.records.max(1);
+        let chips2 = chips.clone();
         let (batch, r, offs) = tokio::task::spawn_blocking(move || {
-            let b = synthetic_batch(&mut r, n, partitions, &mut offs, |i| {
-                start + (base + i) as i64 * 11
-            });
+            let b = synthetic_batch_chips(
+                &mut r,
+                n,
+                partitions,
+                &mut offs,
+                |i| start + (base + i) as i64 * 11,
+                &chips2,
+                |i| ((base + i) * 3 / total).min(2),
+            );
             (b, r, offs)
         })
         .await
@@ -627,7 +832,15 @@ async fn synthetic_stream(
         let n = carry as usize;
         carry -= n as f64;
         let now = now_ms();
-        let batch = synthetic_batch(&mut rng, n, partitions, &mut offsets, |_| now);
+        let batch = synthetic_batch_chips(
+            &mut rng,
+            n,
+            partitions,
+            &mut offsets,
+            |_| now,
+            &chips,
+            |_| 2,
+        );
         if tx.send(Msg::Records { session, batch }).await.is_err() {
             return;
         }
@@ -637,12 +850,32 @@ async fn synthetic_stream(
 /// Upper bound of buffered records for a real topic (spike: no eviction).
 const MAX_RECORDS: usize = 1_000_000;
 
+/// Schema-aware decoding of values (Confluent wire format, schema ID headers),
+/// as in the TUI: the first decoder that recognizes a value wins; records no
+/// decoder recognizes keep their raw bytes.
+fn schema_decoder(
+    registry: Option<Arc<kaf_core::codec::RegistryClient>>,
+) -> Option<kaf_core::record_codec::SchemaDecoder> {
+    let registry = registry?;
+    let opts = kaf_core::codec::DecoderOptions {
+        resolve_subjects: true,
+        ..Default::default()
+    };
+    kaf_core::codec::Decoder::new(Some(registry), opts)
+        .ok()
+        .map(|d| kaf_core::record_codec::SchemaDecoder(Arc::new(d)))
+}
+
 async fn kafka_stream(
     session: u64,
     client: Option<Arc<Client>>,
+    registry: Option<Arc<kaf_core::codec::RegistryClient>>,
     topic: String,
+    focus: Option<(i32, i64)>,
     tx: mpsc::Sender<Msg>,
 ) {
+    use kaf_core::record::decode::ValueDecoder;
+    let decoder = schema_decoder(registry);
     let Some(client) = client else {
         let _ = tx
             .send(Msg::StreamError {
@@ -652,10 +885,15 @@ async fn kafka_stream(
             .await;
         return;
     };
+    let (partitions, start) = match focus {
+        // A little context before the committed offset.
+        Some((p, o)) => (Some(vec![p]), StartOffset::Offset((o - 200).max(0))),
+        None => (None, StartOffset::Earliest),
+    };
     let opts = ConsumeOptions {
-        topic,
-        partitions: None,
-        start: StartOffset::Earliest,
+        topic: topic.clone(),
+        partitions,
+        start,
         follow: true,
         read_committed: false,
     };
@@ -692,6 +930,26 @@ async fn kafka_stream(
                     .sum();
                 let mut batch = Batch::with_capacity(recs.len(), bytes);
                 for r in &recs {
+                    // Schema decoding: only values that look schema-framed (magic byte 0
+                    // or schema ID headers) are sent through the registry.
+                    let mut decoded: Option<(String, crate::store::Chip)> = None;
+                    if let (Some(dec), Some(v)) = (&decoder, &r.value)
+                        && (v.first() == Some(&0)
+                            || r.headers
+                                .iter()
+                                .any(|h| h.key.starts_with("__") && h.key.ends_with("schema_id")))
+                    {
+                        dec.prepare(&topic, &r.headers, v, false).await;
+                        if let Some(d) = dec.decode(&topic, &r.headers, v, false) {
+                            let chip = d.schema.map(|i| crate::store::Chip {
+                                format: i.format,
+                                id: i.id,
+                                subject: i.subject,
+                                version: i.version,
+                            });
+                            decoded = chip.map(|c| (d.json.get().to_string(), c));
+                        }
+                    }
                     let headers = (!r.headers.is_empty()).then(|| {
                         r.headers
                             .iter()
@@ -707,14 +965,25 @@ async fn kafka_stream(
                             .collect::<Vec<_>>()
                             .into_boxed_slice()
                     });
-                    batch.push(
-                        r.timestamp,
-                        r.partition,
-                        r.offset,
-                        r.key.as_deref(),
-                        r.value.as_deref(),
-                        headers,
-                    );
+                    match decoded {
+                        Some((json, chip)) => batch.push_chip(
+                            r.timestamp,
+                            r.partition,
+                            r.offset,
+                            r.key.as_deref(),
+                            Some(json.as_bytes()),
+                            headers,
+                            Some(Arc::new(chip)),
+                        ),
+                        None => batch.push(
+                            r.timestamp,
+                            r.partition,
+                            r.offset,
+                            r.key.as_deref(),
+                            r.value.as_deref(),
+                            headers,
+                        ),
+                    }
                 }
                 total += recs.len();
                 if tx.send(Msg::Records { session, batch }).await.is_err() {
@@ -856,7 +1125,14 @@ mod tests {
         producer.flush().await.expect("flush");
         drop(pending);
         let (tx, mut rx) = mpsc::channel(64);
-        let task = tokio::spawn(kafka_stream(7, Some(client.clone()), topic.clone(), tx));
+        let task = tokio::spawn(kafka_stream(
+            7,
+            Some(client.clone()),
+            None,
+            topic.clone(),
+            None,
+            tx,
+        ));
         let mut got = 0;
         let mut headers = 0;
         while got < 50 {

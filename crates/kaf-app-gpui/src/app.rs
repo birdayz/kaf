@@ -15,12 +15,19 @@ use gpui::{
     prelude::*, pulsating_between, px, uniform_list,
 };
 
+mod groups;
+mod schemas;
+mod widgets;
+
 use crate::assets::{Icon, icon};
 use crate::input::{InputEvent, TextInput};
 use crate::json::{self, Tok};
+use crate::model::*;
 use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, TopicRow};
 use crate::store::{Filter, Store, fuzzy, human_bytes, human_count};
 use crate::theme::{MONO_FONT, Mode, Theme, UI_FONT, size};
+use groups::{GroupDetailState, GroupsState};
+use schemas::{SchemasState, SubjectState};
 
 actions!(
     kaf,
@@ -39,13 +46,21 @@ actions!(
         ToggleTheme,
         CopyValue,
         Quit,
-        ToggleDetail
+        ToggleDetail,
+        GoTopics,
+        GoGroups,
+        GoSchemas,
+        ResetOffsets,
+        DeleteCommittedOffsets,
+        DeleteGroupAction,
+        Refresh,
+        OpenSchema
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
     let app = Some("KafApp");
-    let browse = Some("Browse");
+    let browse = Some("Browse && !TextInput");
     cx.bind_keys([
         KeyBinding::new("up", Up, app),
         KeyBinding::new("down", Down, app),
@@ -61,6 +76,14 @@ pub fn bind_keys(cx: &mut App) {
         ),
         KeyBinding::new(crate::platform_key("secondary-shift-l"), ToggleTheme, None),
         KeyBinding::new(crate::platform_key("secondary-q"), Quit, None),
+        KeyBinding::new(crate::platform_key("secondary-1"), GoTopics, None),
+        KeyBinding::new(crate::platform_key("secondary-2"), GoGroups, None),
+        KeyBinding::new(crate::platform_key("secondary-3"), GoSchemas, None),
+        KeyBinding::new("o", ResetOffsets, browse),
+        KeyBinding::new("shift-d", DeleteCommittedOffsets, browse),
+        KeyBinding::new("d", DeleteGroupAction, browse),
+        KeyBinding::new("r", Refresh, browse),
+        KeyBinding::new("s", OpenSchema, browse),
         KeyBinding::new("k", Up, browse),
         KeyBinding::new("j", Down, browse),
         KeyBinding::new("home", First, browse),
@@ -167,6 +190,34 @@ pub fn rss_bytes() -> u64 {
 enum View {
     Topics,
     Messages,
+    Groups,
+    GroupDetail,
+    Schemas,
+    Subject,
+}
+
+/// Deferred navigation (needs a window): applied at the top of render().
+enum Nav {
+    Groups,
+    Schemas,
+    OpenGroup(String),
+    OpenSubject(String, Option<i32>),
+    Dialog,
+}
+
+/// Startup hooks for screenshots and tests (--view, --group, --subject, ...).
+#[derive(Default, Clone)]
+pub struct Initial {
+    pub cluster: Option<String>,
+    pub view: Option<String>,
+    pub topic: Option<String>,
+    pub group: Option<String>,
+    pub subject: Option<(String, Option<i32>)>,
+    pub dialog: Option<String>,
+    pub reset_to: Option<String>,
+    pub diff: Option<String>,
+    pub palette: bool,
+    pub theme: Option<Mode>,
 }
 
 struct RateMeter {
@@ -261,9 +312,50 @@ struct Messages {
     show_detail: bool,
     opened: Instant,
     load_time: Option<Duration>,
+    /// Jumped here from a group partition: (partition, offset, group).
+    focus: Option<(i32, i64, String)>,
+    focus_done: bool,
+    focus_scan: usize,
 }
 
 impl Messages {
+    /// Selects the record a jump from a group points at, as soon as it arrives.
+    fn resolve_focus(&mut self) {
+        let Some((p, o, _)) = self.focus.clone() else {
+            return;
+        };
+        if self.focus_done {
+            return;
+        }
+        let mut best: Option<usize> = None;
+        while self.focus_scan < self.store.len() {
+            let ix = self.focus_scan;
+            self.focus_scan += 1;
+            let Some(r) = self.store.get(ix) else { break };
+            if r.meta.partition == p {
+                if r.meta.offset >= o {
+                    best = Some(ix);
+                    break;
+                }
+                best = Some(ix);
+            }
+        }
+        let exact = best.is_some_and(|ix| self.store.get(ix).is_some_and(|r| r.meta.offset >= o));
+        if let Some(ix) = best
+            && (exact || self.loaded)
+        {
+            self.focus_done = true;
+            self.sel = Some(ix);
+            self.detail = Detail::new(&self.store, ix);
+            self.follow = false;
+            if let Some(v) = self.store_to_visible(ix) {
+                self.scroll.scroll_to_item(v, ScrollStrategy::Center);
+            }
+        } else if self.loaded {
+            self.focus_done = true;
+        }
+    }
+
     fn visible_len(&self) -> usize {
         if self.filter.is_active() {
             self.filter.matches.len()
@@ -293,6 +385,8 @@ enum PaletteItem {
     Command(&'static str, PaletteCmd, Option<&'static str>),
     Topic(usize),
     Cluster(usize),
+    Group(usize),
+    Subject(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -300,6 +394,8 @@ enum PaletteCmd {
     ToggleTheme,
     ToggleLive,
     GoTopics,
+    GoGroups,
+    GoSchemas,
     FocusFilter,
     ToggleDetail,
     Quit,
@@ -342,6 +438,17 @@ pub struct KafApp {
     bench_started: Option<Instant>,
     /// Topic to open once the topic list arrives (benchmarks, screenshots).
     pub auto_open: Option<String>,
+    pending_mutation: Option<(usize, MutationKind, String, Result<String, String>)>,
+    groups: GroupsState,
+    group_detail: Option<GroupDetailState>,
+    group_offsets_filter: Entity<TextInput>,
+    schemas: SchemasState,
+    subject: Option<SubjectState>,
+    /// View to return to when leaving the message browser (jump from a group).
+    return_to: Option<View>,
+    pending: Vec<Nav>,
+    initial: Initial,
+    _ticker: Task<()>,
     _subs: Vec<Subscription>,
     _pump: Task<()>,
     _toast_task: Option<Task<()>>,
@@ -353,7 +460,7 @@ impl KafApp {
         synthetic: bool,
         bench: Bench,
         process_start: Instant,
-        theme_forced: bool,
+        initial: Initial,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -364,7 +471,30 @@ impl KafApp {
         } = backend;
         let topic_filter = cx.new(|cx| TextInput::new("Filter topics", cx));
         let msg_filter = cx.new(|cx| TextInput::new("Filter key or value", cx));
+        let group_filter = cx.new(|cx| TextInput::new("Filter groups", cx));
+        let group_offsets_filter = cx.new(|cx| TextInput::new("Filter partitions or members", cx));
+        let schema_filter = cx.new(|cx| TextInput::new("Filter subjects", cx));
         let subs = vec![
+            cx.subscribe(&group_filter, |this, input, _: &InputEvent, cx| {
+                let q = input.read(cx).text().to_string();
+                this.groups.rebuild(&q);
+                this.groups.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }),
+            cx.subscribe(&group_offsets_filter, |this, input, _: &InputEvent, cx| {
+                let q = input.read(cx).text().to_string();
+                if let Some(d) = this.group_detail.as_mut() {
+                    d.rebuild(&q);
+                    d.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&schema_filter, |this, input, _: &InputEvent, cx| {
+                let q = input.read(cx).text().to_string();
+                this.schemas.rebuild(&q);
+                this.schemas.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }),
             cx.subscribe(&topic_filter, |this, _, _: &InputEvent, cx| {
                 this.refilter_topics(cx);
                 cx.notify();
@@ -416,13 +546,34 @@ impl KafApp {
         let browse_focus = cx.focus_handle();
         window.focus(&browse_focus, cx);
         let n = clusters.len();
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.tick_groups();
+                        if matches!(this.view, View::GroupDetail | View::Groups) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let start_cluster = initial
+            .cluster
+            .as_ref()
+            .and_then(|n| clusters.iter().position(|c| &c.name == n))
+            .unwrap_or(0);
         Self {
             focus: cx.focus_handle(),
             browse_focus,
             tx,
             clusters,
             statuses: vec![Status::Connecting; n],
-            cluster: 0,
+            cluster: start_cluster,
             topics: Vec::new(),
             topics_loading: true,
             topics_error: None,
@@ -436,7 +587,7 @@ impl KafApp {
             msg_filter,
             palette: None,
             toast: None,
-            theme_overridden: theme_forced,
+            theme_overridden: initial.theme.is_some() || crate::prefs::load().theme.is_some(),
             synthetic,
             session: 0,
             tz: jiff::tz::TimeZone::system(),
@@ -444,7 +595,20 @@ impl KafApp {
             process_start,
             bench,
             bench_started: None,
-            auto_open: (bench != Bench::None).then(|| "orders".to_string()),
+            auto_open: initial
+                .topic
+                .clone()
+                .or_else(|| (bench != Bench::None).then(|| "orders".to_string())),
+            pending_mutation: None,
+            groups: GroupsState::new(group_filter),
+            group_detail: None,
+            group_offsets_filter,
+            schemas: SchemasState::new(schema_filter),
+            subject: None,
+            return_to: None,
+            pending: Vec::new(),
+            initial,
+            _ticker: ticker,
             _subs: subs,
             _pump: pump,
             _toast_task: None,
@@ -467,6 +631,7 @@ impl KafApp {
                     if became_ok {
                         self.topics_loading = true;
                         let _ = self.tx.send(Cmd::ListTopics(cluster));
+                        self.apply_initial_nav();
                     } else if let Status::Err(e) = &self.statuses[cluster] {
                         self.topics_loading = false;
                         self.topics_error = Some(e.clone());
@@ -504,6 +669,7 @@ impl KafApp {
                 };
                 let n = batch.recs.len();
                 m.store.append(batch);
+                m.resolve_focus();
                 if m.loaded {
                     m.rate.add(n);
                 }
@@ -519,6 +685,7 @@ impl KafApp {
                 };
                 m.loaded = true;
                 m.load_time = Some(m.opened.elapsed());
+                m.resolve_focus();
                 if m.sel.is_none() && m.store.len() > 0 {
                     m.sel = Some(0);
                     m.detail = Detail::new(&m.store, 0);
@@ -531,6 +698,104 @@ impl KafApp {
                     m.loaded = true;
                 }
             }
+            Msg::Groups { cluster, result } => self.on_groups(cluster, result, cx),
+            Msg::GroupDetail {
+                cluster,
+                name,
+                result,
+            } => {
+                let first = self
+                    .group_detail
+                    .as_ref()
+                    .is_some_and(|d| d.detail.is_none());
+                self.on_group_detail(cluster, name, result, cx);
+                if first
+                    && self
+                        .group_detail
+                        .as_ref()
+                        .is_some_and(|d| d.detail.is_some())
+                    && self.initial.dialog.is_some()
+                {
+                    self.pending.push(Nav::Dialog);
+                }
+            }
+            Msg::Plan {
+                cluster,
+                group,
+                result,
+            } => self.on_plan(cluster, group, result),
+            Msg::Mutation {
+                cluster,
+                kind,
+                group,
+                result,
+            } => self.pending_mutation = Some((cluster, kind, group, result)),
+            Msg::Subjects {
+                cluster,
+                context,
+                result,
+            } => self.on_subjects(cluster, context, result, cx),
+            Msg::SubjectInfos {
+                cluster,
+                generation,
+                infos,
+            } => self.on_subject_infos(cluster, generation, infos, cx),
+            Msg::SubjectDetail {
+                cluster,
+                name,
+                result,
+            } => self.on_subject_detail(cluster, name, result),
+        }
+    }
+
+    /// Screenshot and test hooks: queue the requested starting view.
+    fn apply_initial_nav(&mut self) {
+        match self.initial.view.as_deref() {
+            Some("groups") => self.pending.push(Nav::Groups),
+            Some("schemas") => self.pending.push(Nav::Schemas),
+            _ => {}
+        }
+        if let Some(g) = self.initial.group.clone() {
+            self.pending.push(Nav::OpenGroup(g));
+        }
+        if let Some((s, v)) = self.initial.subject.clone() {
+            self.pending.push(Nav::OpenSubject(s, v));
+        }
+    }
+
+    /// Applies queued navigation and mutation results that need a window.
+    fn drain_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((cluster, kind, group, result)) = self.pending_mutation.take() {
+            self.on_mutation(cluster, kind, group, result, window, cx);
+        }
+        for nav in std::mem::take(&mut self.pending) {
+            match nav {
+                Nav::Groups => self.show_groups(window, cx),
+                Nav::Schemas => self.show_schemas(window, cx),
+                Nav::OpenGroup(g) => self.open_group(&g, window, cx),
+                Nav::OpenSubject(s, v) => self.open_subject(&s, v, window, cx),
+                Nav::Dialog => match self.initial.dialog.take().as_deref() {
+                    Some("reset") => {
+                        self.open_reset_dialog(window, cx);
+                        if let Some(to) = self.initial.reset_to.take() {
+                            self.dialog_set_target(&to, window, cx);
+                        }
+                    }
+                    Some("delete-offsets") => self.open_delete_offsets_dialog(window, cx),
+                    Some("delete-group") => self.open_delete_group_dialog(window, cx),
+                    _ => {}
+                },
+            }
+        }
+        if self.subject.is_some()
+            && let Some(mode) = self.initial.diff.take()
+            && let Some(m) = self.subject.as_mut()
+        {
+            m.mode = if mode == "split" {
+                schemas::SchemaMode::Split
+            } else {
+                schemas::SchemaMode::Unified
+            };
         }
     }
 
@@ -648,11 +913,21 @@ impl KafApp {
             return;
         }
         self.close_topic();
+        self.view = View::Topics;
         self.cluster = i;
         self.topics.clear();
         self.topic_view.clear();
         self.topics_error = None;
         self.topic_filter.update(cx, |t, cx| t.set_text("", cx));
+        let gf = self.groups.filter.clone();
+        let sf = self.schemas.filter.clone();
+        gf.update(cx, |t, cx| t.set_text("", cx));
+        sf.update(cx, |t, cx| t.set_text("", cx));
+        self.groups = GroupsState::new(gf);
+        self.schemas = SchemasState::new(sf);
+        self.group_detail = None;
+        self.subject = None;
+        self.return_to = None;
         match &self.statuses[i] {
             Status::Ok { .. } => {
                 self.topics_loading = true;
@@ -672,6 +947,43 @@ impl KafApp {
         let Some(topic) = self.topics.get(topic_ix).cloned() else {
             return;
         };
+        self.start_messages(topic, None, cx);
+    }
+
+    /// Opens a topic by name (from a group partition): at `focus` = (partition,
+    /// offset, group) reads only that partition from just before the offset.
+    fn open_topic_at(
+        &mut self,
+        name: &str,
+        partitions: i32,
+        focus: Option<(i32, i64, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let topic = self
+            .topics
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+            .unwrap_or_else(|| TopicRow {
+                name: name.to_string(),
+                partitions,
+                replicas: 0,
+                records: None,
+                rate: None,
+                spark: [0; 12],
+            });
+        if self.view != View::Messages {
+            self.return_to = Some(self.view);
+        }
+        self.start_messages(topic, focus, cx);
+    }
+
+    fn start_messages(
+        &mut self,
+        topic: TopicRow,
+        focus: Option<(i32, i64, String)>,
+        cx: &mut Context<Self>,
+    ) {
         self.session += 1;
         let _ = self.tx.send(Cmd::SetLive(false));
         let _ = self.tx.send(Cmd::Open {
@@ -679,6 +991,7 @@ impl KafApp {
             cluster: self.cluster,
             topic: topic.name.clone(),
             partitions: topic.partitions,
+            focus: focus.as_ref().map(|(p, o, _)| (*p, *o)),
         });
         self.msg_filter.update(cx, |t, cx| t.set_text("", cx));
         self.msgs = Some(Messages {
@@ -698,16 +1011,25 @@ impl KafApp {
             show_detail: true,
             opened: Instant::now(),
             load_time: None,
+            focus,
+            focus_done: false,
+            focus_scan: 0,
         });
         self.view = View::Messages;
         cx.notify();
     }
 
-    fn close_topic(&mut self) {
+    /// Stops the record stream (leaving the message browser).
+    fn leave_messages(&mut self) {
         if self.msgs.take().is_some() {
             let _ = self.tx.send(Cmd::Close);
         }
-        self.view = View::Topics;
+    }
+
+    /// Back from the message browser: to the group it was opened from, else the topic list.
+    fn close_topic(&mut self) {
+        self.leave_messages();
+        self.view = self.return_to.take().unwrap_or(View::Topics);
     }
 
     fn set_live(&mut self, on: bool) {
@@ -750,6 +1072,8 @@ impl KafApp {
                 m.scroll.scroll_to_item(v, ScrollStrategy::Nearest);
                 m.detail = Detail::new(&m.store, ix);
             }
+            View::Groups | View::GroupDetail => self.groups_move(delta),
+            View::Schemas | View::Subject => self.schemas_move(delta),
         }
         cx.notify();
     }
@@ -797,13 +1121,34 @@ impl KafApp {
                 }
                 cx.notify();
             }
+            View::Groups | View::GroupDetail => {
+                if self.group_dialog_open() {
+                    self.dialog_confirm(window, cx);
+                } else {
+                    self.groups_confirm(window, cx);
+                }
+            }
+            View::Schemas | View::Subject => self.schemas_confirm(window, cx),
         }
+        cx.notify();
+    }
+
+    fn group_dialog_open(&self) -> bool {
+        self.group_detail
+            .as_ref()
+            .is_some_and(|d| d.dialog.is_some())
     }
 
     fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_dialog(window, cx) {
+            return;
+        }
         let input = match self.view {
             View::Topics => &self.topic_filter,
             View::Messages => &self.msg_filter,
+            View::Groups => &self.groups.filter,
+            View::GroupDetail => &self.group_offsets_filter,
+            View::Schemas | View::Subject => &self.schemas.filter,
         };
         let input = input.clone();
         let in_input = input.read(cx).focus_handle(cx).is_focused(window);
@@ -813,6 +1158,11 @@ impl KafApp {
             window.focus(&self.browse_focus, cx);
         } else if self.view == View::Messages {
             self.close_topic();
+        } else if self.view == View::GroupDetail {
+            self.view = View::Groups;
+            self.request_groups();
+        } else if self.view == View::Subject {
+            self.view = View::Schemas;
         }
         cx.notify();
     }
@@ -821,6 +1171,9 @@ impl KafApp {
         let input = match self.view {
             View::Topics => self.topic_filter.clone(),
             View::Messages => self.msg_filter.clone(),
+            View::Groups => self.groups.filter.clone(),
+            View::GroupDetail => self.group_offsets_filter.clone(),
+            View::Schemas | View::Subject => self.schemas.filter.clone(),
         };
         window.focus(&input.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -839,6 +1192,72 @@ impl KafApp {
         cx.notify();
     }
 
+    fn on_go_topics(&mut self, _: &GoTopics, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_messages();
+        self.return_to = None;
+        self.view = View::Topics;
+        window.focus(&self.browse_focus, cx);
+        cx.notify();
+    }
+
+    fn on_go_groups(&mut self, _: &GoGroups, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_groups(window, cx);
+    }
+
+    fn on_go_schemas(&mut self, _: &GoSchemas, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_schemas(window, cx);
+    }
+
+    fn on_reset_offsets(&mut self, _: &ResetOffsets, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_reset_dialog(window, cx);
+    }
+
+    fn on_delete_offsets(
+        &mut self,
+        _: &DeleteCommittedOffsets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_delete_offsets_dialog(window, cx);
+    }
+
+    fn on_delete_group(
+        &mut self,
+        _: &DeleteGroupAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_delete_group_dialog(window, cx);
+    }
+
+    fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        match self.view {
+            View::Groups => self.request_groups(),
+            View::GroupDetail => self.request_group_detail(),
+            View::Schemas => {
+                self.schemas.infos.clear();
+                self.request_subjects();
+            }
+            View::Subject => self.request_subject(),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// `s` on a record: open the schema it was decoded with.
+    fn on_open_schema(&mut self, _: &OpenSchema, window: &mut Window, cx: &mut Context<Self>) {
+        let chip = self.msgs.as_ref().and_then(|m| {
+            m.sel
+                .and_then(|ix| m.store.get(ix))
+                .and_then(|r| r.meta.chip.clone())
+        });
+        if self.view == View::Messages
+            && let Some(c) = chip
+        {
+            self.open_chip_subject(&c, window, cx);
+        }
+    }
+
     fn on_toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_theme(cx);
     }
@@ -849,6 +1268,7 @@ impl KafApp {
             Mode::Light => Theme::dark(),
         };
         self.theme_overridden = true;
+        crate::prefs::save_theme(next.mode);
         cx.set_global(next);
         self.notify_inputs(cx);
     }
@@ -917,14 +1337,20 @@ impl KafApp {
             return;
         };
         let q = p.input.read(cx).text().trim().to_string();
-        let commands: [(&'static str, PaletteCmd, Option<&'static str>); 6] = [
+        let commands: [(&'static str, PaletteCmd, Option<&'static str>); 8] = [
+            (
+                "Go to consumer groups",
+                PaletteCmd::GoGroups,
+                Some("Ctrl 2"),
+            ),
+            ("Go to schemas", PaletteCmd::GoSchemas, Some("Ctrl 3")),
             (
                 "Toggle light/dark theme",
                 PaletteCmd::ToggleTheme,
                 Some("Ctrl Shift L"),
             ),
             ("Toggle live tail", PaletteCmd::ToggleLive, Some("F")),
-            ("Go to topics", PaletteCmd::GoTopics, Some("Esc")),
+            ("Go to topics", PaletteCmd::GoTopics, Some("Ctrl 1")),
             ("Filter records", PaletteCmd::FocusFilter, Some("/")),
             (
                 "Toggle detail pane",
@@ -952,6 +1378,20 @@ impl KafApp {
             }
         }
         if !q.is_empty() {
+            if let Some(snap) = &self.groups.snapshot {
+                for (i, g) in snap.rows.iter().enumerate() {
+                    if let Some((s, pos)) = fuzzy(&q, &g.name) {
+                        scored.push((s - 1, PaletteItem::Group(i), pos));
+                    }
+                }
+            }
+            if let Some(snap) = &self.schemas.snapshot {
+                for (i, n) in snap.subjects.iter().enumerate() {
+                    if let Some((s, pos)) = fuzzy(&q, n) {
+                        scored.push((s - 2, PaletteItem::Subject(i), pos));
+                    }
+                }
+            }
             scored.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
         }
         scored.truncate(50);
@@ -968,10 +1408,34 @@ impl KafApp {
         match item {
             PaletteItem::Topic(i) => self.open_topic(i, cx),
             PaletteItem::Cluster(i) => self.select_cluster(i, window, cx),
+            PaletteItem::Group(i) => {
+                let name = self
+                    .groups
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.rows.get(i))
+                    .map(|r| r.name.clone());
+                if let Some(n) = name {
+                    self.open_group(&n, window, cx);
+                }
+            }
+            PaletteItem::Subject(i) => {
+                let name = self
+                    .schemas
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.subjects.get(i))
+                    .cloned();
+                if let Some(n) = name {
+                    self.open_subject(&n, None, window, cx);
+                }
+            }
             PaletteItem::Command(_, cmd, _) => match cmd {
+                PaletteCmd::GoGroups => self.show_groups(window, cx),
+                PaletteCmd::GoSchemas => self.show_schemas(window, cx),
                 PaletteCmd::ToggleTheme => self.toggle_theme(cx),
                 PaletteCmd::ToggleLive => self.on_toggle_live(&ToggleLive, window, cx),
-                PaletteCmd::GoTopics => self.close_topic(),
+                PaletteCmd::GoTopics => self.on_go_topics(&GoTopics, window, cx),
                 PaletteCmd::FocusFilter => self.on_focus_filter(&FocusFilter, window, cx),
                 PaletteCmd::ToggleDetail => self.on_toggle_detail(&ToggleDetail, window, cx),
                 PaletteCmd::Quit => cx.quit(),
@@ -981,18 +1445,23 @@ impl KafApp {
     }
 }
 
+/// gpui reports "no preference" as Light, so only an explicit OS choice flips
+/// the app to light; the default is dark (kaf's primary look).
 fn theme_for(window: &Window) -> Theme {
     match window.appearance() {
-        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => Theme::light(),
-        _ => Theme::dark(),
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => Theme::dark(),
+        _ => match crate::prefs::os_scheme() {
+            Some(Mode::Light) => Theme::light(),
+            _ => Theme::dark(),
+        },
     }
 }
 
-pub fn initial_theme(window: &Window, forced: Option<Mode>) -> Theme {
-    match forced {
-        Some(Mode::Dark) => Theme::dark(),
-        Some(Mode::Light) => Theme::light(),
-        None => theme_for(window),
+/// Startup theme: --dark/--light > the user's saved choice > explicit OS preference > dark.
+pub fn initial_theme(_window: &Window, forced: Option<Mode>) -> Theme {
+    match crate::prefs::startup_theme(forced) {
+        Mode::Dark => Theme::dark(),
+        Mode::Light => Theme::light(),
     }
 }
 
@@ -1128,6 +1597,7 @@ fn human_ago(ms: i64) -> String {
 impl Render for KafApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.perf.borrow_mut().begin();
+        self.drain_pending(window, cx);
         self.bench_tick(window, cx);
         let t = cx.global::<Theme>().clone();
         // Advance an incremental filter within a frame budget; keep frames coming until done.
@@ -1141,6 +1611,15 @@ impl Render for KafApp {
         let main = match self.view {
             View::Topics => self.render_topics(&t, window, cx).into_any_element(),
             View::Messages => self.render_messages(&t, window, cx).into_any_element(),
+            View::Groups => self.render_groups(&t, window, cx),
+            View::GroupDetail => self.render_group_detail(&t, window, cx),
+            View::Schemas => self.render_schemas(&t, window, cx),
+            View::Subject => self.render_subject(&t, window, cx),
+        };
+        let dialog = if self.view == View::GroupDetail {
+            self.render_dialog(&t, cx)
+        } else {
+            None
         };
         div()
             .id("kaf")
@@ -1160,6 +1639,14 @@ impl Render for KafApp {
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_detail))
             .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_go_topics))
+            .on_action(cx.listener(Self::on_go_groups))
+            .on_action(cx.listener(Self::on_go_schemas))
+            .on_action(cx.listener(Self::on_reset_offsets))
+            .on_action(cx.listener(Self::on_delete_offsets))
+            .on_action(cx.listener(Self::on_delete_group))
+            .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_open_schema))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .when(
                 matches!(
@@ -1192,6 +1679,7 @@ impl Render for KafApp {
                     .child(div().flex_1().min_h_0().flex().flex_col().child(main))
                     .child(self.render_statusbar(&t)),
             )
+            .children(dialog)
             .when(self.palette.is_some(), |el| {
                 el.child(self.render_palette(&t, cx))
             })
@@ -1367,7 +1855,8 @@ impl KafApp {
                    ic: Icon,
                    label: &'static str,
                    active: bool,
-                   count: Option<String>| {
+                   count: Option<String>,
+                   soon: bool| {
             div()
                 .id(id)
                 .mx_2()
@@ -1377,8 +1866,14 @@ impl KafApp {
                 .flex()
                 .items_center()
                 .gap_2p5()
+                .role(Role::Link)
+                .aria_label(label)
+                .when(!soon, |el| el.cursor_pointer())
                 .when(active, |el| el.bg(t.selection).text_color(t.text))
-                .when(!active, |el| el.text_color(t.text_faint))
+                .when(!active && !soon, |el| {
+                    el.text_color(t.text_muted).hover(|s| s.bg(t.hover))
+                })
+                .when(soon, |el| el.text_color(t.text_faint))
                 .child(icon(ic, 15., if active { t.accent } else { t.text_faint }))
                 .child(div().flex_1().child(label))
                 .children(count.map(|c| {
@@ -1388,7 +1883,7 @@ impl KafApp {
                         .font_features(tnum())
                         .child(c)
                 }))
-                .when(!active, |el| {
+                .when(soon, |el| {
                     el.child(
                         div()
                             .text_size(px(10.))
@@ -1397,6 +1892,23 @@ impl KafApp {
                     )
                 })
         };
+        let in_topics = matches!(self.view, View::Topics)
+            || (self.view == View::Messages
+                && !matches!(self.return_to, Some(View::GroupDetail | View::Groups)));
+        let in_groups = matches!(self.view, View::Groups | View::GroupDetail)
+            || (self.view == View::Messages
+                && matches!(self.return_to, Some(View::GroupDetail | View::Groups)));
+        let in_schemas = matches!(self.view, View::Schemas | View::Subject);
+        let group_count = self
+            .groups
+            .snapshot
+            .as_ref()
+            .map(|s| human_count(s.rows.len() as u64));
+        let schema_count = self
+            .schemas
+            .snapshot
+            .as_ref()
+            .map(|s| human_count(s.subjects.len() as u64));
         let is_dark = t.mode == Mode::Dark;
         div()
             .w(px(SIDEBAR_W))
@@ -1456,22 +1968,42 @@ impl KafApp {
             .child(section("Clusters"))
             .children(clusters)
             .child(section("Browse"))
-            .child(nav(
-                "nav-topics",
-                Icon::List,
-                "Topics",
-                true,
-                Some(human_count(self.topics.len() as u64)),
-            ))
-            .child(nav(
-                "nav-groups",
-                Icon::Users,
-                "Consumer groups",
-                false,
-                None,
-            ))
-            .child(nav("nav-schemas", Icon::FileJson, "Schemas", false, None))
-            .child(nav("nav-nodes", Icon::Server, "Nodes", false, None))
+            .child(
+                nav(
+                    "nav-topics",
+                    Icon::List,
+                    "Topics",
+                    in_topics,
+                    Some(human_count(self.topics.len() as u64)),
+                    false,
+                )
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, w, cx| this.on_go_topics(&GoTopics, w, cx)),
+                ),
+            )
+            .child(
+                nav(
+                    "nav-groups",
+                    Icon::Users,
+                    "Consumer groups",
+                    in_groups,
+                    group_count,
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.show_groups(w, cx))),
+            )
+            .child(
+                nav(
+                    "nav-schemas",
+                    Icon::FileJson,
+                    "Schemas",
+                    in_schemas,
+                    schema_count,
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.show_schemas(w, cx))),
+            )
+            .child(nav("nav-nodes", Icon::Server, "Nodes", false, None, true))
             .child(div().flex_1())
             .child(
                 div()
@@ -1548,17 +2080,53 @@ impl KafApp {
             .gap_1p5()
             .child(status_dot(accent))
             .child(crumb(c.name.clone(), false))
-            .child(sep())
-            .child(
+            .child(sep());
+        let jumped =
+            self.view == View::Messages && matches!(self.return_to, Some(View::GroupDetail));
+        let (section, section_active) = match self.view {
+            View::Topics | View::Messages if !jumped => ("Topics", self.view == View::Topics),
+            View::Groups | View::GroupDetail | View::Messages => {
+                ("Consumer groups", self.view == View::Groups)
+            }
+            View::Schemas | View::Subject => ("Schemas", self.view == View::Schemas),
+            _ => ("Topics", false),
+        };
+        bar = bar.child(
+            div()
+                .id("crumb-section")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| match this.view {
+                    View::Groups | View::GroupDetail => this.show_groups(w, cx),
+                    View::Schemas | View::Subject => this.show_schemas(w, cx),
+                    View::Messages if matches!(this.return_to, Some(View::GroupDetail)) => {
+                        this.show_groups(w, cx)
+                    }
+                    _ => this.on_go_topics(&GoTopics, w, cx),
+                }))
+                .child(crumb(section.into(), section_active)),
+        );
+        if (matches!(self.view, View::GroupDetail) || jumped)
+            && let Some(g) = &self.group_detail
+        {
+            bar = bar.child(sep()).child(
                 div()
-                    .id("crumb-topics")
+                    .id("crumb-group")
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.close_topic();
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                        this.leave_messages();
+                        this.return_to = None;
+                        this.view = View::GroupDetail;
+                        window_focus_browse(this, w, cx);
                         cx.notify();
                     }))
-                    .child(crumb("Topics".into(), self.view == View::Topics)),
+                    .child(crumb(g.name.clone(), self.view == View::GroupDetail)),
             );
+        }
+        if self.view == View::Subject
+            && let Some(sj) = &self.subject
+        {
+            bar = bar.child(sep()).child(crumb(sj.name.clone(), true));
+        }
         if let (View::Messages, Some(m)) = (self.view, self.msgs.as_ref()) {
             bar = bar.child(sep()).child(crumb(m.topic.name.clone(), true));
         }
@@ -2234,6 +2802,26 @@ impl KafApp {
                 Icon::Layers,
                 format!("{} partitions", m.topic.partitions),
             ))
+            .children(m.focus.as_ref().map(|(p, o, g)| {
+                div()
+                    .h(px(22.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded(px(5.))
+                    .bg(t.selection)
+                    .border_1()
+                    .border_color(t.selection_border)
+                    .text_size(px(size::XS))
+                    .text_color(t.text)
+                    .font_features(tnum())
+                    .child(icon(Icon::Users, 12., t.accent))
+                    .child(format!(
+                        "{g} at partition {p}, offset {}",
+                        format_thousands(*o as u64)
+                    ))
+            }))
             .child(chip(
                 Icon::Database,
                 format!("{} buffered", human_count(m.store.len() as u64)),
@@ -2299,6 +2887,9 @@ impl KafApp {
             .child(div().w(px(36.)).child("Part"))
             .child(div().w(px(76.)).text_right().child("Offset"))
             .child(div().w(px(150.)).child("Key"))
+            .when(m.store.chips > 0, |el| {
+                el.child(div().w(px(92.)).flex_none().child("Schema"))
+            })
             .child(div().flex_1().child("Value"));
         let count = m.visible_len();
         let body: AnyElement = if let Some(e) = &m.error {
@@ -2569,6 +3160,30 @@ impl KafApp {
                     })
                     .child(key),
             )
+            .when(m.store.chips > 0, |el| {
+                el.child(
+                    div()
+                        .w(px(92.))
+                        .flex_none()
+                        .flex()
+                        .child(match &r.meta.chip {
+                            Some(c) => div()
+                                .h(px(18.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(schemas::format_color(t, &c.format).opacity(0.13))
+                                .text_color(schemas::format_color(t, &c.format))
+                                .text_size(px(size::XS))
+                                .font_family(UI_FONT)
+                                .whitespace_nowrap()
+                                .child(c.short())
+                                .into_any_element(),
+                            None => div().into_any_element(),
+                        }),
+                )
+            })
             .child(div().flex_1().min_w_0().truncate().child(value_el))
             .into_any_element()
     }
@@ -2760,6 +3375,41 @@ impl KafApp {
                         ),
                     ))
                     .child(row("Size", mono(human_bytes(size_bytes as u64))))
+                    .children(r.meta.chip.clone().map(|c| {
+                        let c2 = c.clone();
+                        row(
+                            "Schema",
+                            div()
+                                .id("schema-chip")
+                                .role(Role::Link)
+                                .aria_label("Open schema")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                    this.open_chip_subject(&c2, w, cx)
+                                }))
+                                .child(
+                                    div()
+                                        .h(px(20.))
+                                        .px(px(7.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .bg(schemas::format_color(t, &c.format).opacity(0.13))
+                                        .text_color(schemas::format_color(t, &c.format))
+                                        .text_size(px(size::XS))
+                                        .child(c.short()),
+                                )
+                                .children(
+                                    c.subject_version()
+                                        .map(|sv| div().text_color(t.accent).child(sv)),
+                                )
+                                .child(kbd(t, "S"))
+                                .into_any_element(),
+                        )
+                    }))
                     .child(row(
                         "Headers",
                         match headers {
@@ -2947,6 +3597,38 @@ impl KafApp {
                                 .text_size(px(size::XS))
                                 .text_color(t.text_faint)
                                 .child("Cluster")
+                                .into_any_element(),
+                        ),
+                    ),
+                    PaletteItem::Group(gi) => (
+                        Icon::Users,
+                        self.groups
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.rows.get(*gi))
+                            .map(|r| r.name.clone())
+                            .unwrap_or_default(),
+                        Some(
+                            div()
+                                .text_size(px(size::XS))
+                                .text_color(t.text_faint)
+                                .child("Group")
+                                .into_any_element(),
+                        ),
+                    ),
+                    PaletteItem::Subject(si) => (
+                        Icon::FileJson,
+                        self.schemas
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.subjects.get(*si))
+                            .cloned()
+                            .unwrap_or_default(),
+                        Some(
+                            div()
+                                .text_size(px(size::XS))
+                                .text_color(t.text_faint)
+                                .child("Subject")
                                 .into_any_element(),
                         ),
                     ),
@@ -3139,4 +3821,8 @@ fn resize_edge(
         (.., true) => Bottom,
         _ => return None,
     })
+}
+
+fn window_focus_browse(this: &mut KafApp, w: &mut Window, cx: &mut Context<KafApp>) {
+    w.focus(&this.browse_focus, cx);
 }

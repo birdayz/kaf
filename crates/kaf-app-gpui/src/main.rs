@@ -1,21 +1,30 @@
 //! kaf desktop app: gpui spike (RFC 0003 "Spikes"). Throwaway code.
 //!
 //! Usage: kaf-app-gpui [--synthetic] [--topics N] [--records N] [--rate N]
+//!                     [--groups N] [--subjects N] [--registry-fault down|401|missing]
 //!                     [--dark|--light] [--bench startup|scroll|tail]
+//!                     [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC]
+//!                     [--group NAME] [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
+//!                     [--reset-to TARGET] [--diff unified|split] [--palette]
 
+mod admin;
 mod app;
 mod assets;
 mod input;
 mod json;
+mod model;
+mod prefs;
 mod source;
 mod store;
+mod synth;
 mod theme;
 
 use std::time::Instant;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 
-use crate::app::{Bench, KafApp};
+use crate::app::{Bench, Initial, KafApp};
+use crate::source::{Mode, SyntheticOpts};
 
 /// gpui's `secondary-` modifier needs an OS at parse time that
 /// `KeyBinding::new` does not pass, so map it here (Cmd on macOS, Ctrl elsewhere).
@@ -27,7 +36,13 @@ pub fn platform_key(k: &str) -> &'static str {
     };
     Box::leak(k.replace("secondary", m).into_boxed_str())
 }
-use crate::source::{Mode, SyntheticOpts};
+
+const HELP: &str =
+    "kaf-app-gpui [--synthetic] [--topics N] [--records N] [--rate N] [--groups N] [--subjects N]
+              [--registry-fault down|401|missing] [--dark|--light] [--bench startup|scroll|tail]
+              [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC] [--group NAME]
+              [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
+              [--reset-to TARGET] [--diff unified|split] [--palette]";
 
 fn main() {
     let process_start = Instant::now();
@@ -36,11 +51,12 @@ fn main() {
         topics: 10_000,
         records: 1_000_000,
         rate: 5_000,
+        groups: 5_200,
+        subjects: 5_000,
+        fault: None,
     };
-    let mut forced = None;
     let mut bench = Bench::None;
-    let mut open: Option<String> = None;
-    let mut palette = false;
+    let mut initial = Initial::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |what: &str| -> usize {
@@ -56,10 +72,35 @@ fn main() {
             "--topics" => opts.topics = num("--topics"),
             "--records" => opts.records = num("--records"),
             "--rate" => opts.rate = num("--rate") as u32,
-            "--open" => open = args.next(),
-            "--palette" => palette = true,
-            "--dark" => forced = Some(theme::Mode::Dark),
-            "--light" => forced = Some(theme::Mode::Light),
+            "--groups" => opts.groups = num("--groups"),
+            "--subjects" => opts.subjects = num("--subjects"),
+            "--registry-fault" => {
+                opts.fault = match args.next().as_deref() {
+                    Some("down") => Some(admin::RegistryFault::Down),
+                    Some("401") => Some(admin::RegistryFault::Unauthorized),
+                    Some("missing") => Some(admin::RegistryFault::Missing),
+                    _ => {
+                        eprintln!("kaf-app-gpui: --registry-fault down|401|missing");
+                        std::process::exit(2)
+                    }
+                }
+            }
+            "--open" => initial.topic = args.next(),
+            "--cluster" => initial.cluster = args.next(),
+            "--view" => initial.view = args.next(),
+            "--group" => initial.group = args.next(),
+            "--dialog" => initial.dialog = args.next(),
+            "--reset-to" => initial.reset_to = args.next(),
+            "--diff" => initial.diff = args.next(),
+            "--subject" => {
+                initial.subject = args.next().map(|s| match s.rsplit_once('@') {
+                    Some((n, v)) => (n.to_string(), v.parse().ok()),
+                    None => (s, None),
+                })
+            }
+            "--palette" => initial.palette = true,
+            "--dark" => initial.theme = Some(theme::Mode::Dark),
+            "--light" => initial.theme = Some(theme::Mode::Light),
             "--bench" => {
                 bench = match args.next().as_deref() {
                     Some("startup") => Bench::Startup,
@@ -72,9 +113,7 @@ fn main() {
                 }
             }
             "-h" | "--help" => {
-                println!(
-                    "kaf-app-gpui [--synthetic] [--topics N] [--records N] [--rate N] [--dark|--light] [--bench startup|scroll|tail]"
-                );
+                println!("{HELP}");
                 return;
             }
             other => {
@@ -107,20 +146,18 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                cx.set_global(app::initial_theme(window, forced));
+                cx.set_global(app::initial_theme(window, initial.theme));
                 cx.new(|cx| {
+                    let palette = initial.palette;
                     let mut app = KafApp::new(
                         backend,
                         synthetic,
                         bench,
                         process_start,
-                        forced.is_some(),
+                        initial,
                         window,
                         cx,
                     );
-                    if open.is_some() {
-                        app.auto_open = open;
-                    }
                     if palette {
                         app.open_palette(window, cx);
                     }

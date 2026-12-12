@@ -86,6 +86,10 @@ impl TextInput {
         &self.content
     }
 
+    pub fn set_placeholder(&mut self, p: &str) {
+        self.placeholder = p.to_string().into();
+    }
+
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.content = text.to_string().into();
         self.selected_range = text.len()..text.len();

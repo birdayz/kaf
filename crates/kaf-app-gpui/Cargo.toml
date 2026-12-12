@@ -20,6 +20,8 @@ serde_json.workspace = true
 jiff.workspace = true
 regex.workspace = true
 fastrand.workspace = true
+futures.workspace = true
+similar.workspace = true
 
 [lints]
 workspace = true

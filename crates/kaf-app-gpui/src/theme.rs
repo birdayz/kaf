@@ -38,6 +38,7 @@ pub struct Theme {
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
+    pub info: Hsla,
     pub shadow: Hsla,
     pub overlay: Hsla,
     /// Data palette for partitions/series (Okabe–Ito based, colorblind-safe).
@@ -71,6 +72,7 @@ impl Theme {
             success: c(0x3dd68c),
             warning: c(0xf5a524),
             danger: c(0xf2555a),
+            info: c(0x4cb3ff),
             shadow: ca(0x00000099),
             overlay: ca(0x0000008c),
             data: [
@@ -112,6 +114,7 @@ impl Theme {
             success: c(0x18a058),
             warning: c(0xc77700),
             danger: c(0xd93036),
+            info: c(0x0b75d8),
             shadow: ca(0x1018282e),
             overlay: ca(0x0f11182e),
             data: [

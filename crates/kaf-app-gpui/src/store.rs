@@ -7,6 +7,33 @@ use std::time::{Duration, Instant};
 /// Sentinel length for a null key/value.
 pub const NULL: u32 = u32::MAX;
 
+/// The schema a value was decoded with ("schema chip", RFC 0003).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chip {
+    /// avro, protobuf, json, msgpack
+    pub format: String,
+    pub id: Option<i64>,
+    pub subject: Option<String>,
+    pub version: Option<i32>,
+}
+
+impl Chip {
+    pub fn short(&self) -> String {
+        match self.id {
+            Some(id) => format!("{} #{id}", self.format),
+            None => self.format.clone(),
+        }
+    }
+
+    pub fn subject_version(&self) -> Option<String> {
+        let s = self.subject.as_ref()?;
+        Some(match self.version {
+            Some(v) => format!("{s} v{v}"),
+            None => s.clone(),
+        })
+    }
+}
+
 /// Metadata of one record; bytes live in the batch's arena.
 #[derive(Clone, Debug)]
 pub struct RecMeta {
@@ -18,6 +45,7 @@ pub struct RecMeta {
     pub val_off: u32,
     pub val_len: u32,
     pub headers: Option<Box<[(String, String)]>>,
+    pub chip: Option<std::sync::Arc<Chip>>,
 }
 
 /// Records as produced by a source: one arena plus metadata. Moved into the
@@ -44,6 +72,20 @@ impl Batch {
         value: Option<&[u8]>,
         headers: Option<Box<[(String, String)]>>,
     ) {
+        self.push_chip(timestamp, partition, offset, key, value, headers, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_chip(
+        &mut self,
+        timestamp: i64,
+        partition: i32,
+        offset: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: Option<Box<[(String, String)]>>,
+        chip: Option<std::sync::Arc<Chip>>,
+    ) {
         let mut put = |b: Option<&[u8]>| match b {
             None => (0, NULL),
             Some(b) => {
@@ -63,6 +105,7 @@ impl Batch {
             val_off,
             val_len,
             headers,
+            chip,
         });
     }
 }
@@ -79,6 +122,7 @@ pub struct Store {
     /// binary search on `first` instead.
     chunks: Vec<Chunk>,
     pub bytes: usize,
+    pub chips: usize,
 }
 
 pub struct RecRef<'a> {
@@ -97,6 +141,7 @@ impl Store {
             return;
         }
         self.bytes += batch.arena.len();
+        self.chips += batch.recs.iter().filter(|r| r.chip.is_some()).count();
         self.chunks.push(Chunk {
             arena: Arc::new(batch.arena),
             first: self.recs.len(),
