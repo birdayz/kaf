@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 
 mod registry;
 
+use crate::flavor::Admin;
 use crate::hints::{self, ApiFailure, ListenerFailure, TcpFailure, TlsFailure};
 use crate::report::{
     BrokerAddr, BrokerApis, Check, Flavor, ListenerCheck, MetadataInfo, Pending, Report, Settings,
@@ -619,13 +620,26 @@ impl Runner<'_> {
     /// brokers; the cluster ID (and, as a tie-breaker, the admin API) can.
     /// Updates the earlier ApiVersions step in place.
     async fn refine_flavor(&mut self, ctx: &Ctx, session: &mut Session, meta: &MetadataInfo) {
-        let apis = &mut session.apis;
-        let mut changed = flavor::refine(apis, meta.cluster_id.as_deref(), false);
-        if !changed && ctx.provider.is_none() && matches!(apis.flavor, Flavor::Kafka) {
-            let admin = redpanda_admin_answers(&session.target.host, self.opts.timeout).await;
-            changed = flavor::refine(apis, meta.cluster_id.as_deref(), admin);
+        let mut changed = flavor::refine(
+            &mut session.apis,
+            meta.cluster_id.as_deref(),
+            &Admin::Absent,
+        );
+        let mut remark = false;
+        if !changed && ctx.provider.is_none() && matches!(session.apis.flavor, Flavor::Kafka) {
+            let admin = redpanda_admin(
+                &session.target.host,
+                self.opts.admin_port,
+                &meta.brokers,
+                self.opts.timeout,
+            )
+            .await;
+            let before = session.apis.evidence.len();
+            changed = flavor::refine(&mut session.apis, meta.cluster_id.as_deref(), &admin);
+            remark = !changed && session.apis.evidence.len() > before;
         }
-        if !changed {
+        let apis = &session.apis;
+        if !changed && !remark {
             return;
         }
         let name = Some(session.target.raw.as_str());
@@ -635,12 +649,16 @@ impl Runner<'_> {
             .rev()
             .find(|s| s.check == Check::ApiVersions && s.target.as_deref() == name)
         {
-            step.summary = api_summary(apis);
-            step.details.push(format!(
-                "identified as {} by {}",
-                apis.flavor.label(),
-                apis.evidence.join(", ")
-            ));
+            if changed {
+                step.summary = api_summary(apis);
+                step.details.push(format!(
+                    "identified as {} by {}",
+                    apis.flavor.label(),
+                    apis.evidence.join(", ")
+                ));
+            } else if let Some(note) = apis.evidence.last() {
+                step.details.push(note.clone());
+            }
             step.data = Some(StepData::ApiVersions(apis.clone()));
         }
     }
@@ -960,25 +978,32 @@ fn api_summary(apis: &BrokerApis) -> String {
     summary
 }
 
-/// Whether `host` serves Redpanda's admin API on its default port 9644.
-async fn redpanda_admin_answers(host: &str, timeout: Duration) -> bool {
+/// Asks the Redpanda admin API on `host:port` which node it is, and whether
+/// that is the broker we diagnose (see [`flavor::tie_admin`]).
+async fn redpanda_admin(host: &str, port: u16, brokers: &[BrokerAddr], timeout: Duration) -> Admin {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let timeout = timeout.min(Duration::from_secs(2));
-    let Ok(Ok(mut tcp)) = tokio::time::timeout(timeout, TcpStream::connect((host, 9644))).await
+    let address = crate::target::join_host_port(host, i32::from(port));
+    let Ok(Ok(mut tcp)) = tokio::time::timeout(timeout, TcpStream::connect((host, port))).await
     else {
-        return false;
+        return Admin::Absent;
     };
     let request =
-        format!("GET /v1/status/ready HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        format!("GET /v1/node_config HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     let exchange = async {
         tcp.write_all(request.as_bytes()).await?;
         let mut buf = Vec::new();
-        tcp.take(8192).read_to_end(&mut buf).await?;
+        tcp.take(256 * 1024).read_to_end(&mut buf).await?;
         Ok::<_, std::io::Error>(buf)
     };
-    match tokio::time::timeout(timeout, exchange).await {
-        Ok(Ok(buf)) => flavor::is_redpanda_admin_response(&String::from_utf8_lossy(&buf)),
-        _ => false,
+    let node = match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(buf)) => flavor::parse_admin_node(&String::from_utf8_lossy(&buf)),
+        _ => None,
+    };
+    match node {
+        None => Admin::Absent,
+        Some(n) if flavor::tie_admin(&n, brokers) => Admin::Tied { address },
+        Some(_) => Admin::Unrelated { address },
     }
 }
 
