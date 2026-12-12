@@ -25,7 +25,17 @@ ps_work=$(ps_path "$work")
 tag=v9.9.9
 release="$work/release"
 mkdir -p "$release/src"
-printf '#!/bin/sh\necho "kaf 9.9.9 (windows-fake)"\n' > "$release/src/kaf.exe"
+# install.ps1 ends with `& kaf.exe --version`, so the fixture must really run. On Windows a
+# shell script cannot, so use the native curl.exe shipped in System32 (--version is offline).
+if command -v cygpath > /dev/null 2>&1; then
+  curl_exe=$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/curl.exe
+  [ -f "$curl_exe" ] || { echo "FAIL: $curl_exe missing, no native fixture" >&2; exit 1; }
+  cp "$curl_exe" "$release/src/kaf.exe"
+  want_version="Installed curl "
+else
+  printf '#!/bin/sh\necho "kaf 9.9.9 (windows-fake)"\n' > "$release/src/kaf.exe"
+  want_version="Installed kaf 9.9.9 (windows-fake) to "
+fi
 chmod +x "$release/src/kaf.exe"
 python3 - "$release" "$tag" << 'EOF'
 import sys, zipfile
@@ -51,6 +61,7 @@ run_ps() { $pwsh -NoProfile -NonInteractive -Command "\$PSStyle.OutputRendering 
 # 1. As a script file with parameters
 out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/a' 2>&1" ) || { echo "$out" | head -c 1500; fail "install with parameters failed"; }
 grep -q "signature: skipped" <<< "$out" || { echo "$out" | head -c 1500; fail "no signature status"; }
+grep -qF "$want_version" <<< "$out" || { echo "$out" | head -c 1500; fail "no version in the Installed line"; }
 [ -f "$work/a/kaf.exe" ] || fail "kaf.exe missing"
 echo "ok   -Version/-InstallDir"
 

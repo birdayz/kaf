@@ -13,7 +13,7 @@ depends=('glibc' 'gcc-libs')
 makedepends=('git' 'cargo')
 provides=('kaf')
 conflicts=('kaf' 'kaf-bin')
-options=('!lto')
+options=('!lto' '!debug')
 source=("kaf::git+$url.git")
 sha256sums=('SKIP')
 

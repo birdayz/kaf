@@ -22,7 +22,8 @@ APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb3
 # Libraries never bundled: they must match the host's kernel, GPU driver or libc.
 EXCLUDE='^(ld-linux.*|libc|libm|libdl|librt|libpthread|libresolv|libutil|libnsl|libcrypt|libanl|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLESv2|libGLdispatch|libOpenGL|libvulkan|libdrm.*|libgbm|libwayland-egl|libfontconfig|libfreetype|libharfbuzz|libasound|libudev|libsystemd|libdbus-1)\.so'
 # Loaded with dlopen (strings in the binary): window system integration.
-EXTRA_LIBS="libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 libwayland-cursor.so.0 libxcb.so.1"
+# (EXTRA_LIBS="" in the environment bundles none: for packaging tests with a trivial binary.)
+EXTRA_LIBS=${EXTRA_LIBS-"libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 libwayland-cursor.so.0 libxcb.so.1"}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -36,7 +37,7 @@ bundled=" "
 add_lib() { # PATH-or-SONAME; copies it and its dependencies
   local file=$1 path dep soname
   if [ ! -e "$file" ]; then
-    path=$(ldconfig -p | awk -v n="$file" '$1 == n { print $NF; exit }')
+    path=$(ldconfig -p | awk -v n="$file" '$1 == n && !found { print $NF; found = 1 }')
     [ -n "$path" ] || { echo "cannot find $file (install its package)" >&2; exit 1; }
     file=$path
   fi
