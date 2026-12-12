@@ -12,7 +12,7 @@ use kaf_client::records::{ConsumedRecord, PartitionOffsets};
 use kaf_client::{Error, Result};
 use tokio::sync::mpsc;
 
-use super::topic::{CachedTopic, to_consumed};
+use super::topic::{CachedTopic, forget_all, to_consumed};
 
 /// Offsets examined per step (and per progress event).
 const SEARCH_CHUNK: i64 = 50_000;
@@ -238,13 +238,28 @@ impl CachedTopic {
                     let topic = self.topic().to_string();
                     let partition = b.partition;
                     let range = cursor..to;
-                    let local = tokio::task::spawn_blocking(move || {
+                    let (local, lost) = tokio::task::spawn_blocking(move || {
                         local_matches(&p, range, &pattern, matcher.as_ref(), &topic, partition)
                     })
                     .await
                     .map_err(|e| Error::Other(e.to_string()))?;
                     hits.extend(local);
-                    from_cache += to - cursor;
+                    // Covered but unreadable (forgotten by `local_matches`):
+                    // search those offsets on the broker, never skip them.
+                    let mut lost_len = 0;
+                    for u in lost {
+                        lost_len += u.end - u.start;
+                        let mut at = u.start;
+                        while at < u.end {
+                            let (recs, reached) = self.fetch(b.partition, at, u.end).await?;
+                            hits.extend(recs.into_iter().filter(|r| spec.pattern.matches(r)));
+                            if reached <= at {
+                                break;
+                            }
+                            at = reached;
+                        }
+                    }
+                    from_cache += to - cursor - lost_len;
                     cursor = to;
                 } else {
                     let next_cov = part
@@ -298,15 +313,29 @@ fn local_matches(
     matcher: Option<&Matcher>,
     topic: &str,
     partition: i32,
-) -> Vec<ConsumedRecord> {
-    let offsets: Vec<i64> = match (pattern, matcher) {
-        (SearchPattern::Key(k), _) => part.find_key(k, range),
-        (_, Some(m)) => part.scan(range, m).collect(),
-        _ => Vec::new(),
+) -> (Vec<ConsumedRecord>, Vec<Range<i64>>) {
+    let (offsets, mut lost): (Vec<i64>, Vec<Range<i64>>) = match (pattern, matcher) {
+        (SearchPattern::Key(k), _) => {
+            let found = part.try_find_key(k, range);
+            (found.offsets, found.unavailable)
+        }
+        (_, Some(m)) => {
+            let mut it = part.scan(range, m);
+            let offsets = it.by_ref().collect();
+            (offsets, it.unavailable().to_vec())
+        }
+        _ => (Vec::new(), Vec::new()),
     };
-    offsets
-        .into_iter()
-        .filter_map(|o| part.get(o))
-        .map(|r| to_consumed(topic, partition, &r.view()))
-        .collect()
+    let mut hits = Vec::new();
+    for o in offsets {
+        match part.get(o) {
+            Some(r) => hits.push(to_consumed(topic, partition, &r.view())),
+            // Matched but not readable: unknown, search it on the broker.
+            None => lost.push(o..o + 1),
+        }
+    }
+    lost.sort_by_key(|r| r.start);
+    // Coverage the cache cannot back is forgotten so the fetch repairs it.
+    let _ = forget_all(part, &lost);
+    (hits, lost)
 }

@@ -287,10 +287,8 @@ impl Profile {
                             ));
                         }
                         if !s.token_url.starts_with("https://") {
-                            return Err(invalid(format!(
-                                "SASL tokenURL {:?} must be an https:// URL",
-                                s.token_url
-                            )));
+                            // The URL is not echoed: it may carry credentials.
+                            return Err(invalid("SASL tokenURL must be an https:// URL".into()));
                         }
                         SaslSpec::OAuthBearerOidc(OidcSpec {
                             token_url: s.token_url.clone(),
@@ -495,6 +493,15 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.to_string().contains("https://"), "{err}");
+        // The offending URL (which may hold userinfo or a query secret) is never
+        // part of the error.
+        let err = spec(&one(
+            "  brokers: [x]\n  SASL: {mechanism: OAUTHBEARER, clientID: c, clientSecret: s, tokenURL: 'http://u:hunter2@idp/t?client_secret=s3cr3t'}\n",
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(!err.contains("hunter2") && !err.contains("s3cr3t"), "{err}");
     }
 
     #[test]

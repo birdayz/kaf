@@ -486,7 +486,7 @@ async fn oauth_token_endpoint_errors_are_actionable() {
         "POST",
         "/token",
         401,
-        r#"{"error":"invalid_client","error_description":"Bad client credentials"}"#,
+        r#"{"error":"invalid_client","error_description":"Rejected secret: nope"}"#,
     )])
     .await;
     let sr = serve(vec![route("GET", "/subjects", 200, "[]")]).await;

@@ -25,7 +25,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::extents::{Extents, NewestEpoch, push_epoch};
 use crate::frame::{FrameView, Layout, NewRecord};
 use crate::scan::{Matcher, scan_window};
-use crate::segment::{Maps, file_name, key_hash, set_private};
+use crate::segment::{FileId, Maps, file_name, key_hash, segment_id, set_private};
 use crate::write::{SegWriter, write_atomic};
 
 const EXTENTS_FILE: &str = "extents.idx";
@@ -62,55 +62,117 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
     })
 }
 
+/// Outcome of [`Seg::refresh`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    Unchanged,
+    Remapped,
+    Failed,
+}
+
 /// A segment known to exist; its maps are opened on first use and reopened
-/// when the file has grown.
+/// when the files have grown.
+///
+/// A `Seg` is bound to one data file (`id`): if another writer replaces the
+/// segment of the same base (`SegWriter::create` unlinks and recreates it),
+/// the `Seg` never maps or serves the new file, and the next snapshot gets a
+/// new `Seg` instead (review F7).
 #[derive(Debug)]
 pub(crate) struct Seg {
     pub base: i64,
     dir: PathBuf,
+    id: Option<FileId>,
     maps: RwLock<Option<Arc<Maps>>>,
     pub last_access: AtomicI64,
 }
 
 impl Seg {
-    fn new(dir: &Path, base: i64) -> Self {
+    fn new(dir: &Path, base: i64, id: Option<FileId>) -> Self {
         Self {
             base,
             dir: dir.to_path_buf(),
+            id,
             maps: RwLock::new(None),
             last_access: AtomicI64::new(0),
         }
     }
 
+    /// The maps of the segment this `Seg` was created for; `None` when the
+    /// files cannot be opened or were replaced by another segment.
     pub(crate) fn maps(&self) -> Option<Arc<Maps>> {
         if let Ok(g) = self.maps.read()
             && let Some(m) = g.as_ref()
         {
             return Some(m.clone());
         }
-        let opened = Arc::new(Maps::open(&self.dir, self.base).ok()?);
+        let opened = Maps::open(&self.dir, self.base).ok()?;
+        if opened.id != self.id {
+            return None;
+        }
         let mut g = self.maps.write().ok()?;
-        Some(g.get_or_insert(opened).clone())
+        Some(g.get_or_insert(Arc::new(opened)).clone())
     }
 
-    /// Reopens the maps if the data file is longer than what is mapped.
-    pub(crate) fn remap_if_grown(&self) -> bool {
-        let path = self.dir.join(file_name(self.base, "seg"));
-        let Ok(meta) = fs::metadata(&path) else {
-            return false;
+    /// The maps, refreshed if a file has grown since they were opened (a
+    /// segment resumed by an append keeps its `Seg` across snapshots).
+    /// `None` when they cannot be (re)opened: the caller must not treat the
+    /// segment as read.
+    pub(crate) fn fresh_maps(&self) -> Option<Arc<Maps>> {
+        match self.refresh() {
+            Refresh::Failed => None,
+            Refresh::Unchanged | Refresh::Remapped => self.maps(),
+        }
+    }
+
+    // Another reader may have refreshed the shared maps while a cursor
+    // was still traversing its old Arc. Compare against that cursor, not
+    // just the last published length.
+    fn resume(&self, held: &mut Arc<Maps>) -> Refresh {
+        let Some(latest) = self.fresh_maps() else {
+            return Refresh::Failed;
         };
-        let mapped = self.maps().map_or(0, |m| m.data.len() as u64);
-        if meta.len() <= mapped {
-            return false;
+        if latest.data.len() > held.data.len() {
+            *held = latest;
+            Refresh::Remapped
+        } else {
+            Refresh::Unchanged
+        }
+    }
+
+    /// Reopens the maps if the data or an index file is longer than what is
+    /// mapped (files only grow). Never switches to a replaced segment.
+    /// `Failed` means files grew (or the segment was replaced) and the new
+    /// state cannot be read, so the current map must not be taken for the
+    /// whole segment.
+    pub(crate) fn refresh(&self) -> Refresh {
+        let Some(cur) = self.maps() else {
+            return Refresh::Failed;
+        };
+        let grown = [
+            ("seg", cur.data.len()),
+            ("oix", cur.oix.len()),
+            ("tix", cur.tix.len()),
+            ("kix", cur.kix.len()),
+        ]
+        .into_iter()
+        .any(|(ext, mapped)| {
+            fs::metadata(self.dir.join(file_name(self.base, ext)))
+                .is_ok_and(|m| m.len() > mapped as u64)
+        });
+        if !grown {
+            return Refresh::Unchanged;
         }
         let Ok(new) = Maps::open(&self.dir, self.base) else {
-            return false;
+            return Refresh::Failed;
         };
+        if new.id != self.id {
+            return Refresh::Failed;
+        }
         if let Ok(mut g) = self.maps.write() {
             *g = Some(Arc::new(new));
-            return true;
+            return Refresh::Remapped;
         }
-        false
+        Refresh::Failed
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -242,6 +304,16 @@ pub struct AppendStats {
     pub bytes: u64,
 }
 
+/// Result of [`PartitionCache::try_find_key`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyMatches {
+    /// Offsets of records with the key, ascending.
+    pub offsets: Vec<i64>,
+    /// Missing or unreadable offsets (ascending, merged): the
+    /// matches among them are unknown.
+    pub unavailable: Vec<Range<i64>>,
+}
+
 /// How much of a requested range a read found, see
 /// [`PartitionCache::missing`].
 pub type Missing = Vec<Range<i64>>;
@@ -296,15 +368,30 @@ impl PartitionCache {
         fresh
     }
 
-    fn load(&self, stamp: Option<Stamp>, prev: Option<&Snap>) -> Snap {
-        let extents = read_extents(&self.core.dir).unwrap_or_default();
-        let bases = list_segments(&self.core.dir);
+    fn load(&self, mut stamp: Option<Stamp>, prev: Option<&Snap>) -> Snap {
+        // Extents first, then the segment list: a writer publishes extents
+        // after its files exist, so listed segments are a superset. An evictor
+        // publishes first and unlinks after, so if the extents changed while we
+        // listed, a segment they still cover may be gone: read again.
+        let mut tries = 0;
+        let (extents, bases) = loop {
+            let extents = read_extents(&self.core.dir).unwrap_or_default();
+            let bases = list_segments(&self.core.dir);
+            let after = stamp_of(&self.extents_path());
+            tries += 1;
+            if after == stamp || tries == 4 {
+                break (extents, bases);
+            }
+            stamp = after;
+        };
         let segs = bases
             .into_iter()
             .map(|b| {
-                prev.and_then(|p| p.segs.iter().find(|s| s.base == b).cloned())
+                let id = segment_id(&self.core.dir, b);
+                // Reuse only the same file: a replaced segment must be remapped.
+                prev.and_then(|p| p.segs.iter().find(|s| s.base == b && s.id == id).cloned())
                     .unwrap_or_else(|| {
-                        let s = Arc::new(Seg::new(&self.core.dir, b));
+                        let s = Arc::new(Seg::new(&self.core.dir, b, id));
                         self.core.shared.register(&s);
                         s
                     })
@@ -344,8 +431,8 @@ impl PartitionCache {
         snap.extents.containing(offset)?;
         let (i, seg) = snap.seg_for(offset)?;
         let limit = snap.segs.get(i + 1).map_or(i64::MAX, |n| n.base);
+        let mut maps = seg.maps()?;
         for attempt in 0..2 {
-            let maps = seg.maps()?;
             if let Some((pos, f)) = maps
                 .first_at_or_after(offset, limit.min(offset.saturating_add(1)))
                 .filter(|(_, f)| f.offset() == offset)
@@ -356,7 +443,7 @@ impl PartitionCache {
                 seg.touch();
                 return Some(RecordRef::new(maps.clone(), pos, &f));
             }
-            if attempt == 0 && seg.remap_if_grown() {
+            if attempt == 0 && seg.resume(&mut maps) == Refresh::Remapped {
                 continue;
             }
             break;
@@ -372,7 +459,11 @@ impl PartitionCache {
         for piece in snap.extents.covered(&r) {
             plans.extend(snap.plan(&piece));
         }
-        RangeIter { plans, cur: None }
+        RangeIter {
+            plans,
+            cur: None,
+            unavailable: snap.extents.missing(&r),
+        }
     }
 
     /// Offsets of records in `r` matching `m`, ascending, produced lazily one
@@ -389,39 +480,59 @@ impl PartitionCache {
             matcher: m.clone(),
             hits: VecDeque::new(),
             scanned_bytes: 0,
+            unavailable: snap.extents.missing(&r),
         }
     }
 
     /// Offsets in `r` of records whose key equals `key` (via the key index),
-    /// ascending.
+    /// ascending. Offsets that could not be read are left out; use
+    /// [`try_find_key`](Self::try_find_key) to learn about them.
     pub fn find_key(&self, key: &[u8], r: Range<i64>) -> Vec<i64> {
+        self.try_find_key(key, r).offsets
+    }
+
+    /// Like [`find_key`](Self::find_key), but also reports the missing or unreadable
+    /// offsets (eviction, unreadable segment, torn or
+    /// corrupt frame): the matches among them are unknown, so callers fetch
+    /// them from the broker instead of treating them as non-matches.
+    pub fn try_find_key(&self, key: &[u8], r: Range<i64>) -> KeyMatches {
         let snap = self.snapshot();
         let hash = key_hash(key);
-        let mut out = Vec::new();
+        let mut out = KeyMatches {
+            unavailable: snap.extents.missing(&r),
+            ..Default::default()
+        };
         for piece in snap.extents.covered(&r) {
             for plan in snap.plan(&piece) {
-                let Some(maps) = plan.seg.maps() else {
+                // The segment may have grown since its maps were cached (review F1).
+                let Some(maps) = plan.seg.fresh_maps() else {
+                    note_unavailable(&mut out.unavailable, plan.lo..plan.hi);
                     continue;
                 };
                 let is_key = |f: &FrameView<'_>| f.key() == Some(key);
                 match maps.key_candidates(hash) {
                     Some(cands) => {
                         for off in cands.into_iter().filter(|o| (plan.lo..plan.hi).contains(o)) {
-                            if let Some((_, f)) = maps.find(off)
-                                && is_key(&f)
-                                && f.verify()
-                            {
-                                out.push(off);
+                            match maps.find(off) {
+                                Some((_, f)) if !is_key(&f) => {}
+                                Some((_, f)) if f.verify() => out.offsets.push(off),
+                                // The index vouches for a record that is
+                                // missing or fails its checksum.
+                                _ => note_unavailable(&mut out.unavailable, off..off + 1),
                             }
                         }
                     }
                     None => {
                         let start = maps.seek_pos(plan.lo);
-                        out.extend(
-                            maps.frames(start, plan.hi)
-                                .filter(|(_, f)| f.offset() >= plan.lo && is_key(f))
-                                .map(|(_, f)| f.offset()),
-                        );
+                        let mut frames = maps.frames(start, plan.hi);
+                        for (_, f) in frames.by_ref() {
+                            if f.offset() >= plan.lo && is_key(&f) {
+                                out.offsets.push(f.offset());
+                            }
+                        }
+                        if let Some(u) = unread_tail(&maps, frames.pos(), plan.lo, plan.hi, false) {
+                            note_unavailable(&mut out.unavailable, u);
+                        }
                     }
                 }
                 plan.seg.touch();
@@ -433,22 +544,47 @@ impl PartitionCache {
     /// The first cached offset in `r` whose record has timestamp `>= ts`,
     /// using the timestamp indexes. Only meaningful when `r` is covered
     /// (otherwise an earlier, uncached record might qualify).
+    ///
+    /// `None` also when a segment could not be read; use
+    /// [`try_seek_time`](Self::try_seek_time) to tell the two apart.
     pub fn seek_time(&self, ts: i64, r: Range<i64>) -> Option<i64> {
+        self.try_seek_time(ts, r).ok().flatten()
+    }
+
+    /// Like [`seek_time`](Self::seek_time), but `Err(range)` when the
+    /// segment holding `range` (covered by the extents) cannot be read, so
+    /// the answer is unknown from there on: an earlier or later record may
+    /// qualify. Callers fall back to the broker; the cache never claims
+    /// coverage it cannot serve (review F8).
+    pub fn try_seek_time(
+        &self,
+        ts: i64,
+        r: Range<i64>,
+    ) -> std::result::Result<Option<i64>, Range<i64>> {
         let snap = self.snapshot();
+        if let Some(gap) = snap.extents.missing(&r).into_iter().next() {
+            return Err(gap);
+        }
         for piece in snap.extents.covered(&r) {
             for plan in snap.plan(&piece) {
-                let maps = plan.seg.maps()?;
+                let Some(maps) = plan.seg.fresh_maps() else {
+                    return Err(plan.lo..plan.hi);
+                };
                 let start = maps.time_hint_pos(ts).max(maps.seek_pos(plan.lo));
-                if let Some((_, f)) = maps
-                    .frames(start, plan.hi)
-                    .find(|(_, f)| f.offset() >= plan.lo && f.timestamp() >= ts)
+                let mut frames = maps.frames(start, plan.hi);
+                if let Some((_, f)) =
+                    frames.find(|(_, f)| f.offset() >= plan.lo && f.timestamp() >= ts)
                 {
                     plan.seg.touch();
-                    return Some(f.offset());
+                    return Ok(Some(f.offset()));
+                }
+                // Not found: only an answer if the walk really reached the end.
+                if unread_tail(&maps, frames.pos(), plan.lo, plan.hi, false).is_some() {
+                    return Err(plan.lo..plan.hi);
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Bytes this partition occupies on disk.
@@ -495,9 +631,12 @@ impl PartitionCache {
         }
         let lock = self.lock()?;
         let mut extents = read_extents(&self.core.dir).unwrap_or_default();
-        let todo = extents.missing(&range);
         let mut stats = AppendStats::default();
-        for sub in todo {
+        // Re-evaluated every pass: replacing a segment can uncover offsets
+        // after `sub` that it used to serve (see `reshaped` below), which
+        // this call then rewrites from `records`. Each pass covers its first
+        // missing piece and only uncovers offsets after it, so this ends.
+        while let Some(sub) = extents.missing(&range).into_iter().next() {
             let lo = records.partition_point(|r| r.offset < sub.start);
             let hi = records.partition_point(|r| r.offset < sub.end);
             let recs = &records[lo..hi];
@@ -505,12 +644,35 @@ impl PartitionCache {
             for r in recs {
                 push_epoch(&mut epochs, r.leader_epoch, r.offset);
             }
-            if !recs.is_empty() {
-                let s = self.write_run(&extents, sub.start, sub.end, recs)?;
+            // A new segment in a hole can shadow records after the hole,
+            // up to the next segment. Revoke that coverage *before* touching
+            // files: an error or crash after create() must not leave the old
+            // index claiming records that no longer resolve to their file.
+            let mut shadowed = sub.end..sub.end;
+            if let Some(after) = extents.iter().find(|e| e.start >= sub.end) {
+                let next = list_segments(&self.core.dir)
+                    .into_iter()
+                    .find(|&b| b >= sub.end)
+                    .unwrap_or(i64::MAX);
+                if after.start < next {
+                    shadowed.end = next;
+                    let mut safe = extents.clone();
+                    safe.cut(&shadowed);
+                    self.publish(&safe)?;
+                }
+            }
+            let reshaped = if recs.is_empty() {
+                self.supersede_stale(sub.start, sub.end)?
+            } else {
+                let (s, reshaped) = self.write_run(&extents, sub.start, sub.end, recs)?;
                 stats.records += s.records;
                 stats.bytes += s.bytes;
-            }
+                reshaped
+            };
             extents.insert(sub.start, sub.end, epochs);
+            if reshaped {
+                extents.cut(&shadowed);
+            }
         }
         if stats.records > 0 || !extents.is_empty() {
             self.publish(&extents)?;
@@ -521,24 +683,60 @@ impl PartitionCache {
         Ok(stats)
     }
 
+    /// A fetched range without records (compacted away, transaction markers,
+    /// the position a fetch advanced past) is about to be marked covered.
+    /// Lookups pick the segment with the greatest base `<= offset`, so an
+    /// older segment that still holds records in `a..end` (stale data after
+    /// `forget`, a truncated log or an eviction) would serve them as live.
+    /// Hide them behind an empty segment based at `a` and remove leftovers
+    /// inside the range. Returns whether segments changed.
+    fn supersede_stale(&self, a: i64, end: i64) -> Result<bool> {
+        let dir = &self.core.dir;
+        let bases = list_segments(dir);
+        let mut changed = false;
+        for &b in bases.iter().filter(|&&b| b > a && b < end) {
+            remove_segment_files(dir, b);
+            changed = true;
+        }
+        let stale =
+            bases
+                .iter()
+                .rev()
+                .find(|&&b| b <= a)
+                .is_some_and(|&b| match Maps::open(dir, b) {
+                    Ok(m) => m.first_at_or_after(a, end).is_some(),
+                    // Cannot tell: do not let it answer for the range.
+                    Err(_) => true,
+                });
+        if stale {
+            SegWriter::create(dir, a)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     /// Writes one contiguous run of records beginning at coverage offset `a`.
+    /// The flag is whether segments other than the resumed one were created
+    /// or removed.
     fn write_run(
         &self,
         extents: &Extents,
         a: i64,
         end: i64,
         recs: &[NewRecord<'_>],
-    ) -> Result<AppendStats> {
+    ) -> Result<(AppendStats, bool)> {
         let dir = &self.core.dir;
         let first = recs[0].offset;
         let limit = self.core.shared.segment_limit();
         let mut writer = self.pick_writer(extents, a, first, limit)?;
+        let mut reshaped = writer.base >= a;
         // Unreferenced leftovers (a crashed append, stale data of a truncated
         // log) inside the range being written would shadow the new segment
         // for lookups: remove them.
         for base in list_segments(dir) {
             if base > a && base < end && base != writer.base {
                 remove_segment_files(dir, base);
+                reshaped = true;
             }
         }
         let mut stats = AppendStats::default();
@@ -548,6 +746,7 @@ impl PartitionCache {
                 stats.bytes += std::mem::take(&mut writer.written);
                 writer.seal()?;
                 writer = SegWriter::create(dir, r.offset)?;
+                reshaped = true;
                 for base in list_segments(dir) {
                     if base > r.offset && base < end {
                         remove_segment_files(dir, base);
@@ -559,7 +758,7 @@ impl PartitionCache {
         }
         writer.flush()?;
         stats.bytes += writer.written;
-        Ok(stats)
+        Ok((stats, reshaped))
     }
 
     /// The segment to append the run starting at `a` (first record `first`)
@@ -627,10 +826,72 @@ impl PartitionCache {
     }
 }
 
+/// Records `r` as unreadable in `list` (ascending, merged).
+fn note_unavailable(list: &mut Vec<Range<i64>>, r: Range<i64>) {
+    if r.start >= r.end {
+        return;
+    }
+    // Gaps from the planning snapshot are already present. Insert later
+    // I/O failures in order, coalescing overlaps and adjacent ranges.
+    let at = list.partition_point(|prev| prev.end < r.start);
+    let mut merged = r;
+    while at < list.len() && list[at].start <= merged.end {
+        let old = list.remove(at);
+        merged.start = merged.start.min(old.start);
+        merged.end = merged.end.max(old.end);
+    }
+    list.insert(at, merged);
+}
+
+/// The part of the plan range `lo..hi` that a frame at file position `pos`
+/// that does not parse leaves unread, or `None` when `pos` is simply the end
+/// of the data (or a frame beyond `hi`, e.g. unreferenced bytes of a crashed
+/// append).
+///
+/// With `failed` the map is known to be out of date (files grew but could not
+/// be remapped): the end of the map is then not the end of the data either.
+fn unread_tail(maps: &Maps, pos: usize, lo: i64, hi: i64, failed: bool) -> Option<Range<i64>> {
+    let data = maps.data.as_slice();
+    if !failed && pos >= data.len() {
+        return None;
+    }
+    let from = maps.next_offset_before(pos.min(data.len()), lo);
+    if failed {
+        return (from < hi).then_some(from..hi);
+    }
+    // A torn header may not even contain the offset. In that case the
+    // last complete frame is our only safe lower bound.
+    let peek = data
+        .get(pos + 4..pos + 12)
+        .and_then(|b| b.try_into().ok())
+        .map(i64::from_le_bytes)
+        .unwrap_or(from);
+    if peek >= hi {
+        return None;
+    }
+    let from = if peek >= from { peek } else { from };
+    (from < hi).then_some(from..hi)
+}
+
 /// Iterator returned by [`PartitionCache::range`].
+///
+/// A covered segment that cannot be read (unlinked by eviction or another
+/// writer after the snapshot, or a torn tail) is skipped, not treated as the
+/// end of the range; the offsets it should have served are reported by
+/// [`unavailable`](Self::unavailable) so callers fetch them from the broker.
 pub struct RangeIter {
     plans: VecDeque<SegPlan>,
     cur: Option<Cursor>,
+    unavailable: Vec<Range<i64>>,
+}
+
+impl RangeIter {
+    /// Missing and unreadable offsets as ascending ranges. Includes gaps
+    /// that opened between a caller's coverage check and this read (e.g.
+    /// eviction). Complete once the iterator is exhausted.
+    pub fn unavailable(&self) -> &[Range<i64>] {
+        &self.unavailable
+    }
 }
 
 struct Cursor {
@@ -648,7 +909,10 @@ impl Iterator for RangeIter {
         loop {
             let Some(c) = self.cur.as_mut() else {
                 let plan = self.plans.pop_front()?;
-                let maps = plan.seg.maps()?;
+                let Some(maps) = plan.seg.maps() else {
+                    note_unavailable(&mut self.unavailable, plan.lo..plan.hi);
+                    continue;
+                };
                 let pos = maps.seek_pos(plan.lo);
                 self.cur = Some(Cursor {
                     seg: plan.seg,
@@ -670,11 +934,12 @@ impl Iterator for RangeIter {
                 }
                 Some(_) => self.cur = None,
                 None => {
-                    if c.seg.remap_if_grown()
-                        && let Some(m) = c.seg.maps()
-                    {
-                        c.maps = m;
-                    } else {
+                    let state = c.seg.resume(&mut c.maps);
+                    if state != Refresh::Remapped {
+                        let failed = state != Refresh::Unchanged;
+                        if let Some(r) = unread_tail(&c.maps, c.pos, c.lo, c.hi, failed) {
+                            note_unavailable(&mut self.unavailable, r);
+                        }
                         self.cur = None;
                     }
                 }
@@ -690,6 +955,7 @@ pub struct Matches {
     matcher: Matcher,
     hits: VecDeque<i64>,
     scanned_bytes: u64,
+    unavailable: Vec<Range<i64>>,
 }
 
 struct ScanCursor {
@@ -703,6 +969,12 @@ impl Matches {
     pub fn scanned_bytes(&self) -> u64 {
         self.scanned_bytes
     }
+
+    /// Offsets missing or unreadable so far; see
+    /// [`RangeIter::unavailable`].
+    pub fn unavailable(&self) -> &[Range<i64>] {
+        &self.unavailable
+    }
 }
 
 impl Iterator for Matches {
@@ -715,25 +987,38 @@ impl Iterator for Matches {
             }
             let Some(c) = self.cur.as_mut() else {
                 let plan = self.plans.pop_front()?;
-                let maps = plan.seg.maps()?;
+                let Some(maps) = plan.seg.maps() else {
+                    note_unavailable(&mut self.unavailable, plan.lo..plan.hi);
+                    continue;
+                };
                 let pos = maps.seek_pos(plan.lo);
                 self.cur = Some(ScanCursor { plan, maps, pos });
                 continue;
             };
-            let total = c.maps.data.len();
-            if c.pos >= total {
-                if c.plan.seg.remap_if_grown()
-                    && let Some(m) = c.plan.seg.maps()
-                {
-                    c.maps = m;
+            // Window end: the first index entry at least SCAN_WINDOW ahead,
+            // which is always a frame boundary. Without one the window runs
+            // to the end of the map, which may be inside a frame a writer was
+            // still appending when the map was made: stop at the last
+            // complete frame instead (review F9).
+            let mut end = window_end(&c.maps, c.pos, SCAN_WINDOW);
+            if end >= c.maps.data.len() {
+                end = complete_end(&c.maps, c.pos);
+            }
+            if end <= c.pos {
+                // Nothing complete left: the segment grew (retry from this
+                // frame boundary), is done, or ends in a frame that never
+                // completes (its records are reported unavailable).
+                let state = c.plan.seg.resume(&mut c.maps);
+                if state == Refresh::Remapped {
                     continue;
+                }
+                let failed = state != Refresh::Unchanged;
+                if let Some(r) = unread_tail(&c.maps, c.pos, c.plan.lo, c.plan.hi, failed) {
+                    note_unavailable(&mut self.unavailable, r);
                 }
                 self.cur = None;
                 continue;
             }
-            // Window end: the first index entry at least SCAN_WINDOW ahead,
-            // which is always a frame boundary.
-            let end = window_end(&c.maps, c.pos, SCAN_WINDOW);
             let mut found = Vec::new();
             let stopped = scan_window(
                 c.maps.data.as_slice(),
@@ -754,6 +1039,23 @@ impl Iterator for Matches {
             }
         }
     }
+}
+
+/// The end of the last complete frame of the map, scanning from the frame
+/// boundary `from`.
+fn complete_end(maps: &Maps, from: usize) -> usize {
+    let data = maps.data.as_slice();
+    // The last index entry is a frame boundary too and skips most of the walk.
+    let last = maps.seek_pos(i64::MAX);
+    let mut pos = if last > from && last <= data.len() {
+        last
+    } else {
+        from
+    };
+    while let Some(f) = FrameView::parse(data, pos) {
+        pos += f.frame_len();
+    }
+    pos
 }
 
 fn window_end(maps: &Maps, from: usize, window: usize) -> usize {
@@ -791,7 +1093,9 @@ pub(crate) fn read_extents(dir: &Path) -> Result<Extents> {
     }
 }
 
-/// Segment base offsets in `dir`, ascending.
+/// Segment base offsets in `dir`, ascending. A surviving index marks a
+/// boundary even if the data file was lost: readers must not fall through
+/// to a preceding segment, and writers must replace orphaned indexes too.
 pub(crate) fn list_segments(dir: &Path) -> Vec<i64> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
@@ -800,10 +1104,16 @@ pub(crate) fn list_segments(dir: &Path) -> Vec<i64> {
         .filter_map(|e| {
             let name = e.ok()?.file_name();
             let name = name.to_str()?;
-            name.strip_suffix(".seg")?.parse().ok()
+            let (base, ext) = name.rsplit_once('.')?;
+            if matches!(ext, "seg" | "oix" | "tix" | "kix") {
+                base.parse().ok()
+            } else {
+                None
+            }
         })
         .collect();
     bases.sort_unstable();
+    bases.dedup();
     bases
 }
 
@@ -857,15 +1167,11 @@ pub(crate) fn evict_segment(dir: &Path, base: i64) -> Result<Option<u64>> {
         .copied()
         .find(|&b| b > base)
         .unwrap_or(i64::MAX);
-    // Coverage of the segment is up to its last record (offsets after it that
-    // belong to no segment stay covered as known-empty).
-    let last = Maps::open(dir, base).ok().and_then(|m| {
-        let start = m.seek_pos(i64::MAX);
-        m.frames(start, next).last().map(|(_, f)| f.offset())
-    });
-    if let Some(last) = last {
-        extents.cut(&(base..last + 1));
-    }
+    // Offsets of the segment up to the next one resolve to the previous
+    // segment once its files are gone, which may still hold stale records
+    // there: the whole span is forgotten, including the known-empty tail
+    // after its last record (cheap to fetch again; review F2).
+    extents.cut(&(base..next));
     let json = serde_json::to_vec(&extents)
         .map_err(|e| Error::Corrupt(format!("cannot encode extents: {e}")))?;
     write_atomic(&dir.join(EXTENTS_FILE), &json)?;

@@ -15,11 +15,11 @@
 //! Index entries are advisory: readers verify against the frames, so a stale
 //! or torn index costs time, never correctness.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use crate::error::{IoContext, Result};
+use crate::error::{Error, IoContext, Result};
 use crate::frame::FrameView;
 use crate::mmap::Map;
 
@@ -47,10 +47,52 @@ pub(crate) fn key_hash(key: &[u8]) -> u32 {
     ((h >> 32) ^ h) as u32
 }
 
+/// Identity of a file (not of its path): changes when the file is unlinked and
+/// recreated under the same name, which `SegWriter::create` does when it
+/// replaces a segment of the same base (audit/review F7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileId {
+    pub(crate) fn of(m: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                created: m.created().ok(),
+            }
+        }
+    }
+}
+
+/// The identity of the data file of segment `base`, if it exists.
+pub(crate) fn segment_id(dir: &Path, base: i64) -> Option<FileId> {
+    std::fs::metadata(dir.join(file_name(base, "seg")))
+        .ok()
+        .map(|m| FileId::of(&m))
+}
+
 /// The mapped files of one segment.
 #[derive(Debug)]
 pub(crate) struct Maps {
     pub base: i64,
+    /// Identity of the mapped data file (taken from the open handle, so it
+    /// always describes the very file that is mapped).
+    pub id: Option<FileId>,
     pub data: Map,
     pub oix: Map,
     pub tix: Map,
@@ -66,15 +108,42 @@ fn open_map(dir: &Path, base: i64, ext: &str, required: bool) -> Result<Map> {
     }
 }
 
+fn open_data(dir: &Path, base: i64) -> Result<(Map, Option<FileId>)> {
+    let path = dir.join(file_name(base, "seg"));
+    let f = File::open(&path).at(&path)?;
+    let id = f.metadata().ok().map(|m| FileId::of(&m));
+    Ok((Map::open(&f).at(&path)?, id))
+}
+
 impl Maps {
+    /// Opens the files of segment `base`. The indexes are opened **before**
+    /// the data: writers append data first, so the data map always covers
+    /// everything the index maps point at. An index entry that points past
+    /// the data (a truncated or emptied data file) is an error, never a
+    /// silently shorter segment.
     pub(crate) fn open(dir: &Path, base: i64) -> Result<Self> {
-        Ok(Self {
+        let oix = open_map(dir, base, "oix", false)?;
+        let tix = open_map(dir, base, "tix", false)?;
+        let kix = open_map(dir, base, "kix", false)?;
+        let (data, id) = open_data(dir, base)?;
+        let m = Self {
             base,
-            data: open_map(dir, base, "seg", true)?,
-            oix: open_map(dir, base, "oix", false)?,
-            tix: open_map(dir, base, "tix", false)?,
-            kix: open_map(dir, base, "kix", false)?,
-        })
+            id,
+            data,
+            oix,
+            tix,
+            kix,
+        };
+        if let Some(n) = m.oix_len().checked_sub(1)
+            && m.oix_entry(n).1 >= m.data.len()
+        {
+            return Err(Error::Corrupt(format!(
+                "{}: the index points past the end of the data ({} bytes)",
+                dir.join(file_name(base, "seg")).display(),
+                m.data.len()
+            )));
+        }
+        Ok(m)
     }
 
     fn oix_len(&self) -> usize {
@@ -100,6 +169,36 @@ impl Maps {
             }
         }
         if lo == 0 { 0 } else { self.oix_entry(lo - 1).1 }
+    }
+
+    /// A lower bound for the offset of the first record at or after file
+    /// position `pos` (a frame boundary or the start of a torn frame): one past
+    /// the last frame that ends at or before `pos`, at least `floor`.
+    pub(crate) fn next_offset_before(&self, pos: usize, floor: i64) -> i64 {
+        let (mut lo, mut hi) = (0, self.oix_len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.oix_entry(mid).1 <= pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let (mut at, mut next) = if lo == 0 {
+            (0, floor)
+        } else {
+            let (off, p) = self.oix_entry(lo - 1);
+            (p, off)
+        };
+        let data = self.data.as_slice();
+        while at < pos {
+            let Some(f) = FrameView::parse(data, at) else {
+                break;
+            };
+            next = f.offset() + 1;
+            at += f.frame_len();
+        }
+        next.max(floor)
     }
 
     /// Frames starting at file position `pos`, stopping at the first frame
@@ -215,6 +314,14 @@ pub(crate) struct Frames<'a> {
     data: &'a [u8],
     pos: usize,
     limit: i64,
+}
+
+impl Frames<'_> {
+    /// Where iteration stopped: the end of the data, a frame at or past the
+    /// limit, or a frame that does not parse.
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
 }
 
 impl<'a> Iterator for Frames<'a> {

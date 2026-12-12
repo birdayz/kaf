@@ -21,6 +21,8 @@ pub use extents::{Extent, Extents, NewestEpoch};
 pub use frame::{
     FLAG_CONTROL, FLAG_TRANSACTIONAL, FrameView, HeaderRef, NewHeader, NewRecord, TimestampKind,
 };
-pub use partition::{AppendStats, Matches, Missing, PartitionCache, RangeIter, RecordRef};
+pub use partition::{
+    AppendStats, KeyMatches, Matches, Missing, PartitionCache, RangeIter, RecordRef,
+};
 pub use scan::{Field, Matcher};
 pub use segment::{INDEX_INTERVAL, SEGMENT_BYTES};

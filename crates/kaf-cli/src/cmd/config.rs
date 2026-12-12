@@ -224,9 +224,9 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
     }
 }
 
-/// Inline secrets are hidden; references (env:, cmd:, keyring:, ...) are shown as-is.
+/// Commands may contain inline credentials. Only show named references.
 fn redact(v: &mut String) {
-    if !v.is_empty() && !secret::is_reference(v) {
+    if !v.is_empty() && (v.starts_with("cmd:") || !secret::is_reference(v)) {
         *v = "REDACTED".into();
     }
 }
@@ -567,6 +567,7 @@ mod tests {
     fn redaction_keeps_references() {
         for (v, want) in [
             ("pw", "REDACTED"),
+            ("cmd:echo pw", "REDACTED"),
             ("env:PW", "env:PW"),
             ("keyring:kaf/a/sasl", "keyring:kaf/a/sasl"),
             ("", ""),

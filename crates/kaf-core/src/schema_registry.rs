@@ -25,6 +25,14 @@ impl Profile {
         &self,
         route: Option<&Route>,
     ) -> Result<Option<RegistryConfig>, ProfileError> {
+        self.registry_settings(route, secret::resolve_in)
+    }
+
+    fn registry_settings(
+        &self,
+        route: Option<&Route>,
+        resolve: impl Fn(&str, Option<&str>) -> Result<String, secret::SecretError>,
+    ) -> Result<Option<RegistryConfig>, ProfileError> {
         let c = &self.cluster;
         if c.schema_registry_url.trim().is_empty() {
             return Ok(None);
@@ -34,12 +42,12 @@ impl Profile {
             message,
         };
         // k8s-secret: references are read in the tunnel's kube context, like the
-        // Kafka secrets and the CA, never the current one (audit F4).
+        // Kafka secrets and the CA, never the current one (review F4).
         let kube_context = self
             .via()?
             .and_then(|v| v.kube_context().map(str::to_string));
         let secret = |v: &str| {
-            secret::resolve_in(v, kube_context.as_deref()).map_err(|source| ProfileError::Secret {
+            resolve(v, kube_context.as_deref()).map_err(|source| ProfileError::Secret {
                 cluster: self.display_name().to_string(),
                 source,
             })
@@ -106,9 +114,9 @@ impl Profile {
                 };
                 let token_url = need(&block.token_url, "token-url")?;
                 if !token_url.starts_with("http://") && !token_url.starts_with("https://") {
-                    return Err(invalid(format!(
-                        "schema-registry.token-url {token_url:?} must start with http:// or https://"
-                    )));
+                    return Err(invalid(
+                        "schema-registry.token-url must start with http:// or https://".into(),
+                    ));
                 }
                 RegistryAuth::OAuth(OAuthConfig {
                     token_url,
@@ -201,8 +209,7 @@ mod tests {
         Profile::select(&Config::parse(yaml).unwrap(), o).unwrap()
     }
 
-    /// Audit F4: every registry secret is read in the via's kube context. The
-    /// error of a missing context names it, which shows where the read went.
+    /// Check all auth paths without accessing a developer's real kubeconfig.
     #[test]
     fn k8s_secrets_are_read_in_the_via_context() {
         let secret = "k8s-secret:ns/sr#password";
@@ -215,15 +222,20 @@ mod tests {
         ] {
             let p = profile(
                 &format!(
-                    "current-cluster: a\nclusters: [{{name: a, brokers: [x], via: 'k8s://zz-no-such-ctx/ns', schema-registry-url: 'https://sr', {auth}}}]"
+                    "current-cluster: a\nclusters: [{{name: a, brokers: [x], via: 'k8s://chosen/ns', schema-registry-url: 'https://sr', {auth}}}]"
                 ),
                 &Overrides::default(),
             );
-            let err = p.schema_registry_config().unwrap_err().to_string();
-            assert!(
-                err.contains("kube context \"zz-no-such-ctx\""),
-                "{auth}: {err}"
-            );
+            let calls = std::cell::Cell::new(0);
+            p.registry_settings(None, |reference, context| {
+                assert_eq!(reference, secret);
+                assert_eq!(context, Some("chosen"));
+                calls.set(calls.get() + 1);
+                Ok("resolved".into())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(calls.get(), 1, "{auth}");
         }
     }
 
@@ -304,6 +316,19 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!format!("{:?}", RegistryAuth::None).contains("s3"));
+    }
+
+    #[test]
+    fn invalid_token_url_is_not_echoed() {
+        let p = profile(
+            "current-cluster: a\nclusters: [{name: a, brokers: [x], schema-registry-url: 'https://sr', schema-registry: {auth: oauth, token-url: 'https//idp?key=hidden'}}]",
+            &Overrides::default(),
+        );
+        let err = p.schema_registry_config().unwrap_err().to_string();
+        assert!(
+            err.contains("token-url") && !err.contains("hidden"),
+            "{err}"
+        );
     }
 
     #[test]

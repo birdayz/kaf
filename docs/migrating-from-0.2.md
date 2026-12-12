@@ -104,6 +104,7 @@ installable if you need it.
 | TLS settings including client certificates apply to `SASL_SSL` too (S3). | mTLS plus SASL was impossible. |
 | **MSK IAM and OAuth tokens are refreshed** per connection (S4); MSK IAM uses the native `AWS_MSK_IAM` mechanism with the AWS credential chain (profiles, SSO). | Tokens were generated once and expired after ~15 minutes. |
 | **The config is written with mode `0600`** (directory `0700`); existing files keep the mode you gave them (S5). Secrets can be `env:NAME`, `cmd:...` or `keyring:` references; `config add` stores secrets in the OS keychain when there is one. `config view` redacts secrets. | Passwords were world-readable. |
+| `config remove-cluster` asks before removing the cluster and its keychain secrets. Use `-y` (or `--noconfirm`) in scripts. | The keychain may hold the only copy of a password. |
 | `--config FILE` is used for reads **and** writes, and a missing file you named is an error (S6). | Writes always went to `~/.kaf/config`. |
 | `config import ccloud` is an idempotent upsert of the cluster `ccloud` (S7). | It added a duplicate on every import. |
 | `config add-cluster` checks connectivity after adding (`--no-check` skips); it gains the auth flags (`--sasl-mechanism`, `--username`, `--password`, `--ca-file`, ...). `config get-clusters` has no `ls` alias; `config ls` is `select-cluster`, as in 0.2. Existing names are an error unless `--force`. | |

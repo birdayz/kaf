@@ -23,8 +23,8 @@ const REFERENCE_PREFIXES: [&str; 4] = ["env:", "cmd:", "keyring:", "k8s-secret:"
 pub enum SecretError {
     #[error("environment variable {0} is not set")]
     MissingEnv(String),
-    #[error("secret command {cmd:?} failed: {reason}")]
-    Command { cmd: String, reason: String },
+    #[error("secret command failed: {reason}; check the cmd: reference in the cluster config")]
+    Command { reason: String },
     #[error("secret references of type {0:?} are not supported yet")]
     Unsupported(String),
     #[error(
@@ -217,21 +217,15 @@ pub fn keyring_delete(r: &KeyringRef) -> Result<bool, SecretError> {
 }
 
 fn run(cmd: &str) -> Result<String, SecretError> {
-    let fail = |reason: String| SecretError::Command {
-        cmd: cmd.to_string(),
-        reason,
-    };
+    // Both the command line and its diagnostics may contain credentials.
+    let fail = |reason: String| SecretError::Command { reason };
     #[cfg(unix)]
     let out = Command::new("sh").arg("-c").arg(cmd).output();
     #[cfg(not(unix))]
     let out = Command::new("cmd").arg("/C").arg(cmd).output();
     let out = out.map_err(|e| fail(e.to_string()))?;
     if !out.status.success() {
-        return Err(fail(format!(
-            "{}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+        return Err(fail(out.status.to_string()));
     }
     String::from_utf8(out.stdout)
         .map(|s| s.trim_end_matches(['\n', '\r']).to_string())
@@ -261,7 +255,9 @@ mod tests {
         #[cfg(unix)]
         {
             assert_eq!(resolve("cmd:printf 's3cret\\n'").unwrap(), "s3cret");
-            assert!(resolve("cmd:exit 3").is_err());
+            let err = resolve("cmd:echo hidden >&2; exit 3").unwrap_err();
+            assert!(err.to_string().contains('3'));
+            assert!(!format!("{err} {err:?}").contains("hidden"));
         }
     }
 

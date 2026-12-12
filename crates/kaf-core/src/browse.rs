@@ -34,6 +34,7 @@ pub struct RecordBuffer {
     capacity: usize,
     order: RecordOrder,
     next_seq: u64,
+    oldest_seq: u64,
     received: u64,
     dropped: u64,
     version: u64,
@@ -54,6 +55,7 @@ impl RecordBuffer {
             // Room below for `prepend` (history paging): sequence numbers
             // of older records count down from the oldest one.
             next_seq: 1 << 40,
+            oldest_seq: 1 << 40,
             received: 0,
             dropped: 0,
             version: 0,
@@ -178,9 +180,11 @@ impl RecordBuffer {
             self.extend(rows);
             return n;
         }
-        let front = self.items.front().map_or(self.next_seq, |(s, _)| *s);
-        for (i, r) in rows.into_iter().rev().enumerate() {
-            self.items.push_front((front - 1 - i as u64, r));
+        // Neither the append nor prepend counter can reuse the identity of
+        // a dropped record: a bookmark could otherwise refer to new content.
+        for r in rows.into_iter().rev() {
+            self.oldest_seq -= 1;
+            self.items.push_front((self.oldest_seq, r));
         }
         self.received += n as u64;
         let excess = self.items.len().saturating_sub(self.capacity);
@@ -188,10 +192,6 @@ impl RecordBuffer {
             let keep = self.items.len() - excess;
             self.items.truncate(keep);
             self.dropped += excess as u64;
-            // Keep sequence numbers contiguous for `index_of`.
-            if let Some((s, _)) = self.items.back() {
-                self.next_seq = s + 1;
-            }
         }
         self.version += 1;
         n
@@ -373,14 +373,17 @@ mod tests {
         let mut b = RecordBuffer::new(5, RecordOrder::Arrival);
         b.extend((10..13).map(|i| rec(0, i, i)));
         let seq = b.seq(1).unwrap();
+        let dropped = b.seq(2).unwrap();
         assert_eq!(b.prepend((7..10).map(|i| rec(0, i, i))), 3);
         let offsets: Vec<i64> = b.iter().map(|r| r.record.offset).collect();
         assert_eq!(offsets, [7, 8, 9, 10, 11], "newest dropped at capacity");
         assert_eq!(b.get(b.index_of(seq).unwrap()).unwrap().record.offset, 11);
-        // Appending after a prepend keeps sequence numbers contiguous.
+        let oldest = b.seq(0).unwrap();
         b.extend([rec(0, 13, 13)]);
-        let seqs: Vec<u64> = (0..b.len()).map(|i| b.seq(i).unwrap()).collect();
-        assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+        assert_eq!(b.index_of(dropped), None);
+        b.prepend([rec(0, 6, 6)]);
+        assert_eq!(b.index_of(oldest), None);
+        assert_eq!(b.index_of(seq), Some(4));
     }
 
     #[test]

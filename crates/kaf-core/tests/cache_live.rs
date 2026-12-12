@@ -320,6 +320,24 @@ async fn windows_merge_by_time_and_search_finds_everything() {
     )
     .await;
     assert_eq!(newest.len(), 2);
+
+    // A scan must also refetch damaged ranges, even when every record matches.
+    let all = || SearchPattern::Substring {
+        needle: b"w-".to_vec(),
+        field: Field::Value,
+    };
+    let (expected, _) = collect(&cold_ct, spec(all())).await;
+    assert_eq!(expected.len(), 1500);
+    drop(cold_ct);
+    assert!(damage_cache(dir2.path()) >= 2);
+    let reopened = RecordCache::open(dir2.path(), u64::MAX).expect("reopen cache");
+    let damaged = Arc::new(
+        CachedTopic::open(c.clone(), Some(reopened), &topic, false)
+            .await
+            .expect("reopen topic"),
+    );
+    let (after, _) = collect(&damaged, spec(all())).await;
+    assert_eq!(brief(&after), brief(&expected));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -636,6 +654,31 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     // Top and far up.
     w.scroll(-100_000).await.expect("far up");
     assert_eq!(ids(w.rows()), ids(&all[..40]));
+    // A dense match in one partition must not hide a nearer record in another.
+    let any = || SearchPattern::Substring {
+        needle: b"x-".to_vec(),
+        field: Field::Value,
+    };
+    for i in [40, 80, 120] {
+        let next = w
+            .find(any(), Direction::Forward)
+            .await
+            .expect("search")
+            .expect("hit");
+        assert_eq!(
+            (next.partition, next.offset),
+            (all[i].partition, all[i].offset)
+        );
+    }
+    let prev = w
+        .find(any(), Direction::Backward)
+        .await
+        .expect("search")
+        .expect("hit");
+    assert_eq!(
+        (prev.partition, prev.offset),
+        (all[119].partition, all[119].offset)
+    );
     // Jump by time lands on the first record at or after it.
     let ts = all[1234].timestamp;
     w.jump_time(ts).await.expect("time");
@@ -734,4 +777,145 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
         }
     }
     assert!(back >= 19, "walking back finds the earlier ones ({back})");
+}
+
+// ---- Damaged cache files: refetched from the broker, never skipped ----
+
+fn seg_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.is_dir() {
+            seg_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "seg") {
+            out.push(p);
+        }
+    }
+}
+
+/// Empties the data file of partition 0 and cuts the last bytes off the
+/// others: the extents still claim every record.
+fn damage_cache(root: &std::path::Path) -> usize {
+    let mut files = Vec::new();
+    seg_files(root, &mut files);
+    for p in &files {
+        let partition = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let len = std::fs::metadata(p).expect("meta").len();
+        let new_len = if partition == "0" {
+            0
+        } else {
+            len.saturating_sub(3)
+        };
+        // Never truncate an inode that might still be mapped by a reader.
+        let replacement = p.with_extension("damaged");
+        let bytes = std::fs::read(p).expect("read segment");
+        std::fs::write(&replacement, &bytes[..new_len as usize]).expect("shortened copy");
+        std::fs::rename(replacement, p).expect("replace");
+    }
+    files.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_cache_files_are_refetched_never_silently_skipped() {
+    let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
+    let c = client(b).await;
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-damage"));
+    create(&c, &topic, 2, vec![]).await;
+    produce(&c, &topic, 600, "d").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+
+    let plain = drain(
+        cached_consume(&c, None, &opts(&topic))
+            .await
+            .expect("plain"),
+    )
+    .await;
+    assert_eq!(plain.len(), 600);
+    let cold = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("cold"),
+    )
+    .await;
+    assert_eq!(brief(&cold), brief(&plain));
+
+    // Whole-stream read: the damaged ranges come from the broker.
+    assert!(damage_cache(dir.path()) >= 2);
+    let again = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("damaged"),
+    )
+    .await;
+    assert_eq!(brief(&again), brief(&plain), "nothing skipped");
+
+    // Key lookups (key index) over a damaged cache.
+    assert!(damage_cache(dir.path()) >= 2);
+    let want: Vec<_> = plain
+        .iter()
+        .filter(|r| r.key.as_deref() == Some(&b"k7"[..]))
+        .cloned()
+        .collect();
+    let got = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("key")
+            .with_key(b"k7"),
+    )
+    .await;
+    assert_eq!(brief(&got), brief(&want), "key matches in damaged ranges");
+
+    // Range reads (the windows and the TUI read through this).
+    assert!(damage_cache(dir.path()) >= 2);
+    let ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+            .await
+            .expect("topic"),
+    );
+    let bounds = ct.offsets().await.expect("offsets");
+    for b in &bounds {
+        let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+        let want: Vec<_> = plain
+            .iter()
+            .filter(|r| r.partition == b.partition)
+            .cloned()
+            .collect();
+        assert_eq!(brief(&recs), brief(&want), "partition {}", b.partition);
+    }
+
+    // Time seeks fall back to the broker when the index cannot be trusted.
+    drop(ct);
+    drop(cache);
+    assert!(damage_cache(dir.path()) >= 2);
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("reopen cache");
+    let ct = CachedTopic::open(c.clone(), Some(cache), &topic, false)
+        .await
+        .expect("reopen topic");
+    let ts = plain[450].timestamp;
+    let cold_ct = CachedTopic::open(c.clone(), None, &topic, false)
+        .await
+        .expect("uncached");
+    let by_broker = cold_ct.seek_time(ts, &bounds).await.expect("broker seek");
+    let local = ct.seek_time(ts, &bounds).await.expect("local seek");
+    assert_eq!(local, by_broker);
+
+    // Reading refetches whatever the seek forgot; after that the cache serves
+    // everything again without the broker.
+    for b in &bounds {
+        ct.read(b.partition, b.low..b.high, b)
+            .await
+            .expect("repair");
+    }
+    let before = ct.stats().snapshot();
+    for b in &bounds {
+        let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+        assert_eq!(recs.len() as i64, b.high - b.low);
+    }
+    let after = ct.stats().snapshot();
+    assert_eq!(after.broker_fetches, before.broker_fetches, "repaired");
 }

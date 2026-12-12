@@ -227,10 +227,17 @@ impl CachedTopic {
         let mut ask = Vec::new();
         for (i, b) in bounds.iter().enumerate() {
             let local = self.part(b.partition).and_then(|p| {
-                if p.covers(b.low..b.high) {
-                    Some(p.seek_time(ts, b.low..b.high).unwrap_or(b.high))
-                } else {
-                    None
+                if !p.covers(b.low..b.high) {
+                    return None;
+                }
+                match p.try_seek_time(ts, b.low..b.high) {
+                    Ok(o) => Some(o.unwrap_or(b.high)),
+                    // A covered segment cannot be read: unknown, ask the
+                    // broker (and forget the claim so it is fetched again).
+                    Err(lost) => {
+                        let _ = p.forget(lost);
+                        None
+                    }
                 }
             });
             match local {

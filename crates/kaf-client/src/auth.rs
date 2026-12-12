@@ -1,7 +1,8 @@
 //! Mapping [`ConnectSpec`] security settings to the engine's auth config.
 
 use krafka::auth::oidc::{ClientCredentials, OidcTokenProvider};
-use krafka::auth::{AuthConfig, OAuthBearerToken, TlsConfig};
+use krafka::auth::{AuthConfig, CredentialProvider, OAuthBearerToken, TlsConfig};
+use krafka::error::KrafkaError;
 
 use crate::{
     AwsIamSpec, ConnectSpec, Error, OidcSpec, Result, SaslSpec, SecurityProtocol, TlsSpec,
@@ -116,10 +117,100 @@ fn oidc_auth(o: &OidcSpec, spec: &ConnectSpec) -> Result<AuthConfig> {
     for (k, v) in &o.extensions {
         b = b.sasl_extension(k.clone(), v.clone());
     }
-    let provider = b
-        .build()
-        .map_err(|e| config_err(format!("invalid token endpoint settings: {e}")))?;
-    Ok(AuthConfig::sasl_oauthbearer_provider(provider))
+    // Neither builder nor runtime errors may carry the token URL (it can hold
+    // userinfo or a query with credentials) or the provider's response detail.
+    let provider = b.build().map_err(|e| {
+        config_err(format!(
+            "invalid token endpoint settings: {}",
+            sanitize_oidc_error(e, &o.token_url)
+        ))
+    })?;
+    Ok(AuthConfig::sasl_oauthbearer_provider(sanitized(
+        provider,
+        o.token_url.clone(),
+    )))
+}
+
+/// Wraps the token provider so every failure is rewritten by
+/// [`sanitize_oidc_error`].
+fn sanitized(
+    provider: impl CredentialProvider<OAuthBearerToken> + 'static,
+    token_url: String,
+) -> impl CredentialProvider<OAuthBearerToken> {
+    let provider = std::sync::Arc::new(provider);
+    move || {
+        let provider = std::sync::Arc::clone(&provider);
+        let token_url = token_url.clone();
+        async move {
+            provider
+                .credentials()
+                .await
+                .map_err(|e| sanitize_oidc_error(e, &token_url))
+        }
+    }
+}
+
+/// An actionable error for a failed OIDC token request that names no URL and
+/// repeats no response body: the identity provider may reflect credentials in
+/// error details. Keeps the kind of failure (HTTP status, timeout, transport,
+/// TLS, bad response) and the host-level message of transport errors.
+fn sanitize_oidc_error(e: KrafkaError, token_url: &str) -> KrafkaError {
+    let text = match &e {
+        KrafkaError::Auth { message, .. } | KrafkaError::Config { message } => message.clone(),
+        KrafkaError::Timeout { .. } => {
+            return KrafkaError::timeout("OAuth token request to the token endpoint");
+        }
+        other => other.to_string(),
+    };
+    if let Some(status) = http_status(&text) {
+        let hint = match status {
+            400 | 401 | 403 => " (check clientID, clientSecret, scopes and tokenURL)",
+            404 => " (check tokenURL)",
+            _ => "",
+        };
+        return KrafkaError::auth(format!("token endpoint returned HTTP {status}{hint}"));
+    }
+    if text.contains("not a valid OAuth token response") {
+        return KrafkaError::auth(
+            "token endpoint returned a body that is not a valid OAuth token response \
+             (is tokenURL an OAuth2 token endpoint?)",
+        );
+    }
+    let text = scrub_urls(&text, token_url);
+    match e {
+        KrafkaError::Config { .. } => KrafkaError::config(text),
+        KrafkaError::Network(io) => KrafkaError::network(std::io::Error::new(io.kind(), text)),
+        _ => KrafkaError::auth(text),
+    }
+}
+
+/// `NNN` of "... returned HTTP NNN ...".
+fn http_status(text: &str) -> Option<u16> {
+    let rest = text.split("returned HTTP ").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Replaces the token URL and anything else that looks like a URL
+/// (`scheme://...`), so no userinfo, path or query survives.
+fn scrub_urls(text: &str, token_url: &str) -> String {
+    let mut out = if token_url.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(token_url, "<token endpoint>")
+    };
+    while let Some(i) = out.find("://") {
+        let start = out[..i]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |p| p + 1);
+        let end = out[i..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ','))
+            .map_or(out.len(), |p| i + p);
+        // Sentence punctuation after the URL is not part of it.
+        let end = i + out[i..end].trim_end_matches(['.', ':', ';']).len();
+        out.replace_range(start..end, "<url>");
+    }
+    out
 }
 
 const OIDC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -283,6 +374,105 @@ mod tests {
             ))
             .await;
             assert!(matches!(r, Err(Error::Config(_))), "{url}");
+        }
+    }
+
+    const SECRET_URL: &str = "https://client:hunter2@idp.example.com/token?client_secret=s3cr3t";
+
+    async fn failing_with(message: &str) -> String {
+        let msg = message.to_string();
+        let p = sanitized(
+            move || {
+                let msg = msg.clone();
+                async move { Err::<OAuthBearerToken, _>(KrafkaError::auth(msg)) }
+            },
+            SECRET_URL.into(),
+        );
+        p.credentials().await.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn token_errors_name_no_url_and_no_response_detail() {
+        // HTTP failure: only the status survives, not the URL or the body detail.
+        let e = failing_with(&format!(
+            "token endpoint {SECRET_URL} returned HTTP 401: invalid_client (client_secret=s3cr3t)"
+        ))
+        .await;
+        assert!(e.contains("HTTP 401"), "{e}");
+        for leaked in [
+            "hunter2",
+            "s3cr3t",
+            "idp.example.com",
+            "invalid_client",
+            "https://",
+        ] {
+            assert!(!e.contains(leaked), "{leaked} in {e}");
+        }
+        // Garbage body: fixed text.
+        let e = failing_with(&format!(
+            "token endpoint {SECRET_URL} returned a body that is not a valid OAuth token response: expected value"
+        ))
+        .await;
+        assert!(e.contains("not a valid OAuth token response"), "{e}");
+        assert!(!e.contains("hunter2") && !e.contains("s3cr3t"), "{e}");
+        // Transport/TLS errors keep their kind and host, minus any URL.
+        let e = failing_with(&format!(
+            "token endpoint {SECRET_URL}: TLS handshake with idp.example.com failed: invalid certificate"
+        ))
+        .await;
+        assert!(
+            e.contains("TLS handshake with idp.example.com failed"),
+            "{e}"
+        );
+        assert!(!e.contains("hunter2") && !e.contains("s3cr3t"), "{e}");
+    }
+
+    #[test]
+    fn scrub_removes_urls_in_any_form() {
+        let t = scrub_urls(
+            "bad 'https://u:p@h/x?y=1' and http://other/z, also ftp://a.b/c.",
+            "",
+        );
+        assert_eq!(t, "bad '<url>' and <url>, also <url>.");
+        assert_eq!(
+            scrub_urls("endpoint idp/token?k=v failed", "idp/token?k=v"),
+            "endpoint <token endpoint> failed"
+        );
+    }
+
+    #[test]
+    fn timeouts_and_network_errors_keep_their_kind() {
+        let t = sanitize_oidc_error(KrafkaError::timeout("HTTP request timed out"), SECRET_URL);
+        assert!(matches!(t, KrafkaError::Timeout { .. }), "{t:?}");
+        let n = sanitize_oidc_error(
+            KrafkaError::network(std::io::Error::other(format!("dial {SECRET_URL} refused"))),
+            SECRET_URL,
+        );
+        assert!(matches!(n, KrafkaError::Network(_)), "{n:?}");
+        assert!(!n.to_string().contains("hunter2"), "{n}");
+    }
+
+    #[tokio::test]
+    async fn builder_errors_do_not_echo_the_url() {
+        for url in [
+            "http://u:hunter2@idp.example.com/token?client_secret=s3cr3t",
+            "idp.example.com/token?client_secret=s3cr3t",
+        ] {
+            let o = OidcSpec {
+                token_url: url.into(),
+                client_id: "id".into(),
+                client_secret: "s".into(),
+                ..Default::default()
+            };
+            let err = auth_config(&spec(
+                SecurityProtocol::SaslSsl,
+                Some(SaslSpec::OAuthBearerOidc(o)),
+                None,
+            ))
+            .await
+            .expect_err("rejected")
+            .to_string();
+            assert!(!err.contains("hunter2") && !err.contains("s3cr3t"), "{err}");
         }
     }
 

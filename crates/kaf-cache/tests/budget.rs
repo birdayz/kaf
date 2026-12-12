@@ -128,3 +128,60 @@ fn files_are_private() {
         assert_eq!(mode(&e.unwrap().path()), 0o600);
     }
 }
+
+/// Review F2: after a segment is evicted, its known-empty tail must not fall
+/// back to an older segment, so coverage is forgotten up to the next segment.
+#[test]
+fn eviction_forgets_the_whole_span_up_to_the_next_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = RecordCache::open(dir.path(), u64::MAX).unwrap();
+    let p = cache
+        .partition("c", "t", 0, Isolation::ReadUncommitted)
+        .unwrap();
+    // Records only at the start of 0..100, then a second segment at 100.
+    let v = vec![b'z'; 500];
+    let recs: Vec<NewRecord<'_>> = (0..10)
+        .map(|o| NewRecord::new(o, o, None, Some(&v)))
+        .collect();
+    p.append(0..100, &recs).unwrap();
+    // Too small for the segment to be resumed: 100.. starts a new one.
+    cache.set_segment_bytes(1_000);
+    fill(&p, 100, 101);
+    assert!(p.covers(0..101));
+    drop(p);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let seg0 = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find_map(|d| find_file(&d, "00000000000000000000.seg"))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(seg0)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    cache.set_budget(cache.total_bytes() / 2);
+    let report = cache.enforce_budget().unwrap();
+    assert_eq!(report.segments, 1, "{report:?}");
+    let p = cache
+        .partition("c", "t", 0, Isolation::ReadUncommitted)
+        .unwrap();
+    assert!(!p.covers(50..60), "the empty tail of the evicted segment");
+    assert!(!p.covers(0..1));
+    assert!(p.get(100).is_some());
+}
+
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for e in std::fs::read_dir(dir).ok()? {
+        let path = e.ok()?.path();
+        if path.is_dir() {
+            if let Some(p) = find_file(&path, name) {
+                return Some(p);
+            }
+        } else if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+    }
+    None
+}

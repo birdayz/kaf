@@ -1048,12 +1048,15 @@ impl RegistryClient {
         let bytes = resp.bytes().await.map_err(|e| fail(request_chain(e)))?;
         let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if !status.is_success() {
-            let detail = json
-                .get("error_description")
-                .or_else(|| json.get("error"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| snippet(&bytes));
+            // An identity provider can reflect the submitted client secret in
+            // its description or error page. Only describe known OAuth codes.
+            let detail = match json.get("error").and_then(Value::as_str) {
+                Some("invalid_client") => "Bad client credentials (invalid_client)",
+                Some("invalid_scope") => "Invalid scope (invalid_scope)",
+                Some("unauthorized_client") => "Client is not authorized for this grant",
+                Some("unsupported_grant_type") => "Client credentials grant is not supported",
+                _ => "Token request failed",
+            };
             return Err(fail(format!("HTTP {}: {detail}", status.as_u16())));
         }
         let token = json
