@@ -74,6 +74,8 @@ fn artifacts(tag: &str) -> anyhow::Result<Vec<Artifact>> {
 
 pub fn run(o: &Options) -> anyhow::Result<()> {
     fs::create_dir_all(&o.out)?;
+    // --placeholder checks the templates without any artifacts: dist may not exist.
+    fs::create_dir_all(&o.dist)?;
     let has_desktop = o.dist.join(&artifacts(&o.tag)?[4].name).exists()
         || o.dist.join(&artifacts(&o.tag)?[5].name).exists();
     // The desktop entry and icon travel with the desktop app: the AUR package

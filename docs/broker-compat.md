@@ -108,6 +108,8 @@ separately: 3.7 and 4.1 bracket it. Kafka 2.2 and 2.5–2.7 were not run.
 
 ## Reproducing
 
+CI runs every row weekly (`.github/workflows/compat.yml`, `scripts/ci/broker.sh`, see [ci.md](ci.md)); `just compat kafka-3.4` runs one row locally. The manual commands:
+
 ```sh
 # ZooKeeper-era brokers: Confluent images, cp 5.1=2.1, 5.3=2.3, 5.4=2.4, 6.2=2.8, 7.0=3.0, 7.4=3.4, 7.6=3.6
 docker network create compat-net

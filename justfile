@@ -6,6 +6,28 @@ check:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+# Every integration suite against the compose services, as CI does (docs/ci.md)
+test-all:
+    docker compose --profile redpanda --profile sasl up -d --wait --wait-timeout 300
+    KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SASL_BROKERS=localhost:9094 \
+    KAF_TEST_REDPANDA_BROKERS=localhost:19092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:18081 \
+    KAF_TEST_REGISTRY_URL=http://localhost:18081 cargo test --workspace --no-fail-fast
+
+# Licenses, advisories, bans (deny.toml; needs cargo-deny)
+deny:
+    cargo deny check
+
+# The installers against a fake release on localhost
+test-install:
+    scripts/ci/test-install.sh
+    scripts/ci/test-install-ps1.sh
+
+# One row of docs/broker-compat.md: start it, run the CLI smoke test, stop it (e.g. just compat kafka-3.4)
+compat NAME:
+    cargo build -p kaf
+    scripts/ci/broker.sh start {{NAME}}
+    eval "$(scripts/ci/broker.sh env {{NAME}} | sed 's/^/export /')"; KAF=target/debug/kaf scripts/ci/smoke.sh; scripts/ci/broker.sh stop {{NAME}}
+
 # Start a local Kafka (localhost:9092)
 up:
     docker compose up -d kafka

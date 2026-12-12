@@ -111,6 +111,50 @@ Secrets, once: `HOMEBREW_TAP_TOKEN` (push access to `birdayz/homebrew-tap`), `AU
 account that maintains the three packages) and, optionally, the Apple secrets above. The Krew bot, the image
 and the signatures use the workflow token and OIDC.
 
+## AUR: one-time setup and first push
+
+`publish.yml` updates the three packages (`kaf-bin`, `kaf-desktop-bin`, `kaf-git`) on every stable release, but
+the AUR only accepts pushes to packages that exist and that your account maintains. Once:
+
+1. **Account.** Register at <https://aur.archlinux.org/register>.
+2. **Key.** Make a key just for the bot: `ssh-keygen -t ed25519 -C "kaf release bot" -f aur_kaf -N ""`. Paste
+   `aur_kaf.pub` into *My Account → SSH Public Key* on the AUR. Add the private key (`aur_kaf`, the whole
+   file) as the repository secret `AUR_SSH_PRIVATE_KEY`; delete the local copy of it. (Your personal key
+   works for the first push below; the bot key is only needed by CI.)
+3. **The name `kaf-bin` may already be taken**: the AUR has a `kaf-bin` for the Go versions (the README
+   badge points at it). If you do not maintain it, ask its maintainer to add you as co-maintainer or to
+   disown it, or file an orphan/adoption request; the package keeps its history and its users, and the new
+   PKGBUILD simply replaces the old one (`pkgver` 2.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
+   are created by their first push.
+4. **First push of each package**, after the first release is published (the rendered PKGBUILDs are release
+   assets), from any machine with `makepkg` and your key:
+
+   ```sh
+   tag=v2.0.0
+   for pkg in kaf-bin kaf-desktop-bin kaf-git; do
+     git clone ssh://aur@aur.archlinux.org/$pkg.git && cd $pkg   # "empty repository" is expected for new packages
+     case $pkg in
+       kaf-git) curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/$tag/packaging/aur/kaf-git/PKGBUILD -o PKGBUILD ;;
+       *)       gh release download $tag --repo birdayz/kaf --pattern "$pkg.PKGBUILD" --output PKGBUILD ;;
+     esac
+     makepkg --printsrcinfo > .SRCINFO
+     namcap PKGBUILD                      # no E: lines
+     git add PKGBUILD .SRCINFO && git commit -m "kaf $tag" && git push
+     cd ..
+   done
+   ```
+
+   (`kaf-desktop-bin` only exists for releases that have the desktop app.) Then check
+   `https://aur.archlinux.org/packages/<pkg>` and `yay -S <pkg>` in a clean container.
+5. From the next release on `publish.yml` does exactly this: the deploy action commits the PKGBUILD and the
+   `.SRCINFO` that `makepkg --printsrcinfo` generates from it. If a push is rejected, the AUR repository
+   has a commit CI does not know (someone edited it): pull it, resolve, push once by hand.
+
+What CI proves before any of this: `packaging.yml` renders the PKGBUILDs, runs `makepkg --printsrcinfo` and
+`namcap` on all three, **builds `kaf-git` from the checkout** and builds, installs and runs `kaf-bin` and
+`kaf-desktop-bin` from a locally served fake release (`scripts/ci/test-aur-bin.sh`). Run the latter yourself
+with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`.
+
 ## Channels
 
 | Channel | Source | Notes |
