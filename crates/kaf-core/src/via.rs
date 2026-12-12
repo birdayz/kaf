@@ -14,7 +14,7 @@ use std::sync::Arc;
 use kaf_client::ProxySpec;
 use kaf_tunnel::{SshDialer, SshTarget, Tunnel};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Via {
     Direct,
     K8s {
@@ -28,6 +28,51 @@ pub enum Via {
         address: String,
         credentials: Option<(String, String)>,
     },
+}
+
+/// Masks the password of a `socks5://user:pass@host:port` value so it can be
+/// shown or logged (other values are returned unchanged).
+pub fn redact_via(s: &str) -> String {
+    let t = s.trim();
+    let Some((scheme, rest)) = t.split_once("://") else {
+        return s.to_string();
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "socks5" | "socks5h") {
+        return s.to_string();
+    }
+    match rest.rsplit_once('@') {
+        Some((cred, addr)) => {
+            let user = cred.split_once(':').map_or(cred, |(u, _)| u);
+            format!("{scheme}://{user}:***@{addr}")
+        }
+        None => s.to_string(),
+    }
+}
+
+// Hand-written: the derived Debug would print the proxy password.
+impl fmt::Debug for Via {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::K8s { context, namespace } => f
+                .debug_struct("K8s")
+                .field("context", context)
+                .field("namespace", namespace)
+                .finish(),
+            Self::Ssh(t) => f.debug_tuple("Ssh").field(t).finish(),
+            Self::Socks5 {
+                address,
+                credentials,
+            } => f
+                .debug_struct("Socks5")
+                .field("address", address)
+                .field(
+                    "credentials",
+                    &credentials.as_ref().map(|(u, _)| (u, "***")),
+                )
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +95,8 @@ impl FromStr for Via {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let invalid = |reason: String| ViaError::Invalid {
-            value: s.to_string(),
+            // Never echo proxy passwords.
+            value: redact_via(s),
             reason,
         };
         let s = s.trim();
@@ -126,6 +172,19 @@ impl fmt::Display for Via {
 }
 
 impl Via {
+    /// Key to share a started route between profiles. Unlike `Display` it
+    /// keeps the proxy password, so two proxies that differ only in the
+    /// password never share a route. Never print it.
+    pub fn route_key(&self) -> String {
+        match self {
+            Self::Socks5 {
+                address,
+                credentials: Some((u, p)),
+            } => format!("socks5://{u}:{p}@{address}"),
+            other => other.to_string(),
+        }
+    }
+
     /// The kube context used for `k8s-secret:` references of a cluster
     /// with this `via` (`None` = current context).
     pub fn kube_context(&self) -> Option<&str> {
@@ -286,6 +345,37 @@ mod tests {
         );
         assert_eq!(v("k8s://prod-eu/kafka").to_string(), "k8s://prod-eu/kafka");
         assert_eq!(v("k8s://").to_string(), "k8s:///");
+    }
+
+    #[test]
+    fn passwords_never_leak() {
+        let pw = "hunter2-secret";
+        for bad in [
+            format!("socks5://bob:{pw}@proxy"),
+            format!("socks5://bob:{pw}@proxy:0"),
+            format!("socks5h://bob:{pw}@:1080"),
+        ] {
+            let e = bad.parse::<Via>().unwrap_err();
+            assert!(!format!("{e} {e:?}").contains(pw), "{e}");
+        }
+        let via = v(&format!("socks5://bob:{pw}@proxy:1080"));
+        assert!(!format!("{via:?} {via}").contains(pw));
+        assert!(format!("{via:?}").contains("bob"));
+        assert_eq!(
+            redact_via(&format!("socks5://bob:{pw}@proxy:1080")),
+            "socks5://bob:***@proxy:1080"
+        );
+        assert_eq!(redact_via("k8s://c/ns"), "k8s://c/ns");
+    }
+
+    #[test]
+    fn route_key_distinguishes_passwords() {
+        let a = v("socks5://bob:one@proxy:1080");
+        let b = v("socks5://bob:two@proxy:1080");
+        assert_eq!(a.to_string(), b.to_string());
+        assert_ne!(a.route_key(), b.route_key());
+        assert_eq!(a.route_key(), v("socks5://bob:one@proxy:1080").route_key());
+        assert_eq!(v("k8s://c/ns").route_key(), "k8s://c/ns");
     }
 
     #[test]

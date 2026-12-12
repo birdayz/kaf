@@ -179,7 +179,7 @@ impl Ctx {
             .routes
             .lock()
             .map_err(|_| ToolError::new(ErrorKind::Internal, "tunnel registry poisoned"))?;
-        if let Some(r) = routes.get(&via.to_string()) {
+        if let Some(r) = routes.get(&via.route_key()) {
             return Ok(Some(r.clone()));
         }
         let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
@@ -189,7 +189,7 @@ impl Ctx {
             )
             .hint("check the tunnel target (kube context, ssh host, proxy) and credentials; ask the user")
         })?);
-        routes.insert(via.to_string(), route.clone());
+        routes.insert(via.route_key(), route.clone());
         Ok(Some(route))
     }
 

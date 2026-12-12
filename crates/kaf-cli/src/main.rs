@@ -232,7 +232,7 @@ impl Ctx {
             .routes
             .lock()
             .map_err(|_| anyhow::anyhow!("tunnel registry poisoned"))?;
-        if let Some(r) = routes.get(&via.to_string()) {
+        if let Some(r) = routes.get(&via.route_key()) {
             return Ok(Some(r.clone()));
         }
         let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
@@ -241,7 +241,7 @@ impl Ctx {
                 profile.display_name()
             )
         })?);
-        routes.insert(via.to_string(), route.clone());
+        routes.insert(via.route_key(), route.clone());
         Ok(Some(route))
     }
 
@@ -279,7 +279,7 @@ impl Ctx {
             r.ready().await.map_err(|e| {
                 anyhow::anyhow!(
                     "cannot set up via {} for {}: {e}",
-                    profile.cluster.via.as_deref().unwrap_or_default(),
+                    kaf_core::via::redact_via(profile.cluster.via.as_deref().unwrap_or_default()),
                     profile.display_name()
                 )
             })?;
