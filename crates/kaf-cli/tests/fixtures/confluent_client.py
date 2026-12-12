@@ -64,8 +64,12 @@ def proto_classes():
     }
 
 
-def produce(brokers, registry, topic):
-    """Topics are TOPIC-avro, TOPIC-json and TOPIC-proto (one partition each)."""
+def produce(brokers, registry, topic, expect_json_422=False):
+    """Topics are TOPIC-avro, TOPIC-json and TOPIC-proto (one partition each).
+
+    With expect_json_422 (old Redpanda registries without JSON Schema support) the
+    JSON Schema registration must fail with HTTP 422 and TOPIC-json gets no record.
+    """
     from decimal import Decimal
     import datetime
 
@@ -82,7 +86,18 @@ def produce(brokers, registry, topic):
         p.produce(avro_topic, value=avro(v, ctx(avro_topic)))
 
     js = JSONSerializer(JSON_SCHEMA, sr, conf={"auto.register.schemas": True})
-    p.produce(json_topic, value=js({"name": "ada", "age": 36}, ctx(json_topic)))
+    if expect_json_422:
+        from confluent_kafka.schema_registry.error import SchemaRegistryError
+
+        try:
+            js({"name": "ada", "age": 36}, ctx(json_topic))
+        except SchemaRegistryError as e:
+            if e.http_status_code != 422:
+                raise
+        else:
+            raise SystemExit("expected HTTP 422 for JSON Schema, but the registry accepted it")
+    else:
+        p.produce(json_topic, value=js({"name": "ada", "age": 36}, ctx(json_topic)))
 
     cls = proto_classes()
     pay = ProtobufSerializer(cls["Payment"], sr, {"use.deprecated.format": False})
@@ -124,7 +139,7 @@ def consume(brokers, registry, topic, fmt):
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "produce":
-        produce(*sys.argv[2:5])
+        produce(*sys.argv[2:5], expect_json_422="--expect-json-422" in sys.argv[5:])
     elif cmd == "check":
         print("ok")
     elif cmd == "consume":
