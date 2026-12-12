@@ -33,8 +33,12 @@ if [ "${1:-}" != names ] && [ -z "${spec[$name]:-}" ]; then
   echo "unknown broker '$name'; known: $(printf '%s ' "${!spec[@]}" | tr ' ' '\n' | sort | tr '\n' ' ')" >&2
   exit 2
 fi
-kind=${spec[$name]%%:*}
-version=${spec[$name]#*:}
+kind=
+version=
+if [ "${1:-}" != names ]; then
+  kind=${spec[$name]%%:*}
+  version=${spec[$name]#*:}
+fi
 
 start_zk() {
   docker network inspect "$prefix-net" > /dev/null 2>&1 || docker network create "$prefix-net" > /dev/null
