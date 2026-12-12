@@ -1,0 +1,303 @@
+# kaf user guide
+
+[Install kaf 2](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [MCP server](#mcp-server)
+
+## Working with records
+
+The examples below build on one another. Run them from the repository root against a
+local test broker (`docker compose up -d kafka`). With no config, kaf connects to
+`localhost:9092`. The output shown is what you get in a pipe, without terminal styling.
+
+[Topics](#topics-and-records) · [Pipelines](#pipelines) · [Consumer groups](#consumer-groups) · [Schema Registry](#schema-registry) · [Output formats](#output-formats)
+
+### Topics and records
+
+<!-- check -->
+```console
+$ kaf topic create orders -p 3
+$ echo '{"id":1,"total":12.5}' | kaf produce orders -k customer-42
+$ kaf consume orders
+{"id":1,"total":12.5}
+$ kaf consume orders -o jsonl
+{"topic":"orders","partition":0,"offset":0,"timestamp":"…","timestamp_type":"create","headers":[],"key":"customer-42","value":{"id":1,"total":12.5},"value_encoding":"json"}
+```
+
+`consume` stops at the end of the log unless you pass `-f`. On a terminal it prints metadata
+(`orders/0@0 · … · key customer-42`) and a highlighted value; in a pipe it prints the value, one per
+line. `-o jsonl` keeps key, headers and timestamp.
+
+<!-- check -->
+```console
+$ kaf topics
+NAME     PARTITIONS   REPLICAS
+…
+orders            3          1
+…
+$ kaf topic describe orders
+orders                                              3 partitions · RF 1 · delete
+────────────────────────────────────────────────────────────────────────────────
+Records   ≈1      Size   100             Retention   7d
+Leaders   1:3     ISR    all in sync     ID          …
+
+PARTITION   LEADER   REPLICAS   ISR   LOW   HIGH   RECORDS   SIZE
+        0        1   1          1       0      1         1   100
+        1        1   1          1       0      0         0   0
+        2        1   1          1       0      0         0   0
+…
+$ kaf topic partition-for orders customer-42
+PARTITIONER          PARTITION   DEFAULT
+java                         0   true
+librdkafka                   2   false
+librdkafka-murmur2           0   false
+sarama                       0   false
+sarama-reference             2   false
+```
+
+The default partitioner is the Java client's murmur2, so `kaf produce -k` puts a key on the
+partition your Java, Kafka Streams, franz-go and Redpanda clients use. `partition-for` shows what
+other clients would choose.
+
+### Pipelines
+
+![Filter orders with jq and check consumer group lag](img/cli-pipeline.png)
+
+<!-- check -->
+```console
+$ kaf topic create big-orders -p 3
+$ echo '{"id":2,"total":480}' | kaf produce orders -k customer-17
+$ kaf consume orders -o jsonl | jq -c 'select(.value.total > 100)' | kaf produce big-orders --input jsonl
+$ kaf consume big-orders -o jsonl | jq -c '[.key, .value.total]'
+["customer-17",480]
+$ kaf topics -o json | jq -r '.[] | select(.name == "orders") | .partitions'
+3
+```
+
+`--input jsonl` keeps key, headers, timestamp and partition of each record; `--ignore-partition`
+re-partitions into a topic with a different layout. Commands that delete or overwrite ask
+for confirmation on a terminal and refuse to run without `-y` when stdin is not a terminal.
+
+### Consumer groups
+
+<!-- check -->
+```console
+$ kaf consume orders -g billing --commit -y > /dev/null
+$ echo '{"id":3,"total":20}' | kaf produce orders -k customer-42
+$ kaf groups --lag
+NAME      STATE   TYPE      MEMBERS   LAG
+…
+billing   Empty   classic         0     1
+…
+$ kaf group describe billing
+billing   Empty · classic · 0 members
+
+TOPIC    PARTITION   COMMITTED   END   LAG   MEMBER
+orders           0           1     2     1   -
+…
+Total lag  1
+```
+
+Lag is measured against the last stable offset. `kaf group commit` moves a group's offsets
+(with a plan and `--dry-run`); `kaf consume -g` reads as the group and warns before joining one
+that has live members.
+
+### Schema Registry
+
+Set `schema-registry-url` on the cluster or pass `--schema-registry URL` (or `KAF_SCHEMA_REGISTRY`).
+
+<!-- check sr -->
+```console
+$ kaf schema register payments-value -f examples/schemas/payment.avsc --dry-run
+✓ would register payments-value as a new version (compatible)
+$ kaf schema register payments-value -f examples/schemas/payment.avsc
+✓ registered payments-value version 1 (id …)
+$ kaf topic create payments
+$ echo '{"id":7,"order_id":2,"amount":99.5,"currency":"EUR"}' | kaf produce payments --value-schema payments-value
+$ kaf consume payments
+{"id":7,"order_id":2,"amount":99.5,"currency":"EUR"}
+$ kaf schema ls
+SUBJECT          TYPE   VERSION     ID   REFS
+…
+payments-value   avro         1   …      0
+…
+$ kaf schema describe payments-value@latest
+{"type":"record","name":"Payment","namespace":"shop","fields":[{"name":"id","type":"long"},{"name":"order_id","type":"long"},{"name":"amount","type":"double"},{"name":"currency","type":"string"}]}
+```
+
+Consuming decodes Avro, Protobuf and JSON Schema by the schema ID in each record (4-byte IDs,
+GUIDs, IDs in headers). `kaf schema check`, `diff`, `compat`, `export` and `import` are described in
+[RFC 0005](rfc/0005-schema-registry.md).
+
+## Add a cluster
+
+`kaf config add` starts a wizard that saves the cluster, stores secrets in the OS keychain and
+runs a connectivity check. For scripts, name the provider:
+
+```sh
+kaf config add confluent prod --bootstrap pkc-abc12.eu-central-1.aws.confluent.cloud:9092 \
+    --api-key KEY --api-secret env:CC_SECRET \
+    --sr-url https://psrc-xyz.aws.confluent.cloud --sr-api-key SRKEY --sr-api-secret env:CC_SR_SECRET
+kaf config add redpanda rp --bootstrap seed-abc.byoc.prd.cloud.redpanda.com:9092 --user app --password env:RP_PASSWORD
+kaf config add msk orders-msk --bootstrap b-1.orders.abc123.c2.kafka.eu-west-1.amazonaws.com:9098 --profile data-prod
+kaf config add eventhubs eh --connection-string 'Endpoint=sb://…'
+kaf config add generic corp --bootstrap k1:9093 --security-protocol SASL_SSL \
+    --sasl-mechanism SCRAM-SHA-512 --username app --password env:KAFKA_PASSWORD
+kaf config import ccloud            # also: rpk, properties FILE
+```
+
+The 0.2 form still works, and `kaf doctor` explains a failing connection:
+
+<!-- check -->
+```console
+$ kaf config add-cluster local -b localhost:9092
+Added cluster "local" and made it current.
+✓ Connected in …: 1 broker, … topics
+$ kaf config get-clusters
+CURRENT   NAME    BROKERS          AUTH   PROVIDER
+*         local   localhost:9092   -      -
+$ kaf -c local doctor
+STATUS   CHECK                  TARGET           MS    SUMMARY                          HINT
+ok       config                 -                 …    PLAINTEXT · no authentication    -
+ok       dns                    localhost:9092    …    …                                -
+ok       tcp                    localhost:9092    …    connected to …                   -
+skip     tls                    localhost:9092    -    not used (PLAINTEXT)             -
+ok       api_versions           localhost:9092    …    …                                -
+skip     sasl_handshake         localhost:9092    -    not used (PLAINTEXT)             -
+ok       metadata               -                 …    1 broker · controller 1 · …      -
+ok       advertised_listeners   -                 …    1 of 1 reachable: localhost:9092 -
+ok       client                 -                 …    connected; …                     -
+ok       describe_topics        -                 …    … topic… visible                 -
+ok       list_groups            -                 …    … consumer group… visible        -
+```
+
+## Configuration
+
+The config file is `~/.kaf/config` (YAML). Every kaf 0.2 file loads unchanged; unknown keys
+survive a rewrite. kaf writes it with mode `0600`. `kaf config view` prints it with secrets redacted,
+`kaf config edit` opens it in `$EDITOR` and validates before saving.
+
+<!-- check yaml -->
+```yaml
+current-cluster: prod
+clusters:
+  - name: prod
+    brokers: [b1.example.com:9093, b2.example.com:9093]
+    security-protocol: SASL_SSL
+    SASL:
+      mechanism: SCRAM-SHA-512
+      username: app
+      password: env:KAFKA_PASSWORD     # or cmd:op read op://vault/kafka/password, keyring:kaf/prod/password
+    TLS:
+      cafile: /etc/ssl/kafka-ca.pem
+    schema-registry-url: https://registry.example.com
+    read-only: true                    # kaf ui and kaf mcp refuse writes on this cluster
+```
+
+More flavors (SASL_PLAINTEXT, OAuth, MSK IAM, client certificates, Schema Registry basic auth):
+[examples/](../examples).
+
+| Variable | Flag | Meaning |
+|---|---|---|
+| `KAF_CONFIG` | `--config` | Config file |
+| `KAF_CLUSTER` | `-c, --cluster` | Cluster from the config for this invocation |
+| `KAF_BROKERS` | `-b, --brokers` | Bootstrap servers; no config needed |
+| `KAF_SCHEMA_REGISTRY` | `--schema-registry` | Schema Registry URL |
+| `KAF_VIA` | `--via` | Tunnel: `k8s://`, `ssh://`, `socks5://`, or `direct` |
+| `KAF_CACHE` | `--cache` | Local record cache: `auto`, `on`, `off` ([RFC 0010](rfc/0010-record-cache.md)) |
+| `KAF_SECRET_STORE` | `--secret-store` | Where `config add` stores secrets: `auto`, `keyring`, `inline` |
+| `KAF_LOG` | `-v`, `-vv` | Debug and protocol traces on stderr |
+| `NO_COLOR`, `CLICOLOR_FORCE` | `--color` | Color control |
+
+Secret values in the config are literal, or a reference: `env:NAME`, `cmd:COMMAND` (stdout) or
+`keyring:SERVICE/NAME/FIELD`. kaf never prints secrets.
+
+## Kubernetes
+
+kaf finds Strimzi, Redpanda Operator and Confluent for Kubernetes clusters in your kubeconfig and
+connects through the Kubernetes API. Nothing is installed in the cluster, and in-cluster broker
+addresses work. Details: [RFC 0007](rfc/0007-kubernetes-and-tunneling.md).
+
+```sh
+kaf k8s ls -A                          # clusters in all namespaces
+kaf config add k8s kafka/my-cluster    # saves k8s/kafka/my-cluster; credentials stay in the cluster's Secrets
+kaf -c k8s/kafka/my-cluster topics
+kubectl kaf topics                     # as a kubectl plugin: current context and namespace
+kaf --via ssh://bastion topics         # SSH bastion; also socks5://host:port
+```
+
+## Terminal UI
+
+`kaf ui` (or `kaf ui -c prod`) opens a full-screen browser. `kaf ui --demo` shows sample data
+without a cluster.
+
+| Key | Action |
+|---|---|
+| `1` … `5` | Topics, Groups, Schemas, Nodes, Clusters |
+| `enter`, `esc` | Open, back |
+| `/` | Filter the list (in Messages: find, then `n` / `N`) |
+| `m` | Message browser of the selected topic |
+| `f`, `s`, `P` | Messages: follow, seek (same syntax as `consume --offset`), choose partitions |
+| `e`, `y` | Messages: export as jsonl, copy value |
+| `p`, `c`, `d` | Produce, create topic, delete topic (confirmed; refused on `read-only` clusters) |
+| `ctrl-k` | Command palette |
+| `?`, `q` | Help for the current view, quit |
+
+## MCP server
+
+`kaf mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio for
+Claude, Cursor, VS Code and other agents.
+
+<!-- check -->
+```console
+$ kaf mcp install claude-code --print
+{
+  "mcpServers": {
+    "kaf": {
+      "type": "stdio",
+      "command": "…",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
+```
+
+`kaf mcp install claude-code|claude-desktop|cursor|vscode` writes that entry into the client's
+config. Without flags an agent can only read: list topics and groups, consume a bounded number of
+records, check schemas, run diagnostics. `--allow-write` adds produce, create topic, alter config and
+offset resets; `--allow-admin` adds deletions. Tools above the allowed tier are not listed,
+mutations are dry-runs first, `--audit-log FILE` records changes, and clusters with `read-only: true`
+stay read-only. `kaf mcp tools [--allow-write]` shows what an agent would see. See
+[RFC 0004](rfc/0004-mcp-server.md).
+
+## Output formats
+
+| `-o` | Output |
+|---|---|
+| `table` (default), `wide` | Aligned columns on a terminal; plain aligned columns in a pipe; `wide` adds columns |
+| `json`, `jsonl`, `yaml` | The same data as structured output; `jsonl` is one object per line |
+| `tsv`, `name` | Tab-separated rows for `awk` and `cut`; one name per line for `xargs` |
+| `pretty`, `value` | Records: metadata and highlighted value (terminal default); value only, one per line (pipe default) |
+| `raw`, `hex`, `base64`, `json-each-row` | Records: bytes unchanged; encodings; the kaf 0.2 record format |
+
+Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 general error, 2 usage error,
+3 not found, 4 authentication or authorization failure, 5 partial failure.
+Specification: [RFC 0009](rfc/0009-output-and-pipelines.md).
+
+## Shell completion
+
+```sh
+source <(kaf completion bash)                 # ~/.bashrc
+source <(kaf completion zsh)                  # ~/.zshrc
+kaf completion fish | source                  # ~/.config/fish/config.fish
+```
+
+## Compatibility
+
+- **kaf 0.2:** configs, commands and flags keep working, with the intentional changes listed in
+  [Migrating from kaf 0.2](migrating-from-0.2.md). A table of every 0.2 command and flag
+  with its status, checked by a test, is in [the compatibility table](compat-0.2.md).
+- **Brokers:** developed against Apache Kafka 4.1 and Redpanda. The compatibility matrix covers
+  Kafka 2.1 to 3.7 and Redpanda 23.1 and 23.3; the recommended minimum is Kafka 2.4
+  ([broker compatibility](broker-compat.md)).
+- **Speed and size:** numbers and method in [performance and footprint](performance.md).

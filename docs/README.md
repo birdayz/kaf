@@ -1,5 +1,8 @@
 # kaf documentation
 
+Start with the [quick start](../README.md#quick-start) or the [user guide](user-guide.md)
+for cluster setup, record pipelines, consumer groups, schemas, the terminal UI and MCP.
+
 All specification for kaf lives in this directory as RFCs. An RFC is the source of
 truth for a feature or design decision. Code that contradicts an accepted RFC is a
 bug in one or the other: fix the code or amend the RFC in the same change.
@@ -26,8 +29,6 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0008](rfc/0008-kafka-protocol-as-protobuf.md) | The Kafka protocol as generated protobuf | Deferred |
 | [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Accepted (implemented; open questions remain) |
 | [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Implemented |
-
-Start with the [README](../README.md) for install and usage.
 
 Guides:
 
