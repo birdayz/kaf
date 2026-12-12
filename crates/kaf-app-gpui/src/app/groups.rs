@@ -577,17 +577,19 @@ impl KafApp {
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_mutation(
         &mut self,
-        cluster: usize,
-        kind: MutationKind,
-        group: String,
-        req: u64,
-        result: Result<String, String>,
+        m: PendingMutation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let PendingMutation {
+            cluster,
+            kind,
+            group,
+            req,
+            result,
+        } = m;
         let here = cluster == self.cluster;
         // The answer belongs to a dialog only while that dialog is still the one
         // that sent it (same cluster, group and request). A dialog that was

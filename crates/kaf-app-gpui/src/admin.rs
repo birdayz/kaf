@@ -389,26 +389,6 @@ fn store_plan<T>(map: &mut HashMap<u64, T>, id: u64, plan: T) {
     }
 }
 
-#[cfg(test)]
-pub async fn plan_reset(ctx: Ctx, spec: ResetSpec) {
-    plan_reset_req(ctx, 0, spec).await
-}
-
-#[cfg(test)]
-pub async fn apply_reset(ctx: Ctx, plan_id: u64, group: String) {
-    apply_reset_req(ctx, 0, plan_id, group).await
-}
-
-#[cfg(test)]
-pub async fn delete_offsets(ctx: Ctx, group: String, partitions: Vec<(String, i32)>) {
-    delete_offsets_req(ctx, 0, group, partitions).await
-}
-
-#[cfg(test)]
-pub async fn delete_group(ctx: Ctx, group: String) {
-    delete_group_req(ctx, 0, group).await
-}
-
 pub async fn plan_reset_req(ctx: Ctx, req: u64, spec: ResetSpec) {
     let result = plan_reset_inner(&ctx, &spec).await;
     let _ = ctx
@@ -1091,7 +1071,7 @@ mod tests {
             next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         };
         // orders-projector has 6 live members in the synthetic cluster.
-        delete_group(ctx.clone(), "orders-projector".into()).await;
+        delete_group_req(ctx.clone(), 0, "orders-projector".into()).await;
         let Some(Msg::Mutation { result: Err(e), .. }) = rx.recv().await else {
             panic!("refused")
         };
@@ -1099,7 +1079,7 @@ mod tests {
         assert!(e.contains("Stop its consumers first"), "{e}");
         assert!(!e.contains("NON_EMPTY"), "no raw broker code: {e}");
         // The empty group is deleted.
-        delete_group(ctx, "audit-archiver".into()).await;
+        delete_group_req(ctx, 0, "audit-archiver".into()).await;
         let Some(Msg::Mutation { result: Ok(m), .. }) = rx.recv().await else {
             panic!("deleted")
         };

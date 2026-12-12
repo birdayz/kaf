@@ -115,8 +115,9 @@ impl Env {
         to: &str,
         parts: Vec<(String, i32)>,
     ) -> Result<PlanView, String> {
-        admin::plan_reset(
+        admin::plan_reset_req(
             self.ctx.clone(),
+            0,
             ResetSpec {
                 group: group.into(),
                 to: to.into(),
@@ -131,7 +132,7 @@ impl Env {
     }
 
     async fn apply(&mut self, plan: &PlanView) -> Result<String, String> {
-        admin::apply_reset(self.ctx.clone(), plan.id, plan.group.clone()).await;
+        admin::apply_reset_req(self.ctx.clone(), 0, plan.id, plan.group.clone()).await;
         match self.next().await {
             Msg::Mutation { result, .. } => result,
             _ => unreachable!("expected Mutation"),
@@ -143,7 +144,7 @@ impl Env {
         group: &str,
         parts: Vec<(String, i32)>,
     ) -> Result<String, String> {
-        admin::delete_offsets(self.ctx.clone(), group.into(), parts).await;
+        admin::delete_offsets_req(self.ctx.clone(), 0, group.into(), parts).await;
         match self.next().await {
             Msg::Mutation { result, .. } => result,
             _ => unreachable!("expected Mutation"),
@@ -151,7 +152,7 @@ impl Env {
     }
 
     async fn delete_group(&mut self, group: &str) -> Result<String, String> {
-        admin::delete_group(self.ctx.clone(), group.into()).await;
+        admin::delete_group_req(self.ctx.clone(), 0, group.into()).await;
         match self.next().await {
             Msg::Mutation { result, .. } => result,
             _ => unreachable!("expected Mutation"),
@@ -464,8 +465,9 @@ async fn groups_lifecycle(brokers: &str) {
 
     // Read-only clusters refuse everything before touching the broker.
     let (ro_ctx, mut ro_rx) = ctx_for(Some(e.client.clone()), None, true);
-    admin::plan_reset(
+    admin::plan_reset_req(
         ro_ctx.clone(),
+        0,
         ResetSpec {
             group: group.clone(),
             to: "earliest".into(),
@@ -480,7 +482,7 @@ async fn groups_lifecycle(brokers: &str) {
         panic!("refused")
     };
     assert!(msg.contains("read-only"), "{msg}");
-    admin::delete_group(ro_ctx, group.clone()).await;
+    admin::delete_group_req(ro_ctx, 0, group.clone()).await;
     let Some(Msg::Mutation {
         result: Err(msg), ..
     }) = ro_rx.recv().await
