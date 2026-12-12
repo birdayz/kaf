@@ -38,15 +38,18 @@ else
 fi
 chmod +x "$release/src/kaf.exe"
 python3 - "$release" "$tag" << 'EOF'
-import sys, zipfile
+import hashlib, sys, zipfile
 release, tag = sys.argv[1:]
-with zipfile.ZipFile(f"{release}/kaf_{tag}_windows_amd64.zip", "w", zipfile.ZIP_DEFLATED) as z:
+name = f"kaf_{tag}_windows_amd64.zip"
+with zipfile.ZipFile(f"{release}/{name}", "w", zipfile.ZIP_DEFLATED) as z:
     info = zipfile.ZipInfo("kaf.exe")
     info.external_attr = 0o755 << 16
     z.writestr(info, open(f"{release}/src/kaf.exe", "rb").read())
+# The release format (xtask render): "<sha256>  <name>\n", not MSYS sha256sum's "<sha256> *<name>".
+digest = hashlib.sha256(open(f"{release}/{name}", "rb").read()).hexdigest()
+open(f"{release}/SHA256SUMS", "w", newline="\n").write(f"{digest}  {name}\n")
 EOF
 rm -rf "$release/src"
-(cd "$release" && sha256sum -- * > SHA256SUMS)
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" > "$work/server.log" 2>&1 &
@@ -58,10 +61,13 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # shellcheck disable=SC2086  # $pwsh may be a command with arguments
 run_ps() { $pwsh -NoProfile -NonInteractive -Command "\$PSStyle.OutputRendering = 'PlainText'; $1" 2>&1; }
 
+# Windows consoles wrap and decorate (" | ") error text; match against one flattened line.
+flat() { tr '\r\n|' '   ' <<< "$1" | tr -s ' '; }
+
 # 1. As a script file with parameters
 out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/a' 2>&1" ) || { echo "$out" | head -c 1500; fail "install with parameters failed"; }
-grep -q "signature: skipped" <<< "$out" || { echo "$out" | head -c 1500; fail "no signature status"; }
-grep -qF "$want_version" <<< "$out" || { echo "$out" | head -c 1500; fail "no version in the Installed line"; }
+grep -q "signature: skipped" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no signature status"; }
+grep -qF "$want_version" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no version in the Installed line"; }
 [ -f "$work/a/kaf.exe" ] || fail "kaf.exe missing"
 echo "ok   -Version/-InstallDir"
 
@@ -72,11 +78,19 @@ out=$(run_ps "& ([scriptblock]::Create((Get-Content -Raw '$ps_installer'))) -Ver
 [ -f "$work/c/kaf.exe" ] || fail "scriptblock form: kaf.exe missing"
 echo "ok   iex and script block forms"
 
-# 3. A tampered archive is rejected
+# Binary-mode delimiter ("<sha256> *<name>", written by sha256sum -b / MSYS sha256sum) is accepted too
 cp "$release/SHA256SUMS" "$work/SHA256SUMS.good"
+sed -i 's/^\([0-9a-f]\{64\}\)  /\1 */' "$release/SHA256SUMS"
+grep -q ' \*kaf_' "$release/SHA256SUMS" || fail "could not build the binary-mode SHA256SUMS"
+out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/h' 2>&1") || { echo "$out" | head -c 1500; fail "binary-mode SHA256SUMS rejected"; }
+[ -f "$work/h/kaf.exe" ] || fail "binary-mode: kaf.exe missing"
+cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
+echo "ok   SHA256SUMS text and binary delimiters"
+
+# 3. A tampered archive is rejected
 sed -i "s/^[0-9a-f]\{8\}/00000000/" "$release/SHA256SUMS"
 if out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/d' 2>&1"); then echo "$out" | head -c 1500; fail "bad checksum must fail"; fi
-grep -q "checksum mismatch" <<< "$out" || { echo "$out" | head -c 1500; fail "no checksum message"; }
+grep -q "checksum mismatch" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no checksum message"; }
 [ ! -e "$work/d/kaf.exe" ] || fail "installed despite a bad checksum"
 cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
 echo "ok   checksum mismatch aborts"
@@ -84,7 +98,7 @@ echo "ok   checksum mismatch aborts"
 # 4. -RequireSignature without cosign, -Desktop warning, bad tag
 if out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/e' -RequireSignature 2>&1"); then echo "$out" | head -c 1500; fail "-RequireSignature must fail without cosign"; fi
 out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/f' -Desktop 2>&1") || { echo "$out" | head -c 1500; fail "-Desktop must still install the CLI"; }
-grep -qi "not built for Windows" <<< "$out" || { echo "$out" | head -c 1500; fail "no desktop warning"; }
+grep -qi "not built for Windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no desktop warning"; }
 if run_ps "& '$ps_installer' -Version nightly -InstallDir '$ps_work/g' 2>&1" > /dev/null; then fail "bad tag must fail"; fi
 echo "ok   -RequireSignature, -Desktop, bad tag"
 

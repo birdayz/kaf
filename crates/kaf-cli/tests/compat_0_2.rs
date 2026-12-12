@@ -1449,9 +1449,16 @@ fn consume_flags() {
         .spawn()
         .expect("spawn");
     let rx = line_reader(&mut child);
-    std::thread::sleep(Duration::from_secs(2));
-    sb.ok(&["produce", &t, "-p", "0"], b"followed\n");
-    let got = rx.recv_timeout(Duration::from_secs(30));
+    // No readiness signal exists, so keep producing until the follower prints a
+    // line: records produced before it resolved "newest" are skipped, later ones arrive.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let got = loop {
+        sb.ok(&["produce", &t, "-p", "0"], b"followed\n");
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            result => break result,
+        }
+    };
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(got.as_deref(), Ok("followed"));

@@ -83,7 +83,7 @@ Severity: **C** = wrong data / data loss / security, **B** = wrong result or han
 
 | # | Sev | Finding | Resolution | Status |
 |---|-----|---------|------------|--------|
-| X1 | M | Global mutable state; library code calls `os.Exit`, including inside goroutines. | RFC 0001 architecture. | fixed: `kaf-cli/tests/review.rs::only_the_cli_main_exits_the_process` (no `process::exit`/`unsafe` outside `main.rs`; `unsafe_code = "forbid"`) |
+| X1 | M | Global mutable state; library code calls `os.Exit`, including inside goroutines. | RFC 0001 architecture. | fixed: `kaf-cli/tests/review.rs::only_the_cli_main_exits_the_process` (no library calls to `process::exit`; the only `unsafe` is the reviewed read-only mapping in `kaf-cache/src/mmap.rs`, RFC 0010) |
 | X2 | M | Top-level errors printed to stdout; exit code always 1. | stderr, exit code table (RFC 0001). | fixed: errors on stderr, exit codes 0/1/2/3/4/5 (`kaf-cli/src/exit.rs::tests::codes`, `kaf-cli/tests/review.rs::exit_codes_distinguish_usage_not_found_and_errors`, `wrong_sasl_password_exits_4`). Code 5 is used by `group` partial results only |
 | X3 | M | Only tables; no machine-readable output for admin commands. | `-o json|yaml` everywhere. | fixed: `kaf-cli/tests/review.rs::admin_commands_have_json_output` |
 | X4 | M | Shell completion contacts the cluster and calls `errorExit` on failure. | Short timeout, cached, silent on failure. | fixed: dynamic completion with hard deadline, cache and silent failure (`kaf-cli/src/cmd/completion.rs`); `kaf-cli/tests/review.rs::completion_survives_a_closed_pipe` |

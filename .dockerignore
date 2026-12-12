@@ -9,6 +9,5 @@ examples
 tests
 scripts
 packaging
-asciicinema.*
 compose.yaml
 **/*.log

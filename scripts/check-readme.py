@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Runs the examples of README.md against a real broker and compares their output.
+
+Marked examples are fenced ```console blocks preceded by an HTML comment:
+
+  <!-- check -->        run the commands ("$ cmd" lines) and compare the output
+  <!-- check run -->    run the commands, only require exit status 0
+  <!-- check sr -->     like check, needs a Schema Registry (KAF_TEST_SCHEMA_REGISTRY)
+  <!-- check yaml -->   a ```yaml block: must load as a kaf config (kaf config view)
+
+Everything else in the block is the expected output. The comparison ignores differences in
+white space; a line with "…" matches any text at that place, a line that is only "…" matches
+any number of lines. Names the examples share with real clusters (orders, payments, ...) are
+rewritten to unique ones (docs-readme-<run>-orders) and everything the run created is deleted
+at the end. Each run uses an empty HOME, so no user config is read or written.
+
+Usage: KAF_TEST_BROKERS=localhost:9092 [KAF_TEST_SCHEMA_REGISTRY=http://localhost:8081] \
+       [KAF=target/debug/kaf] scripts/check-readme.py [README.md]
+Without KAF_TEST_BROKERS the script says so and exits 0 (like the integration tests).
+"""
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SHARED = ["big-orders", "orders-value", "orders", "payments-value", "payments", "billing"]
+
+
+def main() -> int:
+    readme = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "README.md"
+    brokers = os.environ.get("KAF_TEST_BROKERS")
+    if not brokers:
+        print("check-readme: KAF_TEST_BROKERS is not set, skipping")
+        return 0
+    registry = os.environ.get("KAF_TEST_SCHEMA_REGISTRY")
+    kaf = os.environ.get("KAF") or shutil.which("kaf")
+    if not kaf:
+        for cand in ("target/debug/kaf", "target/release/kaf"):
+            if (ROOT / cand).exists():
+                kaf = str(ROOT / cand)
+                break
+    if not kaf:
+        print("check-readme: no kaf binary (set KAF=...)", file=sys.stderr)
+        return 1
+
+    prefix = f"docs-readme-{secrets.token_hex(6)}"
+    name_re = re.compile(r"(?<![\w.-])(" + "|".join(SHARED) + r")(?![\w-])")
+    rename = lambda s: name_re.sub(lambda m: f"{prefix}-{m.group(1)}", s)
+
+    home = tempfile.mkdtemp(prefix="check-readme-")
+    bindir = Path(home) / "bin"
+    bindir.mkdir()
+    (bindir / "kaf").symlink_to(Path(kaf).resolve())
+    env = dict(os.environ, HOME=home, PATH=f"{bindir}:{os.environ['PATH']}", NO_COLOR="1", TERM="dumb")
+    for var in ("KAF_CONFIG", "KAF_CLUSTER", "KAF_BROKERS", "KAF_SCHEMA_REGISTRY", "KAF_VIA"):
+        env.pop(var, None)
+    if brokers != "localhost:9092":  # zero config means localhost:9092; anything else is passed in
+        env["KAF_BROKERS"] = brokers
+    # Only the examples marked "sr" see the registry, so that other output does not depend on it.
+    sr_env = dict(env, KAF_SCHEMA_REGISTRY=registry) if registry else env
+
+    text = readme.read_text()
+    blocks = re.findall(r"<!-- check( run| sr| yaml)? -->\n```(console|yaml)\n(.*?)```", text, re.S)
+    failures = ran = skipped = 0
+    try:
+        for flag, lang, body in blocks:
+            flag = flag.strip()
+            if flag == "sr" and not registry:
+                skipped += 1
+                continue
+            ran += 1
+            if lang == "yaml":
+                cfg = Path(home) / "check.yaml"
+                cfg.write_text(body)
+                p = subprocess.run([kaf, "--config", str(cfg), "config", "view"], env=env,
+                                   capture_output=True, text=True, cwd=ROOT)
+                if p.returncode != 0:
+                    failures += 1
+                    print(f"FAIL yaml block:\n{body}\n{p.stderr}")
+                continue
+            failures += run_console(body, flag, sr_env if flag == "sr" else env, rename)
+    finally:
+        cleanup(kaf, sr_env, prefix, registry)
+        shutil.rmtree(home, ignore_errors=True)
+    print(f"check-readme: {ran} examples run, {skipped} skipped (no registry), {failures} failed")
+    return 1 if failures else 0
+
+
+def run_console(body, flag, env, rename) -> int:
+    cmds = []  # (command, expected lines)
+    for line in body.splitlines():
+        if line.startswith("$ "):
+            cmds.append((rename(line[2:]), []))
+        elif cmds:
+            cmds[-1][1].append(rename(line))
+    bad = 0
+    for cmd, expected in cmds:
+        p = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True,
+                           cwd=ROOT, stdin=subprocess.DEVNULL)
+        actual = (p.stdout + p.stderr).splitlines()
+        if p.returncode != 0:
+            bad += 1
+            print(f"FAIL (exit {p.returncode}): {cmd}\n" + "\n".join(actual))
+        elif flag != "run" and not matches(expected, actual):
+            bad += 1
+            print(f"FAIL (output differs): {cmd}\n--- expected\n" + "\n".join(expected)
+                  + "\n--- actual\n" + "\n".join(actual))
+    return bad
+
+
+def norm(s: str) -> str:
+    return " ".join(s.split())
+
+
+def matches(expected, actual) -> bool:
+    exp = [norm(e) for e in expected if e.strip()]
+    act = [norm(a) for a in actual if a.strip()]
+    pats = []
+    for e in exp:
+        if e == "…":
+            pats.append(None)
+        else:
+            pats.append(re.compile("^" + ".*".join(re.escape(x) for x in e.split("…")) + "$"))
+    memo = {}
+
+    def go(i, j):
+        if (i, j) in memo:
+            return memo[(i, j)]
+        if i == len(pats):
+            r = j == len(act)
+        elif pats[i] is None:
+            r = go(i + 1, j) or (j < len(act) and go(i, j + 1))
+        else:
+            r = j < len(act) and pats[i].match(act[j]) is not None and go(i + 1, j + 1)
+        memo[(i, j)] = r
+        return r
+
+    return go(0, 0)
+
+
+def cleanup(kaf, env, prefix, registry) -> None:
+    def run(*args):
+        subprocess.run([kaf, *args], env=env, capture_output=True, stdin=subprocess.DEVNULL)
+
+    run("topic", "delete", f"{prefix}-*", "-y")
+    groups = subprocess.run([kaf, "groups", "-o", "name"], env=env, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL).stdout.split()
+    for group in groups:
+        if group.startswith(prefix + "-"):
+            run("group", "delete", group, "-y")
+    if registry:
+        for subject in (f"{prefix}-orders-value", f"{prefix}-payments-value"):
+            run("schema", "delete", subject, "-y")
+            run("schema", "delete", subject, "--permanent", "-y")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

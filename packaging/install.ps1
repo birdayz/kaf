@@ -106,7 +106,7 @@ try {
 
     Write-Host "Downloading $name"
     Invoke-WebRequest -Uri "$base/$name" -OutFile (Join-Path $tmp $name)
-    $line = Get-Content (Join-Path $tmp 'SHA256SUMS') | Where-Object { $_ -match "  $([regex]::Escape($name))$" } | Select-Object -First 1
+    $line = Get-Content (Join-Path $tmp 'SHA256SUMS') | Where-Object { $_ -match "^[0-9a-fA-F]{64} [ *]$([regex]::Escape($name))`$" } | Select-Object -First 1
     if (-not $line) { Fail "SHA256SUMS has no entry for $name" }
     $want = ($line -split '\s+')[0].ToLower()
     $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $name)).Hash.ToLower()

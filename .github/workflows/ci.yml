@@ -4,6 +4,7 @@
 #   check        clippy -D warnings + unit tests                          Linux, macOS, Windows
 #   integration  the KAF_TEST_* suites against Kafka 4.1, SASL Kafka,     Linux (docker compose)
 #                Redpanda and its Schema Registry
+#   k8s          Kubernetes live tests on a k3d cluster                   Linux (k3d)
 #   musl         the static release binary builds and runs                Linux
 #   msrv         the workspace builds with rust-version                   Linux
 #   deny         licenses, advisories, bans, sources (deny.toml)          Linux
@@ -117,7 +118,12 @@ jobs:
       - name: Start the brokers
         run: docker compose --profile redpanda --profile sasl up -d --wait --wait-timeout 300
       - name: Test suites (kaf-testkit gives every test unique names and cleans up after it)
-        run: cargo test --workspace --locked --no-fail-fast
+        run: |
+          : "${KAF_TEST_BROKERS:?}" "${KAF_TEST_SASL_BROKERS:?}" "${KAF_TEST_REDPANDA_BROKERS:?}"
+          : "${KAF_TEST_SCHEMA_REGISTRY:?}" "${KAF_TEST_REGISTRY_URL:?}"
+          cargo test --workspace --locked --no-fail-fast
+      - name: Verify the README examples
+        run: KAF=target/debug/kaf python3 scripts/check-readme.py
       - name: Exercise the weekly compatibility smoke test
         run: scripts/ci/smoke.sh
       - name: Leaked test resources (kaf-testkit sweep)
@@ -134,6 +140,47 @@ jobs:
       - name: Stop the brokers
         if: always()
         run: docker compose --profile redpanda --profile sasl down -v
+
+  # Kubernetes live tests (RFC 0007): discovery, port-forward, k8s:// via, mutual TLS from
+  # k8s-secret: references and the Schema Registry through the tunnel, on a real k3d cluster.
+  # scripts/ci/k8s.sh fails if any of them skips. kubectl is preinstalled on the runner.
+  k8s:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      K3D_VERSION: v5.9.0
+      K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
+      KAF_TEST_K3S_IMAGE: rancher/k3s:v1.32.5-k3s1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: k8s
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Install k3d (pinned release, checksum verified)
+        run: |
+          curl -fsSL --retry 5 -o /tmp/k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          echo "${K3D_SHA256}  /tmp/k3d" | sha256sum -c -
+          sudo install -m 0755 /tmp/k3d /usr/local/bin/k3d
+          k3d version
+      - name: Create the cluster (3-broker Kafka, Strimzi-shaped resources, Schema Registry stand-in)
+        run: crates/kaf-k8s/tests/k3d/setup.sh
+      - name: Kubernetes live tests
+        run: scripts/ci/k8s.sh
+      - name: Cluster state
+        if: failure()
+        run: |
+          export KUBECONFIG="$PWD/target/kaf-test.kubeconfig"
+          kubectl get pods,svc -A -o wide || true
+          kubectl -n k8s-kafka logs statefulset/kafka --all-containers --tail 100 || true
+      - name: Delete the cluster
+        if: always()
+        run: crates/kaf-k8s/tests/k3d/setup.sh delete
 
   # The release binary is a static musl build (docs/releasing.md): same target, features,
   # allocator and link flags as release.yml, in the debug profile to keep it quick.
