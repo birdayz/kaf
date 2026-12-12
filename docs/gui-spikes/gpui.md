@@ -127,6 +127,7 @@ up to date.
 
 1920×1080, scale 1, headless sway on the RX 7900 XTX (RADV, GLES2 compositor), release build,
 synthetic data unless noted; PNGs quantized to 96 colors. Dark first, light where it differs.
+These prototype images predate the contrast adjustments to both desktop themes.
 
 | | |
 |---|---|

@@ -92,6 +92,43 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// The post-save connection check reports a nested secret error without
+/// printing the embedded cause a second time.
+#[test]
+fn config_add_reports_missing_secret_once() {
+    let dir = sandbox();
+    let out = kaf(dir.path())
+        .env_remove("KAF_DIAG_MISSING")
+        .args([
+            "config",
+            "add",
+            "generic",
+            "demo",
+            "--bootstrap",
+            "127.0.0.1:1",
+            "--no-sr-probe",
+            "--security-protocol",
+            "SASL_PLAINTEXT",
+            "--sasl-mechanism",
+            "PLAIN",
+            "--username",
+            "test",
+            "--password",
+            "env:KAF_DIAG_MISSING",
+        ])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(r#"Could not connect to "demo""#), "{err}");
+    assert_eq!(
+        err.matches("environment variable KAF_DIAG_MISSING is not set")
+            .count(),
+        1,
+        "{err}"
+    );
+}
+
 #[test]
 fn plugin_keeps_registry_context_after_cache_option() {
     let dir = sandbox();

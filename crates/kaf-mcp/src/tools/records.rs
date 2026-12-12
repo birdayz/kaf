@@ -416,7 +416,6 @@ where
     };
     let exact = args.decode == Some(false);
     let (mut stream, decoding, cluster) = open(start).await?;
-    let source = stream.source().to_string();
     let read = read_records(
         &mut stream,
         &filter,
@@ -427,7 +426,7 @@ where
         deadline,
     )
     .await;
-    stream.close().await;
+    let source = stream.finish().await.to_string();
     let (records, next, truncated) = read.map_err(|e| ToolError::from_client(e, &cluster))?;
     let positions = next
         .into_iter()
@@ -450,11 +449,12 @@ where
 
 type Positions = BTreeMap<i32, (i64, Option<i64>)>;
 
-/// Where `read_records` gets its batches (a real stream, or a scripted one in tests).
-#[allow(async_fn_in_trait)]
+/// The stream lifecycle shared with the paused-clock tests, which simulate
+/// both a slow open and slow batches without a real broker.
 trait BatchSource {
-    fn source(&self) -> &'static str;
-    async fn close(self);
+    /// Report the final source and release the stream. Consuming self makes
+    /// it impossible to sample the fetch counters before reading the batches.
+    async fn finish(self) -> &'static str;
     /// Next offset and end snapshot per partition before anything is read.
     fn initial_positions(&self) -> Positions;
     async fn next_batch(
@@ -463,13 +463,12 @@ trait BatchSource {
 }
 
 impl BatchSource for RecordSource {
-    fn source(&self) -> &'static str {
-        RecordSource::source(self)
-    }
-
-    async fn close(self) {
+    async fn finish(self) -> &'static str {
+        // A cold or partial cache miss is only known after next_batch.
+        let source = self.source();
         // A failure releasing connections does not invalidate the read.
-        let _ = RecordSource::close(self).await;
+        let _ = self.close().await;
+        source
     }
 
     fn initial_positions(&self) -> Positions {
@@ -1024,16 +1023,15 @@ mod tests {
 
     /// Scripted source: each batch is delivered after its delay.
     struct Script {
+        fetched: bool,
         positions: Positions,
         batches: std::collections::VecDeque<(Duration, Vec<kaf_core::record::Record>)>,
     }
 
     impl BatchSource for Script {
-        fn source(&self) -> &'static str {
-            "broker"
+        async fn finish(self) -> &'static str {
+            if self.fetched { "broker" } else { "cache" }
         }
-
-        async fn close(self) {}
 
         fn initial_positions(&self) -> Positions {
             self.positions.clone()
@@ -1046,6 +1044,7 @@ mod tests {
                 return Ok(None);
             };
             tokio::time::sleep(delay).await;
+            self.fetched = true;
             Ok(Some(batch))
         }
     }
@@ -1065,6 +1064,7 @@ mod tests {
 
     fn script(batches: Vec<(Duration, Vec<kaf_core::record::Record>)>) -> Script {
         Script {
+            fetched: false,
             positions: BTreeMap::from([(0, (5, Some(8)))]),
             batches: batches.into(),
         }
@@ -1139,6 +1139,7 @@ mod tests {
         // Batch 1 arrives at 6 s; batch 2 would arrive at 9 s, after the
         // 8 s cutoff. A clock started after setup would have allowed it.
         assert!(out.truncated);
+        assert_eq!(out.source, "broker");
         assert_eq!(out.records.len(), 1);
         assert_eq!(out.positions[0].next_offset, 6);
         assert!(tokio::time::Instant::now() - started <= CONSUME_DEADLINE);

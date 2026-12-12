@@ -25,7 +25,7 @@ use crate::json::{self, Tok};
 use crate::model::*;
 use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, StopReason, TopicRow};
 use crate::store::{Filter, Store, fuzzy, human_bytes, human_count};
-use crate::theme::{MONO_FONT, Mode, Theme, UI_FONT, size};
+use crate::theme::{MONO_FONT, Mode, PILL_TINT, Theme, UI_FONT, size};
 use groups::{GroupDetailState, GroupsState};
 use schemas::{SchemasState, SubjectState};
 
@@ -3215,14 +3215,7 @@ impl KafApp {
         if let Some(re) = m.filter.regex() {
             for mm in re.find_iter(val.as_bytes()).take(8) {
                 if val.is_char_boundary(mm.start()) && val.is_char_boundary(mm.end()) {
-                    extra.push((
-                        mm.start()..mm.end(),
-                        HighlightStyle {
-                            color: Some(t.text),
-                            background_color: Some(t.match_bg),
-                            ..Default::default()
-                        },
-                    ));
+                    extra.push((mm.start()..mm.end(), t.match_highlight()));
                 }
             }
         }
@@ -3336,7 +3329,7 @@ impl KafApp {
                                 .flex()
                                 .items_center()
                                 .rounded(px(4.))
-                                .bg(schemas::format_color(t, &c.format).opacity(0.13))
+                                .bg(schemas::format_color(t, &c.format).opacity(PILL_TINT))
                                 .text_color(schemas::format_color(t, &c.format))
                                 .text_size(px(size::XS))
                                 .font_family(UI_FONT)
@@ -3560,7 +3553,7 @@ impl KafApp {
                                         .flex()
                                         .items_center()
                                         .rounded(px(5.))
-                                        .bg(schemas::format_color(t, &c.format).opacity(0.13))
+                                        .bg(schemas::format_color(t, &c.format).opacity(PILL_TINT))
                                         .text_color(schemas::format_color(t, &c.format))
                                         .text_size(px(size::XS))
                                         .child(c.short()),

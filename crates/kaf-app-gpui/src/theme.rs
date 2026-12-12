@@ -2,7 +2,7 @@
 //! follow the same structure as the `kaf-design` tokens, but the values are the preview's
 //! own palette. The app does not depend on that crate and tests contrast separately.
 
-use gpui::{Hsla, Rgba, rgb, rgba};
+use gpui::{HighlightStyle, Hsla, Rgba, rgb, rgba};
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -137,6 +137,15 @@ impl Theme {
         }
     }
 
+    /// Set the foreground too: syntax colors can lose contrast against the hit background.
+    pub fn match_highlight(&self) -> HighlightStyle {
+        HighlightStyle {
+            color: Some(self.text),
+            background_color: Some(self.match_bg),
+            ..Default::default()
+        }
+    }
+
     pub fn partition_color(&self, p: i32) -> Hsla {
         self.data[p.unsigned_abs() as usize % self.data.len()]
     }
@@ -195,7 +204,11 @@ mod tests {
                     for fg in [t.text, t.text_faint, t.syn_string, t.syn_null, t.syn_punct] {
                         check(fg, bg);
                     }
-                    check(t.text, bg.blend(t.match_bg));
+                    let hit = t.match_highlight();
+                    check(
+                        hit.color.expect("hit text"),
+                        bg.blend(hit.background_color.expect("hit background")),
+                    );
                     for fg in [
                         t.text_muted,
                         t.accent,

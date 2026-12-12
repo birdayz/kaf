@@ -37,8 +37,8 @@ These are release blockers, measured in CI or in a review checklist:
 
 ## Design system (`docs/design/`)
 
-Single source of truth: Rust constants in the `kaf-design` crate
-(`crates/kaf-design/src/tokens.rs`), used by the TUI. The desktop preview keeps its
+The TUI's source of truth is the set of Rust constants in the `kaf-design` crate
+(`crates/kaf-design/src/tokens.rs`). The desktop preview keeps its
 own palette in `kaf-app-gpui/src/theme.rs`, with the same semantic roles but different values;
 it does not depend on `kaf-design`. The preview checks the contrast of text, syntax, pills
 and buttons in its own theme tests, including selection and hover backgrounds. The two

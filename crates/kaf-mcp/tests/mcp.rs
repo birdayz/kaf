@@ -465,6 +465,53 @@ fn ok(r: &CallToolResult) -> Value {
     r.structured_content.clone().expect("structured content")
 }
 
+/// RFC 0010: a read that fetches even part of its records reports "broker".
+/// Opening a cache-backed stream does not yet tell us which source it used.
+#[tokio::test]
+async fn consume_reports_cold_warm_and_partial_cache_reads() {
+    let Some(brokers) = brokers() else { return };
+    let guard = kaf_testkit::Cleanup::new(&brokers);
+    let topic = guard.topic(kaf_testkit::unique("mcp-it"));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({"cache": {"dir": dir.path()}}).to_string();
+    let sel = Selection {
+        brokers: Some(vec![brokers]),
+        ..Default::default()
+    };
+    let c = connect(&cfg, sel, Tier::Admin).await;
+    let created = ok(&call(&c, "create_topic", json!({"name": topic, "partitions": 1})).await);
+    assert_eq!(created["created"], true);
+
+    let read = json!({"topic": topic});
+    // The server honors KAF_CACHE even with a cache dir in the config.
+    let mode = std::env::var("KAF_CACHE").ok().and_then(|v| v.parse().ok());
+    let mut warm_source = if mode == Some(kaf_core::cache::CacheMode::Off) {
+        "broker"
+    } else {
+        "cache"
+    };
+    for (count, value) in [(1, "first"), (2, "second")] {
+        let write = json!({"topic": topic, "records": [{"value": value}]});
+        let sent = ok(&call(&c, "produce", write).await);
+        assert_eq!(sent["results"][0]["offset"], count - 1);
+        if count == 1 {
+            let description = ok(&call(&c, "describe_topic", read.clone()).await);
+            if description["topic_id"].is_null() {
+                assert_eq!(std::env::var("KAF_TEST_NO_TOPIC_IDS").as_deref(), Ok("1"));
+                warm_source = "broker";
+            }
+        }
+        // First pass: cold or a cached prefix plus one fresh record.
+        let fresh = ok(&call(&c, "consume", read.clone()).await);
+        assert_eq!(fresh["source"], "broker", "{fresh}");
+        assert_eq!(fresh["records"].as_array().unwrap().len(), count);
+        assert_eq!(fresh["records"][count - 1]["value"], value);
+        let warm = ok(&call(&c, "consume", read.clone()).await);
+        assert_eq!(warm["source"], warm_source, "{warm}");
+        assert_eq!(warm["records"], fresh["records"]);
+    }
+}
+
 #[tokio::test]
 async fn topic_tools_against_broker() {
     let Some(c) = broker_client(Tier::Admin).await else {
