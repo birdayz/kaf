@@ -225,12 +225,27 @@ pub fn merge(
 
 /// Reads `path` (missing = empty), merges kaf in and writes it back
 /// atomically, keeping a `.bak` copy of a previous file.
+///
+/// Fails closed on a dangling symlink (the config is not replaced by a
+/// regular file). A symlinked config stays a symlink: the real file is
+/// updated, and its `.bak` sits next to it.
 pub fn install_file(
     path: &Path,
     client: McpClient,
     name: &str,
     launch: &Launch,
 ) -> Result<Change, InstallError> {
+    let write_err = |source| InstallError::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::metadata(path).is_err()
+    {
+        return Err(write_err(std::io::Error::other(
+            "it is a symlink to a missing file; create the target or remove the link",
+        )));
+    }
     let existing = match fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -245,55 +260,78 @@ pub fn install_file(
     if change == Change::Unchanged {
         return Ok(change);
     }
-    let write_err = |source| InstallError::Write {
-        path: path.to_path_buf(),
-        source,
-    };
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(write_err)?;
     }
-    if existing.is_some() {
-        fs::copy(path, backup_path(path)).map_err(write_err)?;
-    }
-    // A symlinked config (e.g. into a dotfiles repo) stays a symlink: the
-    // temp file is written next to, and renamed over, the real file.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let tmp = target.with_extension("json.kaf-tmp");
-    write_like(&tmp, text.as_bytes(), fs::metadata(&target).ok().as_ref()).map_err(write_err)?;
-    if let Err(e) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(write_err(e));
+    let original = fs::metadata(&target).ok();
+    if let Some(old) = &existing {
+        // Not fs::copy: that would follow a .bak symlink and overwrite its
+        // target. The rename replaces the .bak entry itself.
+        let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let bak = backup_path(if linked { &target } else { path });
+        atomic_write(&bak, old.as_bytes(), original.as_ref()).map_err(write_err)?;
     }
+    atomic_write(&target, text.as_bytes(), original.as_ref()).map_err(write_err)?;
     Ok(change)
 }
 
-/// Writes `bytes` to `path` with the permissions of the file it will replace
-/// (`original`). Client configs often hold other servers' tokens, so a new
-/// file is private (0600 on Unix) and the secret never sits in a file that is
-/// readable by others, not even briefly.
-fn write_like(path: &Path, bytes: &[u8], original: Option<&fs::Metadata>) -> std::io::Result<()> {
+/// Attempts at finding an unused temp name.
+const TEMP_ATTEMPTS: u32 = 16;
+
+/// Replaces `dest` with `bytes` atomically: the content goes to a
+/// fresh sibling created with `create_new` (never an existing file or symlink),
+/// gets the permissions of `original` (0600 on Unix when there is none) before
+/// any data is written, and is renamed over `dest`. The temp file is removed on
+/// every error path. Client configs often hold other servers' tokens, so the
+/// content is never readable by others, not even briefly.
+fn atomic_write(dest: &Path, bytes: &[u8], original: Option<&fs::Metadata>) -> std::io::Result<()> {
     use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(original.map_or(0o600, |m| m.permissions().mode() & 0o7777));
-    }
-    let mut file = options.open(path)?;
-    // The creation mode is subject to the umask and ignored for a leftover
-    // temp file; set it explicitly.
-    if let Some(m) = original {
-        file.set_permissions(m.permissions())?;
-    } else {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not a file path"))?
+        .to_string_lossy()
+        .into_owned();
+    let mut last = None;
+    for _ in 0..TEMP_ATTEMPTS {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let tmp = dest.with_file_name(format!(
+            ".{file_name}.kaf-tmp-{}-{}-{nanos:x}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = match options.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let written = (|| {
+            if let Some(m) = original {
+                file.set_permissions(m.permissions())?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()
+        })();
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&tmp, dest));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        return result;
     }
-    file.write_all(bytes)?;
-    file.sync_all()
+    Err(last.unwrap_or_else(|| std::io::Error::other("no unused temporary file name")))
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -468,5 +506,80 @@ mod tests {
         );
         assert!(fs::read_to_string(&real).unwrap().contains("\"kaf\""));
         assert_eq!(mode(&real), 0o640);
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("kaf-tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_when_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Renaming a file over a directory fails: no temp file may remain.
+        let dest = dir.path().join("config.json");
+        fs::create_dir(&dest).unwrap();
+        assert!(atomic_write(&dest, b"{}", None).is_err());
+        assert!(
+            leftovers(dir.path()).is_empty(),
+            "{:?}",
+            leftovers(dir.path())
+        );
+        // A missing parent directory fails without creating anything.
+        assert!(atomic_write(&dir.path().join("nope").join("c.json"), b"{}", None).is_err());
+        // Success leaves only the destination.
+        let ok = dir.path().join("ok.json");
+        atomic_write(&ok, b"{}", None).unwrap();
+        atomic_write(&ok, b"[]", None).unwrap();
+        assert_eq!(fs::read_to_string(&ok).unwrap(), "[]");
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_does_not_follow_planted_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "precious").unwrap();
+
+        // A .bak symlink is replaced, not followed.
+        let path = dir.path().join("mcp.json");
+        fs::write(&path, r#"{"mcpServers": {}}"#).unwrap();
+        symlink(&victim, backup_path(&path)).unwrap();
+        install_file(&path, McpClient::Cursor, "kaf", &launch()).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        let bak = backup_path(&path);
+        assert!(!fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), r#"{"mcpServers": {}}"#);
+
+        // The old predictable temp name is not used at all.
+        let path2 = dir.path().join("other.json");
+        symlink(&victim, dir.path().join("other.json.kaf-tmp")).unwrap();
+        install_file(&path2, McpClient::Cursor, "kaf", &launch()).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(path2.exists());
+        assert!(
+            leftovers(dir.path())
+                .iter()
+                .all(|n| n == "other.json.kaf-tmp")
+        );
+
+        // A dangling config symlink is an error and stays as it is.
+        let missing = dir.path().join("missing.json");
+        let link = dir.path().join("dangling.json");
+        symlink(&missing, &link).unwrap();
+        let e = install_file(&link, McpClient::Cursor, "kaf", &launch()).unwrap_err();
+        assert!(matches!(e, InstallError::Write { .. }), "{e}");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing.exists());
     }
 }
