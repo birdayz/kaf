@@ -450,65 +450,53 @@ impl Encoder {
                 schema.schema_type()
             ))
         };
-        let mut body = Vec::new();
-        match (&*schema.compiled, &schema.message) {
-            (Compiled::Avro(a), _) => body = a.encode(value).map_err(fail)?,
+        let id = match self.opts.placement {
+            IdPlacement::Prefix => schema
+                .info
+                .id
+                .map(SchemaId::Id)
+                .ok_or_else(|| fail("schema has no ID".into()))?,
+            IdPlacement::PrefixGuid | IdPlacement::Header => schema
+                .info
+                .guid
+                .as_deref()
+                .and_then(|g| Uuid::parse_str(g).ok())
+                .map(SchemaId::Guid)
+                .ok_or_else(|| fail("schema has no valid GUID".into()))?,
+        };
+        let mut framing = wire::header_value(id);
+        let body = match (&*schema.compiled, &schema.message) {
+            (Compiled::Avro(a), _) => a.encode(value).map_err(fail)?,
             (Compiled::Protobuf(_), Some((m, idx))) => {
-                wire::write_message_indexes(idx, &mut body);
-                body.extend(protobuf::encode(m, value).map_err(fail)?);
+                // Confluent SchemaId.guidToBytes includes the indexes in the header.
+                wire::write_message_indexes(idx, &mut framing);
+                protobuf::encode(m, value).map_err(fail)?
             }
             (Compiled::Protobuf(_), None) => return Err(fail("no message type selected".into())),
             (Compiled::Json(j), _) => {
                 if self.opts.validate {
                     j.validate(value).map_err(fail)?;
                 }
-                body = serde_json::to_vec(value).map_err(|e| fail(e.to_string()))?;
+                serde_json::to_vec(value).map_err(|e| fail(e.to_string()))?
             }
-        }
-        let guid = || {
-            schema
-                .info
-                .guid
-                .as_deref()
-                .and_then(|g| Uuid::parse_str(g).ok())
-                .map(SchemaId::Guid)
-                .ok_or_else(|| fail("schema has no valid GUID".into()))
         };
-        Ok(match self.opts.placement {
-            IdPlacement::Prefix => {
-                let id = schema
-                    .info
-                    .id
-                    .ok_or_else(|| fail("schema has no ID".into()))?;
-                let mut out = Vec::with_capacity(body.len() + 5);
-                wire::write_id(SchemaId::Id(id), &mut out);
-                out.extend(body);
-                Encoded {
-                    bytes: out,
-                    header: None,
-                }
-            }
-            IdPlacement::PrefixGuid => {
-                let mut out = Vec::with_capacity(body.len() + 17);
-                wire::write_id(guid()?, &mut out);
-                out.extend(body);
-                Encoded {
-                    bytes: out,
-                    header: None,
-                }
-            }
-            IdPlacement::Header => {
-                let name = if schema.is_key {
-                    wire::KEY_SCHEMA_ID_HEADER
-                } else {
-                    wire::VALUE_SCHEMA_ID_HEADER
-                };
-                Encoded {
-                    bytes: body,
-                    header: Some((name, wire::header_value(guid()?))),
-                }
-            }
-        })
+        if self.opts.placement == IdPlacement::Header {
+            let name = if schema.is_key {
+                wire::KEY_SCHEMA_ID_HEADER
+            } else {
+                wire::VALUE_SCHEMA_ID_HEADER
+            };
+            Ok(Encoded {
+                bytes: body,
+                header: Some((name, framing)),
+            })
+        } else {
+            framing.extend(body);
+            Ok(Encoded {
+                bytes: framing,
+                header: None,
+            })
+        }
     }
 }
 

@@ -31,7 +31,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SHARED = ["demo-orders", "big-orders", "orders-value", "orders", "payments-value", "payments", "billing"]
+SUBJECTS = ["orders-value", "payments-value", "refunds-value", "customers-value"]
+SHARED = ["demo-orders", "big-orders", "orders", "payments", "refunds", "customers", "billing", *SUBJECTS]
 
 
 def main() -> int:
@@ -186,7 +187,8 @@ def cleanup(kaf, env, prefix, registry) -> None:
         if group.startswith(prefix + "-"):
             run("group", "delete", group, "-y")
     if registry:
-        for subject in (f"{prefix}-orders-value", f"{prefix}-payments-value"):
+        for name in SUBJECTS:
+            subject = f"{prefix}-{name}"
             run("schema", "delete", subject, "-y")
             run("schema", "delete", subject, "--permanent", "-y")
 

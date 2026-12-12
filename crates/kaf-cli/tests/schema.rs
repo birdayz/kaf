@@ -208,6 +208,53 @@ fn avro_with_references_round_trips_through_jsonl() {
 }
 
 #[test]
+fn framed_null_and_raw_bytes_survive_jsonl_replay() {
+    let Some(e) = env() else { return };
+    let src = e.topic("nullable");
+    let dst = e.topic("nullable-copy");
+    let bytes = e.file("key.avsc", r#""bytes""#);
+    // Redpanda 23 predates JSON Schema. An Avro null branch has the same
+    // JSON representation and must not become a Kafka tombstone either.
+    let (schema, format) = if kaf_testkit::redpanda_23() {
+        (e.file("nullable.avsc", r#"["null","string"]"#), "avro")
+    } else {
+        (e.file("nullable.json", r#"{"title":"Nullable","type":["null","string"],"$schema":"http://json-schema.org/draft-07/schema#"}"#), "json")
+    };
+    e.ok(
+        &[
+            "produce",
+            &src,
+            "--register",
+            "--key-schema-file",
+            &bytes,
+            "--value-schema-file",
+            &schema,
+            "--validate",
+            "-K",
+            ":",
+        ],
+        br#""\u0002\u00ff":null
+"#,
+    );
+    e.ok(&["produce", &src, "--tombstone", "-k", "deleted"], b"");
+    let lines = e.ok(&["consume", &src, "--validate", "-o", "jsonl"], b"");
+    e.ok(
+        &["produce", &dst, "--input", "jsonl", "--validate"],
+        lines.as_bytes(),
+    );
+    let rows = e.jsonl(&dst);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "\u{2}ÿ");
+    assert_eq!(rows[0]["key_schema"]["format"], "avro");
+    assert!(rows[0]["value"].is_null());
+    assert_eq!(rows[0]["value_encoding"], "json");
+    assert_eq!(rows[0]["value_schema"]["format"], format);
+    assert!(rows[1]["value"].is_null());
+    assert!(rows[1].get("value_encoding").is_none());
+    assert!(rows[1].get("value_schema").is_none());
+}
+
+#[test]
 fn protobuf_message_types_and_local_protos() {
     let Some(e) = env() else { return };
     let topic = e.topic("pay");

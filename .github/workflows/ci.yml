@@ -3,7 +3,7 @@
 #   lint         fmt, MSRV consistency                                    Linux
 #   check        clippy -D warnings + unit tests                          Linux, macOS, Windows
 #   integration  the KAF_TEST_* suites against Kafka 4.1, SASL Kafka,     Linux (docker compose)
-#                Redpanda and its Schema Registry
+#                Redpanda, Schema Registry (Redpanda and Confluent)
 #   k8s          Kubernetes live tests on a k3d cluster                   Linux (k3d)
 #   musl         the static release binary builds and runs                Linux
 #   msrv         the workspace builds with rust-version                   Linux
@@ -139,6 +139,26 @@ jobs:
           fi
           grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' integration.log
           grep -Fxq 'test compacted_topics_are_revalidated_each_session ... ok' integration.log
+      - name: Confluent Schema Registry (Avro, JSON Schema and Protobuf, including GUID headers)
+        shell: bash
+        env:
+          KAF_TEST_SCHEMA_REGISTRY: http://127.0.0.1:28081
+        run: |
+          # The disposable broker advertises localhost:9092. Use the runner's
+          # network and bind only to loopback. Redpanda has no GUID endpoint.
+          container=$(docker run --detach --network host \
+            -e SCHEMA_REGISTRY_HOST_NAME=localhost \
+            -e SCHEMA_REGISTRY_LISTENERS="$KAF_TEST_SCHEMA_REGISTRY" \
+            -e SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS=PLAINTEXT://localhost:9092 \
+            -e SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR=1 \
+            confluentinc/cp-schema-registry:8.4.1@sha256:fbc6b579ae0df2a978871653f868f6a6c398ebb305e53745a7b36dd13b8adc87)
+          trap 'docker rm -fv "$container"' EXIT
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+            "$KAF_TEST_SCHEMA_REGISTRY/schemas/types" || { docker logs --tail 100 "$container"; exit 1; }
+          cargo test --locked -p kaf --test cross_client -- --ignored --exact confluent_registry_codec_matrix \
+            --nocapture --color never 2>&1 | tee confluent.log
+          grep -Fxq 'test confluent_registry_codec_matrix ... ok' confluent.log
+          if grep -F '; skipping' confluent.log; then exit 1; fi
       - name: Verify the README and user guide examples
         run: |
           python3 scripts/test_check_readme.py

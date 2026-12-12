@@ -141,14 +141,24 @@ async fn guid_unsupported_registry_is_reported_clearly() {
 async fn encoder_header_and_guid_placements() {
     let version =
         json!({"subject":"orders-value","version":3,"id":7,"guid":GUID,"schema":AVRO}).to_string();
-    let m = serve(vec![route(
-        "GET",
-        "/subjects/orders-value/versions/latest",
-        200,
-        &version,
-    )])
+    let m = serve(vec![
+        route(
+            "GET",
+            "/subjects/orders-value/versions/latest",
+            200,
+            &version,
+        ),
+        route("GET", "/schemas/ids/7", 200, &schema_body()),
+        route(
+            "GET",
+            &format!("/schemas/guids/{GUID}"),
+            200,
+            &schema_body(),
+        ),
+    ])
     .await;
     let reg = client(&m.url);
+    let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
     let sel = SchemaSelector::parse("auto", None).unwrap();
     for (placement, check) in [
         (IdPlacement::Prefix, vec![0u8, 0, 0, 0, 7, 0x54]),
@@ -171,17 +181,85 @@ async fn encoder_header_and_guid_placements() {
         assert_eq!(s.info.subject.as_deref(), Some("orders-value"));
         let out = e.encode(&s, &json!({"id": 42})).unwrap();
         assert_eq!(out.bytes, check, "{placement:?}");
-        if placement == IdPlacement::Header {
-            let (name, value) = out.header.unwrap();
-            assert_eq!(name, wire::VALUE_SCHEMA_ID_HEADER);
-            assert_eq!(
-                wire::parse_header_value(&value),
-                Some(SchemaId::Guid(Uuid::parse_str(GUID).unwrap()))
-            );
-        }
-        // Encode → decode round trip through the same mock.
-        let _ = DecodeAs::Auto;
+        let headers: Vec<_> = out.header.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        let got = decoder
+            .decode("orders", &headers, &out.bytes, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.value, json!({"id":42}));
+        assert_eq!(got.schema.unwrap().source, s.info.source);
     }
+}
+
+#[tokio::test]
+async fn protobuf_header_indexes_select_nested_message_even_with_empty_payload() {
+    // Audit C10: indexes belong to the header. Check independent wire bytes
+    // rather than relying on our encoder and decoder agreeing with each other.
+    let proto =
+        r#"syntax = "proto3"; message First {} message Outer { message Inner { int32 n = 1; } }"#;
+    let schema = json!({"schemaType":"PROTOBUF", "schema":proto});
+    let m = serve(vec![route(
+        "GET",
+        &format!("/schemas/guids/{GUID}"),
+        200,
+        &schema.to_string(),
+    )])
+    .await;
+    let reg = client(&m.url);
+    let decoder = Decoder::new(
+        Some(reg.clone()),
+        DecoderOptions {
+            key: DecodeAs::Protobuf,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let encoder = Encoder::new(
+        reg,
+        EncoderOptions {
+            placement: IdPlacement::Header,
+            ..Default::default()
+        },
+    );
+    let guid = Uuid::parse_str(GUID).unwrap();
+    let s = encoder
+        .resolve("t", &SchemaSelector::Guid(guid), true, Some("Outer.Inner"))
+        .await
+        .unwrap();
+    let mut id = vec![1];
+    id.extend_from_slice(guid.as_bytes());
+    let mut header = id.clone();
+    header.extend([4, 2, 0]); // [1, 0]
+    let headers = [(wire::KEY_SCHEMA_ID_HEADER, Some(&header))];
+    for (n, payload) in [(0, &[][..]), (42, &[8, 42])] {
+        let value = json!({"n": n});
+        let out = encoder.encode(&s, &value).unwrap();
+        assert_eq!(out.header, Some(("__key_schema_id", header.clone())));
+        assert_eq!(out.bytes, payload);
+        let got = decoder
+            .decode("t", &headers, payload, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.value, value);
+        assert_eq!(
+            got.schema.unwrap().message_type.as_deref(),
+            Some("Outer.Inner")
+        );
+    }
+    // Compatibility with old kaf: a bare GUID header and indexes in the key.
+    let old = [(wire::KEY_SCHEMA_ID_HEADER, Some(&id))];
+    let got = decoder
+        .decode("t", &old, &[4, 2, 0, 8, 42], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, json!({"n":42}));
+    header.push(0);
+    let bad = [(wire::KEY_SCHEMA_ID_HEADER, Some(header))];
+    let err = decoder.decode("t", &bad, &[8, 42], true).await.unwrap_err();
+    assert!(err.to_string().contains("unexpected bytes"), "{err}");
 }
 
 #[tokio::test]

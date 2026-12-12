@@ -144,7 +144,9 @@ orders                                            12 partitions · RF 3 · compa
 - `value`/`key`/header `value`: embedded JSON when the bytes are JSON (or were
   decoded from Avro/Protobuf/JSON Schema), so `jq '.value.amount'` works directly;
   a string for other UTF-8; base64 string for binary. `*_encoding` is `json`,
-  `utf8` or `base64` and tells which. `null` means null; `""` means empty.
+  `utf8` or `base64` and tells which. An unencoded `null` means a missing key,
+  tombstone or null header. With `*_encoding: "json"`, `null` is a JSON document
+  (including a schema-decoded null), not a tombstone. `""` means empty.
 - `--exact` never embeds JSON: values are the original bytes as `utf8`/`base64`
   strings, for byte-exact copies (embedded JSON is re-serialized compactly on produce).
 - `value_schema`/`key_schema` (RFC 0005) let produce re-encode decoded values with

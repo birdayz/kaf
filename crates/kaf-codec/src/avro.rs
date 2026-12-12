@@ -65,8 +65,27 @@ impl AvroCodec {
         self.schema.name().map(|n| n.fullname(None))
     }
 
-    /// Decodes one Avro datum; trailing bytes are an error.
+    // KafkaAvroSerializer checks the *physical* type of the root schema.
+    // Bytes fields inside records, arrays and unions keep their Avro length.
+    fn raw_bytes(&self) -> bool {
+        match &self.schema {
+            Schema::Bytes | Schema::BigDecimal | Schema::Uuid(UuidSchema::Bytes) => true,
+            Schema::Decimal(d) => matches!(d.inner, InnerDecimalSchema::Bytes),
+            _ => false,
+        }
+    }
+
+    /// Decodes one Confluent Avro payload; trailing bytes are an error.
     pub fn decode(&self, bytes: &[u8], style: AvroJson) -> Result<Json, String> {
+        if self.raw_bytes() {
+            if matches!(self.schema, Schema::Bytes) {
+                return Ok(code_points(bytes));
+            }
+            let value = AV::Bytes(bytes.to_vec())
+                .resolve(&self.schema)
+                .map_err(|e| e.to_string())?;
+            return self.to_json(&value, &self.schema, style);
+        }
         let all: Vec<&Schema> = self
             .schemata
             .iter()
@@ -88,9 +107,12 @@ impl AvroCodec {
         self.to_json(&value, &self.schema, style)
     }
 
-    /// Encodes JSON (plain or Avro JSON style) as an Avro datum.
+    /// Encodes JSON (plain or Avro JSON style) as a Confluent Avro payload.
     pub fn encode(&self, json: &Json) -> Result<Vec<u8>, String> {
         let value = self.json_to_avro(json, &self.schema, "$")?;
+        if let AV::Bytes(raw) = value {
+            return Ok(raw);
+        }
         let all: Vec<&Schema> = self
             .schemata
             .iter()
@@ -101,7 +123,19 @@ impl AvroCodec {
             .map_err(|e| e.to_string())?
             .build()
             .map_err(|e| e.to_string())?;
-        writer.write_value_to_vec(value).map_err(|e| e.to_string())
+        let mut datum = writer
+            .write_value_to_vec(value)
+            .map_err(|e| e.to_string())?;
+        if self.raw_bytes() {
+            // Bytes-backed logical types: let Avro do the conversion, then
+            // remove just the outer length (one zigzag varint).
+            let end = datum
+                .iter()
+                .position(|b| b & 0x80 == 0)
+                .ok_or("missing Avro bytes length")?;
+            datum.drain(..=end);
+        }
+        Ok(datum)
     }
 
     fn resolve<'a>(&'a self, s: &'a Schema) -> Result<&'a Schema, String> {
@@ -884,6 +918,51 @@ mod tests {
         let e = c.encode(&json!("12.345")).unwrap_err();
         assert!(e.contains("fractional digits"), "{e}");
         assert!(c.encode(&json!("12.34")).is_ok());
+    }
+
+    #[test]
+    fn confluent_top_level_bytes_have_no_length() {
+        let raw = AvroCodec::parse(r#""bytes""#, &[]).unwrap();
+        for bytes in [&[][..], &[0], &[2, 0xff], &[0x80; 128]] {
+            let text = code_points(bytes);
+            assert_eq!(raw.encode(&text).unwrap(), bytes);
+            for style in [AvroJson::Plain, AvroJson::Avro] {
+                assert_eq!(raw.decode(bytes, style).unwrap(), text);
+            }
+        }
+        let nested = AvroCodec::parse(
+            r#"{"type":"record","name":"Blob","fields":[{"name":"data","type":"bytes"}]}"#,
+            &[],
+        )
+        .unwrap();
+        let value = json!({"data":"ÿ"});
+        assert_eq!(nested.encode(&value).unwrap(), [2, 0xff]);
+        assert_eq!(nested.decode(&[2, 0xff], AvroJson::Plain).unwrap(), value);
+    }
+
+    #[test]
+    fn confluent_bytes_logical_types() {
+        for (schema, input, wire) in [
+            (
+                r#"{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}"#,
+                "12.50",
+                &[4, 226][..],
+            ),
+            (
+                r#"{"type":"bytes","logicalType":"uuid"}"#,
+                "01010101-0101-0101-0101-010101010101",
+                &[1; 16],
+            ),
+            (
+                r#"{"type":"bytes","logicalType":"big-decimal"}"#,
+                "12.50",
+                &[4, 4, 226, 4],
+            ),
+        ] {
+            let c = AvroCodec::parse(schema, &[]).unwrap();
+            assert_eq!(c.encode(&json!(input)).unwrap(), wire, "{schema}");
+            assert_eq!(c.decode(wire, AvroJson::Plain).unwrap(), input, "{schema}");
+        }
     }
 
     #[test]

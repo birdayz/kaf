@@ -33,9 +33,11 @@ Notes:
 
 - Headers win over prefixes, matching Confluent's `DualSchemaIdDeserializer`. With
   header-based IDs the payload has **no magic byte** at all.
-- Protobuf payloads carry **message indexes** after the ID (zigzag varint count +
-  indexes; a single `0` byte means "first message"), selecting the message type in
-  the schema file. Both prefix versions are followed by indexes for Protobuf.
+- Protobuf **message indexes** follow the ID (zigzag varint count + indexes; a single
+  `0` byte means "first message"). With a prefix, the indexes precede the message in
+  the payload. With a header, they follow the GUID **inside the header**; the payload
+  contains only the message. This matches the [Confluent wire format](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html#wire-format-schema-guid-in-header)
+  and allows consumers that do not use Schema Registry to parse the payload.
 - GUIDs are a Confluent feature (Platform 8 / Cloud). Redpanda's registry has no GUID
   endpoint (checked against its API spec 2026-12-08); kaf reports "GUID schema IDs not
   supported by this registry" rather than a generic 404.
@@ -220,10 +222,14 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   `bytes`/`fixed` are strings of code points 0–255 in both styles (Avro spec), so
   every decoded value can be produced again. Encoding accepts both styles; record
   fields missing from the input take the schema default, or null for nullable
-  unions; unknown fields are errors.
+  unions; unknown fields are errors. Like Confluent's Java Avro serializer, kaf
+  writes a top-level `bytes` schema (including bytes-backed logical types) without
+  the Avro length prefix. Nested bytes retain their length. There is no reliable
+  way to distinguish a length written by another serializer from raw data.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
-  strings) with default-valued fields included, so zero values are visible. With
-  header-based IDs the payload still starts with the message indexes. Message
+  strings) with default-valued fields included, so zero values are visible. For
+  compatibility with early kaf 2 builds, an ID-only Protobuf header (no index
+  bytes) is read with the message indexes at the start of the payload. Message
   indexes count nested types like Confluent's `DescriptorProto` lists (synthetic
   map entry types included). `confluent/meta.proto` and
   `confluent/type/decimal.proto` are built in like the well-known types.
@@ -258,7 +264,9 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
   (incl. `message_type` for Protobuf); `produce --input jsonl` re-encodes keys and
-  values with that schema (same ID and placement), byte for byte. Flags win.
+  values with that schema (same ID and placement). Flags win. Use `consume --exact`
+  for byte-for-byte copies: re-encoding can change the representation, e.g. JSON
+  whitespace or the placement of legacy Protobuf indexes.
 
 ## Open questions
 

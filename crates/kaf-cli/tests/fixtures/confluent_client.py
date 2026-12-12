@@ -1,13 +1,14 @@
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["confluent-kafka[avro,protobuf,json]>=2.11", "protobuf"]
+# dependencies = ["confluent-kafka[avro,protobuf,json]>=2.16.2", "protobuf"]
 # ///
 """Cross-client fixture for kaf's tests: speaks to Kafka and the Schema Registry
 through Confluent's own Python client (librdkafka + confluent-kafka serializers).
 
   confluent_client.py produce BROKERS REGISTRY TOPIC     writes Avro, Protobuf and
         JSON Schema records with Confluent's serializers (subjects TOPIC-value, ...)
-  confluent_client.py consume BROKERS REGISTRY TOPIC FORMAT   reads TOPIC with
+  confluent_client.py matrix BROKERS REGISTRY TOPIC    writes all three wire formats
+  confluent_client.py consume BROKERS REGISTRY TOPIC FORMAT [--both]   reads TOPIC with
         Confluent's deserializers and prints one JSON object per line
 
 Run with "uv run --script"; needs network access once to fetch the dependencies.
@@ -19,7 +20,9 @@ import sys
 import time
 
 from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
-from confluent_kafka.schema_registry import SchemaRegistryClient, SchemaReference, Schema
+from confluent_kafka.schema_registry import (
+    SchemaRegistryClient, header_schema_id_serializer, prefix_schema_id_serializer,
+)
 from confluent_kafka.schema_registry.avro import AvroDeserializer, AvroSerializer
 from confluent_kafka.schema_registry.json_schema import JSONDeserializer, JSONSerializer
 from confluent_kafka.schema_registry.protobuf import ProtobufDeserializer, ProtobufSerializer
@@ -108,7 +111,43 @@ def produce(brokers, registry, topic, expect_json_422=False):
     p.flush(30)
 
 
-def consume(brokers, registry, topic, fmt):
+def matrix(brokers, registry, base):
+    """Produce both sides with Confluent's wire encoders, independently of kaf."""
+    sr = SchemaRegistryClient({"url": registry})
+    formats = sorted(sr.get_schema_types())
+    if formats != ["AVRO", "JSON", "PROTOBUF"]:
+        raise SystemExit(f"Update the codec matrix for the registry's formats: {formats}")
+    p = Producer({"bootstrap.servers": brokers})
+    cls = proto_classes()
+    name_schema = '{"type":"record","name":"User","fields":[{"name":"name","type":"string"}]}'
+
+    def guid_prefix(payload, ctx, schema_id):
+        return schema_id.guid_to_bytes() + payload
+
+    for framing in (prefix_schema_id_serializer, guid_prefix, header_schema_id_serializer):
+        conf = {"schema.id.serializer": framing}
+        for fmt in ("avro", "json", "protobuf"):
+            topic = base + "-" + fmt
+            headers = []
+            parts = []
+            for field, name in [(MessageField.KEY, "key-123"), (MessageField.VALUE, "val-456")]:
+                ctx = SerializationContext(topic, field, headers)
+                if fmt == "avro":
+                    data = AvroSerializer(sr, name_schema, conf=conf)({"name": name}, ctx)
+                elif fmt == "json":
+                    data = JSONSerializer(JSON_SCHEMA, sr, conf=conf)({"name": name}, ctx)
+                else:
+                    # Different index paths on the same record: [0] and [1].
+                    msg = (cls["Payment"](id=name, cents=250) if field == MessageField.KEY
+                           else cls["Refund"](payment_id=name))
+                    data = ProtobufSerializer(type(msg), sr, conf)(msg, ctx)
+                parts.append(data)
+            p.produce(topic, key=parts[0], value=parts[1], headers=headers)
+    if p.flush(30):
+        raise SystemExit("timed out producing the codec matrix")
+
+
+def consume(brokers, registry, topic, fmt, both=False):
     """Reads TOPIC (partition 0) with Confluent's deserializers; JSON lines out."""
     from google.protobuf.json_format import MessageToDict
 
@@ -120,10 +159,12 @@ def consume(brokers, registry, topic, fmt):
         de = AvroDeserializer(sr)
     elif fmt == "json":
         de = JSONDeserializer(None, schema_registry_client=sr)
-    elif fmt == "proto":
-        de = ProtobufDeserializer(proto_classes()["Payment"], {"use.deprecated.format": False})
+    elif fmt in ("proto", "protobuf"):
+        cls = proto_classes()
+        de = ProtobufDeserializer(cls["Refund" if both else "Payment"])
     else:
         raise SystemExit("unknown format " + fmt)
+    key_de = ProtobufDeserializer(cls["Payment"]) if both and fmt == "protobuf" else de
     # The producer has finished. Wait for the broker's end-of-partition:
     # two empty polls during metadata discovery are not EOF.
     try:
@@ -137,8 +178,13 @@ def consume(brokers, registry, topic, fmt):
                 if m.error().code() == KafkaError._PARTITION_EOF:
                     return
                 raise SystemExit(str(m.error()))
-            v = de(m.value(), SerializationContext(topic, MessageField.VALUE))
-            print(json.dumps(MessageToDict(v) if fmt == "proto" else v, default=str))
+            v = de(m.value(), SerializationContext(topic, MessageField.VALUE, m.headers()))
+            if fmt in ("proto", "protobuf"):
+                v = MessageToDict(v)
+            if both:
+                key = key_de(m.key(), SerializationContext(topic, MessageField.KEY, m.headers()))
+                v = {"key": MessageToDict(key) if fmt == "protobuf" else key, "value": v}
+            print(json.dumps(v, default=str))
         raise SystemExit(f"{topic}: timed out waiting for partition EOF")
     finally:
         c.close()
@@ -150,7 +196,9 @@ if __name__ == "__main__":
         produce(*sys.argv[2:5], expect_json_422="--expect-json-422" in sys.argv[5:])
     elif cmd == "check":
         print("ok")
+    elif cmd == "matrix":
+        matrix(*sys.argv[2:5])
     elif cmd == "consume":
-        consume(*sys.argv[2:6])
+        consume(*sys.argv[2:6], both="--both" in sys.argv[6:])
     else:
         raise SystemExit(__doc__)

@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Env {
     brokers: String,
@@ -127,6 +127,84 @@ impl Env {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+}
+
+/// The regular cross-client test also runs on older Redpanda registries.
+/// Run this one against the stock Confluent registry (including its GUID API).
+#[test]
+#[ignore = "needs Confluent Schema Registry 8.1.1+; run by the integration job"]
+fn confluent_registry_codec_matrix() {
+    let Some(e) = env() else { return };
+    let base = kaf_testkit::unique("schema-xc");
+    let formats = ["avro", "json", "protobuf"];
+    for fmt in formats {
+        let t = e.cleanup.topic(format!("{base}-{fmt}"));
+        e.ok(&["topic", "create", &t, "-p", "1", "-y"], b"");
+    }
+    e.confluent(&["matrix", &base]);
+    for fmt in formats {
+        let topic = format!("{base}-{fmt}");
+        let copy = e.cleanup.topic(format!("{topic}-copy"));
+        e.ok(&["topic", "create", &copy, "-p", "1", "-y"], b"");
+        let expected = if fmt == "protobuf" {
+            json!({"key":{"id":"key-123","cents":"250"},"value":{"paymentId":"val-456"}})
+        } else {
+            json!({"key":{"name":"key-123"},"value":{"name":"val-456"}})
+        };
+        let lines = e.ok(&["consume", &topic, "--validate", "-o", "jsonl"], b"");
+        let rows: Vec<Value> = lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3, "{fmt}: {lines}");
+        for (row, source) in rows.iter().zip(["prefix-v0", "prefix-v1", "header"]) {
+            for side in ["key", "value"] {
+                assert_eq!(row[side], expected[side], "{fmt} {source}: {row}");
+                let info = &row[format!("{side}_schema")];
+                assert_eq!(info["format"], fmt, "{row}");
+                assert_eq!(info["source"], source, "{row}");
+                if source == "prefix-v0" {
+                    assert!(info["id"].as_i64().is_some_and(|id| id > 0));
+                } else {
+                    uuid::Uuid::parse_str(info["guid"].as_str().unwrap()).unwrap();
+                }
+            }
+            if fmt == "protobuf" {
+                assert_eq!(row["key_schema"]["message_type"], "x.pay.Payment");
+                assert_eq!(row["value_schema"]["message_type"], "x.pay.Refund");
+            }
+        }
+        e.ok(
+            &["produce", &copy, "--validate", "--input", "jsonl"],
+            lines.as_bytes(),
+        );
+        // Compare both sides and the complete header list, not just decoded JSON.
+        let wire = |t: &str| -> Vec<Value> {
+            e.ok(&["consume", t, "--exact", "-o", "jsonl"], b"")
+                .lines()
+                .map(|l| {
+                    let row: Value = serde_json::from_str(l).unwrap();
+                    assert!(row.get("key_schema").is_none() && row.get("value_schema").is_none());
+                    json!([
+                        row["key"],
+                        row["key_encoding"],
+                        row["value"],
+                        row["value_encoding"],
+                        row["headers"]
+                    ])
+                })
+                .collect()
+        };
+        let original = wire(&topic);
+        assert_eq!(original.len(), 3);
+        assert_eq!(wire(&copy), original, "{fmt} wire bytes");
+        let result = e.confluent(&["consume", &copy, fmt, "--both"]);
+        let actual: Vec<Value> = result
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(actual, vec![expected; 3], "{fmt}");
     }
 }
 

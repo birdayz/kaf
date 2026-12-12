@@ -105,6 +105,10 @@ that has live members.
 
 ### Schema Registry
 
+kaf reads and writes all three built-in Confluent formats: Avro, Protobuf and JSON Schema.
+Keys and values can use different schemas. On consume, kaf looks up each schema from the
+record headers or payload prefix. Use `-o jsonl` to see `key_schema` and `value_schema`.
+
 Set `schema-registry-url` on the cluster or pass `--schema-registry URL`. To run these examples
 locally, start Redpanda’s registry alongside the Kafka broker. Use a fresh shell with no
 existing registry override:
@@ -113,6 +117,9 @@ existing registry override:
 docker compose --profile redpanda up -d --wait redpanda
 export KAF_SCHEMA_REGISTRY=http://localhost:18081
 ```
+
+**Avro.** Register [Payment](../examples/schemas/payment.avsc) once, then produce by subject.
+Use `payments-value@1` to pin a version, or `auto` to use the topic's default value subject.
 
 <!-- check sr -->
 ```console
@@ -133,14 +140,42 @@ $ kaf schema describe payments-value@latest
 {"type":"record","name":"Payment","namespace":"shop","fields":[{"name":"id","type":"long"},{"name":"order_id","type":"long"},{"name":"amount","type":"double"},{"name":"currency","type":"string"}]}
 ```
 
+**Protobuf.** `--register` registers the [schema file](../examples/schemas/refund.proto) under
+`refunds-value`. Use `--proto-type` to pick a message when the file defines more than one.
+The JSON mapping uses camelCase field names and strings for 64-bit integers.
+
+<!-- check sr -->
+```console
+$ kaf topic create refunds
+$ echo '{"paymentId":"p7","cents":"9950"}' | kaf produce refunds --value-schema-file examples/schemas/refund.proto --register --proto-type shop.Refund
+$ kaf consume refunds
+{"paymentId":"p7","cents":"9950"}
+```
+
+**JSON Schema.** `--validate` checks the document against the [registered schema](../examples/schemas/customer.json).
+On produce, a mismatch stops the send. On consume, kaf warns and falls back to the original bytes.
+Use `--value-format json-schema` for registry-framed JSON and `--value-format json` for plain JSON.
+
+<!-- check sr -->
+```console
+$ kaf topic create customers
+$ echo '{"id":7,"name":"Ada"}' | kaf produce customers --value-schema-file examples/schemas/customer.json --register --validate
+$ kaf consume customers --value-format json-schema --validate
+{"id":7,"name":"Ada"}
+```
+
+For keys, use `--key-schema`, `--key-schema-file` and `--key-proto-type`. By default, kaf writes a
+numeric schema ID in the payload prefix. If the registry supplies GUIDs, `--schema-id-in header`
+keeps framing out of the payload, including Protobuf message indexes. Use `prefix-guid` only
+when consumers understand GUID prefixes. Custom registry plugins are not built-in codecs.
+
 Remove the local override before checking other clusters or installing the MCP server:
 
 ```sh
 unset KAF_SCHEMA_REGISTRY
 ```
 
-Consuming decodes Avro, Protobuf and JSON Schema by the schema ID in each record (4-byte IDs,
-GUIDs, IDs in headers). `kaf schema check`, `diff`, `compat`, `export` and `import` are described in
+`kaf schema check`, `diff`, `compat`, `export` and `import` are described in
 [RFC 0005](rfc/0005-schema-registry.md).
 
 ## Add a cluster

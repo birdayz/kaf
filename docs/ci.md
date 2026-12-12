@@ -56,6 +56,17 @@ smoke test and a separate **required** desktop scale test before `kaf-test-sweep
 suite uses 32 partitions for the same assertions; the scale variant runs alone on the disposable broker.
 To reproduce on a dedicated broker: `KAF_TEST_BROKERS=localhost:9092 cargo test --locked -p kaf-app-gpui -- --ignored --exact it::huge_group_with_thousands_of_partitions`.
 
+The job also runs the Confluent codec matrix against a stock Confluent Schema Registry 8.4.1
+container. The test checks `GET /schemas/types`, then uses Confluent's Python serializers and
+kaf to exchange Avro, Protobuf and JSON Schema keys and values in both directions. It compares
+the actual bytes and headers after JSONL replay for numeric prefixes, GUID prefixes and GUID
+headers. To run it against a disposable Confluent registry with GUID support:
+
+```sh
+KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
+  cargo test --locked -p kaf --test cross_client -- --ignored --exact confluent_registry_codec_matrix --nocapture
+```
+
 ## Kubernetes tests
 
 The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live` and `kaf-core` `k8s_tunnel`: discovery,
