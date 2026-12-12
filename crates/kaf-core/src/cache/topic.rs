@@ -52,17 +52,6 @@ pub struct StatsSnapshot {
     pub fetched_bytes: u64,
 }
 
-impl StatsSnapshot {
-    /// Where records read between this snapshot and `later` came from.
-    pub fn source_until(&self, later: &StatsSnapshot) -> &'static str {
-        if later.broker_fetches > self.broker_fetches {
-            "broker"
-        } else {
-            "cache"
-        }
-    }
-}
-
 /// Cache-first reader of one topic. Cheap to share behind an `Arc`.
 pub struct CachedTopic {
     client: Arc<Client>,

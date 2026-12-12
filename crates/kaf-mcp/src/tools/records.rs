@@ -311,8 +311,8 @@ pub struct ConsumeOutput {
     pub positions: Vec<Position>,
     /// True when the limit or the time budget stopped reading before the end.
     pub truncated: bool,
-    /// Where the records came from: "cache" (the local record cache, no broker
-    /// fetch needed) or "broker".
+    /// "cache" for a cache-backed read with no completed broker data fetch;
+    /// "broker" for a plain read or any mix of cached and fetched records.
     pub source: String,
     /// Decoding problems, e.g. schemas the registry doesn't know; such values
     /// are returned undecoded.

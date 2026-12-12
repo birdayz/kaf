@@ -203,6 +203,55 @@ async fn recreate_topic(c: &Client, topic: &str) {
     }
 }
 
+/// A deadline can drop next_batch after serving a cached prefix. Starting
+/// the fetch alone must not change the source of the records already read.
+#[tokio::test]
+async fn cancelled_tail_fetch_preserves_the_cached_source() {
+    use futures::FutureExt;
+    use kaf_core::cache::RecordSource;
+
+    let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
+    let c = client(b).await;
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-cancel"));
+    create(&c, &topic, 1, vec![]).await;
+    produce(&c, &topic, 2, "v").await;
+    let ids = has_topic_ids(&c, &topic).await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let prefix = cached_ranges(&c, Some(cache.clone()), &topic, &[(0, 0, 1)], false)
+        .await
+        .unwrap();
+    assert_eq!(drain(prefix).await.len(), 1);
+    let mut src = cached_consume(&c, Some(cache), &opts(&topic))
+        .await
+        .unwrap();
+    assert_eq!(src.is_cached(), ids);
+    if !ids {
+        assert_eq!(src.source(), "broker");
+        assert_eq!(drain(src).await.len(), 2);
+        assert_cache_untouched(dir.path());
+        return;
+    }
+    let prefix = src.next_batch().await.unwrap().unwrap();
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(prefix[0].offset, 0);
+    assert_eq!(src.source(), "cache");
+    // Poll once, then cancel. On this single-thread runtime the broker I/O
+    // cannot complete until we yield back to the driver.
+    assert!(src.next_batch().now_or_never().is_none());
+    let RecordSource::Cached(stream) = &src else {
+        unreachable!()
+    };
+    assert_eq!(stream.topic_handle().stats().snapshot().broker_fetches, 1);
+    assert_eq!(src.source(), "cache");
+    let tail = src.next_batch().await.unwrap().unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].offset, 1);
+    assert_eq!(src.source(), "broker");
+    src.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
     let Some(b) = brokers() else { return };

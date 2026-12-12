@@ -146,7 +146,10 @@ ranges with read-ahead, and emitting updates as live data arrives.
   `query`, off for unbounded `-f` pipelines to avoid filling the cache); never
   changes output. `query -k` uses the key index.
 - **MCP**: `get_record`, `consume` near cached positions served locally; results
-  say `"source": "cache" | "broker"`.
+  say `"source": "cache" | "broker"`. A plain read or a read that completes
+  even one broker data fetch reports `"broker"`, including a mix of cached and
+  fresh batches. A cache-backed read with no completed data fetch reports
+  `"cache"`: metadata requests and fetches cancelled at the deadline do not count.
 
 ## Security
 

@@ -316,6 +316,35 @@ async fn keyless_spreads_and_keyed_matches_partition_for() {
 }
 
 #[tokio::test]
+async fn produce_continue_reports_each_cause_once_and_sends_the_next_line() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b);
+    let topic = env.topic("continue", 1).await;
+    let (out, err, ok) = env.kaf(
+        &[
+            "produce",
+            &topic,
+            "--template",
+            "--continue-on-error",
+            "-o",
+            "jsonl",
+        ],
+        b"{{ rand_int(2, 1) }}\nvalid\n",
+    );
+    assert!(!ok, "a partial failure must fail the command");
+    let rows = jsonl(&out);
+    assert_eq!(rows.len(), 2, "{out}");
+    assert_eq!(rows[0]["line"], 1);
+    let message = rows[0]["error"].as_str().unwrap();
+    let cause = "first argument must not exceed the second";
+    assert_eq!(message.matches(cause).count(), 1, "{message}");
+    assert_eq!(err.matches(cause).count(), 1, "{err}");
+    assert!(err.contains(&format!("error: line 1: {message}")), "{err}");
+    assert_eq!(rows[1]["line"], 2);
+    assert_eq!(rows[1]["offset"], 0);
+}
+
+#[tokio::test]
 async fn produce_flags_and_errors() {
     let Some(b) = brokers() else { return };
     let env = Env::new(b);

@@ -1549,7 +1549,7 @@ expression: tools
           "type": "boolean"
         },
         "source": {
-          "description": "Where the records came from: \"cache\" (the local record cache, no broker\nfetch needed) or \"broker\".",
+          "description": "\"cache\" for a cache-backed read with no completed broker data fetch;\n\"broker\" for a plain read or any mix of cached and fetched records.",
           "type": "string"
         },
         "warnings": {

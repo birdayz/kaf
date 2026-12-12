@@ -38,6 +38,8 @@ pub struct CachedStream {
     key: Option<Vec<u8>>,
     /// Where the round-robin over partitions continues.
     rr: usize,
+    /// A broker fetch completed for this stream (not just started).
+    fetched: bool,
 }
 
 impl CachedStream {
@@ -66,6 +68,7 @@ impl CachedStream {
             states,
             key: None,
             rr: 0,
+            fetched: false,
         }
     }
 
@@ -139,6 +142,8 @@ impl CachedStream {
                     (Vec::new(), to.max(bounds.low.min(end)))
                 } else {
                     let (mut recs, reached) = self.topic.fetch(partition, next, to).await?;
+                    // A read deadline can cancel fetch before it returns.
+                    self.fetched = true;
                     if let Some(k) = &self.key {
                         recs.retain(|r| r.key.as_deref() == Some(k.as_slice()));
                     }
@@ -237,14 +242,12 @@ impl RecordSource {
         }
     }
 
-    /// Where the records of this read came from so far: `"cache"` when no
-    /// broker fetch was needed (MCP `source`, RFC 0010), else `"broker"`
-    /// (partly or fully).
+    /// MCP source (RFC 0010): a cache-backed read stays `"cache"` until its
+    /// first completed broker fetch, even if a pending fetch was cancelled.
     pub fn source(&self) -> &'static str {
         match self {
-            Self::Plain(_) => "broker",
-            Self::Cached(s) if s.topic.stats().snapshot().broker_fetches == 0 => "cache",
-            Self::Cached(_) => "broker",
+            Self::Cached(s) if !s.fetched => "cache",
+            Self::Cached(_) | Self::Plain(_) => "broker",
         }
     }
 
