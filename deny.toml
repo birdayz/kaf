@@ -3,9 +3,13 @@
 # Docs: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-# What ships: the targets of docs/releasing.md. Platform-specific dependencies
-# of other targets are not checked.
+# What ships: the targets of docs/releasing.md, plus the glibc Linux targets of
+# the desktop app (kaf-app-gpui: gpui's X11/Wayland/xdg-portal stack, zbus, ashpd
+# etc. is only pulled in on linux-gnu, not on the static musl CLI builds).
+# Platform-specific dependencies of other targets are not checked.
 targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
     "x86_64-apple-darwin",
@@ -39,6 +43,9 @@ allow = [
     # (we ship their source unchanged through crates.io); a vendored+modified MPL
     # crate would have to publish its changes.
     "MPL-2.0",
+    # Public-domain dedication (no conditions): tiny-keccak 2.0.2, reached via
+    # jsonschema -> ahash -> const-random (kaf-codec) and krafka -> ahash.
+    "CC0-1.0",
 ]
 
 [bans]
