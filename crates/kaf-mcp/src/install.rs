@@ -190,10 +190,28 @@ pub fn merge(
         .as_object_mut()
         .ok_or_else(|| shape(&format!("\"{key}\" to be an object")))?;
     let entry = server_entry(client, launch);
-    let change = match servers.get(name) {
-        None => Change::Added,
-        Some(old) if *old == entry => Change::Unchanged,
-        Some(_) => Change::Updated,
+    let (entry, change) = match servers.get(name) {
+        None => (entry, Change::Added),
+        Some(old) => {
+            // Keep what the user added to kaf's entry (env, disabled,
+            // autoApprove, ...); only the launch command is ours.
+            let merged = match (old, &entry) {
+                (Value::Object(o), Value::Object(e)) => {
+                    let mut m = o.clone();
+                    for (k, v) in e {
+                        m.insert(k.clone(), v.clone());
+                    }
+                    Value::Object(m)
+                }
+                _ => entry,
+            };
+            let change = if merged == *old {
+                Change::Unchanged
+            } else {
+                Change::Updated
+            };
+            (merged, change)
+        }
     };
     servers.insert(name.to_string(), entry);
     let mut text =
@@ -237,10 +255,45 @@ pub fn install_file(
     if existing.is_some() {
         fs::copy(path, backup_path(path)).map_err(write_err)?;
     }
-    let tmp = path.with_extension("json.kaf-tmp");
-    fs::write(&tmp, text).map_err(write_err)?;
-    fs::rename(&tmp, path).map_err(write_err)?;
+    // A symlinked config (e.g. into a dotfiles repo) stays a symlink: the
+    // temp file is written next to, and renamed over, the real file.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension("json.kaf-tmp");
+    write_like(&tmp, text.as_bytes(), fs::metadata(&target).ok().as_ref()).map_err(write_err)?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(write_err(e));
+    }
     Ok(change)
+}
+
+/// Writes `bytes` to `path` with the permissions of the file it will replace
+/// (`original`). Client configs often hold other servers' tokens, so a new
+/// file is private (0600 on Unix) and the secret never sits in a file that is
+/// readable by others, not even briefly.
+fn write_like(path: &Path, bytes: &[u8], original: Option<&fs::Metadata>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(original.map_or(0o600, |m| m.permissions().mode() & 0o7777));
+    }
+    let mut file = options.open(path)?;
+    // The creation mode is subject to the umask and ignored for a leftover
+    // temp file; set it explicitly.
+    if let Some(m) = original {
+        file.set_permissions(m.permissions())?;
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -357,5 +410,63 @@ mod tests {
         let entry: Value = serde_json::from_str(&cmd[6]).unwrap();
         assert_eq!(entry["type"], "stdio");
         assert!(McpClient::ClaudeCode.config_path().is_none());
+    }
+
+    #[test]
+    fn reinstall_keeps_user_keys_of_the_kaf_entry() {
+        let p = Path::new("x.json");
+        let existing = r#"{"mcpServers": {"kaf": {"command": "/old/kaf", "args": ["mcp"], "env": {"KAF_CONFIG": "/c"}, "disabled": false}}}"#;
+        let (text, change) = merge(p, Some(existing), McpClient::Cursor, "kaf", &launch()).unwrap();
+        assert_eq!(change, Change::Updated);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let e = &v["mcpServers"]["kaf"];
+        assert_eq!(e["command"], "/usr/bin/kaf");
+        assert_eq!(e["args"][2], "prod");
+        assert_eq!(e["env"]["KAF_CONFIG"], "/c");
+        assert_eq!(e["disabled"], false);
+        // Extra keys alone don't count as a change.
+        let (_, change) = merge(p, Some(&text), McpClient::Cursor, "kaf", &launch()).unwrap();
+        assert_eq!(change, Change::Unchanged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_keeps_private_permissions_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+
+        // A private config stays private.
+        let path = dir.path().join("claude.json");
+        fs::write(&path, r#"{"mcpServers": {"x": {"env": {"TOKEN": "t"}}}}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            install_file(&path, McpClient::ClaudeDesktop, "kaf", &launch()).unwrap(),
+            Change::Added
+        );
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&backup_path(&path)), 0o600);
+        assert!(fs::read_to_string(&path).unwrap().contains("TOKEN"));
+
+        // A new file is private, too.
+        let fresh = dir.path().join("sub").join("mcp.json");
+        install_file(&fresh, McpClient::Cursor, "kaf", &launch()).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+
+        // A symlink stays a symlink; the real file is updated.
+        let real = dir.path().join("dotfiles.json");
+        fs::write(&real, "{}").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.path().join("link.json");
+        symlink(&real, &link).unwrap();
+        install_file(&link, McpClient::Vscode, "kaf", &launch()).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::read_to_string(&real).unwrap().contains("\"kaf\""));
+        assert_eq!(mode(&real), 0o640);
     }
 }

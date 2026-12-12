@@ -964,10 +964,23 @@ impl Output for DeleteRecordsOutput {
     }
 }
 
+/// An explicit empty partition list must not mean "all partitions" (kaf-core
+/// treats an empty slice that way): omit the argument for all of them.
+fn check_partitions(partitions: Option<&[i32]>) -> Result<(), ToolError> {
+    if partitions.is_some_and(<[i32]>::is_empty) {
+        return Err(
+            ToolError::invalid("partitions must name at least one partition")
+                .hint("omit partitions to truncate every partition of the topic"),
+        );
+    }
+    Ok(())
+}
+
 pub async fn delete_records(
     ctx: &Ctx,
     args: DeleteRecordsArgs,
 ) -> Result<DeleteRecordsOutput, ToolError> {
+    check_partitions(args.partitions.as_deref())?;
     let before = TruncateBefore::parse(&args.before, topic_ops::now_ms())
         .map_err(|e| ToolError::from_topic_op(e, ""))?;
     let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Admin).await?;
@@ -1008,4 +1021,18 @@ pub async fn delete_records(
         dry_run: args.dry_run,
         applied: !args.dry_run,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_partition_list_is_not_all_partitions() {
+        assert!(check_partitions(None).is_ok());
+        assert!(check_partitions(Some(&[0, 2])).is_ok());
+        let e = check_partitions(Some(&[])).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidArgument);
+        assert!(e.hint.is_some());
+    }
 }
