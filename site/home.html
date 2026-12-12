@@ -1,0 +1,55 @@
+{% extends 'base.html' %}
+{% block main %}
+<main id="main" class="wrap home">
+  <div class="hero">
+    <div class="intro">
+      <h1>Apache Kafka<br>in your terminal</h1>
+      <p>Inspect topics, stream records and check consumer lag on Kafka and Redpanda. The CLI and terminal UI share one binary. No JVM required.</p>
+      <div class="links">
+        <a class="primary" href="start.html">Get started <span aria-hidden="true">→</span></a>
+        <a href="guide.html">User guide {{ icon('chevron-right')|safe }}</a>
+      </div>
+    </div>
+    <section class="preview" aria-label="kaf interfaces">
+      <div class="switcher" role="group" aria-label="Show preview" hidden>
+        <button aria-pressed="true" aria-controls="cli"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 7 7-7 7m9 0h7"/></svg>CLI</button>
+        <button aria-pressed="false" aria-controls="tui"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M10 9v11"/></svg>Terminal UI</button>
+        <button aria-pressed="false" aria-controls="desktop"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></svg>Desktop</button>
+      </div>
+      <div id="cli" tabindex="0" aria-label="Sample terminal output">
+<pre><b>kaf topics</b>
+<span>NAME          PARTITIONS   REPLICAS</span>
+orders                12          3
+payments               6          3
+shipments              3          3
+
+<b>kaf consume orders -p 0 -n 1 -o value</b>
+{<em>"id"</em>:<i>42</i>,<em>"status"</em>:<strong>"paid"</strong>,<em>"total"</em>:<i>19.95</i>}
+
+<b>kaf groups --lag</b>
+<span>NAME     STATE    TYPE     MEMBERS  LAG</span>
+billing  <strong>Stable</strong>   classic        3    0</pre>
+      </div>
+      <div id="tui" hidden>
+        <a href="tui-messages.png"><img src="tui-messages.png" alt="Open full-size: exploring messages in kaf ui"></a>
+        <a href="guide.html#terminal-ui"><code>kaf ui --demo</code> <span>Terminal UI guide →</span></a>
+      </div>
+      <div id="desktop" hidden>
+        <a href="gpui-messages-chips-dark.png"><img src="gpui-messages-chips-dark.png" alt="Open full-size: the native desktop message browser"></a>
+        <a href="desktop.html">Native desktop preview <span>Build and run →</span></a>
+      </div>
+    </section>
+  </div>
+  <section class="install">
+    <div>
+      <h2>Install kaf 2 <a href="changelog.html">{{ version }}</a></h2>
+      <p><a href="https://rustup.rs/">Rust {{ rust }}+</a> required. <a href="{{ repo }}/releases/latest">Stable release</a></p>
+    </div>
+    <pre><code class="language-sh">{{ install }}</code></pre>
+  </section>
+  <section class="docs-index">
+    <h2>Documentation</h2>
+    {% include 'navigation.html' %}
+  </section>
+</main>
+{% endblock %}

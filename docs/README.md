@@ -1,5 +1,8 @@
 # kaf documentation
 
+Read the [documentation site](https://nerden.de/kaf/) or open the [quick start](../README.md#quick-start)
+and [user guide](user-guide.md) in this repository.
+
 All specification for kaf lives in this directory as RFCs. An RFC is the source of
 truth for a feature or design decision. Code that contradicts an accepted RFC is a
 bug in one or the other: fix the code or amend the RFC in the same change.
@@ -27,8 +30,6 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Accepted (implemented; open questions remain) |
 | [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Implemented |
 | [0011](rfc/0011-manifests-and-apply.md) | Manifests, `apply`/`delete -f` and ACL commands | Accepted (implemented) |
-
-Start with the [README](../README.md) for install and usage.
 
 Guides:
 

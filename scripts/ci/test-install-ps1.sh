@@ -104,7 +104,7 @@ done
 cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
 echo "ok   SHA256SUMS text and binary delimiters, malformed lines rejected"
 
-# Latest release without -Version (the README one-liner): the tag comes from the redirect of
+# Latest release without -Version (the packaging/install.ps1 one-liner): the tag comes from the redirect of
 # /releases/latest. KAF_LATEST_URL points it at a local server that answers 302 like GitHub.
 python3 - "$release" "$tag" << 'EOF' &
 import http.server, sys

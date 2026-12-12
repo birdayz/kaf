@@ -47,7 +47,7 @@ installable if you need it.
 | **`partition` and `timestamp` in json-each-row input are honored** (P4). Flags (`-p`, `--timestamp`) override them. | They were silently ignored, so `consume -o json-each-row \| produce` did not copy records faithfully. | `--ignore-partition` re-partitions with the partitioner (e.g. into a topic with another partition count). A partition that does not exist is an error, not a silent drop. |
 | **Invalid `--hex` / `--timestamp` are errors** and nothing is sent (P6, P7). | kaf 0.2 printed the error on stdout and sent the undecoded bytes, or replaced a bad timestamp with now. | |
 | `--avro-schema-id` encodes the final value, after `--template` (P5). | It used to encode the raw line. | |
-| **Idempotent producer, `acks=all`, batched and pipelined** (P8, P10). Prints a summary on a terminal. | One synchronous request per record was slow and retries could duplicate or reorder. | `--acks leader|none` (disables idempotence). |
+| **Idempotent producer, `acks=all`, batched and pipelined** (P8, P10). Prints a summary on a terminal. | One synchronous request per record was slow and retries could duplicate or reorder. | `--acks leader` or `--acks none` (both disable idempotence). |
 | **No default line limit** (P9). | 64 KiB lines failed with `token too long`. Now bounded by the broker's `max.message.bytes`, reported clearly. | `--line-length-limit BYTES`. |
 | **`--template` is MiniJinja, not Go templates + sprig.** `{{ i }}`, `{{ line }}`, `uuid()`, `now()`, `now_ms()`, `rand_int(a, b)`, `env("X")` and filters. | Go templates and sprig are Go-only. | Rewrite `{{ .Count }}`-style templates; there is no automatic conversion. |
 
@@ -109,7 +109,7 @@ installable if you need it.
 | `config import ccloud` is an idempotent upsert of the cluster `ccloud` (S7). | It added a duplicate on every import. |
 | `config add-cluster` checks connectivity after adding (`--no-check` skips); it gains the auth flags (`--sasl-mechanism`, `--username`, `--password`, `--ca-file`, ...). `config get-clusters` has no `ls` alias; `config ls` is `select-cluster`, as in 0.2. Existing names are an error unless `--force`. | |
 | `config add-eventhub` takes the broker host from the connection string's `Endpoint=`, so sovereign clouds work. | 0.2 always appended `.servicebus.windows.net`. |
-| Shell completion no longer calls the cluster without limits or exits with an error into your prompt (X4): see the README. `kaf completion SHELL` prints a registration script (re-run your shell setup line if you pasted the old, static script). | |
+| Shell completion no longer calls the cluster without limits or exits with an error into your prompt (X4): see [Shell completion](user-guide.md#shell-completion). `kaf completion SHELL` prints a registration script (re-run your shell setup line if you pasted the old, static script). | |
 
 ## Checklist for scripts
 
