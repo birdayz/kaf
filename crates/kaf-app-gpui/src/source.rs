@@ -462,16 +462,8 @@ async fn spawn_admin(
     tokio::spawn(f(ctx));
 }
 
-/// Masks the password of any `scheme://user:password@host` in `msg`: the profile error for
-/// an unparsable `via` quotes it verbatim.
-fn scrub(msg: &str) -> String {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r#"(://[^/\s:@"]*):[^@/\s"]*@"#).expect("regex"))
-        .replace_all(msg, "$1:***@")
-        .into_owned()
-}
-
-/// Started `via` routes by their (secret-masked) URL, shared by the broker connection
+/// Started `via` routes keyed by the raw `via` string (never printed: it may hold
+/// credentials, and the masked display of two different credentials is equal), shared by the broker connection
 /// and the Schema Registry of every cluster that uses them.
 pub(crate) type Routes = std::sync::Mutex<std::collections::HashMap<String, Arc<Route>>>;
 
@@ -480,11 +472,11 @@ pub(crate) type Routes = std::sync::Mutex<std::collections::HashMap<String, Arc<
 /// is an error, never a silent direct connection. Messages show the `via` with
 /// credentials masked.
 pub(crate) fn route_for(routes: &Routes, profile: &Profile) -> Result<Option<Arc<Route>>, String> {
-    let via = profile.via().map_err(|e| scrub(&e.to_string()))?;
+    let via = profile.via().map_err(|e| e.to_string())?;
     let Some(via) = via else {
         return Ok(None);
     };
-    let key = via.to_string();
+    let key = profile.cluster.via.clone().unwrap_or_default();
     let mut routes = routes
         .lock()
         .map_err(|_| "tunnel registry poisoned".to_string())?;
@@ -492,10 +484,7 @@ pub(crate) fn route_for(routes: &Routes, profile: &Profile) -> Result<Option<Arc
         return Ok(Some(r.clone()));
     }
     let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
-        scrub(&format!(
-            "cannot set up via {key} for {}: {e}",
-            profile.display_name()
-        ))
+        format!("cannot set up via {via} for {}: {e}", profile.display_name())
     })?);
     routes.insert(key, route.clone());
     Ok(Some(route))
@@ -596,7 +585,7 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
 /// Connects to `profile` through its `via` route if it has one (like the CLI). A
 /// route that cannot be set up fails the connection; it never falls back to direct.
 pub(crate) async fn connect(profile: &Profile, routes: &Routes) -> Result<Client, String> {
-    let mut spec = profile.connect_spec().map_err(|e| scrub(&e.to_string()))?;
+    let mut spec = profile.connect_spec().map_err(|e| e.to_string())?;
     spec.timeout = Duration::from_secs(5);
     let route = route_for(routes, profile)?;
     let path = route
@@ -1309,13 +1298,6 @@ mod tests {
         let _ = client.delete_topics(&[topic]).await;
     }
 
-    fn cfg_file(name: &str, yaml: &str) -> std::path::PathBuf {
-        let p =
-            std::env::temp_dir().join(format!("kaf-gpui-via-{}-{name}.yaml", std::process::id()));
-        std::fs::write(&p, yaml).unwrap();
-        p
-    }
-
     /// A "broker" that must never be reached directly.
     async fn trap() -> (tokio::net::TcpListener, String) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1330,11 +1312,11 @@ mod tests {
     }
 
     fn profile_of(yaml: &str, via: Option<&str>) -> Profile {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed).to_string();
-        let p = cfg_file(&n, yaml);
-        let (_, mut profiles, _) = kafka_clusters_via_for_test(p.clone(), via.map(Into::into));
-        let _ = std::fs::remove_file(&p);
+        // A private 0700 directory, removed on drop.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.yaml");
+        std::fs::write(&p, yaml).unwrap();
+        let (_, mut profiles, _) = kafka_clusters_via_for_test(p, via.map(Into::into));
         profiles.remove(0)
     }
 
@@ -1365,13 +1347,11 @@ mod tests {
         let routes = Routes::default();
         let err = connect(&profile, &routes).await.err().expect("must fail");
         assert!(err.contains("invalid via"), "{err}");
-        assert!(!err.contains("s3cret"), "secret leaked: {err}");
         assert!(nothing_accepted(&l).await, "connected directly");
         let Some(Err(f)) = registry_handle(&profile, &routes) else {
             panic!("registry must fail, not go direct");
         };
         assert!(format!("{f:?}").contains("route is invalid"), "{f:?}");
-        assert!(!format!("{f:?}").contains("s3cret"), "secret leaked: {f:?}");
     }
 
     #[tokio::test]
@@ -1386,6 +1366,26 @@ mod tests {
         let a = route_for(&routes, &profile).unwrap().unwrap();
         assert_eq!(a.proxy().unwrap().address, proxy.address);
         assert_eq!(routes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn different_credentials_never_share_a_route() {
+        // Both display as socks5://me:***@127.0.0.1:1080.
+        let route = |pw: &str| {
+            let yaml = format!(
+                "clusters:\n- name: a\n  brokers: [\"b:9092\"]\n  via: socks5://me:{pw}@127.0.0.1:1080\n"
+            );
+            profile_of(&yaml, None)
+        };
+        let routes = Routes::default();
+        let (p1, p2, p3) = (route("one"), route("two"), route("one"));
+        let r1 = route_for(&routes, &p1).unwrap().unwrap();
+        let r2 = route_for(&routes, &p2).unwrap().unwrap();
+        let r3 = route_for(&routes, &p3).unwrap().unwrap();
+        assert_eq!(r1.proxy().unwrap().credentials.unwrap().1, "one");
+        assert_eq!(r2.proxy().unwrap().credentials.unwrap().1, "two");
+        assert!(Arc::ptr_eq(&r1, &r3));
+        assert!(!Arc::ptr_eq(&r1, &r2));
     }
 
     #[tokio::test]

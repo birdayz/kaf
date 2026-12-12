@@ -29,6 +29,7 @@ similar.workspace = true
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 kaf-testkit = { path = "../kaf-testkit" }
 krafka.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
