@@ -150,19 +150,25 @@ pub enum Mode {
 }
 
 pub struct Backend {
+    /// Where the clusters came from, for the sidebar footer (`~/.kaf/config`, `--config`, `KAF_CONFIG`).
+    pub config_label: String,
     pub clusters: Vec<ClusterEntry>,
     pub tx: mpsc::UnboundedSender<Cmd>,
     pub rx: mpsc::Receiver<Msg>,
 }
 
 /// Starts the backend thread and its runtime.
-pub fn start(mode: Mode) -> Backend {
+pub fn start(mode: Mode, config: Option<std::path::PathBuf>) -> Backend {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     // Bounded: a slow UI applies backpressure to fetchers instead of growing memory.
     let (msg_tx, msg_rx) = mpsc::channel(256);
-    let (clusters, profiles) = match &mode {
-        Mode::Synthetic(_) => (synthetic_clusters(), Vec::new()),
-        Mode::Kafka => kafka_clusters(),
+    let (clusters, profiles, config_label) = match &mode {
+        Mode::Synthetic(_) => (
+            synthetic_clusters(),
+            Vec::new(),
+            "Synthetic data".to_string(),
+        ),
+        Mode::Kafka => kafka_clusters(config),
     };
     let entries = clusters.clone();
     std::thread::Builder::new()
@@ -177,6 +183,7 @@ pub fn start(mode: Mode) -> Backend {
         })
         .expect("spawn backend thread");
     Backend {
+        config_label,
         clusters,
         tx: cmd_tx,
         rx: msg_rx,
@@ -227,11 +234,30 @@ fn env_of(name: &str) -> Env {
     }
 }
 
-fn kafka_clusters() -> (Vec<ClusterEntry>, Vec<Profile>) {
-    let config = ConfigPath::resolve(None)
-        .ok()
-        .and_then(|p| Config::load(&p).ok())
-        .unwrap_or_default();
+/// Clusters from the kaf config, with the CLI's contract: `--config` / `KAF_CONFIG` (a
+/// missing file is an error), else `~/.kaf/config` (missing = built-in local defaults).
+fn kafka_clusters(
+    explicit: Option<std::path::PathBuf>,
+) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
+    let at = match ConfigPath::resolve(explicit) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kaf-app-gpui: {e}");
+            std::process::exit(2);
+        }
+    };
+    let config = match Config::load(&at) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("kaf-app-gpui: {e}");
+            std::process::exit(2);
+        }
+    };
+    let label =
+        match dirs_home().and_then(|h| at.path.strip_prefix(&h).ok().map(|p| p.to_path_buf())) {
+            Some(rel) => format!("~/{}", rel.display()),
+            None => at.path.display().to_string(),
+        };
     let mut clusters: Vec<Cluster> = config.clusters.clone();
     if clusters.is_empty() {
         for (name, broker) in [("local", "localhost:9092"), ("redpanda", "localhost:19092")] {
@@ -270,7 +296,11 @@ fn kafka_clusters() -> (Vec<ClusterEntry>, Vec<Profile>) {
         .expect("cluster exists");
         profiles.push(profile);
     }
-    (entries, profiles)
+    (entries, profiles, label)
+}
+
+fn dirs_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(std::path::PathBuf::from)
 }
 
 struct State {
@@ -494,7 +524,7 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
     let _ = tx.send(Msg::Status { cluster: i, status }).await;
 }
 
-async fn connect(profile: &Profile) -> Result<Client, String> {
+pub(crate) async fn connect(profile: &Profile) -> Result<Client, String> {
     let mut spec = profile.connect_spec().map_err(|e| e.to_string())?;
     spec.timeout = Duration::from_secs(5);
     match tokio::time::timeout(Duration::from_secs(6), Client::connect(&spec)).await {
@@ -1006,6 +1036,25 @@ async fn kafka_stream(
             }
         }
     }
+}
+
+/// Test hook: runs the app's real stream (with schema decoding) from the start of a topic.
+#[cfg(test)]
+pub(crate) async fn kafka_stream_for_test(
+    session: u64,
+    client: Arc<Client>,
+    registry: Option<Arc<kaf_core::codec::RegistryClient>>,
+    topic: String,
+    tx: mpsc::Sender<Msg>,
+) {
+    kafka_stream(session, Some(client), registry, topic, None, tx).await;
+}
+
+#[cfg(test)]
+pub(crate) fn kafka_clusters_for_test(
+    path: std::path::PathBuf,
+) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
+    kafka_clusters(Some(path))
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ fn setup<'a>(cx: &'a mut TestAppContext, cluster: &str) -> (Rig, &'a mut gpui::V
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (_msg_tx, msg_rx) = mpsc::channel(8);
     let backend = Backend {
+        config_label: "test".into(),
         clusters: vec![entry("prod", true), entry("dev", false)],
         tx: cmd_tx,
         rx: msg_rx,
@@ -88,11 +89,14 @@ fn group_rows(n: usize) -> GroupsSnapshot {
                 members: (i % 5) as u32,
                 topics: 1,
                 partitions: 6,
+                coordinator: (i % 3) as i32,
+                stale: false,
                 lag: Some(i as i64 * 10),
                 history: Vec::new(),
             })
             .collect(),
         failures: Vec::new(),
+        failed_brokers: Vec::new(),
         elapsed: Duration::from_millis(5),
     }
 }
@@ -817,4 +821,236 @@ fn range_text_compresses_runs() {
         groups::range_text_for_test(&[0, 1, 2, 5, 7, 8]),
         "0–2, 5, 7–8"
     );
+}
+
+#[gpui::test]
+fn groups_keep_their_rows_through_an_outage(cx: &mut TestAppContext) {
+    let (_rig, cx) = setup(cx, "dev");
+    _rig.view.update_in(cx, |app, w, cx| {
+        let c = app.cluster;
+        app.show_groups(w, cx);
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(group_rows(30)),
+            },
+            cx,
+        );
+        assert_eq!(app.groups.view.len(), 30);
+        assert!(app.offline[c].is_none());
+        // The broker goes down: the refresh fails.
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Err(
+                    "no broker answered the group list: broker 1: connection refused".into(),
+                ),
+            },
+            cx,
+        );
+        assert_eq!(app.groups.view.len(), 30, "last good rows stay on screen");
+        assert!(
+            app.groups
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("connection refused")
+        );
+        assert!(
+            app.offline[c].is_some(),
+            "the sidebar and status bar show the real state"
+        );
+        // It comes back.
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(group_rows(31)),
+            },
+            cx,
+        );
+        assert!(app.groups.error.is_none());
+        assert!(app.offline[c].is_none());
+        assert_eq!(app.groups.view.len(), 31);
+        // One broker down: its groups stay, marked stale; the others refresh.
+        let mut snap = group_rows(31);
+        snap.rows.retain(|r| r.coordinator != 1);
+        snap.failures = vec!["broker 1: timed out".into()];
+        snap.failed_brokers = vec![1];
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(snap),
+            },
+            cx,
+        );
+        assert_eq!(app.groups.view.len(), 31, "nothing vanished");
+        let stale = app
+            .groups
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|r| r.stale)
+            .count();
+        assert!(stale >= 10, "{stale} stale rows");
+    });
+    cx.run_until_parked();
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn group_without_offsets_gets_its_own_message_and_renders(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    let mut d = offsets("orders", 0, false);
+    d.offsets.clear();
+    open_detail(&mut rig, cx, "g-0001", d);
+    cx.run_until_parked();
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    rig.view.read_with(cx, |app, _| {
+        let st = app.group_detail.as_ref().unwrap();
+        assert!(st.detail.as_ref().unwrap().offsets.is_empty());
+        assert!(st.view.is_empty() && !st.only_lagging);
+    });
+}
+
+fn one_line_avro(fields: &[&str]) -> String {
+    let f: Vec<String> = fields
+        .iter()
+        .map(|n| format!("{{\"name\":\"{n}\",\"type\":\"string\"}}"))
+        .collect();
+    format!(
+        "{{\"type\":\"record\",\"name\":\"R\",\"fields\":[{}]}}",
+        f.join(",")
+    )
+}
+
+#[test]
+fn minified_schemas_are_pretty_printed_and_diffed_by_line() {
+    let versions = vec![
+        SchemaVersion {
+            version: 59,
+            id: 59,
+            format: "avro".into(),
+            schema: one_line_avro(&["a", "b"]),
+            ..Default::default()
+        },
+        SchemaVersion {
+            version: 60,
+            id: 60,
+            format: "avro".into(),
+            schema: one_line_avro(&["a", "b", "c"]),
+            ..Default::default()
+        },
+    ];
+    let mut st = schemas::SubjectState::new("s".into(), None);
+    st.apply(SubjectDetail {
+        versions,
+        ..Default::default()
+    });
+    assert!(
+        st.schema_lines.len() > 10,
+        "pretty-printed over many lines, got {}",
+        st.schema_lines.len()
+    );
+    assert!(st.schema_lines.iter().all(|c| c.text.len() < 80));
+    // The diff is a handful of lines, not one huge +/- line.
+    let changed: Vec<_> = st
+        .unified
+        .iter()
+        .filter(|c| c.tag != similar::ChangeTag::Equal)
+        .collect();
+    assert!(
+        !changed.is_empty() && changed.len() <= 8,
+        "{} changed lines",
+        changed.len()
+    );
+    assert!(changed.iter().any(|c| c.text.contains("\"c\"")));
+    assert!(
+        st.unified.len() > changed.len() * 2,
+        "context lines are shown"
+    );
+    // Side by side lines up the same change.
+    assert!(
+        st.split
+            .iter()
+            .any(|(l, r)| l.is_none() && r.as_ref().is_some_and(|c| c.text.contains("\"c\"")))
+    );
+}
+
+#[test]
+fn replaced_lines_get_intra_line_highlights() {
+    let a = SchemaVersion {
+        version: 1,
+        format: "json".into(),
+        schema: r#"{"title":"Order v1","type":"object"}"#.into(),
+        ..Default::default()
+    };
+    let b = SchemaVersion {
+        version: 2,
+        format: "json".into(),
+        schema: r#"{"title":"Order v2","type":"object"}"#.into(),
+        ..Default::default()
+    };
+    let mut st = schemas::SubjectState::new("s".into(), None);
+    st.apply(SubjectDetail {
+        versions: vec![a, b],
+        ..Default::default()
+    });
+    let del = st
+        .unified
+        .iter()
+        .find(|c| c.tag == similar::ChangeTag::Delete)
+        .expect("a deleted line");
+    let ins = st
+        .unified
+        .iter()
+        .find(|c| c.tag == similar::ChangeTag::Insert)
+        .expect("an inserted line");
+    let (d, i) = (&del.emph[0], &ins.emph[0]);
+    assert_eq!(&del.text[d.clone()], "1");
+    assert_eq!(&ins.text[i.clone()], "2");
+}
+
+#[test]
+fn very_long_lines_wrap_into_fixed_height_rows() {
+    let long = format!("{{\"doc\":\"{}\"}}", "x".repeat(600));
+    let v = SchemaVersion {
+        version: 1,
+        format: "json".into(),
+        schema: long,
+        ..Default::default()
+    };
+    let mut st = schemas::SubjectState::new("s".into(), None);
+    st.apply(SubjectDetail {
+        versions: vec![v],
+        ..Default::default()
+    });
+    let cont = st.schema_lines.iter().filter(|c| c.no == 0).count();
+    assert!(cont >= 3, "wrapped into continuation rows ({cont})");
+    assert!(
+        st.schema_lines
+            .iter()
+            .all(|c| c.text.chars().count() <= 170)
+    );
+    // Nothing is lost.
+    let joined: String = st.schema_lines.iter().map(|c| c.text.as_str()).collect();
+    assert!(joined.contains(&"x".repeat(600)));
+}
+
+#[test]
+fn explicit_config_is_honoured() {
+    let path = std::env::temp_dir().join(format!("kaf-app-gpui-cfg-{}.yaml", std::process::id()));
+    std::fs::write(&path, "current-cluster: b\nclusters:\n- name: a\n  brokers: [\"a:9092\"]\n- name: b\n  brokers: [\"b:9092\"]\n  read-only: true\n  schema-registry-url: http://sr:8081\n").unwrap();
+    let (entries, profiles, label) = crate::source::kafka_clusters_for_test(path.clone());
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(entries[1].read_only && entries[1].has_registry && !entries[0].has_registry);
+    assert_eq!(profiles.len(), 2);
+    assert!(label.contains("kaf-app-gpui-cfg"), "{label}");
 }

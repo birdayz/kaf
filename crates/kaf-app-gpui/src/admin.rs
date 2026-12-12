@@ -25,6 +25,10 @@ pub enum RegistryFault {
     Unauthorized,
     /// No schema-registry-url configured.
     Missing,
+    /// HTTP 503 from the registry.
+    Unavailable,
+    /// 200 with a body that is not a registry response.
+    Garbage,
 }
 
 pub struct Synth {
@@ -104,7 +108,7 @@ pub async fn list_groups(ctx: Ctx) {
     } else {
         Err(not_connected())
     };
-    let result = result.map(|mut s| {
+    let result = result.and_then(fail_if_outage).map(|mut s| {
         s.elapsed = started.elapsed();
         s
     });
@@ -117,6 +121,17 @@ pub async fn list_groups(ctx: Ctx) {
         .await;
 }
 
+/// Every broker failing is an outage, not "no groups": the UI keeps its last rows.
+pub(crate) fn fail_if_outage(s: GroupsSnapshot) -> Result<GroupsSnapshot, String> {
+    if s.rows.is_empty() && !s.failures.is_empty() {
+        return Err(format!(
+            "no broker answered the group list: {}",
+            s.failures.join("; ")
+        ));
+    }
+    Ok(s)
+}
+
 async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
     let listings = c.list_groups().await?;
     let failures = listings
@@ -124,6 +139,7 @@ async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
         .iter()
         .map(|f| format!("broker {}: {}", f.broker, f.error))
         .collect();
+    let failed_brokers: Vec<i32> = listings.failures.iter().map(|f| f.broker).collect();
     let described = c.describe_listed(&listings.groups).await?;
     let mut ok: Vec<GroupDescription> = Vec::new();
     let mut share: Vec<String> = Vec::new();
@@ -172,6 +188,8 @@ async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
                 members: d.as_ref().map_or(0, |d| d.members.len() as u32),
                 topics: lag.map_or(0, |l| l.2.len() as u32),
                 partitions: lag.map_or(0, |l| l.1),
+                coordinator: g.coordinator,
+                stale: false,
                 lag: lag.map(|l| l.0),
                 history: Vec::new(),
             }
@@ -180,6 +198,7 @@ async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
     Ok(GroupsSnapshot {
         rows,
         failures,
+        failed_brokers,
         elapsed: Duration::ZERO,
     })
 }
@@ -608,31 +627,56 @@ async fn delete_group_inner(ctx: &Ctx, group: &str) -> Result<String, String> {
 
 // ---- schemas -----------------------------------------------------------------
 
+/// What went wrong, in the user's terms: unreachable, auth, server error, not a
+/// registry, other (so the headline never says "can't reach" for a reached server).
 fn registry_failure(e: &RegistryError, r: &RegistryClient) -> Failure {
     let url = r.url();
-    let (kind, hints) = if e.is_auth() {
-        (
+    let creds = "Check schema-registry-credentials of this cluster.".to_string();
+    let doctor = "Run kaf doctor to see which step fails.".to_string();
+    let (kind, hints) = match e {
+        RegistryError::Transport { .. } => (
+            FailureKind::Unreachable,
+            vec![
+                format!("Is the Schema Registry at {url} reachable?"),
+                "Check schema-registry-url (and the VPN or tunnel) in ~/.kaf/config.".to_string(),
+                doctor,
+            ],
+        ),
+        RegistryError::OAuth { .. } => (
             FailureKind::Auth,
             vec![
-                "Check schema-registry-credentials of this cluster.".to_string(),
-                "Run kaf doctor to see which step fails.".to_string(),
+                "Check client-id, client-secret and token-url in the schema-registry config."
+                    .to_string(),
+                doctor,
             ],
-        )
-    } else if e.is_not_found() {
-        (
+        ),
+        RegistryError::InvalidResponse { .. } => (
+            FailureKind::Invalid,
+            vec![
+                format!("Is {url} a Schema Registry? Check schema-registry-url."),
+                "A proxy or login page in front of the registry can also cause this.".to_string(),
+            ],
+        ),
+        RegistryError::Api {
+            status: 401 | 403, ..
+        } => (FailureKind::Auth, vec![creds, doctor]),
+        RegistryError::Api { status, .. } if *status >= 500 => (
+            FailureKind::Server,
+            vec![
+                format!("The registry at {url} is up but failing; try again in a moment."),
+                "Check the registry's logs, or its Kafka storage topic.".to_string(),
+            ],
+        ),
+        RegistryError::Api { status: 404, .. } => (
             FailureKind::Error,
             vec![format!(
                 "Is {url} a Schema Registry? Check schema-registry-url."
             )],
-        )
-    } else {
-        (
+        ),
+        _ => (
             FailureKind::Error,
-            vec![
-                format!("Is the Schema Registry at {url} reachable?"),
-                "Check schema-registry-url and credentials in ~/.kaf/config.".to_string(),
-            ],
-        )
+            vec!["Check schema-registry-url and credentials in ~/.kaf/config.".to_string()],
+        ),
     };
     Failure {
         kind,
@@ -658,13 +702,30 @@ fn synth_fault(s: &Synth, no_registry: bool) -> Option<Failure> {
     }
     match s.fault? {
         RegistryFault::Missing => Some(no_registry_failure()),
-        RegistryFault::Down => Some(Failure::error(
-            "cannot reach schema registry at http://schema-registry.local:8081: connection refused; check schema-registry-url and that the registry is running",
-            vec![
+        RegistryFault::Down => Some(Failure {
+            kind: FailureKind::Unreachable,
+            message: "cannot reach schema registry at http://schema-registry.local:8081: connection refused; check schema-registry-url and that the registry is running".into(),
+            hints: vec![
                 "Is the Schema Registry at http://schema-registry.local:8081 reachable?".into(),
-                "Check schema-registry-url and credentials in ~/.kaf/config.".into(),
+                "Check schema-registry-url (and the VPN or tunnel) in ~/.kaf/config.".into(),
             ],
-        )),
+        }),
+        RegistryFault::Unavailable => Some(Failure {
+            kind: FailureKind::Server,
+            message: "schema registry: Service Unavailable (HTTP 503)".into(),
+            hints: vec![
+                "The registry at http://schema-registry.local:8081 is up but failing; try again in a moment.".into(),
+                "Check the registry's logs, or its Kafka storage topic.".into(),
+            ],
+        }),
+        RegistryFault::Garbage => Some(Failure {
+            kind: FailureKind::Invalid,
+            message: "unexpected response from schema registry at http://schema-registry.local:8081: expected value at line 1 column 1".into(),
+            hints: vec![
+                "Is http://schema-registry.local:8081 a Schema Registry? Check schema-registry-url.".into(),
+                "A proxy or login page in front of the registry can also cause this.".into(),
+            ],
+        }),
         RegistryFault::Unauthorized => Some(Failure {
             kind: FailureKind::Auth,
             message: "schema registry: Unauthorized (HTTP 401); check schema-registry-credentials (or schema-registry.auth) for this cluster".into(),
@@ -865,4 +926,82 @@ async fn subject_detail_inner(
             .unwrap_or_default(),
         elapsed: Duration::ZERO,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> RegistryClient {
+        RegistryClient::new(kaf_core::codec::registry::RegistryConfig::new(
+            "http://sr.example:8081",
+        ))
+        .unwrap()
+    }
+
+    fn api(status: u16) -> RegistryError {
+        RegistryError::Api {
+            status,
+            code: None,
+            message: "x".into(),
+            url: "http://sr.example:8081".into(),
+        }
+    }
+
+    #[test]
+    fn registry_errors_are_classified_for_the_headline() {
+        let r = registry();
+        let kind = |e: RegistryError| registry_failure(&e, &r).kind;
+        assert_eq!(
+            kind(RegistryError::Transport {
+                url: "u".into(),
+                message: "refused".into()
+            }),
+            FailureKind::Unreachable
+        );
+        assert_eq!(kind(api(401)), FailureKind::Auth);
+        assert_eq!(kind(api(403)), FailureKind::Auth);
+        assert_eq!(
+            kind(api(503)),
+            FailureKind::Server,
+            "reached, but failing: not 'can't reach'"
+        );
+        assert_eq!(kind(api(500)), FailureKind::Server);
+        assert_eq!(kind(api(404)), FailureKind::Error);
+        assert_eq!(
+            kind(RegistryError::InvalidResponse {
+                url: "u".into(),
+                message: "expected value".into()
+            }),
+            FailureKind::Invalid
+        );
+        assert_eq!(
+            kind(RegistryError::OAuth {
+                url: "u".into(),
+                message: "bad".into()
+            }),
+            FailureKind::Auth
+        );
+        // Hints are actionable and mention what to check.
+        let f = registry_failure(&api(503), &r);
+        assert!(
+            f.hints.iter().any(|h| h.contains("failing")),
+            "{:?}",
+            f.hints
+        );
+    }
+
+    #[test]
+    fn all_brokers_failing_is_an_error_not_an_empty_list() {
+        let outage = GroupsSnapshot {
+            rows: Vec::new(),
+            failures: vec!["broker 1: connection refused".into()],
+            failed_brokers: vec![1],
+            elapsed: Duration::ZERO,
+        };
+        let e = fail_if_outage(outage).unwrap_err();
+        assert!(e.contains("connection refused"), "{e}");
+        // A genuinely empty cluster is fine.
+        assert!(fail_if_outage(GroupsSnapshot::default()).is_ok());
+    }
 }

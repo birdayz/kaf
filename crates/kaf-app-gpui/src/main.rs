@@ -1,7 +1,7 @@
 //! kaf desktop app: gpui spike (RFC 0003 "Spikes"). Throwaway code.
 //!
-//! Usage: kaf-app-gpui [--synthetic] [--topics N] [--records N] [--rate N]
-//!                     [--groups N] [--subjects N] [--registry-fault down|401|missing]
+//! Usage: kaf-app-gpui [--config PATH | KAF_CONFIG=PATH] [--synthetic] [--topics N] [--records N] [--rate N]
+//!                     [--groups N] [--subjects N] [--registry-fault down|401|503|garbage|missing]
 //!                     [--dark|--light] [--bench startup|scroll|tail]
 //!                     [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC]
 //!                     [--group NAME] [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
@@ -11,6 +11,8 @@ mod admin;
 mod app;
 mod assets;
 mod input;
+#[cfg(test)]
+mod it;
 mod json;
 mod model;
 mod prefs;
@@ -39,7 +41,7 @@ pub fn platform_key(k: &str) -> &'static str {
 
 const HELP: &str =
     "kaf-app-gpui [--synthetic] [--topics N] [--records N] [--rate N] [--groups N] [--subjects N]
-              [--registry-fault down|401|missing] [--dark|--light] [--bench startup|scroll|tail]
+              [--registry-fault down|401|503|garbage|missing] [--dark|--light] [--bench startup|scroll|tail]
               [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC] [--group NAME]
               [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
               [--reset-to TARGET] [--diff unified|split] [--palette]";
@@ -56,6 +58,9 @@ fn main() {
         fault: None,
     };
     let mut bench = Bench::None;
+    let mut config: Option<std::path::PathBuf> = std::env::var_os("KAF_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(Into::into);
     let mut initial = Initial::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -69,6 +74,13 @@ fn main() {
         };
         match a.as_str() {
             "--synthetic" => synthetic = true,
+            "--config" => {
+                config = args.next().map(Into::into);
+                if config.is_none() {
+                    eprintln!("kaf-app-gpui: --config needs a path");
+                    std::process::exit(2);
+                }
+            }
             "--topics" => opts.topics = num("--topics"),
             "--records" => opts.records = num("--records"),
             "--rate" => opts.rate = num("--rate") as u32,
@@ -79,8 +91,10 @@ fn main() {
                     Some("down") => Some(admin::RegistryFault::Down),
                     Some("401") => Some(admin::RegistryFault::Unauthorized),
                     Some("missing") => Some(admin::RegistryFault::Missing),
+                    Some("503") => Some(admin::RegistryFault::Unavailable),
+                    Some("garbage") => Some(admin::RegistryFault::Garbage),
                     _ => {
-                        eprintln!("kaf-app-gpui: --registry-fault down|401|missing");
+                        eprintln!("kaf-app-gpui: --registry-fault down|401|503|garbage|missing");
                         std::process::exit(2)
                     }
                 }
@@ -122,11 +136,14 @@ fn main() {
             }
         }
     }
-    let backend = source::start(if synthetic {
-        Mode::Synthetic(opts)
-    } else {
-        Mode::Kafka
-    });
+    let backend = source::start(
+        if synthetic {
+            Mode::Synthetic(opts)
+        } else {
+            Mode::Kafka
+        },
+        config,
+    );
 
     gpui_platform::application().run(move |cx: &mut App| {
         assets::load_fonts(cx);

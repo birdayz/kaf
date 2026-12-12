@@ -15,11 +15,18 @@ pub struct Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
+    /// Anything else (404, bad request, invalid configuration).
     Error,
     /// A feature that needs configuration (no Schema Registry URL).
     NotConfigured,
-    /// 401/403.
+    /// 401/403, or no OAuth token.
     Auth,
+    /// Nothing answered: refused, DNS, timeout, TLS.
+    Unreachable,
+    /// The server answered with 5xx.
+    Server,
+    /// The server answered, but not with a Schema Registry response.
+    Invalid,
 }
 
 impl Failure {
@@ -43,6 +50,10 @@ pub struct GroupRow {
     pub members: u32,
     pub topics: u32,
     pub partitions: u32,
+    /// Broker that coordinates the group.
+    pub coordinator: i32,
+    /// Carried over from the previous list because its coordinator didn't answer.
+    pub stale: bool,
     /// Sum of partition lags; None when offsets could not be read.
     pub lag: Option<i64>,
     /// Past total lags (oldest first) when the source has them (synthetic);
@@ -55,6 +66,8 @@ pub struct GroupsSnapshot {
     pub rows: Vec<GroupRow>,
     /// Brokers that failed to list their groups: their groups are missing.
     pub failures: Vec<String>,
+    /// Ids of those brokers (the UI keeps their groups from the last good list).
+    pub failed_brokers: Vec<i32>,
     pub elapsed: Duration,
 }
 

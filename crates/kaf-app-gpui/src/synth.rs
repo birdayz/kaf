@@ -257,6 +257,8 @@ pub fn group_rows(sg: &SynthGroups, t: f64, deleted: &HashSet<String>) -> Groups
                 members: if g.empty { 0 } else { g.members },
                 topics: g.topics.len() as u32,
                 partitions: g.partitions(),
+                coordinator: (g.seed % 3) as i32,
+                stale: false,
                 lag: Some(g.total_lag_at(t)),
                 history: (0..24)
                     .rev()
@@ -265,6 +267,7 @@ pub fn group_rows(sg: &SynthGroups, t: f64, deleted: &HashSet<String>) -> Groups
             })
             .collect(),
         failures: Vec::new(),
+        failed_brokers: Vec::new(),
         elapsed: Duration::from_millis(40 + (sg.groups.len() / 40) as u64),
     }
 }

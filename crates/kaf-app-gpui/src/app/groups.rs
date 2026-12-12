@@ -88,7 +88,23 @@ impl GroupsState {
     }
 
     /// Applies a fresh snapshot: lag history, counts and the filtered, sorted view.
-    pub fn apply(&mut self, snap: GroupsSnapshot, query: &str) {
+    pub fn apply(&mut self, mut snap: GroupsSnapshot, query: &str) {
+        // Groups whose coordinator didn't answer keep their last known row, marked stale.
+        if !snap.failed_brokers.is_empty()
+            && let Some(old) = &self.snapshot
+        {
+            let have: std::collections::HashSet<String> =
+                snap.rows.iter().map(|r| r.name.clone()).collect();
+            for r in &old.rows {
+                if snap.failed_brokers.contains(&r.coordinator) && !have.contains(&r.name) {
+                    snap.rows.push(GroupRow {
+                        stale: true,
+                        ..r.clone()
+                    });
+                }
+            }
+            snap.rows.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         for r in &snap.rows {
             let h = self.hist.entry(r.name.clone()).or_default();
             if h.is_empty() && !r.history.is_empty() {
@@ -424,14 +440,26 @@ impl KafApp {
             return;
         }
         self.groups.loading = false;
-        self.groups.received = Some(Instant::now());
         match result {
             Ok(snap) => {
+                self.groups.received = Some(Instant::now());
                 self.groups.error = None;
+                // Brokers that didn't answer: their groups stay (stale) instead of vanishing.
+                self.set_offline(cluster, None);
                 let q = self.groups.filter.read(cx).text().to_string();
                 self.groups.apply(snap, &q);
             }
-            Err(e) => self.groups.error = Some(e),
+            Err(e) => {
+                // Keep the last good rows; show the error and mark the cluster offline.
+                self.set_offline(cluster, Some(e.clone()));
+                self.groups.error = Some(e);
+            }
+        }
+    }
+
+    pub(super) fn set_offline(&mut self, cluster: usize, err: Option<String>) {
+        if let Some(slot) = self.offline.get_mut(cluster) {
+            *slot = err.map(|e| e.chars().take(80).collect());
         }
     }
 
@@ -456,9 +484,13 @@ impl KafApp {
                 st.error = None;
                 st.gone = None;
                 st.apply(d, &q);
+                self.set_offline(cluster, None);
             }
             Err(e) if e.contains("no longer exists") => st.gone = Some(e),
-            Err(e) => st.error = Some(e),
+            Err(e) => {
+                st.error = Some(e.clone());
+                self.set_offline(cluster, Some(e));
+            }
         }
     }
 
@@ -1875,7 +1907,17 @@ impl KafApp {
             .child(div().w(px(230.)).flex_none().child("Lag"))
             .child(div().w(px(150.)).flex_none().child("Member"))
             .child(div().w(px(24.)).flex_none());
-        let body: AnyElement = if st.view.is_empty() {
+        let no_offsets = st.detail.as_ref().is_some_and(|d| d.offsets.is_empty());
+        let body: AnyElement = if no_offsets {
+            empty_state(
+                t,
+                Icon::Database,
+                "No committed offsets",
+                "This group has no committed offsets and no assigned partitions. Its topic may have been deleted, or its offsets expired.",
+                Some("Nothing to reset. Delete the group if it is no longer needed."),
+            )
+            .into_any_element()
+        } else if st.view.is_empty() {
             empty_state(
                 t,
                 Icon::Search,

@@ -166,10 +166,93 @@ pub enum SchemaMode {
 
 #[derive(Clone)]
 pub struct Cell {
+    /// Line number; 0 on a wrapped continuation.
     pub no: usize,
     pub text: String,
     pub spans: Vec<(Range<usize>, Tok)>,
     pub tag: ChangeTag,
+    /// Changed character ranges inside a replaced line (intra-line highlight).
+    pub emph: Vec<Range<usize>>,
+}
+
+/// Soft-wrap width (characters) of the full-width code view and of one diff column.
+const WRAP_FULL: usize = 170;
+const WRAP_HALF: usize = 78;
+
+/// Structural form for display and diffs (like `kaf schema diff`): Avro and JSON
+/// schemas pretty-printed so a minified one-line schema becomes line-diffable;
+/// Protobuf is already text.
+pub fn pretty(format: &str, text: &str) -> String {
+    if format == "protobuf" {
+        return text.to_string();
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| text.to_string()),
+        Err(_) => text.to_string(),
+    }
+}
+
+/// Splits a long line into fixed-width rows so rows keep a constant height.
+fn wrap(c: &Cell, max: usize) -> Vec<Cell> {
+    if c.text.chars().count() <= max {
+        return vec![c.clone()];
+    }
+    let idx: Vec<usize> = c
+        .text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(c.text.len()))
+        .collect();
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k + 1 < idx.len() {
+        let (s, e) = (idx[k], idx[(k + max).min(idx.len() - 1)]);
+        let clip = |r: &Range<usize>| {
+            (r.start.max(s) < r.end.min(e)).then(|| r.start.max(s) - s..r.end.min(e) - s)
+        };
+        out.push(Cell {
+            no: if k == 0 { c.no } else { 0 },
+            text: c.text[s..e].to_string(),
+            spans: c
+                .spans
+                .iter()
+                .filter_map(|(r, t)| clip(r).map(|r| (r, *t)))
+                .collect(),
+            tag: c.tag,
+            emph: c.emph.iter().filter_map(clip).collect(),
+        });
+        k += max;
+    }
+    out
+}
+
+/// Character-level changes between two lines, as byte ranges in each.
+fn intra_line(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let diff = TextDiff::from_chars(old, new);
+    let (mut o, mut n) = (0usize, 0usize);
+    let (mut dr, mut ir): (Vec<Range<usize>>, Vec<Range<usize>>) = (Vec::new(), Vec::new());
+    let push = |v: &mut Vec<Range<usize>>, a: usize, b: usize| match v.last_mut() {
+        Some(l) if l.end == a => l.end = b,
+        _ => v.push(a..b),
+    };
+    for ch in diff.iter_all_changes() {
+        let len = ch.value().len();
+        match ch.tag() {
+            ChangeTag::Equal => {
+                o += len;
+                n += len;
+            }
+            ChangeTag::Delete => {
+                push(&mut dr, o, o + len);
+                o += len;
+            }
+            ChangeTag::Insert => {
+                push(&mut ir, n, n + len);
+                n += len;
+            }
+        }
+    }
+    (dr, ir)
 }
 
 pub struct SubjectState {
@@ -193,11 +276,17 @@ pub struct SubjectState {
 fn line_cells(format: &str, text: &str, tag: ChangeTag) -> Vec<Cell> {
     text.lines()
         .enumerate()
-        .map(|(i, l)| Cell {
-            no: i + 1,
-            text: l.to_string(),
-            spans: schema_spans(format, l),
-            tag,
+        .flat_map(|(i, l)| {
+            wrap(
+                &Cell {
+                    no: i + 1,
+                    text: l.to_string(),
+                    spans: schema_spans(format, l),
+                    tag,
+                    emph: Vec::new(),
+                },
+                WRAP_FULL,
+            )
         })
         .collect()
 }
@@ -257,7 +346,8 @@ impl SubjectState {
             self.schema_lines.clear();
             return;
         };
-        self.schema_lines = line_cells(&cur.format, &cur.schema, ChangeTag::Equal);
+        let cur_text = pretty(&cur.format, &cur.schema);
+        self.schema_lines = line_cells(&cur.format, &cur_text, ChangeTag::Equal);
         let Some(other) = base else {
             self.diff_note = Some(if self.sel == 0 {
                 "This is the first version; there is nothing to compare with.".into()
@@ -267,13 +357,27 @@ impl SubjectState {
             return;
         };
         // Always diff older -> newer, whichever of the two is selected.
-        let (old, cur) = if other.version > cur.version {
-            (cur, other)
+        let (old, new) = if other.version > cur.version {
+            (cur.clone(), other)
         } else {
-            (other, cur)
+            (other, cur.clone())
         };
-        let diff = TextDiff::from_lines(&old.schema, &cur.schema);
+        let (old_text, new_text) = (
+            pretty(&old.format, &old.schema),
+            pretty(&new.format, &new.schema),
+        );
+        let diff = TextDiff::from_lines(&old_text, &new_text);
         let (mut on, mut nn) = (0usize, 0usize);
+        let mk = |no: usize, text: String, format: &str, tag: ChangeTag| {
+            let spans = schema_spans(format, &text);
+            Cell {
+                no,
+                text,
+                spans,
+                tag,
+                emph: Vec::new(),
+            }
+        };
         for op in diff.ops() {
             let mut dels: Vec<Cell> = Vec::new();
             let mut ins: Vec<Cell> = Vec::new();
@@ -283,65 +387,54 @@ impl SubjectState {
                     ChangeTag::Equal => {
                         on += 1;
                         nn += 1;
-                        let spans = schema_spans(&cur.format, &text);
-                        self.flush_pair(&mut dels, &mut ins);
-                        let c = Cell {
-                            no: nn,
-                            text,
-                            spans,
-                            tag: ChangeTag::Equal,
-                        };
-                        self.unified.push(c.clone());
-                        self.split.push((
-                            Some(Cell {
-                                no: on,
-                                ..c.clone()
-                            }),
-                            Some(c),
-                        ));
+                        let c = mk(nn, text, &new.format, ChangeTag::Equal);
+                        self.unified.extend(wrap(&c, WRAP_FULL));
+                        let (l, r) = (
+                            wrap(
+                                &Cell {
+                                    no: on,
+                                    ..c.clone()
+                                },
+                                WRAP_HALF,
+                            ),
+                            wrap(&c, WRAP_HALF),
+                        );
+                        for i in 0..l.len().max(r.len()) {
+                            self.split.push((l.get(i).cloned(), r.get(i).cloned()));
+                        }
                     }
                     ChangeTag::Delete => {
                         on += 1;
-                        let spans = schema_spans(&old.format, &text);
-                        let c = Cell {
-                            no: on,
-                            text,
-                            spans,
-                            tag: ChangeTag::Delete,
-                        };
-                        self.unified.push(c.clone());
-                        dels.push(c);
+                        dels.push(mk(on, text, &old.format, ChangeTag::Delete));
                     }
                     ChangeTag::Insert => {
                         nn += 1;
-                        let spans = schema_spans(&cur.format, &text);
-                        let c = Cell {
-                            no: nn,
-                            text,
-                            spans,
-                            tag: ChangeTag::Insert,
-                        };
-                        self.unified.push(c.clone());
-                        ins.push(c);
+                        ins.push(mk(nn, text, &new.format, ChangeTag::Insert));
                     }
                 }
             }
-            self.flush_pair(&mut dels, &mut ins);
+            // Pair replaced lines for intra-line highlights.
+            for (d, i) in dels.iter_mut().zip(ins.iter_mut()) {
+                let (dr, ir) = intra_line(&d.text, &i.text);
+                d.emph = dr;
+                i.emph = ir;
+            }
+            for c in dels.iter().chain(ins.iter()) {
+                self.unified.extend(wrap(c, WRAP_FULL));
+            }
+            for k in 0..dels.len().max(ins.len()) {
+                let l = dels.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
+                let r = ins.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
+                for i in 0..l.len().max(r.len()) {
+                    self.split.push((l.get(i).cloned(), r.get(i).cloned()));
+                }
+            }
         }
         if diff.ratio() >= 1.0 {
             self.diff_note = Some(format!(
                 "v{} and v{} have identical schemas.",
-                old.version, cur.version
+                old.version, new.version
             ));
-        }
-    }
-
-    fn flush_pair(&mut self, dels: &mut Vec<Cell>, ins: &mut Vec<Cell>) {
-        let n = dels.len().max(ins.len());
-        let mut d = std::mem::take(dels).into_iter();
-        let mut i = std::mem::take(ins).into_iter();
-        for _ in 0..n {
-            self.split.push((d.next(), i.next()));
         }
     }
 }
@@ -652,7 +745,13 @@ fn failure_view(t: &Theme, f: &Failure) -> AnyElement {
     let (ic, title) = match f.kind {
         FailureKind::NotConfigured => (Icon::FileJson, "No Schema Registry configured"),
         FailureKind::Auth => (Icon::Key, "The Schema Registry rejected the credentials"),
-        FailureKind::Error => (Icon::FileJson, "Can't reach the Schema Registry"),
+        FailureKind::Unreachable => (Icon::FileJson, "Can't reach the Schema Registry"),
+        FailureKind::Server => (
+            Icon::Activity,
+            "The Schema Registry returned a server error",
+        ),
+        FailureKind::Invalid => (Icon::FileJson, "That doesn't look like a Schema Registry"),
+        FailureKind::Error => (Icon::FileJson, "The Schema Registry request failed"),
     };
     div()
         .flex_1()
@@ -1727,10 +1826,34 @@ fn render_code_line(
     numbers: bool,
     diff: Option<ChangeTag>,
 ) -> AnyElement {
+    let emph_bg = match diff {
+        Some(ChangeTag::Insert) => t.success.opacity(0.32),
+        _ => t.danger.opacity(0.32),
+    };
+    let extra: Vec<(Range<usize>, HighlightStyle)> = c
+        .emph
+        .iter()
+        .map(|r| {
+            (
+                r.clone(),
+                HighlightStyle {
+                    background_color: Some(emph_bg),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
     let (bg, mark, markc) = match diff {
         Some(ChangeTag::Insert) => (t.success.opacity(0.10), "+", t.success),
         Some(ChangeTag::Delete) => (t.danger.opacity(0.10), "−", t.danger),
         _ => (gpui::transparent_black(), " ", t.text_faint),
+    };
+    let gutter = if !numbers {
+        String::new()
+    } else if c.no == 0 {
+        "↳".to_string()
+    } else {
+        c.no.to_string()
     };
     div()
         .id(id)
@@ -1747,17 +1870,13 @@ fn render_code_line(
                 .text_right()
                 .text_color(t.text_faint)
                 .font_features(tnum())
-                .child(if numbers {
-                    c.no.to_string()
-                } else {
-                    String::new()
-                }),
+                .child(gutter),
         )
         .child(div().w(px(14.)).flex_none().text_color(markc).child(mark))
         .child(
             div()
                 .whitespace_nowrap()
-                .child(json_text(t, c.text.clone(), &c.spans, Vec::new())),
+                .child(json_text(t, c.text.clone(), &c.spans, extra)),
         )
         .into_any_element()
 }

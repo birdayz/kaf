@@ -441,6 +441,10 @@ pub struct KafApp {
     bench_started: Option<Instant>,
     /// Topic to open once the topic list arrives (benchmarks, screenshots).
     pub auto_open: Option<String>,
+    config_label: String,
+    /// Last request failure per cluster while its connection was up at probe time:
+    /// the sidebar and status bar show "offline" until a request succeeds again.
+    offline: Vec<Option<String>>,
     pending_mutation: Option<(usize, MutationKind, String, Result<String, String>)>,
     groups: GroupsState,
     group_detail: Option<GroupDetailState>,
@@ -468,6 +472,7 @@ impl KafApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let Backend {
+            config_label,
             clusters,
             tx,
             mut rx,
@@ -602,6 +607,8 @@ impl KafApp {
                 .topic
                 .clone()
                 .or_else(|| (bench != Bench::None).then(|| "orders".to_string())),
+            config_label,
+            offline: vec![None; n],
             pending_mutation: None,
             groups: GroupsState::new(group_filter),
             group_detail: None,
@@ -1768,6 +1775,10 @@ impl KafApp {
                             .into_any_element(),
                         "connecting".into(),
                     ),
+                    Status::Ok { .. } if self.offline[i].is_some() => (
+                        status_dot(t.danger).into_any_element(),
+                        "offline · last request failed".into(),
+                    ),
                     Status::Ok {
                         brokers,
                         latency_ms,
@@ -1797,6 +1808,7 @@ impl KafApp {
                         "Cluster {}, {}",
                         c.name,
                         match &self.statuses[i] {
+                            Status::Ok { .. } if self.offline[i].is_some() => "offline",
                             Status::Ok { .. } => "connected",
                             Status::Connecting => "connecting",
                             Status::Err(_) => "unreachable",
@@ -2021,11 +2033,7 @@ impl KafApp {
                         div()
                             .text_size(px(size::XS))
                             .text_color(t.text_faint)
-                            .child(if self.synthetic {
-                                "Synthetic data"
-                            } else {
-                                "~/.kaf/config"
-                            }),
+                            .child(self.config_label.clone()),
                     )
                     .child(
                         div()
@@ -2277,6 +2285,13 @@ impl KafApp {
                 .into_any_element()
         };
         left.push(match &self.statuses[self.cluster] {
+            Status::Ok { .. } if self.offline[self.cluster].is_some() => item(
+                t.danger,
+                format!(
+                    "Offline · {}",
+                    self.offline[self.cluster].as_deref().unwrap_or("")
+                ),
+            ),
             Status::Ok {
                 brokers,
                 latency_ms,

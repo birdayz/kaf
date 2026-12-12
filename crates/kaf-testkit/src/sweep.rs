@@ -26,6 +26,7 @@ pub const TEST_PREFIXES: &[&str] = &[
     "tui-mut-",
     "tui-sr-",
     "review-",
+    "gpui-it-",
 ];
 
 #[derive(Clone, Debug)]
