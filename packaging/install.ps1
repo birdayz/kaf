@@ -68,8 +68,20 @@ if ($Desktop) {
 }
 
 if (-not $Version) {
-    $response = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue -SkipHttpErrorCheck
-    $location = [string]$response.Headers['Location']
+    # Works on Windows PowerShell 5.1 and PowerShell 7: no -SkipHttpErrorCheck (7 only). The
+    # redirect to /releases/tag/<tag> is an error in both; its response carries the Location.
+    $latestUrl = if ($env:KAF_LATEST_URL) { $env:KAF_LATEST_URL } else { "https://github.com/$repo/releases/latest" }
+    $response = $null
+    try {
+        $response = Invoke-WebRequest -Uri $latestUrl -MaximumRedirection 0 -UseBasicParsing
+    } catch {
+        $response = $_.Exception.Response   # WebException (5.1) or HttpResponseException (7)
+    }
+    $location = ''
+    if ($response -and $response.Headers) {
+        $raw = if ($response.Headers -is [System.Net.WebHeaderCollection]) { $response.Headers['Location'] } else { $response.Headers.Location }
+        $location = [string]@($raw)[0]
+    }
     if (-not $location) { Fail 'cannot find the latest release; use -Version' }
     $Version = ($location -split '/')[-1]
 }
@@ -88,15 +100,19 @@ try {
     # Signature of SHA256SUMS (keyless Sigstore bundle written by the release workflow).
     $signature = 'skipped'
     if (Get-Command cosign -ErrorAction SilentlyContinue) {
+        $haveBundle = $false
         try {
             Invoke-WebRequest -Uri "$base/SHA256SUMS.sigstore.json" -OutFile (Join-Path $tmp 'SHA256SUMS.sigstore.json')
+            $haveBundle = $true
+        } catch {
+            # No bundle in this release (404; the exception type differs between 5.1 and 7).
+        }
+        if ($haveBundle) {
             & cosign verify-blob --bundle (Join-Path $tmp 'SHA256SUMS.sigstore.json') `
                 --certificate-identity-regexp $signerIdentity --certificate-oidc-issuer $signerIssuer `
                 (Join-Path $tmp 'SHA256SUMS') *> $null
             if ($LASTEXITCODE -ne 0) { Fail "the signature of SHA256SUMS does not verify (is this really a release of $repo?)" }
             $signature = 'verified'
-        } catch [System.Net.WebException], [Microsoft.PowerShell.Commands.HttpResponseException] {
-            # No bundle in this release.
         }
     }
     if ($signature -eq 'skipped' -and $RequireSignature) {
