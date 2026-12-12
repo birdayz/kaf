@@ -1,0 +1,61 @@
+name: Pages
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    paths:
+      - ".github/workflows/pages.yml"
+      - "site/**"
+      - "assets/brand/**"
+      - "crates/kaf-app-gpui/assets/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false
+      - run: uv run --locked site/build.py
+      - run: uv run --locked site/test.py
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          # Don't exclude target/ as the Markdown-only .lychee.toml does.
+          args: --config /dev/null --offline --include-fragments --no-progress 'target/site/kaf/*.html'
+          fail: true
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        with:
+          path: target/site/kaf
+
+  deploy:
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

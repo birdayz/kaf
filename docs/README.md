@@ -1,7 +1,7 @@
 # kaf documentation
 
-Start with the [quick start](../README.md#quick-start) or the [user guide](user-guide.md)
-for cluster setup, record pipelines, consumer groups, schemas, the terminal UI and MCP.
+Read the [documentation site](https://nerden.de/kaf/) or open the [quick start](../README.md#quick-start)
+and [user guide](user-guide.md) in this repository.
 
 All specification for kaf lives in this directory as RFCs. An RFC is the source of
 truth for a feature or design decision. Code that contradicts an accepted RFC is a

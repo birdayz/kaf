@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="docs/user-guide.md">User guide</a> · <a href="docs/migrating-from-0.2.md">Migrating from 0.2</a>
+  <a href="https://nerden.de/kaf/">Documentation</a> · <a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="docs/user-guide.md">User guide</a> · <a href="docs/migrating-from-0.2.md">Migrating from 0.2</a>
 </p>
 
 <p align="center">

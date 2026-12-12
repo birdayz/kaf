@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+{% block main %}
+<div class="docs wrap">
+  <details open>
+    <summary>Documentation {{ icon('chevron-down')|safe }}</summary>
+    {% include 'navigation.html' %}
+  </details>
+  <main id="main">
+    <article>{{ article|safe }}</article>
+    {% if filename == 'start.html' %}<a class="primary" href="guide.html">User guide →</a>{% endif %}
+  </main>
+</div>
+{% endblock %}
