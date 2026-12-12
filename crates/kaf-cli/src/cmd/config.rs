@@ -62,7 +62,7 @@ pub struct DetectSr {
     /// Registry port to try, repeatable [default: 8081]
     #[arg(long = "port", value_name = "PORT")]
     ports: Vec<u16>,
-    /// Write the detected URL (and credentials) into the config
+    /// Write the detected URL into the config
     #[arg(long)]
     save: bool,
 }
@@ -71,7 +71,7 @@ pub struct DetectSr {
 struct DetectedRow {
     cluster: String,
     url: String,
-    /// none | kafka-credentials | required
+    /// none | required
     auth: &'static str,
     saved: bool,
 }
@@ -322,7 +322,6 @@ async fn detect_sr(ctx: &mut Ctx, a: DetectSr) -> anyhow::Result<()> {
         url: found.url.clone(),
         auth: match found.auth {
             sr_probe::DetectedAuth::None => "none",
-            sr_probe::DetectedAuth::KafkaCredentials => "kafka-credentials",
             sr_probe::DetectedAuth::Required => "required",
         },
         saved,

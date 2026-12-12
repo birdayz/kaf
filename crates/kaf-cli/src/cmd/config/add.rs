@@ -526,11 +526,6 @@ pub fn report_detected(ctx: &Ctx, found: &Detected, verb: &str) {
                 "."
             }
         ),
-        DetectedAuth::KafkaCredentials => eprintln!(
-            "{} {verb} Schema Registry at {}, using the cluster's SASL user as its login.",
-            ctx.out.paint("✓", Style::Good),
-            found.url
-        ),
         DetectedAuth::Required => warn(
             ctx,
             &format!(

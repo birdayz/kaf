@@ -170,11 +170,11 @@ properties|rpk`) looks for a registry when the cluster has no `schema-registry-u
 - A candidate counts only if it answers like a registry: `GET /mode` returns
   `{"mode": ...}`, or `GET /subjects` returns a JSON array. Anything else (a web
   server, Kafka, a closed port) is ignored.
-- If it answers 401/403 and the cluster uses a user/password SASL mechanism (provider
-  `redpanda` or generic), the same user is tried as basic auth; on success the Kafka
-  credentials are copied to `schema-registry-credentials` (references such as `env:`
-  are kept as written). If that fails too, the URL is still reported but flagged as
-  needing credentials.
+- A 401/403 counts only when the body is a registry error (`error_code` 401xx/403xx);
+  an unrelated web server behind auth is ignored. Such a registry is reported as
+  needing credentials, and an anonymously reachable one wins over it. The probe
+  never sends credentials: the Kafka SASL password is not forwarded to a guessed
+  endpoint (often plain http); set `schema-registry-credentials` yourself.
 - Skipped: clusters with a URL, with `via`, providers `confluent`/`msk`/`eventhubs`, and
   any host under `confluent.cloud`, `redpanda.com` (Redpanda Cloud),
   `servicebus.windows.net` or `amazonaws.com`: their registry URLs cannot be derived.

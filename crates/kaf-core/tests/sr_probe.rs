@@ -76,10 +76,14 @@ async fn closed_ports_fail_fast() {
     assert!(started.elapsed() < Duration::from_millis(2500));
 }
 
-/// A registry that answers 401 unless the request carries basic auth for
-/// `u:p` (Redpanda with SASL on the Schema Registry).
-async fn spawn_authenticated_registry() -> u16 {
+/// Serves `status`/`body` to every request and records each request head.
+async fn spawn_server(
+    status: &'static str,
+    body: &'static str,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -87,29 +91,22 @@ async fn spawn_authenticated_registry() -> u16 {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
+            let log = log.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                // base64("u:p")
-                let ok = req.contains("authorization: basic dtpw");
-                let (status, body) = if ok {
-                    ("200 OK", r#"{"mode":"READWRITE"}"#)
-                } else {
-                    (
-                        "401 Unauthorized",
-                        r#"{"error_code":40101,"message":"Unauthorized"}"#,
-                    )
-                };
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
                 let resp = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/vnd.schemaregistry.v1+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             });
         }
     });
-    port
+    (port, seen)
 }
 
 fn sasl_cluster(user: &str, password: &str) -> Cluster {
@@ -125,33 +122,48 @@ fn sasl_cluster(user: &str, password: &str) -> Cluster {
     }
 }
 
-#[tokio::test]
-async fn tries_the_sasl_user_when_anonymous_is_refused() {
-    let port = spawn_authenticated_registry().await;
-    let opts = ProbeOptions {
+fn local_opts(port: u16) -> ProbeOptions {
+    ProbeOptions {
         ports: vec![port],
         advertised_hosts: false,
         ..Default::default()
-    };
-    let found = sr_probe::detect(&sasl_cluster("u", "p"), &opts)
-        .await
-        .unwrap();
-    assert_eq!(found.auth, DetectedAuth::KafkaCredentials);
-    assert_eq!(found.url, format!("http://127.0.0.1:{port}"));
-    let creds = found.credentials.unwrap();
-    assert_eq!(
-        (creds.username.as_str(), creds.password.as_str()),
-        ("u", "p")
-    );
+    }
+}
 
-    // Wrong credentials: the registry is reported, the user must supply some.
-    let found = sr_probe::detect(&sasl_cluster("u", "wrong"), &opts)
+/// Audit F20: the Kafka SASL password is never sent to a probed endpoint.
+#[tokio::test]
+async fn never_forwards_the_sasl_password() {
+    let (port, seen) = spawn_server(
+        "401 Unauthorized",
+        r#"{"error_code":40101,"message":"Unauthorized"}"#,
+    )
+    .await;
+    let found = sr_probe::detect(&sasl_cluster("u", "p"), &local_opts(port))
         .await
         .unwrap();
     assert_eq!(found.auth, DetectedAuth::Required);
-    assert!(found.credentials.is_none());
-    let found = sr_probe::detect(&cluster("127.0.0.1:9092"), &opts)
-        .await
-        .unwrap();
-    assert_eq!(found.auth, DetectedAuth::Required);
+    assert_eq!(found.url, format!("http://127.0.0.1:{port}"));
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|r| !r.contains("authorization")),
+        "{seen:?}"
+    );
+}
+
+/// Audit F21: a 401/403 from an unrelated web server is not a registry.
+#[tokio::test]
+async fn auth_protected_non_registry_is_ignored() {
+    let (port, _) = spawn_server("401 Unauthorized", "<html>login</html>").await;
+    assert!(
+        sr_probe::detect(&cluster("127.0.0.1:9092"), &local_opts(port))
+            .await
+            .is_none()
+    );
+    let (port, _) = spawn_server("403 Forbidden", r#"{"error_code":40401}"#).await;
+    assert!(
+        sr_probe::detect(&cluster("127.0.0.1:9092"), &local_opts(port))
+            .await
+            .is_none()
+    );
 }
