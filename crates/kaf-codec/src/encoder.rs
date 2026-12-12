@@ -237,12 +237,12 @@ impl Encoder {
                 (context, schema, None, None)
             }
             SchemaSelector::Guid(g) => {
-                let source = reg.schema_by_guid(*g).await?;
+                let mut schema = Arc::unwrap_or_clone(reg.schema_by_guid(*g).await?);
                 let numeric = matches!(
                     self.opts.placement,
                     IdPlacement::Prefix | IdPlacement::HeaderId
                 );
-                let (context, schema) = Compiled::guid_schema(reg, *g, &source, numeric).await?;
+                let context = Compiled::verify_guid(reg, *g, &mut schema, numeric).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,

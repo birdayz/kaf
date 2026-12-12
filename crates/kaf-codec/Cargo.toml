@@ -15,6 +15,7 @@ jsonschema.workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
 protox.workspace = true
+referencing.workspace = true
 reqwest.workspace = true
 rmpv.workspace = true
 serde.workspace = true

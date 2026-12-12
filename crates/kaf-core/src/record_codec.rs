@@ -275,7 +275,7 @@ impl RecordEncoder {
                 })
             {
                 return Err(CodecError::Usage(format!(
-                    "the {what} was decoded with a local Protobuf type but has registry framing; copy the original bytes with consume --exact or select the registered schema with --{what}-schema and its message type"
+                    "the {what} was decoded with a local Protobuf type but has registry framing; copy the original bytes with consume --exact -o jsonl or select the registered schema with --{what}-schema and its message type"
                 )));
             }
             // The same schema ID can occur in both styles in a single stream.
@@ -410,7 +410,7 @@ impl RecordEncoder {
         }
         let enc = self.encoder.as_ref().ok_or_else(|| {
             CodecError::Usage(
-                "input records carry Schema Registry info (key_schema/value_schema) but no schema registry is configured; set schema-registry-url, pass --schema-registry URL, or use --exact on consume".into(),
+                "input records carry Schema Registry info (key_schema/value_schema) but no schema registry is configured; set schema-registry-url, pass --schema-registry URL, or use consume --exact -o jsonl".into(),
             )
         })?;
         let enc = Encoder::new(

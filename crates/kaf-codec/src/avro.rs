@@ -310,7 +310,11 @@ impl AvroCodec {
                 }
             }
             (AV::Decimal(d), _) => code_points(&Vec::<u8>::try_from(d).map_err(|e| e.to_string())?),
-            (AV::BigDecimal(b), _) => Json::String(b.to_string()),
+            (AV::BigDecimal(b), _) => {
+                let text = b.to_string();
+                check_big_decimal_text(&text)?;
+                Json::String(text)
+            }
             (AV::Uuid(u), Schema::Uuid(UuidSchema::Bytes | UuidSchema::Fixed(_))) if !plain => {
                 code_points(u.as_bytes())
             }
@@ -578,7 +582,7 @@ impl AvroCodec {
                     Json::String(s) => s.clone(),
                     _ => return Err(mismatch("a decimal (string or number)")),
                 };
-                check_decimal_size(s.len())?;
+                check_big_decimal_text(&s)?;
                 let decimal = s
                     .parse::<apache_avro::BigDecimal>()
                     .map_err(|e| format!("{path}: invalid decimal {s:?}: {e}"))?;
@@ -675,6 +679,15 @@ impl AvroCodec {
 // A single raw byte can otherwise request billions of fractional digits.
 const DECIMAL_LIMIT: usize = 4096;
 
+fn check_big_decimal_text(s: &str) -> Result<(), String> {
+    if s.len() > DECIMAL_LIMIT {
+        return Err(format!(
+            "Avro big-decimal text exceeds the codec limit of {DECIMAL_LIMIT} bytes; use shorter text or Avro JSON bytes (--avro-json on consume)"
+        ));
+    }
+    Ok(())
+}
+
 fn check_decimal_size(n: usize) -> Result<(), String> {
     if n > DECIMAL_LIMIT {
         return Err(format!(
@@ -750,9 +763,13 @@ fn resolve_bytes(bytes: &[u8], schema: &Schema) -> Result<AV, String> {
             return Err("unexpected bytes after the big-decimal scale".into());
         }
     }
-    AV::Bytes(bytes.to_vec())
+    let value = AV::Bytes(bytes.to_vec())
         .resolve(schema)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let AV::BigDecimal(decimal) = &value {
+        check_decimal_size(usize::try_from(decimal.digits()).unwrap_or(usize::MAX))?;
+    }
+    Ok(value)
 }
 
 fn collect_names(s: &Schema, out: &mut HashMap<Name, Schema>) {
@@ -1342,6 +1359,102 @@ mod tests {
                     .contains("codec limit")
             );
         }
+    }
+
+    #[test]
+    fn decimal_limits_include_physical_precision_text_and_nested_storage() {
+        let big = r#"{"type":"bytes","logicalType":"big-decimal"}"#;
+        let root = AvroCodec::parse(big, &[]).unwrap();
+        let nested = |ty: &str| {
+            AvroCodec::parse(
+                &format!(r#"{{"type":"record","name":"R","fields":[{{"name":"d","type":{ty}}}]}}"#),
+                &[],
+            )
+            .unwrap()
+        };
+        let field = |bytes: &[u8]| {
+            let mut out = vec![];
+            prost::encoding::encode_varint((bytes.len() as u64) * 2, &mut out);
+            out.extend(bytes);
+            out
+        };
+        // 4,932 digits, despite occupying fewer than 4,096 bytes.
+        let mut integer = vec![255; 2048];
+        integer[0] = 127;
+        let mut raw = field(&integer);
+        raw.push(0);
+        let record = nested(big);
+        for style in [AvroJson::Plain, AvroJson::Avro] {
+            assert!(
+                root.decode(&raw, style)
+                    .unwrap_err()
+                    .contains("codec limit")
+            );
+            assert!(
+                record
+                    .decode(&field(&raw), style)
+                    .unwrap_err()
+                    .contains("codec limit")
+            );
+        }
+        assert!(
+            root.encode_with_style(&code_points(&raw), AvroJson::Avro)
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        let digits = "9".repeat(4096);
+        let bytes = root.encode(&json!(digits)).unwrap();
+        assert_eq!(root.decode(&bytes, AvroJson::Plain).unwrap(), digits);
+        let minus = format!("-{digits}");
+        let mut negative = field(&decimal_from_str(&minus, 0).unwrap());
+        negative.push(0);
+        assert!(
+            root.decode(&negative, AvroJson::Plain)
+                .unwrap_err()
+                .contains("big-decimal text")
+        );
+        assert_eq!(
+            root.decode(&negative, AvroJson::Avro).unwrap(),
+            code_points(&negative)
+        );
+        for input in ["1".repeat(4097), format!("{}1", "0".repeat(4096))] {
+            let err = root.encode(&json!(input)).unwrap_err();
+            assert!(
+                err.contains("big-decimal text") && err.contains("4096 bytes"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            root.encode(&json!(format!("{}1", "0".repeat(4095))))
+                .unwrap(),
+            [2, 1, 0]
+        );
+        assert_eq!(decimal_from_str("000001.25", 2).unwrap(), [125]);
+        assert_eq!(root.encode(&json!("1e-4096")).unwrap(), [2, 1, 128, 64]);
+        let fixed = |size| {
+            AvroCodec::parse(
+                &format!(
+                    r#"{{"type":"fixed","name":"D","size":{size},"logicalType":"decimal","precision":3,"scale":1}}"#
+                ),
+                &[],
+            )
+        };
+        let mut padded = vec![0; 4096];
+        padded[4095] = 12;
+        assert_eq!(fixed(4096).unwrap().encode(&json!("1.2")).unwrap(), padded);
+        assert!(fixed(4097).unwrap_err().contains("codec limit"));
+        let record = nested(r#"{"type":"bytes","logicalType":"decimal","precision":3,"scale":1}"#);
+        assert_eq!(
+            record.decode(&field(&padded), AvroJson::Plain).unwrap(),
+            json!({"d":"1.2"})
+        );
+        padded.insert(0, 0);
+        assert!(
+            record
+                .decode(&field(&padded), AvroJson::Plain)
+                .unwrap_err()
+                .contains("codec limit")
+        );
     }
 
     #[test]

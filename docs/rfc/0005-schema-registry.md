@@ -123,6 +123,10 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   context. If the GUID endpoint also supplies a numeric ID, kaf verifies the
   ID against the GUID before using that ID or resolving unqualified references
   in the selected context (including fallback to the default context).
+  Without unqualified references, a GUID frame remains usable if the numeric
+  ID cannot be verified. kaf then omits the ID, subject and version. If the
+  endpoints agree on the GUID but disagree on protection metadata, kaf
+  masks protected records and refuses to encode with that GUID.
 - Auto-registration is **off** by default (`--register` to opt in), matching what
   production registries usually require.
 - Partitioning hashes the **serialized** key bytes (incl. the 5-byte prefix), exactly
@@ -244,8 +248,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   records or JSON input so an earlier invalid field cannot be overwritten.
   Use canonical field names for writing; Avro aliases are for readers. To
   bound conversion and padding, the codec limits decimal precision, absolute
-  scale and physical decimal size (bytes) to 4096 each. Text input for
-  big-decimal is also limited to 4096 bytes.
+  scale and physical decimal size (bytes) to 4096 each. This includes
+  unscaled digits in physical big-decimals. Plain big-decimal text is also
+  limited to 4096 bytes, including sign and decimal point. If only the
+  rendered text exceeds that limit, use `--avro-json` to retain the bytes.
   Fields missing from the input take the schema default, or null for nullable
   unions; unknown fields are errors. Like Confluent's Java Avro serializer, kaf
   writes a top-level `bytes` schema (including bytes-backed logical types) without
@@ -254,6 +260,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   Confluent's Python Avro deserializer 2.16.2 rejects inputs of five bytes or
   fewer before checking the ID. This includes empty bytes with a V0 prefix
   and Avro payloads of up to five bytes with header IDs.
+- **JSON Schema references** use the referring document's retrieval URI as
+  the base. Registry names match absolute URIs or relative path suffixes.
+  Empty, duplicate or ambiguous reference names are errors: validation and
+  masking must not choose different documents based on lookup order.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
   compatibility with early kaf 2 builds, an ID-only Protobuf header (no index

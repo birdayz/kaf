@@ -163,7 +163,7 @@ pub struct Decoded {
 }
 
 /// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
-type SubjectLookup = Option<Vec<SubjectVersionRef>>;
+type SubjectLookup = Arc<OnceCell<Option<Vec<SubjectVersionRef>>>>;
 
 /// A decoded payload: JSON, Protobuf message type, paths shown as `<encrypted>`.
 type Decoding = (Json, Option<String>, Vec<String>);
@@ -568,14 +568,19 @@ impl Decoder {
                 (ctx, schema, Ok(()))
             }
             SchemaId::Guid(g) => {
-                let source = reg.schema_by_guid(g).await?;
-                match Compiled::guid_schema(reg, g, &source, false).await {
-                    Ok((ctx, schema)) => (ctx, Arc::new(schema), Ok(())),
-                    Err(e) => (reg.context().to_string(), source, Err(e)),
+                let mut schema = reg.schema_by_guid(g).await?;
+                match Compiled::verify_guid(reg, g, Arc::make_mut(&mut schema), false).await {
+                    Ok(ctx) => (ctx, schema, Ok(())),
+                    Err(e) => (reg.context().to_string(), schema, Err(e)),
                 }
             }
         };
         let protected = Contract::enabled(schema.rule_set.as_ref());
+        let failure = if verified.is_err() {
+            "cannot verify protected writer schema; check the registry context and schema identity"
+        } else {
+            "cannot prepare protected writer schema; check schema syntax and access to its references"
+        };
         let prepared = async {
             verified?;
             let refs = reg.resolve_references(&schema.references, &context).await?;
@@ -601,12 +606,7 @@ impl Decoder {
         .await;
         let (compiled, contract) = match prepared {
             Ok((compiled, contract)) => (Ok(compiled), contract),
-            Err(_) if protected => (
-                Err(
-                    "cannot prepare protected writer schema; check schema syntax and access to its references",
-                ),
-                Some(Contract::whole()),
-            ),
+            Err(_) if protected => (Err(failure), Some(Contract::whole())),
             Err(e) => return Err(e),
         };
         let (num, guid) = match id {
@@ -706,11 +706,9 @@ impl Decoder {
         if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
         {
             let key = (entry.context.clone(), id);
-            if lock(&self.subjects).contains_key(&key) {
-                return;
-            }
-            let fetched = reg.subjects_for_id(&entry.context, id).await.ok();
-            lock(&self.subjects).insert(key, fetched);
+            let cell = lock(&self.subjects).entry(key).or_default().clone();
+            cell.get_or_init(|| async { reg.subjects_for_id(&entry.context, id).await.ok() })
+                .await;
         }
     }
 
@@ -737,6 +735,7 @@ impl Decoder {
         let refs = entry.id.and_then(|id| {
             lock(&self.subjects)
                 .get(&(entry.context.clone(), id))
+                .and_then(|cell| cell.get())
                 .cloned()
                 .flatten()
         });

@@ -228,7 +228,18 @@ async fn protected_preparation_coalesces_racing_lookups() {
             r#"{"error_code":403,"message":"denied"}"#.into(),
             vec![],
         ));
-        let m = serve(vec![id]).await;
+        let mut versions = route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"t-value","version":3}]"#,
+        );
+        versions.responses.push_back((
+            403,
+            r#"{"error_code":403,"message":"denied"}"#.into(),
+            vec![],
+        ));
+        let m = serve(vec![id, versions]).await;
         let dec = decoder(&m.url, DecodeAs::Auto);
         let headers = [(HEADER, Some(ID))];
         let input = br#"{"ssn":"QUJD"}"#;
@@ -237,9 +248,19 @@ async fn protected_preparation_coalesces_racing_lookups() {
         for result in [one, two, read().await] {
             let d = result.unwrap().unwrap();
             assert_eq!(d.value, "<encrypted>");
-            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+            let schema = d.schema.unwrap();
+            assert_eq!(schema.encrypted, ["$"]);
+            assert_eq!(schema.subject.as_deref(), Some("t-value"));
+            assert_eq!(schema.version, Some(3));
         }
         let requests = m.recorded.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("GET /schemas/ids/7/versions "))
+                .count(),
+            1
+        );
         assert_eq!(
             requests
                 .iter()
@@ -297,6 +318,127 @@ async fn json_reference_pointers_use_the_referenced_document_and_keep_siblings()
         } else {
             assert_eq!(d.value, "<encrypted>");
             assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn registered_json_masks_follow_retrieval_uris_and_all_composed_fields() {
+    let tag = json!({"type":"string","confluent:tags":["PII"]});
+    let address = json!({"properties":{"ssn":{"$ref":"secret.json"}}});
+    let absolute = "https://example.com/address.json";
+    for (name, dependencies, selective) in [
+        (
+            "dir/address.json",
+            vec![
+                ("dir/address.json", address.clone()),
+                ("dir/secret.json", tag.clone()),
+            ],
+            true,
+        ),
+        (
+            "dir/address.json",
+            vec![
+                ("dir/address.json", address),
+                ("dir/secret.json", tag.clone()),
+                ("secret.json", json!({"type":"string"})),
+            ],
+            false,
+        ),
+        (
+            absolute,
+            vec![
+                (absolute, json!({"properties":{"ssn":tag}})),
+                ("address.json", json!({"properties":{"public":tag}})),
+            ],
+            false,
+        ),
+        (
+            "address.json#/$defs/embedded/$defs/node",
+            vec![(
+                "address.json",
+                json!({"$defs":{
+            "embedded":{"$id":"nested", "$defs":{"node":{"properties":{"ssn":{"$ref":"#/$defs/value"}}},"value":tag}},
+            "value":{"type":"string"}}}),
+            )],
+            false,
+        ),
+    ] {
+        let writer = json!({"properties":{"sibling":tag,"home":{"$ref":name,
+            "properties":{"card":tag},"allOf":[{"properties":{"phone":tag}}]}}});
+        let mut root = tagged("JSON", &writer.to_string());
+        let mut refs = vec![];
+        let mut routes = vec![];
+        for (i, (name, doc)) in dependencies.iter().enumerate() {
+            let subject = format!("doc{i}");
+            refs.push(json!({"name":name,"subject":subject,"version":1}));
+            let body = json!({"subject":subject,"schemaType":"JSON","version":1,"id":8+i,"schema":doc.to_string()});
+            routes.push(route(
+                "GET",
+                &format!("/subjects/{subject}/versions/1"),
+                200,
+                &body.to_string(),
+            ));
+        }
+        root["references"] = Value::Array(refs);
+        routes.push(route("GET", "/schemas/ids/7", 200, &root.to_string()));
+        let m = serve(routes).await;
+        let dec = decoder(&m.url, DecodeAs::Auto);
+        let input = br#"{"sibling":"QUJD","home":{"ssn":"QUJD","card":"QUJD","phone":"QUJD","public":"Berlin"}}"#;
+        let d = dec
+            .0
+            .decode("t", &[(HEADER, Some(ID))], input, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut paths = d.schema.unwrap().encrypted;
+        if selective {
+            paths.sort();
+            assert_eq!(paths, ["home.card", "home.phone", "home.ssn", "sibling"]);
+            assert_eq!(
+                d.value,
+                json!({"sibling":"<encrypted>","home":{"ssn":"<encrypted>","card":"<encrypted>","phone":"<encrypted>","public":"Berlin"}})
+            );
+        } else {
+            assert_eq!(paths, ["$"], "{name}");
+            assert_eq!(d.value, "<encrypted>");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_rules_never_narrow_whole_side_protection() {
+    for broad in ["ENCRYPT", "ENCRYPT_PAYLOAD"] {
+        for disabled in [false, true] {
+            let mut rules = [
+                json!({"type":"ENCRYPT","tags":["PII"]}),
+                json!({"type":broad,"disabled":disabled}),
+            ];
+            for _ in 0..2 {
+                rules.reverse();
+                let root =
+                    json!({"schemaType":"JSON","schema":PII,"ruleSet":{"domainRules":rules}});
+                let m = serve(vec![route("GET", "/schemas/ids/7", 200, &root.to_string())]).await;
+                let dec = decoder(&m.url, DecodeAs::JsonSchema);
+                let d = dec
+                    .0
+                    .decode(
+                        "t",
+                        &[(HEADER, Some(ID))],
+                        br#"{"ssn":"QUJDQUJDQUJDQUJD","city":"Berlin"}"#,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if disabled {
+                    assert_eq!(d.schema.unwrap().encrypted, ["ssn"]);
+                    assert_eq!(d.value, json!({"ssn":"<encrypted>","city":"Berlin"}));
+                } else {
+                    assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+                    assert_eq!(d.value, "<encrypted>");
+                }
+            }
         }
     }
 }
@@ -365,7 +507,14 @@ async fn guid_references_use_configured_context_or_mask_on_identity_conflict() {
             assert_eq!(d.schema.unwrap().context.as_deref(), Some(".other"));
         } else {
             assert_eq!(d.value, "<encrypted>");
-            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+            let schema = d.schema.unwrap();
+            assert_eq!(schema.encrypted, ["$"]);
+            assert_eq!(schema.id, None);
+            assert!(
+                dec.take_warnings()
+                    .join(" ")
+                    .contains("registry context and schema identity")
+            );
         }
         assert!(
             !m.recorded
@@ -512,6 +661,159 @@ async fn file_rule_or_denied_post_registration_lookup_protects_input() {
                 .await
                 .unwrap();
             assert_validation(&enc, &schema, local || (register && status == 403));
+        }
+    }
+}
+
+#[tokio::test]
+async fn guid_identity_and_encode_framing_errors_are_not_input_errors() {
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let selector = SchemaSelector::parse(&format!("guid:{guid}"), None).unwrap();
+    let mut body = tagged("JSON", PII);
+    for wrong in ["02020202-0202-0202-0202-020202020202", "not-a-guid"] {
+        body["guid"] = json!(wrong);
+        let m = serve(vec![route(
+            "GET",
+            &format!("/schemas/guids/{guid}"),
+            200,
+            &body.to_string(),
+        )])
+        .await;
+        let enc = Encoder::new(
+            client(&m.url),
+            EncoderOptions {
+                placement: IdPlacement::Header,
+                ..Default::default()
+            },
+        );
+        let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid or mismatched schema GUID"),
+            "{err}"
+        );
+        let dec = decoder(&m.url, DecodeAs::Auto);
+        let d = dec
+            .0
+            .decode(
+                "t",
+                &[(HEADER, Some([1u8; 17]))],
+                br#"{"ssn":"QUJDQUJDQUJDQUJD","city":"Berlin"}"#,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.value, "<encrypted>");
+        assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+    }
+    body["guid"] = json!(guid);
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+    for (placement, expected) in [
+        (IdPlacement::Prefix, "schema has no ID"),
+        (IdPlacement::Header, "schema has no valid GUID"),
+    ] {
+        let enc = Encoder::new(
+            client(&m.url),
+            EncoderOptions {
+                placement,
+                ..Default::default()
+            },
+        );
+        let mut schema = enc
+            .resolve("t", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap();
+        schema.info.id = None;
+        schema.info.guid = Some("not-a-guid".into());
+        let err = enc
+            .encode(&schema, &json!({"ssn":"QUJDQUJDQUJDQUJD"}))
+            .unwrap_err();
+        assert!(
+            matches!(err,kaf_core::codec::CodecError::Usage(ref msg) if msg == expected),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let selector = SchemaSelector::parse(&format!("guid:{guid}"), None).unwrap();
+    let schema = json!({"title":"User","properties":{"ssn":{"$ref":"id.json"},"card":{"confluent:tags":["PII"]}}});
+    let base = json!({"guid":guid,"id":7,"schemaType":"JSON","schema":schema.to_string(),
+        "references":[{"name":"id.json","subject":"id","version":1}]});
+    let dep = json!({"subject":"id","id":8,"version":1,"schemaType":"JSON","schema":r#"{"type":"string"}"#});
+    let mut tagged = base.clone();
+    tagged["metadata"] = json!({"tags":{"User.ssn":["PII"]}});
+    let mut ruled = base.clone();
+    ruled["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]});
+    for conflict in [None, Some("protection metadata"), Some("encryption rules")] {
+        let (mut a, mut b) = (tagged.clone(), ruled.clone());
+        match conflict {
+            Some("protection metadata") => b["metadata"] = json!({}),
+            Some(_) => a["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]}),
+            None => {}
+        }
+        for (src, dst) in [(&a, &b), (&b, &a)] {
+            let m = serve(vec![
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{guid}"),
+                    200,
+                    &src.to_string(),
+                ),
+                route("GET", "/schemas/ids/7", 200, &dst.to_string()),
+                route("GET", "/subjects/id/versions/1", 200, &dep.to_string()),
+            ])
+            .await;
+            let enc = Encoder::new(
+                client(&m.url),
+                EncoderOptions {
+                    placement: IdPlacement::Header,
+                    ..Default::default()
+                },
+            );
+            let resolved = enc.resolve("t", &selector, false, None).await;
+            let dec = decoder(&m.url, DecodeAs::Auto);
+            let d = dec
+                .0
+                .decode(
+                    "t",
+                    &[(HEADER, Some([1u8; 17]))],
+                    br#"{"ssn":"QUJD","card":"QUJD","city":"Berlin"}"#,
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let meta = d.schema.unwrap();
+            if let Some(reason) = conflict {
+                let err = resolved.unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("conflicting {reason}")),
+                    "{err}"
+                );
+                assert_eq!(d.value, "<encrypted>");
+                assert_eq!(meta.encrypted, ["$"]);
+                assert_eq!(meta.id, None);
+                assert!(
+                    dec.0
+                        .take_warnings()
+                        .join(" ")
+                        .contains("registry context and schema identity")
+                );
+            } else {
+                resolved.unwrap();
+                assert_eq!(
+                    d.value,
+                    json!({"ssn":"<encrypted>","card":"<encrypted>","city":"Berlin"})
+                );
+                let mut paths = meta.encrypted;
+                paths.sort();
+                assert_eq!(paths, ["card", "ssn"]);
+                assert_eq!(meta.id, Some(7));
+            }
         }
     }
 }

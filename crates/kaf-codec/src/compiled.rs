@@ -58,60 +58,62 @@ impl Compiled {
     }
 
     /// A GUID is global but numeric IDs and unqualified references are not.
-    /// Resolve against the configured context, verifying the GUID whenever
-    /// the global endpoint supplies an ID needed for placement or references.
-    pub(crate) async fn guid_schema(
+    /// Keep a numeric ID only after verification. Even on error, keep any
+    /// encryption rule learned for this GUID so the decoder can mask the side.
+    pub(crate) async fn verify_guid(
         reg: &RegistryClient,
         guid: uuid::Uuid,
-        source: &Schema,
+        schema: &mut Schema,
         numeric: bool,
-    ) -> Result<(String, Schema), CodecError> {
-        if source
-            .guid
-            .as_deref()
-            .and_then(|g| uuid::Uuid::parse_str(g).ok())
-            != Some(guid)
-        {
+    ) -> Result<String, CodecError> {
+        let id = schema.id.take();
+        let matches = |s: &Schema| {
+            s.guid
+                .as_deref()
+                .and_then(|v| uuid::Uuid::parse_str(v).ok())
+                == Some(guid)
+        };
+        if !matches(schema) {
             return Err(CodecError::Usage("the registry returned an invalid or mismatched schema GUID; check the registry URL".into()));
         }
-        let local_refs = source.references.iter().any(|r| {
-            !r.subject
-                .strip_prefix(":.")
-                .is_some_and(|s| s.contains(':'))
-        });
-        let Some(id) = source.id.filter(|_| numeric || local_refs) else {
-            return Ok((reg.context().to_string(), source.clone()));
+        let Some(id) = id else {
+            return Ok(reg.context().to_string());
         };
-        let (ctx, destination) = reg.schema_by_id_any_context(id).await?;
-        if destination
-            .guid
-            .as_deref()
-            .and_then(|v| uuid::Uuid::parse_str(v).ok())
-            != Some(guid)
-        {
-            return Err(CodecError::Usage(format!(
-                "schema ID {id} in destination context {ctx} does not verify GUID {guid}; check schema-registry.context or select the registered subject explicitly"
-            )));
-        }
-        let mut schema = (*destination).clone();
-        schema.id = Some(id);
-        // Either endpoint can omit optional metadata. Never discard an
-        // encryption rule just because we performed the second lookup.
-        if Contract::enabled(source.rule_set.as_ref()) {
-            if Contract::enabled(schema.rule_set.as_ref()) && schema.rule_set != source.rule_set {
+        let required = numeric
+            || schema
+                .references
+                .iter()
+                .any(|r| crate::subject::Subject::split_qualified(&r.subject).is_none());
+        let (ctx, destination) = match reg.schema_by_id_any_context(id).await {
+            Ok((ctx, s)) if matches(&s) => (ctx, s),
+            // Without local references, a GUID frame is self-sufficient.
+            // Do not attribute another context's subjects to this schema.
+            _ if !required => return Ok(reg.context().to_string()),
+            Err(e) => return Err(e.into()),
+            Ok((ctx, _)) => {
+                return Err(CodecError::Usage(format!(
+                    "schema ID {id} in destination context {ctx} does not verify GUID {guid}; check schema-registry.context or select the registered subject explicitly"
+                )));
+            }
+        };
+        if Contract::enabled(destination.rule_set.as_ref()) {
+            if Contract::enabled(schema.rule_set.as_ref())
+                && schema.rule_set != destination.rule_set
+            {
                 return Err(CodecError::Usage("schema ID and GUID returned conflicting encryption rules; check the registry context".into()));
             }
-            schema.rule_set.clone_from(&source.rule_set);
+            schema.rule_set.clone_from(&destination.rule_set);
         }
-        if let Some(meta) = &source.metadata {
+        if let Some(meta) = &destination.metadata {
             if schema.metadata.as_ref().is_some_and(|m| m != meta)
-                && Contract::enabled(source.rule_set.as_ref())
+                && Contract::enabled(schema.rule_set.as_ref())
             {
                 return Err(CodecError::Usage("schema ID and GUID returned conflicting protection metadata; check the registry context".into()));
             }
             schema.metadata.get_or_insert_with(|| meta.clone());
         }
-        Ok((ctx, schema))
+        schema.id = Some(id);
+        Ok(ctx)
     }
 
     /// Fetches references from the registry and compiles.

@@ -121,10 +121,26 @@ async fn replay_keeps_mixed_header_kinds_and_id_only_metadata() {
 #[tokio::test]
 async fn failed_and_cancelled_header_replacement_leave_both_sides_retryable() {
     let body = json!({"schemaType":"PROTOBUF","schema":COUNT,"id":7,"guid":GUID}).to_string();
-    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body)]).await;
-    let enc = RecordEncoder::new(Some(client(&m.url, ".")), "t", EncodeSettings::default())
-        .await
-        .unwrap();
+    let key = json!({"schemaType":"PROTOBUF","schema":COUNT,"id":8,"guid":OTHER});
+    let m = serve(vec![
+        route("GET", "/schemas/ids/7", 200, &body),
+        route("GET", "/schemas/ids/8", 200, &key.to_string()),
+    ])
+    .await;
+    let enc = RecordEncoder::new(
+        Some(client(&m.url, ".")),
+        "t",
+        EncodeSettings {
+            key_schema: Some(SchemaSelector::Id(8)),
+            options: kaf_core::codec::EncoderOptions {
+                placement: IdPlacement::HeaderId,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let info = SchemaInfo {
         format: "protobuf".into(),
         source: Some("header".into()),
@@ -146,7 +162,8 @@ async fn failed_and_cancelled_header_replacement_leave_both_sides_retryable() {
     ];
     let original = r.clone();
     let trace = [Header::new("trace", Some(Bytes::from_static(b"new")))];
-    // Poll until the first registry wait and drop the pending future.
+    // Key ID 8 was resolved on construction. The first pending lookup
+    // is value ID 7, after the key has already been encoded.
     tokio::select! {
         biased;
         result = enc.encode_with_headers("t", &mut r,Some(&info),Some(&info),Some(&trace)) => panic!("expected a pending lookup: {result:?}"),
@@ -165,7 +182,9 @@ async fn failed_and_cancelled_header_replacement_leave_both_sides_retryable() {
         .unwrap();
     assert_eq!(r.key.as_deref(), Some(&[8, 42][..]));
     assert_eq!(r.value.as_deref(), Some(&[8, 1][..]));
-    assert_eq!(r.headers, [trace.to_vec(), original.headers].concat());
+    let mut expected = original.headers;
+    expected[0].value = Some(Bytes::from_static(&[0, 0, 0, 0, 8, 0]));
+    assert_eq!(r.headers, [trace.to_vec(), expected].concat());
 }
 
 #[tokio::test]
@@ -310,6 +329,109 @@ async fn guid_to_numeric_compiles_references_in_verified_context() {
             .iter()
             .any(|r| r.starts_with(&format!("GET {path}")))
     );
+}
+
+#[tokio::test]
+async fn guid_references_follow_verified_fallback_or_explicit_subject_context() {
+    let schema = r#"syntax = "proto3"; import "count.proto"; message Wrapper { Count count = 1; }"#;
+    for (subject, expected_path, context) in [
+        ("count", "/subjects/count/versions/1", "."),
+        (
+            ":.shared:count",
+            "/subjects/:.shared:count/versions/1",
+            ".other",
+        ),
+    ] {
+        let fallback = subject == "count";
+        let body = json!({"schemaType":"PROTOBUF","schema":schema,"guid":GUID,"id":7,
+            "references":[{"name":"count.proto","subject":subject,"version":1}]})
+        .to_string();
+        let dep =
+            json!({"schemaType":"PROTOBUF","schema":COUNT,"id":8,"subject":subject,"version":1});
+        let other = json!({"schemaType":"PROTOBUF","schema":COUNT,"guid":OTHER});
+        let wrong = json!({"schemaType":"PROTOBUF","schema":COUNT.replace("int32 n", "string x"),"id":9,"subject":":.other:count","version":1});
+        let m = serve(vec![
+            route("GET", &format!("/schemas/guids/{GUID}"), 200, &body),
+            if fallback {
+                route(
+                    "GET",
+                    "/contexts/.other/schemas/ids/7",
+                    404,
+                    r#"{"error_code":40403,"message":"not found"}"#,
+                )
+            } else {
+                route(
+                    "GET",
+                    "/contexts/.other/schemas/ids/7",
+                    200,
+                    &other.to_string(),
+                )
+            },
+            route("GET", "/schemas/ids/7", 200, &body),
+            route(
+                "GET",
+                "/schemas/ids/7/versions",
+                200,
+                r#"[{"subject":"t-value","version":3}]"#,
+            ),
+            route(
+                "GET",
+                "/contexts/.other/schemas/ids/7/versions",
+                200,
+                r#"[{"subject":":.other:wrong","version":1}]"#,
+            ),
+            route(
+                "GET",
+                "/subjects/:.other:count/versions/1",
+                200,
+                &wrong.to_string(),
+            ),
+            route("GET", expected_path, 200, &dep.to_string()),
+        ])
+        .await;
+        let dec = SchemaDecoder(Arc::new(
+            Decoder::new(Some(client(&m.url, ".other")), DecoderOptions::default()).unwrap(),
+        ));
+        let bytes = [10, 2, 8, 42];
+        let headers = [Header::new(
+            wire::VALUE_SCHEMA_ID_HEADER,
+            Some(Bytes::from([&[1; 17][..], &[0]].concat())),
+        )];
+        dec.prepare("t", &headers, &bytes, false).await;
+        let d = dec.decode("t", &headers, &bytes, false).unwrap();
+        assert_eq!(d.json.get(), r#"{"count":{"n":42}}"#);
+        let meta = d.schema.unwrap();
+        assert_eq!(meta.context.as_deref(), Some(context));
+        assert_eq!(meta.id, fallback.then_some(7));
+        assert_eq!(meta.subject.as_deref(), fallback.then_some("t-value"));
+        assert_eq!(meta.version, fallback.then_some(3));
+        let mut copy = value(d.json.get().as_bytes());
+        copy.headers = headers.to_vec();
+        let enc = RecordEncoder::new(
+            Some(client(&m.url, ".other")),
+            "t",
+            EncodeSettings::default(),
+        )
+        .await
+        .unwrap();
+        enc.encode("t", &mut copy, None, Some(&meta)).await.unwrap();
+        assert_eq!(copy.value.as_deref(), Some(&bytes[..]));
+        assert_eq!(copy.headers, headers);
+        let requests = m.recorded.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with(&format!("GET {expected_path}")))
+                .count(),
+            2
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.contains("/subjects/:.other:count/")
+                    || r.contains("/contexts/.other/schemas/ids/7/versions"))
+        );
+    }
 }
 
 #[tokio::test]
@@ -626,7 +748,10 @@ async fn framed_local_protobuf_cannot_be_silently_replayed_unframed() {
                 .encode("t", &mut r, None, d.schema.as_ref())
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("consume --exact"), "{err}");
+            assert!(
+                err.to_string().contains("consume --exact -o jsonl"),
+                "{err}"
+            );
             assert_eq!(r.headers, headers);
             registered
                 .encode("t", &mut r, None, d.schema.as_ref())

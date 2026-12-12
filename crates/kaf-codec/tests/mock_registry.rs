@@ -37,6 +37,7 @@ async fn guid_prefix_and_header_decode() {
             200,
             &schema_body(),
         ),
+        route("GET", "/schemas/ids/7", 200, &schema_body()),
         route(
             "GET",
             "/schemas/ids/7/versions",
@@ -92,6 +93,57 @@ async fn guid_prefix_and_header_decode() {
         .filter(|r| r.contains("/schemas/guids/"))
         .count();
     assert_eq!(fetches, 1);
+}
+
+#[tokio::test]
+async fn an_unverified_optional_id_never_supplies_subject_metadata() {
+    for (status, body) in [
+        (
+            200,
+            json!({"schema":AVRO,"guid":"01010101-0202-0303-0404-050505050505"}),
+        ),
+        (403, json!({"error_code":403,"message":"denied"})),
+    ] {
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{GUID}"),
+                200,
+                &schema_body(),
+            ),
+            route("GET", "/schemas/ids/7", status, &body.to_string()),
+            route(
+                "GET",
+                "/schemas/ids/7/versions",
+                200,
+                r#"[{"subject":"unrelated","version":4}]"#,
+            ),
+        ])
+        .await;
+        let d = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+        let guid = Uuid::parse_str(GUID).unwrap();
+        let header = [(
+            wire::VALUE_SCHEMA_ID_HEADER,
+            Some(wire::header_value(SchemaId::Guid(guid))),
+        )];
+        let got = d
+            .decode("orders", &header, &[0x54], false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.value, json!({"id":42}));
+        let s = got.schema.unwrap();
+        assert_eq!(s.guid.as_deref(), Some(GUID));
+        assert_eq!((s.id, s.subject, s.version), (None, None, None));
+        assert!(
+            !m.recorded
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("/versions"))
+        );
+    }
 }
 
 #[tokio::test]

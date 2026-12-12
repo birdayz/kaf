@@ -4537,6 +4537,7 @@ dependencies = [
  "prost",
  "prost-reflect",
  "protox",
+ "referencing",
  "reqwest",
  "rmpv",
  "serde",

@@ -14,23 +14,57 @@ pub struct JsonSchemaCodec {
 
 /// Serves referenced schemas by their reference name: an absolute URI, or a
 /// relative name resolved against the referencing schema.
-struct References(HashMap<String, Json>);
+pub(crate) struct References(HashMap<String, Json>);
+
+impl References {
+    pub(crate) fn parse<'a>(
+        refs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, String> {
+        let mut docs = HashMap::new();
+        for (name, text) in refs {
+            let doc: Json = serde_json::from_str(text)
+                .map_err(|e| format!("invalid referenced JSON Schema {name}: {e}"))?;
+            let key = name.strip_prefix("./").unwrap_or(name);
+            if key.is_empty() || docs.insert(key.to_string(), doc).is_some() {
+                return Err(format!(
+                    "empty or duplicate JSON Schema reference name {name:?}"
+                ));
+            }
+        }
+        Ok(Self(docs))
+    }
+
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Json> {
+        self.0.values()
+    }
+
+    /// The validator and field masks must agree. Neither should select a
+    /// document by hash iteration order when multiple suffixes match.
+    pub(crate) fn lookup(&self, uri: &Uri<String>) -> Result<&Json, String> {
+        let u = uri.as_str();
+        let mut matches = self.0.iter().filter(|(name, _)| {
+            u == name.as_str()
+                || u.strip_suffix(name.as_str())
+                    .is_some_and(|p| p.ends_with('/'))
+        });
+        let (_, doc) = matches
+            .next()
+            .ok_or_else(|| format!("schema reference {u} is not among the registry references"))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "ambiguous JSON Schema reference {u}; use distinct registry reference names"
+            ));
+        }
+        Ok(doc)
+    }
+}
 
 impl Retrieve for References {
     fn retrieve(
         &self,
         uri: &Uri<String>,
     ) -> Result<Json, Box<dyn std::error::Error + Send + Sync>> {
-        let u = uri.as_str();
-        self.0
-            .iter()
-            .find(|(name, _)| {
-                u == name.as_str() || u.ends_with(&format!("/{}", name.trim_start_matches("./")))
-            })
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| {
-                format!("schema reference {u} is not among the registry references").into()
-            })
+        Ok(self.lookup(uri)?.clone())
     }
 }
 
@@ -39,14 +73,9 @@ impl JsonSchemaCodec {
     pub fn parse(schema: &str, references: &[(String, String)]) -> Result<Self, String> {
         let schema: Json =
             serde_json::from_str(schema).map_err(|e| format!("invalid JSON Schema: {e}"))?;
-        let mut refs = HashMap::new();
-        for (name, text) in references {
-            let v: Json = serde_json::from_str(text)
-                .map_err(|e| format!("invalid referenced JSON Schema {name}: {e}"))?;
-            refs.insert(name.clone(), v);
-        }
+        let docs = References::parse(references.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
         let validator = jsonschema::options()
-            .with_retriever(References(refs))
+            .with_retriever(docs)
             .build(&schema)
             .map_err(|e| format!("invalid JSON Schema: {e}"))?;
         Ok(Self { schema, validator })
@@ -119,6 +148,36 @@ mod tests {
         assert!(c.validate(&json!({})).is_err());
         assert!(JsonSchemaCodec::parse("{", &[]).is_err());
         assert!(JsonSchemaCodec::parse(r#"{"type": 5}"#, &[]).is_err());
+    }
+
+    #[test]
+    fn registry_documents_must_match_unambiguously() {
+        let root = r#"{"$ref":"https://example.com/dir/address.json"}"#;
+        let city = r#"{"type":"string"}"#;
+        let absolute = "https://example.com/dir/address.json";
+        let relative = "dir/address.json";
+        for name in [absolute, relative, "./dir/address.json", "address.json"] {
+            let c = JsonSchemaCodec::parse(root, &[(name.into(), city.into())]).unwrap();
+            c.validate(&json!("Berlin")).unwrap();
+            assert!(c.validate(&json!(1)).is_err());
+        }
+        for names in [
+            [absolute, relative],
+            [relative, "address.json"],
+            [relative, "./dir/address.json"],
+            ["", relative],
+        ] {
+            let refs = [
+                (names[0].into(), city.into()),
+                (names[1].into(), "{}".into()),
+            ];
+            assert!(JsonSchemaCodec::parse(root, &refs).is_err(), "{names:?}");
+            let reversed = [refs[1].clone(), refs[0].clone()];
+            assert!(
+                JsonSchemaCodec::parse(root, &reversed).is_err(),
+                "{names:?}"
+            );
+        }
     }
 
     #[test]

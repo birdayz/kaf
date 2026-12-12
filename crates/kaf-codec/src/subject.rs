@@ -34,12 +34,14 @@ pub struct Subject {
 }
 
 impl Subject {
+    pub(crate) fn split_qualified(s: &str) -> Option<(&str, &str)> {
+        s.strip_prefix(":.")?.split_once(':')
+    }
+
     /// Parses `subject` or `:.ctx:subject`. Unqualified subjects land in
     /// `default_context` (or the default context).
     pub fn parse(s: &str, default_context: Option<&str>) -> Self {
-        if let Some(rest) = s.strip_prefix(":.")
-            && let Some((ctx, name)) = rest.split_once(':')
-        {
+        if let Some((ctx, name)) = Self::split_qualified(s) {
             return Self {
                 context: normalize_context(ctx),
                 name: name.to_string(),
