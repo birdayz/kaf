@@ -738,8 +738,9 @@ async fn registry_formats_references_and_deleted_versions() {
     let p = unique("gpui-it-sr");
     let avro = guard.subject(format!("{p}-avro"));
     let json = guard.subject(format!("{p}-json"));
-    let money = guard.subject(format!("{p}-money"));
+    // Cleanup runs in registration order. Delete Order before its Money import.
     let order = guard.subject(format!("{p}-order"));
+    let money = guard.subject(format!("{p}-money"));
     for (s, v) in [(&avro, AVRO_V1), (&avro, AVRO_V2), (&avro, AVRO_V3)] {
         r.register(
             &Subject::new(s.clone()),
@@ -876,6 +877,12 @@ async fn registry_formats_references_and_deleted_versions() {
         .await
         .expect_err("404");
     assert!(!err.message.is_empty());
+
+    drop(guard);
+    let remaining = r.subjects(None, true).await.expect("list after cleanup");
+    for subject in [avro, json, order, money] {
+        assert!(!remaining.contains(&subject), "cleanup left {subject}");
+    }
 }
 
 /// Thousands of subjects: listing is one request, enrichment streams in chunks and is complete.
