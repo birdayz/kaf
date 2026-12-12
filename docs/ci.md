@@ -18,7 +18,9 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 
 The site renders the README, user guide, desktop instructions, migration guide, broker matrix and
 changelog. Edit those Markdown files rather than the generated HTML. Templates and styles live
-in `site/`. From the repository root, with [uv](https://docs.astral.sh/uv/) and Chrome or Chromium:
+in `site/`. Run these commands from the repository root with [uv](https://docs.astral.sh/uv/).
+The browser check uses `google-chrome` or `chromium` on `PATH`, or Playwright’s own browser
+(`uv run --with playwright==1.66.0 playwright install chromium`).
 
 ```sh
 uv run --locked site/build.py

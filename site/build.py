@@ -5,11 +5,11 @@
 """Render the user-facing Markdown as a standalone GitHub Pages project site."""
 
 import json
-from html import escape
 import posixpath
 import re
 import shutil
 import tomllib
+from html import escape
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -36,6 +36,10 @@ def content(source):
     if source == "README.md":
         # Reuse the install and live-tested quick start, without the GitHub masthead.
         text = "# Getting started\n\n" + text[text.index("## Install"):text.index("## Terminal UI")]
+    elif source == "CHANGELOG.md":
+        # Don't turn a planned release into a link to a tag that doesn't exist.
+        text = text.replace("## [Unreleased]", "## Unreleased")
+        text = re.sub(r"^## \[([^\]]+)\] - UNRELEASED", r"## \1 - UNRELEASED", text, flags=re.M)
     elif source == "docs/user-guide.md":
         # The site has its own navigation and the same screenshots as the README.
         text = re.sub(r"^\[(Install kaf 2|Topics)\].*$", "", text, flags=re.M)
@@ -74,7 +78,7 @@ def render(source, index):
     ids = set()
     for i, token in enumerate(tokens):
         if token.type == "heading_open":
-            heading = tokens[i + 1].content
+            heading = "".join(child.content for child in tokens[i + 1].children)
             slug = re.sub(r"[^a-z0-9 -]", "", heading.lower()).strip().replace(" ", "-")
             anchor = slug
             n = 0

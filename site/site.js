@@ -48,6 +48,18 @@ for (const code of document.querySelectorAll('pre > code:is(.language-console, .
   };
 }
 
+// Keep long transcripts and compatibility tables reachable with the arrow keys
+// without adding a tab stop to every short example.
+const scrollAreas = document.querySelectorAll('article pre, article table');
+function enableKeyboardScrolling() {
+  for (const area of scrollAreas) {
+    if (area.scrollWidth > area.clientWidth) area.tabIndex = 0;
+    else area.removeAttribute('tabindex');
+  }
+}
+document.fonts.ready.then(enableKeyboardScrolling);
+window.addEventListener('resize', enableKeyboardScrolling);
+
 const menu = document.querySelector('.docs details');
 if (menu) {
   const mobile = matchMedia('(max-width: 880px)');
@@ -81,6 +93,7 @@ const input = dialog.querySelector('input');
 const results = document.querySelector('#results');
 const find = document.querySelector('#find');
 let sections;
+let loading = false;
 function search() {
   if (!sections) return;
   const words = input.value.toLowerCase().trim().split(/\s+/);
@@ -105,11 +118,19 @@ find.hidden = false;
 find.onclick = async () => {
   dialog.showModal();
   input.select();
+  if (sections) return search();
+  if (loading) return;
+  loading = true;
+  results.textContent = 'Loading…';
   try {
-    sections ??= await fetch('search.json').then(response => response.json());
+    const response = await fetch('search.json');
+    if (!response.ok) throw new Error(response.statusText);
+    sections = await response.json();
     search();
   } catch {
     results.textContent = 'Could not load the search index. Check your connection and reopen search.';
+  } finally {
+    loading = false;
   }
 };
 input.oninput = search;

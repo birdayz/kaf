@@ -23,8 +23,7 @@ orders                12          3
 payments               6          3
 shipments              3          3
 
-<b>kaf consume orders -p 0 -n 1</b>
-<span>orders/0@4182 · 12:04:31 · key cust-7</span>
+<b>kaf consume orders -p 0 -n 1 -o value</b>
 {<em>"id"</em>:<i>42</i>,<em>"status"</em>:<strong>"paid"</strong>,<em>"total"</em>:<i>19.95</i>}
 
 <b>kaf groups --lag</b>
@@ -44,7 +43,7 @@ billing  <strong>Stable</strong>   classic        3    0</pre>
   <section class="install">
     <div>
       <h2>Install kaf 2 <a href="changelog.html">{{ version }}</a></h2>
-      <p><a href="https://rustup.rs/">Rust {{ rust }}+</a> required. <a href="{{ repo }}/releases/tag/v0.2.14">Stable release: 0.2.14</a></p>
+      <p><a href="https://rustup.rs/">Rust {{ rust }}+</a> required. <a href="{{ repo }}/releases/latest">Stable release</a></p>
     </div>
     <pre><code class="language-sh">{{ install }}</code></pre>
   </section>
