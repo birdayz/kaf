@@ -19,6 +19,7 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
@@ -28,7 +29,6 @@ x509-parser.workspace = true
 
 [dev-dependencies]
 kaf-tunnel.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "io-util", "net"] }
 
 [lints]

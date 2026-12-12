@@ -347,6 +347,73 @@ async fn redpanda_with_vendor_key_needs_no_cluster_id() {
 
 #[tokio::test]
 async fn unlabelled_broker_stays_generic() {
+    // flavor_of uses options() whose admin port is guaranteed closed.
     let (_, flavor) = flavor_of(Fake::plain()).await;
     assert!(matches!(flavor, kaf_doctor::Flavor::Kafka), "{flavor:?}");
+}
+
+async fn flavor_with_admin(admin: Option<(i32, &str, Option<u16>)>) -> kaf_doctor::Step {
+    let addr = Fake::plain().start().await;
+    let mut options = options();
+    if let Some((id, host, port)) = admin {
+        options.admin_port = fake_admin(id, host, port.unwrap_or(addr.port())).await;
+    }
+    let r = kaf_doctor::diagnose(
+        &profile(&format!("brokers: ['localhost:{}']", addr.port())),
+        &options,
+        &mut (),
+    )
+    .await;
+    step(&r, Check::ApiVersions).clone()
+}
+
+fn apis(s: &kaf_doctor::Step) -> &kaf_doctor::BrokerApis {
+    match &s.data {
+        Some(StepData::ApiVersions(a)) => a,
+        other => panic!("no ApiVersions data: {other:?}"),
+    }
+}
+
+/// The admin API reports this broker's node ID and advertised address.
+#[tokio::test]
+async fn admin_api_tied_to_the_broker_identifies_redpanda() {
+    // The fake broker is node 1 and advertises localhost:<its port>.
+    let s = flavor_with_admin(Some((1, "localhost", None))).await;
+    assert!(
+        matches!(apis(&s).flavor, kaf_doctor::Flavor::Redpanda),
+        "{s:#?}"
+    );
+    assert!(s.summary.starts_with("Redpanda"), "{s:#?}");
+    assert!(
+        apis(&s).evidence[0].contains("node ID and advertised address"),
+        "{s:#?}"
+    );
+}
+
+/// A Redpanda on the same host (dev machine, shared VM) must not make a
+/// Kafka look like Redpanda: its admin API is another node's.
+#[tokio::test]
+async fn unrelated_admin_api_on_the_same_host_is_not_decisive() {
+    for admin in [
+        (0, "localhost", None),        // other node ID
+        (1, "localhost", Some(29292)), // other advertised port
+        (1, "redpanda.example", None), // other advertised host
+    ] {
+        let s = flavor_with_admin(Some(admin)).await;
+        assert!(
+            matches!(apis(&s).flavor, kaf_doctor::Flavor::Kafka),
+            "{admin:?}: {s:#?}"
+        );
+        assert!(
+            apis(&s)
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("not decisive")),
+            "{admin:?}: {s:#?}"
+        );
+        assert!(
+            s.details.iter().any(|d| d.contains("not this broker's")),
+            "{s:#?}"
+        );
+    }
 }

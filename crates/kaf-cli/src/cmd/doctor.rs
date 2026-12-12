@@ -52,6 +52,7 @@ pub async fn run(ctx: &Ctx, args: DoctorArgs) -> anyhow::Result<()> {
         probes: !args.no_probes,
         registry: !args.no_registry,
         kafka: !args.registry_only,
+        ..Options::default()
     };
     let out = &ctx.out;
     let live = out.tty && matches!(out.format, None | Some(Format::Table));

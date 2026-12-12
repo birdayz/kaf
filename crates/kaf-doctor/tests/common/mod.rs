@@ -47,7 +47,40 @@ pub fn options() -> Options {
         probes: false,
         registry: true,
         kafka: true,
+        // Never a real Redpanda admin API that happens to run on this machine.
+        admin_port: closed_port(),
     }
+}
+
+/// A port nothing listens on.
+pub fn closed_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    l.local_addr().expect("addr").port()
+}
+
+/// A fake Redpanda admin API answering `GET /v1/node_config` with the given
+/// node ID and advertised Kafka address.
+pub async fn fake_admin(node_id: i32, host: &str, kafka_port: u16) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let body = format!(
+        r#"{{"advertised_kafka_api":[{{"name":"PLAINTEXT","address":"{host}","port":{kafka_port}}}],"kafka_api":[{{"name":"PLAINTEXT","address":"0.0.0.0","port":{kafka_port}}}],"node_id":{node_id}}}"#
+    );
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nServer: Seastar httpd\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    port
 }
 
 pub async fn diagnose(cluster_yaml: &str) -> Report {

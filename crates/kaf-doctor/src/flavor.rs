@@ -100,30 +100,80 @@ pub(crate) fn broker_apis(
 /// base64 UUIDs, so the prefix is decisive.
 const REDPANDA_CLUSTER_PREFIX: &str = "redpanda";
 
+/// What the Redpanda admin API (default port 9644) said about the node it
+/// runs on, from `GET /v1/node_config`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AdminNode {
+    pub node_id: Option<i32>,
+    /// `advertised_kafka_api` as (address, port).
+    pub advertised: Vec<(String, u16)>,
+}
+
+/// How an answering admin API relates to the broker being diagnosed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Admin {
+    /// Nothing (Redpanda) answered on the admin port.
+    Absent,
+    /// A Redpanda admin API answers but is not this broker's: another
+    /// process on the same host (a Kafka next to a Redpanda on a dev machine
+    /// or shared VM). Not evidence for the diagnosed broker.
+    Unrelated { address: String },
+    /// The admin API belongs to this broker.
+    Tied { address: String },
+}
+
+/// Ties an admin API's answer to the broker we diagnose: its node ID must be
+/// one of the Metadata brokers *and* its advertised Kafka address must be
+/// that same broker's advertised address. Merely answering proves nothing.
+pub(crate) fn tie_admin(node: &AdminNode, brokers: &[crate::report::BrokerAddr]) -> bool {
+    brokers.iter().any(|b| {
+        node.node_id == Some(b.id)
+            && u16::try_from(b.port).is_ok_and(|port| {
+                node.advertised
+                    .iter()
+                    .any(|(host, p)| *p == port && host.eq_ignore_ascii_case(&b.host))
+            })
+    })
+}
+
 /// Refines the flavor with what only an answered Metadata request (cluster
 /// ID) or the Redpanda admin API tell. ApiVersions alone is not enough:
 /// current Redpanda releases do not necessarily advertise a vendor API key,
 /// and then look like any other Kafka-compatible broker.
 ///
+/// The cluster ID is decisive. The admin API is only a tie-breaker, and only
+/// when it is [`Admin::Tied`] to this broker; an unrelated one is recorded as
+/// non-decisive evidence.
+///
 /// Returns true when the flavor changed.
-pub(crate) fn refine(apis: &mut BrokerApis, cluster_id: Option<&str>, admin_api: bool) -> bool {
+pub(crate) fn refine(apis: &mut BrokerApis, cluster_id: Option<&str>, admin: &Admin) -> bool {
     if matches!(apis.flavor, Flavor::Redpanda) {
         return false;
     }
     let by_cluster = cluster_id
         .and_then(|id| id.strip_prefix(REDPANDA_CLUSTER_PREFIX))
         .is_some_and(|rest| rest.starts_with('.') || rest.is_empty());
-    // The admin API is only a tie-breaker for brokers we could not identify.
-    let by_admin = admin_api && matches!(apis.flavor, Flavor::Kafka);
-    if !by_cluster && !by_admin {
+    let tied = match admin {
+        Admin::Tied { address } if matches!(apis.flavor, Flavor::Kafka) => Some(address),
+        _ => None,
+    };
+    if let Admin::Unrelated { address } = admin
+        && !by_cluster
+    {
+        apis.evidence.push(format!(
+            "not decisive: a Redpanda admin API answers on {address}, but it is not this broker's"
+        ));
+    }
+    if !by_cluster && tied.is_none() {
         return false;
     }
     if by_cluster && let Some(id) = cluster_id {
         apis.evidence.push(format!("cluster ID {id}"));
     }
-    if by_admin {
-        apis.evidence
-            .push("Redpanda admin API (Seastar httpd) answers on port 9644".into());
+    if let Some(address) = tied {
+        apis.evidence.push(format!(
+            "Redpanda admin API on {address} reports this broker's node ID and advertised address"
+        ));
     }
     apis.flavor = Flavor::Redpanda;
     apis.version_hint = None;
@@ -131,16 +181,35 @@ pub(crate) fn refine(apis: &mut BrokerApis, cluster_id: Option<&str>, admin_api:
     true
 }
 
-/// Whether an HTTP response from port 9644 is Redpanda's admin API: it is
-/// served by Seastar's `httpd` and `/v1/status/ready` answers
-/// `{"status":"ready"}`.
-pub(crate) fn is_redpanda_admin_response(response: &str) -> bool {
-    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((response, ""));
-    head.starts_with("HTTP/1.")
-        && head
-            .lines()
-            .any(|l| l.to_ascii_lowercase().starts_with("server: seastar httpd"))
-        && body.contains("\"status\"")
+/// Parses an HTTP response to `GET /v1/node_config` from Redpanda's admin
+/// API: served by Seastar's `httpd`, with a JSON body describing the node.
+pub(crate) fn parse_admin_node(response: &str) -> Option<AdminNode> {
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let seastar = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("server: seastar httpd"));
+    if !head.starts_with("HTTP/1.") || !head.contains(" 200") || !seastar {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let advertised = v
+        .get("advertised_kafka_api")?
+        .as_array()?
+        .iter()
+        .filter_map(|a| {
+            Some((
+                a.get("address")?.as_str()?.to_string(),
+                u16::try_from(a.get("port")?.as_u64()?).ok()?,
+            ))
+        })
+        .collect();
+    Some(AdminNode {
+        node_id: v
+            .get("node_id")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok()),
+        advertised,
+    })
 }
 
 /// Apache Kafka release that introduced `metadata.version` level `level`
@@ -326,14 +395,14 @@ mod tests {
         // ApiVersions alone cannot tell: no vendor key, no feature levels.
         assert!(matches!(b.flavor, Flavor::Kafka), "{:?}", b.flavor);
         assert!(
-            !refine(&mut b, Some("5L6g3nShT-eMCtK--X86sw"), false),
+            !refine(&mut b, Some("5L6g3nShT-eMCtK--X86sw"), &Admin::Absent),
             "Kafka-style ID"
         );
         assert!(matches!(b.flavor, Flavor::Kafka));
         assert!(refine(
             &mut b,
             Some("redpanda.9a9863d7-5f13-43b9-9a21-75cc853533f9"),
-            false
+            &Admin::Absent
         ));
         assert!(matches!(b.flavor, Flavor::Redpanda));
         assert_eq!((b.version_hint, b.kraft), (None, None));
@@ -346,42 +415,101 @@ mod tests {
     #[test]
     fn custom_redpanda_cluster_id_prefix_only_matches_exactly() {
         let mut b = broker_apis(&redpanda_without_vendor_key(), 3, None);
-        assert!(!refine(&mut b, Some("redpandafoo"), false));
-        assert!(!refine(&mut b, None, false));
-        assert!(refine(&mut b, Some("redpanda"), false));
+        assert!(!refine(&mut b, Some("redpandafoo"), &Admin::Absent));
+        assert!(!refine(&mut b, None, &Admin::Absent));
+        assert!(refine(&mut b, Some("redpanda"), &Admin::Absent));
+    }
+
+    fn broker(id: i32, host: &str, port: i32) -> crate::report::BrokerAddr {
+        crate::report::BrokerAddr {
+            id,
+            host: host.into(),
+            port,
+            rack: None,
+        }
+    }
+
+    const NODE_CONFIG: &str = "HTTP/1.1 200 OK\r\nContent-Length: 300\r\nContent-Type: application/json\r\nServer: Seastar httpd\r\n\r\n{\"advertised_kafka_api\":[{\"name\":\"PLAINTEXT\",\"address\":\"localhost\",\"port\":29292}],\"node_id_overrides\":[],\"kafka_api\":[{\"name\":\"PLAINTEXT\",\"address\":\"0.0.0.0\",\"port\":29292}],\"node_id\":0,\"kafka_api_tls\":[]}";
+
+    #[test]
+    fn parses_the_node_config_of_the_admin_api() {
+        let n = parse_admin_node(NODE_CONFIG).unwrap();
+        assert_eq!(n.node_id, Some(0));
+        assert_eq!(n.advertised, [("localhost".to_string(), 29292)]);
+        assert!(parse_admin_node(&NODE_CONFIG.replace("Seastar httpd", "nginx")).is_none());
+        assert!(parse_admin_node(&NODE_CONFIG.replace("200 OK", "404 Not Found")).is_none());
+        assert!(
+            parse_admin_node("HTTP/1.1 200 OK\r\nServer: Seastar httpd\r\n\r\nnot json").is_none()
+        );
+        assert!(parse_admin_node("garbage").is_none());
     }
 
     #[test]
-    fn admin_api_identifies_unlabelled_brokers_only() {
+    fn admin_answer_is_tied_only_to_the_matching_broker() {
+        let n = parse_admin_node(NODE_CONFIG).unwrap();
+        assert!(tie_admin(&n, &[broker(0, "localhost", 29292)]));
+        assert!(tie_admin(
+            &n,
+            &[broker(3, "x", 1), broker(0, "LOCALHOST", 29292)]
+        ));
+        // A Kafka on the same host: other port, or other node ID, or other host.
+        assert!(!tie_admin(&n, &[broker(1, "localhost", 9092)]));
+        assert!(!tie_admin(&n, &[broker(0, "localhost", 9092)]));
+        assert!(!tie_admin(&n, &[broker(1, "localhost", 29292)]));
+        assert!(!tie_admin(&n, &[broker(0, "kafka-0.example.com", 29292)]));
+        assert!(!tie_admin(&n, &[]));
+    }
+
+    #[test]
+    fn tied_admin_api_identifies_unlabelled_brokers_only() {
+        let tied = Admin::Tied {
+            address: "localhost:9644".into(),
+        };
         let mut b = broker_apis(&redpanda_without_vendor_key(), 3, None);
-        assert!(refine(&mut b, Some("custom-id"), true));
+        assert!(refine(&mut b, Some("custom-id"), &tied));
         assert!(matches!(b.flavor, Flavor::Redpanda));
-        assert!(b.evidence[0].contains("9644"));
-        // A real Kafka (feature levels) is never relabelled by a port that
-        // merely answers.
+        assert!(
+            b.evidence[0].contains("node ID and advertised address"),
+            "{:?}",
+            b.evidence
+        );
+        // A real Kafka (feature levels) is never relabelled.
         let mut k = broker_apis(&resp(&[(1, 4, 18)], Some(27)), 3, None);
-        assert!(!refine(&mut k, Some("abc"), true));
+        assert!(!refine(&mut k, Some("abc"), &tied));
         assert!(matches!(k.flavor, Flavor::ApacheKafka));
+    }
+
+    #[test]
+    fn unrelated_admin_api_is_only_non_decisive_evidence() {
+        let other = Admin::Unrelated {
+            address: "127.0.0.1:9644".into(),
+        };
+        let mut b = broker_apis(&redpanda_without_vendor_key(), 3, None);
+        assert!(!refine(&mut b, Some("5L6g3nShT-eMCtK--X86sw"), &other));
+        assert!(matches!(b.flavor, Flavor::Kafka));
+        assert_eq!(b.evidence.len(), 1);
+        assert!(
+            b.evidence[0].starts_with("not decisive"),
+            "{:?}",
+            b.evidence
+        );
+        // The cluster ID still decides, without the admin remark.
+        let mut r = broker_apis(&redpanda_without_vendor_key(), 3, None);
+        assert!(refine(&mut r, Some("redpanda.x"), &other));
+        assert_eq!(r.evidence, ["cluster ID redpanda.x"]);
     }
 
     #[test]
     fn already_identified_brokers_are_left_alone() {
         let mut b = broker_apis(&resp(&[(15000, 0, 0)], None), 3, None);
         assert_eq!(b.evidence, ["vendor API key 15000"]);
-        assert!(!refine(&mut b, Some("redpanda.x"), true));
+        assert!(!refine(
+            &mut b,
+            Some("redpanda.x"),
+            &Admin::Tied {
+                address: "h:9644".into()
+            }
+        ));
         assert_eq!(b.evidence.len(), 1);
-    }
-
-    #[test]
-    fn recognizes_the_redpanda_admin_response() {
-        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nContent-Type: application/json\r\nDate: Wed, 09 Dec 2026 23:41:01 GMT\r\nServer: Seastar httpd\r\n\r\n{\"status\":\"ready\"}";
-        assert!(is_redpanda_admin_response(ok));
-        assert!(!is_redpanda_admin_response(
-            &ok.replace("Seastar httpd", "nginx")
-        ));
-        assert!(!is_redpanda_admin_response(
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
-        ));
-        assert!(!is_redpanda_admin_response("garbage"));
     }
 }

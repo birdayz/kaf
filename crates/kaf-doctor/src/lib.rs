@@ -38,6 +38,9 @@ pub struct Options {
     pub registry: bool,
     /// Run the Kafka checks. Off (with `registry`) checks only the registry.
     pub kafka: bool,
+    /// Port of the Redpanda admin API probed to identify Redpanda (default
+    /// 9644). Tests point it at a closed port.
+    pub admin_port: u16,
 }
 
 impl Default for Options {
@@ -47,6 +50,7 @@ impl Default for Options {
             probes: true,
             registry: true,
             kafka: true,
+            admin_port: 9644,
         }
     }
 }
