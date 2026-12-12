@@ -678,11 +678,16 @@ fn palette(app: &mut App, p: &crate::app::Palette, area: Rect, buf: &mut Buffer)
         "─".repeat(usize::from(r.width.saturating_sub(2))),
         s.border(),
     );
+    // Only draw the rows the (clamped) popup has room for (audit F36).
+    let room = inner.height.saturating_sub(2);
+    if room == 0 {
+        return;
+    }
     if matches.is_empty() {
         buf.set_string(inner.x, inner.y + 2, "No matching commands", s.muted());
         return;
     }
-    let visible = usize::from(rows);
+    let visible = usize::from(rows.min(room));
     let sel = p.selected.min(matches.len() - 1);
     let offset = sel.saturating_sub(visible - 1);
     for (i, m) in matches.iter().enumerate().skip(offset).take(visible) {
@@ -735,7 +740,7 @@ fn help(app: &App, area: Rect, buf: &mut Buffer) {
             ("ctrl-d ctrl-u", "half page down / up"),
             ("enter", "open"),
             ("esc", "back, or clear the filter"),
-            ("1 2 3 4", "topics, groups, nodes, clusters"),
+            ("1-5", "topics, groups, schemas, nodes, clusters"),
             (": ctrl-k", "command palette"),
             ("/", "filter (fuzzy)"),
             ("r", "refresh now"),

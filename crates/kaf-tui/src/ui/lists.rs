@@ -705,7 +705,11 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
                 spans.push(Span::styled("  ·  console ", s.muted()));
                 let x = status.x + 2 + Line::from(spans.clone()).width() as u16;
                 let w = (url.chars().count() as u16).min(status.right().saturating_sub(x));
-                link = Some((Rect::new(x, status.y, w, 1), url.clone()));
+                // Only when the whole detail survives fit_detail (audit F74).
+                let total = Line::from(spans.clone()).width() + url.chars().count();
+                if total <= usize::from(status.width.saturating_sub(2)) {
+                    link = Some((Rect::new(x, status.y, w, 1), url.clone()));
+                }
                 spans.push(Span::styled(
                     url,
                     s.info().add_modifier(ratatui::style::Modifier::UNDERLINED),

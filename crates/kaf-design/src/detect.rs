@@ -183,7 +183,10 @@ mod unix {
         let mut buf = Vec::with_capacity(64);
         let mut chunk = [0u8; 64];
         while !has_da1_reply(&buf) {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
+            // Expired: still parse what arrived (audit F62).
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
             let ts = Timespec::try_from(remaining).ok()?;
             let mut fds = [PollFd::new(&tty, PollFlags::IN)];
             match poll(&mut fds, Some(&ts)) {

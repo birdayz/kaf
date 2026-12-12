@@ -345,6 +345,8 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
     let x = r.x + 2;
     let w = r.width.saturating_sub(4);
     let mut y = r.y + 1;
+    // The popup height is clamped on short terminals: never write past it (audit F35).
+    let bottom = r.bottom().saturating_sub(1);
     let changes = p.plan.changes();
     let mut summary = vec![
         Span::styled(
@@ -365,7 +367,9 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
     if let Some(st) = &p.plan.state {
         summary.push(Span::styled(format!(" · group {st}"), s.muted()));
     }
-    buf.set_line(x, y, &Line::from(summary), w);
+    if y < bottom {
+        buf.set_line(x, y, &Line::from(summary), w);
+    }
     y += 2;
     let cols: [(&str, u16); 5] = [
         ("TOPIC", w.saturating_sub(46)),
@@ -381,7 +385,9 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
         } else {
             format!("{title:>w$}", w = usize::from(*cw))
         };
-        buf.set_string(cx, y, text, s.header());
+        if y < bottom {
+            buf.set_string(cx, y, text, s.header());
+        }
         cx += cw;
     }
     y += 1;
@@ -389,6 +395,9 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
         .scroll
         .min(p.plan.rows.len().saturating_sub(usize::from(rows)));
     for row in p.plan.rows.iter().skip(start).take(usize::from(rows)) {
+        if y >= bottom {
+            break;
+        }
         let mut cx = x;
         let delta = match row.delta {
             Some(d) if d > 0 => (format!("+{}", fmt::grouped(d)), s.success()),
@@ -434,7 +443,7 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
         }
         y += 1;
     }
-    if p.plan.rows.len() > usize::from(rows) {
+    if p.plan.rows.len() > usize::from(rows) && y < bottom {
         buf.set_string(
             x,
             y,
@@ -446,7 +455,7 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
         );
     }
     y += 1;
-    if p.plan.rows.iter().any(|r| r.clamped) {
+    if y < bottom && p.plan.rows.iter().any(|r| r.clamped) {
         buf.set_string(
             x,
             y,
@@ -455,6 +464,9 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
         );
     }
     y += 1;
+    if y >= bottom {
+        return;
+    }
     if p.busy {
         let line = Line::from(vec![
             Span::styled(spinner(app), s.accent()),
@@ -464,13 +476,11 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
     } else if let Some((m, hints)) = &p.error {
         buf.set_stringn(x, y, format!("✗ {m}"), usize::from(w), s.danger());
         for (i, h) in hints.iter().take(2).enumerate() {
-            buf.set_stringn(
-                x,
-                y + 1 + i as u16,
-                format!("  → {h}"),
-                usize::from(w),
-                s.text(),
-            );
+            let hy = y + 1 + i as u16;
+            if hy >= bottom {
+                break;
+            }
+            buf.set_stringn(x, hy, format!("  → {h}"), usize::from(w), s.text());
         }
     }
 }
