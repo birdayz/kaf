@@ -5,7 +5,7 @@
 //! KAF_TEST_K8S_CONTEXT=k3d-kaf-test KAF_TEST_K8S_NAMESPACE=k8s-kafka cargo test -p kaf-k8s --test live
 //! ```
 //!
-//! Skipped when the variables are unset.
+//! Skipped when the variables are unset. Update the count in `scripts/ci/k8s.sh` when adding tests.
 
 use std::collections::BTreeMap;
 

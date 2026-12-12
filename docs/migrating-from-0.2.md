@@ -71,7 +71,7 @@ installable if you need it.
 | **`-o json` of records** keeps the kaf 0.2 shape (one object per line) but with headers as strings (C8). `-o jsonl` is the new, richer record schema, including the timestamp type; `json-each-row` is unchanged for old pipelines. | Headers were base64 byte arrays; CreateTime/LogAppendTime was dropped. |
 | **Null and empty are different, binary is not mangled** (C7): `-o jsonl` has `null` and `key_encoding`/`value_encoding` (`base64` for non-UTF-8). | json-each-row mangled non-UTF-8 data. Old readers are unaffected for text data: the new fields are optional. |
 | **Tables are plain aligned columns when piped**, exact values, no color; `-o tsv` is safe for values with spaces; `-o name` for xargs. Errors go to **stderr** (X2). | Group IDs with spaces broke `awk`; errors on stdout polluted pipes. |
-| Exit codes: 0 success, 1 error, 2 usage error. Commands that partly succeed (e.g. a broker that did not list its groups) report it and exit 1. | kaf 0.2 always exited 1. |
+| Exit codes: 0 success, 1 general error, 2 usage error, 3 not found, 4 authentication or authorization failure, 5 partial failure (e.g. one broker could not list its groups). | kaf 0.2 reported errors with exit code 1. |
 | Colors follow `--color`, `NO_COLOR` and `CLICOLOR_FORCE`. | |
 
 ### Topics

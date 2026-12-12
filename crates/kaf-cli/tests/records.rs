@@ -385,12 +385,49 @@ async fn produce_flags_and_errors() {
     assert_eq!(n.lines().count(), 2); // last offset of each partition
 }
 
+/// EndTxn can succeed before all partition leaders have applied the markers.
+/// A non-following consume snapshots the LSO at startup, so first wait until it
+/// covers the observed high watermarks. Do not retry the consume assertions.
+async fn wait_for_transaction_markers(client: &kaf_core::client::Client, topic: &str) {
+    use std::time::{Duration, Instant};
+    let end = client.partition_offsets(topic, None, false).await.unwrap();
+    assert!(end.iter().any(|p| p.high > 0));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stable = client.partition_offsets(topic, None, true).await.unwrap();
+        if stable.len() == end.len()
+            && stable
+                .iter()
+                .zip(&end)
+                .all(|(s, h)| s.partition == h.partition && s.high >= h.high)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "LSO {stable:?} did not reach {end:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn transactional_produce_is_all_or_nothing() {
     let Some(b) = brokers() else { return };
     let env = Env::new(b);
     let t = env.topic("txn", 2).await;
     let id = unique("txid");
+    let client = kaf_core::client::Client::connect(&kaf_core::client::ConnectSpec {
+        bootstrap: env.brokers.split(',').map(String::from).collect(),
+        client_id: "kaf-test".into(),
+        security_protocol: kaf_core::client::SecurityProtocol::Plaintext,
+        tls: None,
+        sasl: None,
+        timeout: std::time::Duration::from_secs(15),
+        proxy: None,
+    })
+    .await
+    .unwrap();
 
     // Success: all records appear, per-record results come after the commit.
     let res = jsonl(&env.ok(
@@ -398,6 +435,7 @@ async fn transactional_produce_is_all_or_nothing() {
         b"a\nb\nc\n",
     ));
     assert_eq!(res.len(), 3);
+    wait_for_transaction_markers(&client, &t).await;
     let seen = env.ok(&["consume", &t, "--read-committed", "-o", "value"], b"");
     let mut lines: Vec<&str> = seen.lines().collect();
     lines.sort();
@@ -424,6 +462,7 @@ async fn transactional_produce_is_all_or_nothing() {
         out.is_empty(),
         "no results for an aborted transaction: {out}"
     );
+    wait_for_transaction_markers(&client, &t).await;
     let seen = env.ok(&["consume", &t, "--read-committed", "-o", "value"], b"");
     let mut lines: Vec<&str> = seen.lines().collect();
     lines.sort();

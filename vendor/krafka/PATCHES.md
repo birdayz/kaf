@@ -1,7 +1,8 @@
 # krafka 0.33.1 with kaf patches
 
 Unmodified copy of krafka 0.33.1 (https://github.com/hupe1980/krafka, MIT OR Apache-2.0)
-minus examples, tests and benches, plus (all additive; existing behavior is unchanged):
+minus examples, tests, benches and the manifest entries for them and the README.
+Two code patches (existing behavior is unchanged):
 
 1. `AdminClient::list_topics_recent(options, max_age)`: like `list_topics`, but reuses a fetch
    of every topic made less than `max_age` ago. `Kafka::connect` always makes such a fetch and

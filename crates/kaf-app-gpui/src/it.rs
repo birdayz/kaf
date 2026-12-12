@@ -559,9 +559,21 @@ async fn group_deleted_between_list_and_detail() {
     assert!(err.contains("no longer exists"), "{err}");
 }
 
-/// Thousands of partitions in one group: detail stays correct and fast enough.
+/// Exercise the same plan, apply, detail and list assertions on shared test brokers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_with_many_partitions() {
+    group_with_partitions(32).await;
+}
+
+/// Creating and deleting 3,000 logs can stall metadata propagation for other
+/// topics for over a minute. CI runs this separately after the ordinary suites.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a dedicated broker; run explicitly in CI"]
 async fn huge_group_with_thousands_of_partitions() {
+    group_with_partitions(3000).await;
+}
+
+async fn group_with_partitions(count: i32) {
     let Ok(brokers) = std::env::var("KAF_TEST_BROKERS") else {
         return eprintln!("KAF_TEST_BROKERS not set; skipping");
     };
@@ -569,25 +581,24 @@ async fn huge_group_with_thousands_of_partitions() {
     let guard = Cleanup::new(&brokers);
     let topic = guard.topic(unique("gpui-it-huge"));
     let group = guard.group(unique("gpui-it-hg"));
-    const PARTS: i32 = 3000;
-    e.create_topic(&topic, PARTS).await;
-    e.produce(&topic, 3000).await;
-    let parts: Vec<(String, i32)> = (0..PARTS).map(|p| (topic.clone(), p)).collect();
+    e.create_topic(&topic, count).await;
+    e.produce(&topic, count as usize).await;
+    let parts: Vec<(String, i32)> = (0..count).map(|p| (topic.clone(), p)).collect();
     let t = Instant::now();
     let plan = e
-        .plan(&group, "earliest", parts.clone())
+        .plan(&group, "earliest", parts)
         .await
-        .expect("plan 3000 partitions");
-    assert_eq!(plan.rows.len(), PARTS as usize);
-    e.apply(&plan).await.expect("apply 3000 partitions");
-    eprintln!("plan+apply of {PARTS} partitions: {:?}", t.elapsed());
+        .expect("plan offsets");
+    assert_eq!(plan.rows.len(), count as usize);
+    e.apply(&plan).await.expect("apply offsets");
+    eprintln!("plan+apply of {count} partitions: {:?}", t.elapsed());
     let t = Instant::now();
     let d = e.detail(&group).await.expect("detail");
     let detail_time = t.elapsed();
-    eprintln!("group detail with {PARTS} partitions: {detail_time:?}");
-    assert_eq!(d.offsets.len(), PARTS as usize);
+    eprintln!("group detail with {count} partitions: {detail_time:?}");
+    assert_eq!(d.offsets.len(), count as usize);
     assert!(d.offsets.iter().all(|o| o.committed.is_some()));
-    assert_eq!(d.total_lag(), 3000, "all 3000 records are unread");
+    assert_eq!(d.total_lag(), i64::from(count), "all records are unread");
     assert!(
         detail_time < Duration::from_secs(30),
         "detail took {detail_time:?}"
@@ -600,7 +611,7 @@ async fn huge_group_with_thousands_of_partitions() {
         t.elapsed()
     );
     let row = list.rows.iter().find(|r| r.name == group).unwrap();
-    assert_eq!(row.partitions, PARTS as u32);
+    assert_eq!(row.partitions, count as u32);
 }
 
 /// Thousands of groups: the list (list + describe + lag) completes and is complete.

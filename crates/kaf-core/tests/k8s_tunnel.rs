@@ -10,7 +10,7 @@
 //!     cargo test -p kaf-core --test k8s_tunnel
 //! ```
 //!
-//! Skipped when the variables are unset.
+//! Skipped when the variables are unset. Update the count in `scripts/ci/k8s.sh` when adding tests.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

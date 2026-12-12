@@ -82,7 +82,7 @@ pub enum SizeSpec {
     Text(String),
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Cluster {
     pub name: String,
     /// kaf 0.2 broker version pin. Ignored: versions are negotiated.
@@ -271,6 +271,38 @@ pub struct Credentials {
     pub password: String,
 }
 
+pub use kaf_codec::registry::{redact_url_list, redact_url_text};
+
+/// Hand-written: the URL fields may carry user info, query secrets or proxy passwords.
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("brokers", &self.brokers)
+            .field("sasl", &self.sasl)
+            .field("tls", &self.tls)
+            .field("security_protocol", &self.security_protocol)
+            .field(
+                "schema_registry_url",
+                &redact_url_list(&self.schema_registry_url),
+            )
+            .field(
+                "schema_registry_credentials",
+                &self.schema_registry_credentials,
+            )
+            .field("provider", &self.provider)
+            .field("read_only", &self.read_only)
+            .field("cache", &self.cache)
+            .field("partitioner", &self.partitioner)
+            .field("via", &self.via.as_deref().map(crate::via::redact_via))
+            .field("aws", &self.aws)
+            .field("schema_registry", &self.schema_registry)
+            .field("extra", &self.extra)
+            .finish()
+    }
+}
+
 /// Debug output shows that a secret is set, never the secret itself.
 fn redacted(secret: &str) -> &'static str {
     if secret.is_empty() { "" } else { "<redacted>" }
@@ -297,7 +329,7 @@ impl std::fmt::Debug for Sasl {
             .field("password", &redacted(&self.password))
             .field("client_id", &self.client_id)
             .field("client_secret", &redacted(&self.client_secret))
-            .field("token_url", &self.token_url)
+            .field("token_url", &redact_url_text(&self.token_url))
             .field("scopes", &self.scopes)
             .field("token", &redacted(&self.token))
             .field("extensions", &self.extensions.keys().collect::<Vec<_>>())
@@ -314,7 +346,7 @@ impl std::fmt::Debug for SchemaRegistry {
             .field("token", &redacted_opt(&self.token))
             .field("client_id", &self.client_id)
             .field("client_secret", &redacted_opt(&self.client_secret))
-            .field("token_url", &self.token_url)
+            .field("token_url", &self.token_url.as_deref().map(redact_url_text))
             .field("scope", &self.scope)
             .field("logical_cluster", &self.logical_cluster)
             .field("identity_pool", &self.identity_pool)
@@ -723,5 +755,18 @@ clusters:
         }
         assert!(dbg.contains("<redacted>"));
         assert!(dbg.contains("username: \"u\""));
+    }
+
+    #[test]
+    fn debug_output_redacts_urls_and_via() {
+        let c = Config::parse(
+            "clusters:\n- name: a\n  via: socks5://bob:viapw@proxy:1080\n  schema-registry-url: 'https://k:srpw@sr1:8081/?key=qtok,https://sr2'\n  SASL: {tokenURL: 'https://cid:tpw@idp/token?s=qtok2'}\n  schema-registry: {token-url: 'https://cid:tpw2@idp/t'}\n",
+        )
+        .unwrap();
+        let dbg = format!("{c:?}");
+        for secret in ["viapw", "srpw", "qtok", "tpw"] {
+            assert!(!dbg.contains(secret), "{secret} leaked: {dbg}");
+        }
+        assert!(dbg.contains("sr2") && dbg.contains("proxy:1080"));
     }
 }

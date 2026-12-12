@@ -123,12 +123,12 @@ fn help_hides_env_values() {
 }
 
 #[test]
-fn config_view_redacts_proxy_password() {
+fn config_view_redacts_proxy_registry_and_oauth_urls() {
     let d = tempfile::tempdir().unwrap();
     std::fs::write(
         d.path().join("config"),
         format!(
-            "clusters:\n  - name: a\n    brokers: [localhost:9092]\n    via: socks5://bob:{PW}@proxy:1080\n"
+            "clusters:\n  - name: a\n    brokers: [localhost:9092]\n    via: socks5://bob:{PW}@proxy:1080\n    schema-registry-url: 'https://u:{PW}@sr1:8081,https://sr2?token={PW}'\n    SASL: {{tokenURL: 'https://idp/oauth?auth={PW}'}}\n    schema-registry: {{token-url: 'https://client:{PW}@idp/token'}}\n"
         ),
     )
     .unwrap();
@@ -136,5 +136,7 @@ fn config_view_redacts_proxy_password() {
     let all = text(&o);
     assert!(o.status.success(), "{all}");
     assert!(!all.contains(PW), "{all}");
-    assert!(all.contains("bob"), "{all}");
+    for expected in ["bob", "sr1:8081", "sr2", "idp/oauth", "idp/token"] {
+        assert!(all.contains(expected), "{all}");
+    }
 }

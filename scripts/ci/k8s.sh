@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs kaf's Kubernetes live tests against the k3d cluster of crates/kaf-k8s/tests/k3d/setup.sh,
 # which must exist (the `k8s` job in ci.yml creates it). Unlike a plain `cargo test`, this fails when
-# a test skipped itself (the suites skip without KAF_TEST_K8S_* and would pass green) or when fewer
-# tests ran than expected.
+# a test skipped itself (the suites skip without KAF_TEST_K8S_* and would pass green) or the exact
+# counts below do not match.
 #
 #   crates/kaf-k8s/tests/k3d/setup.sh && scripts/ci/k8s.sh
 set -euo pipefail

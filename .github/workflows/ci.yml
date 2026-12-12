@@ -134,6 +134,14 @@ jobs:
         run: KAF=target/debug/kaf python3 scripts/check-readme.py
       - name: Exercise the weekly compatibility smoke test
         run: scripts/ci/smoke.sh
+      - name: Desktop scale test (3,000 partitions; run alone on the disposable broker)
+        shell: bash
+        run: |
+          : "${KAF_TEST_BROKERS:?}"
+          cargo test --locked --workspace --bin kaf-app-gpui -- \
+            --ignored --exact it::huge_group_with_thousands_of_partitions --color never --nocapture 2>&1 | tee desktop-scale.log
+          grep -q '^test result: ok. 1 passed; 0 failed' desktop-scale.log
+          if grep -q 'not set; skipping' desktop-scale.log; then exit 1; fi
       - name: Leaked test resources (kaf-testkit sweep)
         if: always()
         shell: bash

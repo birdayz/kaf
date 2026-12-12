@@ -28,8 +28,12 @@ cargo test --workspace --locked
 ```
 
 (without these variables the suites skip; `just test-all` does the same locally). The tests name their
-resources with `kaf-testkit` and delete them when done. The job also runs the broker compatibility smoke
-test, then `kaf-test-sweep` to warn about topics or groups that were left behind.
+resources with `kaf-testkit` and delete them when done. The job runs the marked README examples against the brokers
+(`KAF=target/debug/kaf python3 scripts/check-readme.py` with the same environment), the compatibility
+smoke test and a separate **required** desktop scale test before `kaf-test-sweep` checks for leaks. Creating
+3,000 partitions at once can delay metadata updates for other topics past their timeouts. The ordinary
+suite uses 32 partitions for the same assertions; the scale variant runs alone on the disposable broker.
+To reproduce on a dedicated broker: `KAF_TEST_BROKERS=localhost:9092 cargo test --locked -p kaf-app-gpui -- --ignored --exact it::huge_group_with_thousands_of_partitions`.
 
 ## Kubernetes tests
 
@@ -39,7 +43,7 @@ tunnel). It installs k3d v5.9.0 (release binary, SHA-256 checked) and creates th
 `crates/kaf-k8s/tests/k3d/setup.sh` (node image `rancher/k3s:v1.32.5-k3s1` via `KAF_TEST_K3S_IMAGE`; a 3-broker
 KRaft `apache/kafka:4.1.1`, Strimzi-shaped resources, a Schema Registry stand-in), then runs
 `scripts/ci/k8s.sh`. That script sets the `KAF_TEST_K8S_*` variables and, unlike plain `cargo test`, fails when
-a test skipped itself or fewer tests ran than expected, so these tests cannot pass green unrun. Locally:
+a test skipped itself or the exact expected counts changed, so these tests cannot pass green unrun. Locally:
 `crates/kaf-k8s/tests/k3d/setup.sh && scripts/ci/k8s.sh`; `setup.sh delete` removes the cluster.
 
 ## Broker compatibility

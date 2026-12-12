@@ -140,6 +140,8 @@ other clients would choose.
 
 ### Pipelines
 
+[See a terminal example: filter orders with `jq` and check group lag](docs/img/cli-pipeline.png).
+
 <!-- check -->
 ```console
 $ kaf topic create big-orders -p 3
@@ -246,8 +248,8 @@ skip     sasl_handshake         localhost:9092    -    not used (PLAINTEXT)     
 ok       metadata               -                 …    1 broker · controller 1 · …      -
 ok       advertised_listeners   -                 …    1 of 1 reachable: localhost:9092 -
 ok       client                 -                 …    connected; …                     -
-ok       describe_topics        -                 …    … topics visible                 -
-ok       list_groups            -                 …    … consumer groups visible        -
+ok       describe_topics        -                 …    … topic… visible                 -
+ok       list_groups            -                 …    … consumer group… visible        -
 ```
 
 ## Configuration
@@ -365,7 +367,8 @@ stay read-only. `kaf mcp tools [--allow-write]` shows what an agent would see. S
 | `pretty`, `value` | Records: metadata and highlighted value (terminal default); value only, one per line (pipe default) |
 | `raw`, `hex`, `base64`, `json-each-row` | Records: bytes unchanged; encodings; the kaf 0.2 record format |
 
-Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 error, 2 usage error.
+Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 general error, 2 usage error,
+3 not found, 4 authentication or authorization failure, 5 partial failure.
 Specification: [RFC 0009](docs/rfc/0009-output-and-pipelines.md).
 
 ## Compatibility

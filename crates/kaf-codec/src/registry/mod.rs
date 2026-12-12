@@ -123,7 +123,7 @@ impl fmt::Debug for RetryNotice {
 }
 
 /// Everything needed to talk to a registry.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RegistryConfig {
     /// One or more base URLs (comma-separated in config); tried in order.
     pub urls: Vec<String>,
@@ -140,6 +140,30 @@ pub struct RegistryConfig {
     pub context: String,
     /// Reach the registry through this SOCKS5 proxy.
     pub proxy: Option<RegistryProxy>,
+}
+
+impl fmt::Debug for RegistryConfig {
+    // URLs may carry user info.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryConfig")
+            .field(
+                "urls",
+                &self
+                    .urls
+                    .iter()
+                    .map(|u| redact_url_text(u))
+                    .collect::<Vec<_>>(),
+            )
+            .field("auth", &self.auth)
+            .field("tls", &self.tls)
+            .field("timeout", &self.timeout)
+            .field("deadline", &self.deadline)
+            .field("retries", &self.retries)
+            .field("on_retry", &self.on_retry)
+            .field("context", &self.context)
+            .field("proxy", &self.proxy)
+            .finish()
+    }
 }
 
 impl RegistryConfig {
@@ -280,16 +304,21 @@ impl RegistryClient {
         let mut bases = Vec::new();
         for u in &config.urls {
             let mut url = Url::parse(u).map_err(|e| {
-                RegistryError::Config(format!("invalid schema registry URL {u:?}: {e}"))
+                RegistryError::Config(format!(
+                    "invalid schema registry URL {:?}: {e}",
+                    redact_url_text(u)
+                ))
             })?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(RegistryError::Config(format!(
-                    "schema registry URL {u:?} must start with http:// or https://"
+                    "schema registry URL {:?} must start with http:// or https://",
+                    redact_url_text(u)
                 )));
             }
             if url.cannot_be_a_base() {
                 return Err(RegistryError::Config(format!(
-                    "invalid schema registry URL {u:?}"
+                    "invalid schema registry URL {:?}",
+                    redact_url_text(u)
                 )));
             }
             // Path segments are appended; drop a trailing slash so "x/" + "subjects" works.
@@ -360,7 +389,7 @@ impl RegistryClient {
         }
         let http = builder
             .build()
-            .map_err(|e| RegistryError::Config(error_chain(&e)))?;
+            .map_err(|e| RegistryError::Config(request_chain(e)))?;
         Ok(Self {
             http,
             bases,
@@ -908,7 +937,7 @@ impl RegistryClient {
                             if e.is_timeout() {
                                 "timed out".to_string()
                             } else {
-                                error_chain(&e)
+                                request_chain(e)
                             },
                             attempt + 1,
                             self.retries
@@ -919,7 +948,7 @@ impl RegistryClient {
                     }
                     return Err(RegistryError::Transport {
                         url: redact(base),
-                        message: error_chain(&e),
+                        message: request_chain(e),
                     });
                 }
                 Ok(resp) => {
@@ -951,7 +980,7 @@ impl RegistryClient {
                     }
                     let bytes = resp.bytes().await.map_err(|e| RegistryError::Transport {
                         url: shown.clone(),
-                        message: error_chain(&e),
+                        message: request_chain(e),
                     })?;
                     if status.is_success() {
                         return serde_json::from_slice(&bytes).map_err(|e| {
@@ -985,12 +1014,7 @@ impl RegistryClient {
             return Ok(c.token.clone());
         }
         let fail = |message: String| RegistryError::OAuth {
-            url: o
-                .token_url
-                .split('?')
-                .next()
-                .unwrap_or_default()
-                .to_string(),
+            url: redact_url_text(&o.token_url),
             message,
         };
         let mut form = Url::parse("http://form.invalid/").map_err(|e| fail(e.to_string()))?;
@@ -1014,9 +1038,9 @@ impl RegistryClient {
             .body(form.query().unwrap_or_default().to_string())
             .send()
             .await
-            .map_err(|e| fail(error_chain(&e)))?;
+            .map_err(|e| fail(request_chain(e)))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| fail(error_chain(&e)))?;
+        let bytes = resp.bytes().await.map_err(|e| fail(request_chain(e)))?;
         let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if !status.is_success() {
             let detail = json
@@ -1131,6 +1155,7 @@ fn redact(url: &Url) -> String {
     let _ = u.set_username("");
     let _ = u.set_password(None);
     u.set_query(None);
+    u.set_fragment(None);
     u.to_string().trim_end_matches('/').to_string()
 }
 
@@ -1142,6 +1167,36 @@ fn snippet(bytes: &[u8]) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// A transport error's text without the request URL (reqwest embeds it, user
+/// info and query included).
+fn request_chain(e: reqwest::Error) -> String {
+    error_chain(&e.without_url())
+}
+
+/// Display a configured endpoint without user info, query or fragment. Do not
+/// attempt to guess where credentials end in malformed URLs.
+pub fn redact_url_text(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let Ok(url) = Url::parse(t) else {
+        return "[invalid URL]".into();
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.path().contains('@') {
+        return "[redacted URL]".into();
+    }
+    redact(&url)
+}
+
+/// Redact each registry base URL using the same delimiter as RegistryConfig.
+pub fn redact_url_list(s: &str) -> String {
+    s.split(',')
+        .map(redact_url_text)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Error with its sources ("error sending request: connection refused").
@@ -1196,6 +1251,55 @@ mod tests {
             password: "secret".into(),
         };
         assert!(!format!("{auth:?}").contains("secret"));
+    }
+
+    #[test]
+    fn redacts_url_text_and_lists() {
+        assert_eq!(
+            redact_url_text("https://u:p@w0rd@sr:8081/x?api_key=k#f"),
+            "https://sr:8081/x"
+        );
+        assert_eq!(redact_url_text("https://u:p#q@sr:99999"), "[invalid URL]");
+        assert_eq!(
+            redact_url_list("http://a:pw@h1:1/x?k=v, https://b:s%2C3@h2"),
+            "http://h1:1/x, https://h2"
+        );
+    }
+
+    #[test]
+    fn invalid_url_errors_do_not_quote_credentials() {
+        for u in [
+            "https://user:hunter2@sr:notaport",
+            "ftp://user:hunter2@sr",
+            "http://user:hunter2@",
+        ] {
+            let e = RegistryClient::new(RegistryConfig::new(u)).err().unwrap();
+            assert!(!e.to_string().contains("hunter2"), "{e}");
+        }
+        let dbg = format!(
+            "{:?}",
+            RegistryConfig::new("https://user:hunter2@sr/?k=tok")
+        );
+        assert!(!dbg.contains("hunter2") && !dbg.contains("tok"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn transport_and_oauth_errors_do_not_leak_urls() {
+        let mut c = RegistryConfig::new("http://user:hunter2@127.0.0.1:1/?k=hidden-query");
+        c.retries = 0;
+        c.auth = RegistryAuth::OAuth(OAuthConfig {
+            token_url: "http://cid:hunter3@127.0.0.1:1/token?s=hidden-query-2".into(),
+            client_id: "id".into(),
+            client_secret: "s".into(),
+            scope: None,
+            logical_cluster: None,
+            identity_pool: None,
+        });
+        let client = RegistryClient::new(c).unwrap();
+        let e = client.subjects(None, false).await.unwrap_err().to_string();
+        for leak in ["hunter2", "hunter3", "hidden-query"] {
+            assert!(!e.contains(leak), "{e}");
+        }
     }
 
     #[test]
