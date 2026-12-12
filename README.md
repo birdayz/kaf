@@ -1,5 +1,11 @@
-# Kaf
-Kafka CLI inspired by kubectl & docker
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/wordmark-on-dark.svg">
+    <img alt="kaf" src="assets/brand/wordmark-on-light.svg" height="96">
+  </picture>
+</p>
+
+<p align="center">Kafka CLI, TUI and desktop app, inspired by kubectl &amp; docker</p>
 
 [![CI](https://github.com/birdayz/kaf/actions/workflows/ci.yml/badge.svg)](https://github.com/birdayz/kaf/actions/workflows/ci.yml)
 ![AUR version](https://img.shields.io/aur/version/kaf-bin)
