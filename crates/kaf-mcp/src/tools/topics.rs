@@ -162,9 +162,15 @@ pub struct PartitionForOutput {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Placement {
     pub partitioner: String,
-    pub partition: i32,
+    /// `null` when the client picks a random partition (empty key with librdkafka).
+    pub partition: Option<i32>,
     /// This is the cluster's default partitioner.
     pub default: bool,
+}
+
+/// A partition, or "random" when the client picks one (empty librdkafka key).
+fn show(partition: Option<i32>) -> String {
+    partition.map_or_else(|| "random".to_string(), |p| p.to_string())
 }
 
 impl Output for PartitionForOutput {
@@ -178,13 +184,13 @@ impl Output for PartitionForOutput {
             .placements
             .iter()
             .filter(|p| !p.default)
-            .map(|p| format!("{} {}", p.partitioner, p.partition))
+            .map(|p| format!("{} {}", p.partitioner, show(p.partition)))
             .collect();
         let mut s = match main {
             Some(p) => format!(
                 "key {:?} → partition {} of {} on {} ({}{})",
                 self.key,
-                p.partition,
+                show(p.partition),
                 self.partitions,
                 self.topic,
                 p.partitioner,
@@ -245,7 +251,7 @@ pub async fn partition_for(
             .iter()
             .map(|&p| Placement {
                 partitioner: p.name().to_string(),
-                partition: p.partition(args.key.as_bytes(), n),
+                partition: p.partition_of(args.key.as_bytes(), n),
                 default: p == default,
             })
             .collect(),

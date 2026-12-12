@@ -678,7 +678,11 @@ expression: tools
               "type": "string"
             },
             "partition": {
-              "type": "integer",
+              "description": "`null` when the client picks a random partition (empty key with librdkafka).",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int32"
             },
             "default": {

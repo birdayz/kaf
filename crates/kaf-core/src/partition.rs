@@ -42,7 +42,26 @@ impl Partitioner {
         }
     }
 
-    /// Partition for a non-null key. `partitions` must be positive.
+    /// Whether this client sends records with an empty (not null) key to a
+    /// random partition. librdkafka's `consistent_random` hashes only
+    /// non-empty keys (`rd_kafka_msg_partitioner_consistent_random`:
+    /// `if (keylen == 0) return random`); the others hash the empty key.
+    pub fn randomizes_empty_key(self) -> bool {
+        self == Self::Librdkafka
+    }
+
+    /// Like [`partition`](Self::partition), but `None` when the client picks
+    /// a random partition for this key (an empty key with librdkafka).
+    pub fn partition_of(self, key: &[u8], partitions: i32) -> Option<i32> {
+        if key.is_empty() && self.randomizes_empty_key() {
+            return None;
+        }
+        Some(self.partition(key, partitions))
+    }
+
+    /// Partition for a key by its hash. `partitions` must be positive. For an
+    /// empty key with librdkafka this is crc32("") and not what that client
+    /// does (random): use [`partition_of`](Self::partition_of) when mimicking.
     pub fn partition(self, key: &[u8], partitions: i32) -> i32 {
         assert!(partitions > 0, "partition count must be positive");
         match self {
@@ -127,6 +146,20 @@ fn fnv1a32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn librdkafka_randomizes_only_empty_keys() {
+        assert_eq!(Partitioner::Librdkafka.partition_of(b"", 12), None);
+        assert!(Partitioner::Librdkafka.partition_of(b"a", 12).is_some());
+        for p in [
+            Partitioner::Java,
+            Partitioner::LibrdkafkaMurmur2,
+            Partitioner::Sarama,
+            Partitioner::SaramaReference,
+        ] {
+            assert_eq!(p.partition_of(b"", 12), Some(p.partition(b"", 12)), "{p}");
+        }
+    }
 
     #[test]
     fn murmur2_matches_kafka_utils_test_vectors() {

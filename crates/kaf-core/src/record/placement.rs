@@ -59,7 +59,10 @@ impl PlacementCheck {
         };
         self.keyed += 1;
         for (m, p) in self.matches.iter_mut().zip(Partitioner::ALL) {
-            if p.partition(key, self.partitions) == partition {
+            // A random choice (empty librdkafka key) is consistent with any partition.
+            if p.partition_of(key, self.partitions)
+                .is_none_or(|expected| expected == partition)
+            {
                 *m += 1;
             }
         }
@@ -134,6 +137,17 @@ mod tests {
             assert!(r.explained_by.contains(&writer.name()), "{writer}: {r:?}");
             assert_eq!(r.agreement[0].percent, 100.0);
         }
+    }
+
+    #[test]
+    fn empty_keys_do_not_count_against_librdkafka() {
+        let mut c = PlacementCheck::new(12);
+        for p in 0..12 {
+            c.observe(Some(b""), p);
+        }
+        let r = c.report();
+        let lib = r.agreement.iter().find(|a| a.partitioner == "librdkafka");
+        assert_eq!(lib.map(|a| a.matches), Some(12));
     }
 
     #[test]
