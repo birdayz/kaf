@@ -36,9 +36,11 @@ places where 0.2 behaved incorrectly were changed on purpose and are listed in
   <img alt="Terminal recording: kaf topics, topic describe, consume with a JSON and an Avro record, a jsonl pipeline, groups --lag, and kaf ui" src="docs/img/kaf-demo.gif" width="860">
 </p>
 
-kaf 2 is not released yet; the current version is 2.0.0-alpha.0. Install methods marked
-"from v2.0.0" start working with the first release. A desktop app is in progress and not part of
-this README.
+kaf 2 has no release yet; the current version is 2.0.0-alpha.0. Until v2.0.0 is published, the
+latest GitHub release is still the Go version 0.2.14, and every install method marked "from v2.0.0"
+(including `releases/latest` URLs and the existing `kaf-bin` AUR package, Homebrew formula and
+container tags) installs or pulls that old version or nothing. Check `kaf --version` after
+installing. A desktop app is in progress and not part of this README.
 
 ## Install
 
