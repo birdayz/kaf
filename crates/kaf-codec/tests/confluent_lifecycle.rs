@@ -84,7 +84,18 @@ async fn exercise_overrides(
     assert_eq!(conflict.messages[2], "{oldSchemaVersion: 1}");
     assert!(conflict.messages[4].contains(level));
     let reason = api_error(client.register(address, bad, false).await, 40901);
-    assert!(reason.contains(&conflict.messages.join(", ")));
+    // Check the verbose detail on the wire, not in user-facing diagnostics:
+    // Confluent's 40901 message embeds the previous schema.
+    let tape: Vec<Exchange> = serde_json::from_str(RECORDING).unwrap();
+    let rejected = tape.iter().find(|step| step.status == 409).unwrap();
+    assert!(
+        rejected.response["message"]
+            .as_str()
+            .unwrap()
+            .contains(&conflict.messages.join(", "))
+    );
+    assert!(reason.contains("kaf schema check"));
+    assert!(!reason.contains("oldSchema"));
 
     api_error(client.mode(subject, false).await, 40409);
     assert_eq!(client.mode(subject, true).await.unwrap(), "READWRITE");

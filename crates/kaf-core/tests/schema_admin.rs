@@ -7,6 +7,7 @@ use kaf_core::schema_admin::{
 };
 use kaf_testkit::registry::{route, serve};
 use kaf_testkit::{Cleanup, unique};
+use serde_json::{Value, json};
 
 fn action(kind: ActionKind, values: &[&str]) -> SchemaAction {
     let mut form = kind.form(None, None);
@@ -134,6 +135,170 @@ async fn writes_use_the_selected_scope_and_errors_do_not_echo_contracts() {
 }
 
 #[tokio::test]
+async fn successful_id_and_guid_lookups_only_expose_public_contract_details() {
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let mut contract = json!({
+        "guid": guid, "schemaType":"AVRO", "schema":"\"string\"",
+        "metadata":{"properties":{"owner":"shop","key":"private-value"},"sensitive":["key"]},
+        "ruleSet":{"domainRules":[{"name":"protect","kind":"TRANSFORM","mode":"WRITEREAD",
+            "type":"ENCRYPT","params":{"key":"private-param"}}]}
+    });
+    // CP's global GUID response has no numeric ID or subject attribution.
+    let global = contract.to_string();
+    contract["subject"] = json!(":.shop:orders");
+    contract["version"] = json!(1);
+    let server = serve(vec![
+        route(
+            "GET",
+            "/contexts/.shop/schemas/ids/7",
+            200,
+            &contract.to_string(),
+        ),
+        route(
+            "GET",
+            "/contexts/.shop/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":":.shop:orders","version":1}]"#,
+        ),
+        route("GET", &format!("/schemas/guids/{guid}"), 200, &global),
+    ])
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    for selector in ["id:7".to_owned(), format!("guid:{guid}")] {
+        let output = action(Lookup, &[&selector, ".shop"])
+            .execute(&reg, true)
+            .await
+            .unwrap();
+        assert!(!output.contains("private-value") && !output.contains("private-param"));
+        assert!(output.contains(&format!("GUID {guid}")));
+        assert_eq!(output.contains(":.shop:orders@1"), selector == "id:7");
+        let section = |label: &str| {
+            let text = output
+                .lines()
+                .find_map(|line| line.strip_prefix(label))
+                .unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        };
+        let metadata = section("Metadata: ");
+        assert_eq!(metadata["properties"]["owner"], "shop");
+        assert_eq!(metadata["properties"]["key"], "<redacted>");
+        let rules = section("Rules: ");
+        assert_eq!(rules["domainRules"][0]["type"], "ENCRYPT");
+        assert!(rules["domainRules"][0].get("params").is_none());
+    }
+}
+
+#[tokio::test]
+async fn compatibility_distinguishes_incompatible_new_and_missing_targets() {
+    let reason = r#"{errorType:"TYPE_MISMATCH", additionalInfo:"reader type: INT not compatible with writer type: STRING"}"#;
+    let incompatible = json!({"is_compatible":false,"messages":[reason,"{oldSchemaVersion: 3}"]});
+    let missing = r#"{"error_code":40401,"message":"Subject 'new' not found."}"#;
+    let server = serve(vec![
+        route(
+            "POST",
+            "/compatibility/subjects/orders/versions/3",
+            200,
+            &incompatible.to_string(),
+        ),
+        route(
+            "POST",
+            "/compatibility/subjects/new/versions/latest",
+            404,
+            missing,
+        ),
+        route(
+            "POST",
+            "/compatibility/subjects/new/versions/3",
+            404,
+            missing,
+        ),
+    ])
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("candidate.avsc");
+    std::fs::write(&file, r#""int""#).unwrap();
+    let check = |subject: &str, version: &str| {
+        action(
+            Check,
+            &[subject, file.to_str().unwrap(), "", "", "", version],
+        )
+    };
+    let result = check("orders", "3").execute(&reg, true).await.unwrap();
+    assert_eq!(
+        result,
+        format!("Incompatible with orders@3.\n{reason}\n{{oldSchemaVersion: 3}}")
+    );
+    let result = check("new", "latest").execute(&reg, true).await.unwrap();
+    assert_eq!(result, "No existing versions of new.");
+    let err = check("new", "3").execute(&reg, true).await.unwrap_err();
+    assert!(err.contains("HTTP 404, error 40401"), "{err}");
+    let requests = server.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (request, target) in
+        requests
+            .iter()
+            .zip(["orders/versions/3", "new/versions/latest", "new/versions/3"])
+    {
+        assert!(request.starts_with(&format!(
+            "POST /compatibility/subjects/{target}?verbose=true "
+        )));
+        assert!(request.ends_with(r#"{"schema":"\"int\""}"#));
+    }
+}
+
+#[tokio::test]
+async fn interactive_register_only_reports_a_verified_version_after_id_only_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("orders.avsc");
+    std::fs::write(&file, r#""string""#).unwrap();
+    let subject = ":.shop:orders";
+    let found = |id| json!({"subject":subject,"version":7,"id":id,"schema":"\"string\""});
+    for (status, reply, suffix) in [
+        (
+            403,
+            json!({"error_code":40301,"message":"private-value"}),
+            "",
+        ),
+        (200, found(41), ""),
+        (200, found(42), " v7"),
+    ] {
+        let server = serve(vec![
+            route(
+                "POST",
+                "/subjects/:.shop:orders/versions",
+                200,
+                r#"{"id":42}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/:.shop:orders",
+                status,
+                &reply.to_string(),
+            ),
+        ])
+        .await;
+        let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        let output = action(
+            Register,
+            &[subject, file.to_str().unwrap(), "", "", "yes", subject],
+        )
+        .execute(&reg, false)
+        .await
+        .unwrap();
+        assert_eq!(output, format!("Registered {subject}{suffix} · ID 42"));
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, path) in requests.iter().zip(["/versions", ""]) {
+            assert!(
+                request.starts_with(&format!("POST /subjects/{subject}{path}?normalize=true "))
+            );
+            assert!(request.ends_with(r#"{"schema":"\"string\""}"#));
+        }
+    }
+}
+
+#[tokio::test]
 async fn guid_lookup_and_file_check_redact_provider_errors() {
     let body = r#"{"error_code":40301,"message":"private-value"}"#;
     let guid = "01010101-0101-0101-0101-010101010101";
@@ -245,17 +410,34 @@ async fn confluent_interactive_lifecycle() {
                 assert!(out.contains(&format!("{subject}@1")), "{out}");
             }
         }
-        for level in ["FULL_TRANSITIVE", "inherit"] {
-            action(Compatibility, &["subject", &subject, level, &subject])
-                .execute(&reg, false)
-                .await
-                .unwrap();
-        }
-        for mode in ["READONLY", "inherit"] {
-            action(Mode, &["subject", &subject, mode, "no", &subject])
-                .execute(&reg, false)
-                .await
-                .unwrap();
+        let target = Subject::parse(&subject, None);
+        for (kind, value, unset_code) in [
+            (Compatibility, "FULL_TRANSITIVE", 40408),
+            (Mode, "READONLY", 40409),
+        ] {
+            let set = |value: &str| match kind {
+                Mode => action(kind, &["subject", &subject, value, "no", &subject]),
+                _ => action(kind, &["subject", &subject, value, &subject]),
+            };
+            let read = async |inherit| match kind {
+                Mode => reg.mode(Some(&target), inherit).await,
+                _ => reg.compatibility_level(Some(&target), inherit).await,
+            };
+            let baseline = read(true).await.unwrap();
+            assert_ne!(baseline, value);
+            let applied = set(value).execute(&reg, false).await;
+            let own = read(false).await;
+            // Reset even if the PUT or read failed: READONLY blocks cleanup.
+            let reset = set("inherit").execute(&reg, false).await;
+            let cleared = read(false).await;
+            if kind == Mode && cleared.is_ok() {
+                let _ = reg.delete_mode(&target).await;
+            }
+            assert_eq!(applied.unwrap(), format!("subject {subject}: {value}"));
+            assert_eq!(own.unwrap(), value);
+            reset.unwrap();
+            assert_eq!(cleared.unwrap_err().error_code(), Some(unset_code));
+            assert_eq!(read(true).await.unwrap(), baseline);
         }
     }
     let backup = files.path().join("backup");
@@ -285,12 +467,53 @@ async fn confluent_interactive_lifecycle() {
         .await
         .unwrap_err();
     assert!(err.contains("42206"), "{err}");
-    for (subject, version) in [(&writer, "1"), (&dependency, "all")] {
-        for kind in [Delete, Purge] {
-            action(kind, &[subject, version, subject])
+    // Evolve the imported writer twice. A targeted purge must preserve
+    // both siblings, while "all" must remove both even across a version gap.
+    let path = files.path().join("evolved.json");
+    let reference = format!("address.json={dependency}@1");
+    for version in [2, 3] {
+        let schema = json!({"type":"object", "title":format!("Order v{version}"),
+            "properties":{"to":{"$ref":"address.json"}}});
+        std::fs::write(&path, schema.to_string()).unwrap();
+        action(
+            Register,
+            &[
+                &writer,
+                path.to_str().unwrap(),
+                "",
+                &reference,
+                "yes",
+                &writer,
+            ],
+        )
+        .execute(&reg, false)
+        .await
+        .unwrap();
+    }
+    for (subject, version, removed, survivors, before) in [
+        (&writer, "2", &[2][..], &[1, 3][..], &[1, 2, 3][..]),
+        (&writer, "all", &[1, 3][..], &[][..], &[1, 3][..]),
+        (&dependency, "all", &[1][..], &[][..], &[1][..]),
+    ] {
+        let target = Subject::parse(subject, None);
+        assert_eq!(reg.versions(&target, false).await.unwrap(), before);
+        for (kind, label, with_deleted) in [
+            (Delete, "Soft-deleted", before),
+            (Purge, "Permanently deleted", survivors),
+        ] {
+            let output = action(kind, &[subject, version, subject])
                 .execute(&reg, false)
                 .await
                 .unwrap();
+            assert_eq!(output, format!("{label} {subject} versions {removed:?}."));
+            for (deleted, expected) in [(false, survivors), (true, with_deleted)] {
+                let versions = reg.versions(&target, deleted).await;
+                if expected.is_empty() {
+                    assert_eq!(versions.unwrap_err().error_code(), Some(40401));
+                } else {
+                    assert_eq!(versions.unwrap(), expected);
+                }
+            }
         }
     }
 }

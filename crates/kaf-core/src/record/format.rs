@@ -29,23 +29,35 @@ impl DecodedRecord {
 
     /// Runs `decoder` on the key and value.
     pub async fn decode(record: Record, decoder: &dyn ValueDecoder) -> Self {
-        let topic = record.topic.as_str();
-        let headers = record.headers.as_slice();
-        let prepare = decoder.needs_prepare();
-        let mut out = [None, None];
-        for (slot, (bytes, is_key)) in out.iter_mut().zip([
-            (record.key.as_deref(), true),
-            (record.value.as_deref(), false),
-        ]) {
-            if let Some(b) = bytes {
-                if prepare {
-                    decoder.prepare(topic, headers, b, is_key).await;
+        let [key, value] = Self::decode_sides(
+            &record.topic,
+            &record.headers,
+            record.key.as_deref(),
+            record.value.as_deref(),
+            decoder,
+        )
+        .await;
+        Self { record, key, value }
+    }
+
+    /// Prepare both present sides before decoding either one: a value lookup
+    /// can identify an encryption rule for the key's GUID (and vice versa).
+    pub async fn decode_sides(
+        topic: &str,
+        headers: &[Header],
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        decoder: &dyn ValueDecoder,
+    ) -> [Option<Decoded>; 2] {
+        let sides = [(key, true), (value, false)];
+        if decoder.needs_prepare() {
+            for (bytes, is_key) in sides {
+                if let Some(bytes) = bytes {
+                    decoder.prepare(topic, headers, bytes, is_key).await;
                 }
-                *slot = decoder.decode(topic, headers, b, is_key);
             }
         }
-        let [key, value] = out;
-        Self { record, key, value }
+        sides.map(|(bytes, is_key)| bytes.and_then(|b| decoder.decode(topic, headers, b, is_key)))
     }
 }
 

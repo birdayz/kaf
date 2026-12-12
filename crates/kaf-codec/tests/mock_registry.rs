@@ -188,6 +188,55 @@ async fn guid_unsupported_registry_is_reported_clearly() {
 }
 
 #[tokio::test]
+async fn producer_errors_and_decoder_warnings_omit_registry_bodies() {
+    for (status, body, diagnostic) in [
+        (
+            200,
+            r#"{"metadata":{"properties":{"key":"private-token"},"sensitive":["key"]}}"#,
+            "line 1, column",
+        ),
+        // serde's type error itself quotes a string supplied instead of an ID.
+        (
+            200,
+            r#"{"id":"private-token","schema":"X"}"#,
+            "line 1, column",
+        ),
+        (
+            403,
+            r#"{"error_code":40301,"message":"denied: private-token"}"#,
+            "HTTP 403, error 40301",
+        ),
+        (400, "proxy error: private-token", "HTTP 400"),
+    ] {
+        let server = serve(vec![
+            route(
+                "GET",
+                "/subjects/orders-value/versions/latest",
+                status,
+                body,
+            ),
+            route("GET", "/schemas/ids/7", status, body),
+        ])
+        .await;
+        let reg = client(&server.url);
+        let err = Encoder::new(reg.clone(), EncoderOptions::default())
+            .resolve("orders", &SchemaSelector::Auto, false, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(diagnostic), "{err}");
+        assert!(!format!("{err} {err:?}").contains("private-token"));
+        let d = Decoder::new(Some(reg), DecoderOptions::default()).unwrap();
+        let headers: [(String, Option<Vec<u8>>); 0] = [];
+        d.decode("orders", &headers, &[0, 0, 0, 0, 7, 42], false)
+            .await
+            .unwrap();
+        let warnings = d.take_warnings().join(" ");
+        assert!(warnings.contains(diagnostic), "{warnings}");
+        assert!(!warnings.contains("private-token"));
+    }
+}
+
+#[tokio::test]
 async fn encoder_header_and_guid_placements() {
     let version =
         json!({"subject":"orders-value","version":3,"id":7,"guid":GUID,"schema":AVRO}).to_string();
@@ -546,7 +595,7 @@ async fn retries_5xx_and_429_then_succeeds() {
     assert_eq!(subjects, ["a"]);
     assert_eq!(m.recorded.requests.lock().unwrap().len(), 3);
 
-    // Errors without retries left keep status and message.
+    // Errors without retries left keep the HTTP status and registry code.
     let m = serve(vec![route(
         "GET",
         "/subjects",

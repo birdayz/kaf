@@ -15,6 +15,7 @@ use kaf_codec::subject::{Subject, Version, glob_match};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::schema_file::reference;
 use crate::schema_registry::{display_metadata, display_rules};
 
 #[derive(Debug, thiserror::Error)]
@@ -405,16 +406,7 @@ pub async fn import(
                     break;
                 }
             };
-            let dependency = target(&r.subject);
-            references.push(Reference {
-                name: r.name.clone(),
-                subject: if !subject.is_default_context() && dependency.is_default_context() {
-                    format!(":.:{}", dependency.name)
-                } else {
-                    dependency.qualified()
-                },
-                version,
-            });
+            references.push(reference(&subject, &r.name, &target(&r.subject), version));
         }
         let schema = NewSchema {
             schema_type: e.schema_type,
@@ -647,6 +639,59 @@ mod tests {
         let registered: Value = serde_json::from_str(body).unwrap();
         assert_eq!(registered["metadata"], metadata);
         assert_eq!(registered["ruleSet"], rules);
+    }
+
+    #[tokio::test]
+    async fn leaf_import_keeps_the_registered_id_even_when_the_version_cannot_be_verified() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_export(tmp.path(), vec![ex(":.src:orders", 5, &[])]).unwrap();
+        let found =
+            |id| json!({"subject":":.dst:orders","id":id,"version":7,"schema":"\"string\""});
+        // Unlike a dependency, no later registration needs this version.
+        for (code, response, version) in [
+            (
+                403,
+                json!({"error_code":40301,"message":"private-value"}),
+                None,
+            ),
+            (200, found(41), None),
+            (200, found(42), Some(7)),
+        ] {
+            let mut lookup = route(
+                "POST",
+                "/subjects/:.dst:orders",
+                404,
+                r#"{"error_code":40401,"message":"Subject ':.dst:orders' not found."}"#,
+            );
+            lookup
+                .responses
+                .push_back((code, response.to_string(), vec![]));
+            let server = serve(vec![
+                lookup,
+                route(
+                    "POST",
+                    "/subjects/:.dst:orders/versions",
+                    200,
+                    r#"{"id":42}"#,
+                ),
+            ])
+            .await;
+            let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+            let rows = import(&reg, Some("dst"), tmp.path(), false).await.unwrap();
+            assert_eq!(
+                json!(rows),
+                json!([{
+                    "subject":":.dst:orders", "status":"registered", "source_version":5,
+                    "id":42, "version":version
+                }])
+            );
+            let requests = server.recorded.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            for (request, suffix) in requests.iter().zip(["", "/versions", ""]) {
+                assert!(request.starts_with(&format!("POST /subjects/:.dst:orders{suffix} ")));
+                assert!(request.ends_with(r#"{"schema":"\"string\""}"#));
+            }
+        }
     }
 
     #[tokio::test]

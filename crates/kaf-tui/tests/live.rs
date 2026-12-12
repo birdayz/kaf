@@ -13,6 +13,9 @@ use kaf_tui::model::ConnState;
 use kaf_tui::source::{Envelope, Focus, Request, Session, StreamSpec, Target, Update};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+#[path = "live/registry_worker.rs"]
+mod registry_worker;
+
 fn brokers() -> Option<String> {
     match std::env::var("KAF_TEST_BROKERS") {
         Ok(b) if !b.is_empty() => Some(b),

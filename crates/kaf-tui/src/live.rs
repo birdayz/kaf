@@ -687,7 +687,7 @@ mod tests {
         let client = RegistryClient::new(config).unwrap();
         let view = super::schemas(Some(&client), None, None).await.unwrap();
         assert_eq!(view.context, ".billing");
-        assert_eq!(view.contexts, [".", ".billing", ".other"]);
+        assert_eq!(view.contexts, [".", ".billing"]);
         assert_eq!(view.subjects, [":.billing:charge", ":.billing:tax"]);
         let default = super::schemas(Some(&client), None, Some("."))
             .await

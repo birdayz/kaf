@@ -317,6 +317,10 @@ fn nested_filters_charge_owned_inline_data_without_compiling_it_as_a_schema() {
     let big = "x".repeat(512 * 1024);
     for leaf in [
         json!({"const":big}),
+        // Short paths keep these cases dependent on the copied name arrays.
+        json!({"required":[big]}),
+        json!({"dependencies":{"x":[big]}}),
+        json!({"dependentRequired":{"x":[big]}}),
         // The validator retains options as well as comparison values.
         json!({"enum":["x".repeat(256 * 1024)]}),
         json!({"x-annotation":{"$ref":"not-a-schema", "value":big}}),
@@ -337,6 +341,29 @@ fn nested_filters_charge_owned_inline_data_without_compiling_it_as_a_schema() {
             compile_only_limit(&doc);
         }
     }
+}
+
+#[test]
+fn nested_contains_filters_charge_each_pattern_before_regex_compilation() {
+    // Exercise the guard directly: even on regression, don't build 2,048
+    // regexes. Only the pattern length differs between the two schemas.
+    let preflight = |bytes| {
+        let mut doc = json!({"pattern":"x".repeat(bytes)});
+        for _ in 0..11 {
+            doc = json!({"contains":doc,"unevaluatedItems":false});
+        }
+        queue(&doc).unwrap();
+        let draft = Draft::default();
+        let base = uri::from_str("").unwrap();
+        let registry =
+            Registry::try_new(base.as_str(), draft.create_resource(doc.clone())).unwrap();
+        limits::Compilation::default().visit(&doc, &registry.resolver(base), draft, 0)
+    };
+    preflight(2 * 1024).unwrap();
+    assert!(matches!(
+        preflight(8 * 1024),
+        Err(limits::CompileLimit::Budget(_))
+    ));
 }
 
 #[test]

@@ -13,6 +13,7 @@ pub mod profile;
 pub mod record;
 pub mod record_codec;
 pub mod schema_admin;
+pub mod schema_file;
 pub mod schema_registry;
 pub mod schema_transfer;
 pub mod secret;

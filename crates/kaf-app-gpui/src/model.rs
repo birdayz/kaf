@@ -231,11 +231,24 @@ pub struct SubjectDetail {
     /// Level set on the subject itself (None: inherited from the global level).
     pub compatibility_own: bool,
     pub mode: Option<String>,
-    /// Oldest first.
+    /// Visible versions, oldest first (a pinned writer and the recent window).
     pub versions: Vec<SchemaVersion>,
+    pub version_count: usize,
+    /// A visible version's real predecessor when outside the visible window.
+    /// At most two entries: the pinned writer and the oldest recent version.
+    pub extra_previous: std::collections::HashMap<i32, SchemaVersion>,
     /// Subjects/versions whose schema references this subject's latest version.
     pub referenced_by: Vec<i32>,
     pub elapsed: Duration,
+}
+
+impl SubjectDetail {
+    pub fn previous(&self, index: usize) -> Option<&SchemaVersion> {
+        let current = self.versions.get(index)?;
+        self.extra_previous
+            .get(&current.version)
+            .or_else(|| self.versions.get(index.checked_sub(1)?))
+    }
 }
 
 #[derive(Clone, Debug, Default)]

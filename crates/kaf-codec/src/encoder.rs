@@ -333,18 +333,11 @@ impl Encoder {
                 Subject::parse(&name, Some(&ctx))
             }
         };
-        let protect_file = |id| {
-            if Contract::enabled(schema.rule_set.as_ref()) {
-                self.registry
-                    .protect_input(&subject.context, Some(id), None, true);
-            }
-        };
         let (id, version, effective, unreadable) = if register {
             let r = self
                 .registry
                 .register(&subject, schema, self.opts.normalize)
                 .await?;
-            protect_file(r.id);
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
             let local = self.local_writer(&subject.context, r.id).await?;
@@ -380,7 +373,6 @@ impl Encoder {
                 .await
             {
                 Ok(v) => {
-                    protect_file(v.id);
                     let effective = self.verified_version(&subject.context, &v).await?;
                     (v.id, Some(v.version), effective, false)
                 }

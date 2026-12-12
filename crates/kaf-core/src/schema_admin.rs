@@ -5,12 +5,11 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryError};
+use kaf_codec::registry::{NewSchema, RegistryClient, RegistryError};
 use kaf_codec::subject::normalize_context;
-use kaf_codec::{
-    CodecError, Compiled, SchemaSelector, SchemaType, Subject, SubjectVersion, Version,
-};
+use kaf_codec::{CodecError, Compiled, SchemaSelector, SchemaType, Subject, Version};
 
+use crate::schema_file;
 use crate::schema_registry::{display_metadata, display_rules};
 use crate::schema_transfer;
 
@@ -526,43 +525,18 @@ async fn load_file(
     })
     .await
     .map_err(|_| "Cannot load schema file.")??;
-    let mut schema = NewSchema::new(kind, text);
-    for item in refs.split_terminator(',') {
-        let (name, value) = item
-            .trim()
-            .split_once('=')
-            .filter(|(n, _)| !n.is_empty())
-            .ok_or("Expected name=subject@version for each reference.")?;
-        let binding = SubjectVersion::parse(value, Some(&target.context))?;
-        let version = match binding.version {
-            Version::Number(v) => v,
-            Version::Latest => {
-                reg.version(&binding.subject, Version::Latest, false)
-                    .await
-                    .map_err(error)?
-                    .version
-            }
-        };
-        let subject = if !target.is_default_context() && binding.subject.is_default_context() {
-            format!(":.:{}", binding.subject.name)
-        } else {
-            binding.subject.qualified()
-        };
-        schema.references.push(Reference {
-            name: name.to_string(),
-            subject,
-            version,
-        });
-    }
-    Compiled::from_registry(
+    schema_file::prepare(
         reg,
+        target,
         kind,
-        &schema.schema,
-        &schema.references,
-        &target.context,
+        text,
+        refs.split_terminator(',').map(str::trim),
         path,
     )
     .await
-    .map_err(codec_error)?;
-    Ok(schema)
+    .map_err(|e| match e {
+        schema_file::Error::Invalid(reason) => reason,
+        schema_file::Error::Latest { source, .. } => error(source),
+        schema_file::Error::Compile(source) => codec_error(source),
+    })
 }

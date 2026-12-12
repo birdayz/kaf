@@ -458,10 +458,12 @@ pub fn diff_lines(
 ) -> Vec<Line<'static>> {
     let Some(prev) = prev else {
         let mut out = vec![Line::styled(
-            format!(
-                "v{} is the first version: nothing to compare with",
-                v.version
-            ),
+            if v.version == 1 {
+                "v1 is the first version: nothing to compare with".to_owned()
+            } else {
+                // The window can start after a deleted or unloaded version.
+                format!("v{}: no earlier version loaded", v.version)
+            },
             s.muted(),
         )];
         out.push(Line::raw(""));
@@ -633,6 +635,11 @@ mod tests {
         let same = plain(&diff_lines(&s(), Some(&a), &a));
         assert!(same.contains("No differences"));
         assert!(plain(&diff_lines(&s(), None, &a)).contains("first version"));
+        let oldest_loaded = v(61, &b.schema);
+        assert!(
+            plain(&diff_lines(&s(), None, &oldest_loaded))
+                .contains("v61: no earlier version loaded")
+        );
     }
 
     #[test]

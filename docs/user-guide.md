@@ -189,6 +189,13 @@ writes the GUID in the record header with no magic byte in the value. Headers ar
 automatically on consume. Numeric IDs can repeat across contexts. Set `context: .billing` in the
 cluster's `schema-registry:` block to look up IDs there first and resolve unqualified subjects.
 
+For `schema register` and `schema check`, an unqualified reference uses the context of the
+schema being registered or checked. For example, `--ref shop.Address=address@latest` on
+`:.billing:orders-value` selects the latest version of `:.billing:address`. To use another
+named context, qualify the reference, as in `--ref shop.Address=:.shared:address@2`.
+Confluent 8.4.1 rejects explicit references from a named context to the default context
+(`:.:address`, error 42201). Register the dependency in the same context instead.
+
 When copying records, keep the schema metadata from `-o jsonl` with each key and value. It
 identifies the schema and distinguishes Avro JSON bytes from decimal text. Numeric IDs can
 refer to different schemas in different registries. On automatic replay, kaf checks the

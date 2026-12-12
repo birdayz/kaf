@@ -889,7 +889,7 @@ pub async fn schema_action(ctx: Ctx, req: u64, action: kaf_core::schema_admin::S
         .await;
 }
 
-pub async fn list_subjects(ctx: Ctx, context: Option<String>) {
+pub async fn list_subjects(ctx: Ctx, req: u64, context: Option<String>) {
     let started = Instant::now();
     let result = list_subjects_inner(&ctx, context.as_deref())
         .await
@@ -901,6 +901,7 @@ pub async fn list_subjects(ctx: Ctx, context: Option<String>) {
         .tx
         .send(Msg::Subjects {
             cluster: ctx.cluster,
+            req,
             context,
             result,
         })
@@ -921,13 +922,6 @@ async fn list_subjects_inner(
     let r = registry_of(ctx)?;
     let fail = |e: RegistryError| registry_failure(&e, &r);
     let mut subjects = r.subjects(context, false).await.map_err(fail)?;
-    // A scoped endpoint can return unqualified names. Retain the selected
-    // context through list enrichment, navigation and reference resolution.
-    if let Some(context) = context {
-        for name in &mut subjects {
-            *name = Subject::parse(name, Some(context)).qualified();
-        }
-    }
     subjects.sort();
     Ok(SubjectsSnapshot {
         url: r.url(),
@@ -993,7 +987,13 @@ pub async fn enrich_subjects(ctx: Ctx, names: Vec<String>, generation: u64) {
     }
 }
 
-pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool, want: Option<i32>) {
+pub async fn subject_detail(
+    ctx: Ctx,
+    req: u64,
+    name: String,
+    show_deleted: bool,
+    want: Option<i32>,
+) {
     let started = Instant::now();
     let result = subject_detail_inner(&ctx, &name, show_deleted, want)
         .await
@@ -1005,13 +1005,14 @@ pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool, want: Op
         .tx
         .send(Msg::SubjectDetail {
             cluster: ctx.cluster,
+            req,
             name,
             result,
         })
         .await;
 }
 
-/// Versions loaded per subject (newest); older ones stay in the registry.
+/// Number of recent versions shown alongside an optional pinned writer.
 const MAX_VERSIONS: usize = 60;
 
 async fn subject_detail_inner(
@@ -1043,17 +1044,21 @@ async fn subject_detail_inner(
         all.sort_unstable();
     }
     let skip = all.len().saturating_sub(MAX_VERSIONS);
-    // A chip may refer to a writer older than the most recent 60. Never
-    // silently navigate to the latest version in its place.
-    let pinned = want.filter(|v| all[..skip].contains(v));
+    // Resolve Previous against the full sorted list, not version - 1 (deleted
+    // versions) or the preceding visible row (a pin may be far older).
+    let visible = |i: usize| i >= skip || want == Some(all[i]);
     let mut versions = Vec::new();
-    for n in pinned.iter().chain(&all[skip..]) {
-        let deleted = !live.contains(n);
+    let mut extra_previous = HashMap::new();
+    for (i, n) in all.iter().enumerate() {
+        if !visible(i) && !visible(i + 1) {
+            continue;
+        }
+        let deleted = live.binary_search(n).is_err();
         let v = r
             .version(&subject, Version::Number(*n), deleted)
             .await
             .map_err(fail)?;
-        versions.push(SchemaVersion {
+        let row = SchemaVersion {
             version: v.version,
             id: v.id,
             format: v.schema_type.as_str().to_string(),
@@ -1078,7 +1083,12 @@ async fn subject_detail_inner(
             .unwrap_or_default()
             .into(),
             deleted,
-        });
+        };
+        if visible(i) {
+            versions.push(row);
+        } else {
+            extra_previous.insert(all[i + 1], row);
+        }
     }
     let own = r.compatibility_level(Some(&subject), false).await.ok();
     Ok(SubjectDetail {
@@ -1089,6 +1099,8 @@ async fn subject_detail_inner(
         compatibility_own: own.is_some(),
         mode: r.mode(Some(&subject), true).await.ok(),
         versions,
+        version_count: all.len(),
+        extra_previous,
         referenced_by: r
             .referenced_by(&subject, Version::Latest)
             .await

@@ -60,7 +60,11 @@ fn version_info(subject: &str, version: i32) -> String {
 }
 
 fn kaf(dir: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_kaf"));
+    sandbox_command(dir, env!("CARGO_BIN_EXE_kaf"))
+}
+
+fn sandbox_command(dir: &Path, program: &str) -> Command {
+    let mut c = Command::new(program);
     c.env("KAF_CONFIG", dir.join("config"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("HOME", dir)
@@ -217,7 +221,12 @@ fn plugin_keeps_registry_context_after_cache_option() {
     let dir = sandbox();
     let registry = serve(|_, path, _| match path {
         "/contexts/.billing/subjects" => (200, r#"["invoices"]"#.into()),
-        "/subjects/invoices/versions/latest" => (200, version_info("invoices", 1)),
+        // A scoped list can return local names. Enrich the selected subject,
+        // never the same name in the default context (even if it exists).
+        "/subjects/:.billing:invoices/versions/latest" => {
+            (200, version_info(":.billing:invoices", 1))
+        }
+        "/subjects/invoices/versions/latest" => (403, r#"{"error_code":403}"#.into()),
         "/subjects" => (200, "[]".into()),
         _ => (
             404,
@@ -240,7 +249,10 @@ fn plugin_keeps_registry_context_after_cache_option() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "invoices");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        ":.billing:invoices"
+    );
 }
 
 /// Subject `s` with versions 1 (live) and 2 (soft-deleted); the list of
@@ -360,6 +372,36 @@ async fn inspection_and_export_status_never_print_private_contract_properties() 
         assert_eq!(v["metadata"]["properties"]["owner"], "shop");
         assert_eq!(v["metadata"]["properties"]["key"], "<redacted>");
         assert_eq!(v["rule_set"]["domainRules"][0]["type"], "ENCRYPT");
+    }
+    // The Metadata and Rules rows are terminal-only. In a pipe, schema get
+    // deliberately returns just the schema text (RFC 0009).
+    #[cfg(target_os = "linux")]
+    {
+        let output = sandbox_command(dir.path(), "script")
+            .env("SHELL", "/bin/sh")
+            .env("BIN", env!("CARGO_BIN_EXE_kaf"))
+            .env("REG", &registry.url)
+            .args([
+                "-qec",
+                r#"exec "$BIN" --schema-registry "$REG" --color never schema get id:7"#,
+                "/dev/null",
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text} {}", stderr(&output));
+        for expected in [
+            "Metadata",
+            "owner",
+            "shop",
+            "<redacted>",
+            "Rules",
+            "ENCRYPT",
+            "not executed by kaf",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("private-") && !stderr(&output).contains("private-"));
     }
     let original: Value =
         serde_json::from_slice(&std::fs::read(backup.join("sales/v1.json")).unwrap()).unwrap();

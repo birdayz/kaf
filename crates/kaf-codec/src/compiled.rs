@@ -126,7 +126,11 @@ impl Compiled {
         schema.id = Some(id);
         schema.guid = Some(guid.to_string());
         reg.protect_input(context, Some(id), Some(guid), false);
-        Self::reconcile(schema, &[&destination])
+        let result = Self::reconcile(schema, &[&destination]);
+        if result.is_err() {
+            reg.protection_conflict(context, id);
+        }
+        result
     }
 
     fn guid(schema: &Schema) -> Result<Option<uuid::Uuid>, CodecError> {
@@ -170,6 +174,7 @@ impl Compiled {
                     if reg.protect_input(context, None, Some(guid), false) {
                         reg.protect(context, Some(id), None, true, format);
                     }
+                    reg.protection_conflict(context, id);
                     return Err(e.into());
                 }
                 Err(_) => None,
@@ -189,6 +194,9 @@ impl Compiled {
             protected || Contract::enabled(schema.rule_set.as_ref()),
             format,
         );
+        if agreed.is_err() || result.is_err() {
+            reg.protection_conflict(context, id);
+        }
         schema.guid = agreed?.map(|g| g.to_string());
         result
     }

@@ -1267,6 +1267,123 @@ async fn json_null_and_canonical_protobuf_wrappers_require_payload_masks() {
 }
 
 #[tokio::test]
+async fn first_record_masks_guid_key_when_value_identifies_protected_writer() {
+    use kaf_core::record::{
+        Record, TimestampType,
+        format::{DecodedRecord, to_jsonl},
+    };
+    let global = json!({"schemaType":"JSON","schema":"{}","guid":G});
+    let mut numeric = global.clone();
+    numeric["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+    let m = serve(vec![
+        route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &global.to_string(),
+        ),
+        route("GET", "/schemas/ids/7", 200, &numeric.to_string()),
+    ])
+    .await;
+    let record = Record {
+        topic: "t".into(),
+        partition: 0,
+        offset: 0,
+        timestamp: 0,
+        timestamp_type: TimestampType::Create,
+        key: Some(Bytes::from_static(br#"{"ssn":"private"}"#)),
+        value: Some(Bytes::from_static(br#"{"city":"private"}"#)),
+        headers: vec![
+            Header::new(
+                wire::KEY_SCHEMA_ID_HEADER,
+                Some(Bytes::from_static(GUID_HEADER)),
+            ),
+            Header::new(HEADER, Some(Bytes::from_static(ID))),
+        ],
+    };
+    let decoded = DecodedRecord::decode(record, &decoder(&m.url, DecodeAs::Auto)).await;
+    let line = to_jsonl(&decoded, false);
+    assert!(!line.contains("private"), "{line}");
+    let row: Value = serde_json::from_str(&line).unwrap();
+    for side in ["key", "value"] {
+        assert_eq!(row[side], "<encrypted>");
+        assert_eq!(row[format!("{side}_schema")]["encrypted"], json!(["$"]));
+    }
+}
+
+#[tokio::test]
+async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() {
+    let backup = tempfile::tempdir().unwrap();
+    let dir = backup.path().join("s");
+    std::fs::create_dir(&dir).unwrap();
+    let file = json!({"subject":"s","version":1,"id":42,"schema_type":"json","schema":PII,
+        "rule_set":{"domainRules":[{"name":"enc","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD","kind":"TRANSFORM"}]}});
+    std::fs::write(dir.join("v1.json"), file.to_string()).unwrap();
+    let writer = json!({"schemaType":"JSON","schema":PII,"guid":G});
+    let version =
+        json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":PII});
+    for existing in [false, true] {
+        let lookup = if existing {
+            route("POST", "/subjects/s", 200, &version.to_string())
+        } else {
+            route(
+                "POST",
+                "/subjects/s",
+                404,
+                r#"{"error_code":40401,"message":"Subject not found"}"#,
+            )
+        };
+        let m = serve(vec![
+            lookup,
+            route("POST", "/subjects/s/versions", 200, &version.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &writer.to_string(),
+            ),
+            route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+        ])
+        .await;
+        let registry = client(&m.url);
+        let rows = kaf_core::schema_transfer::import(&registry, None, backup.path(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0].status,
+            if existing { "exists" } else { "registered" }
+        );
+        assert_eq!(rows[0].id, Some(7));
+        let dec = decoder_with(registry, DecodeAs::Auto);
+        for header in [GUID_HEADER, ID] {
+            let d = dec
+                .0
+                .decode(
+                    "t",
+                    &[(HEADER, Some(header))],
+                    br#"{"ssn":"private-123456789"}"#,
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.value, "<encrypted>");
+            let info = d.schema.unwrap();
+            assert_eq!(info.encrypted, ["$"]);
+            assert_eq!(info.id, (header == ID).then_some(7));
+        }
+        let requests = m.recorded.requests.lock().unwrap();
+        assert!(requests[0].contains("ENCRYPT_PAYLOAD"));
+        assert_eq!(
+            requests
+                .iter()
+                .any(|r| r.starts_with("POST /subjects/s/versions ")),
+            !existing
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_denied_primary_lookup_cannot_downgrade_a_later_verified_alias() {
     let denied = (
         403,

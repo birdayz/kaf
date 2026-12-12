@@ -1261,6 +1261,32 @@ mod tests {
     }
 
     #[test]
+    fn json_resource_scan_counts_unused_boolean_subschemas_before_masking() {
+        // Only the resource scan visits the unused definition. Its other
+        // four visits are the writer, two properties and the definition itself.
+        let writer = |n| {
+            protected_json(json!({
+                "properties":{
+                    "name":{"type":"string"},
+                    "ssn":{"type":"string","confluent:tags":["PII"]}
+                },
+                "$defs":{"unused":{"allOf":vec![true; n]}}
+            }))
+        };
+        let mut value = json!({"name":"Ada","ssn":"private"});
+        let selective = writer(65_536 - 4);
+        assert!(!selective.payload);
+        assert_eq!(selective.mask(&mut value), ["ssn"]);
+        assert_eq!(value, json!({"name":"Ada","ssn":ENCRYPTED}));
+
+        let mut value = json!({"name":"Ada","ssn":"private"});
+        let protected = writer(65_536 - 4 + 1);
+        assert!(protected.payload);
+        assert_eq!(protected.mask(&mut value), ["$"]);
+        assert_eq!(value, ENCRYPTED);
+    }
+
+    #[test]
     fn json_mask_limits_apply_during_schema_expansion() {
         let tag = json!({"confluent:tags":["PII"]});
         let fields = |count| {

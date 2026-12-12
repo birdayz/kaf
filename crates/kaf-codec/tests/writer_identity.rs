@@ -159,6 +159,14 @@ async fn protection_propagates_over_earlier_links_in_either_direction_not_betwee
             .unwrap();
         check(&enc, &id_only, false);
         check(&header, &guid_only, false);
+        // A direct inspection may first report protection for ID 8 with the
+        // same GUID, or for ID 7 without a GUID. Neither needs another encode.
+        client
+            .version(&Subject::new("b"), kaf_codec::Version::Latest, false)
+            .await
+            .unwrap();
+        check(&enc, &id_only, true);
+        check(&header, &guid_only, true);
         let b = enc.resolve("t", &sel("b"), false, None).await.unwrap();
         check(&enc, &b, true);
         check(&enc, &id_only, true);
@@ -713,6 +721,185 @@ async fn denied_id_inherits_a_rejected_global_rule_via_a_subject() {
     assert_eq!((info.id, info.guid, info.subject), (Some(7), None, None));
 }
 
+const ID_HEADER: &[u8] = &[0, 0, 0, 0, 7];
+const GUID_HEADER: &[u8] = &[1; 17];
+const PAYLOAD: &[u8] = br#"{"city":"Berlin","ssn":"example"}"#;
+
+async fn decode_frame(dec: &Decoder, header: &[u8]) -> kaf_codec::Decoded {
+    dec.decode("t", &[("__value_schema_id", Some(header))], PAYLOAD, false)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cached_selective_mask_upgrades_after_a_conflicting_selector() {
+    let schema = r#"{"type":"object","properties":{"city":{"type":"string","confluent:tags":["PII"]},"ssn":{"type":"string"}}}"#;
+    for conflict in ["rules", "metadata", "none"] {
+        for with_guid in [false, true] {
+            let mut writer =
+                json!({"schemaType":"JSON","schema":schema,"ruleSet":rules(),"metadata":{}});
+            let mut headers = vec![ID_HEADER];
+            if with_guid {
+                writer["guid"] = json!(G);
+                headers.push(GUID_HEADER);
+            }
+            let mut subject = writer.clone();
+            subject["subject"] = json!("s");
+            subject["id"] = json!(7);
+            subject["version"] = json!(1);
+            if conflict == "rules" {
+                subject["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+            } else if conflict == "metadata" {
+                subject["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
+            }
+            let m = serve(vec![
+                route(
+                    "GET",
+                    "/subjects/s/versions/latest",
+                    200,
+                    &subject.to_string(),
+                ),
+                route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{G}"),
+                    200,
+                    &writer.to_string(),
+                ),
+            ])
+            .await;
+            let client = reg(&m.url);
+            let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+            let selective = json!({"city":"<encrypted>","ssn":"example"});
+            for header in &headers {
+                assert_eq!(decode_frame(&dec, header).await.value, selective);
+            }
+            let result = encoder(&client, IdPlacement::Prefix)
+                .resolve("t", &sel("s"), false, None)
+                .await;
+            if conflict == "none" {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("conflicting"));
+            }
+            for header in headers {
+                let decoded = dec
+                    .decode_prepared("t", &[("__value_schema_id", Some(header))], PAYLOAD, false)
+                    .unwrap()
+                    .unwrap();
+                if conflict == "none" {
+                    assert_eq!(decoded.value, selective);
+                } else {
+                    assert_eq!(decoded.value, "<encrypted>", "{conflict}");
+                    assert_eq!(decoded.schema.unwrap().encrypted, ["$"]);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_registry_calls_protect_guid_first_and_warm_frames_without_an_encoder() {
+    let headers = [GUID_HEADER, ID_HEADER];
+    let public = json!({"city":"Berlin","ssn":"example"});
+    let global = json!({"schemaType":"JSON","schema":PII,"guid":G});
+    let other = json!({"schemaType":"JSON","schema":PII});
+    let rule = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+    for call in [
+        "register-input",
+        "register-response",
+        "version",
+        "lookup-input",
+        "lookup-response",
+        "id",
+    ] {
+        let mut file = NewSchema::new(SchemaType::Json, PII);
+        let mut version =
+            json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":PII});
+        let mut local = global.clone();
+        if call.ends_with("input") {
+            file.rule_set = Some(rule.clone());
+        } else if call == "id" {
+            local["ruleSet"] = rule.clone();
+        } else {
+            version["ruleSet"] = rule.clone();
+        }
+        for (context, warmed) in [(".", 0), (".", 1), (".", 2), (".other", 2)] {
+            if call == "id" && context == "." && warmed == 2 {
+                continue; // warming ID 7 here would already learn the rule
+            }
+            let m = serve(vec![
+                route("POST", "/subjects/s/versions", 200, &version.to_string()),
+                route("POST", "/subjects/s", 200, &version.to_string()),
+                route(
+                    "GET",
+                    "/subjects/s/versions/latest",
+                    200,
+                    &version.to_string(),
+                ),
+                route("GET", "/schemas/ids/7", 200, &local.to_string()),
+                route(
+                    "GET",
+                    "/contexts/.other/schemas/ids/7",
+                    200,
+                    &other.to_string(),
+                ),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{G}"),
+                    200,
+                    &global.to_string(),
+                ),
+            ])
+            .await;
+            let mut config = RegistryConfig::new(&m.url);
+            config.context = context.into();
+            let client = Arc::new(RegistryClient::new(config).unwrap());
+            let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+            for header in &headers[..warmed] {
+                assert_eq!(decode_frame(&dec, header).await.value, public);
+            }
+            let subject = Subject::new("s");
+            match call {
+                "id" => {
+                    client.schema_by_id(".", 7).await.unwrap();
+                }
+                "version" => {
+                    client
+                        .version(&subject, kaf_codec::Version::Latest, false)
+                        .await
+                        .unwrap();
+                }
+                "register-input" | "register-response" => {
+                    client.register(&subject, &file, false).await.unwrap();
+                }
+                _ => {
+                    client.lookup(&subject, &file, false).await.unwrap();
+                }
+            }
+            for header in headers {
+                let decoded = decode_frame(&dec, header).await;
+                let info = decoded.schema.unwrap();
+                if header == ID_HEADER && context == ".other" {
+                    assert_eq!(decoded.value, public);
+                    assert!(info.encrypted.is_empty());
+                } else {
+                    assert_eq!(
+                        decoded.value, "<encrypted>",
+                        "{call} {context} warmed={warmed}"
+                    );
+                    assert_eq!(info.encrypted, ["$"]);
+                    if header == GUID_HEADER {
+                        assert_eq!(info.id, None);
+                        assert_eq!(info.guid.as_deref(), Some(G));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Confluent Schema Registry with GUIDs; run in CI"]
 async fn confluent_registration_protects_already_decoded_id_and_guid() {
@@ -748,12 +935,9 @@ async fn confluent_registration_protects_already_decoded_id_and_guid() {
             // retain the input rule even when the cached GETs lack it.
             file.rule_set = Some(json!({"domainRules":[{"name":"enc","type":"ENCRYPT",
                 "kind":"TRANSFORM","mode":"WRITEREAD","tags":["PII"]}]}));
-            let registered = encoder(&client, IdPlacement::Prefix)
-                .from_file(&topic, &file, Some(subject.clone()), true, false, None)
-                .await
-                .unwrap();
-            assert_eq!(registered.info.id, Some(writer.id));
-            assert_eq!(registered.info.guid, writer.guid);
+            let registered = client.register(&subject, &file, false).await.unwrap();
+            assert_eq!(registered.id, writer.id);
+            assert_eq!(registered.guid, writer.guid);
         }
         for header in &headers {
             let decoded = dec

@@ -1117,6 +1117,29 @@ mod tests {
     }
 
     #[test]
+    fn unedited_copies_preserve_duplicate_fields_and_precision_sensitive_numbers() {
+        let mut row = crate::demo::Demo::records_at("orders", crate::demo::T0, 1).remove(0);
+        for text in [
+            r#"{"n":1,"n":2}"#,
+            r#"{"n":1.2345678901234567890123456789}"#,
+            r#"{"n":1}"#,
+        ] {
+            row.value.as_mut().unwrap().json = serde_json::from_str(text).unwrap();
+            let form = Form::produce_copy("orders", &row).unwrap();
+            let Submit::Mutate(Mutation::Produce(p)) = form.validate().unwrap() else {
+                panic!()
+            };
+            let expected = if text == r#"{"n":1}"# {
+                "{\n  \"n\": 1\n}"
+            } else {
+                text
+            };
+            assert_eq!(form.text_of(4), expected);
+            assert_eq!(p.value.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn schema_panel_keeps_an_independent_tab_cycle_and_validates_both_documents() {
         let mut f = Form::produce("t", Some("plain"), Some("null"), &[], None);
         let toggle = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);

@@ -21,6 +21,7 @@ use kaf_core::codec::subject::{
 use kaf_core::codec::wire::SchemaId;
 use kaf_core::codec::{CodecError, Compiled};
 use kaf_core::schema_admin::{COMPAT_LEVELS, MODES};
+use kaf_core::schema_file;
 use kaf_core::schema_registry::{display_metadata, display_rules};
 use serde::Serialize;
 use serde_json::Value;
@@ -674,57 +675,32 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
 // ---- register / check ----
 
 /// Reads a schema file, infers its type and resolves --ref arguments.
-async fn load_schema(sr: &Sr<'_>, a: &SchemaFileArgs) -> anyhow::Result<NewSchema> {
+async fn load_schema(
+    sr: &Sr<'_>,
+    owner: &Subject,
+    a: &SchemaFileArgs,
+) -> anyhow::Result<NewSchema> {
     let text = std::fs::read_to_string(&a.file)
         .with_context(|| format!("cannot read {}", a.file.display()))?;
     let schema_type = match a.schema_type {
         Some(t) => t,
         None => infer_type(&a.file, &text)?,
     };
-    let mut references = Vec::new();
-    for r in &a.refs {
-        let (name, target) = r
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid --ref {r:?}: expected NAME=SUBJECT[@VERSION]"))?;
-        let sv = sr.subject_version(target)?;
-        let version = match sv.version {
-            Version::Number(n) => n,
-            Version::Latest => {
-                sr.reg
-                    .version(&sv.subject, Version::Latest, false)
-                    .await
-                    .map_err(|e| not_found_hint(e, &sv.subject))?
-                    .version
-            }
-        };
-        references.push(Reference {
-            name: name.to_string(),
-            subject: sv.subject.qualified(),
-            version,
-        });
-    }
-    let schema = NewSchema {
-        schema_type,
-        schema: text,
-        references,
-        ..Default::default()
-    };
-    // Compile locally first: precise errors with positions instead of a bare 422.
-    let what = a.file.display().to_string();
-    match Compiled::from_registry(
+    schema_file::prepare(
         &sr.reg,
+        owner,
         schema_type,
-        &schema.schema,
-        &schema.references,
-        &sr.id_context(),
-        &what,
+        text,
+        a.refs.iter().map(String::as_str),
+        &a.file.display().to_string(),
     )
     .await
-    {
-        Ok(_) => Ok(schema),
-        Err(CodecError::Registry(e)) => Err(e.into()),
-        Err(e) => Err(anyhow!("{e}")),
-    }
+    .map_err(|e| match e {
+        schema_file::Error::Invalid(reason) => anyhow!("invalid --ref: {reason}"),
+        schema_file::Error::Latest { subject, source } => not_found_hint(source, &subject),
+        schema_file::Error::Compile(CodecError::Registry(e)) => e.into(),
+        schema_file::Error::Compile(e) => anyhow!("{e}"),
+    })
 }
 
 pub(crate) fn infer_type(path: &Path, text: &str) -> anyhow::Result<SchemaType> {
@@ -789,7 +765,7 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
     if !dry_run {
         ensure_writable(sr.ctx)?;
     }
-    let schema = load_schema(sr, a).await?;
+    let schema = load_schema(sr, &subject, a).await?;
     let existing = match sr.reg.lookup(&subject, &schema, a.normalize).await {
         Ok(v) => Some(v),
         Err(e) if e.is_not_found() => None,
@@ -903,7 +879,7 @@ struct CheckResult {
 
 async fn check(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs) -> anyhow::Result<()> {
     let sv = sr.subject_version(s)?;
-    let schema = load_schema(sr, a).await?;
+    let schema = load_schema(sr, &sv.subject, a).await?;
     let result = compatibility(sr, &sv.subject, sv.version, &schema, a.normalize).await?;
     let res = CheckResult {
         subject: sv.subject.qualified(),

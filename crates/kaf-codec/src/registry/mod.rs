@@ -309,6 +309,10 @@ struct CachedVersion {
     response_bytes: usize,
 }
 
+// Each subject has its own cache generation. A delete detaches the entire
+// generation so a delayed GET can never repopulate the new one.
+type SubjectVersions = Arc<Mutex<HashMap<i32, CachedVersion>>>;
+
 /// Schema Registry client. Cheap to share via `Arc`.
 pub struct RegistryClient {
     http: reqwest::Client,
@@ -325,18 +329,97 @@ pub struct RegistryClient {
     // Encoder selectors (including cached replay schemas) share a client.
     // Never forget protection found on a later key/value lookup.
     protected_inputs: Mutex<ProtectedInputs>,
-    versions: Mutex<HashMap<(String, i32), CachedVersion>>,
+    versions: Mutex<HashMap<String, SubjectVersions>>,
+}
+
+type LocalId = (String, i32);
+
+/// Shared by selectors and decoders. A rule or metadata omitted in one reply
+/// can be supplied by another; two different explicit values are not safe to
+/// reconcile into a field mask. Never expose this as schema metadata.
+#[derive(Clone, Default)]
+struct Protection {
+    enabled: bool,
+    conflict: bool,
+    format: Option<SchemaType>,
+    rules: Option<Arc<Value>>,
+    metadata: Option<Arc<Value>>,
+}
+
+impl Protection {
+    fn observed(format: SchemaType, rules: Option<&Value>, metadata: Option<&Value>) -> Self {
+        let enabled = Contract::enabled(rules);
+        Self {
+            enabled,
+            format: Some(format),
+            rules: rules.filter(|_| enabled).cloned().map(Arc::new),
+            metadata: metadata.cloned().map(Arc::new),
+            ..Default::default()
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.enabled |= other.enabled;
+        self.conflict |= other.conflict;
+        self.format = self.format.or(other.format);
+        for (old, new) in [
+            (&mut self.rules, &other.rules),
+            (&mut self.metadata, &other.metadata),
+        ] {
+            if let Some(new) = new {
+                self.conflict |= old.as_ref().is_some_and(|prior| prior != new);
+                old.get_or_insert_with(|| new.clone());
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct ProtectedInputs {
-    // A rejected reply can still supply evidence of encryption. Retain the
-    // format for masked output without caching the untrusted writer itself.
-    ids: HashMap<(String, i32), Option<SchemaType>>,
-    guids: HashMap<Uuid, Option<SchemaType>>,
-    aliases: HashMap<(String, i32), Uuid>,
+    ids: HashMap<LocalId, Protection>,
+    guids: HashMap<Uuid, Protection>,
+    // Only the writer verifier can establish an alias. A version, registration
+    // or ID read can also justify masking a GUID without certifying a link.
+    aliases: HashMap<LocalId, Uuid>,
+    claims: HashMap<Uuid, HashSet<LocalId>>,
     // Evidence that resolving this client's local ID reached default context.
     fallback: HashSet<i32>,
+}
+
+impl ProtectedInputs {
+    fn record(
+        &mut self,
+        id: Option<LocalId>,
+        guid: Option<Uuid>,
+        mut evidence: Protection,
+    ) -> bool {
+        if let (Some(key), Some(g)) = (&id, guid) {
+            self.aliases.entry(key.clone()).or_insert(g);
+        }
+        let linked = id.as_ref().and_then(|k| self.aliases.get(k)).copied();
+        if matches!((linked, guid), (Some(a), Some(b)) if a != b) {
+            // Two accepted GUIDs for one local ID: mask all three identities.
+            evidence.enabled = true;
+            evidence.conflict = true;
+        }
+        if let Some(old) = id.as_ref().and_then(|k| self.ids.get(k)) {
+            evidence.merge(old);
+        }
+        for g in guid.into_iter().chain(linked) {
+            if let Some(old) = self.guids.get(&g) {
+                evidence.merge(old);
+            }
+        }
+        if evidence.enabled || evidence.metadata.is_some() || evidence.conflict {
+            if let Some(key) = id {
+                self.ids.insert(key, evidence.clone());
+            }
+            for g in guid.into_iter().chain(linked) {
+                self.guids.insert(g, evidence.clone());
+            }
+        }
+        evidence.enabled
+    }
 }
 
 impl fmt::Debug for RegistryClient {
@@ -496,71 +579,102 @@ impl RegistryClient {
         format: Option<SchemaType>,
     ) -> bool {
         let mut known = lock(&self.protected_inputs);
-        let id = id.map(|n| (context.to_owned(), n));
-        if let (Some(key), Some(g)) = (&id, guid) {
-            known.aliases.entry(key.clone()).or_insert(g);
-        }
-        let linked = id.as_ref().and_then(|k| known.aliases.get(k)).copied();
-        // Two accepted GUIDs for one local ID indicate inconsistent registry
-        // replies. Suppress details for both and for any future alias of the ID.
-        let existing = [
-            id.as_ref().and_then(|k| known.ids.get(k)),
-            guid.and_then(|g| known.guids.get(&g)),
-            linked.and_then(|g| known.guids.get(&g)),
-        ];
-        if enabled
-            || matches!((linked, guid), (Some(a), Some(b)) if a != b)
-            || existing.iter().any(Option::is_some)
-        {
-            let format = format.or_else(|| existing.into_iter().flatten().find_map(|f| *f));
-            if let Some(key) = id {
-                known.ids.insert(key, format);
-            }
-            for g in guid.into_iter().chain(linked) {
-                known.guids.insert(g, format);
-            }
-            return true;
-        }
-        false
+        let local = id.map(|n| (context.to_owned(), n));
+        let linked = guid.or_else(|| known.aliases.get(local.as_ref()?).copied());
+        let protected = known.record(
+            local,
+            guid,
+            Protection {
+                enabled,
+                format,
+                ..Default::default()
+            },
+        );
+        protected || linked.is_some_and(|g| self.guid_protection(&known, g).enabled)
     }
 
-    /// A failed decoder lookup may not have a resolved context. Never borrow
-    /// protection from another context solely because an ID number matches.
+    pub(crate) fn protection_conflict(&self, context: &str, id: i32) {
+        lock(&self.protected_inputs).record(
+            Some((context.to_owned(), id)),
+            None,
+            Protection {
+                conflict: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn observe_local(&self, context: &str, id: i32, guid: Option<&str>, evidence: Protection) {
+        let mut known = lock(&self.protected_inputs);
+        let key = (context.to_owned(), id);
+        let active = known.record(Some(key.clone()), None, evidence);
+        if active
+            && !known.aliases.contains_key(&key)
+            && let Some(g) = guid.and_then(|s| Uuid::parse_str(s).ok())
+        {
+            known.claims.entry(g).or_default().insert(key);
+        }
+    }
+
+    fn guid_protection(&self, known: &ProtectedInputs, g: Uuid) -> Protection {
+        let mut evidence = known.guids.get(&g).cloned().unwrap_or_default();
+        if let Some(claims) = known.claims.get(&g) {
+            // A GUID-only GET cannot confirm an ID. Honor protection from an
+            // accepted local reply unless a local ID lookup contradicts it.
+            let local = lock(&self.by_id);
+            for key in claims {
+                if known.aliases.contains_key(key) {
+                    continue; // confirmed links are already merged by record()
+                }
+                if let Some(alias) = local.get(key).and_then(|s| s.guid.as_deref())
+                    && Uuid::parse_str(alias).ok() != Some(g)
+                {
+                    continue;
+                }
+                if let Some(claim) = known.ids.get(key) {
+                    evidence.merge(claim);
+                }
+            }
+        }
+        evidence
+    }
+
+    /// Check a failed or cached decode against all protection learned since it
+    /// was prepared. A selective contract can only use metadata it actually saw.
     pub(crate) fn protected_format(
         &self,
         context: Option<&str>,
         id: SchemaId,
+        selective_has_metadata: Option<bool>,
     ) -> Option<(String, SchemaType)> {
         let known = lock(&self.protected_inputs);
         let ctx = context.unwrap_or(&self.context);
-        match id {
+        let (ctx, evidence) = match id {
             SchemaId::Id(n) => {
-                let cache = lock(&self.by_id);
-                let find = |key| {
-                    let linked = known.aliases.get(&key).and_then(|g| known.guids.get(g));
-                    let format = known.ids.get(&key).or(linked)?;
-                    let ty = format.or_else(|| cache.get(&key).map(|s| s.schema_type))?;
-                    Some((key.0, ty))
+                let mut key = (ctx.to_owned(), n);
+                if context.is_none()
+                    && known.fallback.contains(&n)
+                    && !lock(&self.by_id).contains_key(&key)
+                    && !known.ids.get(&key).is_some_and(|e| e.enabled)
+                {
+                    key.0 = DEFAULT_CONTEXT.into();
+                }
+                let evidence = match known.aliases.get(&key) {
+                    Some(g) => self.guid_protection(&known, *g),
+                    None => known.ids.get(&key)?.clone(),
                 };
-                let key = (ctx.to_owned(), n);
-                let fallback =
-                    context.is_none() && known.fallback.contains(&n) && !cache.contains_key(&key);
-                find(key).or_else(|| {
-                    if fallback {
-                        find((DEFAULT_CONTEXT.into(), n))
-                    } else {
-                        None
-                    }
-                })
+                (key.0, evidence)
             }
-            SchemaId::Guid(g) => {
-                let ty = known
-                    .guids
-                    .get(&g)?
-                    .or_else(|| lock(&self.by_guid).get(&g).map(|s| s.schema_type))?;
-                Some((ctx.to_owned(), ty))
-            }
+            SchemaId::Guid(g) => (ctx.to_owned(), self.guid_protection(&known, g)),
+        };
+        if !evidence.enabled
+            || selective_has_metadata.is_some_and(|has_metadata| {
+                !evidence.conflict && (has_metadata || evidence.metadata.is_none())
+            })
+        {
+            return None;
         }
+        Some((ctx, evidence.format?))
     }
 
     fn check_version(
@@ -579,32 +693,39 @@ impl RegistryClient {
                 "unexpected subject, version or schema ID; check the registry context",
             ));
         }
-        if Contract::enabled(info.rule_set.as_ref()) {
-            self.protect(
-                &subject.context,
-                Some(info.id),
-                None,
-                true,
-                Some(info.schema_type),
-            );
-        }
+        self.observe_local(
+            &subject.context,
+            info.id,
+            info.guid.as_deref(),
+            Protection::observed(
+                info.schema_type,
+                info.rule_set.as_ref(),
+                info.metadata.as_ref(),
+            ),
+        );
         Ok(())
     }
 
     // ---- subjects and versions ----
 
-    /// Lists subjects. Without a context, the registry decides (Confluent lists
-    /// all contexts, qualified); with one, only that context.
+    /// Lists distinct, canonically qualified subjects. None lists all contexts
+    /// returned by the registry; Some(".") lists only the default context.
     pub async fn subjects(
         &self,
         context: Option<&str>,
         deleted: bool,
     ) -> Result<Vec<String>, RegistryError> {
-        let q = flag("deleted", deleted);
-        match context.map(normalize_context) {
-            Some(ctx) => self.get(&["contexts", &ctx, "subjects"], &q).await,
-            None => self.get(&["subjects"], &q).await,
-        }
+        let scope = context.map(normalize_context);
+        // A literal dot segment is removed by URL parsers. Both None and
+        // Some(".") use /subjects, which can include every context.
+        let path = context_path(scope.as_deref().unwrap_or(DEFAULT_CONTEXT), &["subjects"]);
+        let names: Vec<String> = self.get(&path, &flag("deleted", deleted)).await?;
+        let mut seen = HashSet::new();
+        Ok(names
+            .into_iter()
+            .filter_map(|name| scoped_subject(&name, scope.as_deref()))
+            .filter(|name| seen.insert(name.clone()))
+            .collect())
     }
 
     /// Version numbers of a subject.
@@ -637,9 +758,13 @@ impl RegistryClient {
         deleted: bool,
         budget: Option<&mut ReferenceBudget>,
     ) -> Result<Arc<SubjectVersionInfo>, RegistryError> {
-        let key = |v: i32| (subject.qualified(), v);
+        let name = subject.qualified();
+        let versions = lock(&self.versions)
+            .entry(name.clone())
+            .or_default()
+            .clone();
         if let Version::Number(n) = version
-            && let Some(hit) = lock(&self.versions).get(&key(n))
+            && let Some(hit) = lock(&versions).get(&n)
         {
             if let Some(budget) = budget {
                 budget.charge(0, hit.response_bytes)?;
@@ -649,12 +774,7 @@ impl RegistryClient {
         let (info, response_bytes) = self
             .send_bounded::<SubjectVersionInfo>(
                 Method::GET,
-                &[
-                    "subjects",
-                    &subject.qualified(),
-                    "versions",
-                    &version.as_path(),
-                ],
+                &["subjects", &name, "versions", &version.as_path()],
                 &flag("deleted", deleted),
                 None,
                 budget,
@@ -663,8 +783,8 @@ impl RegistryClient {
         self.check_version(subject, version, &info)?;
         let info = Arc::new(info);
         if !info.deleted {
-            lock(&self.versions).insert(
-                key(info.version),
+            lock(&versions).insert(
+                info.version,
                 CachedVersion {
                     info: info.clone(),
                     response_bytes,
@@ -711,10 +831,18 @@ impl RegistryClient {
         let schema: Schema = self.get(&path, &[]).await?;
         // Record protection on the requested identity, before checking any
         // claimed alias. Even a contradictory reply can protect a cached row.
-        if Contract::enabled(schema.rule_set.as_ref()) {
-            self.protect(&ctx, Some(id), None, true, Some(schema.schema_type));
-        }
-        if schema.id.is_some_and(|returned| returned != id) {
+        let wrong_id = schema.id.is_some_and(|returned| returned != id);
+        self.observe_local(
+            &ctx,
+            id,
+            schema.guid.as_deref().filter(|_| !wrong_id),
+            Protection::observed(
+                schema.schema_type,
+                schema.rule_set.as_ref(),
+                schema.metadata.as_ref(),
+            ),
+        );
+        if wrong_id {
             return Err(self.invalid(
                 &["schemas".into(), "ids".into(), id_s],
                 "mismatched schema ID; check the registry context",
@@ -771,15 +899,15 @@ impl RegistryClient {
             }
             Err(e) => return Err(e),
         };
-        if Contract::enabled(schema.rule_set.as_ref()) {
-            self.protect(
-                &self.context,
-                None,
-                Some(guid),
-                true,
-                Some(schema.schema_type),
-            );
-        }
+        lock(&self.protected_inputs).record(
+            None,
+            Some(guid),
+            Protection::observed(
+                schema.schema_type,
+                schema.rule_set.as_ref(),
+                schema.metadata.as_ref(),
+            ),
+        );
         // A numeric ID from the global endpoint is not context-verified.
         if schema.id.is_some_and(|id| id <= 0) {
             return Err(self.invalid(
@@ -787,10 +915,16 @@ impl RegistryClient {
                 "expected a positive schema ID; check the registry",
             ));
         }
-        let mut schema = schema;
-        if schema.guid.is_none() {
-            schema.guid = Some(g);
+        if let Some(returned) = &schema.guid
+            && Uuid::parse_str(returned).ok() != Some(guid)
+        {
+            return Err(self.invalid(
+                &["schemas".into(), "guids".into(), g],
+                "invalid or mismatched schema GUIDs; check the registry URL",
+            ));
         }
+        let mut schema = schema;
+        schema.guid = Some(g);
         let schema = Arc::new(schema);
         lock(&self.by_guid).insert(guid, schema.clone());
         Ok(schema)
@@ -804,11 +938,17 @@ impl RegistryClient {
     ) -> Result<Vec<SubjectVersionRef>, RegistryError> {
         let ctx = normalize_context(context);
         let id_s = id.to_string();
-        self.get(
-            &context_path(&ctx, &["schemas", "ids", &id_s, "versions"]),
-            &[],
-        )
-        .await
+        let path = context_path(&ctx, &["schemas", "ids", &id_s, "versions"]);
+        let mut refs: Vec<SubjectVersionRef> = self.get(&path, &[]).await?;
+        let mut seen = HashSet::new();
+        refs.retain_mut(|r| {
+            let Some(name) = scoped_subject(&r.subject, Some(&ctx)) else {
+                return false;
+            };
+            r.subject = name;
+            seen.insert((r.subject.clone(), r.version))
+        });
+        Ok(refs)
     }
 
     // ---- registration and compatibility ----
@@ -841,17 +981,22 @@ impl RegistryClient {
             ));
         }
         registered.version = registered.version.filter(|v| *v > 0);
-        if Contract::enabled(registered.rule_set.as_ref())
-            || Contract::enabled(schema.rule_set.as_ref())
-        {
-            self.protect(
-                &subject.context,
-                Some(registered.id),
-                None,
-                true,
-                Some(registered.schema_type.unwrap_or(schema.schema_type)),
-            );
-        }
+        let mut evidence = Protection::observed(
+            registered.schema_type.unwrap_or(schema.schema_type),
+            registered.rule_set.as_ref(),
+            registered.metadata.as_ref(),
+        );
+        evidence.merge(&Protection::observed(
+            schema.schema_type,
+            schema.rule_set.as_ref(),
+            schema.metadata.as_ref(),
+        ));
+        self.observe_local(
+            &subject.context,
+            registered.id,
+            registered.guid.as_deref(),
+            evidence,
+        );
         Ok(registered)
     }
 
@@ -891,6 +1036,17 @@ impl RegistryClient {
             )
             .await?;
         self.check_version(subject, Version::Latest, &found)?;
+        // An existing match can drop the submitted rule just like registration.
+        self.observe_local(
+            &subject.context,
+            found.id,
+            found.guid.as_deref(),
+            Protection::observed(
+                schema.schema_type,
+                schema.rule_set.as_ref(),
+                schema.metadata.as_ref(),
+            ),
+        );
         Ok(found)
     }
 
@@ -1029,7 +1185,7 @@ impl RegistryClient {
                 None,
             )
             .await;
-        lock(&self.versions).retain(|(s, _), _| *s != subject.qualified());
+        lock(&self.versions).remove(&subject.qualified());
         r
     }
 
@@ -1053,7 +1209,7 @@ impl RegistryClient {
                 None,
             )
             .await;
-        lock(&self.versions).retain(|(s, _), _| *s != subject.qualified());
+        lock(&self.versions).remove(&subject.qualified());
         r
     }
 
@@ -1319,7 +1475,12 @@ impl RegistryClient {
                             .map(|value| (value, bytes.len()))
                             .map_err(|e| RegistryError::InvalidResponse {
                                 url: shown,
-                                message: format!("{e}: {}", snippet(&bytes)),
+                                // A serde data error can quote the offending value, including
+                                // a sensitive property. Report its location, not the value.
+                                message: format!(
+                                    "expected a valid registry response at line {}, column {}; check the registry URL and server logs",
+                                    e.line(), e.column()
+                                ),
                             });
                     }
                     return Err(api_error(status, &bytes, shown));
@@ -1415,23 +1576,34 @@ fn api_error(status: StatusCode, body: &[u8], url: String) -> RegistryError {
         .as_ref()
         .and_then(|v| v.get("error_code"))
         .and_then(Value::as_i64);
-    let message = parsed
-        .as_ref()
-        .and_then(|v| v.get("message"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let s = snippet(body);
-            if s.is_empty() {
-                status.canonical_reason().unwrap_or("error").to_string()
-            } else {
-                s
-            }
-        });
+    // Confluent includes schema text in some errors. Proxies and custom
+    // providers may echo the entire contract or credentials. Keep that text
+    // out of the error itself, including Debug, source chains and warnings.
+    let message = match code {
+        Some(40401) => "subject not found",
+        Some(40402) => "version not found",
+        Some(40403) => "schema not found",
+        Some(40404) => "subject already soft-deleted",
+        Some(40405) => "soft-delete the subject before deleting it permanently",
+        Some(40406) => "version already soft-deleted",
+        Some(40407) => "soft-delete the version before deleting it permanently",
+        Some(40408) => "subject has no compatibility setting",
+        Some(40409) => "subject has no mode setting",
+        Some(40901) => "incompatible schema; run kaf schema check before registering",
+        Some(42201) => "invalid schema; check the schema type and references",
+        Some(42202) => "invalid version",
+        Some(42203) => "invalid compatibility level",
+        Some(42204) => "invalid registry mode",
+        Some(42205) => "operation not permitted in the current registry mode",
+        Some(42206) => "other schemas still reference this schema",
+        _ => status
+            .canonical_reason()
+            .unwrap_or("request failed; check the registry logs"),
+    };
     RegistryError::Api {
         status: status.as_u16(),
         code,
-        message,
+        message: message.into(),
         url,
     }
 }
@@ -1461,6 +1633,21 @@ fn flag(name: &'static str, on: bool) -> Vec<(&'static str, String)> {
     } else {
         Vec::new()
     }
+}
+
+// Scoped endpoints can return local names, qualified names, or both. Never
+// follow a foreign subject into another context for enrichment or export.
+fn scoped_subject(name: &str, scope: Option<&str>) -> Option<String> {
+    let subject = Subject::parse(name, scope);
+    if scope.is_some_and(|ctx| subject.context != ctx) {
+        return None;
+    }
+    // Stripping an explicit default qualifier must not expose a second
+    // qualifier which a caller would then resolve in another context.
+    if subject.is_default_context() && Subject::split_qualified(&subject.name).is_some() {
+        return None;
+    }
+    Some(subject.qualified())
 }
 
 /// `/contexts/{ctx}/...` for non-default contexts.
@@ -1502,16 +1689,6 @@ fn redact(url: &Url) -> String {
     u.set_query(None);
     u.set_fragment(None);
     u.to_string().trim_end_matches('/').to_string()
-}
-
-fn snippet(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    let s = s.trim();
-    if s.chars().count() > 200 {
-        format!("{}…", s.chars().take(200).collect::<String>())
-    } else {
-        s.to_string()
-    }
 }
 
 /// A transport error's text without the request URL (reqwest embeds it, user
@@ -1737,7 +1914,7 @@ mod tests {
         assert!(e.is_not_found());
         assert_eq!(
             e.to_string(),
-            "schema registry: Subject 'x' not found. (HTTP 404, error 40401)"
+            "schema registry: subject not found (HTTP 404, error 40401)"
         );
         let auth = api_error(StatusCode::UNAUTHORIZED, b"", "u".into());
         assert!(auth.is_auth());

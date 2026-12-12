@@ -640,3 +640,82 @@ impl Focusable for TextInput {
         self.focus_handle.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext};
+
+    struct NarrowField(Entity<TextInput>);
+
+    impl Render for NarrowField {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().m_4().w(px(96.)).child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn scrolled_field_clicks_and_ime_ranges_agree(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            bind_keys(cx);
+        });
+        let prefix = "café📦".repeat(16);
+        let text = format!("{prefix}📦終ab");
+        let start = prefix.encode_utf16().count();
+        let end = text.encode_utf16().count();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                let mut input = TextInput::new("", cx);
+                input.set_text(&text, cx);
+                input
+            });
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+            NarrowField(input)
+        });
+        let input = view.update_in(cx, |view, _, _| view.0.clone());
+        cx.simulate_keystrokes("home");
+        cx.simulate_keystrokes("end");
+        let (before, after) = input.update_in(cx, |input, w, cx| {
+            let bounds = input.last_bounds.unwrap();
+            assert!(input.scroll_x > bounds.size.width);
+            assert_eq!(
+                input.selected_text_range(false, w, cx).unwrap().range,
+                end..end
+            );
+            let caret = input.bounds_for_range(end..end, bounds, w, cx).unwrap();
+            assert!(bounds.contains(&caret.origin));
+            assert!(bounds.right() - caret.left() <= px(3.));
+            // The final package occupies four UTF-8 bytes but only two UTF-16 units.
+            let glyph = input
+                .bounds_for_range(start..start + 2, bounds, w, cx)
+                .unwrap();
+            let before = point(glyph.left(), bounds.center().y);
+            let after = point(glyph.right(), bounds.center().y);
+            assert!(bounds.contains(&before) && bounds.contains(&after));
+            assert_eq!(input.character_index_for_point(before, w, cx), Some(start));
+            assert_eq!(
+                input.character_index_for_point(after, w, cx),
+                Some(start + 2)
+            );
+            (before, after)
+        });
+        cx.simulate_click(before, Modifiers::none());
+        cx.simulate_click(after, Modifiers::shift());
+        input.update_in(cx, |input, w, cx| {
+            assert_eq!(&input.text()[input.selected_range.clone()], "📦");
+            assert_eq!(
+                input.selected_text_range(false, w, cx).unwrap().range,
+                start..start + 2
+            );
+        });
+        cx.simulate_keystrokes("home");
+        input.update_in(cx, |input, w, cx| {
+            let bounds = input.last_bounds.unwrap();
+            let caret = input.bounds_for_range(0..0, bounds, w, cx).unwrap();
+            assert_eq!(caret.left(), bounds.left());
+            assert_eq!(input.cursor_offset(), 0);
+            assert_eq!(input.scroll_x, px(0.));
+        });
+    }
+}

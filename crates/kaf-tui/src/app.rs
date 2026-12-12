@@ -3423,6 +3423,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unresolved_headerless_key_and_value_prefixes_stay_out_of_the_ui() {
+        // Both IDs and payloads are valid UTF-8. A failed registry lookup
+        // must not fall through to plain text, even without an ID header.
+        for prefix in [b"\0\0\0\0\x07".as_slice(), b"\x010123456789abcdef"] {
+            for is_key in [true, false] {
+                let mut a = writable_app();
+                a.run(Action::Messages("orders".into()));
+                let mut row = Demo::records_at("orders", T0, 1).remove(0);
+                row.record.headers.clear();
+                let secret = "private-field";
+                let framed = [prefix, secret.as_bytes()].concat();
+                if is_key {
+                    row.key = None;
+                    row.record.key = Some(framed.into());
+                } else {
+                    row.value = None;
+                    row.record.value = Some(framed.into());
+                }
+                a.on_records("orders", Ok(vec![row]));
+                let shown = a.selected_row().unwrap();
+                let side = if is_key { shown.key } else { shown.value };
+                assert_eq!(side.as_deref(), Some("<schema unresolved>"));
+                let area = Rect::new(0, 0, 160, 48);
+                let mut buf = Buffer::empty(area);
+                crate::ui::render(&mut a, area, &mut buf);
+                assert!(!crate::screens::snapshot_text(&buf).contains(secret));
+                let copy = key(&mut a, KeyCode::Char('y'));
+                assert!(
+                    !copy
+                        .iter()
+                        .any(|e| matches!(e, Effect::Copy(s) if s.contains(secret)))
+                );
+                for c in ['e', 'c'] {
+                    assert!(key(&mut a, KeyCode::Char(c)).is_empty());
+                    assert!(a.overlay.is_none());
+                    assert!(a.toasts.last().unwrap().text.contains("unresolved"));
+                }
+                assert!(a.toasts.iter().all(|t| !t.text.contains(secret)));
+            }
+        }
+    }
+
     // ---- mutations ----
 
     fn writable_app() -> App {

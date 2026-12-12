@@ -265,6 +265,16 @@ async fn run(
             }
             tailing = want_tail.clone();
         }
+        if force {
+            // A registry write invalidates every pending snapshot, including
+            // a list or subject left in flight after switching views. Don't
+            // let an old answer refill the UI cache cleared by the write.
+            for r in &inflight {
+                if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..))) {
+                    last.remove(r);
+                }
+            }
+        }
         let mut wanted = vec![Resource::Topics, Resource::Nodes, Resource::Groups];
         if focus != Focus::None && want_tail.is_none() {
             wanted.push(Resource::Detail(focus.clone()));
@@ -275,11 +285,6 @@ async fn run(
                 || last.get(&r).is_none_or(|t| {
                     now.duration_since(*t) >= interval(&backend, &r) * slowdown(&state, &r)
                 });
-            if force && matches!(&r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..))) {
-                // A write can finish while the old snapshot is in flight.
-                // Leave this resource due until a post-write fetch starts.
-                last.remove(&r);
-            }
             if due && !inflight.contains(&r) {
                 inflight.insert(r.clone());
                 last.insert(r.clone(), now);

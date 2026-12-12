@@ -57,6 +57,13 @@ them.
   that context first (IDs are only unique per context), then the default context.
   The configured context also scopes unqualified subjects of `kaf schema` commands.
 - `kaf schema contexts` lists contexts; `--context` scopes any `kaf schema` command.
+  An explicit `--context .` excludes subjects from other contexts even when the
+  registry lists them together.
+- File references in register and check actions inherit the context of the owning
+  subject. Resolve `latest` there before compiling and submitting the schema.
+  Preserve an explicit default qualifier (`:.:name`) when the owner is in a
+  named context. If the registry rejects that binding, do not retry it as a
+  different subject.
 
 ## Data contracts
 
@@ -67,6 +74,9 @@ rules, migration rules, CEL conditions/transforms, field-level encryption).
   and rule summaries. They redact sensitive properties and omit rule expressions,
   parameters, actions and documentation. Export files retain full contracts so
   import can register them without replacing secrets with display placeholders.
+- Registry diagnostics retain HTTP status and registry error codes. They omit
+  server messages, response excerpts and invalid JSON values because providers
+  can echo the full contract, including sensitive properties, on failure.
 - kaf does **not** execute rules in 2.0. When a record's schema has encryption rules,
   encrypted fields are shown as `<encrypted>` with a note, instead of garbage.
   Executing CEL/migration rules and CSFLE decryption (KMS access) are 2.x candidates.

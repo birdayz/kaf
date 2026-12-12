@@ -43,7 +43,8 @@ pub struct SchemasState {
     pub loading: bool,
     pub error: Option<Failure>,
     pub infos: HashMap<String, SubjectInfo>,
-    pub enrich_gen: u64,
+    /// Assigned before dispatch and shared with enrichment of that snapshot.
+    pub req: u64,
     pub filter: Entity<TextInput>,
     pub fmt: FormatFilter,
     pub context: Option<String>,
@@ -64,7 +65,7 @@ impl SchemasState {
             loading: false,
             error: None,
             infos: HashMap::new(),
-            enrich_gen: 0,
+            req: 0,
             filter,
             fmt: FormatFilter::All,
             context,
@@ -270,6 +271,7 @@ fn intra_line(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
 
 pub struct SubjectState {
     pub name: String,
+    pub req: u64,
     pub detail: Option<SubjectDetail>,
     pub loading: bool,
     pub error: Option<Failure>,
@@ -317,6 +319,7 @@ impl SubjectState {
     pub fn new(name: String, want_version: Option<i32>) -> Self {
         Self {
             name,
+            req: 0,
             detail: None,
             loading: true,
             error: None,
@@ -384,10 +387,8 @@ impl SubjectState {
                 .last()
                 .filter(|_| self.sel + 1 < d.versions.len())
                 .cloned()
-        } else if self.sel > 0 {
-            d.versions.get(self.sel - 1).cloned()
         } else {
-            None
+            d.previous(self.sel).cloned()
         };
         self.unified_full.clear();
         self.split_full.clear();
@@ -404,7 +405,7 @@ impl SubjectState {
         self.schema_lines = line_cells(&cur.format, &cur_text, ChangeTag::Equal);
         self.contract_lines = line_cells("json", &cur.contract, ChangeTag::Equal);
         let Some(other) = base else {
-            self.diff_note = Some(if self.sel == 0 {
+            self.diff_note = Some(if !self.compare_latest {
                 "This is the first version; there is nothing to compare with.".into()
             } else {
                 "This is the latest version.".into()
@@ -744,8 +745,14 @@ impl KafApp {
     fn switch_context(&mut self, context: Option<String>, cx: &mut Context<Self>) {
         self.schemas.context = context;
         self.schemas.snapshot = None;
+        self.schemas.error = None;
+        self.schemas.received = None;
         self.schemas.infos.clear();
         self.schemas.view.clear();
+        self.schemas.counts = [0; 4];
+        self.schemas.sel = 0;
+        self.schemas.sel_name = None;
+        self.schemas.scroll = UniformListScrollHandle::new();
         self.request_subjects();
         cx.notify();
     }
@@ -765,15 +772,21 @@ impl KafApp {
     }
 
     pub(super) fn request_subjects(&mut self) {
+        // Allocate on dispatch, not completion: a refresh also invalidates
+        // enrichment already in flight, even if the new list later fails.
+        self.next_req += 1;
+        self.schemas.req = self.next_req;
         self.schemas.loading = true;
         let _ = self.tx.send(Cmd::ListSubjects(
             self.cluster,
+            self.schemas.req,
             self.schemas.context.clone(),
         ));
     }
 
     pub(super) fn show_schemas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_messages();
+        self.subject = None;
         self.view = View::Schemas;
         if self.schemas.snapshot.is_none() && !self.schemas.loading {
             self.request_subjects();
@@ -804,9 +817,12 @@ impl KafApp {
         let Some(s) = self.subject.as_mut() else {
             return;
         };
+        self.next_req += 1;
+        s.req = self.next_req;
         s.loading = true;
         let _ = self.tx.send(Cmd::SubjectDetail(
             self.cluster,
+            s.req,
             s.name.clone(),
             s.show_deleted,
             s.want_version.or_else(|| s.version().map(|v| v.version)),
@@ -816,11 +832,16 @@ impl KafApp {
     pub(super) fn on_subjects(
         &mut self,
         cluster: usize,
+        req: u64,
         context: Option<String>,
         result: Result<SubjectsSnapshot, Failure>,
         cx: &mut Context<Self>,
     ) {
-        if cluster != self.cluster || context != self.schemas.context {
+        if cluster != self.cluster
+            || context != self.schemas.context
+            || req != self.schemas.req
+            || !self.schemas.loading
+        {
             return;
         }
         self.schemas.loading = false;
@@ -828,14 +849,12 @@ impl KafApp {
         match result {
             Ok(snap) => {
                 self.schemas.error = None;
-                self.schemas.enrich_gen += 1;
+                self.schemas.infos.clear();
                 let names = snap.subjects.clone();
                 self.schemas.snapshot = Some(snap);
                 let q = self.schemas.filter.read(cx).text().to_string();
                 self.schemas.rebuild(&q);
-                let _ = self
-                    .tx
-                    .send(Cmd::EnrichSubjects(cluster, names, self.schemas.enrich_gen));
+                let _ = self.tx.send(Cmd::EnrichSubjects(cluster, names, req));
             }
             Err(f) => {
                 self.schemas.error = Some(f);
@@ -850,7 +869,7 @@ impl KafApp {
         infos: Vec<(String, SubjectInfo)>,
         cx: &mut Context<Self>,
     ) {
-        if cluster != self.cluster || generation != self.schemas.enrich_gen {
+        if cluster != self.cluster || generation != self.schemas.req {
             return;
         }
         self.schemas.infos.extend(infos);
@@ -877,13 +896,18 @@ impl KafApp {
     pub(super) fn on_subject_detail(
         &mut self,
         cluster: usize,
+        req: u64,
         name: String,
         result: Result<SubjectDetail, Failure>,
     ) {
-        if cluster != self.cluster {
+        if cluster != self.cluster || self.view != View::Subject {
             return;
         }
-        let Some(s) = self.subject.as_mut().filter(|s| s.name == name) else {
+        let Some(s) = self
+            .subject
+            .as_mut()
+            .filter(|s| s.name == name && s.req == req && s.loading)
+        else {
             return;
         };
         s.loading = false;
@@ -1553,11 +1577,15 @@ impl KafApp {
                     .child(chip(
                         t,
                         None,
-                        format!(
-                            "{} version{}",
-                            d.versions.len(),
-                            if d.versions.len() == 1 { "" } else { "s" }
-                        ),
+                        if d.versions.len() < d.version_count {
+                            format!("{} of {} versions", d.versions.len(), d.version_count)
+                        } else {
+                            format!(
+                                "{} version{}",
+                                d.versions.len(),
+                                if d.versions.len() == 1 { "" } else { "s" }
+                            )
+                        },
                     )),
             )
             .child(
@@ -1754,7 +1782,13 @@ impl KafApp {
             }))
         });
         let cmp = [
-            (false, "Previous", String::new()),
+            (
+                false,
+                "Previous",
+                d.previous(st.sel)
+                    .map(|p| format!("v{}", p.version))
+                    .unwrap_or_default(),
+            ),
             (true, "Latest", String::new()),
         ];
         let cmp_chips = segmented(t, "sch-cmp", &cmp, st.compare_latest, |v| {

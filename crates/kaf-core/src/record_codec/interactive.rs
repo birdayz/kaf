@@ -175,3 +175,185 @@ fn nonempty(text: &str) -> Option<&str> {
     let text = text.trim();
     (!text.is_empty()).then_some(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Bytes;
+    use crate::record_codec::{id_headers, schema_info};
+    use kaf_codec::{Decoder, DecoderOptions, IdPlacement, RegistryConfig};
+    use kaf_testkit::registry::{route, serve};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    const PROTO: &str = r#"syntax = "proto3"; package shop;
+        message Preview { int32 n = 2; }
+        message Batch {
+            int32 n = 1;
+            message Correction { int32 n = 3; }
+        }"#;
+    const AVRO: &str = r#"{"type":"record","name":"Count","fields":[{"name":"n","type":"int"}]}"#;
+    const JSON: &str = r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#;
+    const VALUE: &[u8] = br#"{"n":9}"#;
+
+    async fn registry() -> Arc<RegistryClient> {
+        let mut routes = vec![];
+        for (id, ty, schema) in [(7, "PROTOBUF", PROTO), (8, "AVRO", AVRO), (9, "JSON", JSON)] {
+            let guid = Uuid::from_bytes([id; 16]);
+            // Confluent's GUID endpoint does not supply a context-local ID.
+            let mut body = json!({"schemaType": ty, "schema": schema, "guid": guid.to_string()});
+            routes.push(route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &body.to_string(),
+            ));
+            body["subject"] = json!(format!("counts-{id}"));
+            body["version"] = json!(1);
+            routes.push(route(
+                "GET",
+                &format!("/schemas/ids/{id}"),
+                200,
+                &body.to_string(),
+            ));
+        }
+        let server = serve(routes).await;
+        Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap())
+    }
+
+    // Start with decoded writers, as both editors do. All three writers accept
+    // the same document, so even a silently ignored override could encode it.
+    async fn copy() -> (Arc<RegistryClient>, InteractiveEncoding, ProduceRecord) {
+        let registry = registry().await;
+        let decoder = Decoder::new(
+            Some(registry.clone()),
+            DecoderOptions {
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let schema_headers = vec![
+            Header::new(
+                wire::KEY_SCHEMA_ID_HEADER,
+                Some(Bytes::from_static(&[0, 0, 0, 0, 7, 2, 2])),
+            ),
+            Header::new(
+                wire::VALUE_SCHEMA_ID_HEADER,
+                Some(Bytes::from([&[1][..], &[9; 16]].concat())),
+            ),
+        ];
+        let headers = id_headers(&schema_headers);
+        let key = decoder
+            .decode("counts", &headers, &[8, 21], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let value = decoder
+            .decode("counts", &headers, VALUE, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let form = InteractiveEncoding {
+            key_info: key.schema.as_ref().map(schema_info),
+            value_info: value.schema.as_ref().map(schema_info),
+            schema_headers,
+            ..Default::default()
+        };
+        let draft = ProduceRecord {
+            key: Some(Bytes::from(key.value.to_string())),
+            value: Some(Bytes::from(value.value.to_string())),
+            headers: vec![Header::new("trace", None)],
+            ..Default::default()
+        };
+        (registry, form, draft)
+    }
+
+    #[tokio::test]
+    async fn copy_replaces_key_writer_without_inheriting_its_protobuf_type_or_header() {
+        let (registry, mut form, mut record) = copy().await;
+        form.key_schema = "id:8".into();
+        form.encode(Some(registry), Default::default(), "counts", &mut record)
+            .await
+            .unwrap();
+        // Numeric prefix and Avro zigzag int, not a Protobuf field.
+        assert_eq!(record.key.as_deref(), Some(&[0, 0, 0, 0, 8, 42][..]));
+        assert_eq!(record.value.as_deref(), Some(VALUE));
+        assert_eq!(
+            record.headers,
+            [Header::new("trace", None), form.schema_headers[1].clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_uses_profile_placement_only_for_the_new_value_writer() {
+        let (registry, mut form, mut record) = copy().await;
+        form.value_schema = "id:7".into();
+        form.value_proto_type = "shop.Batch.Correction".into();
+        let options = EncoderOptions {
+            placement: IdPlacement::Header,
+            ..Default::default()
+        };
+        form.encode(Some(registry), options, "counts", &mut record)
+            .await
+            .unwrap();
+        assert_eq!(record.key.as_deref(), Some(&[8, 21][..]));
+        assert_eq!(record.value.as_deref(), Some(&[24, 9][..]));
+        assert_eq!(
+            record.headers,
+            [
+                Header::new("trace", None),
+                form.schema_headers[0].clone(),
+                Header::new(
+                    wire::VALUE_SCHEMA_ID_HEADER,
+                    Some(Bytes::from([&[1][..], &[7; 16], &[4, 2, 0]].concat())),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_changes_only_the_protobuf_message_then_moves_indexes_to_the_prefix() {
+        let (registry, mut form, draft) = copy().await;
+        form.key_proto_type = "shop.Batch.Correction".into();
+        let mut record = draft.clone();
+        form.encode(
+            Some(registry.clone()),
+            Default::default(),
+            "counts",
+            &mut record,
+        )
+        .await
+        .unwrap();
+        // Audit C10: index path [1, 0] replaces [1] in the numeric header;
+        // only the message itself (now field 3 instead of 1) is in the key.
+        assert_eq!(record.key.as_deref(), Some(&[24, 21][..]));
+        assert_eq!(record.value.as_deref(), Some(VALUE));
+        assert_eq!(
+            record.headers,
+            [
+                Header::new("trace", None),
+                Header::new(
+                    wire::KEY_SCHEMA_ID_HEADER,
+                    Some(Bytes::from_static(&[0, 0, 0, 0, 7, 4, 2, 0])),
+                ),
+                form.schema_headers[1].clone(),
+            ]
+        );
+
+        let mut record = draft.clone();
+        form.placement = "prefix-guid".into();
+        form.encode(Some(registry), Default::default(), "counts", &mut record)
+            .await
+            .unwrap();
+        assert_eq!(
+            record.key.unwrap().as_ref(),
+            [&[1][..], &[7; 16], &[4, 2, 0, 24, 21]].concat()
+        );
+        assert_eq!(
+            record.value.unwrap().as_ref(),
+            [&[1][..], &[9; 16], VALUE].concat()
+        );
+        assert_eq!(record.headers, draft.headers);
+    }
+}

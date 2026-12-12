@@ -234,11 +234,11 @@ impl Aliases {
             },
             SchemaId::Guid(g) => (self.writers.get(&g), None),
         };
-        if entry.is_some_and(|e| e.contract.is_some()) && !writer.is_some_and(|w| w.conflict) {
-            return None;
-        }
+        let current = entry.filter(|e| e.contract.is_some());
         let context = entry.map(|e| e.context.as_str()).or(alias_context);
-        let (context, format) = if let Some(writer) = writer.filter(|w| w.protected) {
+        let (context, format) = if let Some(writer) =
+            writer.filter(|w| w.protected && (current.is_none() || w.conflict))
+        {
             (
                 context.unwrap_or(reg.context()).to_owned(),
                 writer.first.schema_type,
@@ -246,7 +246,7 @@ impl Aliases {
         } else {
             // Even without a verified alias, another lookup may have learned
             // protection for this exact frame after its cache cell was filled.
-            reg.protected_format(context, id)?
+            reg.protected_format(context, id, current.map(|e| e.has_metadata))?
         };
         // Missing or inconsistent evidence cannot support a selective mask or
         // a derived identity. Keep only the ID or GUID present on the wire.
@@ -255,6 +255,7 @@ impl Aliases {
             format: entry.map_or(format, |e| e.format),
             compiled: entry.map_or(Err(VERIFY_FAILURE), |e| e.compiled.clone()),
             contract: Some(Contract::whole()),
+            has_metadata: false,
             context,
             id,
             guid,
@@ -278,6 +279,7 @@ struct Entry {
     compiled: Result<Arc<Compiled>, &'static str>,
     /// Encryption rules of the schema (RFC 0005 "Data contracts").
     contract: Option<Contract>,
+    has_metadata: bool,
     context: String,
     id: Option<i32>,
     guid: Option<String>,
@@ -728,6 +730,7 @@ impl Decoder {
             format: schema.schema_type,
             compiled,
             contract,
+            has_metadata: schema.metadata.is_some(),
             context,
             id: num,
             guid,

@@ -95,7 +95,7 @@ pub(super) struct Editor {
     empty_key: bool,
     busy: Option<u64>,
     focus: FocusHandle,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     success: Option<String>,
 }
 

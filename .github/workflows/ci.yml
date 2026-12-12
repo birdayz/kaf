@@ -139,6 +139,8 @@ jobs:
           fi
           grep -Fxq 'test confluent_client_contract ... ok' integration.log
           grep -Fxq 'test confluent_lifecycle_client_contract ... ok' integration.log
+          grep -Fxq 'test subject_scope_client_contract ... ok' integration.log
+          grep -Fxq 'test subject_scope_provider_contract ... ok' integration.log
           grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' integration.log
           grep -Fxq 'test compacted_topics_are_revalidated_each_session ... ok' integration.log
       - name: Confluent Schema Registry (Avro, JSON Schema and Protobuf, including GUID headers)
@@ -159,16 +161,18 @@ jobs:
           curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
             "$KAF_TEST_SCHEMA_REGISTRY/schemas/types" || { docker logs --tail 100 "$container"; exit 1; }
           # Run the portable registry tests here as well as on Redpanda.
-          cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle --test writer_identity --test redpanda \
+          cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle --test writer_identity --test redpanda --test registry_scope \
             -- --include-ignored --show-output --color never 2>&1 | tee provider.log
           grep -Fxq 'test confluent_provider_contract ... ok' provider.log
           grep -Fxq 'test confluent_lifecycle_provider_contract ... ok' provider.log
           grep -Fxq 'test confluent_registration_protects_already_decoded_id_and_guid ... ok' provider.log
           grep -Fxq 'test contexts_scope_ids_and_subjects ... ok' provider.log
-          cargo test --locked -p kaf --test schema --test cross_client \
+          grep -Fxq 'test subject_scope_provider_contract ... ok' provider.log
+          cargo test --locked -p kaf --test schema --test schema_references --test cross_client \
             -- --include-ignored --show-output --color never 2>&1 | tee confluent.log
           grep -Fxq 'test confluent_registry_codec_matrix ... ok' confluent.log
           grep -Fxq 'test confluent_context_migration_and_header_replay ... ok' confluent.log
+          grep -Fxq 'test confluent_references_bind_the_named_and_default_writers ... ok' confluent.log
           cargo test --locked -p kaf-core --lib -- --ignored --show-output --color never --exact \
             schema_transfer::tests::confluent_transfer_remaps_active_versions_and_skips_deleted 2>&1 | tee transfer.log
           grep -Fxq 'test schema_transfer::tests::confluent_transfer_remaps_active_versions_and_skips_deleted ... ok' transfer.log
@@ -178,12 +182,19 @@ jobs:
           cargo test --locked -p kaf-tui --test live \
             -- --include-ignored --show-output --color never 2>&1 | tee tui.log
           grep -Fxq 'test tui_confluent_codec_matrix ... ok' tui.log
+          grep -Fxq 'test registry_worker::read_only_blocks_writes_but_lookups_and_writable_framed_key_partitioning_work ... ok' tui.log
+          grep -Fxq 'test registry_worker::confirmed_registration_invalidates_a_subject_list_already_in_flight ... ok' tui.log
+          grep -Fxq 'test registry_worker::provider_bodies_never_enter_browser_or_producer_failures ... ok' tui.log
           cargo test --locked --workspace --bin kaf-app-gpui -- \
             --include-ignored --show-output --color never --exact it::gpui_confluent_codec_matrix \
-            it::registry_formats_references_and_deleted_versions it::records_carry_schema_chips 2>&1 | tee gpui.log
+            it::registry_formats_references_and_deleted_versions it::records_carry_schema_chips \
+            it::worker::read_only_rejects_writes_but_allows_lookup \
+            it::worker::registration_and_framed_key_partitioning 2>&1 | tee gpui.log
           grep -Fxq 'test it::gpui_confluent_codec_matrix ... ok' gpui.log
           grep -Fxq 'test it::registry_formats_references_and_deleted_versions ... ok' gpui.log
           grep -Fxq 'test it::records_carry_schema_chips ... ok' gpui.log
+          grep -Fxq 'test it::worker::read_only_rejects_writes_but_allows_lookup ... ok' gpui.log
+          grep -Fxq 'test it::worker::registration_and_framed_key_partitioning ... ok' gpui.log
           if grep -F '; skipping' provider.log confluent.log transfer.log actions.log tui.log gpui.log; then exit 1; fi
       - name: Verify the README and user guide examples
         run: |

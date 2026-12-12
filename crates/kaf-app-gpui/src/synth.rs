@@ -644,6 +644,8 @@ impl SynthRegistry {
             compatibility: Some(if own { "FULL_TRANSITIVE" } else { "BACKWARD" }.into()),
             compatibility_own: own,
             mode: Some("READWRITE".into()),
+            version_count: versions.len(),
+            extra_previous: Default::default(),
             versions,
             referenced_by: if s.idx % 11 == 0 {
                 vec![s.id + 1, s.id + 2]

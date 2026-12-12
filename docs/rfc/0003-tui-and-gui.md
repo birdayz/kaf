@@ -254,8 +254,9 @@ Pin the framework snapshot because the API is still moving. See the
 The **preview** is not a claim that the release criteria above are met. Only
 Linux/Wayland has had interactive testing. At 5k records/s, median frame CPU time
 was 18.5–23 ms. Screen readers, IME, and native behavior on other platforms still
-need validation. Onboarding and produce remain CLI operations. The preview uses
-local theme tokens and a bounded arena-backed message store, not the TUI ring:
+need validation. Onboarding remains a CLI operation. The [native producer](../gui-spikes/gpui.md#run-it)
+can send a new record or copy a decoded record with its schemas and framing.
+The preview uses local theme tokens and a bounded arena-backed message store, not the TUI ring:
 moving whole batches into the view avoids a per-record copy on the UI thread.
 Real streams stop with a visible notice at the record or byte limit; this is not
 a virtual view of the entire topic. These deviations and the remaining MVP scope

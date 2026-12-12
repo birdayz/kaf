@@ -878,9 +878,10 @@ impl KafApp {
             } => self.on_schema_result(cluster, req, result, cx),
             Msg::Subjects {
                 cluster,
+                req,
                 context,
                 result,
-            } => self.on_subjects(cluster, context, result, cx),
+            } => self.on_subjects(cluster, req, context, result, cx),
             Msg::SubjectInfos {
                 cluster,
                 generation,
@@ -888,9 +889,10 @@ impl KafApp {
             } => self.on_subject_infos(cluster, generation, infos, cx),
             Msg::SubjectDetail {
                 cluster,
+                req,
                 name,
                 result,
-            } => self.on_subject_detail(cluster, name, result),
+            } => self.on_subject_detail(cluster, req, name, result),
         }
     }
 
@@ -1348,7 +1350,7 @@ impl KafApp {
             self.view = View::Groups;
             self.request_groups();
         } else if self.view == View::Subject {
-            self.view = View::Schemas;
+            self.show_schemas(window, cx);
         }
         cx.notify();
     }

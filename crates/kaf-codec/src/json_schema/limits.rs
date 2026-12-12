@@ -344,6 +344,11 @@ impl Compilation {
                 ) => {
                     self.child(value, resolver, draft, path, child_copy)?;
                 }
+                // Each pattern validator builds its own regex. Count the
+                // source text before jsonschema starts compiling patterns.
+                ("pattern", Json::String(pattern)) if filter_copy => {
+                    self.budget.charge(0, pattern.len())?;
+                }
                 ("const" | "required" | "enum", _) if filter_copy => {
                     self.owned(value)?;
                     if key == "enum" {

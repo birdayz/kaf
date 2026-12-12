@@ -27,6 +27,8 @@ use crate::admin::{self, Ctx};
 use crate::model::*;
 use crate::source::Msg;
 
+mod worker;
+
 struct Env {
     ctx: Ctx,
     rx: mpsc::Receiver<Msg>,
@@ -699,7 +701,7 @@ async fn subjects(
     rx: &mut mpsc::Receiver<Msg>,
     context: Option<&str>,
 ) -> Result<SubjectsSnapshot, Failure> {
-    admin::list_subjects(ctx.clone(), context.map(str::to_string)).await;
+    admin::list_subjects(ctx.clone(), 1, context.map(str::to_string)).await;
     match next_msg(rx).await {
         Msg::Subjects { result, .. } => result,
         _ => unreachable!("expected Subjects"),
@@ -712,7 +714,7 @@ async fn subject_detail(
     name: &str,
     deleted: bool,
 ) -> Result<SubjectDetail, Failure> {
-    admin::subject_detail(ctx.clone(), name.into(), deleted, None).await;
+    admin::subject_detail(ctx.clone(), 2, name.into(), deleted, None).await;
     match next_msg(rx).await {
         Msg::SubjectDetail { result, .. } => result,
         _ => unreachable!("expected SubjectDetail"),
@@ -834,6 +836,7 @@ async fn registry_formats_references_and_deleted_versions() {
         [1, 3]
     );
     assert!(d.versions.iter().all(|v| !v.deleted && v.format == "avro"));
+    assert_eq!(d.previous(1).unwrap().version, 1);
     assert!(d.compatibility.is_some());
     // With deleted versions: v2 shows up flagged and carries its schema.
     let d = subject_detail(&ctx, &mut rx, &avro, true)
@@ -847,6 +850,7 @@ async fn registry_formats_references_and_deleted_versions() {
         [(1, false), (2, true), (3, false)]
     );
     assert!(d.versions[1].schema.contains("\"b\""));
+    assert_eq!(d.previous(2).unwrap().version, 2);
     // Protobuf with a reference: shown, and the base knows who references it.
     let d = subject_detail(&ctx, &mut rx, &order, false)
         .await
@@ -979,7 +983,7 @@ async fn registry_401_is_an_auth_failure() {
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf).await;
-                let body = r#"{"error_code":40101,"message":"Unauthorized"}"#;
+                let body = r#"{"error_code":40101,"message":"Unauthorized: private-token"}"#;
                 let resp = format!(
                     "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -994,7 +998,8 @@ async fn registry_401_is_an_auth_failure() {
     let (ctx, mut rx) = ctx_for(None, Some(Ok(r)), false);
     let f = subjects(&ctx, &mut rx, None).await.expect_err("401");
     assert_eq!(f.kind, FailureKind::Auth, "{f:?}");
-    assert!(f.message.contains("401"), "{}", f.message);
+    assert!(f.message.contains("HTTP 401, error 40101"), "{}", f.message);
+    assert!(!format!("{f:?}").contains("private-token"));
     assert!(
         f.hints.iter().any(|h| h.contains("credentials")),
         "{:?}",
@@ -1005,6 +1010,7 @@ async fn registry_401_is_an_auth_failure() {
         .await
         .expect_err("401");
     assert_eq!(f.kind, FailureKind::Auth);
+    assert!(!format!("{f:?}").contains("private-token"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1022,7 +1028,7 @@ async fn no_registry_configured_is_not_an_error_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Confluent Schema Registry with GUIDs; run in CI"]
 async fn gpui_confluent_codec_matrix() {
-    use crate::source::{self, Cmd, Status};
+    use crate::source::Cmd;
     use kaf_core::client::Header;
     use kaf_core::record_codec::InteractiveEncoding;
     use kaf_core::schema_admin::ActionKind;
@@ -1037,43 +1043,14 @@ async fn gpui_confluent_codec_matrix() {
     let e = env(&brokers).await;
     e.create_topic(&topic, 1).await;
     let registry = RegistryClient::new(RegistryConfig::new(&url)).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config");
-    std::fs::write(
-        &path,
-        serde_json::json!({"clusters":[{
-            "name":"it", "brokers":brokers.split(',').collect::<Vec<_>>(),
-            "schema-registry-url":url, "schema-registry":{"context":context}
-        }]})
-        .to_string(),
-    )
-    .unwrap();
-    let mut worker = source::start(
-        source::Mode::Kafka,
-        Some(path),
-        Some("direct".into()),
-        &mut None,
-    )
-    .unwrap();
+    let mut worker = worker::start(serde_json::json!({
+        "name":"it", "brokers":brokers.split(',').collect::<Vec<_>>(),
+        "schema-registry-url":url, "schema-registry":{"context":context}
+    }))
+    .await;
     assert_eq!(worker.clusters[0].schema_context.as_deref(), Some(context));
     let tx = worker.tx;
     let rx = &mut worker.rx;
-    tx.send(Cmd::Probe(0)).unwrap();
-    assert!(matches!(
-        next_msg(rx).await,
-        Msg::Status {
-            status: Status::Connecting,
-            ..
-        }
-    ));
-    match next_msg(rx).await {
-        Msg::Status {
-            status: Status::Ok { .. },
-            ..
-        } => (),
-        Msg::Status { status, .. } => panic!("probe failed: {status:?}"),
-        _ => panic!("expected cluster status"),
-    }
     let mut expected = Vec::new();
     for format in [SchemaType::Avro, SchemaType::Json, SchemaType::Protobuf] {
         let mut sides = Vec::new();
@@ -1354,7 +1331,7 @@ async fn registry_503_is_a_server_error_not_unreachable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_garbage_body_is_an_invalid_response() {
-    let url = fake_registry("200 OK", "<html><body>Please log in</body></html>").await;
+    let url = fake_registry("200 OK", "<html><body>Log in: private-token</body></html>").await;
     let mut cfg = RegistryConfig::new(&url);
     cfg.retries = 0;
     let (ctx, mut rx) = ctx_for(
@@ -1364,6 +1341,7 @@ async fn registry_garbage_body_is_an_invalid_response() {
     );
     let f = subjects(&ctx, &mut rx, None).await.expect_err("garbage");
     assert_eq!(f.kind, FailureKind::Invalid, "{f:?}");
+    assert!(!format!("{f:?}").contains("private-token"));
     assert!(
         f.hints.iter().any(|h| h.contains("Schema Registry")),
         "{:?}",

@@ -119,6 +119,7 @@ pub enum Msg {
     },
     Subjects {
         cluster: usize,
+        req: u64,
         context: Option<String>,
         result: Result<SubjectsSnapshot, Failure>,
     },
@@ -129,6 +130,7 @@ pub enum Msg {
     },
     SubjectDetail {
         cluster: usize,
+        req: u64,
         name: String,
         result: Result<SubjectDetail, Failure>,
     },
@@ -160,9 +162,9 @@ pub enum Cmd {
     /// Cluster, request id, group.
     DeleteGroup(usize, u64, String),
     SchemaAction(usize, u64, kaf_core::schema_admin::SchemaAction),
-    ListSubjects(usize, Option<String>),
+    ListSubjects(usize, u64, Option<String>),
     EnrichSubjects(usize, Vec<String>, u64),
-    SubjectDetail(usize, String, bool, Option<i32>),
+    SubjectDetail(usize, u64, String, bool, Option<i32>),
 }
 
 /// Why a record stream stopped without failing. Never used for errors
@@ -498,8 +500,11 @@ async fn run(
                 })
                 .await
             }
-            Cmd::ListSubjects(i, ctx) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::list_subjects(c, ctx))).await
+            Cmd::ListSubjects(i, req, ctx) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::list_subjects(c, req, ctx))
+                })
+                .await
             }
             Cmd::EnrichSubjects(i, names, g) => {
                 spawn_admin(&state, i, move |c| {
@@ -507,9 +512,9 @@ async fn run(
                 })
                 .await
             }
-            Cmd::SubjectDetail(i, n, d, version) => {
+            Cmd::SubjectDetail(i, req, n, d, version) => {
                 spawn_admin(&state, i, move |c| {
-                    Box::pin(admin::subject_detail(c, n, d, version))
+                    Box::pin(admin::subject_detail(c, req, n, d, version))
                 })
                 .await
             }
@@ -1212,35 +1217,34 @@ struct Side<'a> {
     unresolved: bool,
 }
 
-/// Resolve each side independently. Never store a raw fallback for an unresolved
-/// registry frame: it may be protected, even if its payload looks like text.
-async fn decode_side<'a>(
+/// Resolve both frames before rendering: either side may reveal protection
+/// for the other. Keep ordinary unframed data borrowed from the fetch batch.
+async fn decode_sides<'a>(
     decoder: Option<&kaf_core::record_codec::SchemaDecoder>,
     topic: &str,
     headers: &[Header],
-    bytes: Option<&'a [u8]>,
-    is_key: bool,
-) -> Side<'a> {
-    use kaf_core::record::decode::ValueDecoder;
-    let Some(bytes) = bytes else {
-        return Side::default();
+    key: Option<&'a [u8]>,
+    value: Option<&'a [u8]>,
+) -> [Side<'a>; 2] {
+    use kaf_core::record::format::DecodedRecord;
+    let framed = |name: &str, bytes: &[u8]| {
+        headers.iter().any(|h| h.key == name)
+            || matches!(wire::parse_prefix(bytes), wire::Prefix::Registry(_))
     };
-    let name = if is_key {
-        wire::KEY_SCHEMA_ID_HEADER
-    } else {
-        wire::VALUE_SCHEMA_ID_HEADER
+    let k = key.filter(|b| framed(wire::KEY_SCHEMA_ID_HEADER, b));
+    let v = value.filter(|b| framed(wire::VALUE_SCHEMA_ID_HEADER, b));
+    let [dk, dv] = match decoder {
+        Some(dec) => DecodedRecord::decode_sides(topic, headers, k, v, dec).await,
+        None => [None, None],
     };
-    if !headers.iter().any(|h| h.key == name)
-        && !matches!(wire::parse_prefix(bytes), wire::Prefix::Registry(_))
-    {
-        return Side {
-            bytes: Some(Cow::Borrowed(bytes)),
-            ..Default::default()
-        };
-    }
-    if let Some(dec) = decoder {
-        dec.prepare(topic, headers, bytes, is_key).await;
-        if let Some(d) = dec.decode(topic, headers, bytes, is_key)
+    [(key, k, dk), (value, v, dv)].map(|(bytes, frame, decoded)| {
+        if frame.is_none() {
+            return Side {
+                bytes: bytes.map(Cow::Borrowed),
+                ..Default::default()
+            };
+        }
+        if let Some(d) = decoded
             && let Some(mut chip) = d.schema
         {
             if let Some(subject) = &chip.subject {
@@ -1256,12 +1260,13 @@ async fn decode_side<'a>(
                 unresolved: false,
             };
         }
-    }
-    Side {
-        bytes: Some(Cow::Borrowed(b"<schema unresolved>")),
-        chip: None,
-        unresolved: true,
-    }
+        // Never store a raw fallback for an unresolved frame, even if UTF-8.
+        Side {
+            bytes: Some(Cow::Borrowed(b"<schema unresolved>")),
+            chip: None,
+            unresolved: true,
+        }
+    })
 }
 
 async fn kafka_stream(
@@ -1336,15 +1341,12 @@ async fn kafka_stream(
                         rejected = true;
                         break;
                     }
-                    let key =
-                        decode_side(decoder.as_ref(), &topic, &r.headers, r.key.as_deref(), true)
-                            .await;
-                    let value = decode_side(
+                    let [key, value] = decode_sides(
                         decoder.as_ref(),
                         &topic,
                         &r.headers,
+                        r.key.as_deref(),
                         r.value.as_deref(),
-                        false,
                     )
                     .await;
                     for chip in [&key.chip, &value.chip].into_iter().flatten() {
@@ -1530,6 +1532,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn value_protection_masks_the_first_guid_key_before_storage() {
+        use kaf_core::codec::{RegistryClient, RegistryConfig};
+        use kaf_testkit::registry::{route, serve};
+        let guid = "01010101-0101-0101-0101-010101010101";
+        let global = serde_json::json!({"schemaType":"JSON","schema":"{}","guid":guid});
+        let mut local = global.clone();
+        local["ruleSet"] = serde_json::json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &global.to_string(),
+            ),
+            route("GET", "/schemas/ids/7", 200, &local.to_string()),
+        ])
+        .await;
+        let client = RegistryClient::new(RegistryConfig::new(&m.url)).unwrap();
+        let decoder = schema_decoder(Some(Arc::new(client)));
+        let headers = [Header::new(
+            wire::KEY_SCHEMA_ID_HEADER,
+            Some(Bytes::from_static(&[1; 17])),
+        )];
+        let sides = decode_sides(
+            decoder.as_ref(),
+            "t",
+            &headers,
+            Some(br#"{"ssn":"private"}"#),
+            Some(b"\0\0\0\0\x07private"),
+        )
+        .await;
+        for side in sides {
+            assert_eq!(side.bytes.as_deref(), Some(br#""<encrypted>""#.as_slice()));
+            assert_eq!(side.chip.unwrap().encrypted, ["$"]);
+            assert!(!side.unresolved);
+        }
+    }
+
+    #[tokio::test]
     async fn protected_sides_and_contract_details_are_redacted_before_display() {
         use kaf_core::codec::registry::{RegistryClient, RegistryConfig};
         use serde_json::json;
@@ -1571,11 +1612,15 @@ mod tests {
             wire::KEY_SCHEMA_ID_HEADER,
             Some(Bytes::from_static(&[0, 0, 0, 0, 9])),
         )];
-        for (is_key, bytes) in [
-            (true, b"\x02\x08QUJD".as_slice()),
-            (false, b"\0\0\0\0\x09\x02\x08QUJD"),
-        ] {
-            let side = decode_side(decoder.as_ref(), "users", &hs, Some(bytes), is_key).await;
+        let [key, value] = decode_sides(
+            decoder.as_ref(),
+            "users",
+            &hs,
+            Some(b"\x02\x08QUJD"),
+            Some(b"\0\0\0\0\x09\x02\x08QUJD"),
+        )
+        .await;
+        for (is_key, side) in [(true, key), (false, value)] {
             let shown: serde_json::Value =
                 serde_json::from_slice(side.bytes.as_deref().unwrap()).unwrap();
             assert_eq!(shown, json!({"id":1,"ssn":"<encrypted>"}));
@@ -1588,13 +1633,19 @@ mod tests {
             );
         }
         let (ctx, mut rx) = crate::it::ctx_for(None, Some(Ok(registry)), false);
-        admin::list_subjects(ctx.clone(), Some(".acct".into())).await;
-        let Some(Msg::Subjects { result, .. }) = rx.recv().await else {
+        admin::list_subjects(ctx.clone(), 42, Some(".acct".into())).await;
+        let Some(Msg::Subjects {
+            req: 42, result, ..
+        }) = rx.recv().await
+        else {
             panic!("expected subjects")
         };
         assert_eq!(result.unwrap().subjects, [":.acct:user"]);
-        admin::subject_detail(ctx, ":.acct:user".into(), false, Some(2)).await;
-        let Some(Msg::SubjectDetail { result, .. }) = rx.recv().await else {
+        admin::subject_detail(ctx, 43, ":.acct:user".into(), false, Some(2)).await;
+        let Some(Msg::SubjectDetail {
+            req: 43, result, ..
+        }) = rx.recv().await
+        else {
             panic!("expected detail")
         };
         let shown = &result.unwrap().versions[0].contract;
@@ -1608,7 +1659,7 @@ mod tests {
             b"\0\0\0\0\x01secret".as_slice(),
             b"\x01abcdefghijklmnopsecret",
         ] {
-            let side = decode_side(None, "topic", &[], Some(bytes), true).await;
+            let [side, _] = decode_sides(None, "topic", &[], Some(bytes), None).await;
             assert!(side.unresolved);
             assert_eq!(
                 side.bytes.as_deref(),
@@ -1619,18 +1670,9 @@ mod tests {
             wire::KEY_SCHEMA_ID_HEADER,
             Some(Bytes::from_static(b"bad")),
         )];
-        assert!(
-            decode_side(None, "t", &hs, Some(b"secret"), true)
-                .await
-                .unresolved
-        );
-        assert_eq!(
-            decode_side(None, "t", &hs, Some(b"plain"), false)
-                .await
-                .bytes
-                .as_deref(),
-            Some(b"plain".as_slice())
-        );
+        let [key, value] = decode_sides(None, "t", &hs, Some(b"secret"), Some(b"plain")).await;
+        assert!(key.unresolved);
+        assert_eq!(value.bytes.as_deref(), Some(b"plain".as_slice()));
     }
 
     #[test]
