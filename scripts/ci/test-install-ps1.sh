@@ -17,6 +17,7 @@ work=$(mktemp -d)
 server_pid=""
 latest_pid=""
 cleanup() {
+  [ -z "${flaky_pid:-}" ] || kill "$flaky_pid" 2> /dev/null || true
   [ -z "$latest_pid" ] || kill "$latest_pid" 2> /dev/null || true
   [ -z "$server_pid" ] || kill "$server_pid" 2> /dev/null || true
   rm -rf "$work"
@@ -142,6 +143,91 @@ out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/f' -Desktop 
 grep -qi "not built for Windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no desktop warning"; }
 if run_ps "& '$ps_installer' -Version nightly -InstallDir '$ps_work/g' 2>&1" > /dev/null; then fail "bad tag must fail"; fi
 echo "ok   -RequireSignature, -Desktop, bad tag"
+
+# 4b. Signature handling, with a fake cosign on PATH (it exits with $COSIGN_EXIT, default 0).
+# A missing bundle (404) is optional, a server error (500) is fatal, and a bundle that cosign
+# rejects is fatal; a bundle that verifies is reported and satisfies -RequireSignature. The
+# type of the exception's StatusCode differs between PowerShell 5.1 and 7, so this is run by both.
+cosign_dir="$work/cosign"
+mkdir -p "$cosign_dir"
+if command -v cygpath > /dev/null 2>&1; then
+  # Windows: PowerShell resolves cosign through PATHEXT, a shell script is not a command there.
+  printf '@echo off\r\nexit /b %%FAKE_COSIGN_EXIT%%\r\n' > "$cosign_dir/cosign.cmd"
+else
+  cat > "$cosign_dir/cosign" << 'EOF'
+#!/bin/sh
+# The installer must pin the signer: bundle, identity and issuer.
+case "$*" in
+  verify-blob*--bundle*--certificate-identity-regexp*--certificate-oidc-issuer*) ;;
+  *) echo "unexpected cosign arguments: $*" >&2; exit 2 ;;
+esac
+exit "${FAKE_COSIGN_EXIT:-0}"
+EOF
+  chmod +x "$cosign_dir/cosign"
+fi
+ps_cosign_dir=$(ps_path "$cosign_dir")
+# sign_ps DIRNAME [extra installer args...]: install with the fake cosign first on PATH. PATH and
+# the cosign exit code are set inside PowerShell so that this also works when $PWSH is a container.
+sign_ps() {
+  local dir=$1
+  shift
+  run_ps "\$env:PATH = '$ps_cosign_dir' + [IO.Path]::PathSeparator + \$env:PATH; \$env:FAKE_COSIGN_EXIT = '${COSIGN_EXIT:-0}'; & '$ps_installer' -Version $tag -InstallDir '$ps_work/$dir' $* 2>&1"
+}
+
+# 404 for the bundle: installs unsigned (python's http.server answers 404 for a missing file)
+out=$(sign_ps sig404) || { echo "$out" | head -c 1500; fail "a missing bundle must not stop the install"; }
+grep -q "signature: skipped" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "missing bundle: signature not reported skipped"; }
+[ -f "$work/sig404/kaf.exe" ] || fail "missing bundle: kaf.exe missing"
+if out=$(sign_ps sig404r -RequireSignature); then echo "$out" | head -c 1500; fail "-RequireSignature must fail without a bundle"; fi
+grep -q "RequireSignature" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no -RequireSignature message"; }
+[ ! -e "$work/sig404r/kaf.exe" ] || fail "installed despite -RequireSignature and no bundle"
+
+# 500 for the bundle: must not be downgraded to an unsigned install
+cat > "$work/flaky.py" << 'EOF'
+import http.server, os, sys
+release, portfile = sys.argv[1:]
+class H(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *a, **k):
+        super().__init__(*a, directory=release, **k)
+    def do_GET(self):
+        if self.path.endswith("SHA256SUMS.sigstore.json"):
+            self.send_error(500, "boom")
+        else:
+            super().do_GET()
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(portfile, "w").write(str(s.server_address[1]))
+s.serve_forever()
+EOF
+python3 "$work/flaky.py" "$release" "$work/flaky.port" &
+flaky_pid=$!
+for _ in $(seq 50); do [ -s "$work/flaky.port" ] && break; sleep 0.1; done
+[ -s "$work/flaky.port" ] || fail "flaky server did not start"
+if out=$(KAF_BASE_URL="http://127.0.0.1:$(cat "$work/flaky.port")" sign_ps sig500); then kill "$flaky_pid" 2> /dev/null || true; echo "$out" | head -c 1500; fail "a server error on the bundle must fail the install"; fi
+kill "$flaky_pid" 2> /dev/null || true
+if grep -q "signature: skipped" <<< "$(flat "$out")"; then echo "$out" | head -c 1500; fail "a server error was downgraded to an unsigned install"; fi
+[ ! -e "$work/sig500/kaf.exe" ] || fail "installed despite a server error on the bundle"
+
+# A bundle that verifies, and one that does not
+printf '{}' > "$release/SHA256SUMS.sigstore.json"
+out=$(sign_ps sigok -RequireSignature) || { echo "$out" | head -c 1500; fail "a verified signature must pass"; }
+grep -q "signature: verified" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "signature not reported verified"; }
+[ -f "$work/sigok/kaf.exe" ] || fail "verified: kaf.exe missing"
+if out=$(COSIGN_EXIT=1 sign_ps sigbad); then echo "$out" | head -c 1500; fail "a signature cosign rejects must fail"; fi
+grep -q "does not verify" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no verification failure message"; }
+[ ! -e "$work/sigbad/kaf.exe" ] || fail "installed despite a bad signature"
+rm -f "$release/SHA256SUMS.sigstore.json"
+echo "ok   signature: 404 optional, 500 fatal, verified, rejected"
+
+# Release tags: only v<digit>... made of [0-9A-Za-z.+-] are used to build download URLs
+for badtag in 'v1/../x' 'v1;x' 'v1 x' 'V9.9.9' 'v' 'vx1' 'latest'; do
+  if out=$(run_ps "& '$ps_installer' -Version '$badtag' -InstallDir '$ps_work/badtag' 2>&1"); then echo "$out" | head -c 1500; fail "tag '$badtag' must be rejected"; fi
+  grep -q "bad release tag" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no bad tag message for '$badtag'"; }
+done
+[ ! -e "$work/badtag" ] || fail "something was installed for a bad tag"
+out=$(run_ps "& '$ps_installer' -Version 9.9.9 -InstallDir '$ps_work/baretag' 2>&1") || { echo "$out" | head -c 1500; fail "a bare version must be accepted"; }
+grep -q "kaf v9.9.9 for windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "bare version not turned into a tag"; }
+echo "ok   release tag validation"
 
 # 5. Uninstall
 run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/a' 2>&1" > /dev/null || fail "uninstall failed"
