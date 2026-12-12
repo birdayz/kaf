@@ -58,6 +58,86 @@ fn pointer_shortcuts_neither_bypass_parent_ids_nor_select_unrelated_examples() {
     let c = JsonSchemaCodec::parse(&examples.to_string(), &[]).unwrap();
     c.validate(&json!({"x":42})).unwrap();
     assert!(c.validate(&json!({"x":"42"})).is_err());
+    let c = JsonSchemaCodec::parse_refs(
+        r#"{"$ref":"child.json#/properties/x"}"#,
+        [("child.json", examples.to_string().as_str())],
+    )
+    .unwrap();
+    c.validate(&json!(42)).unwrap();
+    assert!(c.validate(&json!("42")).is_err());
+}
+
+#[test]
+fn external_fragments_are_normalized_before_charging_the_queue() {
+    let url = format!("https://example.test/{}/child.json", "x".repeat(128 * 1024));
+    let refs: Vec<_> = (0..64)
+        .map(|i| json!({"$ref":format!("{i}/leaf.json")}))
+        .collect();
+    for (base, segment, field, selected) in [
+        ("", "examples", "examples", true),
+        ("", "%65xamples", "examples", true),
+        ("", "%65xamples", "%65xamples", false),
+        // A fragment on the base makes referencing reattach, not normalize.
+        ("#v", "%65xamples", "examples", false),
+        ("#v", "%65xamples", "%65xamples", true),
+        ("#v", "a b", "a%20b", true),
+    ] {
+        let root = json!({"$ref":format!("{url}#/{segment}/0")});
+        let child = json!({(field):[{"allOf":refs}]}).to_string();
+        let docs = References::parse([("child.json", child.as_str())]).unwrap();
+        docs.preflight(&root, &uri::from_str(base).unwrap())
+            .unwrap();
+        let result = docs.retrieve(&uri::from_str(&url).unwrap());
+        if selected {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("expanded bytes"), "{base} {segment}: {err}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn node_relative_queue_shortcuts_only_follow_direct_ref_and_schema() {
+    let doc = |example: Json, n| {
+        let node = json!({"$ref":"#/examples/0", "examples":[example]});
+        json!({"allOf":vec![node;n]})
+    };
+    for key in ["$ref", "$schema"] {
+        let target = json!({(key):"child.json"});
+        queue(&doc(target.clone(), 512)).unwrap();
+        let err = queue(&doc(target, 513)).unwrap_err();
+        assert!(err.contains("1024 references"), "{key}: {err}");
+    }
+    for target in [
+        json!({"$dynamicRef":"child.json"}),
+        json!({"$recursiveRef":"#"}),
+        json!({"allOf":[{"$ref":"child.json"}]}),
+    ] {
+        queue(&doc(target, 1024)).unwrap();
+    }
+}
+
+#[test]
+fn root_pointer_queue_inherits_the_id_and_skips_scanned_definitions() {
+    let target = json!({"allOf":vec![json!({"$ref":"leaf.json"});100]});
+    let mut doc = json!({"$ref":"#/examples/0", "examples":[target]});
+    queue(&doc).unwrap();
+    doc["$id"] = json!(format!("https://example.test/{}/", "x".repeat(32 * 1024)));
+    assert!(queue(&doc).unwrap_err().contains("expanded bytes"));
+
+    let def = json!({"allOf":vec![json!({"$ref":"leaf.json"});1023]});
+    queue(&json!({"$ref":"#/$defs/used", "$defs":{"used":def}})).unwrap();
+}
+
+#[test]
+fn queue_node_storage_includes_boolean_schemas() {
+    // One node for the root and one for each allOf member.
+    let n = 8 * 1024 * 1024 / size_of::<Json>() - 1;
+    let mut doc = json!({"allOf":vec![true; n]});
+    queue(&doc).unwrap();
+    doc["allOf"].as_array_mut().unwrap().push(Json::Bool(true));
+    assert!(queue(&doc).unwrap_err().contains("expanded bytes"));
 }
 
 #[test]
@@ -145,6 +225,67 @@ fn schema_dependencies_compile_in_newer_drafts_too() {
 }
 
 #[test]
+fn dependency_arrays_own_the_base_and_keyword_location_in_active_drafts() {
+    let id = format!("https://example.test/{}/", "x".repeat(32 * 1024));
+    let field = "/~".repeat(8 * 1024);
+    let old = "http://json-schema.org/draft-07/schema#";
+    for key in ["dependencies", "dependentRequired"] {
+        let doc = |n| {
+            let fields: serde_json::Map<_, _> = (0..n)
+                .map(|i| (format!("x{i}"), json!(["$ref", "#/examples/0"])))
+                .collect();
+            json!({"$id":id, (key):fields})
+        };
+        let c = JsonSchemaCodec::parse(&doc(200).to_string(), &[]).unwrap();
+        assert!(c.validate(&json!({"x0":1})).is_err());
+        c.validate(&json!({"x0":1,"$ref":true,"#/examples/0":2}))
+            .unwrap();
+        let mut wide = doc(300);
+        compile_only_limit(&wide);
+        wide["$schema"] = json!(old);
+        if key == "dependencies" {
+            compile_only_limit(&wide);
+        } else {
+            JsonSchemaCodec::parse(&wide.to_string(), &[]).unwrap();
+        }
+        // The escaped parent path alone can also exhaust the budget.
+        let mut nested = doc(300);
+        nested.as_object_mut().unwrap().remove("$id");
+        compile_only_limit(&json!({"properties":{(&field):nested}}));
+    }
+}
+
+#[test]
+fn fetched_legacy_tuples_and_additional_items_compile_even_under_2020_12() {
+    let root = r#"{"$ref":"child.json"}"#;
+    let parse = |child: &Json| {
+        JsonSchemaCodec::parse_refs(root, [("child.json", child.to_string().as_str())])
+    };
+    // The fetched target itself owns one copy of the large definition.
+    let leaf = json!({"description":"x".repeat(512 * 1024), "type":"integer"});
+    for tuple in [true, false] {
+        let doc = |n| {
+            let refs = vec![json!({"$ref":"#/$defs/leaf"}); n];
+            if tuple {
+                json!({"$defs":{"leaf":leaf}, "items":refs})
+            } else {
+                json!({"$defs":{"leaf":leaf}, "items":[true], "additionalItems":{"allOf":refs}})
+            }
+        };
+        let c = parse(&doc(14)).unwrap();
+        c.validate(&json!([42, 42])).unwrap();
+        assert!(c.validate(&json!([42, "42"])).is_err());
+        let mut over = doc(15);
+        let err = parse(&over).unwrap_err();
+        assert!(err.contains("expanded bytes"), "tuple={tuple}: {err}");
+        if !tuple {
+            over["items"] = json!({"type":"string"});
+            parse(&over).unwrap().validate(&json!(["s", "s"])).unwrap();
+        }
+    }
+}
+
+#[test]
 fn nested_unevaluated_filters_recompile_children() {
     for key in ["properties", "contains", "allOf"] {
         let mut doc = json!({"$ref":"#/$defs/leaf"});
@@ -169,6 +310,133 @@ fn nested_unevaluated_filters_recompile_children() {
         err.contains("recursive JSON Schema unevaluated filters"),
         "{err}"
     );
+}
+
+#[test]
+fn nested_filters_charge_owned_inline_data_without_compiling_it_as_a_schema() {
+    let big = "x".repeat(512 * 1024);
+    for leaf in [
+        json!({"const":big}),
+        // The validator retains options as well as comparison values.
+        json!({"enum":["x".repeat(256 * 1024)]}),
+        json!({"x-annotation":{"$ref":"not-a-schema", "value":big}}),
+    ] {
+        for array in [false, true] {
+            let mut doc = leaf.clone();
+            for depth in 1..=4 {
+                doc = if array {
+                    json!({"contains":doc,"unevaluatedItems":false})
+                } else {
+                    json!({"properties":{"x":doc},"unevaluatedProperties":false})
+                };
+                if depth == 3 {
+                    JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+                }
+            }
+            // Four doublings: 16 copies plus node overhead exceed 8 MiB.
+            compile_only_limit(&doc);
+        }
+    }
+}
+
+#[test]
+fn filter_reference_counts_and_copies_have_independent_cutoffs() {
+    let sibling = json!({"$ref":"#/$defs/leaf", "unevaluatedProperties":false});
+    for (bytes, n) in [(512 * 1024, 7), (0, 512)] {
+        let mut doc = json!({"$defs":{"leaf":{"description":"x".repeat(bytes)}}, "allOf":vec![sibling.clone();n]});
+        JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+        doc["allOf"].as_array_mut().unwrap().push(sibling.clone());
+        compile_only_limit(&doc);
+    }
+}
+
+#[test]
+fn filter_field_storage_is_additional_to_the_ordinary_location() {
+    let mut doc =
+        json!({"properties":{("x".repeat(4 * 1024 * 1024)):true}, "unevaluatedProperties":true});
+    JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+    doc["unevaluatedProperties"] = Json::Bool(false);
+    compile_only_limit(&doc);
+}
+
+#[test]
+fn inactive_conditionals_and_wrong_draft_references_are_not_filter_cycles() {
+    for filter in ["unevaluatedItems", "unevaluatedProperties"] {
+        for (draft, ignored, active) in [
+            ("2019-09", "$dynamicRef", "$recursiveRef"),
+            ("2020-12", "$recursiveRef", "$dynamicRef"),
+        ] {
+            let mut doc = json!({"$schema":format!("https://json-schema.org/draft/{draft}/schema"), (filter):false, (ignored):"#"});
+            JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+            for branch in ["then", "else"] {
+                doc[branch] = json!({"$ref":"#"});
+                JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+                // The ordinary if validator understands booleans. The separate
+                // conditional filter only exists for object-valued conditions.
+                doc["if"] = Json::Bool(true);
+                JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+                doc["if"] = json!({});
+                let err = JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap_err();
+                assert!(
+                    err.contains("recursive JSON Schema unevaluated filters"),
+                    "{err}"
+                );
+                doc.as_object_mut().unwrap().remove(branch);
+                doc.as_object_mut().unwrap().remove("if");
+            }
+            doc[active] = json!("#");
+            let err = JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap_err();
+            assert!(
+                err.contains("recursive JSON Schema unevaluated filters"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_recompilation_follows_applicators_and_schema_valued_filters() {
+    let target = json!({"$ref":"#/definitions/leaf"});
+    let leaf = json!({"description":"x".repeat(512*1024)});
+    // Max siblings before 16 copies: three visits for the if condition
+    // (regular, filter condition, nested filter), two for branches, and
+    // one for the unevaluated schema, compiled only through its filter.
+    for (sibling, n) in [
+        (json!({"if":target,"then":{},"unevaluatedItems":false}), 5),
+        (json!({"if":{},"then":target,"unevaluatedItems":false}), 7),
+        (
+            json!({"if":{},"else":target,"unevaluatedProperties":false}),
+            7,
+        ),
+        (
+            json!({"dependentSchemas":{"x":{"properties":{"y":target}}},"unevaluatedProperties":false}),
+            7,
+        ),
+        (
+            json!({"additionalProperties":target,"unevaluatedProperties":false}),
+            7,
+        ),
+        (json!({"unevaluatedProperties":target}), 15),
+        (json!({"unevaluatedItems":target}), 15),
+    ] {
+        let mut doc = json!({"definitions":{"leaf":leaf}, "allOf":vec![sibling.clone();n]});
+        JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+        doc["allOf"].as_array_mut().unwrap().push(sibling);
+        compile_only_limit(&doc);
+    }
+    for sibling in [
+        json!({"contains":target, "unevaluatedItems":true}),
+        json!({"additionalProperties":target, "unevaluatedProperties":true}),
+    ] {
+        let mut doc = json!({"definitions":{"leaf":leaf}, "allOf":vec![sibling;15]});
+        JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+        doc["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+        for branch in doc["allOf"].as_array_mut().unwrap() {
+            branch["unevaluatedItems"] = Json::Bool(false);
+            branch["unevaluatedProperties"] = Json::Bool(false);
+        }
+        JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+    }
 }
 
 #[test]

@@ -1,9 +1,7 @@
 //! RFC 0005: a stock Confluent 8.4.1 subject lifecycle, including rejected
 //! writes. Only global listings are projected to the test's own namespace
 //! (and the default context in /contexts); scoped responses are complete.
-use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
 
 use futures::FutureExt;
 use kaf_codec::registry::{
@@ -14,13 +12,12 @@ use kaf_codec::{
     Subject,
     Version::{Latest, Number},
 };
-use kaf_testkit::{Cleanup, now_nanos, unique};
-use serde_json::{Value, json};
-use uuid::Uuid;
+use kaf_testkit::{Cleanup, unique};
+use serde_json::json;
 
 #[path = "common/confluent.rs"]
 mod confluent;
-use confluent::{ACCEPT, Exchange, MEDIA, replay};
+use confluent::{Exchange, Provider, replay};
 
 const RECORDING: &str = include_str!("fixtures/confluent-lifecycle-8.4.1.json");
 const CONTEXT: &str = ".schema-it-lifecycle-1797104255105209052";
@@ -397,113 +394,27 @@ fn lifecycle_writes_are_confined_to_the_guarded_subjects() {
     }
 }
 
-#[derive(Default)]
-struct Bindings {
-    guids: HashMap<Uuid, Uuid>,
-    timestamps: HashMap<u64, u64>,
-}
-
-impl Bindings {
-    fn bind(&mut self, step: &mut Exchange, actual: &Value, started_ms: u128) {
-        let expected = &mut step.response;
-        if let Some(guid) = expected["guid"].as_str() {
-            let captured = Uuid::parse_str(guid).unwrap();
-            // Only registration can introduce a new GUID. A qualified reference
-            // changes its hash with the context; other schemas retain theirs.
-            if step.method == "POST" && step.path.split('?').next().unwrap().ends_with("/versions")
-            {
-                let live = Uuid::parse_str(actual["guid"].as_str().unwrap()).unwrap();
-                assert!(!live.is_nil());
-                assert_eq!(live != captured, expected.get("references").is_some());
-                self.guids.entry(captured).or_insert(live);
-            }
-            expected["guid"] = json!(self.guids[&captured].to_string());
-        }
-        if let Some(captured) = expected["ts"].as_u64() {
-            let live = actual["ts"].as_u64().unwrap();
-            // Allow one minute of clock skew between the runner and provider.
-            assert!(
-                (started_ms - 60_000..=now_nanos() / 1_000_000 + 60_000)
-                    .contains(&u128::from(live))
-            );
-            expected["ts"] = json!(*self.timestamps.entry(captured).or_insert(live));
-            // Version soft deletion gets a new ts with createTs pointing back
-            // to the original. Whole-subject soft deletion retains the old ts.
-            if let Some(created) = expected["createTs"].as_u64() {
-                assert!(live >= self.timestamps[&created]);
-                expected["createTs"] = json!(self.timestamps[&created]);
-            }
-        }
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires a disposable Confluent Schema Registry 8.4.1; run by the integration job"]
 async fn confluent_lifecycle_provider_contract() {
-    let Ok(url) = std::env::var("KAF_TEST_SCHEMA_REGISTRY") else {
-        eprintln!("KAF_TEST_SCHEMA_REGISTRY not set; skipping lifecycle provider contract");
+    let Some(mut provider) = Provider::connect().await else {
         return;
     };
-    let base = reqwest::Url::parse(&url).unwrap();
-    assert!(
-        matches!(base.scheme(), "http" | "https")
-            && base.path() == "/"
-            && base.query().is_none()
-            && base.fragment().is_none()
-            && base.username().is_empty()
-            && base.password().is_none()
-    );
-    let url = url.trim_end_matches('/');
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let provider: Value = http
-        .get(format!("{url}/v1/metadata/version"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(provider["version"], "8.4.1");
-
     let context = format!(".{}", unique("schema-it-lifecycle"));
     let prefix = format!(":{context}:");
-    let guard = Cleanup::registry_only(url);
+    let guard = Cleanup::registry_only(&provider.url);
     // Cleanup runs in registration order. Remove the dependent first.
     let invoice = guard.subject(format!("{prefix}{INVOICE}"));
     let address = guard.subject(format!("{prefix}{ADDRESS}"));
     let tape: Vec<Exchange> = serde_json::from_str(&RECORDING.replace(CONTEXT, &context)).unwrap();
-    let mut bindings = Bindings::default();
-    let started_ms = now_nanos() / 1_000_000;
     let verify = async {
         for mut step in tape {
-            let method = step.method.as_str();
+            let mut actual = provider
+                .exchange(&mut step, |method, path| {
+                    allowed_write(method, path, &address, &invoice)
+                })
+                .await;
             let path = &step.path;
-            if method != "GET" {
-                assert!(
-                    allowed_write(method, path, &address, &invoice),
-                    "unsafe {method} {path}"
-                );
-            }
-            let endpoint = format!("{url}{path}");
-            let request = match (method, &step.request) {
-                ("GET", None) => http.get(endpoint),
-                ("DELETE", None) => http.delete(endpoint),
-                ("PUT", Some(body)) => http.put(endpoint).header("content-type", MEDIA).json(body),
-                ("POST", Some(body)) => {
-                    http.post(endpoint).header("content-type", MEDIA).json(body)
-                }
-                _ => panic!("invalid contract exchange: {method} {path}"),
-            };
-            let response = request.header("accept", ACCEPT).send().await.unwrap();
-            assert_eq!(response.status().as_u16(), step.status, "{method} {path}");
-            assert_eq!(response.headers()["content-type"], MEDIA, "{method} {path}");
-            let mut actual: Value = response.json().await.unwrap();
             // CP keeps empty contexts. Ignore unrelated namespaces in global
             // listings, but retain duplicates so the exact comparison catches them.
             match path.as_str() {
@@ -517,11 +428,9 @@ async fn confluent_lifecycle_provider_contract() {
                     .retain(|v| v.as_str().unwrap().starts_with(&prefix)),
                 _ => {}
             }
-            bindings.bind(&mut step, &actual, started_ms);
             assert_eq!(actual, step.response, "{} {}", step.method, step.path);
         }
-        assert_eq!(bindings.guids.len(), 3);
-        assert_eq!(bindings.guids.values().collect::<HashSet<_>>().len(), 3);
+        provider.assert_guids(3);
     };
     // A provider mismatch while READONLY is active would prevent Cleanup
     // from deleting the subject. Clear our overrides before propagating it.
@@ -529,7 +438,11 @@ async fn confluent_lifecycle_provider_contract() {
         for kind in ["mode", "config"] {
             let path = format!("/{kind}/{address}");
             assert!(allowed_write("DELETE", &path, &address, &invoice));
-            let _ = http.delete(format!("{url}{path}")).send().await;
+            let _ = provider
+                .http
+                .delete(format!("{}{path}", provider.url))
+                .send()
+                .await;
         }
         std::panic::resume_unwind(panic);
     }

@@ -1,8 +1,10 @@
 //! Records in the message browser: from `kaf-core` records (bytes plus the
 //! decoded key and value) to what the views display.
 
+use kaf_core::codec::{Subject, wire};
 use kaf_core::record::decode::{Decoded, SchemaInfo};
 use kaf_core::record::format::DecodedRecord;
+use kaf_core::record_codec::is_schema_header;
 
 use crate::model::{RecordRow, SchemaChip};
 
@@ -25,14 +27,20 @@ pub fn text(b: Option<&[u8]>) -> Option<String> {
     })
 }
 
-fn chip(d: Option<&Decoded>) -> Option<SchemaChip> {
-    let s: &SchemaInfo = d?.schema.as_ref()?;
-    Some(SchemaChip {
+pub(crate) fn chip(s: &SchemaInfo) -> SchemaChip {
+    SchemaChip {
         format: s.format.clone(),
         id: s.id,
-        subject: s.subject.clone(),
+        guid: s.guid.clone(),
+        source: s.source.clone(),
+        message_type: s.message_type.clone(),
+        context: s.context.clone(),
+        subject: s
+            .subject
+            .as_deref()
+            .map(|name| Subject::parse(name, s.context.as_deref()).qualified()),
         version: s.version,
-    })
+    }
 }
 
 /// Whether `text` shows the bytes as a hex preview instead of themselves.
@@ -40,11 +48,34 @@ fn is_binary(b: Option<&[u8]>) -> bool {
     b.is_some_and(|b| std::str::from_utf8(b).is_err())
 }
 
-/// A schema-decoded value is shown as its JSON; everything else as text.
-fn shown(bytes: Option<&[u8]>, decoded: Option<&Decoded>) -> Option<String> {
-    match decoded {
-        Some(d) if d.schema.is_some() => Some(d.json.get().to_string()),
-        _ => text(bytes),
+/// A failed registry lookup can leave valid UTF-8 (even valid JSON). Don't
+/// expose the fallback bytes in previews, exports or the copy editor.
+pub(crate) fn unresolved(d: &DecodedRecord, key: bool) -> bool {
+    let r = &d.record;
+    let (decoded, bytes, header) = if key {
+        (&d.key, &r.key, wire::KEY_SCHEMA_ID_HEADER)
+    } else {
+        (&d.value, &r.value, wire::VALUE_SCHEMA_ID_HEADER)
+    };
+    decoded.as_ref().is_none_or(|x| x.schema.is_none())
+        && (r.headers.iter().any(|h| h.key == header)
+            || bytes
+                .as_deref()
+                .is_some_and(|b| matches!(wire::parse_prefix(b), wire::Prefix::Registry(_))))
+}
+
+fn shown(d: &DecodedRecord, key: bool) -> Option<String> {
+    let (decoded, bytes) = if key {
+        (&d.key, &d.record.key)
+    } else {
+        (&d.value, &d.record.value)
+    };
+    if let Some(value) = decoded.as_ref().filter(|x| x.schema.is_some()) {
+        Some(value.json.get().to_string())
+    } else if bytes.is_some() && unresolved(d, key) {
+        Some("<schema unresolved>".into())
+    } else {
+        text(bytes.as_deref())
     }
 }
 
@@ -60,7 +91,7 @@ pub fn row(d: &DecodedRecord) -> RecordRow {
         binary.push("value".to_string());
     }
     for h in &r.headers {
-        if is_binary(h.value.as_deref()) {
+        if !is_schema_header(&h.key) && is_binary(h.value.as_deref()) {
             binary.push(format!("header {}", h.key));
         }
     }
@@ -69,15 +100,25 @@ pub fn row(d: &DecodedRecord) -> RecordRow {
         partition: r.partition,
         offset: r.offset,
         timestamp_ms: r.timestamp,
-        key: shown(r.key.as_deref(), d.key.as_ref()),
-        value: shown(r.value.as_deref(), d.value.as_ref()),
+        key: shown(d, true),
+        value: shown(d, false),
         headers: r
             .headers
             .iter()
-            .map(|h| (h.key.clone(), text(h.value.as_deref())))
+            .map(|h| {
+                let shown = if is_schema_header(&h.key) {
+                    h.value.as_deref().map(|v| {
+                        wire::parse_header_value(v)
+                            .map_or_else(|| "<invalid schema ID>".into(), |id| id.to_string())
+                    })
+                } else {
+                    text(h.value.as_deref())
+                };
+                (h.key.clone(), shown)
+            })
             .collect(),
-        key_schema: chip(d.key.as_ref()),
-        value_schema: chip(d.value.as_ref()),
+        key_schema: d.key.as_ref().and_then(|v| v.schema.as_ref()).map(chip),
+        value_schema: d.value.as_ref().and_then(|v| v.schema.as_ref()).map(chip),
     }
 }
 

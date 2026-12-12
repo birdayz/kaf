@@ -62,6 +62,7 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
 }
 
@@ -78,6 +79,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
         }
     }
@@ -232,7 +234,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -394,11 +396,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() - self.scroll_x + last_layout.x_for_index(range.start),
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() - self.scroll_x + last_layout.x_for_index(range.end),
                 bounds.bottom(),
             ),
         ))
@@ -412,7 +414,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -423,6 +425,7 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -515,12 +518,25 @@ impl Element for TextElement {
         } else {
             line.x_for_index(cursor)
         };
+        // Long selectors and JSON documents must remain editable past the
+        // right edge. Translate hit testing and IME positions by the same amount.
+        let width = (bounds.size.width - px(2.)).max(px(0.));
+        let scroll_x = if input.focus_handle.is_focused(window) {
+            input
+                .scroll_x
+                .min(cursor_pos)
+                .min((line.width - width).max(px(0.)))
+                .max(cursor_pos - width)
+        } else {
+            px(0.)
+        };
+        let left = bounds.left() - scroll_x;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top() + px(1.)),
+                        point(left + cursor_pos, bounds.top() + px(1.)),
                         size(px(1.5), bounds.bottom() - bounds.top() - px(2.)),
                     ),
                     theme.accent,
@@ -530,14 +546,8 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     theme.selection_border.opacity(0.45),
                 )),
@@ -546,6 +556,7 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            scroll_x,
             cursor,
             selection,
         }
@@ -574,7 +585,7 @@ impl Element for TextElement {
             return;
         };
         let _ = line.paint(
-            bounds.origin,
+            point(bounds.left() - prepaint.scroll_x, bounds.top()),
             window.line_height(),
             gpui::TextAlign::Left,
             None,
@@ -589,6 +600,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = prepaint.scroll_x;
         });
     }
 }

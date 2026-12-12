@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use apache_avro::schema::Name;
 use prost_reflect::{DescriptorPool, MessageDescriptor, Value as PValue};
 use serde_json::Value as Json;
 
@@ -89,16 +90,26 @@ impl Contract {
         };
         match schema.schema_type {
             SchemaType::Avro => {
+                let mut names = AvroNames::default();
                 for text in references
                     .iter()
                     .map(|(_, text)| *text)
                     .chain([schema.schema.as_str()])
                 {
-                    if let Ok(j) = serde_json::from_str::<Json>(text) {
-                        let m = avro_mask(&mut ctx, &j, "", &mut c.named);
-                        c.root = m;
-                    }
+                    let Ok(j) = serde_json::from_str::<Json>(text) else {
+                        return Some(Self::whole());
+                    };
+                    let Ok(mask) = avro_mask(&mut ctx, &j, None, &mut names) else {
+                        return Some(Self::whole());
+                    };
+                    c.root = mask;
                 }
+                // Only a known, untagged type may be missing from the mask.
+                // Check after all definitions, including recursive types.
+                if !names.referenced.is_subset(&names.defined) {
+                    return Some(Self::whole());
+                }
+                c.named = names.masks;
             }
             SchemaType::Json => {
                 c.root = json_mask(&mut ctx, &schema.schema, references)
@@ -434,76 +445,80 @@ const AVRO_PRIMITIVES: &[&str] = &[
     "null", "boolean", "int", "long", "float", "double", "bytes", "string",
 ];
 
-/// The mask of an Avro schema node; named records are stored in `named`.
-fn avro_mask(ctx: &mut Ctx, s: &Json, ns: &str, named: &mut HashMap<String, Mask>) -> Option<Mask> {
-    match s {
+#[derive(Default)]
+struct AvroNames {
+    defined: HashSet<Name>,
+    referenced: HashSet<Name>,
+    masks: HashMap<String, Mask>,
+}
+
+/// Use the writer parser's name resolution for both declarations and uses:
+/// even in a namespace, a leading dot explicitly selects the null namespace.
+fn avro_mask(
+    ctx: &mut Ctx,
+    s: &Json,
+    ns: Option<&str>,
+    names: &mut AvroNames,
+) -> Result<Option<Mask>, ()> {
+    Ok(match s {
         Json::String(n) if AVRO_PRIMITIVES.contains(&n.as_str()) => None,
-        Json::String(n) => Some(Mask::Named(qualify(n, ns))),
+        Json::String(n) => {
+            let name = Name::new_with_enclosing_namespace(n, ns).map_err(|_| ())?;
+            let mask = Mask::Named(name.fullname(None));
+            names.referenced.insert(name);
+            Some(mask)
+        }
         Json::Array(branches) => {
-            let ms: Vec<Mask> = branches
-                .iter()
-                .filter_map(|b| avro_mask(ctx, b, ns, named))
-                .collect();
+            let mut ms = Vec::new();
+            for branch in branches {
+                ms.extend(avro_mask(ctx, branch, ns, names)?);
+            }
             (!ms.is_empty()).then_some(Mask::Union(ms))
         }
         Json::Object(o) => match o.get("type").and_then(Json::as_str) {
-            Some("record" | "error") => {
-                let name = o.get("name").and_then(Json::as_str).unwrap_or_default();
-                // An Avro fullname overrides an explicit namespace as well
-                // as the enclosing namespace, including for nested records.
-                let ns = name
-                    .rsplit_once('.')
-                    .map(|(n, _)| n)
-                    .or_else(|| o.get("namespace").and_then(Json::as_str))
-                    .unwrap_or(ns);
-                let full = qualify(name, ns);
+            Some(kind @ ("record" | "enum" | "fixed")) => {
+                let name = Name::new_with_enclosing_namespace(
+                    s["name"].as_str().ok_or(())?,
+                    s["namespace"].as_str().or(ns),
+                )
+                .map_err(|_| ())?;
+                if !names.defined.insert(name.clone()) {
+                    return Err(());
+                }
+                if kind != "record" {
+                    return Ok(None);
+                }
+                let full = name.fullname(None);
                 let mut fields = Vec::new();
-                for f in o
-                    .get("fields")
-                    .and_then(Json::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let fname = f.get("name").and_then(Json::as_str).unwrap_or_default();
+                for f in s["fields"].as_array().ok_or(())? {
+                    let fname = f["name"].as_str().ok_or(())?;
                     let key = format!("{full}.{fname}");
                     // Even a masked field can define a named type used by
                     // later, untagged fields. Discover those definitions first.
-                    let nested = f.get("type").and_then(|t| avro_mask(ctx, t, ns, named));
+                    let nested = avro_mask(ctx, &f["type"], name.namespace(), names)?;
                     if str_list(f.get("confluent:tags")).is_none_or(|tags| ctx.covers(tags, &key)) {
                         fields.push((fname.to_string(), Mask::Encrypted));
                     } else if let Some(m) = nested {
                         fields.push((fname.to_string(), m));
                     }
                 }
-                let m = (!fields.is_empty()).then_some(Mask::Record(fields));
-                if let Some(m) = &m {
-                    named.insert(full.clone(), m.clone());
-                    return Some(Mask::Named(full));
+                if fields.is_empty() {
+                    return Ok(None);
                 }
-                None
+                names.masks.insert(full.clone(), Mask::Record(fields));
+                Some(Mask::Named(full))
             }
-            Some("array") => o
-                .get("items")
-                .and_then(|i| avro_mask(ctx, i, ns, named))
-                .map(|m| Mask::Items(Box::new(m))),
-            Some("map") => o
-                .get("values")
-                .and_then(|i| avro_mask(ctx, i, ns, named))
-                .map(|m| Mask::Items(Box::new(m))),
+            Some("array") => {
+                avro_mask(ctx, &s["items"], ns, names)?.map(|m| Mask::Items(Box::new(m)))
+            }
+            Some("map") => {
+                avro_mask(ctx, &s["values"], ns, names)?.map(|m| Mask::Items(Box::new(m)))
+            }
             // Logical types and nested "type": {...} wrappers.
-            Some(_) => o.get("type").and_then(|t| avro_mask(ctx, t, ns, named)),
-            None => o.get("type").and_then(|t| avro_mask(ctx, t, ns, named)),
+            _ => avro_mask(ctx, &s["type"], ns, names)?,
         },
-        _ => None,
-    }
-}
-
-fn qualify(name: &str, ns: &str) -> String {
-    if name.contains('.') || ns.is_empty() {
-        name.to_string()
-    } else {
-        format!("{ns}.{name}")
-    }
+        _ => return Err(()),
+    })
 }
 
 // ---- JSON Schema ----
@@ -513,24 +528,14 @@ fn qualify(name: &str, ns: &str) -> String {
 fn json_mask(ctx: &mut Ctx, schema: &str, references: &[(&str, &str)]) -> Result<Option<Mask>, ()> {
     let root = serde_json::from_str(schema).map_err(|_| ())?;
     let docs = References::parse(references.iter().copied()).map_err(|_| ())?;
-    // A pointer can skip the node that introduces a different base URI.
-    let default = referencing::Draft::default()
-        .detect(&root)
-        .map_err(|_| ())?;
-    if std::iter::once(&root)
-        .chain(docs.documents())
-        .any(|node| has_resource_id(node, default))
-    {
-        return Err(());
-    }
-    let mut budget = Budget::new(4096);
-    let base = referencing::uri::from_str("").map_err(|_| ())?;
     let doc = Document {
         root: &root,
-        base: &base,
+        base: referencing::uri::from_str("").map_err(|_| ())?,
         docs: &docs,
     };
-    let root_mask = json_mask_node(ctx, &root, doc, "$", 0, &mut budget)?;
+    doc.check_resources()?;
+    let mut budget = Budget::new(4096);
+    let root_mask = json_mask_node(ctx, &root, &doc, "$", 0, &mut budget)?;
     if ctx.json_paths.is_empty() {
         return Ok(root_mask);
     }
@@ -552,33 +557,104 @@ fn declares_resource(node: &Json) -> bool {
         .any(|key| node.get(key).is_some_and(Json::is_string))
 }
 
-fn has_resource_id(node: &Json, default: referencing::Draft) -> bool {
-    let Ok(draft) = default.detect(node) else {
-        return true;
-    };
-    declares_resource(node)
-        || draft
-            .subresources_of(node)
-            .any(|s| has_resource_id(s, draft))
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Document<'a> {
     root: &'a Json,
-    base: &'a referencing::Uri<String>,
+    base: referencing::Uri<String>,
     docs: &'a References,
+}
+
+impl<'a> Document<'a> {
+    fn resolve(&self, r: &str, budget: &mut Budget) -> Result<(Self, &'a Json), ()> {
+        // A URI fragment is percent-decoded before JSON pointer lookup.
+        // Never follow a literal escape or guess the base of an embedded ID.
+        budget.charge(r.len() + self.base.as_str().len())?;
+        if r.contains('%') {
+            return Err(());
+        }
+        let (name, path) = r.split_once('#').unwrap_or((r, ""));
+        let next = if name.is_empty() {
+            self.clone()
+        } else {
+            // Use each registered document's retrieval URI as its next base.
+            let base =
+                referencing::uri::resolve_against(&self.base.borrow(), name).map_err(|_| ())?;
+            let root = self.docs.lookup(&base).map_err(|_| ())?;
+            Self {
+                root,
+                base,
+                docs: self.docs,
+            }
+        };
+        let target = referencing::pointer(next.root, path).ok_or(())?;
+        Ok((next, target))
+    }
+
+    // A pointer may skip a change of base, or select a schema in what would
+    // otherwise be instance data. An ID in that subtree can shadow a binding
+    // used elsewhere, even under $defs or a field the mask already covers.
+    fn check_resources(&self) -> Result<(), ()> {
+        let default = referencing::Draft::default()
+            .detect(self.root)
+            .map_err(|_| ())?;
+        let mut budget = Budget::new(65_536);
+        let mut pending = vec![(self.clone(), self.root)];
+        let mut seen = HashSet::with_capacity(self.docs.documents().count() + 1);
+        while let Some((doc, resource)) = pending.pop() {
+            if !seen.insert((doc.base.clone(), std::ptr::from_ref(resource))) {
+                continue;
+            }
+            // referencing detects a draft at each document and separately
+            // queued fragment, not at every child of that resource.
+            let draft = default.detect(resource).map_err(|_| ())?;
+            budget.visit()?;
+            let mut nodes = vec![resource];
+            while let Some(node) = nodes.pop() {
+                if declares_resource(node) || draft.detect(node).is_err() {
+                    return Err(());
+                }
+                for child in draft.subresources_of(node) {
+                    budget.visit()?;
+                    nodes.push(child);
+                }
+                if let Some(r) = node.get("$ref").and_then(Json::as_str) {
+                    let (next, target) = doc.resolve(r, &mut budget)?;
+                    // The writer already occupies its retrieval URI. A
+                    // registered binding there cannot take precedence.
+                    if next.base == self.base && !std::ptr::eq(next.root, self.root) {
+                        return Err(());
+                    }
+                    // While collecting external resources, referencing also
+                    // follows direct refs at a node-relative pointer. A second
+                    // target could load resources unseen by the field walk.
+                    if let Some(path) = r.strip_prefix('#')
+                        && !path.is_empty()
+                        && let Some(other) = referencing::pointer(node, path)
+                        && !std::ptr::eq(other, target)
+                        && (other["$ref"].is_string() || other["$schema"].is_string())
+                    {
+                        return Err(());
+                    }
+                    if next.base != doc.base && !std::ptr::eq(target, next.root) {
+                        pending.push((next.clone(), next.root));
+                    }
+                    pending.push((next, target));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn json_mask_node(
     ctx: &mut Ctx,
     s: &Json,
-    document: Document<'_>,
+    document: &Document<'_>,
     instance: &str,
     depth: usize,
     budget: &mut Budget,
 ) -> Result<Option<Mask>, ()> {
     budget.visit()?;
-    let Document { root, base, docs } = document;
     let Some(o) = s.as_object() else {
         return Ok(None);
     };
@@ -623,30 +699,8 @@ fn json_mask_node(
     }
     let mut parts = Vec::new();
     if let Some(r) = o.get("$ref").and_then(Json::as_str) {
-        // A URI fragment is percent-decoded before JSON pointer lookup.
-        // Never follow a literal escape or guess the base of an embedded ID.
-        budget.charge(r.len())?;
-        if r.contains('%') {
-            return Err(());
-        }
-        let (name, path) = r.split_once('#').unwrap_or((r, ""));
-        let resolved;
-        let (doc, uri) = if name.is_empty() {
-            (root, base)
-        } else {
-            // Use the same URI resolution as the validator, including the
-            // retrieval URI of each registered document as its next base.
-            budget.charge(base.as_str().len())?;
-            resolved = referencing::uri::resolve_against(&base.borrow(), name).map_err(|_| ())?;
-            (docs.lookup(&resolved).map_err(|_| ())?, &resolved)
-        };
-        let target = doc.pointer(path).ok_or(())?;
-        let next = Document {
-            root: doc,
-            base: uri,
-            docs,
-        };
-        if let Some(m) = json_mask_node(ctx, target, next, instance, depth + 1, budget)? {
+        let (next, target) = document.resolve(r, budget)?;
+        if let Some(m) = json_mask_node(ctx, target, &next, instance, depth + 1, budget)? {
             parts.push(m);
         }
     }
@@ -907,6 +961,28 @@ mod tests {
         let mut large = Json::Array(vec![person; 513]);
         assert_eq!(c.mask(&mut large), ["$"]);
         assert_eq!(large, ENCRYPTED);
+    }
+
+    #[test]
+    fn unresolved_avro_names_are_not_untagged_types() {
+        for (reference, whole) in [("Country", false), ("Code", false), (".Country", true)] {
+            let source = json!({"type":"record","name":"shop.User","fields":[
+                {"name":"ssn","type":"string","confluent:tags":["PII"]},
+                {"name":"country","type":{"type":"enum","name":"Country","symbols":["DE"]}},
+                {"name":"code","type":{"type":"fixed","name":"Code","size":2}},
+                {"name":"other","type":reference}]});
+            let s = schema(SchemaType::Avro, &source.to_string(), encrypt_pii(), None);
+            let c = Contract::of(&s, &[]).unwrap();
+            let mut value = json!({"ssn":"private", "country":"DE", "code":"DE", "other":"DE"});
+            let paths = c.mask(&mut value);
+            if whole {
+                assert_eq!(paths, ["$"]);
+                assert_eq!(value, ENCRYPTED);
+            } else {
+                assert_eq!(paths, ["ssn"]);
+                assert_eq!(value["other"], "DE");
+            }
+        }
     }
 
     #[test]

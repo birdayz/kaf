@@ -214,8 +214,19 @@ Remove the local override before checking other clusters or installing the MCP s
 unset KAF_SCHEMA_REGISTRY
 ```
 
-`kaf schema check`, `diff`, `compat`, `export` and `import` are described in
-[RFC 0005](rfc/0005-schema-registry.md).
+**Backups and migration.** Export to a fresh, private directory. The schema inspector
+redacts sensitive properties and summarizes rules, but backup files contain full contracts.
+Preview an import before registering the active versions in the destination context:
+
+```sh
+kaf schema export ./billing-backup --context billing
+kaf schema import ./billing-backup --context staging --dry-run
+kaf schema import ./billing-backup --context staging
+```
+
+Import registers dependencies first and updates reference versions. It does not preserve
+numeric IDs. See [RFC 0005](rfc/0005-schema-registry.md) for compatibility checks,
+diffs and registry settings.
 
 ## Add a cluster
 
@@ -327,9 +338,31 @@ without a cluster.
 | `m` | Message browser of the selected topic |
 | `f`, `s`, `P` | Messages: follow, seek (same syntax as `consume --offset`), choose partitions |
 | `e`, `y` | Messages: export as jsonl, copy value |
-| `p`, `c`, `d` | Produce, create topic, delete topic (confirmed; refused on `read-only` clusters) |
+| `p`, `c`, `d` | Topics: produce, create topic, delete topic |
+| `p`, `c` | Messages: produce a new record or a copy of the selected record |
+| `S`, `K` | Messages: inspect the value or key schema |
+| `C`, `a` | Schemas: choose a context, open registry actions |
+| `i`, `d` | Subject: inspect the contract, compare with the previous version |
 | `ctrl-k` | Command palette |
 | `?`, `q` | Help for the current view, quit |
+
+### Produce with a schema
+
+Press `Ctrl-G` in the producer to edit schema settings. Select a key and value writer
+independently: `auto`, a subject such as `:.billing:orders-value@2`, `id:42` or `guid:UUID`.
+Enter a full message name for Protobuf if needed. Choose `prefix`, `prefix-guid` or `header`
+for the ID placement. `Ctrl-G` returns to the message. Enter JSON for each schema-backed
+field, including quotes around strings. Press `Ctrl-S` to submit.
+
+On a copy, blank schema settings keep the original writers and framing. Masked records and
+unresolved schema frames cannot be copied. For an exact byte copy, use the CLI with
+`consume --exact -o jsonl`. A `read-only` cluster blocks producing and registry changes.
+
+The [desktop preview](gui-spikes/gpui.md#run-it) has the same schema options. In either
+interface, use **Schemas → Actions** to look up an ID or GUID, check or register a schema
+file with references, change compatibility or mode, delete versions, export or import.
+Choosing a context in the browser does not change the cluster profile. Check the qualified
+subject and destination context before confirming a write.
 
 ## MCP server
 

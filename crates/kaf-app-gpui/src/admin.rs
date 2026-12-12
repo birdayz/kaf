@@ -12,6 +12,9 @@ use kaf_core::client::{Client, GroupDescription, LagBasis, OffsetPlan, OffsetTar
 use kaf_core::codec::registry::RegistryError;
 use kaf_core::codec::{RegistryClient, Subject, Version};
 use kaf_core::plans::PlanStore;
+use kaf_core::profile::Profile;
+use kaf_core::record::partitioner::Strategy;
+use kaf_core::schema_registry::{display_metadata, display_rules};
 use tokio::sync::mpsc;
 
 use crate::model::*;
@@ -675,6 +678,76 @@ async fn delete_group_inner(ctx: &Ctx, group: &str) -> Result<String, String> {
     Ok(format!("Deleted group {group}"))
 }
 
+pub async fn produce(ctx: Ctx, profile: Option<Profile>, req: u64, draft: Produce) {
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        send_record(&ctx, profile.as_ref(), draft),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err("Timed out. Check the topic before retrying: delivery is unknown.".into())
+    });
+    let _ = ctx
+        .tx
+        .send(Msg::Produced {
+            cluster: ctx.cluster,
+            req,
+            result,
+        })
+        .await;
+}
+
+async fn send_record(
+    ctx: &Ctx,
+    profile: Option<&Profile>,
+    mut draft: Produce,
+) -> Result<String, String> {
+    if ctx.read_only || profile.is_some_and(|p| p.cluster.read_only) {
+        return Err(read_only_error(ctx));
+    }
+    let profile = profile.ok_or("Choose a real cluster to produce records.")?;
+    let client = ctx.client.as_ref().ok_or_else(not_connected)?;
+    if draft.record.key.is_none() && draft.record.value.is_none() {
+        return Err("A tombstone needs a key.".into());
+    }
+    let (registry, options) = if draft.encoding.uses_registry() {
+        (
+            Some(registry_of(ctx).map_err(|e| e.message)?),
+            profile.encoder_options().map_err(|e| e.to_string())?,
+        )
+    } else {
+        (None, Default::default())
+    };
+    draft
+        .encoding
+        .encode(registry, options, &draft.topic, &mut draft.record)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Partition the encoded key including its wire prefix (RFC 0006).
+    let strategy: Strategy = profile
+        .cluster
+        .partitioner
+        .as_deref()
+        .unwrap_or("java")
+        .parse::<Strategy>()
+        .map_err(|e| e.to_string())?;
+    let producer = client
+        .producer(&kaf_core::client::ProducerOptions {
+            partitioner: strategy.record_partitioner(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let delivered = async { producer.enqueue(&draft.topic, draft.record).await?.await }.await;
+    let _ = producer.close().await;
+    let d = delivered.map_err(|e| e.to_string())?;
+    let mut message = format!("Produced to {} · partition {}", draft.topic, d.partition);
+    if d.offset >= 0 {
+        message.push_str(&format!(" · offset {}", d.offset));
+    }
+    Ok(message)
+}
+
 // ---- schemas -----------------------------------------------------------------
 
 /// What went wrong, in the user's terms: unreachable, auth, server error, not a
@@ -795,6 +868,27 @@ fn registry_of(ctx: &Ctx) -> Result<Arc<RegistryClient>, Failure> {
     }
 }
 
+pub async fn schema_action(ctx: Ctx, req: u64, action: kaf_core::schema_admin::SchemaAction) {
+    let result = if ctx.synth.is_some() {
+        Err("Choose a real cluster to use schema actions.".into())
+    } else if ctx.read_only && action.kind.writes_registry() {
+        Err(read_only_error(&ctx))
+    } else {
+        match registry_of(&ctx) {
+            Ok(r) => action.execute(&r, ctx.read_only).await,
+            Err(f) => Err(f.message),
+        }
+    };
+    let _ = ctx
+        .tx
+        .send(Msg::SchemaResult {
+            cluster: ctx.cluster,
+            req,
+            result,
+        })
+        .await;
+}
+
 pub async fn list_subjects(ctx: Ctx, context: Option<String>) {
     let started = Instant::now();
     let result = list_subjects_inner(&ctx, context.as_deref())
@@ -827,6 +921,13 @@ async fn list_subjects_inner(
     let r = registry_of(ctx)?;
     let fail = |e: RegistryError| registry_failure(&e, &r);
     let mut subjects = r.subjects(context, false).await.map_err(fail)?;
+    // A scoped endpoint can return unqualified names. Retain the selected
+    // context through list enrichment, navigation and reference resolution.
+    if let Some(context) = context {
+        for name in &mut subjects {
+            *name = Subject::parse(name, Some(context)).qualified();
+        }
+    }
     subjects.sort();
     Ok(SubjectsSnapshot {
         url: r.url(),
@@ -892,9 +993,9 @@ pub async fn enrich_subjects(ctx: Ctx, names: Vec<String>, generation: u64) {
     }
 }
 
-pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool) {
+pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool, want: Option<i32>) {
     let started = Instant::now();
-    let result = subject_detail_inner(&ctx, &name, show_deleted)
+    let result = subject_detail_inner(&ctx, &name, show_deleted, want)
         .await
         .map(|mut d| {
             d.elapsed = started.elapsed();
@@ -917,6 +1018,7 @@ async fn subject_detail_inner(
     ctx: &Ctx,
     name: &str,
     show_deleted: bool,
+    want: Option<i32>,
 ) -> Result<SubjectDetail, Failure> {
     if let Some(s) = &ctx.synth {
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -941,8 +1043,11 @@ async fn subject_detail_inner(
         all.sort_unstable();
     }
     let skip = all.len().saturating_sub(MAX_VERSIONS);
+    // A chip may refer to a writer older than the most recent 60. Never
+    // silently navigate to the latest version in its place.
+    let pinned = want.filter(|v| all[..skip].contains(v));
     let mut versions = Vec::new();
-    for n in &all[skip..] {
+    for n in pinned.iter().chain(&all[skip..]) {
         let deleted = !live.contains(n);
         let v = r
             .version(&subject, Version::Number(*n), deleted)
@@ -956,8 +1061,22 @@ async fn subject_detail_inner(
             references: v
                 .references
                 .iter()
-                .map(|x| (x.name.clone(), x.subject.clone(), x.version))
+                .map(|x| {
+                    (
+                        x.name.clone(),
+                        Subject::parse(&x.subject, Some(&subject.context)).qualified(),
+                        x.version,
+                    )
+                })
                 .collect(),
+            contract: serde_json::to_string_pretty(&serde_json::json!({
+                "subject": subject.qualified(), "version": v.version, "id": v.id, "guid": v.guid,
+                "references": v.references,
+                "metadata": v.metadata.as_ref().map(display_metadata),
+                "ruleSet": v.rule_set.as_ref().map(display_rules),
+            }))
+            .unwrap_or_default()
+            .into(),
             deleted,
         });
     }

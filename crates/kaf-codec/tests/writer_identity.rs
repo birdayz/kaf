@@ -1,5 +1,5 @@
-//! Deliberately inconsistent registry responses, separate from the provider
-//! contract. A failed selector may still teach the next row about protection.
+//! Writer identity and protection across lookups. Synthetic conflicts complement
+//! the live registration test: a failed selector can still protect a cached row.
 use std::sync::Arc;
 
 use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryConfig, SchemaType};
@@ -538,8 +538,10 @@ async fn a_disagreeing_endpoint_still_protects_its_own_requested_identity() {
 }
 
 #[tokio::test]
-async fn only_the_last_agreeing_reply_supplies_the_rule_before_metadata_fails() {
-    for from_guid in [true, false] {
+async fn an_agreed_guid_links_the_cached_id_before_metadata_reconciliation() {
+    // With a GUID selector and only the global rule, neither the ID endpoint
+    // nor the cached subject supplies protection. The link must survive failure.
+    for (from_guid, local_rule) in [(true, true), (true, false), (false, false)] {
         let public = json!({"subject":"a","version":1,"id":7,"schemaType":"JSON","schema":PII});
         let mut subject = public.clone();
         subject["subject"] = json!("b");
@@ -547,7 +549,7 @@ async fn only_the_last_agreeing_reply_supplies_the_rule_before_metadata_fails() 
         subject["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
         let mut local = json!({"guid":G,"schemaType":"JSON","schema":PII,"metadata":{}});
         let mut global = subject.clone();
-        if from_guid {
+        if local_rule {
             local["ruleSet"] = rules();
         } else {
             global["ruleSet"] = rules();
@@ -649,6 +651,134 @@ async fn decoder_discovery_protects_the_cached_encoder_only_in_its_context() {
     assert_eq!(decoded.value, "<encrypted>");
     check(&enc, &billing, true);
     check(&enc, &other, false);
+}
+
+#[tokio::test]
+async fn denied_id_inherits_a_rejected_global_rule_via_a_subject() {
+    let subject =
+        json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":PII});
+    let global = json!({"id":0,"guid":G,"schemaType":"JSON","schema":PII,"ruleSet":rules()});
+    let m = serve(vec![
+        route(
+            "GET",
+            "/schemas/ids/7",
+            403,
+            r#"{"error_code":403,"message":"denied"}"#,
+        ),
+        route(
+            "GET",
+            "/subjects/s/versions/latest",
+            200,
+            &subject.to_string(),
+        ),
+        route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &global.to_string(),
+        ),
+    ])
+    .await;
+    let client = reg(&m.url);
+    let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+    let frame = [("__value_schema_id", Some([0_u8, 0, 0, 0, 7]))];
+    let payload = br#"{"ssn":"private-123"}"#;
+    assert!(
+        dec.decode("t", &frame, payload, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = encoder(&client, IdPlacement::Prefix)
+        .resolve("t", &sel("s"), false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.registry(),
+            Some(kaf_codec::RegistryError::InvalidResponse { .. })
+        ),
+        "{err}"
+    );
+    // There is no successful numeric response to supply either format or rule.
+    let masked = dec
+        .decode_prepared("t", &frame, payload, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(masked.value, "<encrypted>");
+    let info = masked.schema.unwrap();
+    assert_eq!(info.format, SchemaType::Json);
+    assert_eq!(info.encrypted, ["$"]);
+    assert_eq!((info.id, info.guid, info.subject), (Some(7), None, None));
+}
+
+#[tokio::test]
+#[ignore = "requires Confluent Schema Registry with GUIDs; run in CI"]
+async fn confluent_registration_protects_already_decoded_id_and_guid() {
+    let Ok(url) = std::env::var("KAF_TEST_SCHEMA_REGISTRY") else {
+        eprintln!("KAF_TEST_SCHEMA_REGISTRY not set; skipping cached writer protection test");
+        return;
+    };
+    let guard = kaf_testkit::Cleanup::registry_only(&url);
+    let topic = kaf_testkit::unique("schema-it-writer");
+    let mut config = RegistryConfig::new(&url);
+    config.context = format!(".{topic}");
+    let subject = Subject::in_context(format!("{topic}-value"), &config.context);
+    guard.subject(subject.qualified());
+    let client = Arc::new(RegistryClient::new(config).unwrap());
+    let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+    let mut file = NewSchema::new(
+        SchemaType::Json,
+        json!({
+            "title":topic,"type":"object",
+            "properties":{"ssn":{"type":"string","confluent:tags":["PII"]}}
+        })
+        .to_string(),
+    );
+    let writer = client.register(&subject, &file, false).await.unwrap();
+    let guid = uuid::Uuid::parse_str(writer.guid.as_deref().unwrap()).unwrap();
+    let headers = [
+        [vec![0], writer.id.to_be_bytes().to_vec()].concat(),
+        [vec![1], guid.as_bytes().to_vec()].concat(),
+    ];
+    for protected in [false, true] {
+        if protected {
+            // Stock CP 8.4.1 accepts but drops ruleSet. The shared client must
+            // retain the input rule even when the cached GETs lack it.
+            file.rule_set = Some(json!({"domainRules":[{"name":"enc","type":"ENCRYPT",
+                "kind":"TRANSFORM","mode":"WRITEREAD","tags":["PII"]}]}));
+            let registered = encoder(&client, IdPlacement::Prefix)
+                .from_file(&topic, &file, Some(subject.clone()), true, false, None)
+                .await
+                .unwrap();
+            assert_eq!(registered.info.id, Some(writer.id));
+            assert_eq!(registered.info.guid, writer.guid);
+        }
+        for header in &headers {
+            let decoded = dec
+                .decode(
+                    &topic,
+                    &[("__value_schema_id", Some(header))],
+                    br#"{"ssn":"example"}"#,
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let info = decoded.schema.unwrap();
+            if protected {
+                assert_eq!(decoded.value, "<encrypted>");
+                assert_eq!(info.encrypted, ["$"]);
+                assert_eq!(info.guid, (header[0] == 1).then(|| guid.to_string()));
+            } else {
+                assert_eq!(decoded.value, json!({"ssn":"example"}));
+                assert_eq!(info.guid, writer.guid);
+            }
+            assert_eq!(info.id, (header[0] == 0).then_some(writer.id));
+            assert_eq!(info.context.as_deref(), Some(subject.context.as_str()));
+        }
+    }
 }
 
 #[tokio::test]

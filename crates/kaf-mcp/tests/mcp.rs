@@ -814,6 +814,68 @@ async fn topic_tools_against_broker() {
 // ------------------------------------------------------- Schema Registry
 
 #[tokio::test]
+async fn schema_tools_redact_contracts_and_do_not_guess_a_registered_version() {
+    use kaf_testkit::registry::{route, serve};
+    let body = json!({"subject":"s","id":7,"version":1,"schema":"\"string\"",
+        "metadata":{"properties":{"key":"private-token","owner":"orders"},"sensitive":["key"]},
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT","params":{"key":"private-rule"}}]}})
+    .to_string();
+    let mut lookup = route("POST", "/subjects/s", 200, &body);
+    lookup.responses.push_front((
+        404,
+        r#"{"error_code":40403,"message":"Schema not found"}"#.into(),
+        vec![],
+    ));
+    let m = serve(vec![
+        route("GET", "/schemas/ids/7", 200, &body),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"s","version":1}]"#,
+        ),
+        route("GET", "/subjects/s/versions", 200, "[1]"),
+        route("GET", "/subjects/s/versions/latest", 200, &body),
+        lookup,
+        route("POST", "/subjects/s/versions", 200, r#"{"id":8}"#),
+    ])
+    .await;
+    let sel = Selection {
+        brokers: Some(vec!["127.0.0.1:1".into()]),
+        schema_registry: Some(m.url.clone()),
+        ..Default::default()
+    };
+    let c = connect("", sel, Tier::Admin).await;
+    for query in [json!({"id":7}), json!({"subject":"s"})] {
+        let result = call(&c, "get_schema", query).await;
+        let info = ok(&result);
+        assert_eq!(info["metadata"]["properties"]["owner"], "orders");
+        assert_eq!(info["metadata"]["properties"]["key"], "<redacted>");
+        assert_eq!(info["rule_set"]["domainRules"][0]["type"], "ENCRYPT");
+        assert!(!format!("{result:?}").contains("private-"));
+    }
+    let out = ok(&call(
+        &c,
+        "register_schema",
+        json!({"subject":"s","schema":"\"string\"","dry_run":false}),
+    )
+    .await);
+    assert_eq!(out["id"], 8);
+    assert_eq!(out["registered"], true);
+    assert!(out["version"].is_null());
+    assert_eq!(
+        m.recorded
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST /subjects/s "))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn schema_tools_and_decoding_against_registry() {
     let (Some(brokers), Some(registry)) = (
         std::env::var("KAF_TEST_BROKERS")

@@ -181,7 +181,7 @@ from the plan above:
   else JSON. Records live in `kaf-core::browse::RecordBuffer` (100k by default,
   stable sequence numbers, arrival order or sorted insertion by timestamp across
   partitions, `O`). Table: time, partition, offset, key, **schema chip**
-  (`avro #42`), value preview; pane: headers, schema (`S` opens the subject) and
+  (`avro #42`), value preview; pane: headers, schema (`S` for the value, `K` for the key) and
   **foldable JSON** (`tab` focuses the pane; `enter`/space fold, `z`/`Z` fold
   all/none; clicking a marker folds). `s` seeks (`consume --offset` syntax), `P`
   picks partitions, `/` **finds** (matches marked, `n`/`N` jump, wrapping),
@@ -192,8 +192,10 @@ from the plan above:
 - **Schemas.** Subjects (fuzzy filter), then versions (newest first) with the
   schema highlighted (Avro and JSON Schema as JSON, Protobuf with keywords) or, with
   `d`, a line diff against the previous version with 3 lines of context; the
-  registry's and each subject's compatibility level and mode are shown. Without a
-  registry the tab explains how to configure one.
+  registry's and each subject's compatibility level and mode are shown. `C` filters
+  by context without changing the profile; `i` shows the contract. `a` opens
+  the [shared registry actions](0005-schema-registry.md#front-ends). Without
+  a registry the tab explains how to configure one.
 - **Mutations** (all honor `read-only: true` clusters: the footer says
   "read-only", the keys explain themselves in a toast and no form opens):
   `p` produce (editor pane with live JSON validation naming line and column, key,
@@ -202,9 +204,10 @@ from the plan above:
   (incremental SET/DELETE only, audit T1/T2), `o` reset a group's offsets: a
   **plan preview** (old → new offset per partition, change, clamping) from
   `plan_offset_commit`, applied only after confirmation, and only for the plan the
-  user saw. Failures keep the form open with the broker's reason and hints. A value
-  decoded with a schema is produced as plain JSON text (the form says so);
-  schema-encoded produce from the TUI is a follow-up.
+  user saw. Failures keep the form open. `Ctrl-G` switches the producer between
+  message and schema fields. Produce copy retains both original writer identities
+  and their framing unless explicitly overridden. Never submit unresolved frames
+  or masked data as editable text.
 - **Links and icons.** OSC 8 hyperlinks (cluster provider in the title, console
   link in Clusters, registry URL in Schemas) where a console URL can be derived
   from provider and bootstrap address (Confluent, Redpanda Cloud, MSK region,
@@ -230,8 +233,8 @@ from the plan above:
   reporting and hover, bracketed paste into the editor, live resize, truecolor and
   Nerd Font glyphs. Not verifiable without a pointer device: click and drag (covered
   by unit tests on the mouse handler).
-- **Not yet:** schema-encoded produce, Schemas mutations, per-node leadership
-  counts on live clusters, lag-over-time charts beyond the session's own history.
+- **Not yet:** per-node leadership counts on live clusters, lag-over-time charts
+  beyond the session's own history.
   No hi-fi mocks in `docs/design/` yet; instead
   `cargo run -p kaf-tui --example screens -- out.html` renders every screen in both
   themes at 80×24 and 160×48 for review.
@@ -241,7 +244,7 @@ from the plan above:
 ### Decision (2026-12-12)
 
 Use **GPUI** for one native Rust app (`kaf-app-gpui`), not separate platform shells.
-The GPUI and iced prototypes were compared visually. GPUI gave us the desired
+The GPUI prototype demonstrated the desired
 custom layout, a virtual list that handles a million rows, and headless tests of
 real view behavior. It links the shared Rust core directly. We did not build the
 SwiftUI spike: the choice is a single code base rather than a macOS-only app.
@@ -264,7 +267,7 @@ below are follow-ups, not changes to the quality targets.
 2. Topics: list and detail (partitions, configs, consumers with lag, schemas).
 3. **Message browser** (the reason to open the app): virtualized table over a live
    stream, seek by offset/time, filters with match counts, JSON tree with syntax
-   highlighting, Avro/Protobuf decoding with schema chips, headers, copy/export,
+   highlighting, Avro/Protobuf/JSON Schema decoding with schema chips, headers, copy/export,
    produce and "produce copy".
 4. Consumer groups with lag charts and offset reset with preview.
 5. Schemas browser with version diff.
@@ -288,43 +291,11 @@ Visual fidelity is now the top criterion.
 | 9 | Packaging, signing, size | 2 |
 | 10 | License compatible with Apache-2.0 distribution | gate |
 
-### Candidates
-
-- **gpui** (Zed). GPU-rendered, built for exactly this kind of app (huge lists, rich
-  text, instant response); Zed shows the ceiling is very high. Risks: sparse docs,
-  API churn, fewer ready-made widgets (third-party component libraries such as
-  gpui-component exist), Windows/Linux maturity.
-- **iced** (0.14). Elm architecture that fits our async core; wgpu; used by COSMIC.
-  Risks: fully custom styling needed for a premium look, rich text/selection
-  quality, accessibility, API churn.
-- **Native shell.** SwiftUI/AppKit on macOS (best possible macOS feel: vibrancy,
-  native table views, VoiceOver), GTK4/libadwaita on Linux, WinUI on Windows, over a
-  `kaf-ffi` crate (UniFFI, async). Highest fidelity per platform; cost is one UI
-  code base per platform. Realistic as "macOS first" plus one cross-platform Rust
-  UI for the rest, or macOS only.
-- **Slint**, **egui**, **Tauri/Dioxus**: considered and deprioritized for the
-  fidelity goal (Slint: limited custom rendering for this level of polish; egui:
-  immediate-mode look and text handling; Tauri: IPC for record streams and webview
-  inconsistencies). Revisit only if all three spikes fail.
-
-### Spikes
-
-Three spikes, each implementing the **same mock** (cluster sidebar → topic list
-with 10k topics → message browser on 1M records with live tail at 5k records/s,
-detail pane with folded JSON, filter box, light/dark): **gpui**, **iced**,
-**SwiftUI (macOS)**. Time box: 1 week each.
-
-Recorded in `docs/gui-spikes/` per spike: side-by-side screenshots vs. mock, screen
-recordings, frame-time histograms (scroll, live tail, resize), startup time, memory
-at 1M records, bundle size, VoiceOver smoke test, IME, LOC and friction log.
-
-The decision above records which parts of this evaluation were completed.
-
 ### Architecture constraints
 
-- `kaf-app` depends only on `kaf-core` and `kaf-design` (+ `kaf-ffi` for a
-  native shell). The preview (`kaf-app-gpui`) is the exception: it has its own
-  palette with the same roles instead of depending on the crate.
+- GPUI is the only desktop framework. The app (`kaf-app-gpui`) calls
+  `kaf-core` directly. Its palette currently uses the same roles as
+  `kaf-design` without depending on the crate.
 - Tokio runtime owned by the app, never on the UI thread; UI receives snapshots/
   diffs over channels and coalesces updates per frame.
 - Same `~/.kaf/config` as the CLI.

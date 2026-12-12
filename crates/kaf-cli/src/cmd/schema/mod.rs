@@ -20,6 +20,8 @@ use kaf_core::codec::subject::{
 };
 use kaf_core::codec::wire::SchemaId;
 use kaf_core::codec::{CodecError, Compiled};
+use kaf_core::schema_admin::{COMPAT_LEVELS, MODES};
+use kaf_core::schema_registry::{display_metadata, display_rules};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -30,17 +32,6 @@ use crate::output::{Cell, Column, Format, Out, Style, Table};
 
 /// Concurrent registry requests for list views.
 const CONCURRENCY: usize = 16;
-
-const COMPAT_LEVELS: &[&str] = &[
-    "BACKWARD",
-    "BACKWARD_TRANSITIVE",
-    "FORWARD",
-    "FORWARD_TRANSITIVE",
-    "FULL",
-    "FULL_TRANSITIVE",
-    "NONE",
-];
-const MODES: &[&str] = &["READWRITE", "READONLY", "READONLY_OVERRIDE", "IMPORT"];
 
 #[derive(Args)]
 pub struct ListArgs {
@@ -178,7 +169,7 @@ enum SchemaCmd {
         #[arg(long, value_name = "N", default_value_t = 100)]
         sample: u64,
     },
-    /// Export subjects with all versions to a directory (one JSON file per version)
+    /// Export versions to fresh subject directories (includes full contracts; keep private)
     Export {
         dir: PathBuf,
         /// Only subjects matching this glob
@@ -407,7 +398,11 @@ async fn describe(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
         reg.referenced_by(&sv.subject, num),
     );
     let d = Described {
-        info: (*info).clone(),
+        info: SubjectVersionInfo {
+            metadata: info.metadata.as_ref().map(display_metadata),
+            rule_set: info.rule_set.as_ref().map(display_rules),
+            ..(*info).clone()
+        },
         context: sv.subject.context.clone(),
         versions: versions.unwrap_or_default(),
         compatibility: compat.ok(),
@@ -619,8 +614,8 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
         schema_type: schema.schema_type,
         schema: schema.schema.clone(),
         references: schema.references.clone(),
-        metadata: schema.metadata.clone(),
-        rule_set: schema.rule_set.clone(),
+        metadata: schema.metadata.as_ref().map(display_metadata),
+        rule_set: schema.rule_set.as_ref().map(display_rules),
         used_by,
     };
     let out = sr.out();
@@ -658,6 +653,12 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
                 .join(", ")
         },
     ));
+    if let Some(m) = &g.metadata {
+        kv.push(("Metadata", m.to_string()));
+    }
+    if let Some(r) = &g.rule_set {
+        kv.push(("Rules", format!("{r} (shown, not executed by kaf)")));
+    }
     for r in &g.references {
         kv.push((
             "Reference",
@@ -813,15 +814,11 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
         let r = sr.reg.register(&subject, &schema, a.normalize).await?;
         res.id = Some(r.id);
         res.guid = r.guid.clone();
-        res.version = match r.version {
-            Some(v) => Some(v),
-            None => sr
-                .reg
-                .lookup(&subject, &schema, a.normalize)
-                .await
-                .ok()
-                .map(|v| v.version),
-        };
+        res.version = sr
+            .reg
+            .registration_version(&subject, &schema, a.normalize, &r)
+            .await
+            .ok();
     }
     let out = sr.out();
     out.object(&res, |w| {

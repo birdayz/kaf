@@ -257,9 +257,15 @@ pub fn render(app: &mut App, topic: &str, area: Rect, buf: &mut Buffer) {
                         || cell("∅", s.subtle()),
                         |k| cell(fmt::truncate(&k.replace('\n', " "), 24), s.text()),
                     ),
-                    r.value_schema
-                        .as_ref()
-                        .map_or_else(|| cell("", s.subtle()), |c| cell(c.short(), s.info())),
+                    r.value_schema.as_ref().map_or_else(
+                        || {
+                            r.key_schema.as_ref().map_or_else(
+                                || cell("", s.subtle()),
+                                |c| cell(format!("key {}", c.short()), s.info()),
+                            )
+                        },
+                        |c| cell(c.short(), s.info()),
+                    ),
                     preview(r.value.as_deref(), &s),
                 ]);
                 Some(Row::new(cells))
@@ -379,7 +385,7 @@ fn preview(value: Option<&str>, s: &Styles) -> Line<'static> {
 }
 
 /// Splits a styled line into chunks of at most `width` cells.
-fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 || line.width() <= width {
         return vec![line.clone()];
     }
@@ -463,8 +469,24 @@ fn record_pane(app: &mut App, r: Option<&RecordRow>, focused: bool, area: Rect, 
             if let Some(id) = c.id {
                 spans.push(Span::styled(format!(" · id {id}"), s.muted()));
             }
-            if c.subject.is_some() && label == "schema" {
-                spans.push(Span::styled("  S open", s.subtle()));
+            if c.subject.is_some() || c.guid.is_some() || c.id.is_some() {
+                spans.push(Span::styled(
+                    if label == "schema" {
+                        "  S open"
+                    } else {
+                        "  K open"
+                    },
+                    s.subtle(),
+                ));
+            }
+            if let Some(source) = c.source.as_deref().filter(|s| *s != "prefix-v0") {
+                spans.push(Span::styled(format!(" · {source}"), s.muted()));
+            }
+            if let Some(message) = &c.message_type {
+                spans.push(Span::styled(format!(" · {message}"), s.info()));
+            }
+            if let Some(guid) = &c.guid {
+                spans.push(Span::styled(format!(" · GUID {guid}"), s.muted()));
             }
             head.push(kv(label, Span::raw("")).patch_style(s.muted()));
             let last = head.len() - 1;

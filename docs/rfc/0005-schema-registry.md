@@ -63,8 +63,10 @@ them.
 Confluent schemas may carry `metadata` (tags, properties) and a `ruleSet` (domain
 rules, migration rules, CEL conditions/transforms, field-level encryption).
 
-- Shown in `kaf schema describe`, TUI and GUI; not silently dropped when copying or
-  registering schemas.
+- `kaf schema describe`, the TUI and the desktop app show tags, public properties
+  and rule summaries. They redact sensitive properties and omit rule expressions,
+  parameters, actions and documentation. Export files retain full contracts so
+  import can register them without replacing secrets with display placeholders.
 - kaf does **not** execute rules in 2.0. When a record's schema has encryption rules,
   encrypted fields are shown as `<encrypted>` with a note, instead of garbage.
   Executing CEL/migration rules and CSFLE decryption (KMS access) are 2.x candidates.
@@ -218,9 +220,17 @@ properties|rpk`) looks for a registry when the cluster has no `schema-registry-u
 
 ## Front ends
 
-- TUI/GUI: a Schemas view (subjects → versions → schema with syntax highlighting,
-  diff between versions, compatibility and mode, rules), and in the message view a
-  schema chip per record (`avro · orders-value v3 · id 42`) that jumps to the schema.
+- TUI and GPUI: browse contexts, subjects, versions, diffs, references and
+  contracts. From Messages, open the key or value writer by subject version,
+  ID or GUID. The native producer accepts JSON for each schema-backed side,
+  separate selectors and Protobuf message names, and a placement override.
+  Produce copy uses the same writer and framing checks as CLI JSONL replay.
+  It is a logical copy, not byte replay. Reject masked or unresolved sides.
+- Both interactive frontends use `kaf-core` to look up IDs and GUIDs, check or
+  register local files, set or reset compatibility and mode, soft-delete or
+  purge, export, preview an import and import. The worker checks read-only
+  policy and typed confirmation before writes. Register a local schema first
+  to use it from an interactive producer; there is no implicit registration.
 - MCP (RFC 0004): `list_schemas`, `get_schema`, `check_compatibility` (read);
   `register_schema` (write); `delete_schema` (admin). `consume` returns decoded
   values with `value_schema` info.
@@ -283,10 +293,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   data per schema. This includes binding names, full dependency responses
   (including metadata) and schema text for additional aliases. JSON validator
   retrievals have the same limits. Before validation kaf separately bounds
-  URI expansion and validator compilation. The former counts inherited base
-  paths and allows for escaping. The latter counts each reference target
-  (including repeated and local references) and each node's base URI and
-  escaped JSON pointer. These costs can multiply even for a small schema.
+  URI expansion and validator compilation. Expansion counts queued nodes,
+  inherited base paths and escaping. Compilation counts each reference target
+  (including repeated and local references), each node's base URI and escaped
+  JSON pointer and repeated copies of inline data such as constants, enum
+  values and annotations. These costs can multiply even for a small schema.
   The compilation walk stops at 128 nested schema objects. It also accounts
   for the extra validators built by `unevaluatedItems` and `unevaluatedProperties`
   and rejects recursive filters that it cannot bound. Instance data in
@@ -348,8 +359,18 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   of metadata can publish literal placeholders. Do not replay those outputs.
   Use `consume --exact -o jsonl` to copy original bytes. kaf does not execute
   encryption or decryption rules.
+- **Identity checks.** A version reply must name the requested qualified subject,
+  carry positive version and ID numbers and respect any pinned version. A
+  numeric endpoint cannot return a different ID. Reject contradictions before
+  caching the writer. Honor encryption evidence even on failed lookups, including
+  for already cached writers. Do not publish disputed aliases. If registration
+  returns only an ID, a follow-up lookup must agree on both subject and ID
+  before its version can be used.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
-  version, id, guid, type, schema, references, metadata, rule set). **`import`**
+  version, id, guid, type, schema, references, metadata, rule set). An existing
+  subject directory is never overwritten. Use a private, trusted directory:
+  the backup can contain secrets. New directories and files on Unix are created
+  with at most 0700 and 0600 permissions respectively. **`import`**
   registers versions references-first and rewrites reference versions to the
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
   Relative reference subjects resolve in the source context before remapping.

@@ -199,6 +199,8 @@ impl NewSchema {
 #[serde(rename_all(deserialize = "camelCase"))]
 pub struct Registered {
     pub id: i32,
+    #[serde(skip_serializing)]
+    pub(crate) subject: Option<String>,
     /// Returned by newer registries; looked up otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,

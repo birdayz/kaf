@@ -8,12 +8,10 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use super::{popup, spinner};
-use crate::app::{App, Picker, PlanState};
+use crate::app::{App, Overlay, Picker, PlanState};
 use crate::fmt;
 use crate::form::{Editor, Field, FieldKind, Form};
 use crate::theme::Styles;
-
-const LABEL: u16 = 13;
 
 fn frame(
     buf: &mut Buffer,
@@ -102,14 +100,18 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
     let inner_w = width.saturating_sub(4);
 
     // Lay the content out first to size the popup.
+    let range = f.visible_fields();
+    let fields = &f.fields[range.clone()];
+    let label = if f.schema_panel() { 16 } else { 13 };
     let note: Vec<String> = f
-        .note
+        .produce_note()
+        .or_else(|| f.note.clone())
         .as_deref()
         .map(|n| wrap(n, usize::from(inner_w)))
         .unwrap_or_default();
-    let mut heights: Vec<u16> = f.fields.iter().map(|fl| fl.height).collect();
+    let mut heights: Vec<u16> = fields.iter().map(|fl| fl.height).collect();
     let mut h: u16 = 2 + note.len() as u16 + u16::from(!note.is_empty());
-    for fl in &f.fields {
+    for fl in fields {
         h += match fl.kind {
             FieldKind::Text(ref e) if e.multiline => 1 + fl.height,
             _ => 1,
@@ -118,7 +120,7 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
     if f.json_status().is_some() {
         h += 1;
     }
-    let err_lines: Vec<String> = f
+    let mut err_lines: Vec<String> = f
         .error
         .as_ref()
         .map(|(m, hints)| {
@@ -131,6 +133,8 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
             v
         })
         .unwrap_or_default();
+    // Leave room for the error itself on an 80x24 terminal.
+    err_lines.truncate(4);
     if !err_lines.is_empty() {
         h += err_lines.len() as u16 + 1;
     }
@@ -139,7 +143,7 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
     }
     // Short terminal: shrink the editors (the value last) to fit.
     let mut over = (h + 1).saturating_sub(area.height.saturating_sub(2));
-    for (fl, eh) in f.fields.iter().zip(heights.iter_mut()).rev() {
+    for (fl, eh) in fields.iter().zip(heights.iter_mut()).rev() {
         if over == 0 {
             break;
         }
@@ -149,7 +153,7 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
             over -= cut;
         }
     }
-    let h = h + heights.iter().sum::<u16>() - f.fields.iter().map(|fl| fl.height).sum::<u16>();
+    let h = h + heights.iter().sum::<u16>() - fields.iter().map(|fl| fl.height).sum::<u16>();
     let r = popup(area, width, h + 1, true);
     let border = if f.danger {
         s.danger()
@@ -163,7 +167,11 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
         Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                f.title.clone(),
+                if f.schema_panel() {
+                    "Produce message · Schemas".into()
+                } else {
+                    f.title.clone()
+                },
                 if f.danger { s.danger() } else { s.strong() },
             ),
             Span::raw(" "),
@@ -190,11 +198,11 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
     if !note.is_empty() {
         y += 1;
     }
-    for (i, fl) in f.fields.iter().enumerate() {
+    for (i, fl) in fields.iter().enumerate() {
         if y >= bottom {
             return;
         }
-        let focused = i == f.focus && !f.busy;
+        let focused = range.start + i == f.focus && !f.busy;
         let label_style = if focused { s.accent() } else { s.muted() };
         match &fl.kind {
             FieldKind::Check(on) => {
@@ -202,17 +210,17 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
                 buf.set_string(
                     x,
                     y,
-                    format!("{:<w$}", fl.label, w = usize::from(LABEL)),
+                    format!("{:<w$}", fl.label, w = usize::from(label)),
                     label_style,
                 );
                 buf.set_string(
-                    x + LABEL,
+                    x + label,
                     y,
                     box_,
                     if focused { s.accent() } else { s.text() },
                 );
                 if focused {
-                    buf.set_string(x + LABEL + 4, y, "space to toggle", s.subtle());
+                    buf.set_string(x + label + 4, y, "space to toggle", s.subtle());
                 }
                 y += 1;
             }
@@ -220,16 +228,16 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
                 buf.set_string(
                     x,
                     y,
-                    format!("{:<w$}", fl.label, w = usize::from(LABEL)),
+                    format!("{:<w$}", fl.label, w = usize::from(label)),
                     label_style,
                 );
-                let w = inner_w.saturating_sub(LABEL);
+                let w = inner_w.saturating_sub(label);
                 if focused {
-                    buf.set_style(Rect::new(x + LABEL, y, w, 1), s.selected());
+                    buf.set_style(Rect::new(x + label, y, w, 1), s.selected());
                 }
                 draw_edit_line(
                     buf,
-                    Rect::new(x + LABEL, y, w, 1),
+                    Rect::new(x + label, y, w, 1),
                     &e.lines[0],
                     focused.then_some(e.col),
                     Some(fl.hint),
@@ -318,6 +326,64 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
             }
             y += 1;
         }
+    }
+}
+
+pub fn schema_result(
+    app: &mut App,
+    title: &str,
+    text: &str,
+    scroll: usize,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let s = &app.styles;
+    let width = 100.min(area.width.saturating_sub(4));
+    let inner = width.saturating_sub(4);
+    // Keep wrapping bounded even for very large schemas. Copy uses the full result.
+    let end = text.floor_char_boundary(64 * 1024);
+    let mut lines: Vec<_> = text[..end]
+        .lines()
+        .flat_map(|line| {
+            super::messages::wrap_line(
+                &Line::styled(line.to_string(), s.text()),
+                usize::from(inner),
+            )
+        })
+        .collect();
+    if end < text.len() {
+        lines.push(Line::styled(
+            "Preview truncated. Press y to copy the full result.",
+            s.muted(),
+        ));
+    }
+    let h = (lines.len().min(36) as u16 + 2).max(4);
+    let r = popup(area, width, h, false);
+    let rows = usize::from(r.height.saturating_sub(2));
+    let start = scroll.min(lines.len().saturating_sub(rows));
+    let label = if lines.len() > rows {
+        format!(
+            " {title} · {}–{} of {} ",
+            start + 1,
+            start + rows,
+            lines.len()
+        )
+    } else {
+        format!(" {title} ")
+    };
+    frame(
+        buf,
+        r,
+        s,
+        Line::styled(label, s.strong()),
+        hint_line(app),
+        s.border_focus(),
+    );
+    for (i, line) in lines.iter().skip(start).take(rows).enumerate() {
+        buf.set_line(r.x + 2, r.y + 1 + i as u16, line, inner);
+    }
+    if let Some(Overlay::SchemaResult { scroll, .. }) = &mut app.overlay {
+        *scroll = start;
     }
 }
 

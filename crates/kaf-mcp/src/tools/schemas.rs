@@ -6,6 +6,7 @@ use futures::stream::{self, StreamExt};
 use kaf_core::codec::SchemaType;
 use kaf_core::codec::registry::{NewSchema, Reference, RegistryClient};
 use kaf_core::codec::{Subject, Version};
+use kaf_core::schema_registry::{display_metadata, display_rules};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -351,8 +352,8 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
             schema_type: s.schema_type.as_str().to_string(),
             schema: s.schema.clone(),
             references: s.references.iter().cloned().map(Into::into).collect(),
-            metadata: s.metadata.clone(),
-            rule_set: s.rule_set.clone(),
+            metadata: s.metadata.as_ref().map(display_metadata),
+            rule_set: s.rule_set.as_ref().map(display_rules),
             versions: Vec::new(),
             used_by,
         });
@@ -372,8 +373,8 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
         schema_type: info.schema_type.as_str().to_string(),
         schema: info.schema.clone(),
         references: info.references.iter().cloned().map(Into::into).collect(),
-        metadata: info.metadata.clone(),
-        rule_set: info.rule_set.clone(),
+        metadata: info.metadata.as_ref().map(display_metadata),
+        rule_set: info.rule_set.as_ref().map(display_rules),
         versions: versions.unwrap_or_default(),
         used_by: Vec::new(),
     })
@@ -592,14 +593,10 @@ pub async fn register_schema(
         .register(&subject, &schema, args.normalize)
         .await
         .map_err(err)?;
-    let version = match r.version {
-        Some(v) => Some(v),
-        None => reg
-            .lookup(&subject, &schema, args.normalize)
-            .await
-            .ok()
-            .map(|i| i.version),
-    };
+    let version = reg
+        .registration_version(&subject, &schema, args.normalize, &r)
+        .await
+        .ok();
     out.id = Some(r.id);
     out.version = version;
     out.guid = r.guid;

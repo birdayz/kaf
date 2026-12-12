@@ -34,8 +34,21 @@ cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, 
   the toggle (sidebar, Ctrl+Shift+L, palette) stores the choice in `~/.config/kaf/app.json`.
 - `--licenses` prints the licenses of the bundled fonts and icons.
 - Ctrl+K opens the command palette; Ctrl+1/2/3 switch between topics, groups and schemas.
-  Mutations (reset offsets, delete offsets, delete group) always ask for confirmation, show a plan
-  where the CLI does, and are disabled on clusters marked `read-only: true`.
+  Clusters marked `read-only: true` block Kafka and registry writes.
+
+### Messages and schemas
+
+- Press `p` to produce, or `c` in Messages to copy a record. In the editor, `Ctrl-G` jumps
+  to the key and value schema selectors. Each side can use `auto`, a subject and optional
+  version, `id:42` or `guid:UUID`. Enter JSON for schema-backed fields. For Protobuf,
+  specify the full message name when the default is not the one you want.
+- `Ctrl-I` cycles ID placement. On a copy, blank settings preserve the original writers
+  and framing. `Ctrl-E` toggles an empty key; `Ctrl-T` toggles a tombstone. Use Tab to move
+  between fields and Ctrl+Enter (Cmd+Enter on macOS) to send.
+- In Messages, `S` opens the value schema and `K` the key schema. In Schemas, `x` cycles
+  contexts, `t` toggles contract details and `a` opens registry actions. Select an action,
+  fill in the fields and press Ctrl+Enter (Cmd+Enter on macOS). Registry changes require
+  typed confirmation. Export files include sensitive metadata: keep them private.
 
 ## Current limits
 
@@ -45,6 +58,9 @@ cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, 
   above a 60 fps budget; at 100 records/s it is within budget.
 - Not verified with a screen reader, and input methods (IME) are not tested. The text field is a
   small single-line input: no undo/redo, word movement, or multi-line.
+- Produce copy is for editable records, not raw byte replay. Masked records, unresolved
+  frames and binary data cannot be copied into the editor. For an exact copy use
+  `kaf consume --exact -o jsonl` in the CLI.
 - Table, JSON tree and schema text cannot be selected; use the copy buttons.
 - Pointer-driven paths were not driven in automated checks (the headless display has no pointer).
 - gpui is pinned to a weekly snapshot (`gpui-pre =0.3.14`), so upgrades are manual.
@@ -168,7 +184,7 @@ stripped), run in a headless sway (wlroots GLES2) while other builds were runnin
 | Group detail with 3,000 partitions, real Kafka | list+plan+apply 147 ms; describe + lag + render data 116 ms |
 | 1,500 real groups listed (list + describe + lag), local Kafka | 348 ms total (0.23 ms per group); creating them took 11.7 s |
 | 1,200 real subjects: list / enrich (type, latest, id, refs) | 3.5 ms / 175 ms on a local Redpanda registry |
-| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf; an iced prototype with fewer features was 29.5 MB) |
+| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf) |
 | Build | clean release ≈ 5 min with `-j 4` (gpui and ~150 more crates); incremental release of this crate ≈ 2 min |
 
 **Frame intervals are not reported.** On the headless compositors available here the frame
@@ -220,8 +236,8 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 ## Accessibility
 
 - gpui integrates **AccessKit** (the `accesskit` crate, `accesskit_unix` / AT-SPI on Linux); elements take
-  `.role()`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. iced has nothing
-  comparable upstream. The prototype labels rows (cluster, topic, group, partition, subject, version, record),
+  `.role()`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. The prototype
+  labels rows (cluster, topic, group, partition, subject, version, record),
   buttons, switches, palette options and nav links.
 - **Not verified with a screen reader** (no Orca run). Open questions: whether a 1M-row virtualized
   list exposes a usable tree (only visible rows exist), whether `StyledText` content is exposed,
@@ -241,7 +257,7 @@ keyboards are not affected as far as tested. Not fixed (upstream).
   marked text, i.e. the IME hook). **IME not tested** (no input method here). Missing: undo/redo, word
   movement/deletion, double-click select, horizontal scrolling of long text, multi-line.
   `gpui-component` ships fuller inputs but is a second version-locked dependency; not adopted.
-- Table, JSON tree and schema text are **not selectable** (same as iced); copy is by button.
+- Table, JSON tree and schema text are **not selectable**; copy is by button.
 - Synthetic typing via `wtype` on the virtual display drops the first character unless preceded by a
   modifier tap (harness quirk, not the app).
 
@@ -306,10 +322,8 @@ directly; real Kafka and registries worked first try.
 
 gpui produced the closest thing to the "Zed / Linear" look with the least custom drawing, kept the
 whole message table and both new views under ~10 ms per frame at 5k–1M rows, idled at ~0 % CPU,
-reused kaf-core directly, and has the only accessibility and IME hooks upstream among the two
-candidates. The cost is a moving dependency pinned to a weekly snapshot, a thin widget layer we
+reused kaf-core directly, and provides upstream accessibility and IME hooks. The cost is a moving dependency pinned to a weekly snapshot, a thin widget layer we
 must own (text input above all), a larger binary, and accessibility we have not been able to
-verify. Recommendation: **choose gpui for the desktop app**, with two gates in the first weeks:
-(1) an Orca/AT-SPI smoke test of a virtualized list and a dialog, and (2) a decision on a vendored
-or pinned gpui plus a small in-house component crate (input, table, modal, menu). If either fails,
-iced is the predictable fallback.
+verify. [RFC 0003](../rfc/0003-tui-and-gui.md) selects **GPUI** for the desktop app.
+The preview pins a framework snapshot. An Orca/AT-SPI smoke test of a virtualized list and
+an interactive dialog remains outstanding.

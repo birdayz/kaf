@@ -320,6 +320,53 @@ fn versions_deleted_fails_when_the_active_lookup_fails() {
     assert_eq!(rows[0]["deleted"], true);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_and_export_status_never_print_private_contract_properties() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    let backup = dir.path().join("backup");
+    let contract = serde_json::json!({"subject":"sales", "version":1, "id":7, "schema":"\"string\"",
+        "metadata":{"properties":{"owner":"shop","key":"private-value"},"sensitive":["key"]},
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT","params":{"key":"private-param"}}]}});
+    let data = contract.to_string();
+    let registry = serve(vec![
+        route("GET", "/subjects", 200, r#"["sales"]"#),
+        route("GET", "/subjects/sales/versions", 200, "[1]"),
+        route("GET", "/subjects/sales/versions/1", 200, &data),
+        route("GET", "/schemas/ids/7", 200, &data),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"sales","version":1}]"#,
+        ),
+    ])
+    .await;
+    for (verb, arg) in [
+        ("describe", "sales@1"),
+        ("get", "id:7"),
+        ("export", backup.to_str().unwrap()),
+    ] {
+        let out = run(
+            dir.path(),
+            &registry.url,
+            &["schema", verb, arg, "-o", "json"],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("private-"));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!row.to_string().contains("private-"));
+        let v = if verb == "export" { &row[0] } else { &row };
+        assert_eq!(v["metadata"]["properties"]["owner"], "shop");
+        assert_eq!(v["metadata"]["properties"]["key"], "<redacted>");
+        assert_eq!(v["rule_set"]["domainRules"][0]["type"], "ENCRYPT");
+    }
+    let original: Value =
+        serde_json::from_slice(&std::fs::read(backup.join("sales/v1.json")).unwrap()).unwrap();
+    assert_eq!(original["metadata"], contract["metadata"]);
+    assert_eq!(original["rule_set"], contract["ruleSet"]);
+}
+
 /// A relative reference belongs to its source context, even when the import
 /// remaps the whole chain to a different context.
 fn import_fixture(root: &Path, subject: &str, dependency: Option<(&str, i32)>) {

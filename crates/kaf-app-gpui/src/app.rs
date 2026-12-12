@@ -15,7 +15,10 @@ use gpui::{
     prelude::*, pulsating_between, px, uniform_list,
 };
 
+mod editor;
 mod groups;
+mod produce;
+mod registry;
 mod schemas;
 mod widgets;
 
@@ -24,7 +27,7 @@ use crate::input::{InputEvent, TextInput};
 use crate::json::{self, Tok};
 use crate::model::*;
 use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, StopReason, TopicRow};
-use crate::store::{Filter, Store, fuzzy, human_bytes, human_count};
+use crate::store::{ChipLabel, Filter, Store, fuzzy, human_bytes, human_count};
 use crate::theme::{MONO_FONT, Mode, PILL_TINT, Theme, UI_FONT, size};
 use groups::{GroupDetailState, GroupsState};
 use schemas::{SchemasState, SubjectState};
@@ -55,13 +58,27 @@ actions!(
         DeleteGroupAction,
         Refresh,
         OpenSchema,
+        OpenKeySchema,
         NextChange,
-        PrevChange
+        ProduceOrPrevious,
+        ProduceCopy,
+        EditorNext,
+        EditorPrev,
+        Submit,
+        ToggleTombstone,
+        ToggleEmptyKey,
+        CyclePlacement,
+        FocusSchemas,
+        SchemaActions,
+        CopyResult,
+        CycleContext,
+        ToggleContract
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
     let app = Some("KafApp");
+    let editor = Some("Editor");
     let browse = Some("Browse && !TextInput");
     cx.bind_keys([
         KeyBinding::new("up", Up, app),
@@ -87,7 +104,25 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("r", Refresh, browse),
         KeyBinding::new("s", OpenSchema, browse),
         KeyBinding::new("n", NextChange, browse),
-        KeyBinding::new("p", PrevChange, browse),
+        KeyBinding::new("p", ProduceOrPrevious, browse),
+        KeyBinding::new("c", ProduceCopy, browse),
+        KeyBinding::new("shift-s", OpenSchema, browse),
+        KeyBinding::new("shift-k", OpenKeySchema, browse),
+        KeyBinding::new("a", SchemaActions, browse),
+        KeyBinding::new("x", CycleContext, browse),
+        KeyBinding::new("t", ToggleContract, browse),
+        KeyBinding::new(
+            crate::platform_key("secondary-c"),
+            CopyResult,
+            Some("RegistryResult"),
+        ),
+        KeyBinding::new("tab", EditorNext, editor),
+        KeyBinding::new("shift-tab", EditorPrev, editor),
+        KeyBinding::new(crate::platform_key("secondary-enter"), Submit, editor),
+        KeyBinding::new("ctrl-t", ToggleTombstone, editor),
+        KeyBinding::new("ctrl-e", ToggleEmptyKey, editor),
+        KeyBinding::new("ctrl-i", CyclePlacement, editor),
+        KeyBinding::new("ctrl-g", FocusSchemas, editor),
         KeyBinding::new("k", Up, browse),
         KeyBinding::new("j", Down, browse),
         KeyBinding::new("home", First, browse),
@@ -494,6 +529,8 @@ pub struct KafApp {
     msgs: Option<Messages>,
     msg_filter: Entity<TextInput>,
     palette: Option<Palette>,
+    producer: Option<produce::Editor>,
+    registry_dialog: Option<registry::Dialog>,
     toast: Option<(SharedString, Instant)>,
     theme_overridden: bool,
     synthetic: bool,
@@ -643,6 +680,9 @@ impl KafApp {
             .as_ref()
             .and_then(|n| clusters.iter().position(|c| &c.name == n))
             .unwrap_or(0);
+        let schema_context = clusters
+            .get(start_cluster)
+            .and_then(|c| c.schema_context.clone());
         Self {
             focus: cx.focus_handle(),
             browse_focus,
@@ -662,6 +702,8 @@ impl KafApp {
             msgs: None,
             msg_filter,
             palette: None,
+            producer: None,
+            registry_dialog: None,
             toast: None,
             theme_overridden: initial.theme.is_some() || crate::prefs::load().theme.is_some(),
             synthetic,
@@ -682,7 +724,7 @@ impl KafApp {
             groups: GroupsState::new(group_filter),
             group_detail: None,
             group_offsets_filter,
-            schemas: SchemasState::new(schema_filter),
+            schemas: SchemasState::new(schema_filter, schema_context),
             subject: None,
             return_to: None,
             pending: Vec::new(),
@@ -784,6 +826,11 @@ impl KafApp {
                     m.resolve_focus();
                 }
             }
+            Msg::Produced {
+                cluster,
+                req,
+                result,
+            } => self.on_produced(cluster, req, result),
             Msg::Groups { cluster, result } => self.on_groups(cluster, result, cx),
             Msg::GroupDetail {
                 cluster,
@@ -824,6 +871,11 @@ impl KafApp {
                 req,
                 result,
             }),
+            Msg::SchemaResult {
+                cluster,
+                req,
+                result,
+            } => self.on_schema_result(cluster, req, result, cx),
             Msg::Subjects {
                 cluster,
                 context,
@@ -859,6 +911,7 @@ impl KafApp {
 
     /// Applies queued navigation and mutation results that need a window.
     fn drain_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_produce(window, cx);
         // Scroll benchmark in the group and schema views: start once their data is in.
         if self.bench == Bench::Scroll && self.bench_started.is_none() {
             let ready = match self.view {
@@ -1049,7 +1102,7 @@ impl KafApp {
         gf.update(cx, |t, cx| t.set_text("", cx));
         sf.update(cx, |t, cx| t.set_text("", cx));
         self.groups = GroupsState::new(gf);
-        self.schemas = SchemasState::new(sf);
+        self.schemas = SchemasState::new(sf, self.clusters[i].schema_context.clone());
         self.group_detail = None;
         self.subject = None;
         self.return_to = None;
@@ -1367,8 +1420,17 @@ impl KafApp {
         self.step_change(1, cx);
     }
 
-    fn on_prev_change(&mut self, _: &PrevChange, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_change(-1, cx);
+    fn on_produce_or_previous(
+        &mut self,
+        _: &ProduceOrPrevious,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view == View::Subject {
+            self.step_change(-1, cx);
+        } else {
+            self.open_produce(false, w, cx);
+        }
     }
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -1388,12 +1450,32 @@ impl KafApp {
     /// `s` on a record: open the schema it was decoded with.
     fn on_open_schema(&mut self, _: &OpenSchema, window: &mut Window, cx: &mut Context<Self>) {
         let chip = self.msgs.as_ref().and_then(|m| {
-            m.sel
-                .and_then(|ix| m.store.get(ix))
-                .and_then(|r| r.meta.chip.clone())
+            m.sel.and_then(|ix| m.store.get(ix)).and_then(|r| {
+                r.meta
+                    .value_chip
+                    .clone()
+                    .or_else(|| r.meta.key_chip.clone())
+            })
         });
         if self.view == View::Messages
             && let Some(c) = chip
+        {
+            self.open_chip_subject(&c, window, cx);
+        }
+    }
+
+    fn on_open_key_schema(
+        &mut self,
+        _: &OpenKeySchema,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view == View::Messages
+            && let Some(m) = &self.msgs
+            && let Some(c) = m
+                .sel
+                .and_then(|ix| m.store.get(ix))
+                .and_then(|r| r.meta.key_chip.clone())
         {
             self.open_chip_subject(&c, window, cx);
         }
@@ -1763,7 +1845,11 @@ impl Render for KafApp {
             View::Subject => self.render_subject(&t, window, cx),
         };
         self.perf.borrow_mut().build_pending = build_started.elapsed().as_secs_f32() * 1000.0;
-        let dialog = if self.view == View::GroupDetail {
+        let dialog = if self.registry_dialog.is_some() {
+            self.render_registry_dialog(&t, window, cx)
+        } else if self.producer.is_some() {
+            self.render_produce(&t, window, cx)
+        } else if self.view == View::GroupDetail {
             self.render_dialog(&t, cx)
         } else {
             None
@@ -1772,30 +1858,46 @@ impl Render for KafApp {
             .id("kaf")
             .key_context("KafApp")
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::on_up))
-            .on_action(cx.listener(Self::on_down))
-            .on_action(cx.listener(Self::on_page_up))
-            .on_action(cx.listener(Self::on_page_down))
-            .on_action(cx.listener(Self::on_first))
-            .on_action(cx.listener(Self::on_last))
-            .on_action(cx.listener(Self::on_confirm))
-            .on_action(cx.listener(Self::on_back))
-            .on_action(cx.listener(Self::on_focus_filter))
-            .on_action(cx.listener(Self::on_toggle_live))
-            .on_action(cx.listener(Self::on_toggle_palette))
-            .on_action(cx.listener(Self::on_toggle_theme))
-            .on_action(cx.listener(Self::on_toggle_detail))
-            .on_action(cx.listener(Self::on_copy))
-            .on_action(cx.listener(Self::on_go_topics))
-            .on_action(cx.listener(Self::on_go_groups))
-            .on_action(cx.listener(Self::on_go_schemas))
-            .on_action(cx.listener(Self::on_reset_offsets))
-            .on_action(cx.listener(Self::on_delete_offsets))
-            .on_action(cx.listener(Self::on_delete_group))
-            .on_action(cx.listener(Self::on_refresh))
-            .on_action(cx.listener(Self::on_next_change))
-            .on_action(cx.listener(Self::on_prev_change))
-            .on_action(cx.listener(Self::on_open_schema))
+            .when(
+                self.producer.is_none() && self.registry_dialog.is_none(),
+                |el| {
+                    el.on_action(cx.listener(|this, _: &SchemaActions, w, cx| {
+                        this.open_registry_dialog(w, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &CycleContext, _, cx| this.cycle_context(cx)))
+                    .on_action(
+                        cx.listener(|this, _: &ToggleContract, _, cx| this.toggle_contract(cx)),
+                    )
+                    .on_action(cx.listener(Self::on_up))
+                    .on_action(cx.listener(Self::on_down))
+                    .on_action(cx.listener(Self::on_page_up))
+                    .on_action(cx.listener(Self::on_page_down))
+                    .on_action(cx.listener(Self::on_first))
+                    .on_action(cx.listener(Self::on_last))
+                    .on_action(cx.listener(Self::on_confirm))
+                    .on_action(cx.listener(Self::on_back))
+                    .on_action(cx.listener(Self::on_focus_filter))
+                    .on_action(cx.listener(Self::on_toggle_live))
+                    .on_action(cx.listener(Self::on_toggle_palette))
+                    .on_action(cx.listener(Self::on_toggle_theme))
+                    .on_action(cx.listener(Self::on_toggle_detail))
+                    .on_action(cx.listener(Self::on_copy))
+                    .on_action(cx.listener(Self::on_go_topics))
+                    .on_action(cx.listener(Self::on_go_groups))
+                    .on_action(cx.listener(Self::on_go_schemas))
+                    .on_action(cx.listener(Self::on_reset_offsets))
+                    .on_action(cx.listener(Self::on_delete_offsets))
+                    .on_action(cx.listener(Self::on_delete_group))
+                    .on_action(cx.listener(Self::on_refresh))
+                    .on_action(cx.listener(Self::on_next_change))
+                    .on_action(cx.listener(Self::on_produce_or_previous))
+                    .on_action(
+                        cx.listener(|this, _: &ProduceCopy, w, cx| this.open_produce(true, w, cx)),
+                    )
+                    .on_action(cx.listener(Self::on_open_key_schema))
+                    .on_action(cx.listener(Self::on_open_schema))
+                },
+            )
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .when(
                 matches!(
@@ -2644,7 +2746,7 @@ impl KafApp {
             t,
             &self.topic_filter,
             title.into_any_element(),
-            None,
+            Some(self.produce_button(t, false, cx)),
             window,
             cx,
         );
@@ -2948,11 +3050,15 @@ impl KafApp {
                 .child(label)
         };
         let title = div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .flex()
             .items_center()
             .gap_3()
             .child(
                 div()
+                    .truncate()
                     .text_size(px(size::XL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(m.topic.name.clone()),
@@ -3026,7 +3132,15 @@ impl KafApp {
             t,
             &self.msg_filter,
             title.into_any_element(),
-            match_info,
+            Some(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .children(match_info)
+                    .child(self.produce_button(t, false, cx))
+                    .into_any_element(),
+            ),
             window,
             cx,
         );
@@ -3048,7 +3162,7 @@ impl KafApp {
             .child(div().w(px(76.)).text_right().child("Offset"))
             .child(div().w(px(150.)).child("Key"))
             .when(m.store.chips > 0, |el| {
-                el.child(div().w(px(92.)).flex_none().child("Schema"))
+                el.child(div().w(px(100.)).flex_none().child("Schema"))
             })
             .child(div().flex_1().child("Value"));
         let count = m.visible_len();
@@ -3318,26 +3432,41 @@ impl KafApp {
             )
             .when(m.store.chips > 0, |el| {
                 el.child(
-                    div()
-                        .w(px(92.))
-                        .flex_none()
-                        .flex()
-                        .child(match &r.meta.chip {
-                            Some(c) => div()
-                                .h(px(18.))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .bg(schemas::format_color(t, &c.format).opacity(PILL_TINT))
-                                .text_color(schemas::format_color(t, &c.format))
-                                .text_size(px(size::XS))
-                                .font_family(UI_FONT)
-                                .whitespace_nowrap()
-                                .child(c.short())
-                                .into_any_element(),
-                            None => div().into_any_element(),
-                        }),
+                    div().w(px(100.)).flex_none().flex().gap_1().children(
+                        [("K", &r.meta.key_chip), ("V", &r.meta.value_chip)]
+                            .into_iter()
+                            .filter_map(|(side, c)| {
+                                let c = c.as_ref()?;
+                                let text =
+                                    if r.meta.key_chip.is_some() && r.meta.value_chip.is_some() {
+                                        format!(
+                                            "{side} {}",
+                                            if c.format == "protobuf" {
+                                                "pb"
+                                            } else {
+                                                &c.format
+                                            }
+                                        )
+                                    } else if side == "K" {
+                                        format!("K {}", c.short())
+                                    } else {
+                                        c.short()
+                                    };
+                                let color = schemas::format_color(t, &c.format);
+                                Some(
+                                    div()
+                                        .h(px(18.))
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .bg(color.opacity(PILL_TINT))
+                                        .text_color(color)
+                                        .text_size(px(size::XS))
+                                        .font_family(UI_FONT)
+                                        .truncate()
+                                        .child(text),
+                                )
+                            }),
+                    ),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(value_el))
@@ -3399,21 +3528,25 @@ impl KafApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(h.iter().map(|(k, v)| {
+                .children(h.iter().take(100).map(|h| {
+                    let v = match h.value.as_deref() {
+                        None => "∅ null".into(),
+                        Some(v) if kaf_core::record_codec::is_schema_header(&h.key) => {
+                            format!("{} bytes · schema ID", v.len())
+                        }
+                        Some(v) => preview(Some(v), 128).0,
+                    };
                     div()
                         .flex()
                         .gap_2()
                         .font_family(MONO_FONT)
                         .text_size(px(size::SM))
-                        .child(div().text_color(t.syn_key).child(k.clone()))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(t.text_muted)
-                                .child(v.clone()),
-                        )
+                        .child(div().text_color(t.syn_key).truncate().child(h.key.clone()))
+                        .child(div().min_w_0().truncate().text_color(t.text_muted).child(v))
                 }))
+                .when(h.len() > 100, |el| {
+                    el.child(format!("… {} more headers", h.len() - 100))
+                })
         });
         let kind = if d.value.is_some() {
             "JSON"
@@ -3480,6 +3613,8 @@ impl KafApp {
                                 ),
                             )),
                     )
+                    .child(div().flex_1())
+                    .child(self.produce_button(t, true, cx))
                     .child(
                         div()
                             .id("close-detail")
@@ -3503,6 +3638,9 @@ impl KafApp {
             )
             .child(
                 div()
+                    .id("record-metadata")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
                     .px_4()
                     .py_3()
                     .flex()
@@ -3531,41 +3669,81 @@ impl KafApp {
                         ),
                     ))
                     .child(row("Size", mono(human_bytes(size_bytes as u64))))
-                    .children(r.meta.chip.clone().map(|c| {
-                        let c2 = c.clone();
-                        row(
-                            "Schema",
+                    .when(r.meta.unresolved, |el| {
+                        el.child(
                             div()
-                                .id("schema-chip")
-                                .role(Role::Link)
-                                .aria_label("Open schema")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                                    this.open_chip_subject(&c2, w, cx)
-                                }))
-                                .child(
-                                    div()
-                                        .h(px(20.))
-                                        .px(px(7.))
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(5.))
-                                        .bg(schemas::format_color(t, &c.format).opacity(PILL_TINT))
-                                        .text_color(schemas::format_color(t, &c.format))
-                                        .text_size(px(size::XS))
-                                        .child(c.short()),
-                                )
-                                .children(
-                                    c.subject_version()
-                                        .map(|sv| div().text_color(t.accent).child(sv)),
-                                )
-                                .child(kbd(t, "S"))
-                                .into_any_element(),
+                                .text_color(t.warning)
+                                .child("Schema unresolved. Check your registry and context."),
                         )
-                    }))
+                    })
+                    .children(
+                        [
+                            ("Key schema", "K", &r.meta.key_chip),
+                            ("Value schema", "S", &r.meta.value_chip),
+                        ]
+                        .into_iter()
+                        .filter_map(|(label, shortcut, chip)| {
+                            let c = chip.as_ref()?;
+                            let target = c.clone();
+                            let color = schemas::format_color(t, &c.format);
+                            Some(row(
+                                label,
+                                div()
+                                    .id(label)
+                                    .role(Role::Link)
+                                    .aria_label(format!("Open {label}"))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                        this.open_chip_subject(&target, w, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded(px(4.))
+                                                    .bg(color.opacity(PILL_TINT))
+                                                    .text_color(color)
+                                                    .text_size(px(size::XS))
+                                                    .child(c.short()),
+                                            )
+                                            .children(c.source.clone().map(|s| {
+                                                div()
+                                                    .text_size(px(size::XS))
+                                                    .text_color(t.text_muted)
+                                                    .child(s)
+                                            }))
+                                            .child(kbd(t, shortcut)),
+                                    )
+                                    .children(
+                                        c.subject_version()
+                                            .map(|sv| div().text_color(t.accent).child(sv)),
+                                    )
+                                    .children(c.guid.clone().map(|guid| {
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(size::XS))
+                                            .text_color(t.text_muted)
+                                            .child(guid)
+                                    }))
+                                    .children(c.message_type.clone().map(mono))
+                                    .when(!c.encrypted.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(t.warning)
+                                                .child("Encrypted fields masked"),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            ))
+                        }),
+                    )
                     .child(row(
                         "Headers",
                         match headers {

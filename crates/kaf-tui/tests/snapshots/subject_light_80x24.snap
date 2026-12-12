@@ -8,9 +8,9 @@ expression: snap
 │ Schemas › orders-value                                       avro · BACKWARD │
 │                                                                              │
 │      V  ID  TYPE  REFS                                                       │
-│ ▌ v3 ●  56  avro                                                             │
-│     v2  49  avro                                                             │
-│     v1  42  avro                                                             │
+│ ▌ v3 ●  42  avro                                                             │
+│     v2  35  avro                                                             │
+│     v1  28  avro                                                             │
 │                                                                              │
 │                                                                              │
 │ ╭ Schema  d diff ──────────────────────────────────────────────────────────╮ │
@@ -24,8 +24,8 @@ expression: snap
 │ │       "type": "string"                                                   │ │
 │ │     },                                                                   │ │
 │ │     {                                                                    │ │
-│ ╰──────────────────────────────────────────────────────────… 47 more lines─╯ │
-╰─ d diff with previous · y copy schema · esc back ─────────── ? help · q quit ╯
+│ ╰──────────────────────────────────────────────────J/K scroll · 1–10 of 57─╯ │
+╰─ d diff · i contract · a actions · J/K scroll ────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-19 #57606a Reset; 20-28 #9a6700 Reset; 29-31 #cfd4dc Reset; 32-40 #57606a Reset; 41-43 #cfd4dc Reset; 44-54 #9a6700 Reset REVERSED; 55-63 #cfd4dc Reset; 64-69 #1f2328 Reset; 70-78 #57606a Reset; 79-79 #cfd4dc Reset;
  1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-34 #3556d6 Reset UNDERLINED; 35-38 #1f2328 Reset; 39-43 #57606a Reset; 44-45 #8c959f Reset; 46-49 #1f2328 Reset; 50-57 #57606a Reset; 58-59 #8c959f Reset; 60-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
@@ -49,5 +49,5 @@ expression: snap
 19: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #cfd4dc Reset; 3-9 #1f2328 Reset; 10-15 #3556d6 Reset; 16-17 #8c959f Reset; 18-25 #1a7f37 Reset; 26-76 #1f2328 Reset; 77-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
 20: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #cfd4dc Reset; 3-7 #1f2328 Reset; 8-9 #8c959f Reset; 10-76 #1f2328 Reset; 77-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
 21: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #cfd4dc Reset; 3-7 #1f2328 Reset; 8-8 #8c959f Reset; 9-76 #1f2328 Reset; 77-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
-22: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-60 #cfd4dc Reset; 61-75 #8c959f Reset; 76-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
-23: 0-2 #cfd4dc Reset; 3-3 #1f2328 Reset BOLD; 4-22 #57606a Reset; 23-25 #8c959f Reset; 26-26 #1f2328 Reset BOLD; 27-38 #57606a Reset; 39-41 #8c959f Reset; 42-44 #1f2328 Reset BOLD; 45-49 #57606a Reset; 50-62 #cfd4dc Reset; 63-63 #1f2328 Reset BOLD; 64-68 #57606a Reset; 69-71 #8c959f Reset; 72-72 #1f2328 Reset BOLD; 73-78 #57606a Reset; 79-79 #cfd4dc Reset;
+22: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-52 #cfd4dc Reset; 53-75 #8c959f Reset; 76-77 #cfd4dc Reset; 78-78 #1f2328 Reset; 79-79 #cfd4dc Reset;
+23: 0-2 #cfd4dc Reset; 3-3 #1f2328 Reset BOLD; 4-8 #57606a Reset; 9-11 #8c959f Reset; 12-12 #1f2328 Reset BOLD; 13-21 #57606a Reset; 22-24 #8c959f Reset; 25-25 #1f2328 Reset BOLD; 26-33 #57606a Reset; 34-36 #8c959f Reset; 37-39 #1f2328 Reset BOLD; 40-46 #57606a Reset; 47-62 #cfd4dc Reset; 63-63 #1f2328 Reset BOLD; 64-68 #57606a Reset; 69-71 #8c959f Reset; 72-72 #1f2328 Reset BOLD; 73-78 #57606a Reset; 79-79 #cfd4dc Reset;

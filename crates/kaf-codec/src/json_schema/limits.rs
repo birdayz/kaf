@@ -19,41 +19,21 @@ pub(super) struct Queue {
 impl Queue {
     pub(super) fn document(
         &mut self,
-        doc: &Json,
-        base: &Uri<String>,
-        default: Draft,
-    ) -> Result<(), RegistryError> {
-        // referencing::handle_fragment enqueues the selected resource in
-        // addition to the document. Its fallback draft is the registry's,
-        // not the draft declared on the containing document.
-        let pointers = self.pointers.remove(base).unwrap_or_default();
-        self.resource(doc, base, default)?;
-        for path in pointers {
-            if let Some(target) = referencing::pointer(doc, &path) {
-                self.resource(target, base, default)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn resource(
-        &mut self,
         root: &Json,
         base: &Uri<String>,
         default: Draft,
     ) -> Result<(), RegistryError> {
+        let pointers = self.pointers.remove(base).unwrap_or_default();
         let draft = default.detect(root).unwrap_or(default);
-        let mut scanned = HashSet::new();
-        self.visit(root, draft, base, base.as_str().len(), &mut scanned)?;
-        // A pointer from the root may deliberately select a schema in data
-        // such as examples. Never preempt the real traversal under parent IDs.
-        if let Some(path) = root
+        // A root pointer may deliberately select a schema in instance data.
+        // Only visit it separately if the walk under parent IDs missed it.
+        let mut pending = root
             .get("$ref")
             .and_then(Json::as_str)
             .and_then(|r| r.strip_prefix('#'))
-            && let Some(target) = referencing::pointer(root, path)
-            && !scanned.contains(&std::ptr::from_ref(target))
-        {
+            .and_then(|path| referencing::pointer(root, path));
+        self.visit(root, draft, base, base.as_str().len(), &mut pending)?;
+        if let Some(target) = pending {
             let resource = draft.create_resource_ref(root);
             let id = resource.id().unwrap_or_default();
             let resolved = uri::resolve_against(&base.borrow(), id).ok();
@@ -62,8 +42,18 @@ impl Queue {
                 draft,
                 resolved.as_ref().unwrap_or(base),
                 base.as_str().len() + id.len() * 3,
-                &mut scanned,
+                &mut None,
             )?;
+        }
+        // referencing::handle_fragment also queues the fragment, using the
+        // registry's default draft. This does not make it the document root:
+        // only chase direct node-relative references here. Compilation resolves
+        // local pointers in the actual resource (including any nested IDs).
+        for path in pointers {
+            if let Some(target) = referencing::pointer(root, &path) {
+                let draft = default.detect(target).unwrap_or(default);
+                self.visit(target, draft, base, base.as_str().len(), &mut None)?;
+            }
         }
         Ok(())
     }
@@ -74,13 +64,15 @@ impl Queue {
         draft: Draft,
         base: &Uri<String>,
         mut inherited: usize,
-        scanned: &mut HashSet<*const Json>,
+        pending: &mut Option<&Json>,
     ) -> Result<(), RegistryError> {
         self.budget.charge(0, size_of::<Json>())?;
+        if pending.is_some_and(|target| std::ptr::eq(target, node)) {
+            *pending = None;
+        }
         if !node.is_object() {
             return Ok(());
         }
-        scanned.insert(std::ptr::from_ref(node));
         let resource = draft.create_resource_ref(node);
         let resolved;
         let base = if let Some(id) = resource.id() {
@@ -97,7 +89,7 @@ impl Queue {
         // Do not mistake instance data in examples, defaults, enum or const
         // for schemas. Follow the same draft as the registry's resource queue.
         for child in draft.subresources_of(node) {
-            self.visit(child, draft, base, inherited, scanned)?;
+            self.visit(child, draft, base, inherited, pending)?;
         }
         Ok(())
     }
@@ -122,31 +114,63 @@ impl Queue {
                     .saturating_add(reference.len().saturating_mul(3))
                     .saturating_add(1),
             )?;
-            if let Some((name, path)) = reference.split_once('#')
-                && path.starts_with('/')
-            {
-                if name.is_empty() {
-                    // collect_external_resources chases only direct references
-                    // at this node-relative pointer, not its schema children.
-                    if let Some(target) = referencing::pointer(node, path) {
-                        self.references(target, base, inherited, true)?;
-                    }
-                } else if let Ok(target) = uri::resolve_against(&base.borrow(), name) {
-                    self.pointers
-                        .entry(target)
-                        .or_default()
-                        .insert(path.to_owned());
+            if !matches!(key, "$ref" | "$schema") {
+                continue;
+            }
+            if let Some(path) = reference.strip_prefix('#') {
+                // collect_external_resources chases only direct references
+                // at this node-relative pointer, not its schema children.
+                if path.starts_with('/')
+                    && let Some(target) = referencing::pointer(node, path)
+                {
+                    self.references(target, base, inherited, true)?;
                 }
+            } else if let Some((target, path)) = external_pointer(base, reference) {
+                self.pointers.entry(target).or_default().insert(path);
             }
         }
         Ok(())
     }
 }
 
+/// Match referencing 0.33's collect_external_resources: normalization of the
+/// whole URI decodes unreserved characters in the fragment (e.g. %65 → e).
+fn external_pointer(base: &Uri<String>, reference: &str) -> Option<(Uri<String>, String)> {
+    let (name, path) = reference.split_once('#')?;
+    if !path.is_empty() && !path.starts_with('/') {
+        return None;
+    }
+    if base.has_fragment() {
+        // With a fragment on the base, referencing resolves the name alone
+        // and reattaches the escaped fragment without normalizing it.
+        let mut base = base.clone();
+        base.set_fragment(None);
+        let target = uri::resolve_against(&base.borrow(), name).ok()?;
+        let path = if uri::EncodedString::new(path).is_some() {
+            path.to_owned()
+        } else {
+            let mut encoded = String::new();
+            uri::encode_to(path, &mut encoded);
+            encoded
+        };
+        return Some((target, path));
+    }
+    let mut target = uri::resolve_against(&base.borrow(), reference).ok()?;
+    let path = target.fragment()?.as_str().to_owned();
+    target.set_fragment(None);
+    Some((target, path))
+}
+
 /// The validator owns its location at every node. JSON Pointer escapes '~'
 /// and '/' as two bytes, including in arbitrary property and pattern names.
 fn segment(name: &str) -> usize {
     1 + name.len() + name.bytes().filter(|b| matches!(b, b'~' | b'/')).count()
+}
+
+fn active_reference(draft: Draft, key: &str) -> bool {
+    key == "$ref"
+        || (key == "$recursiveRef" && draft == Draft::Draft201909)
+        || (key == "$dynamicRef" && draft == Draft::Draft202012)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,21 +195,21 @@ pub(super) struct Compilation {
 }
 
 impl Compilation {
-    // A repeated reference is not free: jsonschema can retain a separate
-    // clone of its entire target even if the registry fetched it only once.
-    fn target(&mut self, node: &Json) -> Result<(), RegistryError> {
+    // Count an owned copy, not a schema traversal. Both reference targets
+    // and inline validator data can be retained once per compilation.
+    fn owned(&mut self, node: &Json) -> Result<(), RegistryError> {
         self.budget.charge(0, size_of::<Json>())?;
         match node {
             Json::String(s) => self.budget.charge(0, s.len())?,
             Json::Object(map) => {
                 for (key, value) in map {
                     self.budget.charge(0, key.len())?;
-                    self.target(value)?;
+                    self.owned(value)?;
                 }
             }
             Json::Array(items) => {
                 for item in items {
-                    self.target(item)?;
+                    self.owned(item)?;
                 }
             }
             _ => {}
@@ -200,6 +224,17 @@ impl Compilation {
         draft: Draft,
         location: usize,
     ) -> Result<(), CompileLimit> {
+        self.validator(node, resolver, draft, location, false)
+    }
+
+    fn validator(
+        &mut self,
+        node: &Json,
+        resolver: &Resolver<'_>,
+        draft: Draft,
+        location: usize,
+        filter_copy: bool,
+    ) -> Result<(), CompileLimit> {
         let base = resolver.base_uri().as_str().len();
         self.budget.charge(0, base + location)?;
         let Some(map) = node.as_object() else {
@@ -210,6 +245,9 @@ impl Compilation {
         }
         self.active.push(std::ptr::from_ref(node));
         for key in ["$ref", "$dynamicRef", "$recursiveRef"] {
+            if !active_reference(draft, key) {
+                continue;
+            }
             let Some(reference) = node.get(key).and_then(Json::as_str) else {
                 continue;
             };
@@ -222,7 +260,9 @@ impl Compilation {
             };
             // Unresolved references are diagnosed by the validator.
             if let Ok(target) = target {
-                self.target(target.contents())?;
+                // A reference owns its whole target, including inline data.
+                // Only additional filter copies need charging below it.
+                self.owned(target.contents())?;
                 if !self.active.contains(&std::ptr::from_ref(target.contents())) {
                     self.visit(
                         target.contents(),
@@ -234,67 +274,85 @@ impl Compilation {
             }
         }
 
+        // Count inline data throughout a recompiled subtree, including the
+        // ordinary children alongside the filter's copies. A true filter is inert.
+        let mut child_copy = filter_copy;
         if draft >= Draft::Draft201909 {
             for key in ["unevaluatedProperties", "unevaluatedItems"] {
                 if node.get(key).is_some_and(|v| v.as_bool() != Some(true)) {
+                    child_copy = true;
                     self.filter(node, resolver, draft, location, key)?;
                 }
             }
         }
 
-        // Draft::subresources_of yields children in document order without
-        // paths. Match them to direct, array and map entries in a single pass.
-        let mut children = draft.subresources_of(node).peekable();
-        let mut child = |value: &Json,
-                         keyword: &str,
-                         path: usize,
-                         dependency: bool|
-         -> Result<bool, CompileLimit> {
-            if children
-                .next_if(|next| std::ptr::eq(*next, value))
-                .is_none()
-                && !dependency
-            {
-                return Ok(false);
-            }
-            // Definitions compile where referenced, with the caller's path.
-            if !matches!(keyword, "$defs" | "definitions") {
-                let draft = draft.detect(value).unwrap_or_default();
-                if let Ok(next) = resolver.in_subresource(draft.create_resource_ref(value)) {
-                    self.visit(value, &next, draft, path)?;
-                }
-            }
-            Ok(true)
-        };
+        // Follow jsonschema 0.33's keyword compilers, not the registry's
+        // subresources_of: the latter skips e.g. legacy tuples in 2020-12
+        // documents, which aren't meta-validated when fetched via a reference.
+        let legacy_ref = draft < Draft::Draft201909 && map.contains_key("$ref");
         for (keyword, value) in map {
-            let path = location + segment(keyword);
-            if child(value, keyword, path, false)? {
+            let key = keyword.as_str();
+            if (legacy_ref && key != "$ref") || !draft.is_known_keyword(key) {
+                // compiler::compile_with retains these as annotations.
+                if filter_copy {
+                    self.budget.charge(0, key.len())?;
+                    self.owned(value)?;
+                }
                 continue;
             }
-            match value {
-                Json::Object(fields) => {
+            let path = location + segment(key);
+            match (key, value) {
+                (
+                    "properties" | "patternProperties" | "dependencies" | "dependentSchemas"
+                    | "dependentRequired",
+                    Json::Object(fields),
+                ) => {
                     for (name, field) in fields {
-                        // jsonschema accepts schema dependencies in every
-                        // draft even where referencing no longer lists them.
-                        let dependency = keyword == "dependencies" && !field.is_array();
-                        child(field, keyword, path + segment(name), dependency)?;
+                        if matches!(key, "dependencies" | "dependentRequired") && field.is_array() {
+                            // SchemaNode::from_array uses the keyword's location,
+                            // not a subschema per required property name.
+                            self.budget.charge(0, base + path + name.len())?;
+                            if filter_copy {
+                                self.owned(field)?;
+                            }
+                        } else if key != "dependentRequired" {
+                            self.child(field, resolver, draft, path + segment(name), child_copy)?;
+                        }
                     }
                 }
-                Json::Array(items) => {
+                ("prefixItems", _) if draft != Draft::Draft202012 => {}
+                ("allOf" | "anyOf" | "oneOf" | "items" | "prefixItems", Json::Array(items)) => {
                     for (i, item) in items.iter().enumerate() {
-                        child(
-                            item,
-                            keyword,
-                            path + 1 + i.checked_ilog10().unwrap_or(0) as usize + 1,
-                            false,
-                        )?;
+                        let index = 2 + i.checked_ilog10().unwrap_or(0) as usize;
+                        self.child(item, resolver, draft, path + index, child_copy)?;
+                    }
+                }
+                ("additionalItems", _) if !map.get("items").is_some_and(Json::is_array) => {}
+                ("then" | "else", _) if !map.contains_key("if") => {}
+                ("if", _) if !map.contains_key("then") && !map.contains_key("else") => {}
+                (
+                    "additionalItems"
+                    | "additionalProperties"
+                    | "contains"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "items"
+                    | "not"
+                    | "propertyNames",
+                    _,
+                ) => {
+                    self.child(value, resolver, draft, path, child_copy)?;
+                }
+                ("const" | "required" | "enum", _) if filter_copy => {
+                    self.owned(value)?;
+                    if key == "enum" {
+                        // Both the options for errors and the values for matching.
+                        self.owned(value)?;
                     }
                 }
                 _ => {}
             }
-        }
-        if children.next().is_some() {
-            return Err(RegistryError::ReferenceLimit.into());
         }
         self.active.pop();
         Ok(())
@@ -329,9 +387,12 @@ impl Compilation {
         )?;
         for (name, value) in map {
             match name.as_str() {
-                "$ref" | "$recursiveRef" | "$dynamicRef" => {
-                    let Some(reference) = value.as_str() else {
-                        continue;
+                name if active_reference(draft, name) => {
+                    // The 2019 filters follow $recursiveRef by presence.
+                    let reference = match (name, value.as_str()) {
+                        ("$recursiveRef", _) => "#",
+                        (_, Some(reference)) => reference,
+                        _ => continue,
                     };
                     self.budget
                         .charge(1, reference.len() + resolver.base_uri().as_str().len())?;
@@ -341,19 +402,24 @@ impl Compilation {
                         resolver.lookup(reference)
                     };
                     if let Ok(target) = target {
-                        self.target(target.contents())?;
+                        self.owned(target.contents())?;
                         self.filter(target.contents(), resolver, draft, location, key)?;
                     }
                 }
                 "allOf" | "anyOf" | "oneOf" => {
-                    for schema in value.as_array().into_iter().flatten() {
-                        self.filter_child(schema, resolver, draft, location)?;
+                    for schema in value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v.is_object())
+                    {
+                        self.child(schema, resolver, draft, location, true)?;
                         self.filter(schema, resolver, draft, location, key)?;
                     }
                 }
-                "if" | "then" | "else" => {
+                "if" | "then" | "else" if map.get("if").is_some_and(Json::is_object) => {
                     if name == "if" {
-                        self.filter_child(value, resolver, draft, location)?;
+                        self.child(value, resolver, draft, location, true)?;
                     }
                     self.filter(value, resolver, draft, location, key)?;
                 }
@@ -364,7 +430,7 @@ impl Compilation {
                             if name == "dependentSchemas" {
                                 self.filter(schema, resolver, draft, location, key)?;
                             } else {
-                                self.filter_child(schema, resolver, draft, location)?;
+                                self.child(schema, resolver, draft, location, true)?;
                             }
                         }
                     }
@@ -373,7 +439,7 @@ impl Compilation {
                     || (properties && name == "additionalProperties")
                     || (!properties && name == "contains") =>
                 {
-                    self.filter_child(value, resolver, draft, location)?;
+                    self.child(value, resolver, draft, location, true)?;
                 }
                 _ => {}
             }
@@ -382,16 +448,17 @@ impl Compilation {
         Ok(())
     }
 
-    fn filter_child(
+    fn child(
         &mut self,
         node: &Json,
         resolver: &Resolver<'_>,
         draft: Draft,
         location: usize,
+        filter_copy: bool,
     ) -> Result<(), CompileLimit> {
         let draft = draft.detect(node).unwrap_or_default();
         if let Ok(sub) = resolver.in_subresource(draft.create_resource_ref(node)) {
-            self.visit(node, &sub, draft, location)?;
+            self.validator(node, &sub, draft, location, filter_copy)?;
         }
         Ok(())
     }

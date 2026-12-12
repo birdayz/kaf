@@ -83,7 +83,7 @@ compare the recordings with real responses before updating expectations.
 cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle
 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
   cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle \
-    --test redpanda -- --include-ignored --nocapture
+    --test writer_identity --test redpanda -- --include-ignored --nocapture
 ```
 
 The cross-client test checks `GET /schemas/types`, then uses Confluent's Python serializers and
@@ -96,6 +96,19 @@ suites against a disposable Confluent registry with GUID support:
 ```sh
 KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
   cargo test --locked -p kaf --test schema --test cross_client -- --include-ignored --nocapture
+```
+
+The same job runs the TUI and GPUI producer and copy paths against the disposable
+Kafka and Confluent pair. Both exercise key and value writers in a named context,
+all three formats and all three ID placements. Separate tests cover the interactive
+registry actions, active and deleted version migration, and masking in a session
+that registers an encryption rule even though stock Confluent drops it.
+
+```sh
+export KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081
+cargo test --locked -p kaf-core --lib --test schema_admin -- --ignored confluent_
+cargo test --locked -p kaf-tui --test live -- --ignored tui_confluent_codec_matrix
+cargo test --locked -p kaf-app-gpui -- --ignored it::gpui_confluent_codec_matrix
 ```
 
 ## Kubernetes tests

@@ -3,8 +3,20 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kaf_core::client::OffsetTarget;
+use kaf_core::codec::wire;
+use kaf_core::record::format::DecodedRecord;
+use kaf_core::record_codec::{InteractiveEncoding, is_schema_header};
+use kaf_core::schema_admin::{ActionKind, SchemaAction};
 
 use crate::mutate::{ConfigEdit, CreateTopicSpec, Mutation, ProduceSpec, ResetSpec};
+use crate::records;
+
+// The produce editor has two panels, each with its own tab cycle.
+const KEY_SCHEMA: usize = 6;
+const KEY_PROTO: usize = 7;
+const VALUE_SCHEMA: usize = 8;
+const VALUE_PROTO: usize = 9;
+const PLACEMENT: usize = 10;
 
 /// A text editor: one line, or several. Columns count characters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -256,6 +268,7 @@ impl Field {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormKind {
     Produce,
+    Schema(ActionKind),
     CreateTopic,
     DeleteTopic {
         name: String,
@@ -296,6 +309,8 @@ pub struct Form {
     pub req: Option<u64>,
     pub submit: &'static str,
     pub danger: bool,
+    /// Original writer and ID headers stay out of editable fields on copy.
+    original: Option<Box<InteractiveEncoding>>,
 }
 
 pub enum FormEvent {
@@ -322,7 +337,37 @@ impl Form {
             req: None,
             submit,
             danger: false,
+            original: None,
         }
+    }
+
+    pub fn schema(action: SchemaAction) -> Self {
+        let kind = action.kind;
+        let fields = kind
+            .fields()
+            .iter()
+            .zip(action.values)
+            .map(|(&(label, hint), value)| Field::text(label, hint, &value))
+            .collect();
+        let mut f = Self::new(FormKind::Schema(kind), kind.title(), kind.title(), fields);
+        f.danger = matches!(kind, ActionKind::Delete | ActionKind::Purge);
+        f.note = match kind {
+            ActionKind::Delete => {
+                Some("Soft-deleted versions disappear from active subject lists.".into())
+            }
+            ActionKind::Purge => {
+                Some("Permanent deletion cannot be undone. Records may become unreadable.".into())
+            }
+            ActionKind::Export => {
+                Some("Backups include sensitive properties. Choose a private directory.".into())
+            }
+            ActionKind::Import => Some(
+                "Use Preview import first. Earlier registrations remain if a later one fails."
+                    .into(),
+            ),
+            _ => None,
+        };
+        f
     }
 
     pub fn produce(
@@ -330,7 +375,7 @@ impl Form {
         key: Option<&str>,
         value: Option<&str>,
         headers: &[(String, Option<String>)],
-        note: Option<String>,
+        original: Option<Box<InteractiveEncoding>>,
     ) -> Self {
         let header_text = headers
             .iter()
@@ -343,6 +388,8 @@ impl Form {
         let value_text = value
             .and_then(pretty_json)
             .unwrap_or_else(|| value.unwrap_or_default().to_string());
+        let selector = "auto · subject[@version] · id:N · guid:UUID";
+        let proto = "optional full message name";
         let mut f = Self::new(
             FormKind::Produce,
             "Produce message",
@@ -354,11 +401,177 @@ impl Form {
                 Field::area("Headers", "name: value, one per line", &header_text, 3),
                 Field::area("Value", "JSON or text", &value_text, 8),
                 Field::check("Tombstone", value.is_none() && key.is_some()),
+                Field::text("Key schema", selector, ""),
+                Field::text("Key Protobuf", proto, ""),
+                Field::text("Value schema", selector, ""),
+                Field::text("Value Protobuf", proto, ""),
+                Field::text("ID placement", "prefix · prefix-guid · header", ""),
             ],
         );
-        f.note = note;
+        f.original = original;
         f.focus = if topic.is_empty() { 0 } else { 4 };
         f
+    }
+
+    /// Copy the decoded documents, not the table's previews. Re-encoding must
+    /// preserve each writer and placement (including numeric schema headers).
+    pub fn produce_copy(topic: &str, d: &DecodedRecord) -> Result<Self, String> {
+        let mut original = InteractiveEncoding::default();
+        for (key, side, decoded, header, info) in [
+            (
+                true,
+                "key",
+                &d.key,
+                wire::KEY_SCHEMA_ID_HEADER,
+                &mut original.key_info,
+            ),
+            (
+                false,
+                "value",
+                &d.value,
+                wire::VALUE_SCHEMA_ID_HEADER,
+                &mut original.value_info,
+            ),
+        ] {
+            if records::unresolved(d, key) {
+                return Err(format!(
+                    "Can't copy an unresolved {side}. Check the registry and context."
+                ));
+            }
+            if let Some(schema) = decoded.as_ref().and_then(|v| v.schema.as_ref()) {
+                if !schema.encrypted.is_empty() {
+                    return Err(format!(
+                        "Can't copy a masked {side}. Press p for a new record."
+                    ));
+                }
+                let mut ids = d.record.headers.iter().filter(|h| h.key == header);
+                let id = ids.next();
+                let valid = match schema.source.as_deref() {
+                    Some("prefix-v0") => id.is_none() && schema.id.is_some(),
+                    Some("prefix-v1") => id.is_none() && schema.guid.is_some(),
+                    Some("header") => {
+                        id.and_then(|h| h.value.as_deref())
+                            .and_then(wire::parse_header_value)
+                            .is_some()
+                            && ids.next().is_none()
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(format!(
+                        "Can't verify the {side} schema ID. Press p for a new record."
+                    ));
+                }
+                *info = Some(schema.clone());
+            }
+        }
+        original.schema_headers = d
+            .record
+            .headers
+            .iter()
+            .filter(|h| is_schema_header(&h.key))
+            .cloned()
+            .collect();
+        let mut row = records::row(d);
+        if !row.binary.is_empty() {
+            return Err(
+                "Can't copy binary fields into a text editor. Use kaf consume --exact -o jsonl."
+                    .into(),
+            );
+        }
+        row.headers.retain(|(key, _)| !is_schema_header(key));
+        // The text editor treats an empty key as absent and a newline as a
+        // header separator. Refuse copies that would change data (audit C7).
+        let unsafe_text = row
+            .key
+            .as_deref()
+            .is_some_and(|k| k.is_empty() || k.contains(char::is_control))
+            || row
+                .value
+                .as_deref()
+                .is_some_and(|v| v.chars().any(|c| c.is_control() && c != '\n'))
+            || row.headers.iter().any(|(k, v)| {
+                k.contains(char::is_control)
+                    || v.as_deref().is_some_and(|v| v.contains(char::is_control))
+            });
+        let form = Self::produce(
+            topic,
+            row.key.as_deref(),
+            row.value.as_deref(),
+            &row.headers,
+            Some(Box::new(original)),
+        );
+        if unsafe_text
+            || (row.value.is_none() && row.key.is_none())
+            || parse_headers(&form.text_of(3)).as_ref() != Ok(&row.headers)
+        {
+            return Err("Can't copy this record as text without changing it. Use kaf consume --exact -o jsonl.".into());
+        }
+        Ok(form)
+    }
+
+    pub fn schema_panel(&self) -> bool {
+        self.kind == FormKind::Produce && self.focus >= KEY_SCHEMA
+    }
+
+    pub fn visible_fields(&self) -> std::ops::Range<usize> {
+        if self.schema_panel() {
+            KEY_SCHEMA..self.fields.len()
+        } else if self.kind == FormKind::Produce {
+            0..KEY_SCHEMA
+        } else {
+            0..self.fields.len()
+        }
+    }
+
+    /// Empty selectors keep the original writer, including its type and ID
+    /// placement. Show that choice without filling in an explicit selector.
+    pub fn produce_note(&self) -> Option<String> {
+        if self.kind != FormKind::Produce {
+            return None;
+        }
+        let mut sides = Vec::new();
+        let original = self.original.as_deref();
+        let placement = self.text_of(PLACEMENT);
+        for (side, field, info) in [
+            (
+                "Key",
+                KEY_SCHEMA,
+                original.and_then(|s| s.key_info.as_ref()),
+            ),
+            (
+                "Value",
+                VALUE_SCHEMA,
+                original.and_then(|s| s.value_info.as_ref()),
+            ),
+        ] {
+            let selector = self.text_of(field);
+            let (name, source) = if !selector.trim().is_empty() {
+                (selector, "default")
+            } else if let Some(s) = info {
+                let c = records::chip(s);
+                (
+                    c.subject_version().unwrap_or_else(|| c.short()),
+                    s.source.as_deref().unwrap_or("prefix"),
+                )
+            } else {
+                continue;
+            };
+            let source = if placement.trim().is_empty() {
+                source
+            } else {
+                placement.trim()
+            };
+            sides.push(format!(
+                "{side}: {} ({})",
+                crate::fmt::truncate(&name, 32),
+                crate::fmt::truncate(source, 12)
+            ));
+        }
+        if self.schema_panel() {
+            sides.push("Enter JSON for each side with a schema. Use :.context:subject for another context. Blank fields keep the original encoding or default to plain text.".into());
+        }
+        (!sides.is_empty()).then(|| sides.join("  ·  "))
     }
 
     pub fn create_topic() -> Self {
@@ -476,25 +689,33 @@ impl Form {
             };
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let fields = self.visible_fields();
         match k.code {
             KeyCode::Esc => return FormEvent::Cancel,
+            KeyCode::Char('g') if ctrl && self.kind == FormKind::Produce => {
+                self.focus = if self.schema_panel() { 4 } else { KEY_SCHEMA };
+                return FormEvent::None;
+            }
             KeyCode::Char('s') if ctrl => return FormEvent::Submit,
             KeyCode::Tab | KeyCode::Down if !self.editing_multiline() || k.code == KeyCode::Tab => {
-                self.focus = (self.focus + 1) % self.fields.len();
+                self.focus = fields.start + (self.focus - fields.start + 1) % fields.len();
                 return FormEvent::None;
             }
-            KeyCode::BackTab => {
-                self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
-                return FormEvent::None;
-            }
-            KeyCode::Up if !self.editing_multiline() => {
-                self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
+            KeyCode::BackTab | KeyCode::Up
+                if !self.editing_multiline() || k.code == KeyCode::BackTab =>
+            {
+                self.focus =
+                    fields.start + (self.focus - fields.start + fields.len() - 1) % fields.len();
                 return FormEvent::None;
             }
             KeyCode::Enter if !self.editing_multiline() => {
                 // Single-line forms submit; with a multi-line editor Enter
                 // moves on so a stray Enter doesn't send a message.
-                if self.has_multiline() && self.focus + 1 < self.fields.len() {
+                if self.schema_panel() && self.focus == PLACEMENT {
+                    self.focus = 4;
+                    return FormEvent::None;
+                }
+                if self.has_multiline() && self.focus + 1 < fields.end {
                     self.focus += 1;
                     return FormEvent::None;
                 }
@@ -520,7 +741,9 @@ impl Form {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if let FieldKind::Text(e) = &mut self.fields[self.focus].kind {
+        if !self.busy
+            && let FieldKind::Text(e) = &mut self.fields[self.focus].kind
+        {
             e.paste(text);
             self.error = None;
         }
@@ -534,7 +757,7 @@ impl Form {
 
     /// Live feedback under the value editor of the produce form.
     pub fn json_status(&self) -> Option<Result<String, String>> {
-        if self.kind != FormKind::Produce {
+        if self.kind != FormKind::Produce || self.schema_panel() {
             return None;
         }
         let value = self.text_of(4);
@@ -542,6 +765,14 @@ impl Form {
             return Some(Ok("tombstone: the value is null".into()));
         }
         let t = value.trim();
+        if !self.text_of(VALUE_SCHEMA).trim().is_empty()
+            || self
+                .original
+                .as_ref()
+                .is_some_and(|o| o.value_info.is_some())
+        {
+            return Some(json_document(t).map(|()| "valid JSON".into()));
+        }
         if t.is_empty() {
             return Some(Ok("empty value".into()));
         }
@@ -554,6 +785,10 @@ impl Form {
 
     pub fn validate(&self) -> Result<Submit, String> {
         match &self.kind {
+            FormKind::Schema(kind) => Ok(Submit::Mutate(Mutation::Schema(SchemaAction {
+                kind: *kind,
+                values: self.fields.iter().map(Field::value).collect(),
+            }))),
             FormKind::Produce => {
                 let topic = self.text_of(0).trim().to_string();
                 if topic.is_empty() {
@@ -567,11 +802,30 @@ impl Form {
                         })?),
                     };
                 let headers = parse_headers(&self.text_of(3))?;
+                if headers.iter().any(|(name, _)| is_schema_header(name)) {
+                    return Err("Schema ID headers are generated automatically. Use ctrl-g to choose placement.".into());
+                }
+                let mut encoding = self.original.clone().unwrap_or_default();
+                encoding.key_schema = self.text_of(KEY_SCHEMA);
+                encoding.key_proto_type = self.text_of(KEY_PROTO);
+                encoding.value_schema = self.text_of(VALUE_SCHEMA);
+                encoding.value_proto_type = self.text_of(VALUE_PROTO);
+                encoding.placement = self.text_of(PLACEMENT);
                 let key = Some(self.text_of(1)).filter(|k| !k.is_empty());
                 let tombstone = self.fields[5].checked();
                 let value = self.text_of(4);
-                if let (false, Some(Err(e))) = (tombstone, json_check(value.trim())) {
-                    return Err(format!("The value looks like JSON but isn't valid: {e}"));
+                if !encoding.key_schema.trim().is_empty() || encoding.key_info.is_some() {
+                    let k = key
+                        .as_deref()
+                        .ok_or("Enter a JSON key or clear the key schema.")?;
+                    json_document(k).map_err(|e| format!("Key must be JSON: {e}"))?;
+                }
+                if !tombstone {
+                    if !encoding.value_schema.trim().is_empty() || encoding.value_info.is_some() {
+                        json_document(&value).map_err(|e| format!("Value must be JSON: {e}"))?;
+                    } else if let Some(Err(e)) = json_check(value.trim()) {
+                        return Err(format!("The value looks like JSON but isn't valid: {e}"));
+                    }
                 }
                 if tombstone && key.is_none() {
                     return Err("A tombstone needs a key (it deletes that key when the topic is compacted).".into());
@@ -582,6 +836,7 @@ impl Form {
                     value: (!tombstone).then_some(value),
                     headers,
                     partition,
+                    encoding,
                 })))
             }
             FormKind::CreateTopic => {
@@ -688,15 +943,20 @@ pub fn json_check(s: &str) -> Option<Result<(), String>> {
     if !(t.starts_with('{') || t.starts_with('[') || t.starts_with('"')) {
         return None;
     }
-    Some(match serde_json::from_str::<serde_json::Value>(s) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!(
-            "line {}, column {}: {}",
-            e.line(),
-            e.column(),
-            short_json_error(&e)
-        )),
-    })
+    Some(json_document(s))
+}
+
+fn json_document(s: &str) -> Result<(), String> {
+    serde_json::from_str::<&serde_json::value::RawValue>(s)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "line {}, column {}: {}",
+                e.line(),
+                e.column(),
+                short_json_error(&e)
+            )
+        })
 }
 
 fn short_json_error(e: &serde_json::Error) -> String {
@@ -712,7 +972,10 @@ fn pretty_json(s: &str) -> Option<String> {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(s).ok()?;
-    serde_json::to_string_pretty(&v).ok()
+    let pretty = serde_json::to_string_pretty(&v).ok()?;
+    // Never round a number or discard duplicate fields in an editable copy.
+    let minify = kaf_core::record::json::minify;
+    (minify(&pretty) == minify(s)).then_some(pretty)
 }
 
 /// `name: value` or `name=value` per line; a line with neither is a header
@@ -851,6 +1114,127 @@ mod tests {
         assert_eq!(f.text_of(4), "{\n  \"a\": 1\n}");
         assert_eq!(f.text_of(3), "h");
         assert_eq!(f.focus, 4);
+    }
+
+    #[test]
+    fn schema_panel_keeps_an_independent_tab_cycle_and_validates_both_documents() {
+        let mut f = Form::produce("t", Some("plain"), Some("null"), &[], None);
+        let toggle = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        f.key(toggle);
+        assert!(f.schema_panel());
+        let values = [
+            ":.store:customer@3",
+            "shop.Key",
+            "auto",
+            "shop.Order",
+            "header",
+        ];
+        for input in values {
+            type_into(&mut f, input);
+            f.key(key(KeyCode::Tab));
+        }
+        assert_eq!(f.focus, KEY_SCHEMA);
+        f.key(toggle);
+        assert_eq!(f.focus, 4);
+        assert!(f.validate().unwrap_err().contains("Key must be JSON"));
+        f.fields[1] = Field::text("Key", "", "{}");
+        let Submit::Mutate(Mutation::Produce(p)) = f.validate().unwrap() else {
+            panic!()
+        };
+        let enc = p.encoding;
+        assert_eq!(
+            [
+                enc.key_schema,
+                enc.key_proto_type,
+                enc.value_schema,
+                enc.value_proto_type,
+                enc.placement
+            ],
+            values
+        );
+        assert_eq!(p.value.as_deref(), Some("null")); // a JSON document (audit P2)
+        f.fields[4] = Field::area("Value", "", "bad", 8);
+        assert!(f.json_status().unwrap().is_err());
+        assert!(f.validate().unwrap_err().contains("Value must be JSON"));
+        f.fields[5] = Field::check("Tombstone", true);
+        let Submit::Mutate(Mutation::Produce(p)) = f.validate().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.value, None);
+        f.fields[3] = Field::area("Headers", "", "__key_schema_id: forged", 3);
+        assert!(
+            f.validate()
+                .unwrap_err()
+                .contains("generated automatically")
+        );
+    }
+
+    #[test]
+    fn schema_copy_keeps_numeric_headers_and_types_and_rejects_unsafe_data() {
+        use kaf_core::record::decode::{Decoded, SchemaInfo};
+        use kaf_core::record::{Bytes, Header};
+        let mut d = crate::demo::Demo::records_at("orders", crate::demo::T0, 1).remove(0);
+        let info = SchemaInfo {
+            format: "protobuf".into(),
+            id: Some(255),
+            message_type: Some("acme.Invoice".into()),
+            context: Some(".billing".into()),
+            source: Some("header".into()),
+            ..Default::default()
+        };
+        d.key = Some(Decoded::from_value(
+            &serde_json::json!({"id":1}),
+            Some(info.clone()),
+        ));
+        let id = Header::new(
+            wire::KEY_SCHEMA_ID_HEADER,
+            Some(Bytes::from_static(&[0, 0, 0, 0, 255, 0])),
+        );
+        d.record.headers.push(id.clone());
+        let f = Form::produce_copy("orders", &d).unwrap();
+        let Submit::Mutate(Mutation::Produce(p)) = f.validate().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.encoding.key_info, Some(info));
+        assert_eq!(p.encoding.value_info, d.value.as_ref().unwrap().schema);
+        assert_eq!(p.encoding.schema_headers, std::slice::from_ref(&id));
+        assert!(p.headers.iter().all(|(name, _)| !is_schema_header(name)));
+        d.record.headers.push(id);
+        assert!(Form::produce_copy("orders", &d).is_err(), "duplicate IDs");
+        d.record.headers.pop();
+        d.key
+            .as_mut()
+            .unwrap()
+            .schema
+            .as_mut()
+            .unwrap()
+            .encrypted
+            .push("$.id".into());
+        assert!(
+            Form::produce_copy("orders", &d)
+                .unwrap_err()
+                .contains("masked key")
+        );
+        d.key = None;
+        assert!(
+            Form::produce_copy("orders", &d)
+                .unwrap_err()
+                .contains("unresolved key")
+        );
+        d.record.headers.pop();
+        d.record
+            .headers
+            .push(Header::new("x", Some(Bytes::from_static(b"one\ny: two"))));
+        assert!(
+            Form::produce_copy("orders", &d).is_err(),
+            "header injection"
+        );
+        d.record.headers.pop();
+        d.record.key = Some(Bytes::new());
+        assert!(
+            Form::produce_copy("orders", &d).is_err(),
+            "empty key must not turn null"
+        );
     }
 
     #[test]

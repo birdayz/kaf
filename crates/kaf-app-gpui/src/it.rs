@@ -58,7 +58,7 @@ async fn connect(brokers: &str) -> Arc<Client> {
     )
 }
 
-fn ctx_for(
+pub(crate) fn ctx_for(
     client: Option<Arc<Client>>,
     registry: Option<admin::RegistryHandle>,
     read_only: bool,
@@ -712,7 +712,7 @@ async fn subject_detail(
     name: &str,
     deleted: bool,
 ) -> Result<SubjectDetail, Failure> {
-    admin::subject_detail(ctx.clone(), name.into(), deleted).await;
+    admin::subject_detail(ctx.clone(), name.into(), deleted, None).await;
     match next_msg(rx).await {
         Msg::SubjectDetail { result, .. } => result,
         _ => unreachable!("expected SubjectDetail"),
@@ -1010,6 +1010,217 @@ async fn no_registry_configured_is_not_an_error_state() {
     assert!(f.hints.iter().any(|h| h.contains("schema-registry-url")));
 }
 
+/// Drive the same dispatcher as the desktop, including its probe, profile,
+/// channel, encoder and background consumer. No window or GPU required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Confluent Schema Registry with GUIDs; run in CI"]
+async fn gpui_confluent_codec_matrix() {
+    use crate::source::{self, Cmd, Status};
+    use kaf_core::client::Header;
+    use kaf_core::record_codec::InteractiveEncoding;
+    use kaf_core::schema_admin::ActionKind;
+
+    let (Some(url), Ok(brokers)) = (registry_url(), std::env::var("KAF_TEST_BROKERS")) else {
+        return eprintln!("KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY required; skipping");
+    };
+    let guard = Cleanup::new(&brokers).with_registry(&url);
+    let topic = guard.topic(unique("gpui-it-csr"));
+    let namespace = topic.replace('-', "_");
+    let context = ".gpui";
+    let e = env(&brokers).await;
+    e.create_topic(&topic, 1).await;
+    let registry = RegistryClient::new(RegistryConfig::new(&url)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+    std::fs::write(
+        &path,
+        serde_json::json!({"clusters":[{
+            "name":"it", "brokers":brokers.split(',').collect::<Vec<_>>(),
+            "schema-registry-url":url, "schema-registry":{"context":context}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut worker = source::start(
+        source::Mode::Kafka,
+        Some(path),
+        Some("direct".into()),
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(worker.clusters[0].schema_context.as_deref(), Some(context));
+    let tx = worker.tx;
+    let rx = &mut worker.rx;
+    tx.send(Cmd::Probe(0)).unwrap();
+    assert!(matches!(
+        next_msg(rx).await,
+        Msg::Status {
+            status: Status::Connecting,
+            ..
+        }
+    ));
+    match next_msg(rx).await {
+        Msg::Status {
+            status: Status::Ok { .. },
+            ..
+        } => (),
+        Msg::Status { status, .. } => panic!("probe failed: {status:?}"),
+        _ => panic!("expected cluster status"),
+    }
+    let mut expected = Vec::new();
+    for format in [SchemaType::Avro, SchemaType::Json, SchemaType::Protobuf] {
+        let mut sides = Vec::new();
+        for side in ["Key", "Value"] {
+            let name = format!("{topic}-{format}-{side}");
+            let subject = Subject::in_context(&name, context);
+            let qualified = guard.subject(subject.qualified());
+            let schema = match format {
+                SchemaType::Avro => {
+                    serde_json::json!({"type":"record","name":side,"namespace":namespace,
+                    "fields":[{"name":"n","type":"int"}]})
+                    .to_string()
+                }
+                SchemaType::Json => serde_json::json!({"type":"object","title":name,
+                    "properties":{"n":{"type":"integer"}},"required":["n"]})
+                .to_string(),
+                // Nonzero message index, also exercised inside GUID headers (audit C10).
+                SchemaType::Protobuf => format!(
+                    r#"syntax = "proto3"; package {namespace}; message First {{}} message {side} {{ int32 n = 1; }}"#
+                ),
+            };
+            let id = registry
+                .register(&subject, &NewSchema::new(format, schema), false)
+                .await
+                .unwrap()
+                .id;
+            let guid = registry
+                .version(&subject, Version::Latest, false)
+                .await
+                .unwrap()
+                .guid
+                .clone()
+                .expect("GUID");
+            let message = if format == SchemaType::Protobuf {
+                format!("{namespace}.{side}")
+            } else {
+                String::new()
+            };
+            sides.push((qualified, id, guid, message));
+        }
+        if format == SchemaType::Avro {
+            let mut action = ActionKind::Lookup.form(None, Some(context));
+            action.values[0] = format!("id:{}", sides[0].1);
+            tx.send(Cmd::SchemaAction(0, 7, action)).unwrap();
+            let Msg::SchemaResult { req: 7, result, .. } = next_msg(rx).await else {
+                panic!("expected schema lookup")
+            };
+            let result = result.unwrap();
+            assert!(
+                result.contains(&sides[0].2) && result.contains(context),
+                "{result}"
+            );
+        }
+        for (placement, source) in [
+            ("prefix", "prefix-v0"),
+            ("header", "header"),
+            ("prefix-guid", "prefix-v1"),
+        ] {
+            let draft = Produce {
+                topic: topic.clone(),
+                record: ProduceRecord {
+                    key: Some(Bytes::from_static(br#"{"n":11}"#)),
+                    value: Some(Bytes::from_static(br#"{"n":22}"#)),
+                    headers: vec![Header::new("trace", None)],
+                    ..Default::default()
+                },
+                encoding: InteractiveEncoding {
+                    key_schema: format!("{}@1", sides[0].0),
+                    value_schema: format!("{topic}-{format}-Value"), // profile context
+                    key_proto_type: sides[0].3.clone(),
+                    value_proto_type: sides[1].3.clone(),
+                    placement: placement.into(),
+                    ..Default::default()
+                },
+            };
+            let seq = expected.len() as u64;
+            tx.send(Cmd::Produce(0, seq, Box::new(draft))).unwrap();
+            let Msg::Produced { req, result, .. } = next_msg(rx).await else {
+                panic!("expected Produce")
+            };
+            assert_eq!(req, seq);
+            assert!(result.unwrap().contains(&format!("offset {seq}")));
+            expected.push((format, source, sides.clone()));
+        }
+    }
+    tx.send(Cmd::Open {
+        session: 11,
+        cluster: 0,
+        topic: topic.clone(),
+        partitions: 1,
+        focus: None,
+    })
+    .unwrap();
+    let mut store = crate::store::Store::default();
+    // Re-encode one complete set through Produce copy. The worker regenerates
+    // both binary schema headers and keeps the selected Protobuf type.
+    let n = expected.len();
+    let mut sent = 0;
+    let mut acked = 0;
+    while store.len() < 2 * n || acked < n {
+        match next_msg(rx).await {
+            Msg::Records { session: 11, batch } => store.append(batch),
+            Msg::Loaded { .. } => (),
+            Msg::Produced { result, .. } => {
+                result.unwrap();
+                acked += 1;
+            }
+            Msg::StreamError { error, .. } => panic!("stream: {error}"),
+            _ => panic!("unexpected worker reply"),
+        }
+        if store.len() >= n && sent == acked && sent < n {
+            let draft = Produce::copy(topic.clone(), store.get(sent).unwrap()).unwrap();
+            assert_eq!(draft.record.headers, [Header::new("trace", None)]);
+            assert_eq!(
+                draft.encoding.schema_headers.len(),
+                if expected[sent].1 == "header" { 2 } else { 0 }
+            );
+            tx.send(Cmd::Produce(0, (n + sent) as u64, Box::new(draft)))
+                .unwrap();
+            sent += 1;
+        }
+    }
+    tx.send(Cmd::Close).unwrap();
+    for ix in 0..2 * n {
+        let r = store.get(ix).unwrap();
+        let (format, source, sides) = &expected[ix % n];
+        assert_eq!(r.meta.offset, ix as i64);
+        assert_eq!(r.key.unwrap(), br#"{"n":11}"#);
+        assert_eq!(r.value.unwrap(), br#"{"n":22}"#);
+        for (chip, (subject, id, guid, message)) in [&r.meta.key_chip, &r.meta.value_chip]
+            .into_iter()
+            .zip(sides)
+        {
+            let chip = chip.as_ref().unwrap();
+            assert_eq!(chip.format, format.as_str());
+            assert_eq!(chip.source.as_deref(), Some(*source));
+            assert_eq!(chip.context.as_deref(), Some(context));
+            assert_eq!(chip.guid.as_ref(), Some(guid));
+            if *source == "prefix-v0" {
+                assert_eq!(chip.id, Some(i64::from(*id)));
+                assert_eq!(chip.subject.as_ref(), Some(subject));
+                assert_eq!(chip.version, Some(1));
+            } else {
+                // Confluent 8.4.1's global GUID endpoint provides no context-local ID.
+                assert_eq!(
+                    (chip.id, chip.subject.as_ref(), chip.version),
+                    (None, None, None)
+                );
+            }
+            assert_eq!(chip.message_type.as_deref().unwrap_or_default(), message);
+        }
+    }
+}
+
 /// Consuming a topic whose values were produced with the registry's wire format shows schema chips.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn records_carry_schema_chips() {
@@ -1062,14 +1273,18 @@ async fn records_carry_schema_chips() {
         if let Ok(Some(Msg::Records { batch, .. })) =
             tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
         {
-            found = batch.recs.into_iter().find(|r| r.chip.is_some()).map(|r| {
-                (
-                    r.chip.clone().unwrap(),
-                    batch.arena.clone(),
-                    r.val_off,
-                    r.val_len,
-                )
-            });
+            found = batch
+                .recs
+                .into_iter()
+                .find(|r| r.value_chip.is_some())
+                .map(|r| {
+                    (
+                        r.value_chip.clone().unwrap(),
+                        batch.arena.clone(),
+                        r.val_off,
+                        r.val_len,
+                    )
+                });
         }
     }
     task.abort();

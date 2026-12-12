@@ -1,9 +1,7 @@
 //! Consumer/provider contract. Replay a real Confluent 8.4.1 conversation
 //! offline; verify the same exchanges against the pinned provider in CI.
 //! Deliberately separate from mock_registry's synthetic faults and variants.
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use kaf_codec::registry::{
     NewSchema, Reference, RegistryClient, RegistryConfig, RegistryError, SchemaType,
@@ -13,12 +11,12 @@ use kaf_codec::{
     Subject, Version,
 };
 use kaf_testkit::{Cleanup, unique};
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 #[path = "common/confluent.rs"]
 mod confluent;
-use confluent::{ACCEPT, Exchange, MEDIA, replay};
+use confluent::{ACCEPT, Exchange, MEDIA, Provider, replay};
 
 const RECORDING: &str = include_str!("fixtures/confluent-8.4.1.json");
 const CONTEXT: &str = ".schema-cli-ctx-1797097219101218619";
@@ -175,67 +173,30 @@ async fn confluent_client_contract() {
 #[tokio::test]
 #[ignore = "requires a disposable Confluent Schema Registry 8.4.1; run by the integration job"]
 async fn confluent_provider_contract() {
-    let Ok(url) = std::env::var("KAF_TEST_SCHEMA_REGISTRY") else {
-        eprintln!("KAF_TEST_SCHEMA_REGISTRY not set; skipping provider contract");
+    let Some(mut provider) = Provider::connect().await else {
         return;
     };
-    let guard = Cleanup::registry_only(&url);
+    let guard = Cleanup::registry_only(&provider.url);
     let context = format!(".{}", unique("schema-it-contract"));
+    let mut allowed = Vec::new();
     for ext in ["avsc", "proto", "json"] {
-        guard.subject(format!(":{context}:main-{ext}"));
-        guard.subject(format!(":{context}:dep-{ext}"));
+        let main = guard.subject(format!(":{context}:main-{ext}"));
+        let dep = guard.subject(format!(":{context}:dep-{ext}"));
+        allowed.extend([
+            format!("/subjects/{main}"),
+            format!("/subjects/{main}/versions"),
+            format!("/subjects/{dep}/versions"),
+        ]);
     }
     let tape: Vec<Exchange> = serde_json::from_str(&RECORDING.replace(CONTEXT, &context)).unwrap();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let mut guids = HashMap::<String, String>::new();
-    let mut times = HashMap::<String, u64>::new();
-    for step in tape {
-        let mut path = step.path;
-        if let Some(captured) = path.strip_prefix("/schemas/guids/")
-            && let Some(live) = guids.get(captured)
-        {
-            path = format!("/schemas/guids/{live}");
-        }
-        let endpoint = format!("{}{path}", url.trim_end_matches('/'));
-        let req = match (step.method.as_str(), step.request) {
-            ("GET", None) => http.get(endpoint),
-            ("POST", Some(body)) => {
-                assert!(path.starts_with(&format!("/subjects/:{context}:")));
-                http.post(endpoint)
-                    .header("content-type", MEDIA)
-                    .json(&body)
-            }
-            _ => panic!("invalid contract exchange for {path}"),
-        };
-        let response = req.header("accept", ACCEPT).send().await.unwrap();
-        assert_eq!(response.status().as_u16(), step.status, "{path}");
-        assert_eq!(response.headers()["content-type"], MEDIA, "{path}");
-        let actual: Value = response.json().await.unwrap();
-        let mut expected = step.response;
-        // A fresh context changes GUIDs of schemas that reference its subjects.
-        // Bind once at registration and require the same GUID on every read.
-        if let Some(captured) = expected["guid"].as_str().map(str::to_owned) {
-            if step.method == "POST" && path.ends_with("/versions") {
-                let live = Uuid::parse_str(actual["guid"].as_str().unwrap()).unwrap();
-                assert!(!live.is_nil());
-                if expected.get("references").is_none() {
-                    assert_eq!(live.to_string(), captured, "{path}");
-                }
-                guids
-                    .entry(captured.clone())
-                    .or_insert_with(|| live.to_string());
-            }
-            let guid = guids[&captured].clone();
-            if expected.get("ts").is_some() {
-                let timestamp = actual["ts"].as_u64().unwrap();
-                assert!(timestamp > 0);
-                expected["ts"] = json!(*times.entry(guid.clone()).or_insert(timestamp));
-            }
-            expected["guid"] = json!(guid);
-        }
+    for mut step in tape {
+        let actual = provider
+            .exchange(&mut step, |method, path| {
+                method == "POST" && allowed.iter().any(|target| target == path)
+            })
+            .await;
+        let path = step.path;
+        let expected = step.response;
         if path == "/schemas/types" {
             // The provider returns a set, not an ordered preference list.
             let mut types: Vec<String> = serde_json::from_value(actual).unwrap();
@@ -247,6 +208,5 @@ async fn confluent_provider_contract() {
             assert_eq!(actual, expected, "{path}");
         }
     }
-    assert_eq!(guids.len(), 6);
-    assert_eq!(guids.values().collect::<HashSet<_>>().len(), 6);
+    provider.assert_guids(6);
 }

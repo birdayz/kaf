@@ -1,0 +1,53 @@
+---
+source: crates/kaf-tui/tests/snapshots.rs
+expression: snap
+---
+╭ kaf ─ ● prod-eu · read-only ─ 6 brokers ─  DEMO DATA  ─────── ctrl-k palette ╮
+│ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                   │
+├───────────────────────────────────────────────────────────────────── 1 of 3 ─┤
+│ Schemas › orders-value                                       avro · BACKWARD │
+│       ╭ Schema Registry actions ─────────────────────────────────────╮       │
+│      V│ › ▏Filter actions                                            │       │
+│ ▌ v3 ●│──────────────────────────────────────────────────────────────│       │
+│     v2│▌Look up schema                                        action │       │
+│     v1│ Check compatibility                                   action │       │
+│       │ Register schema                                    read-only │       │
+│       │ Set compatibility                                  read-only │       │
+│ ╭ Sche│ Set mode                                           read-only │─────╮ │
+│ │ {   │ Soft-delete schema                                 read-only │     │ │
+│ │   "t│ Permanently delete schema                          read-only │     │ │
+│ │   "n│ Export schemas                                        action │     │ │
+│ │   "n│ Preview import                                        action │     │ │
+│ │   "f│ Import schemas                                     read-only │     │ │
+│ │     ╰──────────────────────────────────────────────────────────────╯     │ │
+│ │       "name": "order_id",                                                │ │
+│ │       "type": "string"                                                   │ │
+│ │     },                                                                   │ │
+│ │     {                                                                    │ │
+│ ╰──────────────────────────────────────────────────J/K scroll · 1–10 of 57─╯ │
+╰─ enter run · ↑↓ select · esc close ───────────────────────── ? help · q quit ╯
+--- styles (row: from-to fg bg modifiers) ---
+ 0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-19 #8b94a5 Reset; 20-28 #e8c06f Reset; 29-31 #343a46 Reset; 32-40 #8b94a5 Reset; 41-43 #343a46 Reset; 44-54 #e8c06f Reset REVERSED; 55-63 #343a46 Reset; 64-69 #dce1ea Reset; 70-78 #8b94a5 Reset; 79-79 #343a46 Reset;
+ 1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-34 #7c9cff Reset UNDERLINED; 35-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-45 #5a6270 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 2: 0-70 #343a46 Reset; 71-76 #8b94a5 Reset; 77-79 #343a46 Reset;
+ 3: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-8 #8b94a5 Reset; 9-11 #5a6270 Reset; 12-23 #dce1ea Reset BOLD; 24-62 #dce1ea Reset; 63-66 #67b7f7 Reset; 67-69 #5a6270 Reset; 70-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 4: 0-0 #343a46 Reset; 1-7 #dce1ea Reset; 8-9 #7c9cff #1e222b; 10-32 #8b94a5 #1e222b; 33-71 #7c9cff #1e222b; 72-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 5: 0-0 #343a46 Reset; 1-6 #dce1ea Reset; 7-7 #8b94a5 Reset BOLD; 8-8 #7c9cff #1e222b; 9-9 #dce1ea #1e222b; 10-12 #7c9cff #1e222b; 13-26 #5a6270 #1e222b; 27-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 6: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #7c9cff #232c45; 3-3 #dce1ea #232c45; 4-7 #dce1ea #232c45 BOLD; 8-8 #7c9cff #1e222b; 9-70 #343a46 #1e222b; 71-71 #7c9cff #1e222b; 72-77 #dce1ea #232c45; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 7: 0-0 #343a46 Reset; 1-7 #dce1ea Reset; 8-8 #7c9cff #1e222b; 9-9 #7c9cff #232c45; 10-63 #dce1ea #232c45; 64-69 #5a6270 #232c45; 70-70 #dce1ea #232c45; 71-71 #7c9cff #1e222b; 72-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 8: 0-0 #343a46 Reset; 1-7 #dce1ea Reset; 8-8 #7c9cff #1e222b; 9-63 #dce1ea #1e222b; 64-69 #5a6270 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-78 #dce1ea Reset; 79-79 #343a46 Reset;
+ 9: 0-0 #343a46 Reset; 1-7 #dce1ea Reset; 8-8 #7c9cff #1e222b; 9-60 #dce1ea #1e222b; 61-69 #8b94a5 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-78 #dce1ea Reset; 79-79 #343a46 Reset;
+10: 0-0 #343a46 Reset; 1-7 #dce1ea Reset; 8-8 #7c9cff #1e222b; 9-60 #dce1ea #1e222b; 61-69 #8b94a5 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-78 #dce1ea Reset; 79-79 #343a46 Reset;
+11: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-3 #343a46 Reset; 4-7 #dce1ea Reset BOLD; 8-8 #7c9cff #1e222b; 9-60 #dce1ea #1e222b; 61-69 #8b94a5 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+12: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-3 #dce1ea Reset; 4-4 #6b7382 Reset; 5-7 #dce1ea Reset; 8-8 #7c9cff #1e222b; 9-60 #dce1ea #1e222b; 61-69 #8b94a5 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+13: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-5 #dce1ea Reset; 6-7 #8faaff Reset; 8-8 #7c9cff #1e222b; 9-60 #dce1ea #1e222b; 61-69 #8b94a5 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+14: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-5 #dce1ea Reset; 6-7 #8faaff Reset; 8-8 #7c9cff #1e222b; 9-63 #dce1ea #1e222b; 64-69 #5a6270 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+15: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-5 #dce1ea Reset; 6-7 #8faaff Reset; 8-8 #7c9cff #1e222b; 9-63 #dce1ea #1e222b; 64-69 #5a6270 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+16: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-5 #dce1ea Reset; 6-7 #8faaff Reset; 8-8 #7c9cff #1e222b; 9-60 #dce1ea #1e222b; 61-69 #8b94a5 #1e222b; 70-70 #dce1ea #1e222b; 71-71 #7c9cff #1e222b; 72-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+17: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-7 #dce1ea Reset; 8-71 #7c9cff #1e222b; 72-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+18: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-9 #dce1ea Reset; 10-15 #8faaff Reset; 16-17 #6b7382 Reset; 18-27 #9fd48a Reset; 28-28 #6b7382 Reset; 29-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+19: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-9 #dce1ea Reset; 10-15 #8faaff Reset; 16-17 #6b7382 Reset; 18-25 #9fd48a Reset; 26-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+20: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-7 #dce1ea Reset; 8-9 #6b7382 Reset; 10-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+21: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-7 #dce1ea Reset; 8-8 #6b7382 Reset; 9-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+22: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-52 #343a46 Reset; 53-75 #5a6270 Reset; 76-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+23: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-11 #8b94a5 Reset; 12-14 #5a6270 Reset; 15-16 #dce1ea Reset BOLD; 17-23 #8b94a5 Reset; 24-26 #5a6270 Reset; 27-29 #dce1ea Reset BOLD; 30-35 #8b94a5 Reset; 36-62 #343a46 Reset; 63-63 #dce1ea Reset BOLD; 64-68 #8b94a5 Reset; 69-71 #5a6270 Reset; 72-72 #dce1ea Reset BOLD; 73-78 #8b94a5 Reset; 79-79 #343a46 Reset;

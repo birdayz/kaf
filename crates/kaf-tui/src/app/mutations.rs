@@ -82,55 +82,34 @@ impl App {
         self.open(Form::create_topic())
     }
 
-    pub(super) fn open_produce(
-        &mut self,
-        topic: Option<String>,
-        copy: Option<crate::model::RecordRow>,
-    ) -> Vec<Effect> {
+    pub(super) fn open_produce(&mut self, topic: Option<String>, copy: bool) -> Vec<Effect> {
         if !self.writable() {
             return Vec::new();
         }
         let topic = topic.or_else(|| self.context_topic()).unwrap_or_default();
-        let form = match copy {
-            Some(r) if !r.binary.is_empty() => {
-                // The row only has a hex preview of these bytes: producing it
-                // would write different data.
-                self.toast(
-                    ToastKind::Error,
-                    format!(
-                        "Can't produce a copy: the {} {} binary and can't be edited as text",
-                        r.binary.join(", "),
-                        if r.binary.len() == 1 { "is" } else { "are" }
-                    ),
-                );
-                return Vec::new();
-            }
-            Some(r) => {
-                let note = r.value_schema.as_ref().map(|s| {
-                    format!(
-                        "Decoded with {}: it is produced as plain JSON text, not {}-encoded.",
-                        s.subject_version().unwrap_or_else(|| s.short()),
-                        s.format
-                    )
-                });
-                Form::produce(
-                    &topic,
-                    r.key.as_deref(),
-                    r.value.as_deref(),
-                    &r.headers,
-                    note,
-                )
-            }
-            None => Form::produce(&topic, None, Some(""), &[], None),
+        if !copy {
+            return self.open(Form::produce(&topic, None, Some(""), &[], None));
+        }
+        let Some(record) = self
+            .selected(ListId::Records)
+            .and_then(|i| self.messages.as_ref()?.records.get(i))
+        else {
+            return Vec::new();
         };
-        self.open(form)
+        match Form::produce_copy(&topic, record) {
+            Ok(form) => self.open(form),
+            Err(e) => {
+                self.toast(ToastKind::Error, e);
+                Vec::new()
+            }
+        }
     }
 
     /// `p`: produce to the topic in context.
     pub(super) fn key_produce(&mut self) -> Vec<Effect> {
         match self.page() {
             Page::Tab(Tab::Topics) | Page::Topic(_) | Page::Messages(_) => {
-                self.open_produce(None, None)
+                self.open_produce(None, false)
             }
             _ => Vec::new(),
         }
@@ -141,10 +120,7 @@ impl App {
     pub(super) fn key_create_or_copy(&mut self) -> Vec<Effect> {
         match self.page() {
             Page::Tab(Tab::Topics) => self.run(Action::CreateTopic),
-            Page::Messages(_) => match self.selected_row() {
-                Some(r) => self.open_produce(None, Some(r)),
-                None => Vec::new(),
-            },
+            Page::Messages(_) => self.open_produce(None, true),
             _ => Vec::new(),
         }
     }
@@ -244,7 +220,7 @@ impl App {
         }
     }
 
-    fn form_submit(&mut self, mut f: Box<Form>) -> Vec<Effect> {
+    pub(super) fn form_submit(&mut self, mut f: Box<Form>) -> Vec<Effect> {
         let effects = match f.validate() {
             Err(e) => {
                 f.error = Some((e, Vec::new()));
@@ -329,6 +305,28 @@ impl App {
         let mut effects = Vec::new();
         match result {
             Ok(msg) => {
+                if let Some(Mutation::Schema(action)) = &pending {
+                    let title = action.kind.title();
+                    if current {
+                        self.overlay = Some(Overlay::SchemaResult {
+                            title,
+                            text: msg.into(),
+                            scroll: 0,
+                        });
+                    } else {
+                        // A lookup can include a full contract. Never paste it into a toast.
+                        self.toast(ToastKind::Info, format!("{title}: finished"));
+                    }
+                    if action.kind.writes_registry() {
+                        self.schemas = super::Loadable::new(self.now);
+                        if let Some((_, detail)) = &mut self.subject {
+                            *detail = super::Loadable::new(self.now);
+                        }
+                        self.cache.remove(&ListId::Schemas);
+                        self.cache.remove(&ListId::Versions);
+                    }
+                    return effects;
+                }
                 if current {
                     self.overlay = None;
                 }

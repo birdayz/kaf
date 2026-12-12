@@ -41,7 +41,11 @@ pub fn tab(app: &mut App, area: Rect, buf: &mut Buffer) {
         }
         return;
     };
-    let mut spans = vec![Span::styled("Compatibility ", s.muted())];
+    let mut spans = vec![
+        Span::styled("Context ", s.muted()),
+        Span::styled(crate::fmt::truncate(&view.context, 28), s.strong()),
+        Span::styled("  ·  Compatibility ", s.muted()),
+    ];
     let c = view.compatibility.clone().unwrap_or_else(|| "?".into());
     spans.push(Span::styled(c.clone(), compat_style(&s, &c)));
     if let Some(m) = &view.mode {
@@ -56,18 +60,23 @@ pub fn tab(app: &mut App, area: Rect, buf: &mut Buffer) {
         ));
     }
     spans.push(Span::styled("  ·  ", s.subtle()));
-    let url_x = area.x + 2 + Line::from(spans.clone()).width() as u16;
+    let url_x = area.x
+        + 2
+        + Line::from(spans.clone())
+            .width()
+            .min(usize::from(area.width)) as u16;
+    let remaining = area.right().saturating_sub(url_x);
+    let label = if view.url.width() <= usize::from(remaining) {
+        view.url.as_str()
+    } else {
+        "Registry"
+    };
     spans.push(Span::styled(
-        view.url.clone(),
+        label,
         s.info().add_modifier(ratatui::style::Modifier::UNDERLINED),
     ));
     app.links.push((
-        Rect::new(
-            url_x,
-            area.y,
-            (view.url.width() as u16).min(area.right().saturating_sub(url_x)),
-            1,
-        ),
+        Rect::new(url_x, area.y, (label.width() as u16).min(remaining), 1),
         view.url.clone(),
     ));
     buf.set_line(
@@ -108,10 +117,11 @@ pub fn tab(app: &mut App, area: Rect, buf: &mut Buffer) {
                         "Subjects appear when a producer registers a schema.",
                         s.muted(),
                     ),
-                    Line::from(vec![
-                        Span::styled("Register one with ", s.muted()),
-                        Span::styled("kaf schema register SUBJECT --file schema.avsc", s.accent()),
-                    ]),
+                    if app.read_only() {
+                        key_line(&[("C", "browse contexts")], &s)
+                    } else {
+                        key_line(&[("a", "register a schema"), ("C", "browse contexts")], &s)
+                    },
                 ],
             );
         } else {
@@ -259,7 +269,7 @@ pub fn subject(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
         ..list_area
     };
     let items = app.items(ListId::Versions);
-    let latest = d.versions.last().map(|v| v.version);
+    let latest = d.latest;
     let columns = vec![
         Column::right("V"),
         Column::right("ID"),
@@ -290,8 +300,8 @@ pub fn subject(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
                 cell(v.id.to_string(), s.muted()),
                 cell(v.format.clone(), s.info()),
                 cell(
-                    if v.references > 0 {
-                        v.references.to_string()
+                    if !v.references.is_empty() {
+                        v.references.len().to_string()
                     } else {
                         String::new()
                     },
@@ -302,31 +312,55 @@ pub fn subject(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
         .collect();
     draw_table(app, ListId::Versions, &columns, &rows, table_area, buf);
 
-    // Schema or diff of the selected version.
     let sel = app
         .selected(ListId::Versions)
-        .and_then(|i| d.versions.get(i))
-        .cloned();
-    let diff = app.schema_diff;
+        .and_then(|i| d.versions.get(i));
+    let diff = app.registry.diff;
+    let contract = app.registry.contract;
+    let title = if contract {
+        "Contract"
+    } else if diff {
+        "Diff"
+    } else {
+        "Schema"
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(s.border())
         .title(Line::from(vec![
             Span::raw(" "),
-            Span::styled(if diff { "Diff" } else { "Schema" }, s.strong()),
-            Span::styled(if diff { "  d schema" } else { "  d diff" }, s.subtle()),
+            Span::styled(title, s.strong()),
+            Span::styled(
+                if contract {
+                    "  i back"
+                } else if diff {
+                    "  d schema"
+                } else {
+                    "  d diff"
+                },
+                s.subtle(),
+            ),
             Span::raw(" "),
         ]));
     let inner = block.inner(pane);
     block.render(pane, buf);
     let Some(v) = sel else { return };
     let prev = d.versions.iter().rev().find(|p| p.version < v.version);
-    let lines = if diff {
-        diff_lines(&s, prev, &v)
+    let lines = if contract {
+        contract_lines(&s, v, usize::from(inner.width.saturating_sub(2)))
+    } else if diff {
+        diff_lines(&s, prev, v)
     } else {
-        schema_lines(&s, &v)
+        schema_lines(&s, v)
     };
-    for (i, line) in lines.iter().take(usize::from(inner.height)).enumerate() {
+    let height = usize::from(inner.height);
+    if app.registry.shown_version != Some(v.version) {
+        app.registry.shown_version = Some(v.version);
+        app.registry.scroll = 0;
+    }
+    let skip = app.registry.scroll.min(lines.len().saturating_sub(height));
+    app.registry.scroll = skip;
+    for (i, line) in lines.iter().skip(skip).take(height).enumerate() {
         buf.set_line(
             inner.x + 1,
             inner.y + i as u16,
@@ -334,8 +368,13 @@ pub fn subject(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
             inner.width.saturating_sub(2),
         );
     }
-    if lines.len() > usize::from(inner.height) {
-        let more = format!("… {} more lines", lines.len() - usize::from(inner.height));
+    if lines.len() > height {
+        let more = format!(
+            "J/K scroll · {}–{} of {}",
+            skip + 1,
+            skip + height,
+            lines.len()
+        );
         let w = more.width() as u16;
         buf.set_string(
             inner.right().saturating_sub(w + 1),
@@ -344,6 +383,44 @@ pub fn subject(app: &mut App, name: &str, area: Rect, buf: &mut Buffer) {
             s.subtle(),
         );
     }
+}
+
+fn contract_lines(s: &Styles, version: &SchemaVersion, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled(
+        format!(
+            "Version {} · {} · ID {}",
+            version.version, version.format, version.id
+        ),
+        s.strong(),
+    )];
+    if let Some(guid) = &version.guid {
+        lines.push(Line::styled(format!("GUID {guid}"), s.info()));
+    }
+    lines.push(Line::styled(
+        format!("References ({})", version.references.len()),
+        s.header(),
+    ));
+    lines.extend(
+        version
+            .references
+            .iter()
+            .map(|r| Line::styled(r.clone(), s.text())),
+    );
+    for (label, data) in [
+        ("Metadata", &version.metadata),
+        ("Rules (not executed)", &version.rule_set),
+    ] {
+        lines.push(Line::styled(label, s.header()));
+        if let Some(data) = data {
+            lines.extend(json::pretty(&data.to_string(), s).unwrap_or_default());
+        } else {
+            lines.push(Line::styled("None", s.muted()));
+        }
+    }
+    lines
+        .iter()
+        .flat_map(|line| super::messages::wrap_line(line, width))
+        .collect()
 }
 
 /// The schema text, highlighted: Avro and JSON Schema as JSON, Protobuf with
@@ -535,7 +612,7 @@ mod tests {
             id: n,
             format: "avro".into(),
             schema: schema.into(),
-            references: 0,
+            ..Default::default()
         }
     }
 

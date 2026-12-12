@@ -159,16 +159,32 @@ jobs:
           curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
             "$KAF_TEST_SCHEMA_REGISTRY/schemas/types" || { docker logs --tail 100 "$container"; exit 1; }
           # Run the portable registry tests here as well as on Redpanda.
-          cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle --test redpanda \
+          cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle --test writer_identity --test redpanda \
             -- --include-ignored --show-output --color never 2>&1 | tee provider.log
           grep -Fxq 'test confluent_provider_contract ... ok' provider.log
           grep -Fxq 'test confluent_lifecycle_provider_contract ... ok' provider.log
+          grep -Fxq 'test confluent_registration_protects_already_decoded_id_and_guid ... ok' provider.log
           grep -Fxq 'test contexts_scope_ids_and_subjects ... ok' provider.log
           cargo test --locked -p kaf --test schema --test cross_client \
             -- --include-ignored --show-output --color never 2>&1 | tee confluent.log
           grep -Fxq 'test confluent_registry_codec_matrix ... ok' confluent.log
           grep -Fxq 'test confluent_context_migration_and_header_replay ... ok' confluent.log
-          if grep -F '; skipping' provider.log confluent.log; then exit 1; fi
+          cargo test --locked -p kaf-core --lib -- --ignored --show-output --color never --exact \
+            schema_transfer::tests::confluent_transfer_remaps_active_versions_and_skips_deleted 2>&1 | tee transfer.log
+          grep -Fxq 'test schema_transfer::tests::confluent_transfer_remaps_active_versions_and_skips_deleted ... ok' transfer.log
+          cargo test --locked -p kaf-core --test schema_admin \
+            -- --include-ignored --show-output --color never 2>&1 | tee actions.log
+          grep -Fxq 'test confluent_interactive_lifecycle ... ok' actions.log
+          cargo test --locked -p kaf-tui --test live \
+            -- --include-ignored --show-output --color never 2>&1 | tee tui.log
+          grep -Fxq 'test tui_confluent_codec_matrix ... ok' tui.log
+          cargo test --locked --workspace --bin kaf-app-gpui -- \
+            --include-ignored --show-output --color never --exact it::gpui_confluent_codec_matrix \
+            it::registry_formats_references_and_deleted_versions it::records_carry_schema_chips 2>&1 | tee gpui.log
+          grep -Fxq 'test it::gpui_confluent_codec_matrix ... ok' gpui.log
+          grep -Fxq 'test it::registry_formats_references_and_deleted_versions ... ok' gpui.log
+          grep -Fxq 'test it::records_carry_schema_chips ... ok' gpui.log
+          if grep -F '; skipping' provider.log confluent.log transfer.log actions.log tui.log gpui.log; then exit 1; fi
       - name: Verify the README and user guide examples
         run: |
           python3 scripts/test_check_readme.py

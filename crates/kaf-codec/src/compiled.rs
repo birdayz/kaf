@@ -5,7 +5,7 @@ use crate::contract::Contract;
 use crate::error::CodecError;
 use crate::json_schema::JsonSchemaCodec;
 use crate::protobuf::ProtoSchema;
-use crate::registry::{RegistryClient, ResolvedReference, Schema, SchemaType};
+use crate::registry::{RegistryClient, RegistryError, ResolvedReference, Schema, SchemaType};
 
 /// A schema ready to decode/encode.
 #[derive(Debug)]
@@ -156,10 +156,24 @@ impl Compiled {
         // learned for the requested ID, even on a previously cached writer.
         let protected = Contract::enabled(schema.rule_set.as_ref())
             || local.is_some_and(|s| Contract::enabled(s.rule_set.as_ref()));
-        reg.protect_input(context, Some(id), None, protected);
+        // A denied ID endpoint leaves no cached writer for a decoder to use.
+        // Keep the format with any protection found through another selector.
+        let format = Some(schema.schema_type);
+        reg.protect(context, Some(id), None, protected, format);
         let guid = Self::guid(schema)?.or(local.map(Self::guid).transpose()?.flatten());
         let global = match guid {
-            Some(guid) => reg.schema_by_guid(guid).await.ok(),
+            Some(guid) => match reg.schema_by_guid(guid).await {
+                Ok(schema) => Some(schema),
+                Err(e @ RegistryError::InvalidResponse { .. }) => {
+                    // A contradictory response is not a missing endpoint. Keep
+                    // any protection it reported without certifying the alias.
+                    if reg.protect_input(context, None, Some(guid), false) {
+                        reg.protect(context, Some(id), None, true, format);
+                    }
+                    return Err(e.into());
+                }
+                Err(_) => None,
+            },
             None => None,
         };
         let aliases: Vec<_> = local.into_iter().chain(global.as_deref()).collect();
@@ -168,11 +182,12 @@ impl Compiled {
         // establish a new link. Reconcile rules even on an identity error.
         let agreed = Self::agreed_guid(guid, &aliases);
         let result = Self::reconcile(schema, &aliases);
-        reg.protect_input(
+        reg.protect(
             context,
             Some(id),
             agreed.as_ref().ok().copied().flatten(),
             protected || Contract::enabled(schema.rule_set.as_ref()),
+            format,
         );
         schema.guid = agreed?.map(|g| g.to_string());
         result

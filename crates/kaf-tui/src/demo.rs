@@ -159,7 +159,7 @@ const SUBJECTS: &[SubjectSpec] = &[
         name: "orders-value",
         format: "avro",
         compat: "BACKWARD",
-        first_id: 42,
+        first_id: 28, // v3 is the writer with ID 42 in demo records.
         versions: &[ORDERS_V1, ORDERS_V2, ORDERS_V3],
     },
     SubjectSpec {
@@ -572,6 +572,8 @@ impl Demo {
         let mut subjects: Vec<String> = SUBJECTS.iter().map(|s| s.name.to_string()).collect();
         subjects.sort();
         SchemasView {
+            context: ".".into(),
+            contexts: vec![".".into()],
             url: "https://psrc-4r087.eu-central-1.aws.confluent.cloud".into(),
             subjects,
             compatibility: Some("BACKWARD".into()),
@@ -586,6 +588,7 @@ impl Demo {
             .ok_or_else(|| not_found("subject", name))?;
         Ok(SubjectDetail {
             name: s.name.into(),
+            latest: Some(s.versions.len() as i32),
             compatibility: Some(s.compat.into()),
             mode: Some("READWRITE".into()),
             versions: s
@@ -597,7 +600,13 @@ impl Demo {
                     id: s.first_id + i as i32 * 7,
                     format: s.format.into(),
                     schema: (*text).into(),
-                    references: 0,
+                    metadata: (s.name == "orders-value" && i == 2).then(|| {
+                        serde_json::json!({
+                            "properties": { "owner": "checkout" },
+                            "tags": { "**.customer_id": ["PII"] }
+                        })
+                    }),
+                    ..Default::default()
                 })
                 .collect(),
         })
@@ -921,6 +930,7 @@ fn record(s: &TopicSpec, n: u64, per_sec: f64) -> DecodedRecord {
         v.schema = Some(SchemaInfo {
             format: "avro".into(),
             id: Some(42),
+            source: Some("prefix-v0".into()),
             subject: Some("orders-value".into()),
             version: Some(3),
             ..SchemaInfo::default()

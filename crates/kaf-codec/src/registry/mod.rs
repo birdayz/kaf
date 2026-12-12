@@ -21,6 +21,7 @@ pub use types::*;
 
 use crate::contract::Contract;
 use crate::subject::{DEFAULT_CONTEXT, Subject, Version, normalize_context};
+use crate::wire::SchemaId;
 
 /// Default timeout of a single request. Short, so a stalled registry is
 /// noticed (and retried) quickly; the overall bound is [`DEFAULT_DEADLINE`].
@@ -329,9 +330,13 @@ pub struct RegistryClient {
 
 #[derive(Default)]
 struct ProtectedInputs {
-    ids: HashSet<(String, i32)>,
-    guids: HashSet<Uuid>,
+    // A rejected reply can still supply evidence of encryption. Retain the
+    // format for masked output without caching the untrusted writer itself.
+    ids: HashMap<(String, i32), Option<SchemaType>>,
+    guids: HashMap<Uuid, Option<SchemaType>>,
     aliases: HashMap<(String, i32), Uuid>,
+    // Evidence that resolving this client's local ID reached default context.
+    fallback: HashSet<i32>,
 }
 
 impl fmt::Debug for RegistryClient {
@@ -479,6 +484,17 @@ impl RegistryClient {
         guid: Option<Uuid>,
         enabled: bool,
     ) -> bool {
+        self.protect(context, id, guid, enabled, None)
+    }
+
+    pub(crate) fn protect(
+        &self,
+        context: &str,
+        id: Option<i32>,
+        guid: Option<Uuid>,
+        enabled: bool,
+        format: Option<SchemaType>,
+    ) -> bool {
         let mut known = lock(&self.protected_inputs);
         let id = id.map(|n| (context.to_owned(), n));
         if let (Some(key), Some(g)) = (&id, guid) {
@@ -487,18 +503,92 @@ impl RegistryClient {
         let linked = id.as_ref().and_then(|k| known.aliases.get(k)).copied();
         // Two accepted GUIDs for one local ID indicate inconsistent registry
         // replies. Suppress details for both and for any future alias of the ID.
+        let existing = [
+            id.as_ref().and_then(|k| known.ids.get(k)),
+            guid.and_then(|g| known.guids.get(&g)),
+            linked.and_then(|g| known.guids.get(&g)),
+        ];
         if enabled
             || matches!((linked, guid), (Some(a), Some(b)) if a != b)
-            || id.as_ref().is_some_and(|k| known.ids.contains(k))
-            || guid.is_some_and(|g| known.guids.contains(&g))
-            || linked.is_some_and(|g| known.guids.contains(&g))
+            || existing.iter().any(Option::is_some)
         {
-            known.ids.extend(id);
-            known.guids.extend(guid);
-            known.guids.extend(linked);
+            let format = format.or_else(|| existing.into_iter().flatten().find_map(|f| *f));
+            if let Some(key) = id {
+                known.ids.insert(key, format);
+            }
+            for g in guid.into_iter().chain(linked) {
+                known.guids.insert(g, format);
+            }
             return true;
         }
         false
+    }
+
+    /// A failed decoder lookup may not have a resolved context. Never borrow
+    /// protection from another context solely because an ID number matches.
+    pub(crate) fn protected_format(
+        &self,
+        context: Option<&str>,
+        id: SchemaId,
+    ) -> Option<(String, SchemaType)> {
+        let known = lock(&self.protected_inputs);
+        let ctx = context.unwrap_or(&self.context);
+        match id {
+            SchemaId::Id(n) => {
+                let cache = lock(&self.by_id);
+                let find = |key| {
+                    let linked = known.aliases.get(&key).and_then(|g| known.guids.get(g));
+                    let format = known.ids.get(&key).or(linked)?;
+                    let ty = format.or_else(|| cache.get(&key).map(|s| s.schema_type))?;
+                    Some((key.0, ty))
+                };
+                let key = (ctx.to_owned(), n);
+                let fallback =
+                    context.is_none() && known.fallback.contains(&n) && !cache.contains_key(&key);
+                find(key).or_else(|| {
+                    if fallback {
+                        find((DEFAULT_CONTEXT.into(), n))
+                    } else {
+                        None
+                    }
+                })
+            }
+            SchemaId::Guid(g) => {
+                let ty = known
+                    .guids
+                    .get(&g)?
+                    .or_else(|| lock(&self.by_guid).get(&g).map(|s| s.schema_type))?;
+                Some((ctx.to_owned(), ty))
+            }
+        }
+    }
+
+    fn check_version(
+        &self,
+        subject: &Subject,
+        version: Version,
+        info: &SubjectVersionInfo,
+    ) -> Result<(), RegistryError> {
+        if info.subject != subject.qualified()
+            || info.version <= 0
+            || matches!(version, Version::Number(n) if n != info.version)
+            || info.id <= 0
+        {
+            return Err(self.invalid(
+                &["subjects".into(), subject.qualified()],
+                "unexpected subject, version or schema ID; check the registry context",
+            ));
+        }
+        if Contract::enabled(info.rule_set.as_ref()) {
+            self.protect(
+                &subject.context,
+                Some(info.id),
+                None,
+                true,
+                Some(info.schema_type),
+            );
+        }
+        Ok(())
     }
 
     // ---- subjects and versions ----
@@ -570,6 +660,7 @@ impl RegistryClient {
                 budget,
             )
             .await?;
+        self.check_version(subject, version, &info)?;
         let info = Arc::new(info);
         if !info.deleted {
             lock(&self.versions).insert(
@@ -606,6 +697,11 @@ impl RegistryClient {
 
     /// Schema by ID in `context` (IDs are only unique per context). Cached.
     pub async fn schema_by_id(&self, context: &str, id: i32) -> Result<Arc<Schema>, RegistryError> {
+        if id <= 0 {
+            return Err(RegistryError::Config(
+                "expected a positive schema ID".into(),
+            ));
+        }
         let ctx = normalize_context(context);
         if let Some(hit) = lock(&self.by_id).get(&(ctx.clone(), id)) {
             return Ok(hit.clone());
@@ -616,7 +712,13 @@ impl RegistryClient {
         // Record protection on the requested identity, before checking any
         // claimed alias. Even a contradictory reply can protect a cached row.
         if Contract::enabled(schema.rule_set.as_ref()) {
-            self.protect_input(&ctx, Some(id), None, true);
+            self.protect(&ctx, Some(id), None, true, Some(schema.schema_type));
+        }
+        if schema.id.is_some_and(|returned| returned != id) {
+            return Err(self.invalid(
+                &["schemas".into(), "ids".into(), id_s],
+                "mismatched schema ID; check the registry context",
+            ));
         }
         let schema = Arc::new(schema);
         lock(&self.by_id).insert((ctx, id), schema.clone());
@@ -642,6 +744,9 @@ impl RegistryClient {
         match self.schema_by_id(&ctx, id).await {
             Ok(s) => Ok((ctx, s)),
             Err(e) if e.is_not_found() && ctx != DEFAULT_CONTEXT => {
+                if ctx == self.context {
+                    lock(&self.protected_inputs).fallback.insert(id);
+                }
                 let s = self.schema_by_id(DEFAULT_CONTEXT, id).await?;
                 Ok((DEFAULT_CONTEXT.to_string(), s))
             }
@@ -667,7 +772,20 @@ impl RegistryClient {
             Err(e) => return Err(e),
         };
         if Contract::enabled(schema.rule_set.as_ref()) {
-            self.protect_input(&self.context, None, Some(guid), true);
+            self.protect(
+                &self.context,
+                None,
+                Some(guid),
+                true,
+                Some(schema.schema_type),
+            );
+        }
+        // A numeric ID from the global endpoint is not context-verified.
+        if schema.id.is_some_and(|id| id <= 0) {
+            return Err(self.invalid(
+                &["schemas".into(), "guids".into(), g],
+                "expected a positive schema ID; check the registry",
+            ));
         }
         let mut schema = schema;
         if schema.guid.is_none() {
@@ -703,13 +821,58 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<Registered, RegistryError> {
-        self.send(
-            Method::POST,
-            &["subjects", &subject.qualified(), "versions"],
-            &flag("normalize", normalize),
-            Some(&schema.body()),
-        )
-        .await
+        let mut registered: Registered = self
+            .send(
+                Method::POST,
+                &["subjects", &subject.qualified(), "versions"],
+                &flag("normalize", normalize),
+                Some(&schema.body()),
+            )
+            .await?;
+        if registered.id <= 0
+            || registered
+                .subject
+                .as_ref()
+                .is_some_and(|s| *s != subject.qualified())
+        {
+            return Err(self.invalid(
+                &["subjects".into(), subject.qualified(), "versions".into()],
+                "unexpected registration subject or schema ID; check the registry context",
+            ));
+        }
+        registered.version = registered.version.filter(|v| *v > 0);
+        if Contract::enabled(registered.rule_set.as_ref())
+            || Contract::enabled(schema.rule_set.as_ref())
+        {
+            self.protect(
+                &subject.context,
+                Some(registered.id),
+                None,
+                true,
+                Some(registered.schema_type.unwrap_or(schema.schema_type)),
+            );
+        }
+        Ok(registered)
+    }
+
+    /// Discover a version after registration. An ID-only registration is still
+    /// successful even if a caller cannot recover its subject-local version.
+    pub async fn registration_version(
+        &self,
+        subject: &Subject,
+        schema: &NewSchema,
+        normalize: bool,
+        registered: &Registered,
+    ) -> Result<i32, RegistryError> {
+        if let Some(version) = registered.version {
+            return Ok(version);
+        }
+        let found = self.lookup(subject, schema, normalize).await?;
+        if found.id != registered.id {
+            return Err(self.invalid(&["subjects".into(), subject.qualified()],
+                "lookup returned a different schema ID after registration; check the registered version"));
+        }
+        Ok(found.version)
     }
 
     /// Finds the version of `subject` that has exactly this schema.
@@ -719,13 +882,16 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<SubjectVersionInfo, RegistryError> {
-        self.send(
-            Method::POST,
-            &["subjects", &subject.qualified()],
-            &flag("normalize", normalize),
-            Some(&schema.body()),
-        )
-        .await
+        let found = self
+            .send(
+                Method::POST,
+                &["subjects", &subject.qualified()],
+                &flag("normalize", normalize),
+                Some(&schema.body()),
+            )
+            .await?;
+        self.check_version(subject, Version::Latest, &found)?;
+        Ok(found)
     }
 
     /// Checks a schema against a subject version (verbose messages when supported).

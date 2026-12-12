@@ -27,10 +27,10 @@ expression: snap
 │                                       │ ▎                                                                            │                                       │
 │                                       │ ▎                                                                            │                                       │
 │                                       │ ▎                                                                            │                                       │
-│                                       │   ✗ line 1, column 9: EOF while parsing a value                              │                                       │
+│                                       │   ✗ line 1, column 9: EOF while parsing an object                            │                                       │
 │                                       │ Tombstone    [ ]                                                             │                                       │
 │                                       │                                                                              │                                       │
-│                                       ╰ tab next field · ctrl-s Produce · esc cancel ────────────────────────────────╯                                       │
+│                                       ╰ tab next field · ctrl-g schemas · ctrl-s Produce · esc cancel ───────────────╯                                       │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
@@ -49,7 +49,7 @@ expression: snap
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
-╰─ tab next field · ctrl-s Produce · esc cancel ────────────────────────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+╰─ tab next field · ctrl-g schemas · ctrl-s Produce · esc cancel ───────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #1f2328 Reset BOLD; 17-27 #57606a Reset; 28-30 #cfd4dc Reset; 31-39 #57606a Reset; 40-42 #cfd4dc Reset; 43-53 #9a6700 Reset REVERSED; 54-143 #cfd4dc Reset; 144-149 #1f2328 Reset; 150-158 #57606a Reset; 159-159 #cfd4dc Reset;
  1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #3556d6 Reset UNDERLINED; 8-10 #57606a Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-34 #57606a Reset; 35-38 #1f2328 Reset; 39-43 #57606a Reset; 44-45 #8c959f Reset; 46-49 #1f2328 Reset; 50-57 #57606a Reset; 58-59 #8c959f Reset; 60-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
@@ -76,10 +76,10 @@ expression: snap
 22: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-41 #1f2328 #eef0f4; 42-42 #3556d6 #eef0f4; 43-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 23: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-41 #1f2328 #eef0f4; 42-42 #3556d6 #eef0f4; 43-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 24: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-41 #1f2328 #eef0f4; 42-42 #3556d6 #eef0f4; 43-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-25: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-43 #1f2328 #eef0f4; 44-88 #cf222e #eef0f4; 89-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+25: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-43 #1f2328 #eef0f4; 44-90 #cf222e #eef0f4; 91-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 26: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-41 #1f2328 #eef0f4; 42-54 #57606a #eef0f4; 55-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 27: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-40 #3556d6 #eef0f4; 41-118 #1f2328 #eef0f4; 119-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-28: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-44 #3556d6 #eef0f4; 45-55 #57606a #eef0f4; 56-58 #8c959f #eef0f4; 59-64 #3556d6 #eef0f4; 65-72 #57606a #eef0f4; 73-75 #8c959f #eef0f4; 76-78 #3556d6 #eef0f4; 79-85 #57606a #eef0f4; 86-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+28: 0-0 #cfd4dc Reset; 1-39 #1f2328 Reset; 40-44 #3556d6 #eef0f4; 45-55 #57606a #eef0f4; 56-58 #8c959f #eef0f4; 59-64 #3556d6 #eef0f4; 65-72 #57606a #eef0f4; 73-75 #8c959f #eef0f4; 76-81 #3556d6 #eef0f4; 82-89 #57606a #eef0f4; 90-92 #8c959f #eef0f4; 93-95 #3556d6 #eef0f4; 96-102 #57606a #eef0f4; 103-119 #3556d6 #eef0f4; 120-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 29: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 30: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 31: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
@@ -98,4 +98,4 @@ expression: snap
 44: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 45: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 46: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-47: 0-2 #cfd4dc Reset; 3-5 #1f2328 Reset BOLD; 6-16 #57606a Reset; 17-19 #8c959f Reset; 20-25 #1f2328 Reset BOLD; 26-33 #57606a Reset; 34-36 #8c959f Reset; 37-39 #1f2328 Reset BOLD; 40-46 #57606a Reset; 47-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;
+47: 0-2 #cfd4dc Reset; 3-5 #1f2328 Reset BOLD; 6-16 #57606a Reset; 17-19 #8c959f Reset; 20-25 #1f2328 Reset BOLD; 26-33 #57606a Reset; 34-36 #8c959f Reset; 37-42 #1f2328 Reset BOLD; 43-50 #57606a Reset; 51-53 #8c959f Reset; 54-56 #1f2328 Reset BOLD; 57-63 #57606a Reset; 64-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;

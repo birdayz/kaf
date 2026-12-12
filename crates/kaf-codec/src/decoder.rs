@@ -173,7 +173,7 @@ const VERIFY_FAILURE: &str =
 
 /// A decoder has one ID lookup context. A successful lookup can teach us
 /// about another frame even when its own cache cell was filled much earlier.
-/// Never infer numeric output metadata from this reverse index.
+/// These links are evidence for masking, not for publishing an identity.
 #[derive(Default)]
 struct Aliases {
     numeric: HashMap<i32, (Uuid, String)>,
@@ -226,30 +226,47 @@ impl Aliases {
             || prior.rule_set != schema.rule_set;
     }
 
-    fn fallback(&self, id: SchemaId, entry: Option<&Entry>, context: &str) -> Option<Entry> {
-        let (guid, context) = match id {
-            SchemaId::Id(n) => {
-                let (g, ctx) = self.numeric.get(&n)?;
-                (*g, ctx.as_str())
-            }
-            SchemaId::Guid(g) => (g, context),
+    fn fallback(&self, id: SchemaId, entry: Option<&Entry>, reg: &RegistryClient) -> Option<Entry> {
+        let (writer, alias_context) = match id {
+            SchemaId::Id(n) => match self.numeric.get(&n) {
+                Some((g, ctx)) => (self.writers.get(g), Some(ctx.as_str())),
+                None => (None, None),
+            },
+            SchemaId::Guid(g) => (self.writers.get(&g), None),
         };
-        let writer = self.writers.get(&guid)?;
-        if !writer.protected || (entry.is_some_and(|e| e.contract.is_some()) && !writer.conflict) {
+        if entry.is_some_and(|e| e.contract.is_some()) && !writer.is_some_and(|w| w.conflict) {
             return None;
         }
-        // Missing or inconsistent evidence cannot support a selective mask.
+        let context = entry.map(|e| e.context.as_str()).or(alias_context);
+        let (context, format) = if let Some(writer) = writer.filter(|w| w.protected) {
+            (
+                context.unwrap_or(reg.context()).to_owned(),
+                writer.first.schema_type,
+            )
+        } else {
+            // Even without a verified alias, another lookup may have learned
+            // protection for this exact frame after its cache cell was filled.
+            reg.protected_format(context, id)?
+        };
+        // Missing or inconsistent evidence cannot support a selective mask or
+        // a derived identity. Keep only the ID or GUID present on the wire.
+        let (id, guid) = frame_identity(id, None);
         Some(Entry {
-            format: entry.map_or(writer.first.schema_type, |e| e.format),
+            format: entry.map_or(format, |e| e.format),
             compiled: entry.map_or(Err(VERIFY_FAILURE), |e| e.compiled.clone()),
             contract: Some(Contract::whole()),
-            context: entry.map_or_else(|| context.to_string(), |e| e.context.clone()),
-            id: match id {
-                SchemaId::Id(n) => Some(n),
-                SchemaId::Guid(_) => entry.and_then(|e| e.id),
-            },
-            guid: Some(guid.to_string()),
+            context,
+            id,
+            guid,
         })
+    }
+}
+
+/// Only a verified registry reply may supply a second identity.
+fn frame_identity(id: SchemaId, verified: Option<&Schema>) -> (Option<i32>, Option<String>) {
+    match id {
+        SchemaId::Id(i) => (Some(i), verified.and_then(|s| s.guid.clone())),
+        SchemaId::Guid(g) => (verified.and_then(|s| s.id), Some(g.to_string())),
     }
 }
 
@@ -532,16 +549,13 @@ impl Decoder {
                         )));
                     }
                     if let Ok(value) = decoded {
-                        let id = match frame.id {
-                            SchemaId::Id(i) => (Some(i), None),
-                            SchemaId::Guid(g) => (None, Some(g.to_string())),
-                        };
+                        let (id, guid) = frame_identity(frame.id, None);
                         return Ok(Some(Decoded {
                             value,
                             schema: Some(SchemaRef {
                                 format: SchemaType::Protobuf,
-                                id: id.0,
-                                guid: id.1,
+                                id,
+                                guid,
                                 subject: None,
                                 version: None,
                                 context: None,
@@ -625,8 +639,7 @@ impl Decoder {
                 Err("schema was not loaded (Decoder::prepare was not called)".into())
             });
         if let Some(reg) = &self.registry
-            && let Some(masked) =
-                lock(&self.aliases).fallback(id, cached.as_deref().ok(), reg.context())
+            && let Some(masked) = lock(&self.aliases).fallback(id, cached.as_deref().ok(), reg)
         {
             self.warn_once(format!("alias {id}"), format!("schema {id} has incomplete or conflicting protection information; masking the whole payload"));
             return Ok(Arc::new(masked));
@@ -663,7 +676,7 @@ impl Decoder {
         };
         lock(&self.aliases).observe(id, &schema, &context, verified.is_ok());
         let protected = Contract::enabled(schema.rule_set.as_ref());
-        let public_id = schema.id.filter(|_| verified.is_ok());
+        let (num, guid) = frame_identity(id, verified.is_ok().then_some(&schema));
         let failure = if verified.is_err() {
             VERIFY_FAILURE
         } else {
@@ -696,10 +709,6 @@ impl Decoder {
             Ok((compiled, contract)) => (Ok(Arc::new(compiled)), contract),
             Err(_) if protected => (Err(failure), Some(Contract::whole())),
             Err(e) => return Err(e),
-        };
-        let (num, guid) = match id {
-            SchemaId::Id(i) => (Some(i), schema.guid.clone()),
-            SchemaId::Guid(g) => (public_id, Some(g.to_string())),
         };
         if let Some(c) = &contract {
             let scope = if c.payload {

@@ -14,7 +14,9 @@ use crate::contract::Contract;
 use crate::decoder::{SchemaRef, SchemaSource};
 use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
-use crate::registry::{NewSchema, RegistryClient, Schema, SchemaType, SubjectVersionInfo};
+use crate::registry::{
+    NewSchema, RegistryClient, RegistryError, Schema, SchemaType, SubjectVersionInfo,
+};
 use crate::subject::{Subject, SubjectVersion, Version};
 use crate::wire::{self, SchemaId};
 
@@ -345,11 +347,7 @@ impl Encoder {
             protect_file(r.id);
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
-            let local = self
-                .registry
-                .schema_by_id(&subject.context, r.id)
-                .await
-                .ok();
+            let local = self.local_writer(&subject.context, r.id).await?;
             let mut effective = Schema {
                 id: Some(r.id),
                 guid: r.guid,
@@ -430,13 +428,26 @@ impl Encoder {
         )
     }
 
+    // Some registries do not allow ID reads. A contradictory successful
+    // response is different: never use the disputed ID for a write.
+    async fn local_writer(
+        &self,
+        context: &str,
+        id: i32,
+    ) -> Result<Option<Arc<Schema>>, CodecError> {
+        match self.registry.schema_by_id(context, id).await {
+            Err(e @ RegistryError::InvalidResponse { .. }) => Err(e.into()),
+            result => Ok(result.ok()),
+        }
+    }
+
     async fn verified_version(
         &self,
         context: &str,
         version: &SubjectVersionInfo,
     ) -> Result<Schema, CodecError> {
         let mut schema = version.to_schema();
-        let local = self.registry.schema_by_id(context, version.id).await.ok();
+        let local = self.local_writer(context, version.id).await?;
         Compiled::verify_numeric(
             &self.registry,
             context,

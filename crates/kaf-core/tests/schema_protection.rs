@@ -27,9 +27,13 @@ fn client(url: &str) -> Arc<RegistryClient> {
 }
 
 fn decoder(url: &str, mode: DecodeAs) -> SchemaDecoder {
+    decoder_with(client(url), mode)
+}
+
+fn decoder_with(registry: Arc<RegistryClient>, mode: DecodeAs) -> SchemaDecoder {
     SchemaDecoder(Arc::new(
         Decoder::new(
-            Some(client(url)),
+            Some(registry),
             DecoderOptions {
                 value: mode,
                 validate: true,
@@ -52,6 +56,7 @@ async fn check_failure(url: &str, format: DecodeAs, header: &[u8], payload: &[u8
         let info = d.schema.unwrap();
         assert_eq!(info.encrypted, ["$"]);
         assert_eq!(info.id, Some(7));
+        assert_eq!(info.guid, None);
         assert_eq!(info.avro_json, format == DecodeAs::Avro);
         let check = |diag: &str| {
             assert!(diag.contains(reason), "{diag}");
@@ -1170,9 +1175,11 @@ async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
                         if conflict.is_some() {
                             assert_eq!(d.value, "<encrypted>");
                             assert_eq!(meta.encrypted, ["$"]);
-                            if header == guid_header {
-                                assert_eq!(meta.id, None);
-                            }
+                            assert_eq!(meta.id, (header == ID).then_some(7));
+                            assert_eq!(
+                                meta.guid.as_deref(),
+                                (header == guid_header).then_some(guid)
+                            );
                         } else {
                             assert_eq!(
                                 d.value,
@@ -1182,6 +1189,7 @@ async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
                             paths.sort();
                             assert_eq!(paths, ["card", "ssn"]);
                             assert_eq!(meta.id, Some(7));
+                            assert_eq!(meta.guid.as_deref(), Some(guid));
                         }
                     }
                     if conflict.is_some() {
@@ -1334,22 +1342,161 @@ async fn a_denied_primary_lookup_cannot_downgrade_a_later_verified_alias() {
 }
 
 #[tokio::test]
+async fn denied_id_is_masked_after_a_different_guid_uncovers_its_rule() {
+    // The global writer's 7 belongs to another context. Verifying it teaches
+    // us that the *local* 7 is protected, without making it an alias of G.
+    let global = json!({"id":7,"guid":G,"schemaType":"JSON","schema":"{}"});
+    let local = json!({"guid":"02020202-0202-0202-0202-020202020202",
+        "schemaType":"JSON","schema":PII,"ruleSet":{"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]}});
+    for (mode, fallback) in [
+        (DecodeAs::Auto, false),
+        (DecodeAs::JsonSchema, false),
+        (DecodeAs::Auto, true),
+    ] {
+        let mut numeric = route("GET", "/schemas/ids/7", 200, &local.to_string());
+        let mut billing = route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7",
+            404,
+            r#"{"error_code":40403,"message":"missing"}"#,
+        );
+        let first = if fallback { &mut billing } else { &mut numeric };
+        first.responses.push_front((
+            403,
+            r#"{"error_code":403,"message":"denied"}"#.into(),
+            vec![],
+        ));
+        let m = serve(vec![
+            numeric,
+            billing,
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &global.to_string(),
+            ),
+        ])
+        .await;
+        let mut config = RegistryConfig::new(&m.url);
+        if fallback {
+            config.context = ".billing".into();
+        }
+        let reg = Arc::new(RegistryClient::new(config).unwrap());
+        let dec = decoder_with(reg.clone(), mode);
+        let id = [Header::new(HEADER, Some(Bytes::from_static(ID)))];
+        let guid = [Header::new(HEADER, Some(Bytes::from_static(GUID_HEADER)))];
+        let private = br#"{"ssn":"private-123"}"#;
+        dec.prepare("t", &id, private, false).await;
+        assert!(dec.decode("t", &id, private, false).is_none());
+        if fallback {
+            // A 403 in .billing alone does not permit falling back to the
+            // default context. Only the next lookup's 404 establishes that.
+            reg.schema_by_id(".", 7).await.unwrap();
+            assert!(dec.decode("t", &id, private, false).is_none());
+        }
+        let public = br#"{"city":"Berlin"}"#;
+        dec.prepare("t", &guid, public, false).await;
+        let d = dec.decode("t", &guid, public, false).unwrap();
+        assert_eq!(d.json.get(), r#"{"city":"Berlin"}"#);
+        let info = d.schema.unwrap();
+        assert_eq!(info.guid.as_deref(), Some(G));
+        assert_eq!((info.id, info.subject, info.version), (None, None, None));
+
+        dec.prepare("t", &id, private, false).await;
+        let d = dec.decode("t", &id, private, false).unwrap();
+        assert_eq!(d.json.get(), r#""<encrypted>""#);
+        let info = d.schema.unwrap();
+        assert_eq!(info.format, "json");
+        assert_eq!(info.encrypted, ["$"]);
+        assert_eq!(info.context.as_deref(), Some("."));
+        assert_eq!(info.id, Some(7));
+        assert_eq!((info.guid, info.subject, info.version), (None, None, None));
+        assert!(!dec.0.take_warnings().join(" ").contains("private-123"));
+    }
+}
+
+#[tokio::test]
+async fn rejected_registry_ids_cannot_discard_reported_protection() {
+    let mut invalid = tagged("JSON", PII);
+    invalid["id"] = json!(8);
+    invalid["guid"] = json!(G);
+    let m = serve(vec![route(
+        "GET",
+        "/schemas/ids/7",
+        200,
+        &invalid.to_string(),
+    )])
+    .await;
+    check_failure(
+        &m.url,
+        DecodeAs::JsonSchema,
+        ID,
+        br#"{"ssn":"QUJD"}"#,
+        "cannot verify protected writer schema",
+    )
+    .await;
+
+    // Only the rejected global response reports encryption. Both the numeric
+    // writer that led to it and a direct GUID frame must now be protected.
+    invalid["id"] = json!(0);
+    let local = json!({"schemaType":"JSON","schema":PII,"guid":G});
+    let m = serve(vec![
+        route("GET", "/schemas/ids/7", 200, &local.to_string()),
+        route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &invalid.to_string(),
+        ),
+    ])
+    .await;
+    check_failure(
+        &m.url,
+        DecodeAs::JsonSchema,
+        ID,
+        br#"{"ssn":"QUJD"}"#,
+        "cannot verify protected writer schema",
+    )
+    .await;
+    let dec = decoder(&m.url, DecodeAs::Auto);
+    let d = dec
+        .0
+        .decode(
+            "t",
+            &[(HEADER, Some(GUID_HEADER))],
+            br#"{"ssn":"QUJD"}"#,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.value, "<encrypted>");
+    let info = d.schema.unwrap();
+    assert_eq!(info.encrypted, ["$"]);
+    assert_eq!(info.guid.as_deref(), Some(G));
+    assert_eq!((info.id, info.subject, info.version), (None, None, None));
+}
+
+#[tokio::test]
 async fn confirmed_alias_masks_a_previous_failure_even_when_metadata_disagrees() {
     let mut global = tagged("JSON", PII);
     global["id"] = json!(7);
     global["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
     let mut numeric = route(
         "GET",
-        "/schemas/ids/7",
+        "/contexts/.billing/schemas/ids/7",
         403,
         r#"{"error_code":403,"message":"denied"}"#,
     );
+    numeric.responses.push_back((
+        404,
+        r#"{"error_code":40403,"message":"missing"}"#.into(),
+        vec![],
+    ));
     let local = json!({"schemaType":"JSON","schema":PII,"guid":G,"metadata":{}});
-    numeric
-        .responses
-        .push_back((200, local.to_string(), vec![]));
     let m = serve(vec![
         numeric,
+        route("GET", "/schemas/ids/7", 200, &local.to_string()),
         route(
             "GET",
             &format!("/schemas/guids/{G}"),
@@ -1358,10 +1505,15 @@ async fn confirmed_alias_masks_a_previous_failure_even_when_metadata_disagrees()
         ),
     ])
     .await;
-    let dec = decoder(&m.url, DecodeAs::Auto);
+    let mut config = RegistryConfig::new(&m.url);
+    config.context = ".billing".into();
+    let dec = Decoder::new(
+        Some(Arc::new(RegistryClient::new(config).unwrap())),
+        DecoderOptions::default(),
+    )
+    .unwrap();
     for (i, header) in [ID, GUID_HEADER, ID, GUID_HEADER].into_iter().enumerate() {
         let result = dec
-            .0
             .decode(
                 "t",
                 &[(HEADER, Some(header))],
@@ -1378,8 +1530,13 @@ async fn confirmed_alias_masks_a_previous_failure_even_when_metadata_disagrees()
         assert_eq!(record.value, "<encrypted>");
         let info = record.schema.unwrap();
         assert_eq!(info.encrypted, ["$"]);
+        assert_eq!(info.context.as_deref(), Some("."));
         assert_eq!(info.id, (header == ID).then_some(7));
+        assert_eq!(info.guid.as_deref(), (header == GUID_HEADER).then_some(G));
+        assert_eq!((info.subject, info.version), (None, None));
     }
+    let requests = m.recorded.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.contains("/versions")));
 }
 
 #[tokio::test]
@@ -1637,7 +1794,7 @@ async fn file_subject_and_registration_use_all_supplied_protection_evidence() {
 
 #[tokio::test]
 async fn protection_from_the_last_response_still_rejects_earlier_conflicts() {
-    let primary = json!({"schema":PII,"schemaType":"JSON","subject":"s","id":7,"guid":G,"version":1,"metadata":{"tags":{"$.ssn":["PII"]}}});
+    let primary = json!({"schema":PII,"schemaType":"JSON","subject":"t-value","id":7,"guid":G,"version":1,"metadata":{"tags":{"$.ssn":["PII"]}}});
     let mut global = primary.clone();
     global["ruleSet"] = tagged("JSON", PII)["ruleSet"].clone();
     for (field, value, reason) in [
@@ -1661,7 +1818,7 @@ async fn protection_from_the_last_response_still_rejects_earlier_conflicts() {
             ),
             route(
                 "GET",
-                "/subjects/s/versions/latest",
+                "/subjects/t-value/versions/latest",
                 200,
                 &primary.to_string(),
             ),
@@ -1674,7 +1831,7 @@ async fn protection_from_the_last_response_still_rejects_earlier_conflicts() {
         ])
         .await;
         let enc = validator(&m.url);
-        let sel = SchemaSelector::parse("s", None).unwrap();
+        let sel = SchemaSelector::parse("t-value", None).unwrap();
         for result in [
             enc.resolve("t", &sel, false, None).await,
             enc.from_file(

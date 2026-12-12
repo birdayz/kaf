@@ -7,25 +7,25 @@ use std::time::{Duration, Instant};
 /// Sentinel length for a null key/value.
 pub const NULL: u32 = u32::MAX;
 
-/// The schema a value was decoded with ("schema chip", RFC 0003).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chip {
-    /// avro, protobuf, json, msgpack
-    pub format: String,
-    pub id: Option<i64>,
-    pub subject: Option<String>,
-    pub version: Option<i32>,
+use kaf_core::client::Header;
+/// Keep the entire writer identity for safe replay, not just the visible label.
+pub use kaf_core::record::decode::SchemaInfo as Chip;
+
+pub trait ChipLabel {
+    fn short(&self) -> String;
+    fn subject_version(&self) -> Option<String>;
 }
 
-impl Chip {
-    pub fn short(&self) -> String {
+impl ChipLabel for Chip {
+    fn short(&self) -> String {
         match self.id {
             Some(id) => format!("{} #{id}", self.format),
+            None if self.guid.is_some() => format!("{} GUID", self.format),
             None => self.format.clone(),
         }
     }
 
-    pub fn subject_version(&self) -> Option<String> {
+    fn subject_version(&self) -> Option<String> {
         let s = self.subject.as_ref()?;
         Some(match self.version {
             Some(v) => format!("{s} v{v}"),
@@ -44,8 +44,11 @@ pub struct RecMeta {
     pub key_len: u32,
     pub val_off: u32,
     pub val_len: u32,
-    pub headers: Option<Box<[(String, String)]>>,
-    pub chip: Option<std::sync::Arc<Chip>>,
+    /// Exact bytes: null, empty and binary ID headers are distinct (audit C7).
+    pub headers: Option<Box<[Header]>>,
+    pub key_chip: Option<Arc<Chip>>,
+    pub value_chip: Option<Arc<Chip>>,
+    pub unresolved: bool,
 }
 
 /// Records as produced by a source: one arena plus metadata. Moved into the
@@ -53,6 +56,8 @@ pub struct RecMeta {
 pub struct Batch {
     pub arena: Vec<u8>,
     pub recs: Vec<RecMeta>,
+    /// Real-stream headers and writer metadata, charged on the worker.
+    pub extra_bytes: usize,
 }
 
 impl Batch {
@@ -60,6 +65,7 @@ impl Batch {
         Self {
             arena: Vec::with_capacity(bytes),
             recs: Vec::with_capacity(records),
+            extra_bytes: 0,
         }
     }
 
@@ -70,22 +76,8 @@ impl Batch {
         offset: i64,
         key: Option<&[u8]>,
         value: Option<&[u8]>,
-        headers: Option<Box<[(String, String)]>>,
-    ) {
-        self.push_chip(timestamp, partition, offset, key, value, headers, None);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_chip(
-        &mut self,
-        timestamp: i64,
-        partition: i32,
-        offset: i64,
-        key: Option<&[u8]>,
-        value: Option<&[u8]>,
-        headers: Option<Box<[(String, String)]>>,
-        chip: Option<std::sync::Arc<Chip>>,
-    ) {
+        headers: Option<Box<[Header]>>,
+    ) -> &mut RecMeta {
         let mut put = |b: Option<&[u8]>| match b {
             None => (0, NULL),
             Some(b) => {
@@ -105,8 +97,11 @@ impl Batch {
             val_off,
             val_len,
             headers,
-            chip,
+            key_chip: None,
+            value_chip: None,
+            unresolved: false,
         });
+        self.recs.last_mut().expect("just pushed")
     }
 }
 
@@ -140,8 +135,12 @@ impl Store {
         if batch.recs.is_empty() {
             return;
         }
-        self.bytes += batch.arena.len();
-        self.chips += batch.recs.iter().filter(|r| r.chip.is_some()).count();
+        self.bytes += batch.arena.capacity() + batch.extra_bytes;
+        self.chips += batch
+            .recs
+            .iter()
+            .filter(|r| r.key_chip.is_some() || r.value_chip.is_some())
+            .count();
         self.chunks.push(Chunk {
             arena: Arc::new(batch.arena),
             first: self.recs.len(),

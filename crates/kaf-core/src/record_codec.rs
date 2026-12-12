@@ -1,6 +1,9 @@
 //! Schema Registry, Protobuf and MessagePack in the record pipelines (RFC 0005):
 //! a [`ValueDecoder`] for consume and a [`RecordEncoder`] for produce.
 
+mod interactive;
+pub use interactive::{InteractiveEncoding, is_schema_header};
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -48,7 +51,7 @@ fn source_name(s: SchemaSource) -> &'static str {
 fn id_headers(headers: &[Header]) -> Vec<(&str, Option<&[u8]>)> {
     headers
         .iter()
-        .filter(|h| h.key == wire::KEY_SCHEMA_ID_HEADER || h.key == wire::VALUE_SCHEMA_ID_HEADER)
+        .filter(|h| is_schema_header(&h.key))
         .map(|h| (h.key.as_str(), h.value.as_deref()))
         .collect()
 }

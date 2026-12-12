@@ -637,6 +637,7 @@ impl SynthRegistry {
                     })
                     .collect(),
                 deleted,
+                ..Default::default()
             });
         }
         Some(SubjectDetail {

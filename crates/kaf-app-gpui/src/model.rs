@@ -39,6 +39,21 @@ impl Failure {
     }
 }
 
+/// Detached from the editable form while the worker validates and sends it.
+pub struct Produce {
+    pub topic: String,
+    pub record: kaf_core::client::ProduceRecord,
+    pub encoding: kaf_core::record_codec::InteractiveEncoding,
+}
+
+impl std::fmt::Debug for Produce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Produce")
+            .field("topic", &self.topic)
+            .finish_non_exhaustive()
+    }
+}
+
 // ---- groups ----------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +245,8 @@ pub struct SchemaVersion {
     pub format: String,
     pub schema: String,
     pub references: Vec<(String, String, i32)>,
+    /// Pretty-printed public contract details only (never rule parameters or sensitive properties).
+    pub contract: std::sync::Arc<str>,
     pub deleted: bool,
 }
 

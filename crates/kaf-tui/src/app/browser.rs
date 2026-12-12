@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use kaf_core::browse::RecordOrder;
 use kaf_core::record::format::to_jsonl;
 
-use super::{Action, App, Effect, ListId, Overlay, Page, Picker, ToastKind};
+use super::{App, Effect, ListId, Overlay, Page, Picker, ToastKind};
 use crate::fold::Foldable;
 use crate::model::RecordRow;
 use crate::msgs::{FindSpec, WindowCmd};
@@ -356,11 +356,17 @@ impl App {
         let Some(m) = &self.messages else {
             return Vec::new();
         };
-        let lines: Vec<String> = items
-            .iter()
-            .filter_map(|it| m.records.get(it.index))
-            .map(|d| to_jsonl(d, false))
-            .collect();
+        let mut lines = Vec::new();
+        for d in items.iter().filter_map(|it| m.records.get(it.index)) {
+            if records::unresolved(d, true) || records::unresolved(d, false) {
+                self.toast(
+                    ToastKind::Error,
+                    "Can't export unresolved schemas. Check the registry and context.",
+                );
+                return Vec::new();
+            }
+            lines.push(to_jsonl(d, false));
+        }
         if lines.is_empty() {
             self.toast(ToastKind::Info, "No records to export");
             return Vec::new();
@@ -374,19 +380,32 @@ impl App {
         }]
     }
 
-    /// `S`: open the schema subject the selected record was decoded with.
-    pub(super) fn open_record_subject(&mut self) -> Vec<Effect> {
-        let subject = self.selected_row().and_then(|r| {
-            r.value_schema
-                .and_then(|s| s.subject)
-                .or_else(|| r.key_schema.and_then(|s| s.subject))
+    /// S opens the value writer (or the only key writer); K opens the key.
+    pub(super) fn open_record_subject(&mut self, key: bool) -> Vec<Effect> {
+        let chip = self.selected_row().and_then(|r| {
+            if key {
+                r.key_schema
+            } else {
+                r.value_schema.or(r.key_schema)
+            }
         });
-        match subject {
-            Some(s) => self.run(Action::OpenSubject(s)),
-            None => {
-                self.toast(ToastKind::Info, "This record has no schema subject");
-                Vec::new()
+        if let Some(chip) = chip {
+            if let Some(name) = chip.subject {
+                return self.open_subject(name, chip.version);
+            }
+            // A GUID can identify a writer shared by multiple subjects.
+            if let Some(id) = chip
+                .guid
+                .map(|g| format!("guid:{g}"))
+                .or_else(|| chip.id.map(|i| format!("id:{i}")))
+            {
+                let mut action =
+                    kaf_core::schema_admin::ActionKind::Lookup.form(None, chip.context.as_deref());
+                action.values[0] = id;
+                return self.form_submit(Box::new(crate::form::Form::schema(action)));
             }
         }
+        self.toast(ToastKind::Info, "No registry schema for this record");
+        Vec::new()
     }
 }

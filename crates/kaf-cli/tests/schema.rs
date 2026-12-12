@@ -198,10 +198,15 @@ fn confluent_context_migration_and_header_replay() {
                 .iter()
                 .all(|r| r["status"] == "would-register")
         );
-        for status in ["registered", "exists"] {
-            let rows = run(&["import", &dir, "--context", &target]);
+        for (status, dry_run) in [("registered", false), ("exists", true), ("exists", false)] {
+            let mut args = vec!["import", &dir, "--context", &target];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let rows = run(&args);
             assert_eq!(rows.as_array().unwrap().len(), 2);
             assert_eq!(rows[0]["version"], mapped);
+            assert_eq!(rows[1]["version"], 1);
             assert_eq!(rows[0]["subject"], format!(":{target}:{address}"));
             assert_eq!(rows[1]["subject"], format!(":{target}:{writer}"));
             assert!(
