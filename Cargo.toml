@@ -69,7 +69,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 jiff = "1"
 minijinja = "3"
 regex = "1"
-criterion = { version = "0.5", default-features = false }
+criterion = { version = "0.8", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 insta = { version = "1", features = ["json"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
