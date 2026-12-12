@@ -1,4 +1,4 @@
-use kube::config::{KubeConfigOptions, Kubeconfig};
+use kube::config::{KubeConfigOptions, Kubeconfig, KubeconfigError};
 
 use crate::{Error, Result};
 
@@ -11,15 +11,29 @@ pub struct KubeContexts {
 
 /// Lists the kube contexts of `$KUBECONFIG` / `~/.kube/config`.
 pub fn contexts() -> Result<KubeContexts> {
-    let kc = Kubeconfig::read().map_err(|e| {
-        Error::Kubeconfig(format!(
-            "cannot read the kubeconfig ($KUBECONFIG or ~/.kube/config): {e}"
-        ))
+    let kc = existing(Kubeconfig::read())?.ok_or_else(|| {
+        Error::Kubeconfig("no kubeconfig found (looked at $KUBECONFIG and ~/.kube/config)".into())
     })?;
     Ok(KubeContexts {
         names: kc.contexts.iter().map(|c| c.name.clone()).collect(),
         current: kc.current_context,
     })
+}
+
+/// `None` when there is no kubeconfig at all (the in-cluster fallback is then
+/// legitimate); a kubeconfig that exists but cannot be read or parsed is an
+/// error naming the cause, never silently replaced by another identity.
+fn existing(read: std::result::Result<Kubeconfig, KubeconfigError>) -> Result<Option<Kubeconfig>> {
+    match read {
+        Ok(kc) => Ok(Some(kc)),
+        Err(KubeconfigError::FindPath) => Ok(None),
+        Err(KubeconfigError::ReadConfig(e, _)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(e) => Err(Error::Kubeconfig(format!(
+            "cannot use the kubeconfig ($KUBECONFIG or ~/.kube/config): {e}"
+        ))),
+    }
 }
 
 /// A connection to the Kubernetes API of one kube context.
@@ -54,7 +68,7 @@ impl KubeContext {
             reason = "ring's provider lacks post-quantum key exchange; same choice as kaf-doctor"
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let kubeconfig = Kubeconfig::read().ok();
+        let kubeconfig = existing(Kubeconfig::read())?;
         let (config, name) = match (context, &kubeconfig) {
             (Some(ctx), _) => {
                 if let Some(kc) = &kubeconfig
@@ -151,5 +165,39 @@ fn client_error(e: kube::Error, context: Option<&str>) -> Error {
              Is the plugin (e.g. gke-gcloud-auth-plugin, aws, kubelogin) installed and on PATH?"
         )),
         _ => Error::Kubeconfig(format!("cannot create Kubernetes client for {ctx}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error as IoError, ErrorKind};
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn a_missing_kubeconfig_allows_the_in_cluster_fallback() {
+        assert!(existing(Err(KubeconfigError::FindPath)).unwrap().is_none());
+        let gone = KubeconfigError::ReadConfig(
+            IoError::from(ErrorKind::NotFound),
+            PathBuf::from("/nope/config"),
+        );
+        assert!(existing(Err(gone)).unwrap().is_none());
+        assert!(existing(Ok(Kubeconfig::default())).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unreadable_or_broken_kubeconfig_is_reported_not_replaced() {
+        let denied = KubeconfigError::ReadConfig(
+            IoError::from(ErrorKind::PermissionDenied),
+            PathBuf::from("/home/me/.kube/config"),
+        );
+        let err = existing(Err(denied)).unwrap_err().to_string();
+        assert!(err.contains("/home/me/.kube/config"), "{err}");
+        assert!(err.contains("cannot use the kubeconfig"), "{err}");
+        let err = existing(Err(KubeconfigError::KindMismatch))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mismatching kind"), "{err}");
     }
 }

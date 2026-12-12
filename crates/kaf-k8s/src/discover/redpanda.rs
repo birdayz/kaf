@@ -39,11 +39,14 @@ pub(crate) fn parse(rp: &Value, users: &[Value]) -> DiscoveredCluster {
     };
 
     let sasl = bool_at(spec, &["auth", "sasl", "enabled"]).unwrap_or(false);
+    // The chart's `sasl` means the mechanism configured in auth.sasl.mechanism
+    // (SCRAM-SHA-512 by default); `none` and `mtls_identity` map directly.
+    let sasl_auth =
+        || Auth::parse(str_at(spec, &["auth", "sasl", "mechanism"]).unwrap_or("SCRAM-SHA-512"));
     let auth = match str_at(spec, &["listeners", "kafka", "authenticationMethod"]) {
+        Some(m) if m.eq_ignore_ascii_case("sasl") => sasl_auth(),
         Some(m) => Auth::parse(m),
-        None if sasl => {
-            Auth::parse(str_at(spec, &["auth", "sasl", "mechanism"]).unwrap_or("SCRAM-SHA-512"))
-        }
+        None if sasl => sasl_auth(),
         None => Auth::None,
     };
     let (tls, ca) = tls_of("kafka");
