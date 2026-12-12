@@ -66,9 +66,11 @@ impl Runner<'_> {
         let timeout = self.opts.timeout;
         let Some((https, target)) = parse_url(url) else {
             self.record(
-                p.fail(format!("invalid schema registry URL {url:?}")).hint(
-                    "schema-registry-url is http(s)://HOST[:PORT], e.g. http://localhost:8081.",
-                ),
+                p.fail(format!(
+                    "invalid schema registry URL {:?}",
+                    display_url(url)
+                ))
+                .hint("schema-registry-url is http(s)://HOST[:PORT], e.g. http://localhost:8081."),
             );
             return false;
         };
@@ -163,6 +165,7 @@ impl Runner<'_> {
     }
 
     async fn registry_api(&mut self, cfg: RegistryConfig, url: &str) {
+        let url = &display_url(url);
         let p = self.begin(Check::Registry, None);
         let auth = match &cfg.auth {
             RegistryAuth::None => "none".to_string(),
@@ -327,16 +330,9 @@ fn parse_url(url: &str) -> Option<(bool, Target)> {
     Some((https, target))
 }
 
-/// The URL without credentials, for display.
+/// The URL without credentials or query, for display.
 fn display_url(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            format!("{scheme}://{host}{path}")
-        }
-        None => url.to_string(),
-    }
+    kaf_codec::registry::redact_url_text(url)
 }
 
 #[cfg(test)]
@@ -367,5 +363,9 @@ mod tests {
             "https://sr.example.com:8081/ctx"
         );
         assert_eq!(display_url("http://sr:8081"), "http://sr:8081");
+        assert_eq!(
+            display_url("https://k:s@sr.example.com/ctx?api_key=zz#f"),
+            "https://sr.example.com/ctx"
+        );
     }
 }

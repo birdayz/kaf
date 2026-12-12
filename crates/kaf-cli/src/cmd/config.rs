@@ -188,7 +188,9 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
                 if let Some(v) = &mut cl.via {
                     *v = kaf_core::via::redact_via(v);
                 }
+                cl.schema_registry_url = kaf_core::config::redact_url_list(&cl.schema_registry_url);
                 if let Some(s) = &mut cl.sasl {
+                    s.token_url = kaf_core::config::redact_url_text(&s.token_url);
                     for v in [&mut s.password, &mut s.client_secret, &mut s.token] {
                         redact(v);
                     }
@@ -197,6 +199,10 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
                     redact(password);
                 }
                 if let Some(sr) = cl.schema_registry.as_mut() {
+                    sr.token_url = sr
+                        .token_url
+                        .as_deref()
+                        .map(kaf_core::config::redact_url_text);
                     for v in [&mut sr.token, &mut sr.client_secret].into_iter().flatten() {
                         redact(v);
                     }
@@ -290,7 +296,10 @@ async fn detect_sr(ctx: &mut Ctx, a: DetectSr) -> anyhow::Result<()> {
     };
     let mut probe = existing.clone();
     if !probe.schema_registry_url.is_empty() {
-        eprintln!("Currently configured: {}", probe.schema_registry_url);
+        eprintln!(
+            "Currently configured: {}",
+            kaf_core::config::redact_url_list(&probe.schema_registry_url)
+        );
         probe.schema_registry_url.clear();
     }
     if let Some(why) = sr_probe::skip_reason(&probe) {
@@ -319,7 +328,7 @@ async fn detect_sr(ctx: &mut Ctx, a: DetectSr) -> anyhow::Result<()> {
     }
     let row = DetectedRow {
         cluster: name,
-        url: found.url.clone(),
+        url: kaf_core::config::redact_url_text(&found.url),
         auth: match found.auth {
             sr_probe::DetectedAuth::None => "none",
             sr_probe::DetectedAuth::KafkaCredentials => "kafka-credentials",
