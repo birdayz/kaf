@@ -51,7 +51,11 @@ async fn connect(brokers: &str) -> Arc<Client> {
         },
     )
     .unwrap();
-    Arc::new(crate::source::connect(&profile).await.expect("connect"))
+    Arc::new(
+        crate::source::connect(&profile, &crate::source::Routes::default())
+            .await
+            .expect("connect"),
+    )
 }
 
 fn ctx_for(

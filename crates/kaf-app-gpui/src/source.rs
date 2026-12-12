@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use kaf_core::client::{Client, ConsumeOptions, StartOffset};
 use kaf_core::config::{Cluster, Config, ConfigPath};
 use kaf_core::profile::{Overrides, Profile};
+use kaf_core::via::Route;
 use tokio::sync::mpsc;
 
 use crate::admin::{self, Ctx, RegistryFault, RegistryHandle, Synth};
@@ -158,7 +159,10 @@ pub struct Backend {
 }
 
 /// Starts the backend thread and its runtime.
-pub fn start(mode: Mode, config: Option<std::path::PathBuf>) -> Backend {
+///
+/// `via` is the `--via` override (RFC 0007): it replaces every cluster's own `via`
+/// (`direct` disables it). Without it each cluster uses its configured route.
+pub fn start(mode: Mode, config: Option<std::path::PathBuf>, via: Option<String>) -> Backend {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     // Bounded: a slow UI applies backpressure to fetchers instead of growing memory.
     let (msg_tx, msg_rx) = mpsc::channel(256);
@@ -168,7 +172,7 @@ pub fn start(mode: Mode, config: Option<std::path::PathBuf>) -> Backend {
             Vec::new(),
             "Synthetic data".to_string(),
         ),
-        Mode::Kafka => kafka_clusters(config),
+        Mode::Kafka => kafka_clusters(config, via),
     };
     let entries = clusters.clone();
     std::thread::Builder::new()
@@ -238,6 +242,7 @@ fn env_of(name: &str) -> Env {
 /// missing file is an error), else `~/.kaf/config` (missing = built-in local defaults).
 fn kafka_clusters(
     explicit: Option<std::path::PathBuf>,
+    via: Option<String>,
 ) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
     let at = match ConfigPath::resolve(explicit) {
         Ok(p) => p,
@@ -290,6 +295,7 @@ fn kafka_clusters(
             &cfg,
             &Overrides {
                 cluster: Some(c.name.clone()),
+                via: via.clone(),
                 ..Default::default()
             },
         )
@@ -309,6 +315,8 @@ struct State {
     profiles: Vec<Profile>,
     clients: Vec<Option<Arc<Client>>>,
     registries: Vec<Option<RegistryHandle>>,
+    /// Started tunnels, one per `via`; they live as long as the backend.
+    routes: Arc<Routes>,
     synth: Option<Arc<Synth>>,
     plans: Arc<std::sync::Mutex<std::collections::HashMap<u64, kaf_core::client::OffsetPlan>>>,
     next_plan: Arc<std::sync::atomic::AtomicU64>,
@@ -332,6 +340,7 @@ async fn run(
     let state = Arc::new(tokio::sync::Mutex::new(State {
         mode,
         registries: vec![None; n],
+        routes: Arc::default(),
         synth,
         plans: Arc::default(),
         next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -453,8 +462,70 @@ async fn spawn_admin(
     tokio::spawn(f(ctx));
 }
 
-fn registry_handle(profile: &Profile) -> Option<RegistryHandle> {
-    match profile.schema_registry_config() {
+/// Masks the password of any `scheme://user:password@host` in `msg`: the profile error for
+/// an unparsable `via` quotes it verbatim.
+fn scrub(msg: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r#"(://[^/\s:@"]*):[^@/\s"]*@"#).expect("regex"))
+        .replace_all(msg, "$1:***@")
+        .into_owned()
+}
+
+/// Started `via` routes by their (secret-masked) URL, shared by the broker connection
+/// and the Schema Registry of every cluster that uses them.
+pub(crate) type Routes = std::sync::Mutex<std::collections::HashMap<String, Arc<Route>>>;
+
+/// The route of `profile`'s `via`, started on first use (no network I/O).
+/// `Ok(None)` only when the profile is direct; an invalid or unstartable `via`
+/// is an error, never a silent direct connection. Messages show the `via` with
+/// credentials masked.
+pub(crate) fn route_for(routes: &Routes, profile: &Profile) -> Result<Option<Arc<Route>>, String> {
+    let via = profile.via().map_err(|e| scrub(&e.to_string()))?;
+    let Some(via) = via else {
+        return Ok(None);
+    };
+    let key = via.to_string();
+    let mut routes = routes
+        .lock()
+        .map_err(|_| "tunnel registry poisoned".to_string())?;
+    if let Some(r) = routes.get(&key) {
+        return Ok(Some(r.clone()));
+    }
+    let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
+        scrub(&format!(
+            "cannot set up via {key} for {}: {e}",
+            profile.display_name()
+        ))
+    })?);
+    routes.insert(key, route.clone());
+    Ok(Some(route))
+}
+
+/// Schema Registry settings of `profile`, reaching the registry through the
+/// cluster's route like the CLI does. Fails closed: when the route cannot be
+/// set up there is no registry handle, not a direct one.
+fn registry_config(
+    profile: &Profile,
+    routes: &Routes,
+) -> Result<Option<kaf_core::codec::registry::RegistryConfig>, Failure> {
+    let route = route_for(routes, profile).map_err(|e| {
+        Failure::error(
+            format!("Schema Registry route is invalid: {e}"),
+            vec!["Fix via in ~/.kaf/config or pass --via.".into()],
+        )
+    })?;
+    profile
+        .schema_registry_config_via(route.as_deref())
+        .map_err(|e| {
+            Failure::error(
+                format!("Schema Registry config is invalid: {e}"),
+                vec!["Fix schema-registry in ~/.kaf/config.".into()],
+            )
+        })
+}
+
+fn registry_handle(profile: &Profile, routes: &Routes) -> Option<RegistryHandle> {
+    match registry_config(profile, routes) {
         Ok(None) => None,
         Ok(Some(cfg)) => Some(
             kaf_core::codec::RegistryClient::new(cfg)
@@ -466,20 +537,18 @@ fn registry_handle(profile: &Profile) -> Option<RegistryHandle> {
                     )
                 }),
         ),
-        Err(e) => Some(Err(Failure::error(
-            format!("Schema Registry config is invalid: {e}"),
-            vec!["Fix schema-registry in ~/.kaf/config.".into()],
-        ))),
+        Err(e) => Some(Err(e)),
     }
 }
 
 async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
-    let (tx, synthetic, profile) = {
+    let (tx, synthetic, profile, routes) = {
         let s = st.lock().await;
         (
             s.tx.clone(),
             matches!(s.mode, Mode::Synthetic(_)),
             s.profiles.get(i).cloned(),
+            s.routes.clone(),
         )
     };
     let _ = tx
@@ -489,7 +558,7 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
         })
         .await;
     if let Some(p) = &profile {
-        st.lock().await.registries[i] = registry_handle(p);
+        st.lock().await.registries[i] = registry_handle(p, &routes);
     }
     let started = Instant::now();
     let status = if synthetic {
@@ -507,7 +576,7 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
         }
     } else {
         let profile = profile.expect("profile");
-        match connect(&profile).await {
+        match connect(&profile, &routes).await {
             Ok(client) => match client.describe_cluster().await {
                 Ok(info) => {
                     st.lock().await.clients[i] = Some(Arc::new(client));
@@ -524,18 +593,40 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
     let _ = tx.send(Msg::Status { cluster: i, status }).await;
 }
 
-pub(crate) async fn connect(profile: &Profile) -> Result<Client, String> {
-    let mut spec = profile.connect_spec().map_err(|e| e.to_string())?;
+/// Connects to `profile` through its `via` route if it has one (like the CLI). A
+/// route that cannot be set up fails the connection; it never falls back to direct.
+pub(crate) async fn connect(profile: &Profile, routes: &Routes) -> Result<Client, String> {
+    let mut spec = profile.connect_spec().map_err(|e| scrub(&e.to_string()))?;
     spec.timeout = Duration::from_secs(5);
-    match tokio::time::timeout(Duration::from_secs(6), Client::connect(&spec)).await {
-        Ok(Ok(c)) => Ok(c),
-        Ok(Err(e)) => Err(format!(
-            "cannot connect to {}: {e}",
-            spec.bootstrap.join(",")
-        )),
+    let route = route_for(routes, profile)?;
+    let path = route
+        .as_ref()
+        .map(|r| format!(" through {}", r.description()))
+        .unwrap_or_default();
+    let attempt = async {
+        if let Some(r) = &route {
+            r.ready().await.map_err(|e| {
+                format!(
+                    "cannot set up {} for {}: {e}",
+                    r.description(),
+                    profile.display_name()
+                )
+            })?;
+        }
+        spec.proxy = route.as_ref().and_then(|r| r.proxy());
+        Client::connect(&spec).await.map_err(|e| {
+            let mut msg = format!("cannot connect to {}{path}: {e}", spec.bootstrap.join(","));
+            if let Some(t) = route.as_ref().and_then(|r| r.last_error()) {
+                msg.push_str(&format!("; tunnel: {t}"));
+            }
+            msg
+        })
+    };
+    match tokio::time::timeout(Duration::from_secs(6), attempt).await {
+        Ok(r) => r,
         Err(_) => Err(format!(
-            "timed out connecting to {}",
-            spec.bootstrap.join(",")
+            "timed out connecting to {}{path}",
+            profile.cluster.brokers.join(",")
         )),
     }
 }
@@ -1054,7 +1145,15 @@ pub(crate) async fn kafka_stream_for_test(
 pub(crate) fn kafka_clusters_for_test(
     path: std::path::PathBuf,
 ) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
-    kafka_clusters(Some(path))
+    kafka_clusters(Some(path), None)
+}
+
+#[cfg(test)]
+pub(crate) fn kafka_clusters_via_for_test(
+    path: std::path::PathBuf,
+    via: Option<String>,
+) -> (Vec<ClusterEntry>, Vec<Profile>, String) {
+    kafka_clusters(Some(path), via)
 }
 
 #[cfg(test)]
@@ -1144,7 +1243,11 @@ mod tests {
             },
         )
         .unwrap();
-        let client = Arc::new(connect(&profile).await.expect("connect"));
+        let client = Arc::new(
+            connect(&profile, &Routes::default())
+                .await
+                .expect("connect"),
+        );
         let topic = format!("gpui-test-{}", fastrand::u32(..));
         client
             .create_topic(
@@ -1204,5 +1307,110 @@ mod tests {
         assert_eq!(got, 50);
         assert_eq!(headers, 50);
         let _ = client.delete_topics(&[topic]).await;
+    }
+
+    fn cfg_file(name: &str, yaml: &str) -> std::path::PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("kaf-gpui-via-{}-{name}.yaml", std::process::id()));
+        std::fs::write(&p, yaml).unwrap();
+        p
+    }
+
+    /// A "broker" that must never be reached directly.
+    async fn trap() -> (tokio::net::TcpListener, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        (l, addr)
+    }
+
+    async fn nothing_accepted(l: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(200), l.accept())
+            .await
+            .is_err()
+    }
+
+    fn profile_of(yaml: &str, via: Option<&str>) -> Profile {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed).to_string();
+        let p = cfg_file(&n, yaml);
+        let (_, mut profiles, _) = kafka_clusters_via_for_test(p.clone(), via.map(Into::into));
+        let _ = std::fs::remove_file(&p);
+        profiles.remove(0)
+    }
+
+    #[tokio::test]
+    async fn configured_via_is_never_bypassed() {
+        let (l, addr) = trap().await;
+        // A dead SOCKS5 proxy: connecting must fail through it, not reach the broker directly.
+        let yaml = format!(
+            "clusters:\n- name: a\n  brokers: [\"{addr}\"]\n  via: socks5://me:s3cret@127.0.0.1:1\n"
+        );
+        let profile = profile_of(&yaml, None);
+        let err = connect(&profile, &Routes::default())
+            .await
+            .err()
+            .expect("must fail");
+        assert!(err.contains("SOCKS5 proxy 127.0.0.1:1"), "{err}");
+        assert!(!err.contains("s3cret"), "secret leaked: {err}");
+        assert!(nothing_accepted(&l).await, "connected directly");
+    }
+
+    #[tokio::test]
+    async fn invalid_via_fails_closed_for_broker_and_registry() {
+        let (l, addr) = trap().await;
+        let yaml = format!(
+            "clusters:\n- name: a\n  brokers: [\"{addr}\"]\n  via: \"http://u:s3cret@proxy:1\"\n  schema-registry-url: http://127.0.0.1:1\n"
+        );
+        let profile = profile_of(&yaml, None);
+        let routes = Routes::default();
+        let err = connect(&profile, &routes).await.err().expect("must fail");
+        assert!(err.contains("invalid via"), "{err}");
+        assert!(!err.contains("s3cret"), "secret leaked: {err}");
+        assert!(nothing_accepted(&l).await, "connected directly");
+        let Some(Err(f)) = registry_handle(&profile, &routes) else {
+            panic!("registry must fail, not go direct");
+        };
+        assert!(format!("{f:?}").contains("route is invalid"), "{f:?}");
+        assert!(!format!("{f:?}").contains("s3cret"), "secret leaked: {f:?}");
+    }
+
+    #[tokio::test]
+    async fn registry_goes_through_the_cluster_route() {
+        let yaml = "clusters:\n- name: a\n  brokers: [\"b:9092\"]\n  via: ssh://bastion.invalid\n  schema-registry-url: http://sr.internal:8081\n  schema-registry-credentials: {username: u, password: s3cret}\n";
+        let profile = profile_of(yaml, None);
+        let routes = Routes::default();
+        let cfg = registry_config(&profile, &routes).unwrap().unwrap();
+        let proxy = cfg.proxy.expect("registry must use the tunnel");
+        assert!(proxy.address.starts_with("127.0.0.1:"), "{}", proxy.address);
+        // The broker connection shares that tunnel.
+        let a = route_for(&routes, &profile).unwrap().unwrap();
+        assert_eq!(a.proxy().unwrap().address, proxy.address);
+        assert_eq!(routes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn via_override_replaces_and_direct_disables() {
+        let yaml = "clusters:\n- name: a\n  brokers: [\"b:9092\"]\n  via: ssh://bastion.invalid\n  schema-registry-url: http://sr:8081\n";
+        let routes = Routes::default();
+        let over = profile_of(yaml, Some("socks5://127.0.0.1:1080"));
+        let r = route_for(&routes, &over).unwrap().unwrap();
+        assert_eq!(r.description(), "SOCKS5 proxy 127.0.0.1:1080");
+        let cfg = registry_config(&over, &routes).unwrap().unwrap();
+        assert_eq!(cfg.proxy.unwrap().address, "127.0.0.1:1080");
+        let direct = profile_of(yaml, Some("direct"));
+        assert!(route_for(&routes, &direct).unwrap().is_none());
+        assert!(
+            registry_config(&direct, &routes)
+                .unwrap()
+                .unwrap()
+                .proxy
+                .is_none()
+        );
+        let bad = profile_of(yaml, Some("ftp://x"));
+        assert!(
+            route_for(&routes, &bad)
+                .unwrap_err()
+                .contains("invalid via")
+        );
     }
 }

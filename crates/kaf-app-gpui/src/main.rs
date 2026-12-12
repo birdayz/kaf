@@ -3,6 +3,7 @@
 //! Usage: kaf-app-gpui [--config PATH | KAF_CONFIG=PATH] [--synthetic] [--topics N] [--records N] [--rate N]
 //!                     [--groups N] [--subjects N] [--registry-fault down|401|503|garbage|missing]
 //!                     [--dark|--light] [--bench startup|scroll|tail]
+//!                     [--via URL | KAF_VIA]
 //!                     [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC]
 //!                     [--group NAME] [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
 //!                     [--reset-to TARGET] [--diff unified|split] [--palette]
@@ -40,7 +41,7 @@ pub fn platform_key(k: &str) -> &'static str {
 }
 
 const HELP: &str =
-    "kaf-app-gpui [--synthetic] [--topics N] [--records N] [--rate N] [--groups N] [--subjects N]
+    "kaf-app-gpui [--via k8s://[ctx]/[ns]|ssh://[user@]host[:port]|socks5://host:port|direct] [--synthetic] [--topics N] [--records N] [--rate N] [--groups N] [--subjects N]
               [--registry-fault down|401|503|garbage|missing] [--dark|--light] [--bench startup|scroll|tail]
               [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC] [--group NAME]
               [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
@@ -61,6 +62,7 @@ fn main() {
     let mut config: Option<std::path::PathBuf> = std::env::var_os("KAF_CONFIG")
         .filter(|v| !v.is_empty())
         .map(Into::into);
+    let mut via: Option<String> = std::env::var("KAF_VIA").ok().filter(|v| !v.is_empty());
     let mut initial = Initial::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -78,6 +80,13 @@ fn main() {
                 config = args.next().map(Into::into);
                 if config.is_none() {
                     eprintln!("kaf-app-gpui: --config needs a path");
+                    std::process::exit(2);
+                }
+            }
+            "--via" => {
+                via = args.next();
+                if via.is_none() {
+                    eprintln!("kaf-app-gpui: --via needs a URL");
                     std::process::exit(2);
                 }
             }
@@ -136,6 +145,17 @@ fn main() {
             }
         }
     }
+    // An unparsable --via must stop the app: it would otherwise be ignored per cluster.
+    if let Some(v) = &via {
+        if let Err(e) = v.parse::<kaf_core::via::Via>() {
+            eprintln!("kaf-app-gpui: --via: {e}");
+            std::process::exit(2);
+        }
+        if synthetic {
+            eprintln!("kaf-app-gpui: --via has no effect with --synthetic");
+            std::process::exit(2);
+        }
+    }
     let backend = source::start(
         if synthetic {
             Mode::Synthetic(opts)
@@ -143,6 +163,7 @@ fn main() {
             Mode::Kafka
         },
         config,
+        via,
     );
 
     gpui_platform::application().run(move |cx: &mut App| {
