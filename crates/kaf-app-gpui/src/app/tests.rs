@@ -340,11 +340,13 @@ fn reset_dialog_plans_then_applies_the_previewed_plan(cx: &mut TestAppContext) {
     rig.view.update_in(cx, |app, w, cx| {
         let c = app.cluster;
         app.on_mutation(
-            c,
-            MutationKind::ResetOffsets,
-            "g-0001".into(),
-            mutation_req(app),
-            Ok("Reset 3 partitions of g-0001".into()),
+            PendingMutation {
+                cluster: c,
+                kind: MutationKind::ResetOffsets,
+                group: "g-0001".into(),
+                req: mutation_req(app),
+                result: Ok("Reset 3 partitions of g-0001".into()),
+            },
             w,
             cx,
         );
@@ -416,11 +418,13 @@ fn delete_group_needs_the_typed_name(cx: &mut TestAppContext) {
     rig.view.update_in(cx, |app, w, cx| {
         let c = app.cluster;
         app.on_mutation(
-            c,
-            MutationKind::DeleteGroup,
-            "g-0001".into(),
-            mutation_req(app),
-            Ok("Deleted group g-0001".into()),
+            PendingMutation {
+                cluster: c,
+                kind: MutationKind::DeleteGroup,
+                group: "g-0001".into(),
+                req: mutation_req(app),
+                result: Ok("Deleted group g-0001".into()),
+            },
             w,
             cx,
         );
@@ -617,6 +621,63 @@ fn a_late_plan_never_replaces_a_changed_target(cx: &mut TestAppContext) {
         app.handle(m, cx);
         assert_eq!(plan_id(app), Some(2));
     });
+}
+
+#[gpui::test]
+fn editing_the_target_while_its_preview_loads_drops_the_answer(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 3, false));
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
+        app.open_reset_dialog(w, cx);
+        app.set_reset_preset(groups::ResetPreset::Offset, w, cx);
+    });
+    let type_target = |rig: &mut Rig, cx: &mut gpui::VisualTestContext, text: &'static str| {
+        rig.view.update_in(cx, |app, _w, cx| {
+            let Some(Dialog::Reset { value, .. }) =
+                app.group_detail.as_ref().unwrap().dialog.as_ref()
+            else {
+                panic!()
+            };
+            value.update(cx, |t, cx| t.set_text(text, cx));
+        });
+    };
+    type_target(&mut rig, cx, "42");
+    // Preview of 42 is in flight (request B)...
+    let b = rig.view.update_in(cx, |app, w, cx| {
+        app.dialog_confirm(w, cx, false);
+        assert!(matches!(
+            app.group_detail.as_ref().unwrap().dialog.as_ref(),
+            Some(Dialog::Reset {
+                plan: groups::PlanState::Loading,
+                ..
+            })
+        ));
+        reset_req(app)
+    });
+    rig.drain();
+    // ...and the user edits the box before it answers.
+    type_target(&mut rig, cx, "43");
+    rig.view.update_in(cx, |app, w, cx| {
+        assert!(plan_idle(app), "an edit drops the plan in flight");
+        // B's answer carries the dialog's current request id but is for 42.
+        let m = plan_msg(app, b, 7, "42");
+        app.handle(m, cx);
+        assert!(plan_idle(app));
+        assert_eq!(plan_id(app), None);
+        // Apply has nothing to send; it previews the new target instead.
+        app.dialog_confirm(w, cx, true);
+    });
+    let sent = rig.drain_raw();
+    assert!(
+        sent.iter().all(|c| !matches!(c, Cmd::ApplyReset(..))),
+        "{sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .any(|c| matches!(c, Cmd::PlanReset(_, _, s) if s.to == "43")),
+        "{sent:?}"
+    );
 }
 
 #[gpui::test]

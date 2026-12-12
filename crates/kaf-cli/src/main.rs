@@ -328,7 +328,7 @@ fn main() -> ExitCode {
         // `kubectl kaf ...`: kubectl's spelling of the kube flags, and usage
         // that shows how the user typed it.
         let cmd = command().bin_name("kubectl kaf");
-        let args = compat::rewrite_args(plugin::rewrite_args(std::env::args_os()));
+        let args = compat::rewrite_args(plugin::rewrite_args(&cmd, std::env::args_os()));
         let matches = cmd.get_matches_from(args);
         Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     } else {

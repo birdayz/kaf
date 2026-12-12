@@ -84,7 +84,9 @@ Notes:
 9. OffsetDelete needs Kafka 2.4.
 10. Kafka 2.4: the one failing test asserted a topic ID. On rows with
     `KAF_TEST_NO_TOPIC_IDS=1` the cache tests now check the broker-only path
-    if no IDs are returned. The original 2.4 measurement predates this change.
+    if no IDs are returned. The table shows the original failure. On 2026-12-12
+    the 2.4 smoke test and all eight cache tests passed on Confluent Platform 5.4.0,
+    including a real log compaction. The same checks passed on 2.8 and 3.0.
 11. Redpanda 23.1.21 and 23.3.18 have no topic IDs. Their registries reject
     JSON Schema registration (HTTP 422) and listing subjects within a context
     (HTTP 404). Use flat subjects with Avro or Protobuf on these versions.

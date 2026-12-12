@@ -2,12 +2,10 @@
 //! windows, search, topic recreation, DeleteRecords, transactions, simulated
 //! truncation, compaction. Skipped unless `KAF_TEST_BROKERS` is set.
 //!
-//! Topic IDs are required: the cache is keyed by them. Matrix rows whose broker
-//! has none (Kafka 2.x, Redpanda 23.x) set `KAF_TEST_NO_TOPIC_IDS=1`
-//! (scripts/ci/broker.sh); there the tests check the pass-through fallback
-//! instead: nothing is cached, everything comes from the broker, and the
-//! results equal a plain read. A broker without IDs and without the variable
-//! (or the reverse) fails the test.
+//! Topic IDs key the cache. With IDs we always exercise the full cache;
+//! without them we require `KAF_TEST_NO_TOPIC_IDS=1` (Kafka 2.x and Redpanda
+//! 23.x matrix rows) and test the pass-through fallback: no data on disk,
+//! all records from the broker, same results as a plain read.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

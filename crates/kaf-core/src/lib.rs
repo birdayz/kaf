@@ -8,6 +8,7 @@ pub mod config;
 pub mod k8s;
 pub mod onboarding;
 pub mod partition;
+pub mod plans;
 pub mod profile;
 pub mod record;
 pub mod record_codec;

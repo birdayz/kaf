@@ -33,9 +33,18 @@ if command -v hdiutil > /dev/null; then
   dmg="$work/out/kaf-desktop_v2.0.0-rc.1_darwin_universal.dmg"
   [ -s "$dmg" ] || { echo "no dmg" >&2; exit 1; }
   mnt="$work/mnt"
-  mkdir -p "$mnt"
-  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$dmg" > /dev/null
   trap 'hdiutil detach -quiet "$mnt" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+  # A freshly built image can still be busy. Keep hdiutil's diagnostics and
+  # retry only the mount, never the checks on the mounted contents.
+  for attempt in 1 2 3; do
+    mkdir -p "$mnt"
+    if hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"; then
+      break
+    fi
+    echo "hdiutil attach failed (attempt $attempt/3)" >&2
+    if [ "$attempt" = 3 ]; then exit 1; fi
+    sleep 2
+  done
   [ -x "$mnt/Kaf.app/Contents/MacOS/kaf-desktop" ] || { echo "dmg lacks Kaf.app" >&2; exit 1; }
   [ -L "$mnt/Applications" ] || { echo "dmg lacks the Applications link" >&2; exit 1; }
   echo "dmg ok"

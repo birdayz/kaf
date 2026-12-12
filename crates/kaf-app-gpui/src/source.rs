@@ -350,7 +350,7 @@ struct State {
     /// Started tunnels, one per `via`; they live as long as the backend.
     routes: Arc<Routes>,
     synth: Option<Arc<Synth>>,
-    plans: Arc<std::sync::Mutex<std::collections::HashMap<u64, kaf_core::client::OffsetPlan>>>,
+    plans: Arc<kaf_core::plans::PlanStore<kaf_core::client::OffsetPlan>>,
     next_plan: Arc<std::sync::atomic::AtomicU64>,
     tx: mpsc::Sender<Msg>,
     live: Arc<AtomicBool>,

@@ -8,6 +8,7 @@
 //! (`-c NAME`), and `-c NAME` or `-c NAMESPACE/NAME` also selects a discovered
 //! cluster. Nothing discovered is written to the config.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -36,6 +37,58 @@ fn is_plugin_name(argv0: &OsStr) -> bool {
         .is_some_and(|s| s == PLUGIN_NAME)
 }
 
+/// The global options that take a value, derived from kaf's own clap command so
+/// the set cannot drift when a global option is added or renamed (long names,
+/// long aliases, short names and short aliases).
+struct ValueOptions {
+    long: HashSet<String>,
+    short: HashSet<char>,
+}
+
+impl ValueOptions {
+    fn from_command(cmd: &clap::Command) -> Self {
+        let mut long = HashSet::new();
+        let mut short = HashSet::new();
+        for arg in cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set() && a.get_action().takes_values())
+        {
+            long.extend(arg.get_long().map(str::to_string));
+            long.extend(
+                arg.get_all_aliases()
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_string),
+            );
+            short.extend(arg.get_short());
+            short.extend(arg.get_all_short_aliases().into_iter().flatten());
+        }
+        // The kubectl spellings are rewritten into globals below and take a value too.
+        long.extend(["context".to_string(), "namespace".to_string()]);
+        Self { long, short }
+    }
+
+    /// Whether the option argument `s` (starting with `-`) takes its value from
+    /// the *next* argument. A value attached to the same word (`--cache=off`,
+    /// `-cNAME`, `-vvcNAME`) needs no further argument. In a bundle of short
+    /// flags (`-vc NAME`, `-yc NAME`) the first value-taking flag consumes the
+    /// rest of the word, as clap does.
+    fn needs_next_argument(&self, s: &str) -> bool {
+        if let Some(long) = s.strip_prefix("--") {
+            return !long.contains('=') && self.long.contains(long);
+        }
+        let Some(shorts) = s.strip_prefix('-') else {
+            return false;
+        };
+        for (i, c) in shorts.char_indices() {
+            if self.short.contains(&c) {
+                return shorts[i + c.len_utf8()..].is_empty();
+            }
+        }
+        false
+    }
+}
+
 /// kubectl users expect its own spelling of the kube flags: `--context X` and
 /// `--namespace X` (also `=` forms) become kaf's global `--kube-context` and
 /// `--kube-namespace`. (`-n` already means other things in kaf, e.g. `--tail`.)
@@ -46,26 +99,13 @@ fn is_plugin_name(argv0: &OsStr) -> bool {
 /// neither an option nor the value of a global option, so a topic or cluster
 /// named `schema` (`consume schema --context prod`) is still translated.
 /// Everything after `--` is left alone too.
-pub fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-    /// Global options that take their value as the next argument.
-    const TAKES_VALUE: &[&str] = &[
-        "-c",
-        "--cluster",
-        "-b",
-        "--brokers",
-        "--config",
-        "--schema-registry",
-        "-o",
-        "--output",
-        "--columns",
-        "--sort",
-        "--color",
-        "--via",
-        "--kube-context",
-        "--kube-namespace",
-        "--context",
-        "--namespace",
-    ];
+///
+/// Use the same command that will parse the rewritten arguments.
+pub fn rewrite_args(
+    cmd: &clap::Command,
+    args: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+    let values = ValueOptions::from_command(cmd);
     let mut verbatim = false;
     let mut is_first = true;
     let mut expects_value = false;
@@ -76,13 +116,11 @@ pub fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             if std::mem::take(&mut is_first) {
                 return a;
             }
+            // A --config path can be non-UTF-8; it still consumes its slot.
+            if verbatim || std::mem::take(&mut expects_value) {
+                return a;
+            }
             let Some(s) = a.to_str() else { return a };
-            if verbatim {
-                return a;
-            }
-            if std::mem::take(&mut expects_value) {
-                return a;
-            }
             if s == "--" {
                 verbatim = true;
                 return a;
@@ -94,7 +132,7 @@ pub fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 }
                 return a;
             }
-            expects_value = !seen_subcommand && TAKES_VALUE.contains(&s);
+            expects_value = !seen_subcommand && values.needs_next_argument(s);
             for (from, to) in [
                 ("--context", "--kube-context"),
                 ("--namespace", "--kube-namespace"),
@@ -226,6 +264,19 @@ pub async fn use_discovered(
 
 #[cfg(test)]
 mod tests {
+    fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+        super::rewrite_args(&crate::command(), args)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_path_does_not_hide_the_schema_subcommand() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut args = words(&["kaf", "--config", "", "schema", "ls", "--context", ".a"]);
+        args[2] = OsString::from_vec(b"/tmp/\xff".to_vec());
+        assert_eq!(rewrite_args(args.clone()), args);
+    }
+
     #[test]
     fn schema_context_is_not_a_kube_context() {
         let args = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
@@ -262,6 +313,157 @@ mod tests {
         assert_eq!(
             rewrite_args(args(&["kaf", "consume", "t", "--", "--context"])),
             args(&["kaf", "consume", "t", "--", "--context"])
+        );
+    }
+
+    fn words(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn value_options_come_from_the_clap_command() {
+        let v = ValueOptions::from_command(&crate::command());
+        for long in [
+            "cluster",
+            "brokers",
+            "config",
+            "schema-registry",
+            "output",
+            "columns",
+            "sort",
+            "color",
+            "via",
+            "cache",
+            "kube-context",
+            "kube-namespace",
+            "context",
+            "namespace",
+        ] {
+            assert!(v.long.contains(long), "--{long}");
+        }
+        for short in ['c', 'b', 'o'] {
+            assert!(v.short.contains(&short), "-{short}");
+        }
+        // Flags without values must not swallow the next word.
+        for flag in ["no-headers", "yes", "noconfirm", "verbose"] {
+            assert!(!v.long.contains(flag), "--{flag}");
+        }
+        assert!(!v.short.contains(&'y') && !v.short.contains(&'v'));
+        // Every global option of the command is accounted for one way or the other.
+        let cmd = crate::command();
+        for arg in cmd.get_arguments().filter(|a| a.is_global_set()) {
+            let long = arg.get_long().unwrap_or_default();
+            assert_eq!(
+                v.long.contains(long),
+                arg.get_action().takes_values() && arg.get_long().is_some(),
+                "--{long}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_command_is_found_behind_every_form_of_global_options() {
+        let kept = |extra: &[&str]| {
+            let mut input = vec!["kaf"];
+            input.extend_from_slice(extra);
+            input.extend_from_slice(&["schema", "ls", "--context", ".a"]);
+            let out = rewrite_args(words(&input));
+            assert_eq!(
+                out,
+                words(&input),
+                "schema's own --context is kept: {extra:?}"
+            );
+        };
+        kept(&[]);
+        kept(&["--cache", "off"]);
+        kept(&["--cache=off"]);
+        kept(&["-c", "k"]);
+        kept(&["-ck"]);
+        kept(&["-vc", "NAME"]);
+        kept(&["-yc", "NAME"]);
+        kept(&["-vvcfoo"]);
+        kept(&["-vvc", "schema"]);
+        kept(&["--cluster", "x", "--cache", "on", "-v"]);
+        kept(&["--output", "json", "-b", "a:9092", "--via", "k8s://x/y"]);
+        // kubectl-spelled options before it are still translated.
+        assert_eq!(
+            rewrite_args(words(&[
+                "kaf",
+                "--cache",
+                "off",
+                "--namespace",
+                "kafka",
+                "schema",
+                "ls",
+                "--context",
+                ".a"
+            ])),
+            words(&[
+                "kaf",
+                "--cache",
+                "off",
+                "--kube-namespace",
+                "kafka",
+                "schema",
+                "ls",
+                "--context",
+                ".a"
+            ])
+        );
+        // The `schemas` command behaves the same.
+        assert_eq!(
+            rewrite_args(words(&["kaf", "-vc", "NAME", "schemas", "--context=.a"])),
+            words(&["kaf", "-vc", "NAME", "schemas", "--context=.a"])
+        );
+    }
+
+    #[test]
+    fn values_named_schema_are_not_the_subcommand() {
+        // The value of a value-taking option, in any spelling, then a real command.
+        for prefix in [
+            &["--cache", "schema"][..],
+            &["-c", "schema"],
+            &["-cschema"],
+            &["-vcschema"],
+            &["-vc", "schema"],
+            &["-yc", "schemas"],
+            &["--cluster=schema"],
+            &["--context", "schema"],
+            &["--namespace", "schemas"],
+        ] {
+            let mut input = vec!["kaf"];
+            input.extend_from_slice(prefix);
+            input.extend_from_slice(&["topics", "--context", "prod"]);
+            let out = rewrite_args(words(&input));
+            assert_eq!(
+                out.last().and_then(|s| s.to_str()),
+                Some("prod"),
+                "{prefix:?}: {out:?}"
+            );
+            assert_eq!(
+                out[out.len() - 2].to_str(),
+                Some("--kube-context"),
+                "{prefix:?}: {out:?}"
+            );
+        }
+        // The end marker stops all rewriting, also after bundled flags.
+        assert_eq!(
+            rewrite_args(words(&[
+                "kaf",
+                "-vc",
+                "NAME",
+                "consume",
+                "t",
+                "--",
+                "--context",
+                "x"
+            ])),
+            words(&["kaf", "-vc", "NAME", "consume", "t", "--", "--context", "x"])
+        );
+        // `--` as the value of an option is a value, not the end marker.
+        assert_eq!(
+            rewrite_args(words(&["kaf", "-c", "--", "topics", "--context", "p"])),
+            words(&["kaf", "-c", "--", "topics", "--kube-context", "p"])
         );
     }
 

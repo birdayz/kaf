@@ -24,8 +24,8 @@ Every CLI archive is flat: `kaf` (`kaf.exe`), `LICENSE`, `README.md`, `man/*.1` 
 Homebrew, the AUR packages, `cargo binstall` and the install scripts expect; `xtask` has a test that
 the templates and `packaging/install.sh` agree with it. Change them in all places or none.
 
-The desktop artifacts exist only when the workspace has a `kaf-app*` crate (today: branch
-`wip/gpui`, `kaf-app-gpui`); the desktop jobs and package files are skipped otherwise.
+The desktop jobs and package files run because the workspace has a `kaf-app*` crate
+(`crates/kaf-app-gpui`); they are skipped when it has none.
 Windows on ARM and a Windows desktop app are not built.
 
 ### The CLI binaries

@@ -11,6 +11,7 @@ use futures::StreamExt;
 use kaf_core::client::{Client, GroupDescription, LagBasis, OffsetPlan, OffsetTarget};
 use kaf_core::codec::registry::RegistryError;
 use kaf_core::codec::{RegistryClient, Subject, Version};
+use kaf_core::plans::PlanStore;
 use tokio::sync::mpsc;
 
 use crate::model::*;
@@ -37,7 +38,7 @@ pub struct Synth {
     pub started: Instant,
     pub overrides: Mutex<Overrides>,
     pub deleted_groups: Mutex<std::collections::HashSet<String>>,
-    pub plans: Mutex<HashMap<u64, PlanView>>,
+    pub plans: PlanStore<PlanView>,
     pub fault: Option<RegistryFault>,
 }
 
@@ -49,7 +50,7 @@ impl Synth {
             started: Instant::now(),
             overrides: Mutex::default(),
             deleted_groups: Mutex::default(),
-            plans: Mutex::default(),
+            plans: PlanStore::default(),
             fault,
         }
     }
@@ -73,7 +74,7 @@ pub struct Ctx {
     pub synth: Option<Arc<Synth>>,
     pub client: Option<Arc<Client>>,
     pub registry: Option<RegistryHandle>,
-    pub plans: Arc<Mutex<HashMap<u64, OffsetPlan>>>,
+    pub plans: Arc<PlanStore<OffsetPlan>>,
     pub next_plan: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -373,42 +374,6 @@ fn non_empty_for(group: &str, members: usize, state: &str, what: &str) -> String
     )
 }
 
-/// How many unapplied plans a backend remembers; older ones expire (applying
-/// one then says "preview it again").
-const MAX_PLANS: usize = 8;
-
-/// Remembers `plan` under `id` and forgets the oldest ones beyond [`MAX_PLANS`].
-/// Ids come from one increasing counter, so the smallest id is the oldest.
-fn store_plan<T>(map: &mut HashMap<u64, T>, id: u64, plan: T) {
-    map.insert(id, plan);
-    while map.len() > MAX_PLANS {
-        let Some(oldest) = map.keys().min().copied() else {
-            break;
-        };
-        map.remove(&oldest);
-    }
-}
-
-#[cfg(test)]
-pub async fn plan_reset(ctx: Ctx, spec: ResetSpec) {
-    plan_reset_req(ctx, 0, spec).await
-}
-
-#[cfg(test)]
-pub async fn apply_reset(ctx: Ctx, plan_id: u64, group: String) {
-    apply_reset_req(ctx, 0, plan_id, group).await
-}
-
-#[cfg(test)]
-pub async fn delete_offsets(ctx: Ctx, group: String, partitions: Vec<(String, i32)>) {
-    delete_offsets_req(ctx, 0, group, partitions).await
-}
-
-#[cfg(test)]
-pub async fn delete_group(ctx: Ctx, group: String) {
-    delete_group_req(ctx, 0, group).await
-}
-
 pub async fn plan_reset_req(ctx: Ctx, req: u64, spec: ResetSpec) {
     let result = plan_reset_inner(&ctx, &spec).await;
     let _ = ctx
@@ -484,7 +449,7 @@ async fn plan_reset_inner(ctx: &Ctx, spec: &ResetSpec) -> Result<PlanView, Strin
             state: Some(d.state),
             rows,
         };
-        store_plan(&mut *lock(&s.plans), id, view.clone());
+        s.plans.insert(id, view.clone());
         return Ok(view);
     }
     let c = ctx.client.clone().ok_or_else(not_connected)?;
@@ -519,7 +484,7 @@ async fn plan_reset_inner(ctx: &Ctx, spec: &ResetSpec) -> Result<PlanView, Strin
             })
             .collect(),
     };
-    store_plan(&mut *lock(&ctx.plans), view.id, plan);
+    ctx.plans.insert(view.id, plan);
     Ok(view)
 }
 
@@ -542,8 +507,9 @@ async fn apply_reset_inner(ctx: &Ctx, plan_id: u64) -> Result<String, String> {
         return Err(read_only_error(ctx));
     }
     if let Some(s) = &ctx.synth {
-        let plan = lock(&s.plans)
-            .remove(&plan_id)
+        let plan = s
+            .plans
+            .take(plan_id)
             .ok_or("The plan expired; preview it again.")?;
         let ov = lock(&s.overrides).clone();
         let d = synth::group_detail(&s.groups, &plan.group, s.now(), &ov)
@@ -565,8 +531,9 @@ async fn apply_reset_inner(ctx: &Ctx, plan_id: u64) -> Result<String, String> {
         ));
     }
     let c = ctx.client.clone().ok_or_else(not_connected)?;
-    let plan = lock(&ctx.plans)
-        .remove(&plan_id)
+    let plan = ctx
+        .plans
+        .take(plan_id)
         .ok_or("The plan expired; preview it again.")?;
     let outcomes = c
         .apply_offset_commit(&plan)
@@ -1091,7 +1058,7 @@ mod tests {
             next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         };
         // orders-projector has 6 live members in the synthetic cluster.
-        delete_group(ctx.clone(), "orders-projector".into()).await;
+        delete_group_req(ctx.clone(), 0, "orders-projector".into()).await;
         let Some(Msg::Mutation { result: Err(e), .. }) = rx.recv().await else {
             panic!("refused")
         };
@@ -1099,24 +1066,11 @@ mod tests {
         assert!(e.contains("Stop its consumers first"), "{e}");
         assert!(!e.contains("NON_EMPTY"), "no raw broker code: {e}");
         // The empty group is deleted.
-        delete_group(ctx, "audit-archiver".into()).await;
+        delete_group_req(ctx, 0, "audit-archiver".into()).await;
         let Some(Msg::Mutation { result: Ok(m), .. }) = rx.recv().await else {
             panic!("deleted")
         };
         assert!(m.contains("Deleted group"));
-    }
-
-    #[test]
-    fn plan_store_keeps_only_the_newest_plans() {
-        let mut map = HashMap::new();
-        for id in 1..=20u64 {
-            store_plan(&mut map, id, id * 10);
-            assert!(map.len() <= MAX_PLANS);
-        }
-        assert_eq!(map.len(), MAX_PLANS);
-        assert!(!map.contains_key(&12), "old plans expire");
-        assert_eq!(map.get(&20), Some(&200), "the newest stays");
-        assert_eq!(map.get(&13), Some(&130), "the newest {MAX_PLANS} stay");
     }
 
     #[tokio::test]

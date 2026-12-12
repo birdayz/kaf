@@ -92,6 +92,37 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+#[test]
+fn plugin_keeps_registry_context_after_cache_option() {
+    let dir = sandbox();
+    let registry = serve(|_, path, _| match path {
+        "/contexts/.billing/subjects" => (200, r#"["invoices"]"#.into()),
+        "/subjects/invoices/versions/latest" => (200, version_info("invoices", 1)),
+        "/subjects" => (200, "[]".into()),
+        _ => (
+            404,
+            r#"{"error_code":404,"message":"unexpected path"}"#.into(),
+        ),
+    });
+    let out = kaf(dir.path())
+        .env("KAF_KUBECTL_PLUGIN", "1")
+        .args(["-b", "127.0.0.1:1", "--schema-registry", &registry.url])
+        .args([
+            "--cache",
+            "off",
+            "schema",
+            "ls",
+            "--context",
+            ".billing",
+            "-o",
+            "name",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "invoices");
+}
+
 /// Subject `s` with versions 1 (live) and 2 (soft-deleted); the list of
 /// active versions answers with `active`.
 fn versions_registry(active: (u16, &'static str)) -> Mock {
@@ -245,19 +276,26 @@ fn export_keeps_subjects_that_differ_only_in_case_apart() {
     assert_eq!(subjects, ["Orders-value", "orders-value"]);
 }
 
+// dirs::cache_dir uses HOME on macOS and XDG_CACHE_HOME on other Unix
+// platforms. The Windows known folder cannot be sandboxed by setting HOME.
+#[cfg(unix)]
 fn cache_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.join("cache/kaf/complete"))
-        .map(|d| {
-            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let cache = if cfg!(target_os = "macos") {
+        dir.join("Library/Caches")
+    } else {
+        dir.join("cache")
+    };
+    let mut names: Vec<String> = std::fs::read_dir(cache.join("kaf/complete"))
+        .expect("completion must create its cache under the sandbox")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
     names
 }
 
 /// `config use-cluster` changes which cluster TAB completion asks, so the next
 /// completion must not be served from the previous cluster's cache entry.
+#[cfg(unix)]
 #[test]
 fn completion_cache_follows_use_cluster() {
     let dir = tempfile::tempdir().unwrap();

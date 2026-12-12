@@ -598,8 +598,9 @@ pub async fn check(ctx: &Ctx, cluster: &Cluster) {
             plural(topics),
         ),
         Err(e) => eprintln!(
-            "{} Could not connect to {name:?}: {e:#}\n  The cluster was saved. Run `kaf doctor -c {name}` for a step-by-step diagnosis, or `kaf config edit` to fix the settings.",
+            "{} Could not connect to {name:?}: {}\n  The cluster was saved. Run `kaf doctor -c {name}` for a step-by-step diagnosis, or `kaf config edit` to fix the settings.",
             ctx.out.paint("✗", Style::Bad),
+            crate::exit::chain_message(&e),
         ),
     }
 }
@@ -728,7 +729,10 @@ async fn upsert(
             .map_err(anyhow::Error::from)
             .and_then(|()| validate(&cluster));
         if let Err(e) = checked {
-            warn(ctx, &format!("skipped {name:?}: {e:#}"));
+            warn(
+                ctx,
+                &format!("skipped {name:?}: {}", crate::exit::chain_message(&e)),
+            );
             continue;
         }
         for w in &warnings {

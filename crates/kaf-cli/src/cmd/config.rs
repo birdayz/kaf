@@ -468,7 +468,11 @@ fn edit(ctx: &mut Ctx) -> anyhow::Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("{} {e:#}", ctx.out.paint("error:", Style::Bad));
+                eprintln!(
+                    "{} {}",
+                    ctx.out.paint("error:", Style::Bad),
+                    crate::exit::chain_message(&e)
+                );
                 let again = inquire::Confirm::new("Edit again? (no discards your changes)")
                     .with_default(true)
                     .prompt()

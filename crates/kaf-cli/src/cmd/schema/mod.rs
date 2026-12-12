@@ -1525,7 +1525,8 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
                 }
             }
             Err(e) => eprintln!(
-                "warning: cannot sample records of {topic} ({e:#}); showing subjects found by name only"
+                "warning: cannot sample records of {topic} ({}); showing subjects found by name only",
+                crate::exit::chain_message(&e)
             ),
         }
     }

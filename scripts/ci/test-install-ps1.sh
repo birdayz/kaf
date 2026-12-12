@@ -191,7 +191,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         super().__init__(*a, directory=release, **k)
     def do_GET(self):
         if self.path.endswith("SHA256SUMS.sigstore.json"):
-            self.send_error(500, "boom")
+            self.send_error(500, "signature bundle unavailable")
         else:
             super().do_GET()
     def log_message(self, *a): pass
@@ -205,6 +205,8 @@ for _ in $(seq 50); do [ -s "$work/flaky.port" ] && break; sleep 0.1; done
 [ -s "$work/flaky.port" ] || fail "flaky server did not start"
 if out=$(KAF_BASE_URL="http://127.0.0.1:$(cat "$work/flaky.port")" sign_ps sig500); then kill "$flaky_pid" 2> /dev/null || true; echo "$out" | head -c 1500; fail "a server error on the bundle must fail the install"; fi
 kill "$flaky_pid" 2> /dev/null || true
+# Windows PowerShell prints the HTTP status; pwsh may instead show the response body.
+grep -Eq '(^|[^[:alnum:]])500([^[:alnum:]]|$)|signature bundle unavailable' <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no bundle server error"; }
 if grep -q "signature: skipped" <<< "$(flat "$out")"; then echo "$out" | head -c 1500; fail "a server error was downgraded to an unsigned install"; fi
 [ ! -e "$work/sig500/kaf.exe" ] || fail "installed despite a server error on the bundle"
 

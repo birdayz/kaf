@@ -585,13 +585,13 @@ async fn pipeline(
                 &mut *out,
                 &Failure {
                     line,
-                    error: format!("{e:#}"),
+                    error: crate::exit::chain_message(&e),
                 },
             )?;
             writeln!(out)?;
         }
         if a.continue_on_error {
-            eprintln!("error: line {line}: {e:#}");
+            eprintln!("error: line {line}: {}", crate::exit::chain_message(&e));
             Ok(())
         } else {
             Err(e.context(format!("line {line}")))

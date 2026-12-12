@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::assets::{Icon, icon};
-use crate::theme::{Theme, size};
+use crate::theme::{DANGER_HOVER, PILL_TINT, PRIMARY_HOVER, Theme, size};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BtnKind {
@@ -27,12 +27,17 @@ pub fn button(
 ) -> Stateful<Div> {
     let (bg, fg, border, hover_bg) = match kind {
         BtnKind::Default => (t.surface_raised, t.text, t.border_strong, t.hover),
-        BtnKind::Primary => (t.accent, t.accent_text, t.accent, t.accent.opacity(0.88)),
+        BtnKind::Primary => (
+            t.accent,
+            t.accent_text,
+            t.accent,
+            t.accent.opacity(PRIMARY_HOVER),
+        ),
         BtnKind::Danger => (
             t.danger.opacity(0.14),
             t.danger,
             t.danger.opacity(0.45),
-            t.danger.opacity(0.24),
+            t.danger.opacity(DANGER_HOVER),
         ),
         BtnKind::Ghost => (
             gpui::transparent_black(),
@@ -94,7 +99,7 @@ pub fn pill(color: Hsla, label: impl Into<String>) -> Div {
         .items_center()
         .gap_1p5()
         .rounded_full()
-        .bg(color.opacity(0.13))
+        .bg(color.opacity(PILL_TINT))
         .text_size(px(size::XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)

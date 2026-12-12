@@ -1,6 +1,6 @@
 //! Live data: kaf-client results mapped to view models.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kaf_core::client::{self, Client, LagBasis};
 
@@ -18,7 +18,7 @@ use crate::model::{
 };
 use crate::mutate::{ConfigEdit, Mutation, PlanRow, PlanView, ResetSpec};
 use crate::source::failure;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Up to this many topics, every topic gets watermarks on each poll (a few
 /// batched ListOffsets requests). Above it only the topics in view do.
@@ -366,13 +366,7 @@ fn bytes(s: &str) -> Bytes {
     Bytes::copy_from_slice(s.as_bytes())
 }
 
-/// Offset plans awaiting confirmation, by the id of the preview request that
-/// computed them. Previews run concurrently and may finish in any
-/// order, so a plan is applied only by the id the user confirmed.
-pub type Plans = Mutex<BTreeMap<u64, client::OffsetPlan>>;
-
-/// Plans kept at once: previews the user abandoned are evicted, oldest first.
-const MAX_PLANS: usize = 8;
+pub type Plans = kaf_core::plans::PlanStore<client::OffsetPlan>;
 
 pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Failure> {
     let bootstrap = c.spec().bootstrap.join(",");
@@ -450,16 +444,12 @@ pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Fai
             })
         }
         Mutation::ApplyReset { plan: id } => {
-            let p = plan
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id)
-                .ok_or_else(|| {
-                    Failure::error(
-                        "There is no offset plan to apply.",
-                        vec!["Preview the reset again with o.".into()],
-                    )
-                })?;
+            let p = plan.take(id).ok_or_else(|| {
+                Failure::error(
+                    "There is no offset plan to apply.",
+                    vec!["Preview the reset again with o.".into()],
+                )
+            })?;
             let outcomes = c.apply_offset_commit(&p).await.map_err(err)?;
             let failed: Vec<String> = outcomes
                 .iter()
@@ -544,78 +534,12 @@ pub async fn plan_reset(
             })
             .collect(),
     };
-    store_plan(plans, id, plan);
-    Ok(view)
-}
-
-fn store_plan(plans: &Plans, id: u64, plan: client::OffsetPlan) {
-    let mut plans = plans
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     plans.insert(id, plan);
-    while plans.len() > MAX_PLANS {
-        plans.pop_first();
-    }
+    Ok(view)
 }
 
 #[cfg(test)]
 mod tests {
-
-    use super::{MAX_PLANS, Plans, client, store_plan};
-
-    fn plan(group: &str) -> client::OffsetPlan {
-        client::OffsetPlan {
-            group: group.into(),
-            state: None,
-            offsets: Vec::new(),
-        }
-    }
-
-    fn ids(plans: &Plans) -> Vec<u64> {
-        plans.lock().unwrap().keys().copied().collect()
-    }
-
-    #[test]
-    fn plans_up_to_the_cap_are_all_kept() {
-        let plans = Plans::default();
-        for id in 1..=MAX_PLANS as u64 {
-            store_plan(&plans, id, plan(&format!("g{id}")));
-        }
-        assert_eq!(ids(&plans), (1..=MAX_PLANS as u64).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn plans_beyond_the_cap_evict_the_oldest_previews() {
-        let plans = Plans::default();
-        let total = MAX_PLANS as u64 + 4;
-        for id in 1..=total {
-            store_plan(&plans, id, plan(&format!("g{id}")));
-        }
-        // The newest MAX_PLANS survive, each still holding its own plan; an
-        // evicted preview can no longer be applied (the apply reports that
-        // there is no plan and asks for a new preview).
-        assert_eq!(
-            ids(&plans),
-            (total - MAX_PLANS as u64 + 1..=total).collect::<Vec<_>>()
-        );
-        let kept = plans.lock().unwrap();
-        assert_eq!(kept[&total].group, format!("g{total}"));
-        assert!(!kept.contains_key(&1));
-    }
-
-    #[test]
-    fn a_plan_that_finishes_late_does_not_displace_newer_ones_beyond_the_cap() {
-        // Previews finish in any order: an old id arriving last is the first
-        // to go once the store is full, never a newer preview.
-        let plans = Plans::default();
-        for id in 10..10 + MAX_PLANS as u64 {
-            store_plan(&plans, id, plan("new"));
-        }
-        store_plan(&plans, 3, plan("late"));
-        assert!(!plans.lock().unwrap().contains_key(&3));
-        assert_eq!(ids(&plans), (10..10 + MAX_PLANS as u64).collect::<Vec<_>>());
-    }
-
     #[test]
     fn group_kinds() {
         assert_eq!(super::kind("classic", Some("connect")), "connect");

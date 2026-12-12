@@ -75,7 +75,7 @@ start_redpanda() {
     --schema-registry-addr "0.0.0.0:$registry_port" > /dev/null
 }
 
-# Test-suite switches for what a broker cannot do (docs/broker-compat.md, notes 5 and 10/11).
+# Test-suite switches for what a broker cannot do (docs/broker-compat.md).
 test_env() {
   echo "KAF_TEST_BROKER_ROW=$name"
   echo "KAF_TEST_BROKERS=localhost:$port"

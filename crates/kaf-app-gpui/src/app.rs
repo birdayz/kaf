@@ -880,7 +880,7 @@ impl KafApp {
             }
         }
         for m in std::mem::take(&mut self.pending_mutations) {
-            self.on_mutation(m.cluster, m.kind, m.group, m.req, m.result, window, cx);
+            self.on_mutation(m, window, cx);
         }
         for nav in std::mem::take(&mut self.pending) {
             match nav {
@@ -3218,6 +3218,7 @@ impl KafApp {
                     extra.push((
                         mm.start()..mm.end(),
                         HighlightStyle {
+                            color: Some(t.text),
                             background_color: Some(t.match_bg),
                             ..Default::default()
                         },

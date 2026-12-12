@@ -214,6 +214,7 @@ fn strategy(c: &ScopedCluster) -> Result<Strategy, ToolError> {
 
 /// How keys and values are decoded: JSON, plus the cluster's Schema Registry
 /// (Avro, Protobuf, JSON Schema in all ID placements) when it has one.
+#[derive(Default)]
 struct Decoding {
     chain: DecoderChain,
     decoder: Option<Arc<Decoder>>,
@@ -222,10 +223,7 @@ struct Decoding {
 impl Decoding {
     fn new(ctx: &Ctx, c: &ScopedCluster) -> Result<Self, ToolError> {
         let Some(registry) = ctx.registry_of(c)? else {
-            return Ok(Self {
-                chain: DecoderChain::default(),
-                decoder: None,
-            });
+            return Ok(Self::default());
         };
         let decoder = Arc::new(
             Decoder::new(
@@ -350,16 +348,47 @@ impl Output for ConsumeOutput {
 /// are returned instead of a timeout.
 const READ_BUDGET: Duration = Duration::from_millis(CONSUME_DEADLINE.as_millis() as u64 * 8 / 10);
 
-/// Read cutoff measured from the start of the tool call, so connection and
-/// setup time counts against the budget: the tool's own deadline covers them
-/// too, and a read that only started its clock afterwards could outlive it
-/// and lose the partial result.
-fn read_deadline(started: tokio::time::Instant) -> tokio::time::Instant {
-    started + READ_BUDGET
+pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, ToolError> {
+    let args = &args;
+    consume_with(args, |start| async move {
+        let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Read).await?;
+        let err = |e| ToolError::from_client(e, &c.name);
+        let decoding = Decoding::new(ctx, c)?;
+        let mut partitions = args.partitions.clone();
+        if let (Some(key), None) = (&args.key, &partitions) {
+            let n = client.partition_count(&args.topic).await.map_err(err)?;
+            partitions = strategy(c)?
+                .partition_for_key(key.as_bytes(), n)
+                .map(|p| vec![p]);
+        }
+        let stream = Box::pin(cached_consume(
+            &client,
+            cache_for_cluster(ctx.scope.cache_config(), &c.profile.cluster),
+            &ConsumeOptions {
+                topic: args.topic.clone(),
+                partitions,
+                start,
+                follow: false,
+                read_committed: false,
+            },
+        ))
+        .await
+        .map_err(err)?;
+        Ok((stream, decoding, c.name.clone()))
+    })
+    .await
 }
 
-pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, ToolError> {
-    let started = tokio::time::Instant::now();
+/// Start the read clock before setup. A slow connection or partition lookup
+/// must not push the read past the tool deadline and lose a partial result.
+async fn consume_with<S: BatchSource, F>(
+    args: &ConsumeArgs,
+    open: impl FnOnce(StartOffset) -> F,
+) -> Result<ConsumeOutput, ToolError>
+where
+    F: std::future::Future<Output = Result<(S, Decoding, String), ToolError>>,
+{
+    let deadline = tokio::time::Instant::now() + READ_BUDGET;
     let start = args
         .start
         .as_deref()
@@ -386,29 +415,8 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
             .map_err(|e| ToolError::invalid(e.to_string()))?,
     };
     let exact = args.decode == Some(false);
-    let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Read).await?;
-    let err = |e| ToolError::from_client(e, &c.name);
-    let decoding = Decoding::new(ctx, c)?;
-    let mut partitions = args.partitions.clone();
-    if let (Some(key), None) = (&args.key, &partitions) {
-        let n = client.partition_count(&args.topic).await.map_err(err)?;
-        partitions = strategy(c)?
-            .partition_for_key(key.as_bytes(), n)
-            .map(|p| vec![p]);
-    }
-    let mut stream = Box::pin(cached_consume(
-        &client,
-        cache_for_cluster(ctx.scope.cache_config(), &c.profile.cluster),
-        &ConsumeOptions {
-            topic: args.topic.clone(),
-            partitions,
-            start,
-            follow: false,
-            read_committed: false,
-        },
-    ))
-    .await
-    .map_err(err)?;
+    let (mut stream, decoding, cluster) = open(start).await?;
+    let source = stream.source().to_string();
     let read = read_records(
         &mut stream,
         &filter,
@@ -416,13 +424,11 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         exact,
         max_value,
         limit,
-        read_deadline(started),
+        deadline,
     )
     .await;
-    let source = stream.source().to_string();
-    // Closing releases connections; a failure here doesn't lose the result.
-    let _ = stream.close().await;
-    let (records, next, truncated) = read.map_err(err)?;
+    stream.close().await;
+    let (records, next, truncated) = read.map_err(|e| ToolError::from_client(e, &cluster))?;
     let positions = next
         .into_iter()
         .map(|(partition, (next_offset, end_offset))| Position {
@@ -432,8 +438,8 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         })
         .collect();
     Ok(ConsumeOutput {
-        cluster: c.name.clone(),
-        topic: args.topic,
+        cluster,
+        topic: args.topic.clone(),
         records,
         positions,
         truncated,
@@ -447,6 +453,8 @@ type Positions = BTreeMap<i32, (i64, Option<i64>)>;
 /// Where `read_records` gets its batches (a real stream, or a scripted one in tests).
 #[allow(async_fn_in_trait)]
 trait BatchSource {
+    fn source(&self) -> &'static str;
+    async fn close(self);
     /// Next offset and end snapshot per partition before anything is read.
     fn initial_positions(&self) -> Positions;
     async fn next_batch(
@@ -455,6 +463,15 @@ trait BatchSource {
 }
 
 impl BatchSource for RecordSource {
+    fn source(&self) -> &'static str {
+        RecordSource::source(self)
+    }
+
+    async fn close(self) {
+        // A failure releasing connections does not invalidate the read.
+        let _ = RecordSource::close(self).await;
+    }
+
     fn initial_positions(&self) -> Positions {
         self.ranges()
             .iter()
@@ -1012,6 +1029,12 @@ mod tests {
     }
 
     impl BatchSource for Script {
+        fn source(&self) -> &'static str {
+            "broker"
+        }
+
+        async fn close(self) {}
+
         fn initial_positions(&self) -> Positions {
             self.positions.clone()
         }
@@ -1099,30 +1122,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn setup_time_is_charged_to_the_read_budget() {
         let started = tokio::time::Instant::now();
-        // Connecting and opening the stream takes 3 s of the call.
-        tokio::time::sleep(Duration::from_secs(3)).await;
         let three_s = Duration::from_secs(3);
-        let mut src = script(vec![
-            (three_s, vec![rec(5, b"a")]),
-            (three_s, vec![rec(6, b"b")]),
-            (three_s, vec![rec(7, b"c")]),
-        ]);
-        let (out, next, truncated) = read_records(
-            &mut src,
-            &RecordFilter::default(),
-            &DecoderChain::default(),
-            true,
-            100,
-            10,
-            read_deadline(started),
-        )
+        let args =
+            serde_json::from_value(serde_json::json!({"topic":"t", "decode":false})).unwrap();
+        let out = consume_with(&args, |_| async {
+            tokio::time::sleep(three_s).await;
+            let src = script(vec![
+                (three_s, vec![rec(5, b"a")]),
+                (three_s, vec![rec(6, b"b")]),
+                (three_s, vec![rec(7, b"c")]),
+            ]);
+            Ok((src, Decoding::default(), "dev".to_owned()))
+        })
         .await
         .unwrap();
         // Batch 1 arrives at 6 s; batch 2 would arrive at 9 s, after the
         // 8 s cutoff. A clock started after setup would have allowed it.
-        assert!(truncated);
-        assert_eq!(out.len(), 1);
-        assert_eq!(next[&0].0, 6);
+        assert!(out.truncated);
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.positions[0].next_offset, 6);
         assert!(tokio::time::Instant::now() - started <= CONSUME_DEADLINE);
     }
 

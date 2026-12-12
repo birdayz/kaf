@@ -39,14 +39,17 @@ These are release blockers, measured in CI or in a review checklist:
 
 Single source of truth: Rust constants in the `kaf-design` crate
 (`crates/kaf-design/src/tokens.rs`), used by the TUI. The desktop preview keeps its
-own copy in `kaf-app-gpui/src/theme.rs` until the app depends on `kaf-design`; the two
-must be changed together. Changes to tokens are reviewed like API changes.
+own palette in `kaf-app-gpui/src/theme.rs`, with the same semantic roles but different values;
+it does not depend on `kaf-design`. The preview checks the contrast of text, syntax, pills
+and buttons in its own theme tests, including selection and hover backgrounds. The two
+palettes are changed independently until the app consumes `kaf-design` (then the app palette
+goes away). Changes to tokens are reviewed like API changes.
 
 > Amended 2026-12-08: the tokens are Rust constants rather than
 > `docs/design/tokens.toml` compiled by a build script. Constants are type-checked,
-> need no build step or TOML dependency, and are verified by unit tests (every
-> text role meets WCAG AA contrast on `bg`, `surface`, `surface-raised` and
-> `selection` in both themes; the data palette is distinct). A TOML/JSON export for
+> need no build step or TOML dependency, and are verified by unit tests (normal
+> text meets WCAG AA contrast on `bg`, `surface`, `surface-raised` and `selection`,
+> muted and semantic text on `bg`; the data palette is distinct). A TOML/JSON export for
 > designers can be generated from them if needed.
 
 - **Color.** Semantic roles, not raw colors: `bg`, `surface`, `surface-raised`,
@@ -320,8 +323,8 @@ The decision above records which parts of this evaluation were completed.
 ### Architecture constraints
 
 - `kaf-app` depends only on `kaf-core` and `kaf-design` (+ `kaf-ffi` for a
-  native shell). The preview (`kaf-app-gpui`) is the exception: it copies the
-  `kaf-design` tokens instead of depending on the crate.
+  native shell). The preview (`kaf-app-gpui`) is the exception: it has its own
+  palette with the same roles instead of depending on the crate.
 - Tokio runtime owned by the app, never on the UI thread; UI receives snapshots/
   diffs over channels and coalesces updates per frame.
 - Same `~/.kaf/config` as the CLI.
