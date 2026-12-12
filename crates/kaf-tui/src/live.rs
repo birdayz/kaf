@@ -367,7 +367,7 @@ fn bytes(s: &str) -> Bytes {
 }
 
 /// Offset plans awaiting confirmation, by the id of the preview request that
-/// computed them (review F5). Previews run concurrently and may finish in any
+/// computed them. Previews run concurrently and may finish in any
 /// order, so a plan is applied only by the id the user confirmed.
 pub type Plans = Mutex<BTreeMap<u64, client::OffsetPlan>>;
 
@@ -560,6 +560,61 @@ fn store_plan(plans: &Plans, id: u64, plan: client::OffsetPlan) {
 
 #[cfg(test)]
 mod tests {
+
+    use super::{MAX_PLANS, Plans, client, store_plan};
+
+    fn plan(group: &str) -> client::OffsetPlan {
+        client::OffsetPlan {
+            group: group.into(),
+            state: None,
+            offsets: Vec::new(),
+        }
+    }
+
+    fn ids(plans: &Plans) -> Vec<u64> {
+        plans.lock().unwrap().keys().copied().collect()
+    }
+
+    #[test]
+    fn plans_up_to_the_cap_are_all_kept() {
+        let plans = Plans::default();
+        for id in 1..=MAX_PLANS as u64 {
+            store_plan(&plans, id, plan(&format!("g{id}")));
+        }
+        assert_eq!(ids(&plans), (1..=MAX_PLANS as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn plans_beyond_the_cap_evict_the_oldest_previews() {
+        let plans = Plans::default();
+        let total = MAX_PLANS as u64 + 4;
+        for id in 1..=total {
+            store_plan(&plans, id, plan(&format!("g{id}")));
+        }
+        // The newest MAX_PLANS survive, each still holding its own plan; an
+        // evicted preview can no longer be applied (the apply reports that
+        // there is no plan and asks for a new preview).
+        assert_eq!(
+            ids(&plans),
+            (total - MAX_PLANS as u64 + 1..=total).collect::<Vec<_>>()
+        );
+        let kept = plans.lock().unwrap();
+        assert_eq!(kept[&total].group, format!("g{total}"));
+        assert!(!kept.contains_key(&1));
+    }
+
+    #[test]
+    fn a_plan_that_finishes_late_does_not_displace_newer_ones_beyond_the_cap() {
+        // Previews finish in any order: an old id arriving last is the first
+        // to go once the store is full, never a newer preview.
+        let plans = Plans::default();
+        for id in 10..10 + MAX_PLANS as u64 {
+            store_plan(&plans, id, plan("new"));
+        }
+        store_plan(&plans, 3, plan("late"));
+        assert!(!plans.lock().unwrap().contains_key(&3));
+        assert_eq!(ids(&plans), (10..10 + MAX_PLANS as u64).collect::<Vec<_>>());
+    }
 
     #[test]
     fn group_kinds() {
