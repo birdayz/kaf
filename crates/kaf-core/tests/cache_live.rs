@@ -1,6 +1,13 @@
 //! The record cache against a real broker (RFC 0010 "Testing"): read-through,
 //! windows, search, topic recreation, DeleteRecords, transactions, simulated
 //! truncation, compaction. Skipped unless `KAF_TEST_BROKERS` is set.
+//!
+//! Topic IDs are required: the cache is keyed by them. Matrix rows whose broker
+//! has none (Kafka 2.x, Redpanda 23.x) set `KAF_TEST_NO_TOPIC_IDS=1`
+//! (scripts/ci/broker.sh); there the tests check the pass-through fallback
+//! instead: nothing is cached, everything comes from the broker, and the
+//! results equal a plain read. A broker without IDs and without the variable
+//! (or the reverse) fails the test.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -117,6 +124,156 @@ fn opts(topic: &str) -> ConsumeOptions {
     }
 }
 
+/// Whether `topic` has a topic ID (the cache is active) or the matrix row
+/// declared that the broker has none (`KAF_TEST_NO_TOPIC_IDS`). Anything
+/// else fails: a missing ID must not silently turn the cache tests off.
+async fn has_topic_ids(c: &Client, topic: &str) -> bool {
+    let ident = c.topic_identity(topic).await.expect("topic identity");
+    let declared_none = std::env::var_os("KAF_TEST_NO_TOPIC_IDS").is_some();
+    match (ident.topic_id.is_some(), declared_none) {
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => panic!(
+            "the broker gave {topic} no topic ID; set KAF_TEST_NO_TOPIC_IDS=1 only for \
+             brokers that have none (Kafka < 2.8, Redpanda 23.x)"
+        ),
+        (true, true) => panic!(
+            "KAF_TEST_NO_TOPIC_IDS is set but the broker gave {topic} a topic ID; \
+             the full cache tests must run on this broker"
+        ),
+    }
+}
+
+/// Nothing of a topic without an ID may reach the disk.
+fn assert_cache_untouched(root: &std::path::Path) {
+    let mut files = Vec::new();
+    seg_files(root, &mut files);
+    extents_files(root, &mut files);
+    assert!(
+        files.is_empty(),
+        "topics without IDs are never cached, found {files:?}"
+    );
+}
+
+fn extents_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.is_dir() {
+            extents_files(&p, out);
+        } else if p.file_name().is_some_and(|n| n == "extents.idx") {
+            out.push(p);
+        }
+    }
+}
+
+/// A topic without ID is read straight from the broker: it has fetched, and it
+/// served nothing from the cache.
+fn assert_from_broker(ct: &CachedTopic, min_fetched_records: u64) {
+    assert!(!ct.is_cached(), "no topic ID: the cache must stay off");
+    let s = ct.stats().snapshot();
+    assert!(s.broker_fetches > 0, "{s:?}");
+    assert_eq!(s.cached_records, 0, "{s:?}");
+    assert!(s.fetched_records >= min_fetched_records, "{s:?}");
+}
+
+/// Redpanda before 23.2 has no DeleteRecords; anything else must work.
+async fn delete_records_supported(c: &Client, topic: &str, before: i64) -> bool {
+    let unsupported = |e: &str| e.contains("does not support the DeleteRecords API");
+    match c.delete_records(topic, &[(0, before)]).await {
+        Ok(results) => {
+            for (_, r) in results {
+                match r {
+                    Ok(_) => {}
+                    Err(e) if unsupported(&e.to_string()) => return false,
+                    Err(e) => panic!("delete records: {e}"),
+                }
+            }
+            true
+        }
+        Err(e) if unsupported(&e.to_string()) => false,
+        Err(e) => panic!("delete records: {e}"),
+    }
+}
+
+/// Deletes `topic` and creates it again (deletion is asynchronous).
+async fn recreate_topic(c: &Client, topic: &str) {
+    c.delete_topics(std::slice::from_ref(&topic.to_string()))
+        .await
+        .expect("delete");
+    // Retry TOPIC_ALREADY_EXISTS (36), not unrelated failures.
+    let spec = NewTopicSpec {
+        name: topic.to_string(),
+        partitions: 1,
+        replication_factor: -1,
+        configs: vec![],
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match c.create_topic(&spec, false).await {
+            Ok(()) => break,
+            Err(e) if e.kafka_code() == Some(36) && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("recreate topic: {e}"),
+        }
+    }
+}
+
+/// `consume_through_the_cache...` on a broker without topic IDs.
+async fn consume_without_topic_ids(
+    c: &Arc<Client>,
+    topic: &str,
+    cache: &RecordCache,
+    root: &std::path::Path,
+    plain: &[ConsumedRecord],
+) {
+    let src = cached_consume(c, Some(cache.clone()), &opts(topic))
+        .await
+        .expect("consume");
+    assert!(!src.is_cached(), "no topic ID: plain stream");
+    assert_eq!(src.source(), "broker");
+    assert_eq!(brief(&drain(src).await), brief(plain));
+
+    let ct = CachedTopic::open(c.clone(), Some(cache.clone()), topic, false)
+        .await
+        .expect("topic");
+    let bounds = ct.offsets().await.expect("offsets");
+    for round in 1..=2u64 {
+        for b in &bounds {
+            let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+            let want: Vec<ConsumedRecord> = plain
+                .iter()
+                .filter(|r| r.partition == b.partition)
+                .cloned()
+                .collect();
+            assert_eq!(brief(&recs), brief(&want), "partition {}", b.partition);
+        }
+        // The second round is not served from a cache either.
+        assert_from_broker(&ct, round * plain.len() as u64);
+    }
+    assert!(ct.stats().snapshot().broker_fetches >= 2 * bounds.len() as u64);
+
+    // group-peek style ranges equal a plain ranged read.
+    let wanted = vec![(1, 10, 50), (2, 0, 5)];
+    let src = cached_ranges(c, Some(cache.clone()), topic, &wanted, false)
+        .await
+        .expect("ranges");
+    assert!(!src.is_cached());
+    let a = drain(src).await;
+    let mut p = c
+        .consume_ranges(topic, &wanted, false)
+        .await
+        .expect("plain ranges");
+    let mut b = Vec::new();
+    while let Some(x) = p.next_batch().await.expect("b") {
+        b.extend(x);
+    }
+    b.sort_by_key(|r| (r.partition, r.offset));
+    assert_eq!(brief(&a), brief(&b));
+    assert_eq!(a.len(), 45);
+    assert_cache_untouched(root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
     let Some(b) = brokers() else { return };
@@ -125,6 +282,7 @@ async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
     let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-consume"));
     create(&c, &topic, 3, vec![]).await;
     produce(&c, &topic, 3000, "v").await;
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
 
@@ -138,6 +296,10 @@ async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
         out
     };
     assert_eq!(plain.len(), 3000);
+    if !ids {
+        consume_without_topic_ids(&c, &topic, &cache, dir.path(), &plain).await;
+        return;
+    }
 
     let src = cached_consume(&c, Some(cache.clone()), &opts(&topic))
         .await
@@ -213,6 +375,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
     let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-window"));
     create(&c, &topic, 3, vec![]).await;
     produce(&c, &topic, 1500, "w").await;
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
     let ct = Arc::new(
@@ -220,6 +383,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
             .await
             .expect("topic"),
     );
+    assert_eq!(ct.is_cached(), ids);
     let bounds = ct.offsets().await.expect("offsets");
 
     // Forward then backward over the merged view returns the same records.
@@ -321,6 +485,15 @@ async fn windows_merge_by_time_and_search_finds_everything() {
     .await;
     assert_eq!(newest.len(), 2);
 
+    if !ids {
+        // Windows, seeks and every search above ran on the broker; there is
+        // nothing on disk to damage.
+        assert_from_broker(&ct, 1500);
+        assert_from_broker(&cold_ct, 1500);
+        assert_cache_untouched(dir.path());
+        assert_cache_untouched(dir2.path());
+        return;
+    }
     // A scan must also refetch damaged ranges, even when every record matches.
     let all = || SearchPattern::Substring {
         needle: b"w-".to_vec(),
@@ -340,6 +513,49 @@ async fn windows_merge_by_time_and_search_finds_everything() {
     assert_eq!(brief(&after), brief(&expected));
 }
 
+/// The recreate test on a broker without topic IDs: reads come from the broker
+/// (a recreated topic can never show old records because nothing is cached),
+/// including after DeleteRecords where the broker has it.
+async fn recreate_without_topic_ids(
+    c: &Arc<Client>,
+    topic: &str,
+    cache: &RecordCache,
+    root: &std::path::Path,
+    ct: &CachedTopic,
+) {
+    let starts_with = |recs: &[ConsumedRecord], p: &str| {
+        recs.iter()
+            .all(|r| String::from_utf8_lossy(r.value.as_deref().unwrap_or_default()).starts_with(p))
+    };
+    if delete_records_supported(c, topic, 100).await {
+        let b1 = ct.offsets().await.expect("o")[0];
+        assert_eq!(b1.low, 100);
+        // Nothing cached: only what the broker still holds.
+        let recs = ct.read(0, 0..300, &b1).await.expect("read");
+        assert_eq!(recs.len(), 200);
+        assert_eq!(recs.first().map(|r| r.offset), Some(100));
+        assert!(starts_with(&recs, "old-"));
+    } else {
+        eprintln!("broker lacks DeleteRecords (Redpanda < 23.2): skipping the log start part");
+        let b = ct.offsets().await.expect("o")[0];
+        assert_eq!(b.low, 0);
+    }
+    assert_from_broker(ct, 300);
+
+    recreate_topic(c, topic).await;
+    produce(c, topic, 50, "new").await;
+    let ct2 = CachedTopic::open(c.clone(), Some(cache.clone()), topic, false)
+        .await
+        .expect("topic");
+    let b2 = ct2.offsets().await.expect("o")[0];
+    let recs = ct2.read(0, b2.low..b2.high, &b2).await.expect("read");
+    assert_eq!(recs.len(), 50);
+    assert!(starts_with(&recs, "new-"), "no record of the old topic");
+    assert_from_broker(&ct2, 50);
+    assert!(cache.usage().expect("usage").is_empty());
+    assert_cache_untouched(root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
     let Some(b) = brokers() else { return };
@@ -348,21 +564,28 @@ async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
     let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-recreate"));
     create(&c, &topic, 1, vec![]).await;
     produce(&c, &topic, 300, "old").await;
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
     let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
         .await
         .expect("topic");
+    assert_eq!(ct.is_cached(), ids);
     let b0 = ct.offsets().await.expect("o")[0];
     assert_eq!(
         ct.read(0, b0.low..b0.high, &b0).await.expect("read").len(),
         300
     );
+    if !ids {
+        recreate_without_topic_ids(&c, &topic, &cache, dir.path(), &ct).await;
+        return;
+    }
 
     // DeleteRecords moves the log start; cached records stay readable.
-    c.delete_records(&topic, &[(0, 100)])
-        .await
-        .expect("delete records");
+    assert!(
+        delete_records_supported(&c, &topic, 100).await,
+        "a broker with topic IDs supports DeleteRecords"
+    );
     let b1 = ct.offsets().await.expect("o")[0];
     assert_eq!(b1.low, 100);
     let recs = ct.read(0, 0..300, &b1).await.expect("read");
@@ -384,26 +607,7 @@ async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
     assert_eq!(cold.read(0, 0..300, &b1).await.expect("read").len(), 200);
 
     // Recreate: same name, new topic ID, new directory.
-    c.delete_topics(std::slice::from_ref(&topic))
-        .await
-        .expect("delete");
-    // Deletion is asynchronous. Retry TOPIC_ALREADY_EXISTS (36), not unrelated failures.
-    let spec = NewTopicSpec {
-        name: topic.clone(),
-        partitions: 1,
-        replication_factor: -1,
-        configs: vec![],
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        match c.create_topic(&spec, false).await {
-            Ok(()) => break,
-            Err(e) if e.kafka_code() == Some(36) && std::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(e) => panic!("recreate topic: {e}"),
-        }
-    }
+    recreate_topic(&c, &topic).await;
     produce(&c, &topic, 50, "new").await;
     let ct2 = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
         .await
@@ -456,8 +660,10 @@ async fn read_committed_cache_equals_the_broker_view_with_transactions() {
         }
         p.close().await.expect("close");
     }
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+    let mut committed_values = Vec::new();
     for rc in [true, false] {
         let o = ConsumeOptions {
             read_committed: rc,
@@ -470,18 +676,46 @@ async fn read_committed_cache_equals_the_broker_view_with_transactions() {
         }
         // Twice: cold then warm.
         for _ in 0..2 {
-            let got = drain(
-                cached_consume(&c, Some(cache.clone()), &o)
-                    .await
-                    .expect("cached"),
-            )
-            .await;
+            let src = cached_consume(&c, Some(cache.clone()), &o)
+                .await
+                .expect("cached");
+            assert_eq!(src.is_cached(), ids, "read_committed={rc}");
+            let got = drain(src).await;
             assert_eq!(brief(&got), brief(&want), "read_committed={rc}");
         }
-        assert_eq!(want.len(), if rc { 40 } else { 80 }, "read_committed={rc}");
+        if ids {
+            assert_eq!(want.len(), if rc { 40 } else { 80 }, "read_committed={rc}");
+            continue;
+        }
+        // No topic IDs: the same view through CachedTopic::read, from the broker.
+        let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, rc)
+            .await
+            .expect("topic");
+        let b = ct.offsets().await.expect("offsets")[0];
+        let recs = ct.read(0, b.low..b.high, &b).await.expect("read");
+        assert_eq!(brief(&recs), brief(&want), "read_committed={rc}");
+        assert_from_broker(&ct, want.len() as u64);
+        let values: Vec<_> = want.iter().map(|r| r.value.clone()).collect();
+        if rc {
+            assert_eq!(want.len(), 40, "two committed transactions");
+            committed_values = values;
+        } else {
+            // Redpanda 23.x hides aborted records from read_uncommitted
+            // readers too (see kaf-client/tests/records.rs).
+            assert!(
+                want.len() == 80 || values == committed_values,
+                "read_committed=false: {} records",
+                want.len()
+            );
+        }
     }
-    let usage = cache.usage().expect("usage");
-    assert_eq!(usage.len(), 1);
+    if ids {
+        let usage = cache.usage().expect("usage");
+        assert_eq!(usage.len(), 1);
+    } else {
+        assert!(cache.usage().expect("usage").is_empty());
+        assert_cache_untouched(dir.path());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -492,6 +726,7 @@ async fn simulated_log_truncation_is_detected_with_leader_epochs() {
     let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-trunc"));
     create(&c, &topic, 1, vec![]).await;
     produce(&c, &topic, 100, "real").await;
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
     let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
@@ -499,6 +734,22 @@ async fn simulated_log_truncation_is_detected_with_leader_epochs() {
         .expect("topic");
     let b0 = ct.offsets().await.expect("o")[0];
     assert_eq!(ct.read(0, 0..100, &b0).await.expect("read").len(), 100);
+    if !ids {
+        // No topic ID, no cache, so no cached leader epochs to diverge from
+        // (nothing to inject ghosts into): validation is a no-op and every
+        // read still shows exactly the broker's log.
+        ct.validate(0).await;
+        let again = ct.read(0, 0..100, &b0).await.expect("read again");
+        assert_eq!(again.len(), 100);
+        assert!(again.iter().all(|r| {
+            String::from_utf8_lossy(r.value.as_deref().unwrap_or_default()).starts_with("real-")
+        }));
+        assert_from_broker(&ct, 200);
+        assert!(ct.stats().snapshot().broker_fetches >= 2);
+        assert!(cache.usage().expect("usage").is_empty());
+        assert_cache_untouched(dir.path());
+        return;
+    }
 
     // Pretend the cache saw records the broker's log no longer has: a fake
     // epoch history (epoch 99, offsets 80..140) from a leader that was replaced.
@@ -562,12 +813,26 @@ async fn compacted_topics_are_revalidated_each_session() {
     )
     .await;
     produce(&c, &topic, 200, "c").await; // 25 distinct keys, 8 records each
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
     let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
         .await
         .expect("topic");
-    assert!(ct.is_compacted());
+    if ids {
+        assert!(ct.is_compacted());
+    } else {
+        // Uncached, so compaction is not tracked by the topic; the broker's
+        // config still says the topic is compacted and the reads below must
+        // match its log.
+        assert!(!ct.is_cached());
+        let cfgs = c.topic_configs(&topic).await.expect("configs");
+        assert!(
+            cfgs.iter().any(|e| e.name == "cleanup.policy"
+                && e.value.as_deref().is_some_and(|v| v.contains("compact"))),
+            "{cfgs:?}"
+        );
+    }
     let b0 = ct.offsets().await.expect("o")[0];
     assert_eq!(
         ct.read(0, b0.low..b0.high, &b0).await.expect("read").len(),
@@ -606,6 +871,11 @@ async fn compacted_topics_are_revalidated_each_session() {
         want.extend(b);
     }
     assert_eq!(brief(&got), brief(&want));
+    if !ids {
+        assert_from_broker(&ct, 200);
+        assert_from_broker(&ct2, 1);
+        assert_cache_untouched(dir.path());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -616,6 +886,7 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-view"));
     create(&c, &topic, 3, vec![]).await;
     produce(&c, &topic, 2000, "x").await;
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
     let ct = Arc::new(
@@ -623,6 +894,7 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
             .await
             .expect("topic"),
     );
+    assert_eq!(ct.is_cached(), ids);
 
     // Ground truth: every record in merged order.
     let bounds = ct.offsets().await.expect("offsets");
@@ -777,6 +1049,10 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
         }
     }
     assert!(back >= 19, "walking back finds the earlier ones ({back})");
+    if !ids {
+        assert_from_broker(&ct, 2000);
+        assert_cache_untouched(dir.path());
+    }
 }
 
 // ---- Damaged cache files: refetched from the broker, never skipped ----
@@ -826,6 +1102,7 @@ async fn damaged_cache_files_are_refetched_never_silently_skipped() {
     let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-damage"));
     create(&c, &topic, 2, vec![]).await;
     produce(&c, &topic, 600, "d").await;
+    let ids = has_topic_ids(&c, &topic).await;
     let dir = tempfile::tempdir().expect("tmp");
     let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
 
@@ -836,6 +1113,39 @@ async fn damaged_cache_files_are_refetched_never_silently_skipped() {
     )
     .await;
     assert_eq!(plain.len(), 600);
+    if !ids {
+        // Without topic IDs there are no cache files to damage: the cached
+        // entry points read from the broker and agree with a plain read.
+        let src = cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("consume");
+        assert!(!src.is_cached());
+        assert_eq!(brief(&drain(src).await), brief(&plain));
+        let ct = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+            .await
+            .expect("topic");
+        let bounds = ct.offsets().await.expect("offsets");
+        for b in &bounds {
+            let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+            let want: Vec<_> = plain
+                .iter()
+                .filter(|r| r.partition == b.partition)
+                .cloned()
+                .collect();
+            assert_eq!(brief(&recs), brief(&want), "partition {}", b.partition);
+        }
+        let ts = plain[450].timestamp;
+        let plain_ct = CachedTopic::open(c.clone(), None, &topic, false)
+            .await
+            .expect("uncached");
+        assert_eq!(
+            ct.seek_time(ts, &bounds).await.expect("seek"),
+            plain_ct.seek_time(ts, &bounds).await.expect("plain seek"),
+        );
+        assert_from_broker(&ct, 600);
+        assert_cache_untouched(dir.path());
+        return;
+    }
     let cold = drain(
         cached_consume(&c, Some(cache.clone()), &opts(&topic))
             .await
