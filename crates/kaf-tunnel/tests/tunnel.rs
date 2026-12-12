@@ -32,11 +32,17 @@ async fn connect(
 }
 
 async fn roundtrip(t: &Tunnel, host: &str, port: u16) {
-    let mut s = connect(t, (host, port)).await.unwrap();
-    s.write_all(b"hello kafka").await.unwrap();
-    let mut buf = [0u8; 11];
+    let mut s = connect(t, (host, port)).await.unwrap_or_else(|e| {
+        panic!(
+            "connecting to {host}:{port}: {e}; tunnel: {:?}",
+            t.last_error()
+        )
+    });
+    const MESSAGE: &[u8] = b"hello kafka\n";
+    s.write_all(MESSAGE).await.unwrap();
+    let mut buf = [0u8; MESSAGE.len()];
     s.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"hello kafka");
+    assert_eq!(&buf, MESSAGE);
 }
 
 #[tokio::test]
@@ -100,30 +106,18 @@ async fn dropping_the_tunnel_stops_the_listener() {
     }
 }
 
+// Don't write an executable in each test: a concurrently spawning child
+// can briefly inherit its write descriptor and cause ETXTBSY on Linux.
 #[cfg(unix)]
-fn fake_ssh(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("fake-ssh");
-    std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
+const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ssh.sh");
 
 /// A stand-in for `ssh -W host:port bastion` that connects with bash's
 /// /dev/tcp, so the dialer's process plumbing is tested without an sshd.
 #[cfg(unix)]
 #[tokio::test]
 async fn ssh_dialer_splices_the_ssh_process() {
-    let dir = tempfile::tempdir().unwrap();
-    let ssh = fake_ssh(
-        dir.path(),
-        r#"while [ $# -gt 0 ]; do case "$1" in -W) hp="$2"; shift 2;; --) dest="$2"; shift 2;; *) shift;; esac; done
-[ "$dest" = bastion ] || { echo "unexpected destination $dest" >&2; exit 255; }
-exec 3<>"/dev/tcp/${hp%:*}/${hp##*:}" || exit 255
-cat <&3 & cat >&3"#,
-    );
     let port = echo_server().await;
-    let dialer = SshDialer::with_program("me@bastion".parse().unwrap(), ssh);
+    let dialer = SshDialer::with_program("me@bastion".parse().unwrap(), FAKE_SSH);
     assert_eq!(dialer.describe(), "ssh via me@bastion");
     let t = Tunnel::start(Arc::new(dialer)).await.unwrap();
     roundtrip(&t, "127.0.0.1", port).await;
@@ -132,19 +126,15 @@ cat <&3 & cat >&3"#,
 #[cfg(unix)]
 #[tokio::test]
 async fn ssh_failures_carry_ssh_diagnostics() {
-    let dir = tempfile::tempdir().unwrap();
-    let ssh = fake_ssh(
-        dir.path(),
-        "echo 'ssh: Could not resolve hostname bastion: Name or service not known' >&2; exit 255",
-    );
-    let dialer = SshDialer::with_program("bastion".parse().unwrap(), ssh);
+    let dialer = SshDialer::with_program("missing".parse().unwrap(), FAKE_SSH);
     let mut stream = dialer.dial("broker", 9092).await.unwrap();
     let mut buf = Vec::new();
     let err = stream.read_to_end(&mut buf).await.unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("broker:9092 via ssh bastion"), "{msg}");
+    assert!(msg.contains("broker:9092 via ssh missing"), "{msg}");
     assert!(msg.contains("Could not resolve hostname"), "{msg}");
 
+    let dir = tempfile::tempdir().unwrap();
     let missing = SshDialer::with_program("bastion".parse().unwrap(), dir.path().join("nope"));
     let err = missing.dial("broker", 9092).await.err().unwrap();
     assert!(err.message.contains("cannot run"), "{}", err.message);

@@ -182,6 +182,28 @@ fn empty_palette_on_short_terminals_never_panics() {
     }
 }
 
+/// The reset overlay and the group behind it must use the same demo time.
+#[test]
+fn plan_uses_the_offsets_on_screen() {
+    let app = screens::build("plan", ThemeKind::Dark, ColorDepth::TrueColor);
+    let Some(kaf_tui::app::Overlay::Plan(p)) = app.overlay else {
+        panic!("expected a reset preview");
+    };
+    let group = app.group.unwrap().1.data.unwrap();
+    assert_eq!(p.plan.group, group.name);
+    assert_eq!(p.plan.rows.len(), group.offsets.len());
+    assert!(!p.plan.rows.is_empty());
+    for row in p.plan.rows {
+        let offset = group
+            .offsets
+            .iter()
+            .find(|o| o.topic == row.topic && o.partition == row.partition)
+            .unwrap();
+        assert_eq!(row.current, offset.committed);
+        assert_eq!(row.end, offset.end);
+    }
+}
+
 /// The plan's apply error wrote below the clamped popup.
 #[test]
 fn plan_with_error_on_short_terminals_never_panics() {

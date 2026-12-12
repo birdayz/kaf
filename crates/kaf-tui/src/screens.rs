@@ -302,7 +302,10 @@ pub fn build_with(name: &str, styles: Styles) -> App {
                     _ => None,
                 })
             {
-                apply(&mut app, Update::ResetPlan(id, demo.plan_reset(&spec)));
+                apply(
+                    &mut app,
+                    Update::ResetPlan(id, demo.plan_reset_at(&spec, T0)),
+                );
             }
         }
         "partitions" => {

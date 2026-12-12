@@ -10,8 +10,8 @@ expression: snap
 │ │ 6 partitions · 6 change · 0 unchanged · group Empty                      │ │
 │ │                                                                          │ │
 │ │ TOPIC                        P      CURRENT          NEW        CHANGE   │ │
-│ │ recommendations.v2           0    4,195,001    1,714,629    −2,480,372   │ │
-│ │ recommendations.v2           1    2,817,323    1,151,528    −1,665,795   │ │
+│ │ recommendations.v2           0    4,195,000    1,714,629    −2,480,371   │ │
+│ │ recommendations.v2           1    2,817,322    1,151,528    −1,665,794   │ │
 │ │ recommendations.v2           2    4,165,334    1,702,503    −2,462,831   │ │
 │ │ recommendations.v2           3    5,195,644    2,123,624    −3,072,020   │ │
 │ │ recommendations.v2           4    3,582,133    1,464,130    −2,118,003   │ │

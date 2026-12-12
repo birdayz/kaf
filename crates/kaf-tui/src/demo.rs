@@ -605,7 +605,12 @@ impl Demo {
 
     /// The offset reset preview for `spec`, from the demo group's offsets.
     pub fn plan_reset(&self, spec: &ResetSpec) -> Result<PlanView, Failure> {
-        let g = self.group_at(&spec.group, self.now())?;
+        self.plan_reset_at(spec, self.now())
+    }
+
+    /// Use the same demo time as the group detail in reproducible screens.
+    pub(crate) fn plan_reset_at(&self, spec: &ResetSpec, t: f64) -> Result<PlanView, Failure> {
+        let g = self.group_at(&spec.group, t)?;
         if !g.members.is_empty() {
             return Err(Failure::error(
                 format!("group {} has {} active members", g.name, g.members.len()),
