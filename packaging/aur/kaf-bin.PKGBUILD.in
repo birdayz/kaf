@@ -1,7 +1,8 @@
 # Maintainer: birdayz <https://github.com/birdayz>
 # AUR package kaf-bin: the prebuilt, statically linked release binaries.
 # Rendered by `cargo run -p xtask -- render` on every release; @-placeholders
-# are filled in from the release archives.
+# are filled in from the release archives. Siblings: kaf-git (builds from source)
+# and kaf-desktop-bin (the desktop app).
 pkgname=kaf-bin
 pkgver=@PKGVER@
 pkgrel=1
@@ -11,7 +12,7 @@ url='https://github.com/birdayz/kaf'
 license=('Apache-2.0')
 provides=('kaf')
 conflicts=('kaf' 'kaf-git')
-options=('!strip')
+options=('!strip' '!debug')
 _tag='@TAG@'
 source_x86_64=("kaf-$pkgver-linux-amd64.tar.gz::$url/releases/download/$_tag/kaf_${_tag}_linux_amd64.tar.gz")
 source_aarch64=("kaf-$pkgver-linux-arm64.tar.gz::$url/releases/download/$_tag/kaf_${_tag}_linux_arm64.tar.gz")
@@ -21,11 +22,12 @@ sha256sums_aarch64=('@SHA256_LINUX_ARM64@')
 package() {
   install -Dm755 kaf "$pkgdir/usr/bin/kaf"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 man/kaf.1 "$pkgdir/usr/share/man/man1/kaf.1"
-  for page in man/kaf-*.1; do
+  for page in man/*.1; do
     install -Dm644 "$page" "$pkgdir/usr/share/man/man1/$(basename "$page")"
   done
   install -Dm644 completions/kaf.bash "$pkgdir/usr/share/bash-completion/completions/kaf"
   install -Dm644 completions/_kaf "$pkgdir/usr/share/zsh/site-functions/_kaf"
   install -Dm644 completions/kaf.fish "$pkgdir/usr/share/fish/vendor_completions.d/kaf.fish"
+  # kubectl plugin: kubectl runs kubectl-kaf, kaf then shows "kubectl kaf" in its usage.
+  ln -s kaf "$pkgdir/usr/bin/kubectl-kaf"
 }

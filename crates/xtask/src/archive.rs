@@ -232,7 +232,7 @@ mod tests {
         let path = package(&p).unwrap();
         let mut z = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
         let names: Vec<_> = (0..z.len())
-            .map(|i| z.by_index(i).unwrap().name().to_owned())
+            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         assert_eq!(names[0], "kaf.exe");
         assert!(names.contains(&"LICENSE".to_owned()));

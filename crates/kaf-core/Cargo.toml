@@ -3,6 +3,7 @@ name = "kaf-core"
 description = "kaf configuration, cluster profiles and operations shared by all front ends"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

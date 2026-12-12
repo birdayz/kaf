@@ -3,6 +3,7 @@ name = "kaf-tui"
 description = "kaf ui: the terminal UI for Apache Kafka (RFC 0003)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

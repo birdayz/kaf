@@ -1,52 +1,129 @@
-# Installs the kaf release binary on Windows.
-#
-#   irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex
-#
-# Environment:
-#   KAF_VERSION      release tag to install, e.g. v2.0.0 (default: the latest release)
-#   KAF_INSTALL_DIR  where to put kaf.exe (default: %LOCALAPPDATA%\Programs\kaf)
-#   KAF_BASE_URL     where the archive and SHA256SUMS are (default: the GitHub release)
+<#
+.SYNOPSIS
+Installs kaf from a GitHub release (Windows x86_64).
+
+.DESCRIPTION
+  irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex
+
+With options, run it as a script block:
+
+  & ([scriptblock]::Create((irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1))) -Version v2.0.0
+
+Every download is verified against the release's SHA256SUMS; if cosign is installed the
+signature of SHA256SUMS is verified too. The options can also be set with the environment
+variables KAF_VERSION, KAF_INSTALL_DIR and KAF_BASE_URL (where the release files are; for
+mirrors and tests).
+
+.PARAMETER Version
+Release to install, e.g. v2.0.0 (default: the latest release).
+
+.PARAMETER InstallDir
+Where to put kaf.exe (default: %LOCALAPPDATA%\Programs\kaf, which is added to your user PATH).
+
+.PARAMETER Desktop
+The desktop app is not built for Windows yet; the switch is accepted and says so.
+
+.PARAMETER RequireSignature
+Fail unless the signature of SHA256SUMS was verified (needs cosign).
+
+.PARAMETER Uninstall
+Remove kaf.exe and the PATH entry. Your clusters in %USERPROFILE%\.kaf\config are kept.
+#>
+param(
+    [string]$Version = $env:KAF_VERSION,
+    [string]$InstallDir = $env:KAF_INSTALL_DIR,
+    [switch]$Desktop,
+    [switch]$RequireSignature,
+    [switch]$Uninstall
+)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $repo = 'birdayz/kaf'
-$tag = $env:KAF_VERSION
-if (-not $tag) {
-    $latest = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue -SkipHttpErrorCheck
-    $location = [string]$latest.Headers['Location']
-    if (-not $location) { throw 'kaf installer: cannot find the latest release; set KAF_VERSION' }
-    $tag = ($location -split '/')[-1]
+$signerIdentity = "^https://github.com/$repo/.github/workflows/release.yml@refs/tags/v"
+$signerIssuer = 'https://token.actions.githubusercontent.com'
+
+function Fail([string]$message) { throw "kaf installer: $message" }
+
+if (-not $InstallDir) {
+    $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData/Local' }
+    $InstallDir = Join-Path $localAppData 'Programs/kaf'
 }
-if ($tag -notmatch '^v\d') { throw "kaf installer: bad release tag '$tag' (expected e.g. v2.0.0)" }
+$exe = Join-Path $InstallDir 'kaf.exe'
+
+function Get-UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') }
+function Set-UserPath([string]$value) { [Environment]::SetEnvironmentVariable('Path', $value, 'User') }
+
+if ($Uninstall) {
+    if (Test-Path $exe) { Remove-Item -Force $exe; Write-Host "removed $exe" }
+    $entries = @((Get-UserPath) -split ';' | Where-Object { $_ -and $_ -ne $InstallDir })
+    Set-UserPath ($entries -join ';')
+    Write-Host 'Your clusters in ~/.kaf/config were left alone.'
+    return
+}
+
+if ($Desktop) {
+    Write-Warning 'The kaf desktop app is not built for Windows yet; installing the command line tool only.'
+}
+
+if (-not $Version) {
+    $response = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue -SkipHttpErrorCheck
+    $location = [string]$response.Headers['Location']
+    if (-not $location) { Fail 'cannot find the latest release; use -Version' }
+    $Version = ($location -split '/')[-1]
+}
+$tag = if ($Version -match '^\d') { "v$Version" } else { $Version }
+if ($tag -notmatch '^v\d') { Fail "bad release tag '$tag' (expected e.g. v2.0.0)" }
 
 $base = if ($env:KAF_BASE_URL) { $env:KAF_BASE_URL } else { "https://github.com/$repo/releases/download/$tag" }
 $name = "kaf_${tag}_windows_amd64.zip"
-$dir = if ($env:KAF_INSTALL_DIR) { $env:KAF_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\kaf' }
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("kaf-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    Write-Host "Downloading kaf $tag for windows/amd64"
-    Invoke-WebRequest -Uri "$base/$name" -OutFile (Join-Path $tmp $name)
+    Write-Host "kaf $tag for windows/amd64"
     Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS')
 
+    # Signature of SHA256SUMS (keyless Sigstore bundle written by the release workflow).
+    $signature = 'skipped'
+    if (Get-Command cosign -ErrorAction SilentlyContinue) {
+        try {
+            Invoke-WebRequest -Uri "$base/SHA256SUMS.sigstore.json" -OutFile (Join-Path $tmp 'SHA256SUMS.sigstore.json')
+            & cosign verify-blob --bundle (Join-Path $tmp 'SHA256SUMS.sigstore.json') `
+                --certificate-identity-regexp $signerIdentity --certificate-oidc-issuer $signerIssuer `
+                (Join-Path $tmp 'SHA256SUMS') *> $null
+            if ($LASTEXITCODE -ne 0) { Fail "the signature of SHA256SUMS does not verify (is this really a release of $repo?)" }
+            $signature = 'verified'
+        } catch [System.Net.WebException], [Microsoft.PowerShell.Commands.HttpResponseException] {
+            # No bundle in this release.
+        }
+    }
+    if ($signature -eq 'skipped' -and $RequireSignature) {
+        Fail '-RequireSignature: cosign is missing or the release has no SHA256SUMS.sigstore.json'
+    }
+    Write-Host "signature: $signature"
+
+    Write-Host "Downloading $name"
+    Invoke-WebRequest -Uri "$base/$name" -OutFile (Join-Path $tmp $name)
     $line = Get-Content (Join-Path $tmp 'SHA256SUMS') | Where-Object { $_ -match "  $([regex]::Escape($name))$" } | Select-Object -First 1
-    if (-not $line) { throw "kaf installer: SHA256SUMS has no entry for $name" }
-    $want = ($line -split '\s+')[0]
+    if (-not $line) { Fail "SHA256SUMS has no entry for $name" }
+    $want = ($line -split '\s+')[0].ToLower()
     $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $name)).Hash.ToLower()
-    if ($want -ne $got) { throw "kaf installer: checksum mismatch for $name (expected $want, got $got)" }
+    if ($want -ne $got) { Fail "checksum mismatch for $name (expected $want, got $got)" }
 
     Expand-Archive -Path (Join-Path $tmp $name) -DestinationPath $tmp -Force
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    Copy-Item (Join-Path $tmp 'kaf.exe') (Join-Path $dir 'kaf.exe') -Force
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Copy-Item (Join-Path $tmp 'kaf.exe') $exe -Force
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $dir) {
-    [Environment]::SetEnvironmentVariable('Path', "$userPath;$dir", 'User')
-    Write-Host "Added $dir to your PATH; open a new terminal to use kaf."
+$userPath = Get-UserPath
+if (($userPath -split ';') -notcontains $InstallDir) {
+    Set-UserPath ("$userPath;$InstallDir".TrimStart(';'))
+    Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf."
 }
-Write-Host "Installed $(& (Join-Path $dir 'kaf.exe') --version) to $dir"
+Write-Host "Installed $(& $exe --version) to $InstallDir"
 Write-Host 'Next: kaf topics   (local broker on localhost:9092, no config needed)'
+Write-Host 'Uninstall: run this script with -Uninstall'

@@ -3,6 +3,7 @@ name = "xtask"
 description = "Release tooling for kaf: man pages, completions, archives, package files"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false

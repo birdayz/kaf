@@ -3,6 +3,7 @@ name = "kaf-tunnel"
 description = "In-process SOCKS5 listener with pluggable dialers (direct, SSH, Kubernetes) for kaf's Kafka connections"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

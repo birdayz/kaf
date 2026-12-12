@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Runs packaging/install.ps1 with PowerShell (pwsh, also on Linux) against a fake
+# release served on localhost. Needs python3 and pwsh (preinstalled on GitHub's
+# runners). Locally without pwsh:
+#   PWSH='docker run --rm -i --user $(id -u) --network host -e KAF_BASE_URL -e KAF_VERSION -e KAF_INSTALL_DIR -v /tmp:/tmp -v $PWD:$PWD -w $PWD mcr.microsoft.com/powershell pwsh' \
+#     scripts/ci/test-install-ps1.sh
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+installer="$root/packaging/install.ps1"
+pwsh=${PWSH:-pwsh}
+work=$(mktemp -d)
+server_pid=""
+cleanup() {
+  [ -z "$server_pid" ] || kill "$server_pid" 2> /dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+tag=v9.9.9
+release="$work/release"
+mkdir -p "$release/src"
+printf '#!/bin/sh\necho "kaf 9.9.9 (windows-fake)"\n' > "$release/src/kaf.exe"
+chmod +x "$release/src/kaf.exe"
+python3 - "$release" "$tag" << 'EOF'
+import sys, zipfile
+release, tag = sys.argv[1:]
+with zipfile.ZipFile(f"{release}/kaf_{tag}_windows_amd64.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    info = zipfile.ZipInfo("kaf.exe")
+    info.external_attr = 0o755 << 16
+    z.writestr(info, open(f"{release}/src/kaf.exe", "rb").read())
+EOF
+rm -rf "$release/src"
+(cd "$release" && sha256sum -- * > SHA256SUMS)
+
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" > "$work/server.log" 2>&1 &
+server_pid=$!
+export KAF_BASE_URL="http://127.0.0.1:$port"
+for _ in $(seq 50); do curl -fsS "$KAF_BASE_URL/SHA256SUMS" > /dev/null 2>&1 && break; sleep 0.1; done
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# shellcheck disable=SC2086  # $pwsh may be a command with arguments
+run_ps() { $pwsh -NoProfile -NonInteractive -Command "\$PSStyle.OutputRendering = 'PlainText'; $1" 2>&1; }
+
+# 1. As a script file with parameters
+out=$(run_ps "& '$installer' -Version $tag -InstallDir '$work/a' 2>&1" ) || { echo "$out" | head -c 1500; fail "install with parameters failed"; }
+grep -q "signature: skipped" <<< "$out" || { echo "$out" | head -c 1500; fail "no signature status"; }
+[ -f "$work/a/kaf.exe" ] || fail "kaf.exe missing"
+echo "ok   -Version/-InstallDir"
+
+# 2. The documented one-liner forms: irm | iex (environment variables) and a script block with options
+out=$(KAF_VERSION=$tag KAF_INSTALL_DIR="$work/b" run_ps "Get-Content -Raw '$installer' | Invoke-Expression 2>&1") || { echo "$out" | head -c 1500; fail "iex form failed"; }
+[ -f "$work/b/kaf.exe" ] || fail "iex form: kaf.exe missing"
+out=$(run_ps "& ([scriptblock]::Create((Get-Content -Raw '$installer'))) -Version $tag -InstallDir '$work/c' 2>&1") || { echo "$out" | head -c 1500; fail "scriptblock form failed"; }
+[ -f "$work/c/kaf.exe" ] || fail "scriptblock form: kaf.exe missing"
+echo "ok   iex and script block forms"
+
+# 3. A tampered archive is rejected
+cp "$release/SHA256SUMS" "$work/SHA256SUMS.good"
+sed -i "s/^[0-9a-f]\{8\}/00000000/" "$release/SHA256SUMS"
+if out=$(run_ps "& '$installer' -Version $tag -InstallDir '$work/d' 2>&1"); then echo "$out" | head -c 1500; fail "bad checksum must fail"; fi
+grep -q "checksum mismatch" <<< "$out" || { echo "$out" | head -c 1500; fail "no checksum message"; }
+[ ! -e "$work/d/kaf.exe" ] || fail "installed despite a bad checksum"
+cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
+echo "ok   checksum mismatch aborts"
+
+# 4. -RequireSignature without cosign, -Desktop warning, bad tag
+if out=$(run_ps "& '$installer' -Version $tag -InstallDir '$work/e' -RequireSignature 2>&1"); then echo "$out" | head -c 1500; fail "-RequireSignature must fail without cosign"; fi
+out=$(run_ps "& '$installer' -Version $tag -InstallDir '$work/f' -Desktop 2>&1") || { echo "$out" | head -c 1500; fail "-Desktop must still install the CLI"; }
+grep -qi "not built for Windows" <<< "$out" || { echo "$out" | head -c 1500; fail "no desktop warning"; }
+if run_ps "& '$installer' -Version nightly -InstallDir '$work/g' 2>&1" > /dev/null; then fail "bad tag must fail"; fi
+echo "ok   -RequireSignature, -Desktop, bad tag"
+
+# 5. Uninstall
+run_ps "& '$installer' -Uninstall -InstallDir '$work/a' 2>&1" > /dev/null || fail "uninstall failed"
+[ ! -e "$work/a/kaf.exe" ] || fail "kaf.exe still there"
+echo "ok   -Uninstall"
+echo "install.ps1 checks passed"

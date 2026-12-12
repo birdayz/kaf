@@ -3,6 +3,7 @@ name = "kaf-k8s"
 description = "Kubernetes support for kaf: cluster discovery, secret references, RBAC checks and the port-forward dialer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

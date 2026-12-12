@@ -1,0 +1,28 @@
+# Homebrew cask for the tap birdayz/homebrew-tap (Casks/kaf-desktop.rb): the kaf desktop app.
+# Rendered by `cargo run -p xtask -- render` on every release; do not edit the rendered file.
+cask "kaf-desktop" do
+  version "@VERSION@"
+  sha256 "@SHA256_DESKTOP_DMG@"
+
+  url "https://github.com/birdayz/kaf/releases/download/@TAG@/kaf-desktop_@TAG@_darwin_universal.dmg"
+  name "Kaf"
+  desc "Explore Kafka topics, consumer groups and schemas"
+  homepage "https://github.com/birdayz/kaf"
+
+  depends_on macos: ">= :big_sur"
+
+  app "Kaf.app"
+
+  caveats <<~EOS
+    The app is not notarized yet. If macOS refuses to open it, run:
+      xattr -dr com.apple.quarantine /Applications/Kaf.app
+    The command line tool is a separate formula: brew install birdayz/tap/kaf
+  EOS
+
+  # ~/.kaf/config is shared with the command line tool and is left alone.
+  zap trash: [
+    "~/Library/Application Support/kaf",
+    "~/Library/Caches/kaf",
+    "~/Library/Saved Application State/io.github.birdayz.kaf.savedState",
+  ]
+end

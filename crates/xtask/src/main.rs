@@ -2,7 +2,8 @@
 //!
 //! - `assets`: man pages and shell completions from a built `kaf`.
 //! - `package`: the release archive of one platform.
-//! - `render`: SHA256SUMS and the Homebrew / AUR package files of a release.
+//! - `render`: SHA256SUMS and the Homebrew / AUR package files of a release
+//!   (CLI and, when built, the desktop app).
 //! - `changelog`: the CHANGELOG.md section of a version (GitHub release notes).
 
 mod archive;
@@ -19,7 +20,8 @@ usage: cargo run -p xtask -- <command>
 
   assets    --kaf PATH --out DIR
   package   --tag vX.Y.Z --target TRIPLE --bin PATH [--assets DIR] --out DIR
-  render    --tag vX.Y.Z --dist DIR --out DIR
+  render    --tag vX.Y.Z --dist DIR --out DIR [--repo DIR] [--placeholder]
+            (--placeholder: zero checksums for missing artifacts, to check the templates)
   changelog --version X.Y.Z [--file CHANGELOG.md]
 ";
 
@@ -55,11 +57,13 @@ fn main() -> anyhow::Result<()> {
             println!("{}", archive.display());
             Ok(())
         }
-        "render" => render::run(
-            &flags.str("tag")?,
-            &flags.path("dist")?,
-            &flags.path("out")?,
-        ),
+        "render" => render::run(&render::Options {
+            tag: flags.str("tag")?,
+            dist: flags.path("dist")?,
+            out: flags.path("out")?,
+            repo: flags.opt_path("repo").unwrap_or_else(|| PathBuf::from(".")),
+            placeholder: flags.opt("placeholder").is_some(),
+        }),
         "changelog" => {
             let file = flags
                 .opt_path("file")
@@ -103,6 +107,11 @@ impl Flags {
             let Some(name) = a.strip_prefix("--") else {
                 bail!("unexpected argument {a:?}\n\n{USAGE}");
             };
+            // Switches without a value.
+            if name == "placeholder" {
+                out.push((name.to_owned(), "true".to_owned()));
+                continue;
+            }
             let value = args
                 .next()
                 .with_context(|| format!("--{name} needs a value"))?;

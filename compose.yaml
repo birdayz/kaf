@@ -19,6 +19,13 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    # `docker compose up --wait` (CI, justfile) returns when the broker answers.
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+      start_period: 5s
 
   redpanda:
     image: redpandadata/redpanda:latest
@@ -31,6 +38,12 @@ services:
     ports:
       - "19092:19092"
       - "18081:18081"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true' && curl -fsS http://localhost:18081/subjects > /dev/null"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+      start_period: 5s
 
   # SASL_PLAINTEXT on localhost:9094 with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
   # PLAIN users come from the JAAS config; SCRAM credentials are created on the
