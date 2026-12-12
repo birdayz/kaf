@@ -3,6 +3,7 @@ name = "kaf-codec"
 description = "Schema Registry client and record codecs (Avro, Protobuf, JSON Schema, MessagePack) for kaf"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

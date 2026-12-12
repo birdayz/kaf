@@ -25,6 +25,8 @@ class Kaf < Formula
 
   def install
     bin.install "kaf"
+    # kubectl runs kubectl-kaf for `kubectl kaf ...`; kaf then shows "kubectl kaf" in its usage.
+    bin.install_symlink "kaf" => "kubectl-kaf"
     man1.install Dir["man/*.1"]
     bash_completion.install "completions/kaf.bash" => "kaf"
     zsh_completion.install "completions/_kaf"

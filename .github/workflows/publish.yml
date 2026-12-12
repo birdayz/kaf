@@ -1,15 +1,20 @@
-# Runs when a draft release is published: container image, Homebrew tap, AUR
-# and Krew. Everything is built from the release's own assets, so what users
-# install through any channel is the binary of the GitHub release.
+# Runs when a draft release is published: container image, Homebrew tap (formula and
+# desktop cask), AUR (kaf-bin, kaf-desktop-bin, kaf-git) and Krew. Everything is taken from
+# the release's own assets, so what users install through any channel is the binary of the
+# GitHub release (kaf-git builds from the tag's source).
 #
-# Secrets (repository settings): HOMEBREW_TAP_TOKEN (push access to
-# birdayz/homebrew-tap), AUR_SSH_PRIVATE_KEY (the AUR account that maintains
-# kaf-bin). The container image uses the workflow's GITHUB_TOKEN.
+# Secrets (repository settings): HOMEBREW_TAP_TOKEN (push access to birdayz/homebrew-tap),
+# AUR_SSH_PRIVATE_KEY (the AUR account that maintains the three packages). The container
+# image and its signature use the workflow's GITHUB_TOKEN and OIDC identity.
 name: Publish
 
 on:
   release:
     types: [published]
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -17,95 +22,148 @@ permissions:
 jobs:
   docker:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
+      packages: write # ghcr.io/birdayz/kaf
+      id-token: write # keyless signature of the image
+      attestations: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Binaries from the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name }}
+      - name: Binaries from the release (the same files as the archives)
         run: |
-          tag="${{ github.event.release.tag_name }}"
-          gh release download "$tag" --pattern 'kaf_*_linux_*.tar.gz' --dir /tmp/rel
+          gh release download "$TAG" --pattern 'kaf_*_linux_*.tar.gz' --dir /tmp/rel
           for arch in amd64 arm64; do
             mkdir -p "dist/linux_$arch"
-            tar -xzf "/tmp/rel/kaf_${tag}_linux_$arch.tar.gz" -C "dist/linux_$arch" kaf
+            tar -xzf "/tmp/rel/kaf_${TAG}_linux_$arch.tar.gz" -C "dist/linux_$arch" kaf
           done
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/birdayz/kaf
           tags: |
             type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }}
             type=semver,pattern={{major}},value=${{ github.event.release.tag_name }}
-      - uses: docker/build-push-action@v6
+      - id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: prebuilt
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: mode=max
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - name: Sign the image (keyless)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/birdayz/kaf@$DIGEST"
 
   homebrew:
     if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Formula from the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" --pattern kaf.rb
-      - uses: actions/checkout@v4
+      - name: Formula and cask from the release
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'kaf.rb' --pattern 'kaf-desktop.rb' --dir rendered
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: birdayz/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
-      - name: Commit the formula
+          persist-credentials: true # the next step pushes with it
+      - name: Commit the formula (and the cask, when the release has the desktop app)
         run: |
-          mkdir -p tap/Formula
-          cp kaf.rb tap/Formula/kaf.rb
+          mkdir -p tap/Formula tap/Casks
+          cp rendered/kaf.rb tap/Formula/kaf.rb
+          if [ -f rendered/kaf-desktop.rb ]; then cp rendered/kaf-desktop.rb tap/Casks/kaf-desktop.rb; fi
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/kaf.rb
-          git commit -m "kaf ${{ github.event.release.tag_name }}" || { echo "formula unchanged"; exit 0; }
+          git add Formula Casks
+          git commit -m "kaf $TAG" || { echo "nothing changed"; exit 0; }
           git push
 
+  # One job per AUR package. The deploy action runs `makepkg --printsrcinfo`, so .SRCINFO is
+  # generated from the PKGBUILD that is pushed; the step before shows it in the log.
   aur:
     if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [kaf-bin, kaf-desktop-bin, kaf-git]
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+      PACKAGE: ${{ matrix.package }}
     steps:
-      - name: PKGBUILD from the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" --pattern PKGBUILD
-      - uses: KSXGitHub/github-actions-deploy-aur@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          pkgname: kaf-bin
-          pkgbuild: ./PKGBUILD
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name }}
+      - name: The PKGBUILD of the package
+        id: pkg
+        run: |
+          mkdir -p "aur/$PACKAGE"
+          if [ "$PACKAGE" = kaf-git ]; then
+            cp packaging/aur/kaf-git/PKGBUILD "aur/$PACKAGE/PKGBUILD"
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$PACKAGE.PKGBUILD" --output "aur/$PACKAGE/PKGBUILD"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::this release has no $PACKAGE (no desktop app in $TAG)"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Show the .SRCINFO that will be pushed
+        if: steps.pkg.outputs.present == 'true'
+        run: |
+          docker run --rm -i archlinux:base-devel bash -c \
+            'useradd -m b && cd /home/b && cat > PKGBUILD && chown b PKGBUILD && su b -c "makepkg --printsrcinfo"' \
+            < "aur/$PACKAGE/PKGBUILD"
+      - uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
+        if: steps.pkg.outputs.present == 'true'
+        with:
+          pkgname: ${{ matrix.package }}
+          pkgbuild: aur/${{ matrix.package }}/PKGBUILD
           commit_username: birdayz
           commit_email: birdayz@users.noreply.github.com
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_message: kaf ${{ github.event.release.tag_name }}
           updpkgsums: false
-          test: true
+          test: false
 
   krew:
     if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name }}
       # Fills packaging/krew/kaf.yaml with the tag, URLs and checksums of the
       # release archives and opens a pull request against krew-index.
-      - uses: rajatjindal/krew-release-bot@v0.0.47
+      - uses: rajatjindal/krew-release-bot@3d9faef30a82761d610544f62afddca00993eef9 # v0.0.47
         with:
           krew_template_file: packaging/krew/kaf.yaml

@@ -3,6 +3,7 @@ name = "kaf-doctor"
 description = "Step-by-step connectivity diagnosis for Kafka clusters (kaf doctor)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

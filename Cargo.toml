@@ -45,7 +45,7 @@ x509-parser = "0.18"
 bytes = "1"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 memchr = "2"
 memmap2 = "0.9"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }

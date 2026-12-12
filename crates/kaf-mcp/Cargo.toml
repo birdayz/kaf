@@ -3,6 +3,7 @@ name = "kaf-mcp"
 description = "kaf's MCP server (RFC 0004), linked into `kaf mcp`"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

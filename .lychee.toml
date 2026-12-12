@@ -1,0 +1,20 @@
+# Link checker config (lychee): README, changelog and docs.
+# ci.yml checks files and anchors offline on every PR; audit.yml also checks external links weekly.
+accept = ["200..=299", "403", "429"]
+max_retries = 3
+retry_wait_time = 5
+timeout = 30
+max_concurrency = 8
+exclude_path = ["docs/gui-spikes", "target", "vendor"]
+exclude = [
+  # Placeholders and examples, not real addresses.
+  '^https?://localhost',
+  '^https?://127\.0\.0\.1',
+  '^https?://example\.com',
+  '^https://psrc-',
+  '^https://github\.com/birdayz/kaf/releases/',
+  # Pages that exist only after the first release or when the repository is public.
+  '^https://github\.com/birdayz/kaf/actions/workflows/',
+  '^https://github\.com/birdayz/homebrew-tap',
+  '^https://ghcr\.io/',
+]

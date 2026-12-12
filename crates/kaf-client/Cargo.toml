@@ -3,6 +3,7 @@ name = "kaf-client"
 description = "kaf's facade over the Kafka client engine (krafka). No krafka types leave this crate."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

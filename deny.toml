@@ -1,0 +1,56 @@
+# cargo-deny: licenses, advisories, bans (duplicates) and sources.
+# CI: .github/workflows/ci.yml (job "deny"); locally: `cargo deny check`.
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# What ships: the targets of docs/releasing.md. Platform-specific dependencies
+# of other targets are not checked.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Permissive licenses only; kaf itself is Apache-2.0. Add a license here only
+# after checking that it is compatible with shipping a single static binary.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # CA bundle data (webpki-roots).
+    "CDLA-Permissive-2.0",
+    # File-level copyleft: fine for unmodified dependencies linked into the binary
+    # (we ship their source unchanged through crates.io); a vendored+modified MPL
+    # crate would have to publish its changes.
+    "MPL-2.0",
+]
+
+[bans]
+# Duplicate versions are a binary-size and compile-time cost, not an error;
+# they are listed in the CI log so they get looked at.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

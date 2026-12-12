@@ -3,6 +3,7 @@ name = "kaf-cache"
 description = "kaf's disk-backed record cache: mmap'd append-only segments with sparse indexes (RFC 0010)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
