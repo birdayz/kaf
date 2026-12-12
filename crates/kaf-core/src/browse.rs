@@ -102,12 +102,12 @@ impl RecordBuffer {
 
     /// Current position of the record with sequence number `seq`.
     pub fn index_of(&self, seq: u64) -> Option<usize> {
-        // Arrival order keeps sequence numbers ascending; timestamp order may
-        // not, so search linearly from the end (recent records are likeliest).
+        // Arrival order keeps sequence numbers ascending but not contiguous
+        // (timestamp-order drops can remove middle ones): binary search.
+        // Timestamp order may not be sorted by seq, so search linearly from
+        // the end (recent records are likeliest).
         if self.order == RecordOrder::Arrival {
-            let first = self.items.front()?.0;
-            let i = usize::try_from(seq.checked_sub(first)?).ok()?;
-            return (self.items.get(i)?.0 == seq).then_some(i);
+            return self.items.binary_search_by_key(&seq, |(s, _)| *s).ok();
         }
         self.items.iter().rposition(|(s, _)| *s == seq)
     }
@@ -351,6 +351,21 @@ mod tests {
         assert_eq!(b.index_of(seq1), None, "dropped records are gone");
         let seq4 = b.seq(2).unwrap();
         assert_eq!(b.index_of(seq4), Some(2));
+    }
+
+    #[test]
+    fn index_of_survives_gaps_left_by_timestamp_order_drops() {
+        let mut b = RecordBuffer::new(3, RecordOrder::Timestamp);
+        b.extend([rec(0, 0, 50), rec(0, 1, 10), rec(0, 2, 60), rec(0, 3, 70)]);
+        // The second arrival had the lowest timestamp and was dropped.
+        b.set_order(RecordOrder::Arrival);
+        let seqs: Vec<u64> = (0..b.len()).map(|i| b.seq(i).unwrap()).collect();
+        let first = seqs[0];
+        assert_eq!(seqs, [first, first + 2, first + 3]);
+        for (i, s) in seqs.iter().enumerate() {
+            assert_eq!(b.index_of(*s), Some(i));
+        }
+        assert_eq!(b.index_of(first + 1), None);
     }
 
     #[test]

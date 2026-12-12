@@ -203,7 +203,7 @@ pub(crate) fn spawn_messages(
             Ok(mut stream) => {
                 let ct = ct.clone();
                 let tx = ev_tx.clone();
-                Some(tokio::spawn(async move {
+                Some(AbortOnDrop(tokio::spawn(async move {
                     let _keep_alive = live_client;
                     let mut writer = LiveWriter::new(ct, starts);
                     while let Ok(Some(batch)) = stream.next_batch_with_epochs().await {
@@ -218,14 +218,14 @@ pub(crate) fn spawn_messages(
                             break;
                         }
                     }
-                }))
+                })))
             }
             Err(e) => {
                 send(fail(&e));
                 None
             }
         };
-        let mut find_task: Option<JoinHandle<()>> = None;
+        let mut find_task: Option<AbortOnDrop> = None;
 
         loop {
             tokio::select! {
@@ -234,15 +234,13 @@ pub(crate) fn spawn_messages(
                     match cmd {
                         WindowCmd::CancelFind => {
                             if let Some(t) = find_task.take() {
-                                t.abort();
+                                drop(t);
                                 send(Update::Find(topic.clone(), FindUpdate::Cancelled));
                             }
                         }
                         WindowCmd::Find(f) => {
-                            if let Some(t) = find_task.take() {
-                                t.abort();
-                            }
-                            find_task = Some(spawn_find(
+                            drop(find_task.take());
+                            find_task = Some(AbortOnDrop(spawn_find(
                                 ct.clone(),
                                 vw.bounds().to_vec(),
                                 f,
@@ -250,7 +248,7 @@ pub(crate) fn spawn_messages(
                                 epoch,
                                 out.clone(),
                                 ev_tx.clone(),
-                            ));
+                            )));
                         }
                         other => {
                             let t0 = std::time::Instant::now();
@@ -310,13 +308,20 @@ pub(crate) fn spawn_messages(
                 },
             }
         }
-        if let Some(t) = live_task {
-            t.abort();
-        }
-        if let Some(t) = find_task {
-            t.abort();
-        }
+        // live_task and find_task are AbortOnDrop guards: they also die when
+        // this session itself is aborted (review F33).
+        drop((live_task, find_task));
     })
+}
+
+/// Aborts its task when dropped. A dropped `JoinHandle` only detaches, and
+/// an aborted session never reaches the cleanup after its loop (review F33).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Runs a navigation command; returns the load and the row to select.
@@ -520,7 +525,8 @@ fn spawn_find(
                     partitions: bounds.iter().map(|b| b.partition).collect(),
                     from: pos.clone(),
                     until: until.clone(),
-                    limit: bounds.len().max(1) * 4,
+                    limit: 4,
+                    per_partition: true,
                 };
                 let mut rx = ct.search(spec);
                 let mut hits = Vec::new();
@@ -583,4 +589,32 @@ fn spawn_find(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_guard_aborts_the_task() {
+        // review F33: children die with a session that is aborted.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let marker = Arc::new(());
+            let held = marker.clone();
+            let guard = AbortOnDrop(tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            }));
+            tokio::task::yield_now().await;
+            assert_eq!(Arc::strong_count(&marker), 2);
+            drop(guard);
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(Arc::strong_count(&marker), 1);
+        });
+    }
 }

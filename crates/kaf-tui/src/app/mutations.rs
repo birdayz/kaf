@@ -1,6 +1,8 @@
 //! Mutations: opening forms, confirming, and applying the cluster's answer.
 //! Every mutation honors `read-only` clusters (RFC 0003 "Mutations").
 
+use std::collections::HashMap;
+
 use crossterm::event::KeyEvent;
 
 use super::{Action, App, Effect, ListId, Overlay, Page, PlanState, Tab, ToastKind};
@@ -8,6 +10,34 @@ use crate::form::{Form, FormEvent, Submit};
 use crate::model::Failure;
 use crate::mutate::{Mutation, PlanView};
 use crate::source::Request;
+
+/// Requests sent to the session and not answered yet. Each gets an id that
+/// comes back with its answer, so an answer is applied only to the form or
+/// preview that sent it: Esc on a busy form stops waiting but the request
+/// keeps running, and its late answer must not touch the next form (F5, F32).
+#[derive(Debug, Default)]
+pub(super) struct Requests {
+    last: u64,
+    mutations: HashMap<u64, Mutation>,
+}
+
+impl Requests {
+    fn next_id(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn track(&mut self, m: &Mutation) -> u64 {
+        let id = self.next_id();
+        self.mutations.insert(id, m.clone());
+        id
+    }
+
+    /// Forgets what is in flight (the cluster changed). Ids keep counting.
+    pub(super) fn clear(&mut self) {
+        self.mutations.clear();
+    }
+}
 
 impl App {
     /// Whether the current cluster refuses changes (`read-only: true`).
@@ -62,6 +92,19 @@ impl App {
         }
         let topic = topic.or_else(|| self.context_topic()).unwrap_or_default();
         let form = match copy {
+            Some(r) if !r.binary.is_empty() => {
+                // The row only has a hex preview of these bytes: producing it
+                // would write different data (F34).
+                self.toast(
+                    ToastKind::Error,
+                    format!(
+                        "Can't produce a copy: the {} {} binary and can't be edited as text",
+                        r.binary.join(", "),
+                        if r.binary.len() == 1 { "is" } else { "are" }
+                    ),
+                );
+                return Vec::new();
+            }
             Some(r) => {
                 let note = r.value_schema.as_ref().map(|s| {
                     format!(
@@ -210,13 +253,16 @@ impl App {
             Ok(Submit::Mutate(m)) => {
                 f.busy = true;
                 f.error = None;
-                self.pending = Some(m.clone());
-                vec![Effect::Request(Request::Mutate(m))]
+                let id = self.pending.track(&m);
+                f.req = Some(id);
+                vec![Effect::Request(Request::Mutate(id, m))]
             }
             Ok(Submit::Plan(spec)) => {
                 f.busy = true;
                 f.error = None;
-                vec![Effect::Request(Request::PlanReset(spec))]
+                let id = self.pending.next_id();
+                f.req = Some(id);
+                vec![Effect::Request(Request::PlanReset(id, spec))]
             }
         };
         self.overlay = Some(Overlay::Form(f));
@@ -237,9 +283,11 @@ impl App {
             KeyCode::Enter | KeyCode::Char('y') => {
                 p.busy = true;
                 p.error = None;
-                self.pending = Some(Mutation::ApplyReset);
+                let m = Mutation::ApplyReset { plan: p.plan_id };
+                let id = self.pending.track(&m);
+                p.req = Some(id);
                 self.overlay = Some(Overlay::Plan(p));
-                return vec![Effect::Request(Request::Mutate(Mutation::ApplyReset))];
+                return vec![Effect::Request(Request::Mutate(id, m))];
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 p.scroll = (p.scroll + 1).min(p.plan.rows.len().saturating_sub(1))
@@ -266,14 +314,22 @@ impl App {
 
     pub(super) fn on_mutated(
         &mut self,
+        id: u64,
         verb: &str,
         result: Result<String, Failure>,
     ) -> Vec<Effect> {
-        let pending = self.pending.take();
+        let pending = self.pending.mutations.remove(&id);
+        // Only the form or preview that sent this request is waiting for it.
+        // The answer to an abandoned one (Esc) is just a toast (F32).
+        let current = match &self.overlay {
+            Some(Overlay::Form(f)) => f.busy && f.req == Some(id),
+            Some(Overlay::Plan(p)) => p.busy && p.req == Some(id),
+            _ => false,
+        };
         let mut effects = Vec::new();
         match result {
             Ok(msg) => {
-                if matches!(self.overlay, Some(Overlay::Form(_) | Overlay::Plan(_))) {
+                if current {
                     self.overlay = None;
                 }
                 self.toast(ToastKind::Success, msg);
@@ -284,11 +340,11 @@ impl App {
                 }
             }
             Err(f) => match &mut self.overlay {
-                Some(Overlay::Form(form)) if form.busy => {
+                Some(Overlay::Form(form)) if current => {
                     form.busy = false;
                     form.error = Some((f.message, f.hints));
                 }
-                Some(Overlay::Plan(p)) if p.busy => {
+                Some(Overlay::Plan(p)) if current => {
                     p.busy = false;
                     p.error = Some((f.message, f.hints));
                 }
@@ -298,12 +354,15 @@ impl App {
         effects
     }
 
-    pub(super) fn on_reset_plan(&mut self, r: Result<PlanView, Failure>) {
+    pub(super) fn on_reset_plan(&mut self, id: u64, r: Result<PlanView, Failure>) {
+        // Only the form that asked for this preview takes it. A preview the
+        // user abandoned (Esc) must not show up in a later form, and the plan
+        // that is applied is the one with the id shown (F5).
+        if !matches!(&self.overlay, Some(Overlay::Form(f)) if f.busy && f.req == Some(id)) {
+            return;
+        }
         match r {
             Ok(plan) => {
-                if !matches!(&self.overlay, Some(Overlay::Form(f)) if f.busy) {
-                    return; // the user cancelled while it was computing
-                }
                 if plan.changes() == 0 {
                     self.overlay = None;
                     self.toast(
@@ -317,14 +376,17 @@ impl App {
                 }
                 self.overlay = Some(Overlay::Plan(PlanState {
                     plan,
+                    plan_id: id,
                     scroll: 0,
                     busy: false,
+                    req: None,
                     error: None,
                 }));
             }
             Err(f) => {
                 if let Some(Overlay::Form(form)) = &mut self.overlay {
                     form.busy = false;
+                    form.req = None;
                     form.error = Some((f.message, f.hints));
                 }
             }

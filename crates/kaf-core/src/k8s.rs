@@ -94,11 +94,18 @@ pub fn cluster_entry(
         }
     }
 
+    // Credentials given for a listener of unknown authentication make it a
+    // SASL listener; the protocol must say so or the entry is rejected.
+    let security_protocol = match (&sasl, listener.tls) {
+        (Some(_), true) => "SASL_SSL",
+        (Some(_), false) => "SASL_PLAINTEXT",
+        (None, _) => listener.security_protocol(),
+    };
     let mut cluster = Cluster {
         name: name.map_or_else(|| d.config_name(), str::to_string),
         brokers: vec![listener.bootstrap.clone()],
         via: Some(format!("k8s://{kube_context}/{}", d.namespace)),
-        security_protocol: listener.security_protocol().to_string(),
+        security_protocol: security_protocol.to_string(),
         sasl,
         tls,
         ..Default::default()
@@ -438,7 +445,35 @@ mod tests {
             password: "env:PW".into(),
         };
         let e = cluster_entry(&d, l, "c", None, &creds).unwrap();
+        assert_eq!(e.cluster.security_protocol, "SASL_PLAINTEXT");
         assert_eq!(e.cluster.sasl.unwrap().mechanism, "PLAIN");
+    }
+
+    #[test]
+    fn credentials_on_unknown_auth_tls_listener_make_sasl_ssl_entries_the_profile_accepts() {
+        use crate::config::Config;
+        use crate::profile::{Overrides, Profile};
+        for (tls, protocol) in [(true, "SASL_SSL"), (false, "SASL_PLAINTEXT")] {
+            let d = cluster(vec![listener("l", tls, Auth::Unknown)], vec![]);
+            let creds = Credentials::Password {
+                username: "u".into(),
+                password: "p".into(),
+            };
+            let c = cluster_entry(&d, &d.listeners[0], "c", None, &creds)
+                .unwrap()
+                .cluster;
+            assert_eq!(c.security_protocol, protocol);
+            // The entry is valid: SASL and the protocol agree.
+            let config = Config {
+                current_cluster: c.name.clone(),
+                clusters: vec![c],
+                ..Default::default()
+            };
+            Profile::select(&config, &Overrides::default())
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
     }
 
     #[test]

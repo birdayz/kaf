@@ -320,7 +320,10 @@ impl<'a> RecordWriter<'a> {
         writeln!(
             w,
             "  {} {value}",
-            self.paint(&format!("{}:", h.key), Style::Muted)
+            self.paint(
+                &format!("{}:", inline(h.key.as_bytes(), None)),
+                Style::Muted
+            )
         )
     }
 
@@ -470,6 +473,17 @@ mod tests {
         assert!(parse_template("%x").is_err());
         assert_eq!(parse_delimiter("\\0"), vec![0]);
         assert_eq!(parse_delimiter("--"), b"--".to_vec());
+    }
+
+    #[test]
+    fn pretty_escapes_header_keys() {
+        let mut d = rec(Some(b"v"));
+        d.record.headers = vec![Header::new(
+            "\x1b]52;c;AAAA\x07",
+            Some(Bytes::from_static(b"v")),
+        )];
+        let s = render(RecordFormat::Pretty, &d);
+        assert!(!s.contains('\x1b') && !s.contains('\x07'), "{s:?}");
     }
 
     #[test]

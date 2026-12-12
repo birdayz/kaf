@@ -18,7 +18,7 @@ expression: snap
 │   inven│ ctrl-d ctrl-u  half page down / up                         │      ┃ │
 │   ledge│        enter  open                                         │      ┃ │
 │   metri│          esc  back, or clear the filter                    │      ┃ │
-│   notif│      1 2 3 4  topics, groups, nodes, clusters              │      │ │
+│   notif│          1-5  topics, groups, schemas, nodes, clusters     │      │ │
 │   order│     : ctrl-k  command palette                              │      │ │
 │   order│            /  filter (fuzzy)                               │      │ │
 │   payme│            r  refresh now                                  │      │ │

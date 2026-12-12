@@ -27,6 +27,8 @@ pub const TEST_PREFIXES: &[&str] = &[
     "tui-sr-",
     "review-",
     "gpui-it-",
+    // scripts/check-readme.py: docs-readme-<nanos>-<name>
+    "docs-readme-",
 ];
 
 #[derive(Clone, Debug)]
@@ -100,6 +102,13 @@ fn dead_pid(name: &str) -> bool {
         && std::path::Path::new("/proc/self").exists()
 }
 
+/// A name that matches the prefixes but whose age cannot be told: no timestamp and no dead PID.
+fn unknown_age(name: &str, opts: &SweepOptions) -> bool {
+    let matches = opts.prefixes.iter().any(|p| name.starts_with(p.as_str()))
+        && !opts.exclude.iter().any(|p| name.starts_with(p.as_str()));
+    matches && created_at(name).is_none() && !dead_pid(name)
+}
+
 fn is_stale(name: &str, opts: &SweepOptions, now_nanos: u128) -> Option<bool> {
     if !opts.prefixes.iter().any(|p| name.starts_with(p.as_str()))
         || opts.exclude.iter().any(|p| name.starts_with(p.as_str()))
@@ -128,12 +137,11 @@ pub async fn sweep(brokers: &str, opts: &SweepOptions) -> Result<Report, String>
         .map_err(|e| format!("cannot list topics: {e}"))?;
     let mut stale_topics = Vec::new();
     for t in topics {
-        let matches = opts.prefixes.iter().any(|p| t.starts_with(p.as_str()))
-            && !opts.exclude.iter().any(|p| t.starts_with(p.as_str()));
-        match is_stale(&t, opts, now) {
-            Some(true) => stale_topics.push(t),
-            _ if matches => report.unknown_age += 1,
-            _ => {}
+        if is_stale(&t, opts, now) == Some(true) {
+            stale_topics.push(t);
+        } else if unknown_age(&t, opts) {
+            // Not young names (audit F69): those have a known age.
+            report.unknown_age += 1;
         }
     }
     let groups = admin
@@ -253,6 +261,30 @@ mod tests {
             None,
             "exclude wins"
         );
+    }
+
+    #[test]
+    fn young_topics_are_not_of_unknown_age() {
+        let now = 1_796_767_775_831_622_146 + 2 * HOUR;
+        let o = opts();
+        let young = format!("records-cli-x-{}", now - HOUR / 2);
+        assert!(!unknown_age(&young, &o), "age is known, just below min_age");
+        assert!(unknown_age("records-cli-orders", &o));
+        assert!(!unknown_age("orders", &o), "other prefixes are not counted");
+        assert!(!unknown_age("scale-t", &o), "excluded");
+        assert!(
+            !unknown_age("mcp-it-99999999", &o) || !std::path::Path::new("/proc/self").exists()
+        );
+    }
+
+    #[test]
+    fn readme_check_names_are_sweepable() {
+        let now = 1_796_767_775_831_622_146 + 2 * HOUR;
+        let o = opts();
+        let old = "docs-readme-1796767775831622146-orders";
+        assert_eq!(is_stale(old, &o, now), Some(true));
+        let young = format!("docs-readme-{}-payments-value", now - HOUR / 2);
+        assert_eq!(is_stale(&young, &o, now), Some(false));
     }
 
     #[test]

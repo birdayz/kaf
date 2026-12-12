@@ -37,7 +37,7 @@ Dropped without a replacement: sarama logging (`-v` is now kaf's own debug log),
 | `config select-cluster` | alias `ls` | = |  | help, `config_lifecycle` |
 | `config get-clusters` | `get-clusters [--no-headers]` | = | Adds AUTH and PROVIDER columns. | help, `config_lifecycle` |
 | `config current-context` | `current-context` | = |  | help, `config_lifecycle` |
-| `config remove-cluster` | `remove-cluster NAME` | = | Also removes the keychain secrets kaf stored. | help, `config_lifecycle` |
+| `config remove-cluster` | `remove-cluster NAME` | Δ | Confirms on a terminal (`-y`/`--noconfirm` skips; refuses without a terminal unless `-y`); also removes the keychain secrets kaf stored. | help, `config_lifecycle` |
 | `config import` | `import ccloud` | Δ | Idempotent upsert of cluster `ccloud` (audit S7); 0.2 appended a duplicate on every run. Without an argument kaf 2 lists `ccloud\|rpk\|properties`. | help, `config_import_ccloud` |
 
 ## Topics

@@ -28,7 +28,7 @@ expression: snap
 │   search.index                12     3     168M│ ctrl-d ctrl-u  half page down / up                         │                                                │
 │   sessions                    24     3     649M│        enter  open                                         │                                                │
 │   shipments                    6     3     8.7M│          esc  back, or clear the filter                    │                                                │
-│   _schemas                     1     3     1.8k│      1 2 3 4  topics, groups, nodes, clusters              │                                                │
+│   _schemas                     1     3     1.8k│          1-5  topics, groups, schemas, nodes, clusters     │                                                │
 │                                                │     : ctrl-k  command palette                              │                                                │
 │                                                │            /  filter (fuzzy)                               │                                                │
 │                                                │            r  refresh now                                  │                                                │

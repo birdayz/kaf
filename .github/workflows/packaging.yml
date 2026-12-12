@@ -227,6 +227,10 @@ jobs:
 
   install-windows:
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -235,7 +239,7 @@ jobs:
       - name: install.ps1 on Windows
         shell: bash
         env:
-          PWSH: pwsh
+          PWSH: ${{ matrix.shell }}
         run: scripts/ci/test-install-ps1.sh
 
   docker:

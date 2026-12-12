@@ -286,12 +286,33 @@ fn normalize_column(name: &str) -> String {
         .collect()
 }
 
-/// Numbers compare numerically, everything else as text.
+/// A total order: numbers (numerically) before text (lexicographically), so a
+/// column that mixes both still sorts consistently.
 fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
     match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.total_cmp(&y),
+        (Ok(x), Ok(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
         _ => a.cmp(b),
     }
+}
+
+/// Control characters of broker-controlled text shown as escapes, so they
+/// cannot drive the terminal.
+fn strip_controls(s: String) -> String {
+    if !s.chars().any(char::is_control) {
+        return s;
+    }
+    s.chars()
+        .flat_map(|c| {
+            let v: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            v
+        })
+        .collect()
 }
 
 /// Output settings for one invocation.
@@ -452,7 +473,8 @@ impl Out {
         let text = |row: &[Cell], i: usize| -> String {
             let c = &row[i];
             match &c.human {
-                Some(h) if human => h.clone(),
+                Some(h) if human => strip_controls(h.clone()),
+                _ if rich => strip_controls(c.exact.clone()),
                 _ => c.exact.clone(),
             }
         };
@@ -689,6 +711,33 @@ mod tests {
             "low-priority column dropped: {narrow}"
         );
         assert!(narrow.lines().all(|l| l.width() <= 20), "{narrow}");
+    }
+
+    #[test]
+    fn terminal_tables_escape_control_characters_pipes_stay_exact() {
+        let mut t = Table::new(vec![Column::left("GROUP")]);
+        t.row(vec![Cell::text("x\x1b]0;pwned\x07")]);
+        let tty = render(&out(true, None, None), &t, false);
+        assert!(!tty.contains('\x1b') && !tty.contains('\x07'), "{tty:?}");
+        assert!(tty.contains("\\u{1b}"), "{tty:?}");
+        let piped = render(&out(false, None, None), &t, false);
+        assert!(piped.contains('\x1b'));
+    }
+
+    #[test]
+    fn mixed_columns_sort_totally() {
+        use std::cmp::Ordering::*;
+        // Numbers before text; no cycle among 9, 10, 5x.
+        assert_eq!(compare_cells("9", "10"), Less);
+        assert_eq!(compare_cells("10", "5x"), Less);
+        assert_eq!(compare_cells("9", "5x"), Less);
+        assert_eq!(compare_cells("5x", "9"), Greater);
+        let mut v = vec!["5x", "10", "nan", "9", "a", "1e3"];
+        v.sort_by(|a, b| compare_cells(a, b));
+        let mut w = v.clone();
+        w.reverse();
+        w.sort_by(|a, b| compare_cells(a, b));
+        assert_eq!(v, w);
     }
 
     #[test]

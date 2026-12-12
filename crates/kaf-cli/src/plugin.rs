@@ -39,10 +39,22 @@ fn is_plugin_name(argv0: &OsStr) -> bool {
 /// kubectl users expect its own spelling of the kube flags: `--context X` and
 /// `--namespace X` (also `=` forms) become kaf's global `--kube-context` and
 /// `--kube-namespace`. (`-n` already means other things in kaf, e.g. `--tail`.)
+///
+/// Arguments after `--` or after a `schema`/`schemas` word are left alone:
+/// those commands have their own `--context` (Schema Registry context). Use
+/// `--kube-context` there.
 pub fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut verbatim = false;
     args.into_iter()
         .map(|a| {
             let Some(s) = a.to_str() else { return a };
+            if verbatim {
+                return a;
+            }
+            if matches!(s, "--" | "schema" | "schemas") {
+                verbatim = true;
+                return a;
+            }
             for (from, to) in [
                 ("--context", "--kube-context"),
                 ("--namespace", "--kube-namespace"),
@@ -174,6 +186,45 @@ pub async fn use_discovered(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn schema_context_is_not_a_kube_context() {
+        let args = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
+        assert_eq!(
+            rewrite_args(args(&[
+                "kaf",
+                "--context",
+                "k",
+                "schema",
+                "ls",
+                "--context",
+                ".billing"
+            ])),
+            args(&[
+                "kaf",
+                "--kube-context",
+                "k",
+                "schema",
+                "ls",
+                "--context",
+                ".billing"
+            ])
+        );
+        assert_eq!(
+            rewrite_args(args(&[
+                "kaf",
+                "schemas",
+                "--context=.x",
+                "--kube-context",
+                "k"
+            ])),
+            args(&["kaf", "schemas", "--context=.x", "--kube-context", "k"])
+        );
+        assert_eq!(
+            rewrite_args(args(&["kaf", "consume", "t", "--", "--context"])),
+            args(&["kaf", "consume", "t", "--", "--context"])
+        );
+    }
+
     use super::*;
 
     #[test]

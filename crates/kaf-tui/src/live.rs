@@ -1,6 +1,6 @@
 //! Live data: kaf-client results mapped to view models.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use kaf_core::client::{self, Client, LagBasis};
 
@@ -366,11 +366,15 @@ fn bytes(s: &str) -> Bytes {
     Bytes::copy_from_slice(s.as_bytes())
 }
 
-pub async fn mutate(
-    c: &Client,
-    plan: &Mutex<Option<client::OffsetPlan>>,
-    m: Mutation,
-) -> Result<String, Failure> {
+/// Offset plans awaiting confirmation, by the id of the preview request that
+/// computed them (review F5). Previews run concurrently and may finish in any
+/// order, so a plan is applied only by the id the user confirmed.
+pub type Plans = Mutex<BTreeMap<u64, client::OffsetPlan>>;
+
+/// Plans kept at once: previews the user abandoned are evicted, oldest first.
+const MAX_PLANS: usize = 8;
+
+pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Failure> {
     let bootstrap = c.spec().bootstrap.join(",");
     let err = |e: client::Error| failure(&e, &bootstrap);
     match m {
@@ -445,11 +449,11 @@ pub async fn mutate(
                 format!("{msg} (accepted; not visible yet)")
             })
         }
-        Mutation::ApplyReset => {
+        Mutation::ApplyReset { plan: id } => {
             let p = plan
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
+                .remove(&id)
                 .ok_or_else(|| {
                     Failure::error(
                         "There is no offset plan to apply.",
@@ -496,13 +500,14 @@ pub fn describe_demo(m: &Mutation) -> String {
         Mutation::AlterConfig { topic, edit } => {
             format!("Changed {} on {topic} (demo)", edit.name())
         }
-        Mutation::ApplyReset => "Offsets reset (demo)".into(),
+        Mutation::ApplyReset { .. } => "Offsets reset (demo)".into(),
     }
 }
 
 pub async fn plan_reset(
     c: &Client,
-    pending: &Mutex<Option<client::OffsetPlan>>,
+    plans: &Plans,
+    id: u64,
     spec: ResetSpec,
 ) -> Result<PlanView, Failure> {
     let bootstrap = c.spec().bootstrap.join(",");
@@ -539,10 +544,18 @@ pub async fn plan_reset(
             })
             .collect(),
     };
-    *pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
+    store_plan(plans, id, plan);
     Ok(view)
+}
+
+fn store_plan(plans: &Plans, id: u64, plan: client::OffsetPlan) {
+    let mut plans = plans
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    plans.insert(id, plan);
+    while plans.len() > MAX_PLANS {
+        plans.pop_first();
+    }
 }
 
 #[cfg(test)]

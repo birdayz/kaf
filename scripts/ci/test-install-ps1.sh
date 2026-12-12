@@ -2,7 +2,7 @@
 # Runs packaging/install.ps1 with PowerShell (pwsh, also on Linux) against a fake
 # release served on localhost. Needs python3 and pwsh (preinstalled on GitHub's
 # runners). Locally without pwsh:
-#   PWSH="docker run --rm -i --user $(id -u) --network host -e KAF_BASE_URL -e KAF_VERSION -e KAF_INSTALL_DIR -v /tmp:/tmp -v $PWD:$PWD -w $PWD mcr.microsoft.com/powershell pwsh" \
+#   PWSH="docker run --rm -i --user $(id -u) --network host -e KAF_BASE_URL -e KAF_LATEST_URL -e KAF_VERSION -e KAF_INSTALL_DIR -v /tmp:/tmp -v $PWD:$PWD -w $PWD mcr.microsoft.com/powershell pwsh" \
 #     scripts/ci/test-install-ps1.sh
 set -euo pipefail
 
@@ -15,7 +15,9 @@ ps_installer=$(ps_path "$installer")
 pwsh=${PWSH:-pwsh}
 work=$(mktemp -d)
 server_pid=""
+latest_pid=""
 cleanup() {
+  [ -z "$latest_pid" ] || kill "$latest_pid" 2> /dev/null || true
   [ -z "$server_pid" ] || kill "$server_pid" 2> /dev/null || true
   rm -rf "$work"
 }
@@ -59,7 +61,7 @@ for _ in $(seq 50); do curl -fsS "$KAF_BASE_URL/SHA256SUMS" > /dev/null 2>&1 && 
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # shellcheck disable=SC2086  # $pwsh may be a command with arguments
-run_ps() { $pwsh -NoProfile -NonInteractive -Command "\$PSStyle.OutputRendering = 'PlainText'; $1" 2>&1; }
+run_ps() { $pwsh -NoProfile -NonInteractive -Command "if (\$PSStyle) { \$PSStyle.OutputRendering = 'PlainText' }; $1" 2>&1; }
 
 # Windows consoles wrap and decorate (" | ") error text; match against one flattened line.
 flat() { tr '\r\n|' '   ' <<< "$1" | tr -s ' '; }
@@ -79,13 +81,52 @@ out=$(run_ps "& ([scriptblock]::Create((Get-Content -Raw '$ps_installer'))) -Ver
 echo "ok   iex and script block forms"
 
 # Binary-mode delimiter ("<sha256> *<name>", written by sha256sum -b / MSYS sha256sum) is accepted too
+# (install.sh accepts the same two forms)
 cp "$release/SHA256SUMS" "$work/SHA256SUMS.good"
 sed -i 's/^\([0-9a-f]\{64\}\)  /\1 */' "$release/SHA256SUMS"
 grep -q ' \*kaf_' "$release/SHA256SUMS" || fail "could not build the binary-mode SHA256SUMS"
 out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/h' 2>&1") || { echo "$out" | head -c 1500; fail "binary-mode SHA256SUMS rejected"; }
 [ -f "$work/h/kaf.exe" ] || fail "binary-mode: kaf.exe missing"
 cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
-echo "ok   SHA256SUMS text and binary delimiters"
+
+# The format is strict: single space, short hash, or a name that merely ends with the archive name
+h=$(sed -n 's/^\([0-9a-f]\{64\}\)  .*/\1/p' "$work/SHA256SUMS.good")
+zip="kaf_${tag}_windows_amd64.zip"
+n=0
+for bad in "$h $zip" "${h%?}  $zip" "$h  x$zip" "$h  ${zip}x" "$h   $zip"; do
+  n=$((n + 1))
+  printf '%s\n' "$bad" > "$release/SHA256SUMS"
+  if out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/bad$n' 2>&1"); then echo "$out" | head -c 1500; fail "malformed SHA256SUMS line accepted: $bad"; fi
+  grep -q "SHA256SUMS has no entry" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no 'no entry' message for: $bad"; }
+  [ ! -e "$work/bad$n/kaf.exe" ] || fail "installed despite: $bad"
+done
+cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
+echo "ok   SHA256SUMS text and binary delimiters, malformed lines rejected"
+
+# Latest release without -Version (the README one-liner): the tag comes from the redirect of
+# /releases/latest. KAF_LATEST_URL points it at a local server that answers 302 like GitHub.
+python3 - "$release" "$tag" << 'EOF' &
+import http.server, sys
+release, tag = sys.argv[1:]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", f"https://github.com/birdayz/kaf/releases/tag/{tag}")
+        self.end_headers()
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(f"{release}/../latest.port", "w").write(str(s.server_address[1]))
+s.serve_forever()
+EOF
+latest_pid=$!
+for _ in $(seq 50); do [ -s "$work/latest.port" ] && break; sleep 0.1; done
+[ -s "$work/latest.port" ] || fail "redirect server did not start"
+out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" run_ps "& '$ps_installer' -InstallDir '$ps_work/latest' 2>&1") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
+kill "$latest_pid" 2> /dev/null || true
+latest_pid=""
+grep -q "kaf $tag for windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "latest tag not resolved"; }
+[ -f "$work/latest/kaf.exe" ] || fail "latest: kaf.exe missing"
+echo "ok   latest release resolved from the redirect"
 
 # 3. A tampered archive is rejected
 sed -i "s/^[0-9a-f]\{8\}/00000000/" "$release/SHA256SUMS"

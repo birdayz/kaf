@@ -180,7 +180,8 @@ pub(crate) fn human_bytes(n: i64) -> String {
 #[derive(Serialize)]
 struct Placement {
     partitioner: &'static str,
-    partition: i32,
+    /// `None` (null): the client picks a random partition (empty key, librdkafka).
+    partition: Option<i32>,
     default: bool,
 }
 
@@ -209,7 +210,7 @@ async fn partition_for(
         .iter()
         .map(|&p| Placement {
             partitioner: p.name(),
-            partition: p.partition(key.as_bytes(), n),
+            partition: p.partition_of(key.as_bytes(), n),
             default: p == default,
         })
         .collect();
@@ -225,7 +226,11 @@ async fn partition_for(
             } else {
                 Style::Normal
             }),
-            Cell::int(r.partition.into()).style(if r.default {
+            match r.partition {
+                Some(p) => Cell::int(p.into()),
+                None => Cell::text("random"),
+            }
+            .style(if r.default {
                 Style::Strong
             } else {
                 Style::Normal
@@ -238,7 +243,10 @@ async fn partition_for(
     if ctx.out.tty && ctx.out.format.is_none() {
         eprintln!("{topic}: {n} partitions, key {key:?} ({} bytes)", key.len());
     }
-    ctx.out.list(&rows, t, |r| r.partition.to_string())?;
+    ctx.out.list(&rows, t, |r| {
+        r.partition
+            .map_or_else(|| "random".to_string(), |p| p.to_string())
+    })?;
     Ok(())
 }
 

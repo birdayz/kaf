@@ -68,10 +68,6 @@ async fn offer_registry(cluster: &mut Cluster, common: &AddCommon) -> anyhow::Re
     };
     let question = match found.auth {
         DetectedAuth::None => format!("Found a Schema Registry at {}. Use it?", found.url),
-        DetectedAuth::KafkaCredentials => format!(
-            "Found a Schema Registry at {} (accepts the SASL user). Use it?",
-            found.url
-        ),
         DetectedAuth::Required => {
             format!(
                 "Found a Schema Registry at {} that needs credentials (add them later with `kaf config edit`). Use it?",

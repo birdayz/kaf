@@ -84,7 +84,10 @@ impl RecordPartitioner for Impl {
     fn partition(&self, key: Option<&[u8]>, partitions: i32) -> i32 {
         let n = partitions.max(1);
         if let (Some(p), Some(key)) = (self.hash, key) {
-            return p.partition(key, n);
+            // librdkafka sends empty keys to a random partition; fall through.
+            if let Some(partition) = p.partition_of(key, n) {
+                return partition;
+            }
         }
         match self.keyless {
             Keyless::Random => fastrand::i32(0..n),
@@ -137,7 +140,8 @@ impl Strategy {
     /// strategy ignores keys.
     pub fn partition_for_key(self, key: &[u8], partitions: i32) -> Option<i32> {
         match self {
-            Self::Hash(p) => Some(p.partition(key, partitions.max(1))),
+            // None for an empty librdkafka key: it lands anywhere.
+            Self::Hash(p) => p.partition_of(key, partitions.max(1)),
             _ => None,
         }
     }
@@ -175,12 +179,32 @@ mod tests {
         let p = Strategy::Hash(Partitioner::Librdkafka)
             .record_partitioner()
             .unwrap();
-        for key in [&b"a"[..], b"customer-42", b""] {
+        for key in [&b"a"[..], b"customer-42"] {
             assert_eq!(
                 p.partition(Some(key), 12),
                 Partitioner::Librdkafka.partition(key, 12)
             );
         }
+    }
+
+    #[test]
+    fn librdkafka_empty_key_is_random_and_unroutable() {
+        let s = Strategy::Hash(Partitioner::Librdkafka);
+        let p = s.record_partitioner().unwrap();
+        let seen: HashSet<i32> = (0..200).map(|_| p.partition(Some(b""), 4)).collect();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(s.partition_for_key(b"", 4), None);
+        assert!(s.partition_for_key(b"k", 4).is_some());
+        // Other clients hash the empty key.
+        let sarama = Strategy::Hash(Partitioner::Sarama);
+        assert_eq!(
+            sarama.partition_for_key(b"", 4),
+            Some(Partitioner::Sarama.partition(b"", 4))
+        );
+        let sp = sarama.record_partitioner().unwrap();
+        assert!(
+            (0..50).all(|_| sp.partition(Some(b""), 4) == Partitioner::Sarama.partition(b"", 4))
+        );
     }
 
     #[test]

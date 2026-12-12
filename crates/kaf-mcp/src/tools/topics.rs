@@ -162,9 +162,15 @@ pub struct PartitionForOutput {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Placement {
     pub partitioner: String,
-    pub partition: i32,
+    /// `null` when the client picks a random partition (empty key with librdkafka).
+    pub partition: Option<i32>,
     /// This is the cluster's default partitioner.
     pub default: bool,
+}
+
+/// A partition, or "random" when the client picks one (empty librdkafka key).
+fn show(partition: Option<i32>) -> String {
+    partition.map_or_else(|| "random".to_string(), |p| p.to_string())
 }
 
 impl Output for PartitionForOutput {
@@ -178,13 +184,13 @@ impl Output for PartitionForOutput {
             .placements
             .iter()
             .filter(|p| !p.default)
-            .map(|p| format!("{} {}", p.partitioner, p.partition))
+            .map(|p| format!("{} {}", p.partitioner, show(p.partition)))
             .collect();
         let mut s = match main {
             Some(p) => format!(
                 "key {:?} → partition {} of {} on {} ({}{})",
                 self.key,
-                p.partition,
+                show(p.partition),
                 self.partitions,
                 self.topic,
                 p.partitioner,
@@ -245,7 +251,7 @@ pub async fn partition_for(
             .iter()
             .map(|&p| Placement {
                 partitioner: p.name().to_string(),
-                partition: p.partition(args.key.as_bytes(), n),
+                partition: p.partition_of(args.key.as_bytes(), n),
                 default: p == default,
             })
             .collect(),
@@ -964,10 +970,23 @@ impl Output for DeleteRecordsOutput {
     }
 }
 
+/// An explicit empty partition list must not mean "all partitions" (kaf-core
+/// treats an empty slice that way): omit the argument for all of them.
+fn check_partitions(partitions: Option<&[i32]>) -> Result<(), ToolError> {
+    if partitions.is_some_and(<[i32]>::is_empty) {
+        return Err(
+            ToolError::invalid("partitions must name at least one partition")
+                .hint("omit partitions to truncate every partition of the topic"),
+        );
+    }
+    Ok(())
+}
+
 pub async fn delete_records(
     ctx: &Ctx,
     args: DeleteRecordsArgs,
 ) -> Result<DeleteRecordsOutput, ToolError> {
+    check_partitions(args.partitions.as_deref())?;
     let before = TruncateBefore::parse(&args.before, topic_ops::now_ms())
         .map_err(|e| ToolError::from_topic_op(e, ""))?;
     let (c, client) = ctx.client(args.cluster.as_deref(), Tier::Admin).await?;
@@ -1008,4 +1027,18 @@ pub async fn delete_records(
         dry_run: args.dry_run,
         applied: !args.dry_run,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_partition_list_is_not_all_partitions() {
+        assert!(check_partitions(None).is_ok());
+        assert!(check_partitions(Some(&[0, 2])).is_ok());
+        let e = check_partitions(Some(&[])).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidArgument);
+        assert!(e.hint.is_some());
+    }
 }

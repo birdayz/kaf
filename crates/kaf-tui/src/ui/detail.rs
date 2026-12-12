@@ -433,10 +433,16 @@ fn human_config(name: &str, v: &str) -> String {
     let Ok(n) = v.parse::<i64>() else {
         return v.to_string();
     };
-    if n < 0 {
+    if n == -1 {
         return format!("{v} (unlimited)");
     }
-    if name.ends_with(".ms") && n >= 1000 {
+    if n == -2 && name.starts_with("local.retention.") {
+        return format!("{v} (same as retention)");
+    }
+    if n < 0 {
+        return v.to_string();
+    }
+    if name.ends_with(".ms") && n >= 1000 && n % 1000 == 0 {
         let secs = n / 1000;
         let h = match secs {
             s if s % 86_400 == 0 => format!("{}d", s / 86_400),
@@ -797,5 +803,12 @@ mod tests {
             "1073741824 (1.0 GiB)"
         );
         assert_eq!(human_config("cleanup.policy", "compact"), "compact");
+        // Audit F73.
+        assert_eq!(
+            human_config("local.retention.ms", "-2"),
+            "-2 (same as retention)"
+        );
+        assert_eq!(human_config("segment.ms", "1500"), "1500");
+        assert_eq!(human_config("x.ms", "-5"), "-5");
     }
 }

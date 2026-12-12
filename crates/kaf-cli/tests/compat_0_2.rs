@@ -123,7 +123,7 @@ fn rows() -> Vec<Row> {
         row(c, "config select-cluster", "alias `ls`", Same, "", vec![Cmd("config ls"), Test("config_lifecycle")]),
         row(c, "config get-clusters", "get-clusters [--no-headers]", Same, "Adds AUTH and PROVIDER columns.", vec![Cmd("config get-clusters"), Flags("config get-clusters", &["--no-headers"]), Test("config_lifecycle")]),
         row(c, "config current-context", "current-context", Same, "", vec![Cmd("config current-context"), Test("config_lifecycle")]),
-        row(c, "config remove-cluster", "remove-cluster NAME", Same, "Also removes the keychain secrets kaf stored.", vec![Cmd("config remove-cluster"), Test("config_lifecycle")]),
+        row(c, "config remove-cluster", "remove-cluster NAME", Changed, "Confirms on a terminal (`-y`/`--noconfirm` skips; refuses without a terminal unless `-y`); also removes the keychain secrets kaf stored.", vec![Cmd("config remove-cluster"), Test("config_lifecycle")]),
         row(c, "config import", "import ccloud", Changed, "Idempotent upsert of cluster `ccloud` (audit S7); 0.2 appended a duplicate on every run. Without an argument kaf 2 lists `ccloud|rpk|properties`.", vec![Cmd("config import ccloud"), Test("config_import_ccloud")]),
         // ---- topics ------------------------------------------------------
         row(t, "topics", "topics [--no-headers]", Same, "Adds `-o`, `--internal` and a name filter (glob).", vec![Cmd("topics"), Flags("topics", &["--no-headers"]), Test("topic_lifecycle")]),
@@ -850,7 +850,14 @@ fn config_lifecycle() {
         "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=k;SharedAccessKey=v",
     ]);
     assert!(ok(&["config", "get-clusters"]).contains("ns.servicebus.windows.net:9093"));
-    ok(&["config", "remove-cluster", "one"]);
+    // Destructive: without a terminal it needs -y (kaf 0.2's --noconfirm is an
+    // alias) and changes nothing otherwise (audit F43).
+    let r = sb.run(&["config", "remove-cluster", "one"], b"");
+    assert!(!r.ok() && r.err.contains("confirmation"), "{}", r.err);
+    assert!(ok(&["config", "get-clusters"]).contains("one.invalid"));
+    let r = sb.run(&["config", "remove-cluster", "nope", "-y"], b"");
+    assert!(!r.ok() && r.err.contains("nope"), "{}", r.err);
+    ok(&["config", "remove-cluster", "--noconfirm", "one"]);
     assert!(!ok(&["config", "get-clusters"]).contains("one.invalid"));
     let r = sb.run(&["config", "use-cluster", "one"], b"");
     assert!(!r.ok() && r.err.contains("one"), "{}", r.err);

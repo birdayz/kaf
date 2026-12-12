@@ -172,13 +172,29 @@ fn fetch(scan: &Scan, kind: Kind) -> anyhow::Result<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 fn cache_file(scan: &Scan, kind: Kind) -> Option<PathBuf> {
+    let path = scan.config_path().ok()?.path;
+    // Without -c/KAF_CLUSTER the cluster queried is the config's current one,
+    // so `config use-cluster` must not serve the previous cluster's names
+    // (or its failure entry) from the cache.
+    let current = match scan.cluster {
+        Some(_) => None,
+        None => scan.config().map(|c| c.current_cluster),
+    };
+    let key = cache_key(scan, &path, current.as_deref());
+    let dir = dirs::cache_dir()?.join("kaf").join("complete");
+    Some(dir.join(format!("{key:016x}-{}", kind.as_str())))
+}
+
+/// Hash of everything that decides which cluster is asked. `current` is the
+/// config's current cluster, only relevant when no cluster was given.
+fn cache_key(scan: &Scan, config_path: &std::path::Path, current: Option<&str>) -> u64 {
     let mut h = DefaultHasher::new();
-    scan.config_path().ok()?.path.hash(&mut h);
+    config_path.hash(&mut h);
     scan.cluster.hash(&mut h);
     scan.brokers.hash(&mut h);
     scan.via.hash(&mut h);
-    let dir = dirs::cache_dir()?.join("kaf").join("complete");
-    Some(dir.join(format!("{:016x}-{}", h.finish(), kind.as_str())))
+    current.hash(&mut h);
+    h.finish()
 }
 
 /// `Some(entry)` when there is a fresh cache entry (`None` inside: the last
@@ -338,6 +354,32 @@ mod tests {
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cache_key_follows_the_current_cluster() {
+        let path = std::path::Path::new("/tmp/kaf-config");
+        let scan = Scan::from_words(&words("kaf topics"), |_| None);
+        // `config use-cluster` changes the key, so TAB never shows the old
+        // cluster's names (audit X4 cache must not cross clusters).
+        assert_ne!(
+            cache_key(&scan, path, Some("dev")),
+            cache_key(&scan, path, Some("prod"))
+        );
+        assert_eq!(
+            cache_key(&scan, path, Some("dev")),
+            cache_key(&scan, path, Some("dev"))
+        );
+        // An explicit -c decides the cluster; current is not part of the key.
+        let flagged = Scan::from_words(&words("kaf -c prod topics"), |_| None);
+        assert_eq!(
+            cache_key(&flagged, path, None),
+            cache_key(&flagged, path, None)
+        );
+        assert_ne!(
+            cache_key(&flagged, path, None),
+            cache_key(&scan, path, None)
+        );
     }
 
     #[test]

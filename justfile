@@ -12,6 +12,8 @@ test-all:
     KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SASL_BROKERS=localhost:9094 \
     KAF_TEST_REDPANDA_BROKERS=localhost:19092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:18081 \
     KAF_TEST_REGISTRY_URL=http://localhost:18081 cargo test --workspace --no-fail-fast
+    KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:18081 CI=1 KAF=target/debug/kaf \
+    python3 scripts/check-readme.py
 
 # Licenses, advisories, bans (deny.toml; needs cargo-deny)
 deny:

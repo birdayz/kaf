@@ -296,6 +296,11 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     let diag = io::stderr().is_terminal();
     // Before connecting: bad .proto files or proto types fail fast.
     let (decoder, codec) = a.decode.build(ctx)?;
+    // Even --follow must terminate immediately at a zero limit. Don't join
+    // (and rebalance) a group when no records can be consumed or committed.
+    if a.max_messages == Some(0) || a.limit_messages == Some(0) {
+        return Ok(());
+    }
 
     let client = Arc::new(ctx.connect().await?);
     let mut partitions = (!a.partitions.is_empty()).then(|| a.partitions.clone());

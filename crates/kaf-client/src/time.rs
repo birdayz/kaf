@@ -48,7 +48,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
             "w" => 7 * 86_400_000,
             _ => return None,
         };
-        total += Duration::from_millis(n.checked_mul(ms_per)?);
+        total = total.checked_add(Duration::from_millis(n.checked_mul(ms_per)?))?;
     }
     Some(total)
 }
@@ -69,11 +69,12 @@ pub fn parse_timestamp(s: &str, now_ms: i64) -> Result<i64, TimeError> {
     if let Some(rel) = input.strip_prefix('-').or_else(|| input.strip_prefix('+')) {
         if let Some(d) = parse_duration(rel) {
             let ms = i64::try_from(d.as_millis()).map_err(|_| err("duration too large"))?;
-            return Ok(if input.starts_with('-') {
-                now_ms - ms
+            let at = if input.starts_with('-') {
+                now_ms.checked_sub(ms)
             } else {
-                now_ms + ms
-            });
+                now_ms.checked_add(ms)
+            };
+            return at.ok_or_else(|| err("time out of range"));
         }
         if input.starts_with('-') && rel.bytes().all(|b| b.is_ascii_digit()) {
             return Err(err("negative epoch milliseconds are not supported"));
@@ -149,11 +150,12 @@ pub fn format_local_human(ms: i64) -> String {
 
 /// `3s ago`, `5m ago`, `2h ago`, `4d ago`; `in 5m` for the future.
 pub fn format_relative(ms: i64, now_ms: i64) -> String {
-    let diff = now_ms - ms;
+    // Extreme record timestamps must not overflow.
+    let diff = now_ms.saturating_sub(ms);
     let (secs, future) = if diff >= 0 {
         (diff / 1000, false)
     } else {
-        (-diff / 1000, true)
+        (diff.saturating_neg() / 1000, true)
     };
     let s = match secs {
         0..60 => format!("{secs}s"),
@@ -207,6 +209,26 @@ mod tests {
         for bad in ["yesterday", "", "-1x", "2025-13-01"] {
             assert!(parse_timestamp(bad, NOW).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn relative_times_that_overflow_are_errors_not_panics() {
+        // F53: ~292 million years in ms fits i64, but not added to now.
+        assert!(parse_timestamp("+106751991167d", NOW).is_err());
+        assert!(parse_timestamp("-106751991167d", i64::MIN + 1).is_err());
+        assert_eq!(parse_timestamp("+1ms", i64::MAX - 1).unwrap(), i64::MAX);
+        assert!(parse_timestamp("+2ms", i64::MAX - 1).is_err());
+        assert!(parse_timestamp("-2ms", i64::MIN + 1).is_err());
+        // Summing many huge terms must not panic either.
+        let huge = "18446744073709551615ms".repeat(1100);
+        assert_eq!(parse_duration(&huge), None);
+    }
+
+    #[test]
+    fn format_relative_survives_extreme_timestamps() {
+        assert!(format_relative(i64::MIN, i64::MAX).ends_with("ago"));
+        assert!(format_relative(i64::MAX, i64::MIN).starts_with("in "));
+        assert!(format_relative(i64::MAX, 0).starts_with("in "));
     }
 
     #[test]

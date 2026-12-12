@@ -33,8 +33,13 @@ impl Profile {
             cluster: self.display_name().to_string(),
             message,
         };
+        // k8s-secret: references are read in the tunnel's kube context, like the
+        // Kafka secrets and the CA, never the current one (audit F4).
+        let kube_context = self
+            .via()?
+            .and_then(|v| v.kube_context().map(str::to_string));
         let secret = |v: &str| {
-            secret::resolve(v).map_err(|source| ProfileError::Secret {
+            secret::resolve_in(v, kube_context.as_deref()).map_err(|source| ProfileError::Secret {
                 cluster: self.display_name().to_string(),
                 source,
             })
@@ -123,9 +128,6 @@ impl Profile {
         if let Some(t) = &block.tls {
             let opt = |s: &str| (!s.is_empty()).then(|| PathBuf::from(s));
             // A k8s-secret: CA is read into memory in the tunnel's kube context.
-            let kube_context = self
-                .via()?
-                .and_then(|v| v.kube_context().map(str::to_string));
             let ca_pem =
                 secret::read_pem(&t.cafile, kube_context.as_deref()).map_err(|source| {
                     ProfileError::Secret {
@@ -197,6 +199,32 @@ mod tests {
 
     fn profile(yaml: &str, o: &Overrides) -> Profile {
         Profile::select(&Config::parse(yaml).unwrap(), o).unwrap()
+    }
+
+    /// Audit F4: every registry secret is read in the via's kube context. The
+    /// error of a missing context names it, which shows where the read went.
+    #[test]
+    fn k8s_secrets_are_read_in_the_via_context() {
+        let secret = "k8s-secret:ns/sr#password";
+        for auth in [
+            format!("schema-registry-credentials: {{username: u, password: '{secret}'}}"),
+            format!("schema-registry: {{auth: bearer, token: '{secret}'}}"),
+            format!(
+                "schema-registry: {{auth: oauth, token-url: 'https://idp/t', client-id: c, client-secret: '{secret}'}}"
+            ),
+        ] {
+            let p = profile(
+                &format!(
+                    "current-cluster: a\nclusters: [{{name: a, brokers: [x], via: 'k8s://zz-no-such-ctx/ns', schema-registry-url: 'https://sr', {auth}}}]"
+                ),
+                &Overrides::default(),
+            );
+            let err = p.schema_registry_config().unwrap_err().to_string();
+            assert!(
+                err.contains("kube context \"zz-no-such-ctx\""),
+                "{auth}: {err}"
+            );
+        }
     }
 
     #[test]

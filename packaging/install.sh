@@ -177,7 +177,8 @@ say "signature: $sig"
 # Downloads NAME from the release into $tmp and checks it against SHA256SUMS.
 get() {
   fetch "$base/$1" "$tmp/$1"
-  want=$(grep "  $1\$" "$tmp/SHA256SUMS" | cut -d ' ' -f 1)
+  # "<sha256>  <name>" (text, the release format) or "<sha256> *<name>" (binary mode); same as install.ps1.
+  want=$(awk -v n="$1" 'substr($0, 1, 64) ~ /^[0-9a-fA-F]+$/ && length($0) == 66 + length(n) && substr($0, 65, 1) == " " && (substr($0, 66, 1) == " " || substr($0, 66, 1) == "*") && substr($0, 67) == n { print tolower(substr($0, 1, 64)); exit }' "$tmp/SHA256SUMS")
   [ -n "$want" ] || die "SHA256SUMS has no entry for $1"
   got=$(sha256_of "$tmp/$1")
   [ "$want" = "$got" ] || die "checksum mismatch for $1 (expected $want, got $got)"

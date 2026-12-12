@@ -147,7 +147,7 @@ impl ToolError {
             RegistryError::Api { status: 422, .. } => Self::invalid(msg)
                 .hint("the registry says the schema is invalid; check its syntax and schema_type"),
             RegistryError::Transport { .. } => Self::new(ErrorKind::Connection, msg).hint(
-                "the Schema Registry is unreachable; ask the user to check schema-registry-url (kaf doctor does not cover it)",
+                "the Schema Registry is unreachable; ask the user to check schema-registry-url, or call diagnose (kaf doctor checks the registry's DNS, TCP and TLS too)",
             ),
             _ => Self::new(ErrorKind::Registry, msg),
         }
@@ -201,5 +201,20 @@ mod tests {
             "prod",
         );
         assert_eq!(e.kind, ErrorKind::Auth);
+    }
+
+    #[test]
+    fn registry_transport_hint_points_at_diagnose() {
+        let e = ToolError::from_registry(
+            RegistryError::Transport {
+                url: "http://sr:8081".into(),
+                message: "refused".into(),
+            },
+            "prod",
+        );
+        assert_eq!(e.kind, ErrorKind::Connection);
+        let hint = e.hint.unwrap();
+        assert!(hint.contains("diagnose"), "{hint}");
+        assert!(!hint.contains("does not cover"), "{hint}");
     }
 }

@@ -173,11 +173,19 @@ impl Editor {
         true
     }
 
-    /// Pasted text (bracketed paste): inserted as typed.
+    /// Pasted text (bracketed paste): inserted as typed. CRLF and a lone CR
+    /// are one line break, not two (review F72).
     pub fn paste(&mut self, text: &str) {
-        for c in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
             match c {
-                '\n' | '\r' => self.newline(),
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    self.newline();
+                }
+                '\n' => self.newline(),
                 c if c.is_control() => {}
                 c => self.insert(c),
             }
@@ -283,6 +291,9 @@ pub struct Form {
     pub error: Option<(String, Vec<String>)>,
     /// Waiting for the session's answer.
     pub busy: bool,
+    /// The id of the request this form is waiting on, so only its own answer
+    /// updates it (an abandoned request's late answer must not, review F32).
+    pub req: Option<u64>,
     pub submit: &'static str,
     pub danger: bool,
 }
@@ -308,6 +319,7 @@ impl Form {
             focus: 0,
             error: None,
             busy: false,
+            req: None,
             submit,
             danger: false,
         }
@@ -743,6 +755,14 @@ mod tests {
         for c in s.chars() {
             f.key(key(KeyCode::Char(c)));
         }
+    }
+
+    #[test]
+    fn pasted_crlf_and_cr_are_one_line_break() {
+        // Review F72: CRLF used to insert a blank line after every line.
+        let mut e = Editor::new("", true);
+        e.paste("a\r\nb\rc\nd\r\n\r\ne");
+        assert_eq!(e.text(), "a\nb\nc\nd\n\ne");
     }
 
     #[test]

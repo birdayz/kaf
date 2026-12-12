@@ -92,6 +92,20 @@ fn version(v: Option<&str>) -> Result<Version, ToolError> {
 
 // ---------------------------------------------------------------- list_schemas
 
+/// The context to list: the argument, else the cluster's configured context
+/// when it isn't the default one, so listed names resolve in get_schema,
+/// register_schema and delete_schema (which use the configured context).
+fn list_scope(arg: Option<&str>, configured: &str) -> Option<String> {
+    use kaf_core::codec::subject::{DEFAULT_CONTEXT, normalize_context};
+    match arg.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => Some(normalize_context(c)),
+        None if normalize_context(configured) != DEFAULT_CONTEXT => {
+            Some(normalize_context(configured))
+        }
+        None => None,
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListSchemasArgs {
@@ -178,10 +192,8 @@ pub async fn list_schemas(
 ) -> Result<ListSchemasOutput, ToolError> {
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
     let err = |e| ToolError::from_registry(e, &c.name);
-    let mut names = reg
-        .subjects(args.context.as_deref(), false)
-        .await
-        .map_err(err)?;
+    let scope = list_scope(args.context.as_deref(), reg.context());
+    let mut names = reg.subjects(scope.as_deref(), false).await.map_err(err)?;
     names.sort();
     names.dedup();
     if let Some(f) = args.filter.as_deref().filter(|f| !f.is_empty()) {
@@ -194,7 +206,11 @@ pub async fn list_schemas(
         util::limit(args.limit, 200, 1000),
     );
     // Futures are built before streaming them so the call stays Send.
-    let parsed: Vec<Subject> = page.items.iter().map(|n| Subject::parse(n, None)).collect();
+    let parsed: Vec<Subject> = page
+        .items
+        .iter()
+        .map(|n| Subject::parse(n, scope.as_deref()))
+        .collect();
     let lookups: Vec<_> = parsed
         .iter()
         .map(|s| reg.version(s, Version::Latest, false))
@@ -733,6 +749,15 @@ pub async fn delete_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_defaults_to_the_configured_context() {
+        assert_eq!(list_scope(None, "."), None);
+        assert_eq!(list_scope(None, ".billing").as_deref(), Some(".billing"));
+        assert_eq!(list_scope(None, "billing").as_deref(), Some(".billing"));
+        assert_eq!(list_scope(Some("ops"), ".billing").as_deref(), Some(".ops"));
+        assert_eq!(list_scope(Some(" "), ".").as_deref(), None);
+    }
 
     #[test]
     fn versions_parse() {

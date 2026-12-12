@@ -418,7 +418,7 @@ pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
     if transactional {
         if outcome.is_ok() && stats.failed == 0 {
             if let Err(e) = producer.commit().await {
-                outcome = Err(anyhow::anyhow!("committing the transaction: {e}"));
+                outcome = Err(commit_failed(&mut stats, &e));
             }
         } else {
             let aborted = producer.abort().await;
@@ -473,6 +473,13 @@ fn read_stdin(
         }
     });
     rx
+}
+
+/// A failed commit leaves the records invisible to read_committed readers, so the
+/// "Sent N records" summary must not claim them (like the abort branch).
+fn commit_failed(stats: &mut Stats, e: &dyn std::fmt::Display) -> anyhow::Error {
+    *stats = Stats::default();
+    anyhow::anyhow!("committing the transaction: {e}")
 }
 
 #[derive(Default)]
@@ -740,5 +747,23 @@ async fn partition_count_with_grace(
             }
             other => return other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_commit_drops_the_sent_summary() {
+        let mut stats = Stats {
+            sent: 100,
+            ..Stats::default()
+        };
+        stats.ranges.insert(0, (0, 99));
+        let e = commit_failed(&mut stats, &"coordinator unavailable");
+        assert_eq!(stats.sent, 0);
+        assert!(stats.ranges.is_empty() && stats.last.is_none());
+        assert!(e.to_string().contains("committing the transaction"), "{e}");
     }
 }

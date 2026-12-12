@@ -126,12 +126,23 @@ jobs:
       - name: Start the brokers
         run: docker compose --profile redpanda --profile sasl up -d --wait --wait-timeout 300
       - name: Test suites (kaf-testkit gives every test unique names and cleans up after it)
+        shell: bash
         run: |
           : "${KAF_TEST_BROKERS:?}" "${KAF_TEST_SASL_BROKERS:?}" "${KAF_TEST_REDPANDA_BROKERS:?}"
           : "${KAF_TEST_SCHEMA_REGISTRY:?}" "${KAF_TEST_REGISTRY_URL:?}"
-          cargo test --workspace --locked --no-fail-fast
+          # Libtest counts early returns as successes. Check the suites' skip
+          # diagnostics, except the Kubernetes tests handled in the k8s job.
+          cargo test --workspace --locked --no-fail-fast -- --show-output --color never 2>&1 | tee integration.log
+          if grep -E '; skipping|^skipped:' integration.log | grep -v '^skipped: set KAF_TEST_K8S_'; then
+            echo '::error::A live broker test skipped itself'
+            exit 1
+          fi
+          grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' integration.log
+          grep -Fxq 'test compacted_topics_are_revalidated_each_session ... ok' integration.log
       - name: Verify the README examples
-        run: KAF=target/debug/kaf python3 scripts/check-readme.py
+        run: |
+          python3 scripts/test_check_readme.py
+          KAF=target/debug/kaf python3 scripts/check-readme.py
       - name: Exercise the weekly compatibility smoke test
         run: scripts/ci/smoke.sh
       - name: Desktop scale test (3,000 partitions; run alone on the disposable broker)

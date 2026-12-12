@@ -45,6 +45,10 @@ Selection: `--partitioner` → cluster config `partitioner:` → `java`. Setting
 ## Keys and values
 
 - No `-k` ⇒ **null key** (not empty). `-k ''` ⇒ empty key. `--null-key` explicit.
+- An empty key is hashed like any other key, except with `librdkafka` (`consistent_random`
+  sends empty keys to a random partition, like null keys): `kaf produce` spreads them,
+  `partition-for` shows `random` (JSON/MCP `null`), key-routed lookups scan all partitions and
+  placement checks accept any partition for them.
 - Tombstones: `--tombstone` (key required), or `"payload": null` in json-each-row.
 - Keys are hashed after serialization (string → UTF-8; `--raw-key` → decoded bytes;
   Schema Registry → framed bytes). This matches what real producers do.

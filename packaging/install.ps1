@@ -68,13 +68,26 @@ if ($Desktop) {
 }
 
 if (-not $Version) {
-    $response = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue -SkipHttpErrorCheck
-    $location = [string]$response.Headers['Location']
+    # Read the redirect directly. Invoke-WebRequest handles redirects and
+    # exceptions differently in Windows PowerShell 5.1 and PowerShell 7.
+    $latestUrl = if ($env:KAF_LATEST_URL) { $env:KAF_LATEST_URL } else { "https://github.com/$repo/releases/latest" }
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $response = $null
+    try {
+        $response = $client.GetAsync($latestUrl).GetAwaiter().GetResult()
+        $location = [string]$response.Headers.Location
+    } finally {
+        if ($response) { $response.Dispose() }
+        $client.Dispose()
+    }
     if (-not $location) { Fail 'cannot find the latest release; use -Version' }
     $Version = ($location -split '/')[-1]
 }
 $tag = if ($Version -match '^\d') { "v$Version" } else { $Version }
-if ($tag -notmatch '^v\d') { Fail "bad release tag '$tag' (expected e.g. v2.0.0)" }
+if ($tag -cnotmatch '^v[0-9][0-9A-Za-z.+-]*$') { Fail "bad release tag '$tag' (expected e.g. v2.0.0)" }
 
 $base = if ($env:KAF_BASE_URL) { $env:KAF_BASE_URL } else { "https://github.com/$repo/releases/download/$tag" }
 $name = "kaf_${tag}_windows_amd64.zip"
@@ -83,20 +96,26 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("kaf-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     Write-Host "kaf $tag for windows/amd64"
-    Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS')
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS')
 
     # Signature of SHA256SUMS (keyless Sigstore bundle written by the release workflow).
     $signature = 'skipped'
     if (Get-Command cosign -ErrorAction SilentlyContinue) {
+        $haveBundle = $false
         try {
-            Invoke-WebRequest -Uri "$base/SHA256SUMS.sigstore.json" -OutFile (Join-Path $tmp 'SHA256SUMS.sigstore.json')
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.sigstore.json" -OutFile (Join-Path $tmp 'SHA256SUMS.sigstore.json')
+            $haveBundle = $true
+        } catch {
+            # Only a missing bundle is optional. Don't downgrade a transport
+            # error or a server failure to an unsigned installation.
+            if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+        }
+        if ($haveBundle) {
             & cosign verify-blob --bundle (Join-Path $tmp 'SHA256SUMS.sigstore.json') `
                 --certificate-identity-regexp $signerIdentity --certificate-oidc-issuer $signerIssuer `
                 (Join-Path $tmp 'SHA256SUMS') *> $null
             if ($LASTEXITCODE -ne 0) { Fail "the signature of SHA256SUMS does not verify (is this really a release of $repo?)" }
             $signature = 'verified'
-        } catch [System.Net.WebException], [Microsoft.PowerShell.Commands.HttpResponseException] {
-            # No bundle in this release.
         }
     }
     if ($signature -eq 'skipped' -and $RequireSignature) {
@@ -105,7 +124,7 @@ try {
     Write-Host "signature: $signature"
 
     Write-Host "Downloading $name"
-    Invoke-WebRequest -Uri "$base/$name" -OutFile (Join-Path $tmp $name)
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile (Join-Path $tmp $name)
     $line = Get-Content (Join-Path $tmp 'SHA256SUMS') | Where-Object { $_ -match "^[0-9a-fA-F]{64} [ *]$([regex]::Escape($name))`$" } | Select-Object -First 1
     if (-not $line) { Fail "SHA256SUMS has no entry for $name" }
     $want = ($line -split '\s+')[0].ToLower()

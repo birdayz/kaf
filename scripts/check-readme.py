@@ -11,20 +11,22 @@ Marked examples are fenced ```console blocks preceded by an HTML comment:
 Everything else in the block is the expected output. The comparison ignores differences in
 white space; a line with "…" matches any text at that place, a line that is only "…" matches
 any number of lines. Names the examples share with real clusters (orders, payments, ...) are
-rewritten to unique ones (docs-readme-<run>-orders) and everything the run created is deleted
+rewritten to unique names (docs-readme-<nanos>-orders) that kaf-testkit can sweep. Resources are deleted
 at the end. Each run uses an empty HOME, so no user config is read or written.
 
 Usage: KAF_TEST_BROKERS=localhost:9092 [KAF_TEST_SCHEMA_REGISTRY=http://localhost:8081] \
        [KAF=target/debug/kaf] scripts/check-readme.py [README.md]
 Without KAF_TEST_BROKERS the script says so and exits 0 (like the integration tests).
+It fails when no example ran, when the number of "<!-- check" markers differs from the number
+of blocks it parsed, and, with CI set, when an "sr" example would be skipped.
 """
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,7 +50,15 @@ def main() -> int:
         print("check-readme: no kaf binary (set KAF=...)", file=sys.stderr)
         return 1
 
-    prefix = f"docs-readme-{secrets.token_hex(6)}"
+    text = readme.read_text()
+    blocks, markers = parse_blocks(text)
+    failures = ran = skipped = 0
+    if markers != len(blocks):
+        print(f"check-readme: {markers} '<!-- check' markers but {len(blocks)} blocks parsed; "
+              "a marker must be directly followed by its fence", file=sys.stderr)
+        return 1
+
+    prefix = f"docs-readme-{time.time_ns()}"
     name_re = re.compile(r"(?<![\w.-])(" + "|".join(SHARED) + r")(?![\w-])")
     rename = lambda s: name_re.sub(lambda m: f"{prefix}-{m.group(1)}", s)
 
@@ -64,13 +74,15 @@ def main() -> int:
     # Only the examples marked "sr" see the registry, so that other output does not depend on it.
     sr_env = dict(env, KAF_SCHEMA_REGISTRY=registry) if registry else env
 
-    text = readme.read_text()
-    blocks = re.findall(r"<!-- check( run| sr| yaml)? -->\n```(console|yaml)\n(.*?)```", text, re.S)
-    failures = ran = skipped = 0
+    require_sr = bool(os.environ.get("CI"))
     try:
         for flag, lang, body in blocks:
             flag = flag.strip()
             if flag == "sr" and not registry:
+                if require_sr:
+                    failures += 1
+                    print("FAIL: an 'sr' example needs KAF_TEST_SCHEMA_REGISTRY (CI is set)")
+                    continue
                 skipped += 1
                 continue
             ran += 1
@@ -88,7 +100,17 @@ def main() -> int:
         cleanup(kaf, sr_env, prefix, registry)
         shutil.rmtree(home, ignore_errors=True)
     print(f"check-readme: {ran} examples run, {skipped} skipped (no registry), {failures} failed")
+    if ran == 0:
+        print("check-readme: no example ran", file=sys.stderr)
+        return 1
     return 1 if failures else 0
+
+
+def parse_blocks(text):
+    """(blocks, number of markers); a block is (flag, language, body)."""
+    text = text.replace("\r\n", "\n")
+    blocks = re.findall(r"<!-- check( run| sr| yaml)? -->\n```(console|yaml)\n(.*?)```", text, re.S)
+    return blocks, len(re.findall(r"<!-- check\b", text))
 
 
 def run_console(body, flag, env, rename) -> int:
@@ -98,6 +120,9 @@ def run_console(body, flag, env, rename) -> int:
             cmds.append((rename(line[2:]), []))
         elif cmds:
             cmds[-1][1].append(rename(line))
+    if not cmds:
+        print("FAIL: no '$ ' command in a marked console block", file=sys.stderr)
+        return 1
     bad = 0
     for cmd, expected in cmds:
         p = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True,

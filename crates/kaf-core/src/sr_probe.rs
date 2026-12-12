@@ -12,11 +12,10 @@
 
 use std::time::{Duration, Instant};
 
-use kaf_codec::registry::{RegistryAuth, RegistryClient, RegistryConfig};
+use kaf_codec::registry::{RegistryClient, RegistryConfig, RegistryError};
 
-use crate::config::{Cluster, Credentials};
+use crate::config::Cluster;
 use crate::profile::Profile;
-use crate::secret;
 
 /// Total time budget of one detection.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -48,10 +47,10 @@ impl Default for ProbeOptions {
 pub enum DetectedAuth {
     /// Anonymous access works.
     None,
-    /// Anonymous access is refused, but the cluster's SASL user works.
-    KafkaCredentials,
-    /// It requires authentication and the cluster's credentials were not accepted
-    /// (or there are none): the user has to supply credentials.
+    /// It answers like a registry but refuses anonymous access: the user has to
+    /// supply credentials. The probe never sends any (audit F20: the Kafka SASL
+    /// password must not go to an endpoint that is only guessed from a host name,
+    /// often over plain http).
     Required,
 }
 
@@ -60,18 +59,12 @@ pub enum DetectedAuth {
 pub struct Detected {
     pub url: String,
     pub auth: DetectedAuth,
-    /// For [`DetectedAuth::KafkaCredentials`]: the cluster's SASL credentials,
-    /// exactly as written in the config (references are kept).
-    pub credentials: Option<Credentials>,
 }
 
 impl Detected {
-    /// Writes the detected URL (and credentials) into the cluster entry.
+    /// Writes the detected URL into the cluster entry.
     pub fn apply(&self, cluster: &mut Cluster) {
         cluster.schema_registry_url = self.url.clone();
-        if let Some(c) = &self.credentials {
-            cluster.schema_registry_credentials = Some(c.clone());
-        }
     }
 }
 
@@ -110,12 +103,16 @@ fn is_cloud_host(host: &str) -> bool {
     .any(|s| h.ends_with(s))
 }
 
-/// Host part of `host:port` or `[v6]:port`.
+/// Host part of `host:port` or `[v6]:port`; a bare IPv6 address (as brokers
+/// advertise them in Metadata, without brackets) is returned unchanged (F60).
 fn host_of(broker: &str) -> String {
     let b = broker.trim();
     let b = b.split("://").last().unwrap_or(b);
     if let Some(rest) = b.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest).to_string();
+    }
+    if b.parse::<std::net::Ipv6Addr>().is_ok() || b.matches(':').count() > 1 {
+        return b.to_string();
     }
     match b.rsplit_once(':') {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
@@ -184,48 +181,30 @@ pub async fn detect(cluster: &Cluster, opts: &ProbeOptions) -> Option<Detected> 
         probe_all(cluster, new, deadline).await
     };
     let (a, b) = futures::join!(from_bootstrap, from_advertised);
-    a.or(b)
+    best(a.into_iter().chain(b))
 }
 
-/// Probes all URLs in parallel; the first in list order that answers wins.
+/// Probes all URLs in parallel. An anonymously reachable registry wins over one
+/// that wants credentials (F21); otherwise the first in list order.
 async fn probe_all(cluster: &Cluster, urls: Vec<String>, deadline: Instant) -> Option<Detected> {
-    let creds = kafka_credentials(cluster);
-    let probes = urls
-        .iter()
-        .map(|u| probe_url(cluster, u, creds.as_ref(), deadline));
-    futures::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .next()
+    let probes = urls.iter().map(|u| probe_url(cluster, u, deadline));
+    best(
+        futures::future::join_all(probes)
+            .await
+            .into_iter()
+            .flatten(),
+    )
 }
 
-/// The cluster's SASL user as (config value, resolved password), when it is a
-/// plain user/password mechanism and the cluster might share it with the
-/// registry (Redpanda does).
-fn kafka_credentials(cluster: &Cluster) -> Option<(Credentials, String)> {
-    if !matches!(
-        cluster.provider.as_deref(),
-        None | Some("redpanda" | "generic")
-    ) {
-        return None;
+fn best(hits: impl IntoIterator<Item = Detected>) -> Option<Detected> {
+    let mut first = None;
+    for h in hits {
+        if h.auth == DetectedAuth::None {
+            return Some(h);
+        }
+        first.get_or_insert(h);
     }
-    let s = cluster.sasl.as_ref()?;
-    let plain = matches!(
-        s.mechanism.to_ascii_uppercase().as_str(),
-        "" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512"
-    );
-    if !plain || s.username.is_empty() || s.password.is_empty() {
-        return None;
-    }
-    let password = secret::resolve(&s.password).ok()?;
-    Some((
-        Credentials {
-            username: s.username.clone(),
-            password: s.password.clone(),
-        },
-        password,
-    ))
+    first
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -235,70 +214,42 @@ enum Verdict {
     NotARegistry,
 }
 
-async fn probe_url(
-    cluster: &Cluster,
-    url: &str,
-    creds: Option<&(Credentials, String)>,
-    deadline: Instant,
-) -> Option<Detected> {
+async fn probe_url(cluster: &Cluster, url: &str, deadline: Instant) -> Option<Detected> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return None;
     }
-    let anonymous = tokio::time::timeout(remaining, verdict(cluster, url, None, remaining))
+    let anonymous = tokio::time::timeout(remaining, verdict(cluster, url, remaining))
         .await
         .unwrap_or(Verdict::NotARegistry);
-    match anonymous {
-        Verdict::Registry => Some(Detected {
-            url: url.into(),
-            auth: DetectedAuth::None,
-            credentials: None,
-        }),
-        Verdict::NotARegistry => None,
-        Verdict::AuthRequired => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some((cfg_creds, password)) = creds
-                && !remaining.is_zero()
-            {
-                let auth = RegistryAuth::Basic {
-                    username: cfg_creds.username.clone(),
-                    password: password.clone(),
-                };
-                let v =
-                    tokio::time::timeout(remaining, verdict(cluster, url, Some(auth), remaining))
-                        .await
-                        .unwrap_or(Verdict::NotARegistry);
-                if v == Verdict::Registry {
-                    return Some(Detected {
-                        url: url.into(),
-                        auth: DetectedAuth::KafkaCredentials,
-                        credentials: Some(cfg_creds.clone()),
-                    });
-                }
-            }
-            Some(Detected {
-                url: url.into(),
-                auth: DetectedAuth::Required,
-                credentials: None,
-            })
-        }
+    let auth = match anonymous {
+        Verdict::Registry => DetectedAuth::None,
+        Verdict::AuthRequired => DetectedAuth::Required,
+        Verdict::NotARegistry => return None,
+    };
+    Some(Detected {
+        url: url.into(),
+        auth,
+    })
+}
+
+/// True for a 401/403 whose body is a registry error (`error_code` 401xx /
+/// 403xx). Any other web server behind basic auth also answers 401/403 and must
+/// not be taken for a registry (F21).
+fn is_registry_auth_error(e: &RegistryError) -> bool {
+    match (e.status(), e.error_code()) {
+        (Some(401), Some(c)) => (40100..40200).contains(&c),
+        (Some(403), Some(c)) => (40300..40400).contains(&c),
+        _ => false,
     }
 }
 
 /// Asks `GET /mode` (and `/subjects`) and judges by the answer: only a
 /// registry returns `{"mode": ...}` or a JSON array of subjects.
-async fn verdict(
-    cluster: &Cluster,
-    url: &str,
-    auth: Option<RegistryAuth>,
-    timeout: Duration,
-) -> Verdict {
+async fn verdict(cluster: &Cluster, url: &str, timeout: Duration) -> Verdict {
     let mut cfg = RegistryConfig::new(url);
     cfg.timeout = timeout;
     cfg.retries = 0;
-    if let Some(a) = auth {
-        cfg.auth = a;
-    }
     if let Some(t) = &cluster.tls {
         cfg.tls.insecure = t.insecure;
         if !t.cafile.is_empty() {
@@ -310,12 +261,12 @@ async fn verdict(
     };
     match client.mode(None, false).await {
         Ok(_) => return Verdict::Registry,
-        Err(e) if e.is_auth() => return Verdict::AuthRequired,
+        Err(e) if is_registry_auth_error(&e) => return Verdict::AuthRequired,
         Err(_) => {}
     }
     match client.subjects(None, false).await {
         Ok(_) => Verdict::Registry,
-        Err(e) if e.is_auth() => Verdict::AuthRequired,
+        Err(e) if is_registry_auth_error(&e) => Verdict::AuthRequired,
         Err(_) => Verdict::NotARegistry,
     }
 }
@@ -350,7 +301,7 @@ async fn advertised_hosts(cluster: &Cluster, deadline: Instant) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Sasl, Tls};
+    use crate::config::Tls;
 
     fn cluster(brokers: &[&str]) -> Cluster {
         Cluster {
@@ -441,25 +392,38 @@ mod tests {
     }
 
     #[test]
-    fn kafka_credentials_only_for_user_password_mechanisms() {
-        let mut c = cluster(&["rp:9092"]);
-        c.provider = Some("redpanda".into());
-        c.sasl = Some(Sasl {
-            mechanism: "SCRAM-SHA-256".into(),
-            username: "u".into(),
-            password: "p".into(),
-            ..Default::default()
-        });
-        let (cfg, pw) = kafka_credentials(&c).unwrap();
-        assert_eq!((cfg.username.as_str(), pw.as_str()), ("u", "p"));
-        c.sasl.as_mut().unwrap().mechanism = "OAUTHBEARER".into();
-        assert!(kafka_credentials(&c).is_none());
-        c.sasl.as_mut().unwrap().mechanism = "PLAIN".into();
-        c.provider = Some("confluent".into());
-        assert!(
-            kafka_credentials(&c).is_none(),
-            "Confluent keys differ per resource"
+    fn unbracketed_ipv6_advertised_hosts_become_candidates() {
+        let c = cluster(&["kafka:9092"]);
+        let extra = vec!["fd00::5".to_string(), "::1".to_string()];
+        assert_eq!(
+            candidates(&c, &extra, &[8081]),
+            [
+                "http://kafka:8081",
+                "http://[fd00::5]:8081",
+                "http://[::1]:8081"
+            ]
         );
+    }
+
+    #[test]
+    fn best_prefers_an_anonymous_registry() {
+        let hit = |u: &str, auth| Detected {
+            url: u.into(),
+            auth,
+        };
+        let got = best([
+            hit("http://a", DetectedAuth::Required),
+            hit("http://b", DetectedAuth::None),
+        ])
+        .unwrap();
+        assert_eq!(got.url, "http://b");
+        let got = best([
+            hit("http://a", DetectedAuth::Required),
+            hit("http://c", DetectedAuth::Required),
+        ])
+        .unwrap();
+        assert_eq!(got.url, "http://a");
+        assert!(best([]).is_none());
     }
 
     #[test]
@@ -469,6 +433,8 @@ mod tests {
             ("a", "a"),
             ("[fe80::1]:9092", "fe80::1"),
             ("PLAINTEXT://a:9092", "a"),
+            ("::1", "::1"),
+            ("fd00::5", "fd00::5"),
         ] {
             assert_eq!(host_of(b), h, "{b}");
         }

@@ -159,3 +159,37 @@ fn tiny_and_odd_sizes_never_panic() {
         }
     }
 }
+
+fn draw(app: &mut kaf_tui::app::App, w: u16, h: u16) {
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+    for _ in 0..2 {
+        term.draw(|f| {
+            let area = f.area();
+            kaf_tui::ui::render(app, area, f.buffer_mut());
+        })
+        .expect("draw");
+    }
+}
+
+/// Audit F36: the empty palette drew ten rows past the popup on 12-14 rows.
+#[test]
+fn empty_palette_on_short_terminals_never_panics() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for h in 12..=16 {
+        let mut app = screens::build("topics", ThemeKind::Dark, ColorDepth::TrueColor);
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        draw(&mut app, 40, h);
+    }
+}
+
+/// Audit F35: the plan's apply error wrote below the clamped popup.
+#[test]
+fn plan_with_error_on_short_terminals_never_panics() {
+    for h in 12..=16 {
+        let mut app = screens::build("plan", ThemeKind::Dark, ColorDepth::TrueColor);
+        if let Some(kaf_tui::app::Overlay::Plan(p)) = &mut app.overlay {
+            p.error = Some(("boom".into(), vec!["one".into(), "two".into()]));
+        }
+        draw(&mut app, 60, h);
+    }
+}

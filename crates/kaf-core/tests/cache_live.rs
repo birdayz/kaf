@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kaf_cache::{Isolation, RecordCache};
 use kaf_core::cache::{
@@ -41,14 +41,6 @@ async fn client(b: String) -> Arc<Client> {
             .await
             .expect("connect"),
     )
-}
-
-fn unique(prefix: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    format!("cache-{prefix}-{n}")
 }
 
 async fn create(c: &Client, name: &str, partitions: i32, configs: Vec<(String, String)>) {
@@ -128,8 +120,9 @@ fn opts(topic: &str) -> ConsumeOptions {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("consume");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-consume"));
     create(&c, &topic, 3, vec![]).await;
     produce(&c, &topic, 3000, "v").await;
     let dir = tempfile::tempdir().expect("tmp");
@@ -210,15 +203,14 @@ async fn consume_through_the_cache_matches_the_broker_cold_and_warm() {
     .await;
     assert_eq!(brief(&got), brief(&want));
     assert_eq!(want.len(), 120);
-
-    c.delete_topics(&[topic]).await.expect("delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_merge_by_time_and_search_finds_everything() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("window");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-window"));
     create(&c, &topic, 3, vec![]).await;
     produce(&c, &topic, 1500, "w").await;
     let dir = tempfile::tempdir().expect("tmp");
@@ -269,6 +261,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
         from: BTreeMap::new(),
         until: BTreeMap::new(),
         limit: usize::MAX,
+        per_partition: false,
     };
     async fn collect(ct: &Arc<CachedTopic>, spec: SearchSpec) -> (Vec<ConsumedRecord>, usize) {
         let mut rx = ct.search(spec);
@@ -322,18 +315,19 @@ async fn windows_merge_by_time_and_search_finds_everything() {
             from: BTreeMap::new(),
             until: BTreeMap::new(),
             limit: 2,
+            per_partition: false,
         },
     )
     .await;
     assert_eq!(newest.len(), 2);
-    c.delete_topics(&[topic]).await.expect("delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("recreate");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-recreate"));
     create(&c, &topic, 1, vec![]).await;
     produce(&c, &topic, 300, "old").await;
     let dir = tempfile::tempdir().expect("tmp");
@@ -411,14 +405,14 @@ async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
         2,
         "old and new topic directories"
     );
-    c.delete_topics(&[topic]).await.expect("delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_committed_cache_equals_the_broker_view_with_transactions() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("txn");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-txn"));
     create(&c, &topic, 1, vec![]).await;
     for (i, commit) in [true, false, true, false].into_iter().enumerate() {
         let p = c
@@ -470,14 +464,14 @@ async fn read_committed_cache_equals_the_broker_view_with_transactions() {
     }
     let usage = cache.usage().expect("usage");
     assert_eq!(usage.len(), 1);
-    c.delete_topics(&[topic]).await.expect("delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn simulated_log_truncation_is_detected_with_leader_epochs() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("trunc");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-trunc"));
     create(&c, &topic, 1, vec![]).await;
     produce(&c, &topic, 100, "real").await;
     let dir = tempfile::tempdir().expect("tmp");
@@ -526,21 +520,24 @@ async fn simulated_log_truncation_is_detected_with_leader_epochs() {
     assert!(!part.covers(100..101), "ghost extent dropped");
     assert!(part.covers(0..100), "real data kept");
     assert!(part.get(100).is_none());
-    c.delete_topics(&[topic]).await.expect("delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compacted_topics_are_revalidated_each_session() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("compact");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-compact"));
     create(
         &c,
         &topic,
         1,
         vec![
             ("cleanup.policy".into(), "compact".into()),
-            ("segment.ms".into(), "100".into()),
+            // The producer fixture reuses historical CreateTime timestamps for
+            // each batch. Use the broker clock so the second batch rolls the log.
+            ("message.timestamp.type".into(), "LogAppendTime".into()),
+            ("segment.ms".into(), "1000".into()),
             ("min.cleanable.dirty.ratio".into(), "0.01".into()),
             ("min.compaction.lag.ms".into(), "0".into()),
         ],
@@ -558,11 +555,13 @@ async fn compacted_topics_are_revalidated_each_session() {
         ct.read(0, b0.low..b0.high, &b0).await.expect("read").len(),
         200
     );
-    // Let the cleaner run (it needs a rolled segment: write a bit more).
+    // Roll exactly once; more writes while polling could cause additional
+    // compaction between the cached and uncached reads below.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    produce(&c, &topic, 5, "c2").await;
     let mut compacted = false;
-    for _ in 0..24 {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        produce(&c, &topic, 5, "c2").await;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let mut s = c.consume(&opts(&topic)).await.expect("consume");
         let mut n = 0;
         while let Some(b) = s.next_batch().await.expect("b") {
@@ -575,7 +574,6 @@ async fn compacted_topics_are_revalidated_each_session() {
     }
     if !compacted {
         eprintln!("the broker's log cleaner did not compact within 2 minutes; skipping the check");
-        c.delete_topics(&[topic]).await.expect("delete");
         return;
     }
     // A new session sees exactly what the broker has now.
@@ -590,14 +588,14 @@ async fn compacted_topics_are_revalidated_each_session() {
         want.extend(b);
     }
     assert_eq!(brief(&got), brief(&want));
-    c.delete_topics(&[topic]).await.expect("delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     let Some(b) = brokers() else { return };
+    let cleanup = kaf_testkit::Cleanup::new(&b);
     let c = client(b).await;
-    let topic = unique("view");
+    let topic = cleanup.topic(kaf_testkit::unique("records-it-cache-view"));
     create(&c, &topic, 3, vec![]).await;
     produce(&c, &topic, 2000, "x").await;
     let dir = tempfile::tempdir().expect("tmp");
@@ -736,5 +734,4 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
         }
     }
     assert!(back >= 19, "walking back finds the earlier ones ({back})");
-    c.delete_topics(&[topic]).await.expect("delete");
 }

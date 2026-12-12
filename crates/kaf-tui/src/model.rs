@@ -242,6 +242,10 @@ pub struct RecordRow {
     /// Schema Registry info of the decoded key / value, if any.
     pub key_schema: Option<SchemaChip>,
     pub value_schema: Option<SchemaChip>,
+    /// Which of the key, value and headers are shown as a hex preview because
+    /// the bytes are not UTF-8 (`key`, `value`, `header NAME`). Those texts are
+    /// not the data, so the record is not copied into a produce form (F34).
+    pub binary: Vec<String>,
 }
 
 /// The schema a key or value was decoded with ("schema chip").

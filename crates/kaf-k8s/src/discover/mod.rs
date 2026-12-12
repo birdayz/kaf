@@ -347,6 +347,21 @@ mod tests {
     }
 
     #[test]
+    fn redpanda_sasl_authentication_method_resolves_to_the_mechanism() {
+        let objs = fixture("redpanda.yaml");
+        let by_name = |n: &str| {
+            let rp = objs.iter().find(|o| o["metadata"]["name"] == n).unwrap();
+            redpanda::parse(rp, &[]).listeners.remove(0)
+        };
+        let explicit = by_name("explicit-sasl");
+        assert_eq!(explicit.auth, Auth::ScramSha256);
+        assert_eq!(explicit.security_protocol(), "SASL_SSL");
+        assert_eq!(by_name("default-mechanism").auth, Auth::ScramSha512);
+        // `none` wins even when SASL is enabled elsewhere in the values.
+        assert_eq!(by_name("method-none").auth, Auth::None);
+    }
+
+    #[test]
     fn confluent_for_kubernetes() {
         let objs = fixture("confluent.yaml");
         let (kafkas, srs): (Vec<_>, Vec<_>) = objs.into_iter().partition(|o| o["kind"] == "Kafka");

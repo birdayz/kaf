@@ -127,7 +127,8 @@ impl Runner<'_> {
             insecure: cfg.tls.insecure,
             ..Default::default()
         };
-        let setup = match TlsSetup::load(&spec) {
+        // Trust roots as the registry client builds them: OS roots plus the CAs.
+        let setup = match TlsSetup::load_registry(&spec) {
             Ok(s) => s,
             Err(e) => {
                 self.record(p.fail(e).hint(
@@ -227,10 +228,14 @@ impl Runner<'_> {
                 None
             }
         };
+        // A missing endpoint (404: no context support) is not a failed request
+        // (permissions, 5xx, timeout): only the former means "no contexts".
+        let mut contexts_failed = false;
         let contexts = match client.contexts().await {
             Ok(c) => Some(c),
             Err(e) if e.is_not_found() => None,
             Err(e) => {
+                contexts_failed = true;
                 details.push(format!("cannot list contexts: {e}"));
                 None
             }
@@ -276,15 +281,15 @@ impl Runner<'_> {
             ));
             let wanted = client.context();
             if wanted != kaf_codec::subject::DEFAULT_CONTEXT && !c.iter().any(|x| x == wanted) {
-                warn = Some(format!(
+                warn.get_or_insert(format!(
                     "The configured context {wanted:?} does not exist in this registry; schema \
                      lookups will fall back to the default context. Contexts: {}.",
                     c.join(", ")
                 ));
                 details.push(format!("configured context {wanted:?} not found"));
             }
-        } else if context != kaf_codec::subject::DEFAULT_CONTEXT {
-            warn = Some(format!(
+        } else if context != kaf_codec::subject::DEFAULT_CONTEXT && !contexts_failed {
+            warn.get_or_insert(format!(
                 "schema-registry.context is {context:?} but this registry has no contexts (it is not a Confluent-compatible registry with context support)."
             ));
         }

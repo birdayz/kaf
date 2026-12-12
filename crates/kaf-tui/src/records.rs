@@ -35,6 +35,11 @@ fn chip(d: Option<&Decoded>) -> Option<SchemaChip> {
     })
 }
 
+/// Whether `text` shows the bytes as a hex preview instead of themselves.
+fn is_binary(b: Option<&[u8]>) -> bool {
+    b.is_some_and(|b| std::str::from_utf8(b).is_err())
+}
+
 /// A schema-decoded value is shown as its JSON; everything else as text.
 fn shown(bytes: Option<&[u8]>, decoded: Option<&Decoded>) -> Option<String> {
     match decoded {
@@ -46,7 +51,21 @@ fn shown(bytes: Option<&[u8]>, decoded: Option<&Decoded>) -> Option<String> {
 /// The display form of a record.
 pub fn row(d: &DecodedRecord) -> RecordRow {
     let r = &d.record;
+    let undecoded = |x: Option<&Decoded>| x.is_none_or(|x| x.schema.is_none());
+    let mut binary = Vec::new();
+    if undecoded(d.key.as_ref()) && is_binary(r.key.as_deref()) {
+        binary.push("key".to_string());
+    }
+    if undecoded(d.value.as_ref()) && is_binary(r.value.as_deref()) {
+        binary.push("value".to_string());
+    }
+    for h in &r.headers {
+        if is_binary(h.value.as_deref()) {
+            binary.push(format!("header {}", h.key));
+        }
+    }
     RecordRow {
+        binary,
         partition: r.partition,
         offset: r.offset,
         timestamp_ms: r.timestamp,
@@ -99,6 +118,23 @@ mod tests {
             Some("⟨binary, 2 B⟩ ff 00")
         );
         assert_eq!(text(None), None);
+    }
+
+    #[test]
+    fn binary_fields_are_flagged_so_they_are_not_copied_as_preview_text() {
+        // Review F34: the hex preview is not the data.
+        let mut rec = record(Some(&[0xff, 0x01]), Some(&[0xff, 0x00]));
+        rec.record
+            .headers
+            .push(Header::new("raw", Some(Bytes::from_static(&[0x80]))));
+        let r = row(&rec);
+        assert_eq!(r.binary, vec!["key", "value", "header raw"]);
+        let r = row(&record(Some(b"k"), Some(b"v")));
+        assert!(r.binary.is_empty());
+        assert!(
+            row(&record(None, None)).binary.is_empty(),
+            "null is not binary"
+        );
     }
 
     #[test]

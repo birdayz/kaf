@@ -76,3 +76,44 @@ spec:
   cluster:
     clusterRef:
       name: another-cluster
+---
+# Listener method spelled as in the chart: "sasl" plus the configured mechanism.
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: Redpanda
+metadata:
+  name: explicit-sasl
+  namespace: rp
+spec:
+  clusterSpec:
+    auth:
+      sasl:
+        enabled: true
+        mechanism: SCRAM-SHA-256
+    listeners:
+      kafka:
+        authenticationMethod: sasl
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: Redpanda
+metadata:
+  name: default-mechanism
+  namespace: rp
+spec:
+  clusterSpec:
+    listeners:
+      kafka:
+        authenticationMethod: sasl
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: Redpanda
+metadata:
+  name: method-none
+  namespace: rp
+spec:
+  clusterSpec:
+    auth:
+      sasl:
+        enabled: true
+    listeners:
+      kafka:
+        authenticationMethod: none

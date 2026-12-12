@@ -117,6 +117,22 @@ grep -q "checksum mismatch" "$work/out.log" || fail "no checksum message"
 cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
 ok "checksum mismatch aborts"
 
+# 5b. SHA256SUMS line format: text (two spaces) and binary (" *") are accepted, anything else is "no entry"
+arch="kaf_${tag}_linux_amd64.tar.gz"
+h=$(sed -n "s/^\([0-9a-f]\{64\}\)  $arch\$/\1/p" "$work/SHA256SUMS.good")
+[ -n "$h" ] || fail "no hash for $arch in the fixture"
+printf '%s *%s\n' "$h" "$arch" > "$release/SHA256SUMS"
+run --version $tag -d "$work/home/bin-mode" || fail "binary-mode SHA256SUMS rejected"
+n=0
+for bad in "$h $arch" "${h%?}  $arch" "$h  x$arch" "$h  ${arch}x" "$h   $arch"; do
+  n=$((n + 1))
+  printf '%s\n' "$bad" > "$release/SHA256SUMS"
+  run --version $tag -d "$work/home/badfmt$n" && fail "malformed SHA256SUMS line accepted: $bad"
+  grep -q "SHA256SUMS has no entry" "$work/out.log" || fail "no 'no entry' message for: $bad"
+done
+cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
+ok "SHA256SUMS: text and binary delimiters accepted, malformed lines rejected"
+
 # 6. Signature: a cosign that verifies, one that refuses, and --require-signature without cosign
 printf '{}' > "$release/SHA256SUMS.sigstore.json"
 mkdir -p "$work/cosign-ok" "$work/cosign-bad"

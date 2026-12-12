@@ -350,7 +350,14 @@ impl Output for ConsumeOutput {
 /// are returned instead of a timeout.
 const READ_BUDGET: Duration = Duration::from_millis(CONSUME_DEADLINE.as_millis() as u64 * 8 / 10);
 
+/// Read cutoff measured from the start of the tool call, so connection and
+/// setup time counts against the budget (review F26).
+fn read_deadline(started: tokio::time::Instant) -> tokio::time::Instant {
+    started + READ_BUDGET
+}
+
 pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, ToolError> {
+    let started = tokio::time::Instant::now();
     let start = args
         .start
         .as_deref()
@@ -407,6 +414,7 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
         exact,
         max_value,
         limit,
+        read_deadline(started),
     )
     .await;
     let source = stream.source().to_string();
@@ -442,13 +450,13 @@ async fn read_records(
     exact: bool,
     max_value: usize,
     limit: usize,
+    deadline: tokio::time::Instant,
 ) -> Result<(Vec<Record>, Positions, bool), kaf_core::client::Error> {
     let mut next: Positions = stream
         .ranges()
         .iter()
         .map(|r| (r.partition, (r.start.unwrap_or(r.low), r.end)))
         .collect();
-    let deadline = tokio::time::Instant::now() + READ_BUDGET;
     let mut out = Vec::new();
     loop {
         let Ok(batch) = tokio::time::timeout_at(deadline, stream.next_batch()).await else {
@@ -458,18 +466,25 @@ async fn read_records(
             return Ok((out, next, false));
         };
         for rec in batch {
-            if let Some(p) = next.get_mut(&rec.partition) {
-                p.0 = rec.offset + 1;
+            // A ready future (or an exact read) may never yield to timeout_at.
+            if tokio::time::Instant::now() >= deadline {
+                return Ok((out, next, true));
             }
+            let (partition, offset) = (rec.partition, rec.offset);
             let d = if exact {
                 DecodedRecord::plain(rec)
             } else {
                 // Decoding may fetch schemas from the registry: stay in budget.
+                // The position is not advanced yet, so the interrupted record
+                // is returned again on continuation (review F27).
                 match tokio::time::timeout_at(deadline, DecodedRecord::decode(rec, decoder)).await {
                     Ok(d) => d,
                     Err(_) => return Ok((out, next, true)),
                 }
             };
+            if let Some(p) = next.get_mut(&partition) {
+                p.0 = offset + 1;
+            }
             if !filter.matches(&d.record, d.value.as_ref().map(|v| v.json.get())) {
                 continue;
             }
@@ -864,12 +879,8 @@ pub async fn produce(ctx: &Ctx, args: ProduceArgs) -> Result<ProduceOutput, Tool
         }
     }
     let n = client.partition_count(&args.topic).await.map_err(err)?;
-    if let Some(p) = records.iter().filter_map(|r| r.partition).find(|&p| p >= n) {
-        return Err(ToolError::invalid(format!(
-            "topic {} has {n} partition{}; partition {p} does not exist",
-            args.topic,
-            plural(n as usize)
-        )));
+    if let Some(e) = check_partitions(&args.topic, &records, n) {
+        return Err(e);
     }
     let results = if args.dry_run {
         records
@@ -939,9 +950,43 @@ pub async fn produce(ctx: &Ctx, args: ProduceArgs) -> Result<ProduceOutput, Tool
     })
 }
 
+/// Rejects explicit partitions outside `0..n` before anything is written
+/// (review F28: negative values used to pass and fail mid-batch).
+fn check_partitions(topic: &str, records: &[ClientRecord], n: i32) -> Option<ToolError> {
+    let p = records
+        .iter()
+        .filter_map(|r| r.partition)
+        .find(|&p| !(0..n).contains(&p))?;
+    Some(ToolError::invalid(if p < 0 {
+        format!("partition {p} is negative; partitions start at 0")
+    } else {
+        format!(
+            "topic {topic} has {n} partition{}; partition {p} does not exist",
+            plural(n as usize)
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_and_out_of_range_partitions_are_rejected() {
+        let rec = |p| ClientRecord {
+            partition: p,
+            ..ClientRecord::default()
+        };
+        assert!(check_partitions("t", &[rec(None), rec(Some(2))], 3).is_none());
+        assert!(check_partitions("t", &[rec(None), rec(Some(-1))], 3).is_some());
+        assert!(check_partitions("t", &[rec(Some(3))], 3).is_some());
+    }
+
+    #[test]
+    fn read_deadline_counts_from_call_start() {
+        let started = tokio::time::Instant::now();
+        assert_eq!(read_deadline(started) - started, READ_BUDGET);
+    }
 
     #[test]
     fn starts() {

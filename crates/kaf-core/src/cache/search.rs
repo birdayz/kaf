@@ -94,8 +94,13 @@ pub struct SearchSpec {
     /// inclusive lower bound for backward ones); a partition without an entry
     /// is searched to its end. Lets callers search in rounds.
     pub until: std::collections::BTreeMap<i32, i64>,
-    /// Stop after this many matches in total.
+    /// Stop after this many matches in total, or in each partition when
+    /// `per_partition` is set.
     pub limit: usize,
+    /// Count `limit` per partition instead of across all of them, so a
+    /// partition with many early hits cannot starve the others (a merged
+    /// "nearest match" needs the first hit of every partition).
+    pub per_partition: bool,
 }
 
 /// Progress of one partition.
@@ -207,8 +212,15 @@ impl CachedTopic {
         }
         let part = self.part(b.partition);
         let matcher = spec.pattern.matcher();
+        // Matches sent by this partition.
+        let mut mine = 0usize;
         for chunk in chunks {
-            if found.load(Ordering::Relaxed) >= spec.limit || tx.is_closed() {
+            let used = if spec.per_partition {
+                mine
+            } else {
+                found.load(Ordering::Relaxed)
+            };
+            if used >= spec.limit || tx.is_closed() {
                 return Ok(());
             }
             let mut hits: Vec<ConsumedRecord> = Vec::new();
@@ -252,9 +264,15 @@ impl CachedTopic {
                 hits.reverse();
             }
             for h in hits {
-                if found.fetch_add(1, Ordering::Relaxed) >= spec.limit {
+                let used = if spec.per_partition {
+                    mine
+                } else {
+                    found.fetch_add(1, Ordering::Relaxed)
+                };
+                if used >= spec.limit {
                     return Ok(());
                 }
+                mine += 1;
                 if tx.send(SearchEvent::Match(h)).await.is_err() {
                     return Ok(());
                 }

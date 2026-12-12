@@ -659,6 +659,38 @@ async fn consume_as_group_commits_only_on_request() {
 }
 
 #[tokio::test]
+async fn consume_max_messages_zero_prints_nothing() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b);
+    let t = env.topic("maxzero", 1).await;
+    env.ok(&["produce", &t], b"a\nb\nc\n");
+    // Same as -l 0: the limit is checked before a record is written.
+    let out = env.ok(&["consume", &t, "--max-messages", "0", "-o", "value"], b"");
+    assert!(out.trim().is_empty(), "{out:?}");
+    let out = env.ok(&["consume", &t, "--max-messages", "1", "-o", "value"], b"");
+    assert_eq!(out.lines().count(), 1, "{out:?}");
+}
+
+/// Stops the child on drop, so a failed assertion cannot leak a group member.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-INT", &self.0.id().to_string()])
+            .status();
+        for _ in 0..50 {
+            if self.0.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
 async fn consume_refuses_to_join_a_live_group_without_yes() {
     let Some(b) = brokers() else { return };
     let env = Env::new(b.clone());
@@ -667,14 +699,16 @@ async fn consume_refuses_to_join_a_live_group_without_yes() {
     let group = env.cleanup.group(unique("g-live"));
 
     // A long-running member of the group.
-    let mut follower = Command::new(kaf_bin())
-        .args(["-b", &b, "consume", &t, "-g", &group, "-f", "-o", "value"])
-        .env("KAF_CONFIG", env.config.path().join("config"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let follower = KillOnDrop(
+        Command::new(kaf_bin())
+            .args(["-b", &b, "consume", &t, "-g", &group, "-f", "-o", "value"])
+            .env("KAF_CONFIG", env.config.path().join("config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let mut live = false;
     for _ in 0..100 {
         if group_members(&b, &group).await > 0 {
@@ -717,17 +751,8 @@ async fn consume_refuses_to_join_a_live_group_without_yes() {
     .unwrap();
     assert!(ok, "{err}");
 
-    // Interrupt like a user would: the consumer leaves the group, so the group
-    // can be deleted right away (SIGKILL leaves a member until its session ends).
-    let _ = Command::new("kill")
-        .args(["-INT", &follower.id().to_string()])
-        .status();
-    for _ in 0..50 {
-        if follower.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    follower.kill().unwrap();
-    follower.wait().ok();
+    // Interrupt like a user would (the guard sends SIGINT and waits): the
+    // consumer leaves the group, so it can be deleted right away (SIGKILL leaves
+    // a member until its session ends).
+    drop(follower);
 }

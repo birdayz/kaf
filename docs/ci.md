@@ -28,7 +28,9 @@ cargo test --workspace --locked
 ```
 
 (without these variables the suites skip; `just test-all` does the same locally). The tests name their
-resources with `kaf-testkit` and delete them when done. The job runs the marked README examples against the brokers
+resources with `kaf-testkit` and delete them when done. The job checks for skip diagnostics and requires
+the cross-client round trip (via `uv`) and actual log compaction. Only Kubernetes skips are allowed here.
+It also runs the marked README examples against the brokers
 (`KAF=target/debug/kaf python3 scripts/check-readme.py` with the same environment), the compatibility
 smoke test and a separate **required** desktop scale test before `kaf-test-sweep` checks for leaks. Creating
 3,000 partitions at once can delay metadata updates for other topics past their timeouts. The ordinary

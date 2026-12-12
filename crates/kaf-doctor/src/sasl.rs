@@ -187,6 +187,10 @@ fn mac<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Largest SCRAM iteration count accepted from a server. Kafka brokers cap it at
+/// 16384; this leaves headroom for other implementations.
+const MAX_SCRAM_ITERATIONS: u32 = 100_000;
+
 /// Client side of SCRAM (RFC 5802), without channel binding.
 pub(crate) struct Scram {
     hash: Hash,
@@ -235,6 +239,13 @@ impl Scram {
             .map_err(|_| "invalid iteration count")?;
         if iterations == 0 {
             return Err("invalid iteration count 0".into());
+        }
+        // PBKDF2 runs synchronously (a request timeout cannot preempt it), so
+        // a hostile or broken endpoint must not choose an unbounded count.
+        if iterations > MAX_SCRAM_ITERATIONS {
+            return Err(format!(
+                "server asks for {iterations} SCRAM iterations (more than the {MAX_SCRAM_ITERATIONS} kaf accepts; Kafka brokers use at most 16384): this is not a normal Kafka listener"
+            ));
         }
 
         let h = self.hash;
@@ -305,6 +316,9 @@ mod tests {
         );
         assert!(c.client_final("e=invalid-proof").is_err());
         assert!(c.client_final("r=abcdef,s=AAAA,i=0").is_err());
+        let e = c.client_final("r=abcdef,s=AAAA,i=4294967295").unwrap_err();
+        assert!(e.contains("4294967295") && e.contains("100000"), "{e}");
+        assert!(c.client_final("r=abcdef,s=AAAA,i=100001").is_err());
         assert!(c.client_final("r=abcdef,s=AAAA,i=4096").is_ok());
     }
 }
