@@ -34,6 +34,8 @@ env:
   CARGO_NET_RETRY: 10
   RUST_BACKTRACE: short
   # Caches are written by runs on the default branch only; PRs read them.
+  # Smaller debug builds (GPUI is large); backtraces keep their line numbers.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   SAVE_CACHE: ${{ github.ref == 'refs/heads/rust-rewrite' || github.ref == 'refs/heads/master' }}
 
 jobs:
@@ -79,6 +81,9 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: scripts/ci/gpui-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ env.SAVE_CACHE }}
@@ -109,6 +114,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: scripts/ci/gpui-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ env.SAVE_CACHE }}
@@ -177,6 +185,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: scripts/ci/gpui-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: msrv-${{ steps.msrv.outputs.version }}
