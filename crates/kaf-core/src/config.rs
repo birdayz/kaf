@@ -461,11 +461,16 @@ impl Config {
             create_private_dir(dir).map_err(err)?;
         }
         let text = serde_yaml_ng::to_string(self).map_err(|e| err(std::io::Error::other(e)))?;
-        let mut tmp = tempfile_in(dir).map_err(err)?;
-        tmp.1.write_all(text.as_bytes()).map_err(err)?;
-        tmp.1.sync_all().map_err(err)?;
-        drop(tmp.1);
-        fs::rename(&tmp.0, path).map_err(err)?;
+        let (tmp_path, mut file) = tempfile_in(dir).map_err(err)?;
+        // The temporary file holds the whole config, secrets included: it is
+        // removed on every failure path (audit F57).
+        let guard = TempGuard(tmp_path);
+        file.write_all(text.as_bytes()).map_err(err)?;
+        file.sync_all().map_err(err)?;
+        // Close before renaming: Windows cannot rename or delete an open file.
+        drop(file);
+        fs::rename(&guard.0, path).map_err(err)?;
+        guard.keep();
         Ok(())
     }
 
@@ -530,6 +535,22 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)
+}
+
+/// Deletes the temporary config file unless [`TempGuard::keep`] is called.
+struct TempGuard(PathBuf);
+
+impl TempGuard {
+    /// The file was renamed into place; nothing left to clean up.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn tempfile_in(dir: &Path) -> std::io::Result<(PathBuf, fs::File)> {
@@ -658,6 +679,44 @@ clusters:
             explicit: false,
         };
         assert!(Config::load(&default).unwrap().clusters.is_empty());
+    }
+
+    #[test]
+    fn failed_save_leaves_no_temporary_file() {
+        // A directory at the target makes the final rename fail (on Unix and
+        // Windows) after the temporary file was written (audit F57).
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config");
+        fs::create_dir(&target).unwrap();
+        let at = ConfigPath {
+            path: target,
+            explicit: true,
+        };
+        let mut c = Config::default();
+        c.add_cluster(Cluster {
+            name: "a".into(),
+            brokers: vec!["h:1".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(c.save(&at), Err(ConfigError::Write { .. })));
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, ["config"], "{leftovers:?}");
+    }
+
+    #[test]
+    fn successful_save_leaves_only_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = ConfigPath {
+            path: dir.path().join("config"),
+            explicit: true,
+        };
+        Config::default().save(&at).unwrap();
+        Config::default().save(&at).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

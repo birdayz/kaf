@@ -173,6 +173,16 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
             add::add(ctx, cluster, &a.common, &[], false).await
         }
         ConfigCmd::RemoveCluster { name } => {
+            // Confirm before anything changes: the keychain secrets may be the
+            // only copy of a password (-y/--yes, alias --noconfirm, skips).
+            let Some(existing) = ctx.config.cluster(&name) else {
+                bail!("cluster {name:?} not found in config; run `kaf config get-clusters`");
+            };
+            let question = remove_question(&name, existing);
+            if !crate::confirm::confirm(&question, ctx.yes)? {
+                eprintln!("Cancelled; nothing was removed.");
+                return Ok(());
+            }
             let removed = ctx.config.remove_cluster(&name)?;
             ctx.config.save(&ctx.config_path)?;
             eprintln!("Removed cluster {name:?}.");
@@ -218,6 +228,21 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
 fn redact(v: &mut String) {
     if !v.is_empty() && !secret::is_reference(v) {
         *v = "REDACTED".into();
+    }
+}
+
+/// The confirmation question of `remove-cluster`; names the keychain entries
+/// that go with the cluster.
+fn remove_question(name: &str, cluster: &Cluster) -> String {
+    let refs = onboarding::owned_keyring_refs(cluster);
+    if refs.is_empty() {
+        format!("Remove cluster {name:?} from the config?")
+    } else {
+        format!(
+            "Remove cluster {name:?} and delete {} secret{} stored for it in the OS keychain?",
+            refs.len(),
+            if refs.len() == 1 { "" } else { "s" }
+        )
     }
 }
 
@@ -519,6 +544,24 @@ mod tests {
         ] {
             assert!(check_config(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn remove_question_mentions_keychain_secrets() {
+        let mut c = Cluster {
+            name: "prod".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            remove_question("prod", &c),
+            "Remove cluster \"prod\" from the config?"
+        );
+        c.sasl = Some(kaf_core::config::Sasl {
+            password: "keyring:kaf/prod/sasl".into(),
+            ..Default::default()
+        });
+        let q = remove_question("prod", &c);
+        assert!(q.contains("delete 1 secret stored"), "{q}");
     }
 
     #[test]

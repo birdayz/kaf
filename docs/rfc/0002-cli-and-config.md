@@ -144,7 +144,7 @@ Implementation notes (records, amended with the implementation):
 | `config select-cluster` (alias `ls`) | same | = | fuzzy picker; lists clusters instead when stdout is not a TTY or `-o` is given |
 | `config get-clusters` | same | = | adds provider and brokers columns; no alias (`ls` stays with `select-cluster`, as in 0.2) |
 | `config current-context` | same | = | |
-| `config remove-cluster N` | same | = | also removes keychain secrets |
+| `config remove-cluster N` | same | Δ | confirms on a TTY (`-y`/`--noconfirm` skips; refuses without a TTY unless `-y`); also removes keychain secrets |
 | `config import ccloud` | same | Δ | idempotent upsert of cluster `ccloud` (audit S7); plus `import rpk [PROFILE]`, `import properties FILE` |
 | | `config add` | + | interactive onboarding wizard |
 | | `config edit`, `config view` | + | `view` redacts secrets |
