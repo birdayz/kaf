@@ -458,6 +458,10 @@ async fn run(
             }
             let p = rec.partition;
             let count = per_partition.entry(p).or_default();
+            // --max-messages 0 prints nothing, like -l 0 (checked before writing).
+            if a.max_messages.is_some_and(|m| printed >= m) {
+                break 'outer;
+            }
             if a.limit_messages.is_some_and(|l| *count >= l) {
                 continue;
             }
