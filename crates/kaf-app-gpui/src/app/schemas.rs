@@ -258,13 +258,19 @@ impl SubjectState {
             return;
         };
         self.schema_lines = line_cells(&cur.format, &cur.schema, ChangeTag::Equal);
-        let Some(old) = base else {
+        let Some(other) = base else {
             self.diff_note = Some(if self.sel == 0 {
                 "This is the first version; there is nothing to compare with.".into()
             } else {
                 "This is the latest version.".into()
             });
             return;
+        };
+        // Always diff older -> newer, whichever of the two is selected.
+        let (old, cur) = if other.version > cur.version {
+            (cur, other)
+        } else {
+            (other, cur)
         };
         let diff = TextDiff::from_lines(&old.schema, &cur.schema);
         let (mut on, mut nn) = (0usize, 0usize);

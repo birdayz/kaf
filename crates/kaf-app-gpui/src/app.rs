@@ -130,6 +130,8 @@ pub struct Perf {
     recent_cpu: Vec<f32>,
     pub first_paint: Option<Duration>,
     pub recording: bool,
+    /// Frames painted so far (tests assert that views render).
+    pub frames: u64,
 }
 
 impl Perf {
@@ -139,6 +141,7 @@ impl Perf {
 
     fn painted(&mut self, process_start: Instant) {
         let now = Instant::now();
+        self.frames += 1;
         if self.first_paint.is_none() {
             self.first_paint = Some(process_start.elapsed());
         }
@@ -3826,3 +3829,6 @@ fn resize_edge(
 fn window_focus_browse(this: &mut KafApp, w: &mut Window, cx: &mut Context<KafApp>) {
     w.focus(&this.browse_focus, cx);
 }
+
+#[cfg(test)]
+mod tests;

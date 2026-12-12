@@ -109,6 +109,7 @@ pub enum Msg {
     },
 }
 
+#[derive(Debug)]
 pub enum Cmd {
     Probe(usize),
     ListTopics(usize),

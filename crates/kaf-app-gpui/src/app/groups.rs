@@ -979,6 +979,11 @@ fn range_text(ps: &[i32]) -> String {
     out.join(", ")
 }
 
+#[cfg(test)]
+pub fn range_text_for_test(ps: &[i32]) -> String {
+    range_text(ps)
+}
+
 fn kind_label(kind: &str) -> String {
     match kind {
         "consumer" => "KIP-848".into(),
