@@ -3,7 +3,7 @@
 //! without it.
 
 use std::process::{Command, Output};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 fn kaf(dir: &std::path::Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_kaf"));
@@ -192,11 +192,10 @@ fn completes_topics_and_groups_of_the_cluster() {
         return;
     };
     let dir = sandbox();
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let topic = format!("release-compl-{n}");
+    // Swept prefix (kaf_testkit::TEST_PREFIXES) and a guard that deletes the
+    // topic even when an assertion below fails.
+    let cleanup = kaf_testkit::Cleanup::new(&brokers);
+    let topic = cleanup.topic(kaf_testkit::unique("review-compl"));
     let ok = kaf(dir.path())
         .args(["-b", &brokers, "topic", "create", &topic, "-p", "1"])
         .status()
@@ -205,7 +204,7 @@ fn completes_topics_and_groups_of_the_cluster() {
 
     let names = complete(
         dir.path(),
-        &["-b", &brokers, "topic", "describe", "release-compl-"],
+        &["-b", &brokers, "topic", "describe", "review-compl-"],
         &[],
     );
     assert!(names.contains(&topic), "{names:?}");
@@ -215,7 +214,7 @@ fn completes_topics_and_groups_of_the_cluster() {
         .status();
     let names = complete(
         dir.path(),
-        &["-b", &brokers, "consume", "release-compl-"],
+        &["-b", &brokers, "consume", "review-compl-"],
         &[],
     );
     assert!(names.contains(&topic), "cache: {names:?}");
