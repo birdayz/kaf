@@ -927,9 +927,10 @@ impl RegistryClient {
             let can_retry = attempt < self.retries;
             match req.send().await {
                 Err(e) => {
+                    let wait = backoff_wait(attempt, None);
                     if can_retry
                         && (e.is_connect() || e.is_timeout() || e.is_request())
-                        && started.elapsed() < self.deadline
+                        && retry_fits(started.elapsed(), wait, self.deadline)
                     {
                         self.notify(&format!(
                             "schema registry {} not answering ({}); retrying ({}/{})",
@@ -942,7 +943,7 @@ impl RegistryClient {
                             attempt + 1,
                             self.retries
                         ));
-                        backoff(attempt, None).await;
+                        tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;
                     }
@@ -967,14 +968,18 @@ impl RegistryClient {
                         *self.token.lock().await = None;
                         continue;
                     }
-                    if can_retry && retryable(status) && started.elapsed() < self.deadline {
+                    let wait = backoff_wait(attempt, retry_after);
+                    if can_retry
+                        && retryable(status)
+                        && retry_fits(started.elapsed(), wait, self.deadline)
+                    {
                         self.notify(&format!(
                             "schema registry {} answered {status}; retrying ({}/{})",
                             redact(base),
                             attempt + 1,
                             self.retries
                         ));
-                        backoff(attempt, retry_after).await;
+                        tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;
                     }
@@ -1061,10 +1066,14 @@ impl RegistryClient {
             .and_then(Value::as_u64)
             .unwrap_or(300);
         // Refresh a minute early (or at 80% for short-lived tokens).
+        // A huge value must not overflow Instant arithmetic.
+        let lifetime = lifetime.min(30 * 86_400);
         let margin = 60.min(lifetime / 5);
         *cached = Some(CachedToken {
             token: token.clone(),
-            refresh_at: std::time::Instant::now() + Duration::from_secs(lifetime - margin),
+            refresh_at: std::time::Instant::now()
+                .checked_add(Duration::from_secs(lifetime - margin))
+                .unwrap_or_else(std::time::Instant::now),
         });
         Ok(token)
     }
@@ -1101,13 +1110,19 @@ fn retryable(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
-async fn backoff(attempt: u32, retry_after_secs: Option<u64>) {
+fn backoff_wait(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
     let base = Duration::from_millis(200u64.saturating_mul(1 << attempt.min(6)));
-    let wait = match retry_after_secs {
+    match retry_after_secs {
         Some(s) => Duration::from_secs(s.min(10)),
         None => base,
-    };
-    tokio::time::sleep(wait).await;
+    }
+}
+
+/// A retry only happens if its wait ends inside the deadline; otherwise the
+/// current (real) error is returned instead of sleeping into a misleading
+/// "no answer" error.
+fn retry_fits(elapsed: Duration, wait: Duration, deadline: Duration) -> bool {
+    elapsed.saturating_add(wait) < deadline
 }
 
 fn flag(name: &'static str, on: bool) -> Vec<(&'static str, String)> {
@@ -1246,6 +1261,21 @@ fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_must_fit_the_deadline() {
+        let d = Duration::from_secs(30);
+        let wait = backoff_wait(0, Some(10));
+        assert_eq!(wait, Duration::from_secs(10));
+        assert!(retry_fits(Duration::from_secs(10), wait, d));
+        assert!(!retry_fits(Duration::from_secs(20), wait, d));
+        assert!(!retry_fits(
+            Duration::ZERO,
+            backoff_wait(0, Some(30)),
+            Duration::from_secs(5)
+        ));
+        assert_eq!(backoff_wait(9, None), Duration::from_millis(12_800));
+    }
 
     #[test]
     fn config_urls_and_validation() {
