@@ -258,6 +258,13 @@ fn framed_null_and_raw_bytes_survive_jsonl_replay() {
     assert!(rows[0]["value"].is_null());
     assert_eq!(rows[0]["value_encoding"], "json");
     assert_eq!(rows[0]["value_schema"]["format"], format);
+    if format == "json" {
+        let physical = e.ok(&["consume", &src, "--avro-json", "-o", "jsonl"], b"");
+        let row: Value = serde_json::from_str(physical.lines().next().unwrap()).unwrap();
+        assert_eq!(row["key_schema"]["avro_json"], true);
+        assert_eq!(row["value_schema"]["format"], "json");
+        assert!(row["value_schema"].get("avro_json").is_none());
+    }
     assert!(rows[1]["value"].is_null());
     assert!(rows[1].get("value_encoding").is_none());
     assert!(rows[1].get("value_schema").is_none());
@@ -301,8 +308,21 @@ fn decimal_jsonl_replay_distinguishes_digits_from_code_points() {
         &["produce", &dst, "--input", "jsonl"],
         format!("{plain}{physical}{mixed}").as_bytes(),
     );
+    e.ok(
+        &[
+            "produce",
+            &dst,
+            "--input",
+            "jsonl",
+            "--key-schema",
+            &format!("{src}-key"),
+            "--value-schema",
+            &format!("{src}-value"),
+        ],
+        format!("{physical}{mixed}").as_bytes(),
+    );
     let rows = e.jsonl(&dst);
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 5);
     for row in rows {
         assert_eq!(row["key"], "0.49");
         assert_eq!(row["value"], "125.94");
@@ -372,6 +392,55 @@ fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
         rows[1].value.as_deref().unwrap(),
         [header.as_slice(), &[8, 42]].concat()
     );
+}
+
+#[test]
+fn replacing_a_key_removes_only_the_inherited_key_schema_headers() {
+    let Some(e) = env() else { return };
+    let t = e.topic("replace-key");
+    let schema = json!({"key":"__key_schema_id", "value":b64_encode(&[0,0,0,0,7,0]), "value_encoding":"base64"});
+    let other = json!({"key":"trace","value":"t"});
+    let id = json!({"key":"__value_schema_id", "value":b64_encode(&[0,0,0,0,9,0]), "value_encoding":"base64"});
+    let input =
+        json!({"key":{"n":1}, "key_schema":{"format":"protobuf", "source":"header", "id":7},
+        "value":"payload", "headers":[schema,other,id,schema]})
+        .to_string();
+    for flags in [
+        &["-k", "@*"][..],
+        &["-k", "QCo=", "--raw-key"],
+        &["--null-key"],
+        &["-k", "@*", "-H", "__key_schema_id:explicit"],
+    ] {
+        let mut args = vec!["produce", &t, "--input", "jsonl"];
+        args.extend_from_slice(flags);
+        e.ok(&args, input.as_bytes());
+    }
+    let exact = e.ok(&["consume", &t, "--exact", "-o", "jsonl"], b"");
+    let rows: Vec<_> = exact
+        .lines()
+        .map(|l| parse_record_object(l.as_bytes(), 1).unwrap().record)
+        .collect();
+    assert_eq!(rows.len(), 4);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.key.as_deref(), (i != 2).then_some(b"@*".as_slice()));
+        if i == 3 {
+            assert_eq!(row.headers.len(), 1);
+            assert_eq!(row.headers[0].key, "__key_schema_id");
+            assert_eq!(
+                row.headers[0].value.as_deref(),
+                Some(b"explicit".as_slice())
+            );
+        } else {
+            assert_eq!(row.headers.len(), 2);
+            assert_eq!(row.headers[0].key, "trace");
+            assert_eq!(row.headers[0].value.as_deref(), Some(b"t".as_slice()));
+            assert_eq!(row.headers[1].key, "__value_schema_id");
+            assert_eq!(
+                row.headers[1].value.as_deref(),
+                Some(&[0, 0, 0, 0, 9, 0][..])
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,8 +1,6 @@
 //! A minimal HTTP/1.1 server for registry tests that need Confluent-only
 //! behavior (GUIDs) or failure injection, without a Confluent container.
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 

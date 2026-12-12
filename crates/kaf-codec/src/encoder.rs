@@ -169,7 +169,7 @@ pub struct EncodeSchema {
     message: Option<(MessageDescriptor, Vec<i32>)>,
     is_key: bool,
     /// Placement used to resolve this schema, including the header ID kind.
-    pub placement: IdPlacement,
+    placement: IdPlacement,
     /// Schema info, as `key_schema` / `value_schema` in record output.
     pub info: SchemaRef,
 }
@@ -466,7 +466,7 @@ impl Encoder {
                 schema.schema_type()
             ))
         };
-        let id = match self.opts.placement {
+        let id = match schema.placement {
             IdPlacement::Prefix | IdPlacement::HeaderId => schema
                 .info
                 .id
@@ -497,7 +497,7 @@ impl Encoder {
             }
         };
         if matches!(
-            self.opts.placement,
+            schema.placement,
             IdPlacement::Header | IdPlacement::HeaderId
         ) {
             let name = if schema.is_key {

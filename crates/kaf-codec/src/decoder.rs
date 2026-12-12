@@ -320,65 +320,90 @@ impl Decoder {
         match wire::find_frame(headers, bytes, is_key) {
             Prefix::Registry(frame) => {
                 match &self.registry {
-                    Some(_) => match self.cached_entry(frame.id) {
-                        Ok(entry) => {
-                            if let Some(want) = mode.expected()
-                                && want != entry.compiled.schema_type()
-                            {
-                                return Err(CodecError::Decode(format!(
-                                    "{what} of topic {topic} uses a {} schema ({}), not {}; use --{what}-format auto",
-                                    entry.compiled.schema_type(),
-                                    frame.id,
-                                    mode.name()
-                                )));
-                            }
-                            match self.decode_with(&entry, &frame) {
-                                Ok((value, message_type, encrypted)) => {
-                                    let schema = self.schema_ref(
-                                        &entry,
-                                        &frame,
-                                        topic,
-                                        is_key,
-                                        message_type,
-                                        encrypted,
-                                    );
-                                    return Ok(Some(Decoded {
-                                        value,
-                                        schema: Some(schema),
-                                    }));
-                                }
-                                Err(e) => {
-                                    let msg = format!(
-                                        "{what} of topic {topic}: {} payload does not decode with schema {}: {e}",
-                                        entry.compiled.schema_type(),
-                                        frame.id
-                                    );
-                                    if strict {
-                                        return Err(CodecError::Decode(msg));
+                    Some(_) => {
+                        match self.cached_entry(frame.id) {
+                            Ok(entry) => {
+                                let decoded = if let Some(want) = mode.expected()
+                                    && want != entry.compiled.schema_type()
+                                {
+                                    Err(format!(
+                                        "expected {}; use --{what}-format auto",
+                                        mode.name()
+                                    ))
+                                } else {
+                                    self.decode_with(&entry, &frame)
+                                };
+                                match decoded {
+                                    Ok((value, message_type, encrypted)) => {
+                                        let schema = self.schema_ref(
+                                            &entry,
+                                            &frame,
+                                            topic,
+                                            is_key,
+                                            message_type,
+                                            encrypted,
+                                        );
+                                        return Ok(Some(Decoded {
+                                            value,
+                                            schema: Some(schema),
+                                        }));
                                     }
-                                    self.warn_once(
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "{what} of topic {topic}: {} payload does not decode with schema {}: {e}",
+                                            entry.compiled.schema_type(),
+                                            frame.id
+                                        );
+                                        if entry.contract.is_some() {
+                                            // A bad public header must not cause ciphertext to
+                                            // fall through to a local decoder or raw rendering.
+                                            let masked = Decoded {
+                                                value: Json::String(ENCRYPTED.into()),
+                                                schema: Some(self.schema_ref(
+                                                    &entry,
+                                                    &frame,
+                                                    topic,
+                                                    is_key,
+                                                    None,
+                                                    vec!["$".into()],
+                                                )),
+                                            };
+                                            if strict {
+                                                return Err(CodecError::EncryptedFrame {
+                                                    message: msg,
+                                                    masked: Box::new(masked),
+                                                });
+                                            }
+                                            self.warn_once(format!("decode {}", frame.id), msg);
+                                            return Ok(Some(masked));
+                                        }
+                                        if strict {
+                                            return Err(CodecError::Decode(msg));
+                                        }
+                                        self.warn_once(
                                         format!("decode {}", frame.id),
-                                        format!("{msg}; showing raw bytes"),
+                                        format!("{msg}; falling back to JSON, text or binary rendering"),
                                     );
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            if strict {
-                                return Err(CodecError::Decode(format!(
-                                    "{what} of topic {topic} references schema {}: {e}",
-                                    frame.id
-                                )));
-                            }
-                            self.warn_once(
+                            Err(e) => {
+                                if strict {
+                                    return Err(CodecError::Decode(format!(
+                                        "{what} of topic {topic} references schema {}: {e}",
+                                        frame.id
+                                    )));
+                                }
+                                self.warn_once(
                                 format!("lookup {}", frame.id),
                                 format!(
                                     "{what}s of topic {topic} look Schema Registry framed (schema {}), but the lookup failed: {e}",
                                     frame.id
                                 ),
                             );
+                            }
                         }
-                    },
+                    }
                     None if strict && local.is_none() => {
                         return Err(CodecError::Usage(format!(
                             "{what} of topic {topic} is Schema Registry framed (schema {}), but no schema registry is configured; set schema-registry-url for the cluster or pass --schema-registry URL",
@@ -545,30 +570,33 @@ impl Decoder {
 
     fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
         let payload = frame.payload;
-        if let Some(c) = entry.contract.as_ref().filter(|c| c.payload) {
-            // Ciphertext: nothing to decode.
-            let mut v = Json::Null;
-            let encrypted = c.mask(&mut v);
-            let message_type = match &entry.compiled {
-                Compiled::Protobuf(p) => frame
-                    .protobuf_parts()
-                    .ok()
-                    .and_then(|(i, _)| p.message_for_indexes(&i).ok())
-                    .map(|m| m.full_name().to_string()),
-                _ => None,
-            };
-            return Ok((v, message_type, encrypted));
-        }
+        let encrypted_payload = entry.contract.as_ref().is_some_and(|c| c.payload);
         if !frame.header_indexes.is_empty() && !matches!(entry.compiled, Compiled::Protobuf(_)) {
             return Err("unexpected bytes after a non-Protobuf schema header ID".into());
         }
         let (mut value, message_type) = match &entry.compiled {
-            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None))?,
             Compiled::Protobuf(p) => {
-                let (indexes, rest) = frame.protobuf_parts().map_err(|e| e.to_string())?;
-                let desc = p.message_for_indexes(&indexes)?;
-                protobuf::decode(&desc, rest).map(|v| (v, Some(desc.full_name().to_string())))?
+                let selected = frame
+                    .protobuf_parts()
+                    .map_err(|e| e.to_string())
+                    .and_then(|(indexes, rest)| Ok((p.message_for_indexes(&indexes)?, rest)));
+                if encrypted_payload {
+                    // Validate public indexes. With older ID-only framing, the
+                    // indexes themselves may be inside the encrypted payload.
+                    let message_type = match selected {
+                        Ok((desc, _)) => Some(desc.full_name().to_string()),
+                        Err(e) if !frame.header_indexes.is_empty() => return Err(e),
+                        Err(_) => None,
+                    };
+                    (Json::Null, message_type)
+                } else {
+                    let (desc, rest) = selected?;
+                    protobuf::decode(&desc, rest)
+                        .map(|v| (v, Some(desc.full_name().to_string())))?
+                }
             }
+            _ if encrypted_payload => (Json::Null, None),
+            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None))?,
             Compiled::Json(j) => {
                 let v = json_schema::decode(payload)?;
                 // Validate the ciphertext as written: it is what the schema describes.

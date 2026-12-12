@@ -55,7 +55,8 @@ fn id_headers(headers: &[Header]) -> Vec<(&str, Option<&[u8]>)> {
 
 /// Registry/Protobuf/MessagePack decoding as a [`ValueDecoder`]. Errors of
 /// explicit formats can't fail the record through this hook; they are reported
-/// via [`Decoder::take_warnings`] and the bytes are shown raw.
+/// via [`Decoder::take_warnings`]. Ordinary failures fall back to the next
+/// decoder; malformed encrypted frames stay masked.
 pub struct SchemaDecoder(pub Arc<Decoder>);
 
 impl ValueDecoder for SchemaDecoder {
@@ -85,6 +86,13 @@ impl ValueDecoder for SchemaDecoder {
                 Some(Decoded::from_value(&d.value, Some(info)))
             }
             Ok(None) => None,
+            Err(CodecError::EncryptedFrame { message, masked }) => {
+                self.0.report(message);
+                Some(Decoded::from_value(
+                    &masked.value,
+                    masked.schema.as_ref().map(schema_info),
+                ))
+            }
             Err(e) => {
                 self.0.report(e.to_string());
                 None
@@ -138,7 +146,7 @@ enum Fixed {
 /// of jsonl input (so `consume -o jsonl | produce --input jsonl` re-encodes
 /// Schema Registry records with the schema they were read with).
 pub struct RecordEncoder {
-    registry: Option<Arc<RegistryClient>>,
+    encoder: Option<Encoder>,
     options: EncoderOptions,
     placement_override: Option<IdPlacement>,
     local: Option<Arc<LocalProtos>>,
@@ -212,7 +220,7 @@ impl RecordEncoder {
         }
         let [key, value] = sides;
         Ok(Self {
-            registry,
+            encoder: registry.map(|reg| Encoder::new(reg, s.options.clone())),
             options: s.options,
             placement_override: s.placement_override,
             local: s.local_protos,
@@ -237,12 +245,23 @@ impl RecordEncoder {
             let Some(b) = bytes else { continue };
             let fixed = if is_key { &self.key } else { &self.value };
             let what = if is_key { "key" } else { "value" };
-            if fixed.is_none()
-                && let Some(info) = info.filter(|i| !i.encrypted.is_empty())
-            {
+            if let Some(info) = info.filter(|i| !i.encrypted.is_empty()) {
                 return Err(CodecError::Usage(format!(
                     "the {what} has fields shown as <encrypted> ({}): kaf cannot decrypt or re-encrypt them, so it cannot re-encode the record; copy the original bytes with consume --exact",
                     info.encrypted.join(", ")
+                )));
+            }
+            // A local descriptor can decode a registry frame, but does not
+            // establish the registered message order or original indexes.
+            if !matches!(fixed, Some(Fixed::Registry(_)))
+                && info.is_some_and(|i| {
+                    i.format == "protobuf"
+                        && i.source.as_deref() == Some("local")
+                        && (i.id.is_some() || i.guid.is_some())
+                })
+            {
+                return Err(CodecError::Usage(format!(
+                    "the {what} was decoded with a local Protobuf type but has registry framing; copy the original bytes with consume --exact or select the registered schema with --{what}-schema and its message type"
                 )));
             }
             // The same schema ID can occur in both styles in a single stream.
@@ -267,6 +286,7 @@ impl RecordEncoder {
                     .await?
                 {
                     Some(InputSchema::Registry(schema)) => {
+                        check_schema_identity(&schema, info, what)?;
                         self.encode_registry(&schema, b, what, style)?
                     }
                     Some(InputSchema::Local(desc)) => {
@@ -316,18 +336,10 @@ impl RecordEncoder {
         style: AvroJson,
     ) -> Result<EncodedParts, CodecError> {
         let json = parse_json(bytes, what)?;
-        let placement = schema.placement;
-        let reg = self
-            .registry
-            .clone()
+        let enc = self
+            .encoder
+            .as_ref()
             .ok_or_else(|| CodecError::Usage("no schema registry configured".into()))?;
-        let enc = Encoder::new(
-            reg,
-            EncoderOptions {
-                placement,
-                ..self.options.clone()
-            },
-        );
         let e = enc.encode_with_style(schema, &json, style)?;
         Ok((e.bytes, e.header))
     }
@@ -377,13 +389,13 @@ impl RecordEncoder {
         if let Some(hit) = lock(&self.from_input).get(&key) {
             return Ok(Some(InputSchema::Registry(hit.clone())));
         }
-        let reg = self.registry.clone().ok_or_else(|| {
+        let enc = self.encoder.as_ref().ok_or_else(|| {
             CodecError::Usage(
                 "input records carry Schema Registry info (key_schema/value_schema) but no schema registry is configured; set schema-registry-url, pass --schema-registry URL, or use --exact on consume".into(),
             )
         })?;
         let enc = Encoder::new(
-            reg,
+            enc.registry().clone(),
             EncoderOptions {
                 placement,
                 ..self.options.clone()
@@ -427,6 +439,27 @@ enum InputSchema {
     Registry(Arc<EncodeSchema>),
     Local(MessageDescriptor),
     Msgpack,
+}
+
+/// Numeric IDs are only unique in their registry context. Check the original
+/// identity on every row, including hits in the selector/placement cache.
+fn check_schema_identity(
+    schema: &EncodeSchema,
+    info: &SchemaInfo,
+    what: &str,
+) -> Result<(), CodecError> {
+    let matches = match (&info.guid, &schema.info.guid) {
+        (Some(expected), Some(actual)) => uuid::Uuid::parse_str(expected)
+            .is_ok_and(|id| uuid::Uuid::parse_str(actual).is_ok_and(|other| other == id)),
+        (Some(_), None) => false,
+        (None, _) => info.context.is_none() || info.context == schema.info.context,
+    };
+    if !matches {
+        return Err(CodecError::Usage(format!(
+            "cannot verify that the destination schema ID identifies the same {what} schema (GUID or registry context mismatch); check schema-registry.context or select --{what}-schema explicitly"
+        )));
+    }
+    Ok(())
 }
 
 fn input_placement(info: &SchemaInfo, headers: &[Header], is_key: bool) -> IdPlacement {

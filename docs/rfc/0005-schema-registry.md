@@ -244,8 +244,12 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   `confluent/type/decimal.proto` are built in like the well-known types.
 - **`--value-format`/`--key-format`** take `auto|avro|protobuf|json-schema|msgpack|json|string`;
   hex/base64 renderings are `-o hex|base64` (RFC 0009). Explicit formats report
-  failures as warnings (once per message) and show the bytes raw, since the record
-  decode hook (`ValueDecoder`) cannot fail a record.
+  failures as warnings (once per message), since the record decode hook
+  (`ValueDecoder`) cannot fail a record. Ordinary failures, including failed
+  JSON Schema validation, fall back to JSON, text or binary rendering. This
+  can compact JSON. Use `consume --exact -o jsonl` for the original bytes.
+  Invalid public indexes on an encrypted payload are reported without
+  displaying the ciphertext.
 - **Bearer auth** reads `schema-registry.token`. **`auth: oauth`** is the OAuth 2.0
   client credentials grant: `schema-registry.client-id`, `client-secret` (secret
   reference allowed), `token-url` and optional `scope`, plus `logical-cluster` and
@@ -265,18 +269,24 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   `(confluent.field_meta).tags` on Protobuf fields, or `metadata.tags` entries keyed
   `full.Record.name.field`). `ENCRYPT_PAYLOAD` shows the whole value as
   `<encrypted>`. `value_schema.encrypted` lists the paths, one warning is printed per
-  schema, and `produce` refuses to re-encode records with encrypted fields (use
-  `consume --exact` to copy the bytes). kaf never decrypts.
+  schema, and `produce` refuses to re-encode records with encrypted fields even
+  with explicit schema selectors (use `consume --exact` to copy the bytes).
+  kaf never decrypts.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
   version, id, guid, type, schema, references, metadata, rule set). **`import`**
   registers versions references-first and rewrites reference versions to the
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
-  (incl. `message_type` for Protobuf); `produce --input jsonl` re-encodes keys and
-  values with that schema (same ID and placement). Explicit schema selectors
-  and `--schema-id-in` override the recorded settings. Use `consume --exact`
-  for byte-for-byte copies: re-encoding can change the representation, e.g. JSON
-  whitespace or the placement of legacy Protobuf indexes.
+  (incl. `message_type` for Protobuf). For registry-resolved keys and values,
+  `produce --input jsonl` uses the same ID and placement. Explicit schema
+  selectors and `--schema-id-in` override the recorded settings. A numeric
+  lookup must match the input GUID, or the input context when no GUID was
+  recorded. Replacing a key also removes its inherited schema headers.
+  Use `consume --exact -o jsonl` for byte-for-byte copies: re-encoding can
+  change JSON whitespace or the placement of legacy Protobuf indexes.
+  When a local descriptor decoded a framed Protobuf message, kaf cannot infer
+  the registered message order. It refuses to replay that side unframed;
+  copy it with `--exact` or explicitly select its registry schema and type.
 
 ## Open questions
 

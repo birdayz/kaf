@@ -200,6 +200,8 @@ impl Recipe {
         if let Some(k) = &self.key {
             r.key = k.clone();
             input.key_schema = None; // the input's key schema described another key
+            r.headers
+                .retain(|h| h.key != kaf_core::codec::wire::KEY_SCHEMA_ID_HEADER);
         } else if !input.has_key {
             r.key = None; // audit P1: no -k means a null key
         }

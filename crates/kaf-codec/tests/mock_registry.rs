@@ -1,19 +1,17 @@
 //! Confluent-only behavior (GUIDs, header IDs) and HTTP resilience against a
 //! mock registry.
 
-mod common;
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Route, route, serve};
 use kaf_codec::registry::{RegistryAuth, RegistryClient, RegistryConfig, RegistryError};
 use kaf_codec::wire::{self, SchemaId};
 use kaf_codec::{
     DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
     SchemaSource,
 };
+use kaf_testkit::registry::{Route, route, serve};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -179,7 +177,10 @@ async fn encoder_header_and_guid_placements() {
         );
         let s = e.resolve("orders", &sel, false, None).await.unwrap();
         assert_eq!(s.info.subject.as_deref(), Some("orders-value"));
-        let out = e.encode(&s, &json!({"id": 42})).unwrap();
+        // Placement belongs to the resolved schema, not the encoding caller.
+        let other = Encoder::new(reg.clone(), EncoderOptions::default());
+        let out = other.encode(&s, &json!({"id": 42})).unwrap();
+        assert_eq!(e.encode(&s, &json!({"id":42})).unwrap(), out);
         assert_eq!(out.bytes, check, "{placement:?}");
         let expected = (placement == IdPlacement::Header).then(|| {
             let mut id = vec![1];
@@ -333,6 +334,66 @@ async fn encrypted_protobuf_selects_the_message_from_the_header() {
 }
 
 #[tokio::test]
+async fn encrypted_payloads_still_require_valid_public_indexes() {
+    let rule = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+    let proto = r#"syntax = "proto3"; message First {}"#;
+    for (mode, ty, schema, suffix, reason) in [
+        (DecodeAs::Avro, "AVRO", AVRO, &[0][..], "non-Protobuf"),
+        (DecodeAs::JsonSchema, "JSON", "{}", &[0], "non-Protobuf"),
+        (DecodeAs::Protobuf, "PROTOBUF", proto, &[0x80], "truncated"),
+        (
+            DecodeAs::Protobuf,
+            "PROTOBUF",
+            proto,
+            &[0, 0],
+            "unexpected bytes",
+        ),
+        (
+            DecodeAs::Protobuf,
+            "PROTOBUF",
+            proto,
+            &[2, 2],
+            "does not exist",
+        ),
+    ] {
+        let body = json!({"schemaType":ty, "schema":schema, "ruleSet":rule});
+        let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+        let reg = client(&m.url);
+        let header = [&[0, 0, 0, 0, 7][..], suffix].concat();
+        let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(header))];
+        let strict = Decoder::new(
+            Some(reg.clone()),
+            DecoderOptions {
+                value: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = strict
+            .decode("t", &headers, b"secret", false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(reason) && !err.to_string().contains("secret"),
+            "{err}"
+        );
+        let auto = Decoder::new(Some(reg), DecoderOptions::default()).unwrap();
+        let got = auto
+            .decode("t", &headers, b"secret", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.value, "<encrypted>");
+        assert_eq!(got.schema.unwrap().encrypted, ["$"]);
+        let warnings = auto.take_warnings().join(" ");
+        assert!(
+            warnings.contains(reason) && !warnings.contains("secret"),
+            "{warnings}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn non_protobuf_headers_reject_message_indexes() {
     for (mode, body, payload) in [
         (DecodeAs::Avro, schema_body(), &[0x54][..]),
@@ -381,7 +442,7 @@ async fn non_protobuf_headers_reject_message_indexes() {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("non-Protobuf schema header")
-                && warnings[0].contains("showing raw bytes")
+                && warnings[0].contains("falling back to JSON, text or binary rendering")
         );
     }
 }

@@ -203,6 +203,10 @@ fn confluent_registry_codec_matrix() {
         assert_eq!(original.len(), 3);
         assert_eq!(wire(&copy), original, "{fmt} wire bytes");
         if fmt == "json" {
+            assert_ne!(
+                rows[2]["key_schema"]["guid"],
+                rows[2]["value_schema"]["guid"]
+            );
             // No headers or schema metadata in the input: kaf must generate
             // both GUID headers, not just pass through the original record.
             e.ok(

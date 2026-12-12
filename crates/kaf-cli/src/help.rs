@@ -144,8 +144,8 @@ Examples:
   kaf consume orders -f --offset -1h --grep 'ERROR|WARN'
   kaf consume orders --key customer-42
 
-  # Copy a topic: json-each-row round-trips partition, key, headers, timestamp
-  kaf consume orders -o json-each-row | kaf produce orders-copy --input jsonl",
+  # Copy a topic without decoding keys, values or headers
+  kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl",
     ),
     (
         "produce",

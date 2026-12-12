@@ -163,7 +163,8 @@ $ kaf consume refunds
 ```
 
 **JSON Schema.** `--validate` checks the document against the [registered schema](../examples/schemas/customer.json).
-On produce, a mismatch stops the send. On consume, kaf warns and falls back to the original bytes.
+On produce, a mismatch stops the send. On consume, kaf warns and displays the data as ordinary
+JSON, text or binary. JSON whitespace can change. Use `--exact -o jsonl` for the original bytes.
 Use `--value-format json-schema` for registry-framed JSON and `--value-format json` for plain JSON.
 
 <!-- check sr -->
@@ -178,6 +179,13 @@ For keys, use `--key-schema`, `--key-schema-file` and `--key-proto-type`. By def
 numeric schema ID in the payload prefix. If the registry supplies GUIDs, `--schema-id-in header`
 keeps framing out of the payload, including Protobuf message indexes. Use `prefix-guid` only
 when consumers understand GUID prefixes. Custom registry plugins are not built-in codecs.
+
+When copying records, keep the schema metadata from `-o jsonl` with each key and value. It
+identifies the schema and distinguishes Avro JSON bytes from decimal text. Numeric IDs can
+refer to different schemas in different registry contexts. If the destination schema doesn't
+match the recorded GUID, kaf refuses replay. Check the registry context before selecting a
+destination schema explicitly. For Protobuf decoded with local files rather than the registry,
+copy framed records with `consume --exact -o jsonl` to retain the schema ID and message indexes.
 
 Remove the local override before checking other clusters or installing the MCP server:
 

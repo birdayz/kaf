@@ -14,6 +14,13 @@ pub enum CodecError {
     },
     #[error("{0}")]
     Decode(String),
+    /// A known encrypted frame with invalid public metadata. Render the
+    /// supplied mask, not the underlying ciphertext, on a non-fatal error.
+    #[error("{message}")]
+    EncryptedFrame {
+        message: String,
+        masked: Box<crate::Decoded>,
+    },
     #[error("{0}")]
     Encode(String),
     /// Wrong combination of options (no registry, missing record name, ...).

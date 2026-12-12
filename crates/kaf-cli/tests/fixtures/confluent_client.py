@@ -37,6 +37,8 @@ AVRO = """{"type":"record","name":"Order","namespace":"x.shop","fields":[
 
 JSON_SCHEMA = """{"title":"User","type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name"]}"""
 
+JSON_KEY_SCHEMA = '{"title":"UserKey","type":"object","properties":{"name":{"type":"string"}},"required":["name"]}'
+
 PROTO = """syntax = "proto3";
 package x.pay;
 message Payment { string id = 1; int64 cents = 2; }
@@ -138,7 +140,8 @@ def matrix(brokers, registry, base):
                     # Even without a prefix, exceed the Python Avro reader's 5-byte cutoff.
                     data = AvroSerializer(sr, '"bytes"', conf=conf)(name.encode() + b"\xff", ctx)
                 elif fmt == "json":
-                    data = JSONSerializer(JSON_SCHEMA, sr, conf=conf)({"name": name}, ctx)
+                    schema = JSON_KEY_SCHEMA if field == MessageField.KEY else JSON_SCHEMA
+                    data = JSONSerializer(schema, sr, conf=conf)({"name": name}, ctx)
                 else:
                     # Different index paths on the same record: [0] and [1].
                     msg = (cls["Payment"](id=name, cents=250) if field == MessageField.KEY

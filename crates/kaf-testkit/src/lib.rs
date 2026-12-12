@@ -10,6 +10,7 @@
 //! Everything is best effort and only prints to stderr: a failed cleanup must never
 //! hide the result of the test.
 
+pub mod registry;
 mod sweep;
 
 use std::sync::Mutex;
