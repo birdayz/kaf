@@ -77,7 +77,7 @@ ok "linux/amd64 install picks kaf_${tag}_linux_amd64.tar.gz"
 # 2. Version without the v, install dir from the environment, kubectl plugin link
 EXTRA_ENV=(KAF_INSTALL_DIR="$work/home/other")
 run --version 9.9.9 --kubectl-plugin || fail "install with KAF_INSTALL_DIR failed"
-[ -x "$work/home/other/kaf" ] && [ -L "$work/home/other/kubectl-kaf" ] || fail "kaf or kubectl-kaf missing"
+{ [ -x "$work/home/other/kaf" ] && [ -L "$work/home/other/kubectl-kaf" ]; } || fail "kaf or kubectl-kaf missing"
 EXTRA_ENV=()
 ok "KAF_INSTALL_DIR, bare version, --kubectl-plugin"
 
@@ -145,7 +145,7 @@ ok "--desktop installs the AppImage, menu entry and icon"
 
 # 8. Uninstall removes exactly those
 run --uninstall -d "$work/home/desk" || fail "uninstall failed"
-[ ! -e "$work/home/desk/kaf-desktop" ] && [ ! -e "$entry" ] && [ ! -e "$work/home/share/icons/hicolor/256x256/apps/kaf-desktop.png" ] \
+{ [ ! -e "$work/home/desk/kaf-desktop" ] && [ ! -e "$entry" ] && [ ! -e "$work/home/share/icons/hicolor/256x256/apps/kaf-desktop.png" ]; } \
   || fail "uninstall left files behind"
 EXTRA_ENV=()
 run --uninstall -d "$work/home/bin" || fail "uninstall of the CLI failed"

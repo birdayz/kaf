@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14, windows-2022]
+        os: [ubuntu-24.04, macos-15, windows-2022]
     # The Windows unit tests have never run in CI (the compat and cache test suites
     # use Unix APIs, so only libs and bins run there). Make it required once it is green.
     continue-on-error: ${{ matrix.os == 'windows-2022' }}
