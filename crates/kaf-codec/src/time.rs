@@ -153,7 +153,7 @@ pub(crate) fn parse_time(s: &str, unit: Unit) -> Option<i64> {
 fn split_year(s: &str) -> Option<(i64, &str)> {
     // Years may be negative or longer than 4 digits; the month follows the last '-'
     // before the "MM-DD" tail.
-    if s.len() < 10 {
+    if s.len() < 10 || !s.is_ascii() {
         return None;
     }
     let (y, rest) = s.split_at(s.len() - 6);
@@ -196,6 +196,8 @@ mod tests {
         assert_eq!(parse_date("2024-02-29"), Some(19_782));
         assert_eq!(parse_date("2023-02-29"), None);
         assert_eq!(parse_date("2024-1-1"), None);
+        // audit F16: a multi-byte char at the split point must not panic.
+        assert_eq!(parse_date("1234€56789"), None);
     }
 
     #[test]

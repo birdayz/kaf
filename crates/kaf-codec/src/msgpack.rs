@@ -33,6 +33,10 @@ pub fn encode(json: &Json) -> Vec<u8> {
     out
 }
 
+fn utf8_lossy(s: &rmpv::Utf8String) -> String {
+    String::from_utf8_lossy(s.as_bytes()).into_owned()
+}
+
 fn to_json(v: Mp) -> Json {
     match v {
         Mp::Nil => Json::Null,
@@ -44,17 +48,14 @@ fn to_json(v: Mp) -> Json {
         },
         Mp::F32(f) => Number::from_f64(f64::from(f)).map_or(Json::Null, Json::Number),
         Mp::F64(f) => Number::from_f64(f).map_or(Json::Null, Json::Number),
-        Mp::String(s) => match s.into_str() {
-            Some(s) => Json::String(s),
-            None => Json::Null,
-        },
+        Mp::String(s) => Json::String(utf8_lossy(&s)),
         Mp::Binary(b) => Json::String(B64.encode(b)),
         Mp::Array(a) => Json::Array(a.into_iter().map(to_json).collect()),
         Mp::Map(m) => {
             let mut out = Map::new();
             for (k, v) in m {
                 let key = match k {
-                    Mp::String(s) => s.into_str().unwrap_or_default(),
+                    Mp::String(s) => utf8_lossy(&s),
                     other => match to_json(other) {
                         Json::String(s) => s,
                         j => j.to_string(),
@@ -101,6 +102,19 @@ mod tests {
         let v =
             json!({"a": 1, "b": [true, null, -5, 1.5, "x"], "c": {"d": 18446744073709551615u64}});
         assert_eq!(decode(&encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn invalid_utf8_strings_are_lossy_not_null() {
+        // audit F54
+        assert_eq!(
+            decode(&[0xa2, 0xff, 0xfe]).unwrap(),
+            json!("\u{fffd}\u{fffd}")
+        );
+        let mut b = Vec::new();
+        let m = Mp::Map(vec![(Mp::from("a"), Mp::from(1))]);
+        rmpv::encode::write_value(&mut b, &m).unwrap();
+        assert_eq!(decode(&b).unwrap(), json!({"a": 1}));
     }
 
     #[test]

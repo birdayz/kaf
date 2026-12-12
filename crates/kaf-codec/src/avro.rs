@@ -408,6 +408,10 @@ impl AvroCodec {
                     Json::Number(n) => decimal_from_str(&n.to_string(), d.scale)?,
                     Json::String(s) => match decimal_from_str(s, d.scale) {
                         Ok(b) => b,
+                        // Only non-decimal text may be the Avro-JSON bytes form; a
+                        // well-formed decimal that does not fit the scale is an error
+                        // (audit F3), never reinterpreted as raw bytes.
+                        Err(e) if looks_like_decimal(s) => return Err(format!("{path}: {e}")),
                         Err(e) => from_code_points(j).ok_or_else(|| format!("{path}: {e}"))?,
                     },
                     _ => return Err(mismatch("a decimal (string or number)")),
@@ -682,6 +686,15 @@ fn magnitude_to_decimal(mag: &[u8]) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// True when `s` is plain decimal syntax (optional sign, digits, at most one '.').
+fn looks_like_decimal(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix(['-', '+']).unwrap_or(t);
+    let (i, f) = t.split_once('.').unwrap_or((t, ""));
+    let digits = |p: &str| p.chars().all(|c| c.is_ascii_digit());
+    !(i.is_empty() && f.is_empty()) && digits(i) && digits(f)
+}
+
 /// Exact decimal string → unscaled two's-complement big-endian bytes (minimal).
 pub(crate) fn decimal_from_str(s: &str, scale: usize) -> Result<Vec<u8>, String> {
     let t = s.trim();
@@ -858,6 +871,19 @@ mod tests {
         let mut overflow = minimal;
         overflow["amount"] = json!("1.234");
         assert!(c.encode(&overflow).is_err());
+    }
+
+    #[test]
+    fn decimal_scale_overflow_is_not_reinterpreted_as_bytes() {
+        // audit F3: "12.345" on decimal(38,2) used to become raw ASCII bytes.
+        let c = AvroCodec::parse(
+            r#"{"type":"bytes","logicalType":"decimal","precision":38,"scale":2}"#,
+            &[],
+        )
+        .unwrap();
+        let e = c.encode(&json!("12.345")).unwrap_err();
+        assert!(e.contains("fractional digits"), "{e}");
+        assert!(c.encode(&json!("12.34")).is_ok());
     }
 
     #[test]

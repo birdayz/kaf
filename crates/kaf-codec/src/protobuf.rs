@@ -226,11 +226,20 @@ fn find_message(
     file: Option<&FileDescriptor>,
 ) -> Result<MessageDescriptor, String> {
     let name = name.trim_start_matches('.');
-    if let Some(m) = pool.get_message_by_name(name) {
-        return Ok(m);
-    }
     let in_scope =
         |m: &MessageDescriptor| file.is_none_or(|f| m.parent_file() == *f) && !m.is_map_entry();
+    if let Some(m) = pool.get_message_by_name(name) {
+        if in_scope(&m) {
+            return Ok(m);
+        }
+        // An imported message would get indexes relative to its own file (audit F14).
+        if file.is_some() && !m.is_map_entry() {
+            return Err(format!(
+                "message type {name:?} belongs to imported file {:?}, not to this schema",
+                m.parent_file().name()
+            ));
+        }
+    }
     let by_simple: Vec<MessageDescriptor> = pool
         .all_messages()
         .filter(|m| {
@@ -345,6 +354,9 @@ message Refund { int64 order_id = 1; }
         assert_eq!(s.message_for_indexes(&idx).unwrap(), line);
         assert_eq!(message_indexes(&s.message("Refund").unwrap()), [1]);
         assert!(s.message_for_indexes(&[5]).is_err());
+        // audit F14: imported messages would get indexes of their own file.
+        let e = s.message("common.Money").unwrap_err();
+        assert!(e.contains("imported file"), "{e}");
         assert!(s.message("Nope").unwrap_err().contains("shop.Order"));
     }
 
