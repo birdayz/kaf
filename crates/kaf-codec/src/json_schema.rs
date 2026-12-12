@@ -21,6 +21,7 @@ pub(crate) struct References {
     names: HashMap<referencing::UriRef<String>, usize>,
     docs: Vec<(Json, usize)>,
     retrievals: Mutex<ReferenceBudget>,
+    uris: Mutex<ReferenceBudget>,
 }
 
 impl References {
@@ -70,7 +71,9 @@ impl References {
                     index
                 }
             };
-            if key.path().as_str().is_empty() || names.insert(key, index).is_some() {
+            if (!key.has_scheme() && key.path().as_str().is_empty())
+                || names.insert(key, index).is_some()
+            {
                 return Err(format!(
                     "empty or duplicate JSON Schema reference name {name:?}"
                 ));
@@ -80,7 +83,58 @@ impl References {
             names,
             docs,
             retrievals: Mutex::default(),
+            uris: Mutex::default(),
         })
+    }
+
+    /// referencing queues resolved URIs before calling Retrieve. Bound the
+    /// queue *before* handing each document to it. Charge a conservative
+    /// upper bound including the inherited base and fragment escaping, also
+    /// for nested resources and schemas reached through local pointers.
+    fn preflight(&self, doc: &Json, base: &str) -> Result<(), String> {
+        fn visit(
+            node: &Json,
+            mut inherited: usize,
+            budget: &mut ReferenceBudget,
+        ) -> Result<(), crate::registry::RegistryError> {
+            match node {
+                Json::Object(map) => {
+                    for key in ["$id", "id"] {
+                        if let Some(id) = map.get(key).and_then(Json::as_str) {
+                            inherited = inherited
+                                .saturating_add(id.len().saturating_mul(3))
+                                .saturating_add(1);
+                            budget.charge(0, inherited)?;
+                        }
+                    }
+                    for key in ["$ref", "$schema", "$dynamicRef", "$recursiveRef"] {
+                        if let Some(reference) = map.get(key).and_then(Json::as_str) {
+                            budget.charge(
+                                1,
+                                inherited
+                                    .saturating_add(reference.len().saturating_mul(3))
+                                    .saturating_add(1),
+                            )?;
+                        }
+                    }
+                    for child in map.values() {
+                        visit(child, inherited, budget)?;
+                    }
+                }
+                Json::Array(items) => {
+                    for child in items {
+                        visit(child, inherited, budget)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        let mut budget = self
+            .uris
+            .lock()
+            .map_err(|_| "reference budget unavailable")?;
+        visit(doc, base.len(), &mut budget).map_err(|e| e.to_string())
     }
 
     pub(crate) fn documents(&self) -> impl Iterator<Item = &Json> {
@@ -130,6 +184,7 @@ impl Retrieve for References {
             .lock()
             .map_err(|_| "reference budget unavailable")?
             .charge(1, *len)?;
+        self.preflight(doc, uri.as_str())?;
         Ok(doc.clone())
     }
 }
@@ -150,6 +205,7 @@ impl JsonSchemaCodec {
         let schema: Json =
             serde_json::from_str(schema).map_err(|e| format!("invalid JSON Schema: {e}"))?;
         let docs = References::parse(references)?;
+        docs.preflight(&schema, "json-schema:///")?;
         let validator = jsonschema::options()
             .with_retriever(docs)
             .build(&schema)
@@ -314,6 +370,77 @@ mod tests {
         let bindings = names.iter().map(|name| (name.as_str(), large.as_str()));
         let err = JsonSchemaCodec::parse_refs("{}", bindings).unwrap_err();
         assert!(err.contains("expanded bytes"), "{err}");
+    }
+
+    #[test]
+    fn absolute_host_names_are_not_empty_relative_paths() {
+        let root = r#"{"$ref":"https://example.test"}"#;
+        let named = [(
+            "https://example.test",
+            r#"{"type":"string","confluent:tags":["PII"]}"#,
+        )];
+        let c = JsonSchemaCodec::parse_refs(root, named).unwrap();
+        c.validate(&json!("text")).unwrap();
+        assert!(c.validate(&json!(5)).is_err());
+        let s = crate::registry::Schema {
+            schema_type: crate::registry::SchemaType::Json,
+            schema: root.into(),
+            rule_set: Some(json!({"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]})),
+            ..Default::default()
+        };
+        let mask = crate::contract::Contract::of_named(&s, &named).unwrap();
+        assert!(!mask.payload);
+        let mut v = json!("text");
+        assert_eq!(mask.mask(&mut v), ["$"]);
+        assert_eq!(v, "<encrypted>");
+        for name in ["?private", "./?private"] {
+            let err = JsonSchemaCodec::parse_refs("{}", [(name, "{}")]).unwrap_err();
+            assert!(err.contains("empty or duplicate"), "{err}");
+        }
+        JsonSchemaCodec::parse_refs("{}", [("item?private", "{}")]).unwrap();
+    }
+
+    #[test]
+    fn validator_and_binding_limits_are_independent() {
+        let mut names = Vec::new();
+        let mut refs = vec![];
+        let tiny = [("leaf.json".to_owned(), "{}".to_owned())];
+        let docs = References::parse([("leaf.json", "{}")]).unwrap();
+        for i in 0..1025 {
+            names.push((format!("{i}.json"), "{}".to_string()));
+            refs.push(json!({"$ref":format!("{i}/leaf.json")}));
+            let uri =
+                referencing::uri::from_str(&format!("https://example.test/{i}/leaf.json")).unwrap();
+            assert_eq!(docs.retrieve(&uri).is_ok(), i < 1024);
+            if i >= 1023 {
+                let root = json!({"allOf":refs}).to_string();
+                assert_eq!(JsonSchemaCodec::parse(&root, &tiny).is_ok(), i < 1024);
+                assert_eq!(JsonSchemaCodec::parse("{}", &names).is_ok(), i < 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_bases_are_charged_before_the_validator_queues_references() {
+        let base = format!(
+            "https://example.test/{}/parent.json",
+            "x".repeat(128 * 1024)
+        );
+        let refs: Vec<_> = (0..100)
+            .map(|i| json!({"$ref":format!("{i}/leaf.json")}))
+            .collect();
+        let parent = json!({"allOf":refs});
+        let mut nested = parent.clone();
+        nested["$id"] = json!(base);
+        for root in [json!({"$ref":base}), json!({"allOf":[nested]})] {
+            let text = parent.to_string();
+            let err = JsonSchemaCodec::parse_refs(
+                &root.to_string(),
+                [("parent.json", text.as_str()), ("leaf.json", "{}")],
+            )
+            .unwrap_err();
+            assert!(err.contains("expanded bytes"), "{err}");
+        }
     }
 
     #[test]

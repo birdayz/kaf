@@ -136,7 +136,7 @@ async fn dynamic_protobuf_any_values_do_not_escape_static_masks() {
         .decode(
             "t",
             &[(HEADER, Some([0, 0, 0, 0, 7, 0]))],
-            b"\x0a\x04\x0a\x02/x\x22\x06Berlin",
+            b"\x0a\x04\x0a\x02/x\x12\x04\x0a\x02/x\x1a\x09\x0a\x01k\x12\x04\x0a\x02/x\x22\x06Berlin",
             false,
         )
         .await
@@ -144,7 +144,11 @@ async fn dynamic_protobuf_any_values_do_not_escape_static_masks() {
         .unwrap();
     assert_eq!(opaque.value["city"], "Berlin");
     assert_eq!(opaque.value["item"], "<encrypted>");
-    assert_eq!(opaque.schema.unwrap().encrypted, ["item"]);
+    assert_eq!(opaque.value["byName"]["k"], "<encrypted>");
+    assert_eq!(opaque.value["many"][0], "<encrypted>");
+    let mut paths = opaque.schema.unwrap().encrypted;
+    paths.sort();
+    assert_eq!(paths, ["byName[k]", "item", "many[0]"]);
 
     // [0,0] names Envelope.ByNameEntry in the descriptor pool, not a
     // selectable writer. Its value would otherwise bypass Envelope's mask.
@@ -162,7 +166,7 @@ async fn dynamic_protobuf_any_values_do_not_escape_static_masks() {
 #[tokio::test]
 async fn protected_extensions_and_unresolved_protobuf_tags_mask_the_whole_side() {
     let extensions = r#"syntax="proto2"; import "confluent/meta.proto"; import "google/protobuf/any.proto";
-        message Envelope { optional google.protobuf.Any item = 1; extensions 100 to max; }
+        message Envelope { optional google.protobuf.Any item = 1; repeated Envelope nested = 2; extensions 100 to max; }
         extend Envelope { optional string ssn = 100 [(confluent.field_meta).tags="PII"];
             optional google.protobuf.Any packed = 101; }
         message User { optional string ssn = 1 [(confluent.field_meta).tags="PII"]; }"#;
@@ -170,6 +174,7 @@ async fn protected_extensions_and_unresolved_protobuf_tags_mask_the_whole_side()
         message User { string ssn = 1; } message Other { google.protobuf.Any item = 1; }"#;
     for (doc, input) in [
         (extensions, &b"\xa2\x06\x04QUJD"[..]),
+        (extensions, &b"\x12\x07\xa2\x06\x04QUJD"[..]),
         (
             extensions,
             &b"\xaa\x06\x0f\x0a\x05/User\x12\x06\x0a\x04QUJD"[..],
@@ -1197,6 +1202,196 @@ const G: &str = "01010101-0101-0101-0101-010101010101";
 const GUID_HEADER: &[u8] = &[1; 17];
 
 #[tokio::test]
+async fn json_null_and_canonical_protobuf_wrappers_require_payload_masks() {
+    let wrapper = r#"syntax="proto3"; import "google/protobuf/wrappers.proto";
+        message Envelope { google.protobuf.StringValue ssn = 1; }"#;
+    for (mode, ty, doc, path, input, header) in [
+        (DecodeAs::JsonSchema, "JSON", PII, "$", &b"null"[..], ID),
+        (
+            DecodeAs::Protobuf,
+            "PROTOBUF",
+            wrapper,
+            "google.protobuf.StringValue.value",
+            &b"\x0a\x08\x0a\x06secret"[..],
+            &[0, 0, 0, 0, 7, 0][..],
+        ),
+    ] {
+        let mut writer = tagged(ty, doc);
+        writer["metadata"] = json!({"tags":{(path):["PII"]}});
+        let m = serve(vec![route(
+            "GET",
+            "/schemas/ids/7",
+            200,
+            &writer.to_string(),
+        )])
+        .await;
+        let dec = decoder(&m.url, mode);
+        let d = dec
+            .0
+            .decode("t", &[(HEADER, Some(header))], input, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.value, "<encrypted>");
+        assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+    }
+}
+
+#[tokio::test]
+async fn a_denied_primary_lookup_cannot_downgrade_a_later_verified_alias() {
+    let denied = (
+        403,
+        r#"{"error_code":403,"message":"denied"}"#.to_owned(),
+        vec![],
+    );
+    let mut writer = tagged("JSON", PII);
+    writer["guid"] = json!(G);
+    writer["id"] = json!(7);
+    for first in [ID, GUID_HEADER] {
+        let mut numeric = route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7",
+            404,
+            r#"{"error_code":40403,"message":"missing"}"#,
+        );
+        let mut global = route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &writer.to_string(),
+        );
+        let other = if first == ID {
+            numeric.responses.push_front(denied.clone());
+            GUID_HEADER
+        } else {
+            global.responses.push_front(denied.clone());
+            ID
+        };
+        let m = serve(vec![
+            numeric,
+            global,
+            route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+            route(
+                "GET",
+                "/schemas/ids/7/versions",
+                200,
+                r#"[{"subject":"t-value","version":3}]"#,
+            ),
+        ])
+        .await;
+        let mut config = RegistryConfig::new(&m.url);
+        config.context = ".billing".into();
+        let dec = Decoder::new(
+            Some(Arc::new(RegistryClient::new(config).unwrap())),
+            DecoderOptions::default(),
+        )
+        .unwrap();
+        let read = |header: &'static [u8]| {
+            let dec = &dec;
+            async move {
+                dec.decode("t", &[(HEADER, Some(header))], br#"{"ssn":"QUJD"}"#, false)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(read(first).await.is_none());
+        assert_eq!(read(other).await.unwrap().value["ssn"], "<encrypted>");
+        let masked = read(first).await.unwrap();
+        assert_eq!(masked.value, "<encrypted>");
+        let info = masked.schema.unwrap();
+        assert_eq!(info.encrypted, ["$"]);
+        if first == ID {
+            assert_eq!(info.context.as_deref(), Some("."));
+            assert_eq!(info.id, Some(7));
+            assert_eq!(info.subject.as_deref(), Some("t-value"));
+            assert_eq!(info.version, Some(3));
+        } else {
+            assert_eq!(info.id, None);
+            assert_eq!(info.subject, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn divergent_selective_masks_upgrade_both_cached_aliases() {
+    let doc = json!({"properties":{"card":{"confluent:tags":["PII"]},"ssn":{},"home":{"$ref":"address.json"}}});
+    let mut root = tagged("JSON", &doc.to_string());
+    root["references"] = json!([{"name":"address.json","subject":"address","version":1}]);
+    root["guid"] = json!(G);
+    let local =
+        json!({"schemaType":"JSON","schema":PII,"subject":":.other:address","id":8,"version":1});
+    for different_context in [false, true] {
+        let mut numeric = root.clone();
+        if !different_context {
+            numeric["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
+        }
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &root.to_string(),
+            ),
+            route(
+                "GET",
+                "/contexts/.other/schemas/ids/7",
+                404,
+                r#"{"error_code":40403,"message":"missing"}"#,
+            ),
+            route("GET", "/schemas/ids/7", 200, &numeric.to_string()),
+            route(
+                "GET",
+                "/subjects/:.other:address/versions/1",
+                200,
+                &local.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/address/versions/1",
+                200,
+                r#"{"schemaType":"JSON","schema":"{}","subject":"address","id":8,"version":1}"#,
+            ),
+        ])
+        .await;
+        for (one, two) in [(GUID_HEADER, ID), (ID, GUID_HEADER)] {
+            let mut cfg = RegistryConfig::new(&m.url);
+            if different_context {
+                cfg.context = ".other".into();
+            }
+            let dec = Decoder::new(
+                Some(Arc::new(RegistryClient::new(cfg).unwrap())),
+                DecoderOptions::default(),
+            )
+            .unwrap();
+            for (i, header) in [one, two, one, two].into_iter().enumerate() {
+                let d = dec
+                    .decode(
+                        "t",
+                        &[(HEADER, Some(header))],
+                        br#"{"ssn":"A","card":"B","home":{"ssn":"C"}}"#,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if i == 0 {
+                    assert_eq!(d.value["card"], "<encrypted>");
+                    if one == GUID_HEADER && different_context {
+                        assert_eq!(d.value["home"]["ssn"], "<encrypted>");
+                    }
+                    if one == GUID_HEADER && !different_context {
+                        assert_eq!(d.value["ssn"], "A");
+                    }
+                } else {
+                    assert_eq!(d.value, "<encrypted>");
+                    assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_id_and_transient_denials_cannot_downgrade_cached_aliases() {
     let input = br#"{"ssn":"QUJDQUJDQUJDQUJD","city":"Berlin"}"#;
     for (first, denied) in [
@@ -1259,7 +1454,14 @@ async fn missing_id_and_transient_denials_cannot_downgrade_cached_aliases() {
 #[tokio::test]
 async fn file_subject_and_registration_use_all_supplied_protection_evidence() {
     let file = NewSchema::new(SchemaType::Json, PII);
-    for only in ["registration", "numeric", "global", "registration-guid"] {
+    for only in [
+        "registration",
+        "numeric",
+        "global",
+        "registration-guid",
+        "version",
+        "version-guid",
+    ] {
         let mut numeric = json!({"schemaType":"JSON","schema":PII});
         let mut global = numeric.clone();
         let mut version =
@@ -1268,6 +1470,13 @@ async fn file_subject_and_registration_use_all_supplied_protection_evidence() {
         let rules = tagged("JSON", PII)["ruleSet"].clone();
         match only {
             "numeric" => numeric["ruleSet"] = rules,
+            "version" | "version-guid" => {
+                numeric["guid"] = json!(G);
+                version["ruleSet"] = rules;
+                if only == "version-guid" {
+                    version["guid"] = json!(G);
+                }
+            }
             "registration" => {
                 registration["ruleSet"] = rules;
                 numeric["guid"] = json!(G);
@@ -1311,7 +1520,15 @@ async fn file_subject_and_registration_use_all_supplied_protection_evidence() {
                 .from_file("t", &file, None, register, false, None)
                 .await
                 .unwrap();
-            assert_validation(&enc, &s, register || only != "registration");
+            assert_validation(
+                &enc,
+                &s,
+                if register {
+                    !only.starts_with("version")
+                } else {
+                    only != "registration"
+                },
+            );
             if only != "numeric" {
                 assert_eq!(s.info.guid.as_deref(), Some(G));
             }
@@ -1527,7 +1744,20 @@ async fn guid_to_id_keeps_protection_from_either_lookup() {
         &protected.to_string(),
     )])
     .await;
-    for placement in [IdPlacement::Header, IdPlacement::PrefixGuid] {
+    check_failure(
+        &m.url,
+        DecodeAs::JsonSchema,
+        ID,
+        br#"{"ssn":"QUJDQUJDQUJDQUJD"}"#,
+        "cannot verify protected writer schema",
+    )
+    .await;
+    for placement in [
+        IdPlacement::Header,
+        IdPlacement::PrefixGuid,
+        IdPlacement::Prefix,
+        IdPlacement::HeaderId,
+    ] {
         let enc = Encoder::new(
             client(&m.url),
             EncoderOptions {

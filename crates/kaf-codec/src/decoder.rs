@@ -176,43 +176,50 @@ const VERIFY_FAILURE: &str =
 /// Never infer numeric output metadata from this reverse index.
 #[derive(Default)]
 struct Aliases {
-    numeric: HashMap<i32, Uuid>,
+    numeric: HashMap<i32, (Uuid, String)>,
     writers: HashMap<Uuid, Writer>,
 }
 
 struct Writer {
     first: Arc<Schema>,
+    context: String,
     protected: bool,
     conflict: bool,
 }
 
 impl Aliases {
-    fn observe(&mut self, id: SchemaId, schema: &Arc<Schema>, verified: bool) {
+    fn observe(&mut self, id: SchemaId, schema: &Arc<Schema>, context: &str, verified: bool) {
         let guid = match id {
             SchemaId::Id(n) => {
                 let Some(g) = schema.guid.as_deref().and_then(|s| Uuid::parse_str(s).ok()) else {
                     return;
                 };
-                self.numeric.insert(n, g);
+                self.numeric.insert(n, (g, context.into()));
                 g
             }
             SchemaId::Guid(g) => {
                 if let Some(n) = schema.id
                     && verified
                 {
-                    self.numeric.entry(n).or_insert(g);
+                    self.numeric.entry(n).or_insert_with(|| (g, context.into()));
                 }
                 g
             }
         };
         let writer = self.writers.entry(guid).or_insert_with(|| Writer {
             first: schema.clone(),
+            context: context.into(),
             protected: false,
             conflict: false,
         });
         writer.protected |= Contract::enabled(schema.rule_set.as_ref());
         let prior = &writer.first;
         writer.conflict |= !verified
+            || (writer.context != context
+                && schema
+                    .references
+                    .iter()
+                    .any(|r| Subject::split_qualified(&r.subject).is_none()))
             || prior.schema_type != schema.schema_type
             || prior.schema != schema.schema
             || prior.references != schema.references
@@ -221,9 +228,12 @@ impl Aliases {
     }
 
     fn fallback(&self, id: SchemaId, entry: Option<&Entry>, context: &str) -> Option<Entry> {
-        let guid = match id {
-            SchemaId::Id(n) => *self.numeric.get(&n)?,
-            SchemaId::Guid(g) => g,
+        let (guid, context) = match id {
+            SchemaId::Id(n) => {
+                let (g, ctx) = self.numeric.get(&n)?;
+                (*g, ctx.as_str())
+            }
+            SchemaId::Guid(g) => (g, context),
         };
         let writer = self.writers.get(&guid)?;
         if !writer.protected || (entry.is_some_and(|e| e.contract.is_some()) && !writer.conflict) {
@@ -659,7 +669,7 @@ impl Decoder {
                 }
             }
         };
-        lock(&self.aliases).observe(id, &schema, verified.is_ok());
+        lock(&self.aliases).observe(id, &schema, &context, verified.is_ok());
         let protected = Contract::enabled(schema.rule_set.as_ref());
         let failure = if verified.is_err() {
             VERIFY_FAILURE

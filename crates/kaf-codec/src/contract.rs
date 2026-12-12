@@ -30,6 +30,9 @@ enum Mask {
     /// JSON Schema compositions apply at the current instance only.
     All(Vec<Mask>),
     ArrayItems(Box<Mask>),
+    /// A resolved metadata path follows the instance through any arrays,
+    /// even if only one of several allowed shapes declared this field.
+    JsonField(String, Box<Mask>),
     /// A named type, resolved in [`Contract::named`].
     Named(String),
 }
@@ -82,6 +85,7 @@ impl Contract {
             tags: &tags,
             meta,
             matched: false,
+            json_paths: Default::default(),
         };
         match schema.schema_type {
             SchemaType::Avro => {
@@ -119,7 +123,17 @@ impl Contract {
             tags: &tags,
             meta,
             matched: false,
+            json_paths: Default::default(),
         };
+        // Well-known types such as StringValue serialize to scalars rather
+        // than their descriptor's fields. A field mask cannot follow them.
+        if ctx
+            .meta
+            .keys()
+            .any(|key| key.starts_with("google.protobuf."))
+        {
+            return Some(Self::whole());
+        }
         if !tags.is_empty() {
             for m in pool.all_messages() {
                 if m.is_map_entry() {
@@ -192,6 +206,22 @@ impl Contract {
                 walk.budget.charge(n.len())?;
                 if let Some(m) = self.named.get(n) {
                     self.apply(v, m, path, walk)?;
+                }
+            }
+            (Mask::JsonField(name, next), Json::Object(o)) => {
+                walk.budget.charge(name.len())?;
+                if let Some(child) = o.get_mut(name) {
+                    let field = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    self.apply(child, next, &field, walk)?;
+                }
+            }
+            (Mask::JsonField(..), Json::Array(items)) => {
+                for (i, item) in items.iter_mut().enumerate() {
+                    self.apply(item, m, &format!("{path}[{i}]"), walk)?;
                 }
             }
             (Mask::Record(fields), Json::Object(o)) => {
@@ -288,6 +318,7 @@ struct Ctx<'a> {
     /// inline tags. Keep resolved selectors for repeated references.
     meta: HashMap<String, bool>,
     matched: bool,
+    json_paths: std::collections::BTreeSet<String>,
 }
 
 impl Ctx<'_> {
@@ -380,6 +411,7 @@ fn collect_paths(m: &Mask, prefix: &str, walk: &mut Walk) -> Result<(), ()> {
                 collect_paths(f, &format!("{prefix}.{n}"), walk)?;
             }
         }
+        Mask::JsonField(name, next) => collect_paths(next, &format!("{prefix}.{name}"), walk)?,
         Mask::Items(i) | Mask::ArrayItems(i) => collect_paths(i, prefix, walk)?,
         Mask::Union(bs) | Mask::All(bs) => {
             for b in bs {
@@ -491,7 +523,20 @@ fn json_mask(ctx: &mut Ctx, schema: &str, references: &[(&str, &str)]) -> Result
         base: &base,
         docs: &docs,
     };
-    json_mask_node(ctx, &root, doc, "$", 0, &mut budget)
+    let root_mask = json_mask_node(ctx, &root, doc, "$", 0, &mut budget)?;
+    if ctx.json_paths.is_empty() {
+        return Ok(root_mask);
+    }
+    let mut masks = Vec::from_iter(root_mask);
+    for path in &ctx.json_paths {
+        let mut mask = Mask::Encrypted;
+        for name in path.strip_prefix("$.").ok_or(())?.rsplit('.') {
+            budget.visit()?;
+            mask = Mask::JsonField(name.to_owned(), Box::new(mask));
+        }
+        masks.push(mask);
+    }
+    Ok(Some(Mask::All(masks)))
 }
 
 fn has_resource_id(node: &Json) -> bool {
@@ -610,7 +655,7 @@ fn json_mask_node(
             && ctx.metadata(&format!("{title}.{name}"));
         if ctx.metadata(&child) || by_title {
             budget.visit()?;
-            fields.push((name.clone(), Mask::Encrypted));
+            ctx.json_paths.insert(child);
         } else if let Some(m) = json_mask_node(ctx, p, document, &child, depth + 1, budget)? {
             fields.push((name.clone(), m));
         }
@@ -909,6 +954,70 @@ mod tests {
                 } else {
                     assert_eq!(paths, ["card"]);
                     assert_eq!(value["home"]["ssn"], "C");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_json_metadata_applies_to_instances_not_only_declared_shapes() {
+        for home in [
+            json!({"type":["array","object"],"items":{"properties":{"ssn":{}}}}),
+            json!({"type":["array","object"],"properties":{"ssn":{}}}),
+        ] {
+            let doc = json!({"properties":{"home":home}}).to_string();
+            let s = schema(
+                SchemaType::Json,
+                &doc,
+                encrypt_pii(),
+                Some(json!({"tags":{"$.home.ssn":["PII"]}})),
+            );
+            let c = Contract::of(&s, &[]).unwrap();
+            let mut object = json!({"home":{"ssn":"private","city":"Berlin"}});
+            assert_eq!(c.mask(&mut object), ["home.ssn"]);
+            assert_eq!(object, json!({"home":{"ssn":ENCRYPTED,"city":"Berlin"}}));
+            let mut array = json!({"home":[[{"ssn":"private"}],{"ssn":"private"}]});
+            assert_eq!(c.mask(&mut array), ["home[0][0].ssn", "home[1].ssn"]);
+            assert_eq!(
+                array,
+                json!({"home":[[{"ssn":ENCRYPTED}],{"ssn":ENCRYPTED}]})
+            );
+        }
+    }
+
+    #[test]
+    fn literal_matches_do_not_make_patterns_or_ambiguous_names_safe() {
+        for (title, path) in [
+            ("User", "User.ss?"),
+            ("User", "User.ss*"),
+            ("", ".ssn"),
+            ("User", "$.home.ssn"),
+            ("User", "$"),
+        ] {
+            let mut properties =
+                json!({"card":{"confluent:tags":["PII"]},"ssn":{},"ss?":{},"ss*":{}});
+            if path == "$.home.ssn" {
+                properties["home.ssn"] = json!({});
+                properties["home"] = json!({});
+            }
+            let doc = json!({"title":title,"properties":properties}).to_string();
+            for tag in ["OTHER", "PII"] {
+                let s = schema(
+                    SchemaType::Json,
+                    &doc,
+                    encrypt_pii(),
+                    Some(json!({"tags":{(path):[tag]}})),
+                );
+                let c = Contract::of(&s, &[]).unwrap();
+                assert_eq!(c.payload, tag == "PII", "{path}: {tag}");
+                let mut value = json!({"card":"A","ssn":"B","home":{"ssn":"C"}});
+                let paths = c.mask(&mut value);
+                if tag == "PII" {
+                    assert_eq!(value, ENCRYPTED);
+                    assert_eq!(paths, ["$"]);
+                } else {
+                    assert_eq!(paths, ["card"]);
+                    assert_eq!(value["ssn"], "B");
                 }
             }
         }

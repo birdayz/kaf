@@ -161,7 +161,7 @@ impl Compiled {
             if Contract::enabled(alias.rule_set.as_ref()) {
                 if Contract::enabled(schema.rule_set.as_ref()) && schema.rule_set != alias.rule_set
                 {
-                    return Err(CodecError::Usage("schema ID and GUID returned conflicting encryption rules; check the registry context".into()));
+                    return Err(CodecError::Usage("registry responses returned conflicting encryption rules; check the registry context".into()));
                 }
                 schema.rule_set.clone_from(&alias.rule_set);
             }
@@ -180,20 +180,46 @@ impl Compiled {
             }
             if let Some(meta) = &alias.metadata {
                 if protected && schema.metadata.as_ref().is_some_and(|m| m != meta) {
-                    return Err(CodecError::Usage("schema ID and GUID returned conflicting protection metadata; check the registry context".into()));
+                    return Err(CodecError::Usage("registry responses returned conflicting protection metadata; check the registry context".into()));
                 }
                 schema.metadata.get_or_insert_with(|| meta.clone());
             }
-            if protected
-                && (schema.schema_type != alias.schema_type
-                    || schema.schema != alias.schema
-                    || schema.references != alias.references)
+            if schema.schema_type != alias.schema_type
+                || schema.schema != alias.schema
+                || schema.references != alias.references
             {
-                return Err(CodecError::Usage("schema ID and GUID returned conflicting protected schemas or references; check the registry context".into()));
+                let kind = if protected {
+                    "protected schemas"
+                } else {
+                    "writer schemas"
+                };
+                return Err(CodecError::Usage(format!(
+                    "registry responses returned conflicting {kind} or references; check the registry context"
+                )));
             }
         }
         schema.guid = guid.map(|g| g.to_string());
         Ok(())
+    }
+
+    /// A registry may normalize file text. Compare the parsed writer, not
+    /// Avro parsing canonical form (which loses logical types and scales).
+    pub(crate) fn same_writer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Json(a), Self::Json(b)) => a.schema() == b.schema(),
+            (Self::Avro(a), Self::Avro(b)) => {
+                matches!((serde_json::to_value(a.schema()), serde_json::to_value(b.schema())), (Ok(a), Ok(b)) if a == b)
+            }
+            (Self::Protobuf(a), Self::Protobuf(b)) => {
+                let descriptor = |schema: &ProtoSchema| {
+                    let mut file = schema.file().file_descriptor_proto().clone();
+                    file.source_code_info = None;
+                    file
+                };
+                descriptor(a) == descriptor(b)
+            }
+            _ => false,
+        }
     }
 
     /// Fetches references from the registry and compiles.

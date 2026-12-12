@@ -635,6 +635,107 @@ async fn numeric_samples_respect_context_and_count_mixed_placements_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_sample_counts_keep_roles_and_writers_separate() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(mut e) = env() else { return };
+    let topic = e.topic("sample-roles");
+    let prefix = |n| b64_encode(&[0, 0, 0, 0, n, b'1']);
+    let guid = b64_encode(&[&[1; 17][..], b"1"].concat());
+    let rows = [
+        json!({"key":prefix(7),"key_encoding":"base64","value":guid,"value_encoding":"base64"}),
+        json!({"key":guid,"key_encoding":"base64","value":prefix(7),"value_encoding":"base64"}),
+        json!({"value":guid,"value_encoding":"base64"}),
+        json!({"value":prefix(8),"value_encoding":"base64"}),
+    ];
+    let input = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    e.ok(&["produce", &topic, "--input", "jsonl"], input.as_bytes());
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let schema = json!({"schemaType":"JSON","schema":"{}","id":7,"guid":guid}).to_string();
+    let m = serve(vec![
+        route("GET", "/schemas/ids/7", 200, &schema),
+        route("GET", &format!("/schemas/guids/{guid}"), 200, &schema),
+        route(
+            "GET",
+            "/schemas/ids/8",
+            200,
+            r#"{"schemaType":"JSON","schema":"true"}"#,
+        ),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"A","version":1}]"#,
+        ),
+        route(
+            "GET",
+            "/schemas/ids/8/versions",
+            200,
+            r#"[{"subject":"B","version":1}]"#,
+        ),
+        route("GET", "/subjects", 200, "[]"),
+    ])
+    .await;
+    e.registry = m.url;
+    let rows: Vec<Value> =
+        serde_json::from_str(&e.ok(&["schema", "for-topic", &topic, "-o", "json"], b"")).unwrap();
+    let groups: Vec<_> = rows
+        .iter()
+        .map(|r| json!([r["role"], r["id"], r["records"]]))
+        .collect();
+    assert_eq!(
+        groups,
+        json!([["key", 7, 2], ["value", 7, 3], ["value", 8, 1]])
+            .as_array()
+            .unwrap()
+            .as_slice()
+    );
+}
+
+// util-linux provides a real terminal for both stdout and stderr. Keep
+// broker addresses and generated names out of the shell command itself.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_distinguishes_unresolvable_frames_from_unframed_samples() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(e) = env() else { return };
+    let m = serve(vec![
+        route(
+            "GET",
+            "/schemas/ids/7",
+            403,
+            r#"{"error_code":403,"message":"denied"}"#,
+        ),
+        route("GET", "/subjects", 200, "[]"),
+    ])
+    .await;
+    for (name, data, framed) in [
+        ("denied", &[0, 0, 0, 0, 7, b'1'][..], true),
+        ("plain", &b"plain"[..], false),
+    ] {
+        let t = e.topic(name);
+        e.ok(&["produce", &t, "--input-mode", "full"], data);
+        let out = Command::new("script").args(["-qec",r#"exec "$BIN" -b "$BROKERS" --schema-registry "$REG" --color never schema for-topic "$TOPIC""#,"/dev/null"])
+            .env("BIN",env!("CARGO_BIN_EXE_kaf")).env("KAF_CONFIG",e.dir.path().join("config"))
+            .env("BROKERS",&e.brokers).env("REG",&m.url).env("TOPIC",&t).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success() && text.contains("1 record sampled"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("cannot resolve schema id 7"),
+            framed,
+            "{text}"
+        );
+        assert_eq!(text.contains("none registry-framed"), !framed, "{text}");
+    }
+}
+
 #[test]
 fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
     let Some(e) = env() else { return };

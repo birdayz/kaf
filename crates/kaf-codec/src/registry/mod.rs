@@ -302,6 +302,11 @@ pub struct ResolvedReference {
     pub info: Arc<SubjectVersionInfo>,
 }
 
+struct CachedVersion {
+    info: Arc<SubjectVersionInfo>,
+    response_bytes: usize,
+}
+
 /// Schema Registry client. Cheap to share via `Arc`.
 pub struct RegistryClient {
     http: reqwest::Client,
@@ -318,13 +323,14 @@ pub struct RegistryClient {
     // Encoder selectors (including cached replay schemas) share a client.
     // Never forget protection found on a later key/value lookup.
     protected_inputs: Mutex<ProtectedInputs>,
-    versions: Mutex<HashMap<(String, i32), Arc<SubjectVersionInfo>>>,
+    versions: Mutex<HashMap<(String, i32), CachedVersion>>,
 }
 
 #[derive(Default)]
 struct ProtectedInputs {
     ids: HashSet<(String, i32)>,
     guids: HashSet<Uuid>,
+    aliases: HashMap<(String, i32), Uuid>,
 }
 
 impl fmt::Debug for RegistryClient {
@@ -475,12 +481,18 @@ impl RegistryClient {
         let mut known = lock(&self.protected_inputs);
         let id = id.map(|n| (context.to_owned(), n));
         let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
+        if let (Some(key), Some(g)) = (&id, guid) {
+            known.aliases.entry(key.clone()).or_insert(g);
+        }
+        let linked = id.as_ref().and_then(|k| known.aliases.get(k)).copied();
         if enabled
             || id.as_ref().is_some_and(|k| known.ids.contains(k))
             || guid.is_some_and(|g| known.guids.contains(&g))
+            || linked.is_some_and(|g| known.guids.contains(&g))
         {
             known.ids.extend(id);
             known.guids.extend(guid);
+            known.guids.extend(linked);
             return true;
         }
         false
@@ -522,14 +534,28 @@ impl RegistryClient {
         version: Version,
         deleted: bool,
     ) -> Result<Arc<SubjectVersionInfo>, RegistryError> {
+        self.fetch_version(subject, version, deleted, None).await
+    }
+
+    async fn fetch_version(
+        &self,
+        subject: &Subject,
+        version: Version,
+        deleted: bool,
+        budget: Option<&mut ReferenceBudget>,
+    ) -> Result<Arc<SubjectVersionInfo>, RegistryError> {
         let key = |v: i32| (subject.qualified(), v);
         if let Version::Number(n) = version
             && let Some(hit) = lock(&self.versions).get(&key(n))
         {
-            return Ok(hit.clone());
+            if let Some(budget) = budget {
+                budget.charge(0, hit.response_bytes)?;
+            }
+            return Ok(hit.info.clone());
         }
-        let info: SubjectVersionInfo = self
-            .get(
+        let (info, response_bytes) = self
+            .send_bounded::<SubjectVersionInfo>(
+                Method::GET,
                 &[
                     "subjects",
                     &subject.qualified(),
@@ -537,11 +563,19 @@ impl RegistryClient {
                     &version.as_path(),
                 ],
                 &flag("deleted", deleted),
+                None,
+                budget,
             )
             .await?;
         let info = Arc::new(info);
         if !info.deleted {
-            lock(&self.versions).insert(key(info.version), info.clone());
+            lock(&self.versions).insert(
+                key(info.version),
+                CachedVersion {
+                    info: info.clone(),
+                    response_bytes,
+                },
+            );
         }
         Ok(info)
     }
@@ -888,7 +922,10 @@ impl RegistryClient {
                 Some(info) => {
                     let alias = (info.schema_type == SchemaType::Json).then(|| r.name.clone());
                     if bindings.insert((key.clone(), alias)) {
-                        budget.charge(0, info.schema.len())?;
+                        // First use was charged as a complete HTTP response.
+                        if seen.contains_key(&key) {
+                            budget.charge(0, info.schema.len())?;
+                        }
                         seen.insert(key, info.clone());
                         out.push(ResolvedReference {
                             name: r.name,
@@ -903,7 +940,9 @@ impl RegistryClient {
                     } else {
                         Version::Number(r.version)
                     };
-                    let info = self.version(&subject, version, false).await?;
+                    let info = self
+                        .fetch_version(&subject, version, false, Some(&mut budget))
+                        .await?;
                     budget.edges(&info.references, &subject.context)?;
                     let children: Vec<Reference> = info.references.clone();
                     let sub_ctx = subject.context.clone();
@@ -941,6 +980,19 @@ impl RegistryClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T, RegistryError> {
+        self.send_bounded(method, path, query, body, None)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn send_bounded<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, String)],
+        body: Option<&Value>,
+        budget: Option<&mut ReferenceBudget>,
+    ) -> Result<(T, usize), RegistryError> {
         let mut attempt: u32 = 0;
         let mut token_refreshed = false;
         let started = std::time::Instant::now();
@@ -1062,17 +1114,36 @@ impl RegistryClient {
                         attempt += 1;
                         continue;
                     }
-                    let bytes = resp.bytes().await.map_err(|e| RegistryError::Transport {
+                    let transport = |e| RegistryError::Transport {
                         url: shown.clone(),
                         message: request_chain(e),
-                    })?;
+                    };
+                    // A dependency includes rules, metadata, children and the
+                    // schema itself. Bound both fixed and chunked responses
+                    // before buffering, deserializing or caching any version.
+                    let mut resp = resp;
+                    let mut bytes = Vec::new();
+                    if let Some(b) = budget.as_ref()
+                        && resp
+                            .content_length()
+                            .is_some_and(|n| n > (MAX_REFERENCE_BYTES - b.bytes) as u64)
+                    {
+                        return Err(RegistryError::ReferenceLimit);
+                    }
+                    let mut budget = budget;
+                    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+                        if let Some(b) = &mut budget {
+                            b.charge(0, chunk.len())?;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
                     if status.is_success() {
-                        return serde_json::from_slice(&bytes).map_err(|e| {
-                            RegistryError::InvalidResponse {
+                        return serde_json::from_slice(&bytes)
+                            .map(|value| (value, bytes.len()))
+                            .map_err(|e| RegistryError::InvalidResponse {
                                 url: shown,
                                 message: format!("{e}: {}", snippet(&bytes)),
-                            }
-                        });
+                            });
                     }
                     return Err(api_error(status, &bytes, shown));
                 }

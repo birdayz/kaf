@@ -239,8 +239,8 @@ impl Encoder {
             SchemaSelector::Id(id) => {
                 let (context, s) = reg.schema_by_id_any_context(*id).await?;
                 let mut schema = Arc::unwrap_or_clone(s);
-                Compiled::verify_numeric(reg, &mut schema, None).await?;
                 schema.id = Some(*id);
+                self.check_numeric(&context, &mut schema, None).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Guid(g) => {
@@ -249,8 +249,15 @@ impl Encoder {
                     self.opts.placement,
                     IdPlacement::Prefix | IdPlacement::HeaderId
                 );
-                let context =
-                    Compiled::verify_guid(reg, *g, &mut schema, numeric, reg.context()).await?;
+                let checked =
+                    Compiled::verify_guid(reg, *g, &mut schema, numeric, reg.context()).await;
+                reg.protect_input(
+                    checked.as_deref().unwrap_or(reg.context()),
+                    schema.id,
+                    Some(&g.to_string()),
+                    Contract::enabled(schema.rule_set.as_ref()),
+                );
+                let context = checked?;
                 (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
@@ -295,10 +302,10 @@ impl Encoder {
         is_key: bool,
         message_type: Option<&str>,
     ) -> Result<EncodeSchema, CodecError> {
-        let ctx = self
-            .opts
-            .context
-            .clone()
+        let ctx = subject
+            .as_ref()
+            .map(|s| s.context.clone())
+            .or_else(|| self.opts.context.clone())
             .unwrap_or_else(|| crate::subject::DEFAULT_CONTEXT.into());
         let compiled = Compiled::from_registry(
             &self.registry,
@@ -356,7 +363,8 @@ impl Encoder {
                 metadata: r.metadata,
                 rule_set: r.rule_set,
             };
-            Compiled::verify_numeric(&self.registry, &mut effective, local.as_deref()).await?;
+            self.check_numeric(&subject.context, &mut effective, local.as_deref())
+                .await?;
             (r.id, r.version, effective, local.is_none())
         } else {
             match self
@@ -378,7 +386,38 @@ impl Encoder {
                 Err(e) => return Err(e.into()),
             }
         };
-        let mut resolved = self.finish(
+        let protected = self.registry.protect_input(
+            &subject.context,
+            Some(id),
+            effective.guid.as_deref(),
+            Contract::enabled(effective.rule_set.as_ref())
+                || Contract::enabled(schema.rule_set.as_ref()),
+        );
+        if effective.guid.is_some() {
+            let conflict = || {
+                CodecError::Usage("schema file and registry returned conflicting writer schemas or references; check the subject and registry context".into())
+            };
+            if effective.schema_type != schema.schema_type
+                || effective.references != schema.references
+            {
+                return Err(conflict());
+            }
+            if effective.schema != schema.schema {
+                let registered = Compiled::from_registry(
+                    &self.registry,
+                    effective.schema_type,
+                    &effective.schema,
+                    &effective.references,
+                    &subject.context,
+                    "registered writer",
+                )
+                .await?;
+                if !compiled.same_writer(&registered) {
+                    return Err(conflict());
+                }
+            }
+        }
+        self.finish(
             compiled,
             is_key,
             message_type,
@@ -387,11 +426,32 @@ impl Encoder {
             effective.guid,
             Some(subject.qualified()),
             version,
-            Contract::enabled(effective.rule_set.as_ref())
-                || Contract::enabled(schema.rule_set.as_ref()),
-        )?;
-        resolved.protected |= unreadable;
-        Ok(resolved)
+            protected || unreadable,
+        )
+    }
+
+    /// A failed resolution can still reveal protection needed by a later
+    /// row. Keep the requested ID, but only link a successfully verified GUID.
+    async fn check_numeric(
+        &self,
+        context: &str,
+        schema: &mut Schema,
+        local: Option<&Schema>,
+    ) -> Result<(), CodecError> {
+        let result = Compiled::verify_numeric(&self.registry, schema, local).await;
+        let protected = Contract::enabled(schema.rule_set.as_ref())
+            || local.is_some_and(|s| Contract::enabled(s.rule_set.as_ref()));
+        self.registry.protect_input(
+            context,
+            schema.id,
+            if result.is_ok() {
+                schema.guid.as_deref()
+            } else {
+                None
+            },
+            protected,
+        );
+        result
     }
 
     async fn verified_version(
@@ -401,7 +461,8 @@ impl Encoder {
     ) -> Result<Schema, CodecError> {
         if let Some(id) = schema.id {
             let local = self.registry.schema_by_id(context, id).await.ok();
-            Compiled::verify_numeric(&self.registry, &mut schema, local.as_deref()).await?;
+            self.check_numeric(context, &mut schema, local.as_deref())
+                .await?;
         }
         Ok(schema)
     }
@@ -463,11 +524,6 @@ impl Encoder {
                     "this registry does not return schema GUIDs (Confluent Platform 8+ / Cloud only); use --schema-id-in prefix".into(),
                 ));
             }
-            IdPlacement::PrefixGuid | IdPlacement::Header
-                if guid.as_deref().is_some_and(|g| Uuid::parse_str(g).is_err()) =>
-            {
-                return Err(CodecError::Usage("the registry returned an invalid schema GUID; check the registry or use --schema-id-in prefix".into()));
-            }
             _ => {}
         }
         let source = match self.opts.placement {
@@ -475,9 +531,6 @@ impl Encoder {
             IdPlacement::PrefixGuid => SchemaSource::PrefixV1,
             IdPlacement::Header | IdPlacement::HeaderId => SchemaSource::Header,
         };
-        let protected = self
-            .registry
-            .protect_input(&context, id, guid.as_deref(), protected);
         let info = SchemaRef {
             format: compiled.schema_type(),
             id,
