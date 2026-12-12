@@ -240,8 +240,18 @@ vouch for are ignored. A writer only appends to a segment whose every byte is a
 valid frame and whose last record lies inside the extent it continues;
 otherwise it starts a new segment whose base is the **start of the range being
 written** (so a stale record from an abandoned tail can never shadow it) and
-removes unreferenced segments inside that range. Tested by killing writer
-processes (`SIGKILL`) at random points.
+removes unreferenced segments inside that range. A range fetched without any
+record gets an empty segment at its start when an older segment still holds
+records there (after `forget`, a truncation or an eviction), and offsets after
+the range that a replaced segment used to serve are uncovered rather than left
+to resolve to the wrong file. A reader's `Seg` is bound to one data file
+(device/inode): a segment replaced under the same base is remapped, never served
+from the old map, and live segments are remapped when a data or index file has
+grown (key and time lookups included; a torn map tail is rescanned from the last
+frame boundary). A covered segment that cannot be opened is skipped, never the
+end of the range: `RangeIter::unavailable()`, `Matches::unavailable()` and
+`try_seek_time` report what could not be read, so callers fetch it from the
+broker. Tested by killing writer processes (`SIGKILL`) at random points.
 
 **Isolation levels (deviation).** The Kafka client library behind `kaf-client`
 does not expose aborted-transaction ranges, control batches or producer IDs, so
@@ -272,8 +282,9 @@ apart safely.
 (`Seg::last_access`), are merged into a per-store `access.json` when a handle
 is dropped, and fall back to the segment's mtime. Eviction runs after writes
 (at most every `min(max(budget/16, 1 MiB), 64 MiB)` written), brings the cache
-to 90% of the budget, forgets the evicted segment's coverage and unlinks its
-files; stores locked by a writer are skipped.
+to 90% of the budget, forgets the evicted segment's coverage up to the next
+segment (including a known-empty tail, which an older segment could otherwise
+answer for) and unlinks its files; stores locked by a writer are skipped.
 
 **Settings.** (MCP and the TUI take them from the config they were started with, so
 `--config` is honored; `KAF_CACHE=off` disables the cache there.) `cache.max-size` (bytes or `2GiB`) and `cache.dir` in the config,
