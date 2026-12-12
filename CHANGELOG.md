@@ -6,6 +6,11 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
+### Changed
+
+- README rewritten; its examples are run against a broker by `scripts/check-readme.py`. The kaf 0.2
+  recording (`asciicinema.gif`) is replaced by a recording of kaf 2 (`docs/img/kaf-demo.gif`).
+
 ## [2.0.0] - UNRELEASED
 
 kaf 2 is a from-scratch rewrite in Rust (the Go code is gone; the last Go release is

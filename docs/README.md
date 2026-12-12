@@ -27,13 +27,17 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Draft |
 | [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Draft |
 
-Guides: [migrating from kaf 0.2](migrating-from-0.2.md),
-[kubectl plugin and Krew packaging](krew.md), [releasing](releasing.md),
-[continuous integration](ci.md), [broker compatibility](broker-compat.md),
-[performance and footprint](performance.md) (numbers, release profile, benchmarks).
+Start with the [README](../README.md) for install and usage.
 
-Migration: [kaf 0.2 → kaf 2 compatibility](compat-0.2.md) — every 0.2 command, alias and flag
-with its status, generated and verified by `crates/kaf-cli/tests/compat_0_2.rs`.
+Guides:
 
-Background: [kaf 0.2 audit](kaf-0.2-audit.md) — every known bug and protocol issue in
+- [Migrating from kaf 0.2](migrating-from-0.2.md): every intentional behavior change, with the reason.
+- [kaf 0.2 to kaf 2 compatibility](compat-0.2.md): every 0.2 command, alias and flag with its
+  status. Generated and verified by `crates/kaf-cli/tests/compat_0_2.rs`.
+- [Broker compatibility](broker-compat.md): what works on which Kafka and Redpanda version.
+- [Performance and footprint](performance.md): numbers, release profile, benchmarks.
+- [kubectl plugin and Krew packaging](krew.md), [releasing](releasing.md) and
+  [continuous integration](ci.md).
+
+Background: the [kaf 0.2 audit](kaf-0.2-audit.md) lists every known bug and protocol issue in
 the Go implementation, with the RFC that resolves it.
