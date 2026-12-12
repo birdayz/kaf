@@ -256,10 +256,23 @@ mod tests {
 
     #[test]
     fn pid_named_topics_need_a_dead_process() {
-        // PID 1 is alive; a huge PID is not.
+        // Our own process is alive (guard), whatever the platform; the name is only
+        // checked when the PID has the 5 to 8 digits `dead_pid` looks at.
+        let me = std::process::id();
+        assert!(!dead_pid(&format!("mcp-it-{me}")));
+        if (5..=8).contains(&me.to_string().len()) {
+            assert_eq!(is_stale(&format!("mcp-it-{me}"), &opts(), 0), None);
+        }
         assert!(!dead_pid("mcp-it-1"));
-        assert!(dead_pid("mcp-it-99999999"));
-        assert_eq!(is_stale("mcp-it-99999999", &opts(), 0), Some(true));
         assert_eq!(is_stale("mcp-it-orders", &opts(), 0), None);
+        if std::path::Path::new("/proc/self").exists() {
+            // With procfs a huge PID is dead and its topic is stale.
+            assert!(dead_pid("mcp-it-99999999"));
+            assert_eq!(is_stale("mcp-it-99999999", &opts(), 0), Some(true));
+        } else {
+            // Windows, macOS: liveness is unknown, so legacy PID-named topics are never swept.
+            assert!(!dead_pid("mcp-it-99999999"));
+            assert_eq!(is_stale("mcp-it-99999999", &opts(), 0), None);
+        }
     }
 }
