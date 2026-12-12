@@ -56,7 +56,8 @@ pub fn with_message(e: impl Into<anyhow::Error>, message: String) -> anyhow::Err
 }
 
 /// The message printed for an error: its chain joined with ": " (like anyhow's
-/// `{:#}`), without causes the message already contains. Errors whose Display
+/// `{:#}`), without a cause that is identical to the message so far or already its complete
+/// trailing ": cause" (an incidental substring is kept). Errors whose Display
 /// embeds their `#[source]` (`#[error("...: {source}")]`) would otherwise print
 /// the cause twice. The typed chain itself is untouched, so [`code`] still sees it.
 pub fn chain_message(e: &anyhow::Error) -> String {
@@ -65,7 +66,7 @@ pub fn chain_message(e: &anyhow::Error) -> String {
         let text = cause.to_string();
         if msg.is_empty() {
             msg = text;
-        } else if !msg.contains(&text) {
+        } else if msg != text && !msg.ends_with(&format!(": {text}")) {
             msg.push_str(": ");
             msg.push_str(&text);
         }
@@ -169,6 +170,16 @@ mod tests {
             format!("while listing: {}", ClientError::Auth("bad".into()))
         );
         assert_eq!(code(&e), AUTH);
+    }
+
+    #[test]
+    fn incidental_substrings_are_kept() {
+        // "disk" occurs inside the outer text but is not its trailing ": disk".
+        let e = anyhow::Error::new(std::io::Error::other("disk")).context("disk full on node 1");
+        assert_eq!(chain_message(&e), "disk full on node 1: disk");
+        // An identical cause is dropped.
+        let e = anyhow::Error::new(std::io::Error::other("boom")).context("boom");
+        assert_eq!(chain_message(&e), "boom");
     }
 
     #[test]
