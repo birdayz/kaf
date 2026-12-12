@@ -56,8 +56,17 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("no '$ ' command", p.stderr)
 
     def test_sr_skip_fails_under_ci(self):
-        text = "<!-- check sr -->\n```console\n$ kaf nodes\n```\n"
-        self.assertEqual(self.run_script(text, CI="true").returncode, 1)
+        # A second, runnable block keeps the "no example ran" failure out of the picture:
+        # only the registry requirement can make this run fail.
+        text = ("<!-- check run -->\n```console\n$ kaf nodes\n```\n"
+                "<!-- check sr -->\n```console\n$ kaf nodes\n```\n")
+        p = self.run_script(text, CI="true")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("an 'sr' example needs KAF_TEST_SCHEMA_REGISTRY", p.stdout)
+        # Without CI the same README only skips the sr block and passes.
+        p = self.run_script(text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("1 skipped", p.stdout)
 
 
 if __name__ == "__main__":
