@@ -1,5 +1,5 @@
-//! Human-readable units shared by every front end (RFC 0009), so the CLI, TUI
-//! and MCP render the same size identically (review F9).
+//! Human-readable units shared by the front ends (RFC 0009), so the CLI, TUI
+//! and desktop app render the same size identically.
 
 const BINARY: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
 
@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn rounds_at_unit_boundaries() {
-        // Review F9: used to print "1024.0 KiB" in the CLI.
+        // Used to print "1024.0 KiB" in the CLI.
         assert_eq!(binary_size(1024 * 1024 - 1), "1.0 MiB");
         assert_eq!(binary_size(1024 * 1024 - 100), "1.0 MiB");
         assert_eq!(binary_size(2 * 1024 * 1024 * 1024 - 1), "2.0 GiB");

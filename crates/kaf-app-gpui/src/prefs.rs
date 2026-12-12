@@ -50,14 +50,26 @@ pub fn save_theme(mode: Mode) {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    v["ui"]["theme"] = serde_json::Value::String(match mode {
-        Mode::Dark => "dark".into(),
-        Mode::Light => "light".into(),
-    });
+    set_theme(&mut v, mode);
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Sets `ui.theme`, replacing any non-object file root or `ui` value: indexing
+/// a JSON value that is neither an object nor null would panic.
+fn set_theme(v: &mut serde_json::Value, mode: Mode) {
+    if !v.is_object() {
+        *v = serde_json::json!({});
+    }
+    if !v["ui"].is_object() {
+        v["ui"] = serde_json::json!({});
+    }
+    v["ui"]["theme"] = serde_json::Value::String(match mode {
+        Mode::Dark => "dark".into(),
+        Mode::Light => "light".into(),
+    });
 }
 
 /// The OS's *explicit* color-scheme preference, if any: the XDG settings portal
@@ -135,5 +147,31 @@ mod tests {
         assert_eq!(parse_portal("(<<uint32 0>>,)"), None);
         assert_eq!(parse_gsettings("'prefer-dark'\n"), Some(Mode::Dark));
         assert_eq!(parse_gsettings("'default'\n"), None);
+    }
+
+    #[test]
+    fn set_theme_survives_non_object_files() {
+        for text in [
+            "[]",
+            "\"x\"",
+            "7",
+            "null",
+            r#"{"ui": "dark"}"#,
+            r#"{"ui": []}"#,
+            r#"{"ui": {"theme": 3}}"#,
+        ] {
+            let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+            set_theme(&mut v, Mode::Light);
+            assert_eq!(
+                v.pointer("/ui/theme").and_then(|t| t.as_str()),
+                Some("light"),
+                "{text}"
+            );
+        }
+        let mut v = serde_json::json!({"ui": {"x": 1}, "other": true});
+        set_theme(&mut v, Mode::Dark);
+        assert_eq!(v["ui"]["x"], 1);
+        assert_eq!(v["other"], true);
+        assert_eq!(v["ui"]["theme"], "dark");
     }
 }
