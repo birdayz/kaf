@@ -10,7 +10,7 @@
 #   crates/kaf-k8s/tests/k3d/setup.sh           # create
 #   crates/kaf-k8s/tests/k3d/setup.sh delete    # delete
 #
-# Then:
+# Then (CI: scripts/ci/k8s.sh does all of this and fails if a test was skipped):
 #   export KUBECONFIG=$PWD/target/kaf-test.kubeconfig
 #   KAF_TEST_K8S_CONTEXT=k3d-kaf-test KAF_TEST_K8S_NAMESPACE=k8s-kafka cargo test -p kaf-k8s --test live
 #   KAF_TEST_K8S_VIA=k8s://k3d-kaf-test/k8s-kafka KAF_TEST_K8S_BOOTSTRAP=kafka-bootstrap.k8s-kafka.svc:19092 \
@@ -21,6 +21,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 kubeconfig="$(git rev-parse --show-toplevel)/target/kaf-test.kubeconfig"
 image=apache/kafka:4.1.1
+# CI pins the node image (rancher/k3s) so the cluster does not move with k3d's default.
+k3s_image=${KAF_TEST_K3S_IMAGE:-}
 
 if [[ ${1:-} == delete ]]; then
   k3d cluster delete kaf-test
@@ -31,6 +33,7 @@ fi
 # Don't touch ~/.kube/config. The relaxed eviction/GC thresholds keep the node
 # schedulable on nearly full developer disks.
 k3d cluster create kaf-test --no-lb --wait \
+  ${k3s_image:+--image "$k3s_image"} \
   --k3s-arg '--disable=traefik@server:0' \
   --k3s-arg '--disable=metrics-server@server:0' \
   --k3s-arg '--kubelet-arg=eviction-hard=imagefs.available<200Mi,nodefs.available<200Mi@server:0' \

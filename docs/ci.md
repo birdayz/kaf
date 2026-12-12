@@ -7,7 +7,7 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows), `integration`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
+| `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
 | `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `Dockerfile`, the release workflows | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
@@ -30,6 +30,17 @@ cargo test --workspace --locked
 (without these variables the suites skip; `just test-all` does the same locally). The tests name their
 resources with `kaf-testkit` and delete them when done. The job also runs the broker compatibility smoke
 test, then `kaf-test-sweep` to warn about topics or groups that were left behind.
+
+## Kubernetes tests
+
+The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live` and `kaf-core` `k8s_tunnel`: discovery,
+port-forward, `k8s://` via, mutual TLS from `k8s-secret:` references, the Schema Registry through the
+tunnel). It installs k3d v5.9.0 (release binary, SHA-256 checked) and creates the cluster with
+`crates/kaf-k8s/tests/k3d/setup.sh` (node image `rancher/k3s:v1.32.5-k3s1` via `KAF_TEST_K3S_IMAGE`; a 3-broker
+KRaft `apache/kafka:4.1.1`, Strimzi-shaped resources, a Schema Registry stand-in), then runs
+`scripts/ci/k8s.sh`. That script sets the `KAF_TEST_K8S_*` variables and, unlike plain `cargo test`, fails when
+a test skipped itself or fewer tests ran than expected, so these tests cannot pass green unrun. Locally:
+`crates/kaf-k8s/tests/k3d/setup.sh && scripts/ci/k8s.sh`; `setup.sh delete` removes the cluster.
 
 ## Broker compatibility
 
