@@ -1,8 +1,11 @@
 # RFC 0004: Integrated MCP server
 
-- Status: Draft
+- Status: Accepted (implemented, stdio only)
 - Created: 2026-12-08
 - Depends on: RFC 0001, RFC 0002
+
+> **Implementation status (2026-12).** Implemented in `kaf-mcp` / `kaf mcp`: stdio transport, read/write/admin tiers, cluster scoping, tools, resources, prompts, audit and `kaf mcp install <client>`; see the implementation notes.
+> Not implemented / undecided: HTTP transport, server-side consume sessions and subscriptions (open questions below).
 
 ## Summary
 

@@ -1,8 +1,11 @@
 # RFC 0009: Output, record formats and Unix pipelines
 
-- Status: Draft
+- Status: Accepted (implemented; open questions remain)
 - Created: 2026-12-08
 - Depends on: RFC 0002; supersedes its "Output" section where they differ
+
+> **Implementation status (2026-12).** Implemented in `kaf-cli/src/output.rs`: the `Table` model, `-o json|jsonl|yaml|tsv|name|wide`, rich vs. plain rendering, the record formats and `consume | produce` round trips.
+> Open: whether piped `consume` defaults to `value` and digit grouping in TTY tables (questions below).
 
 ## Summary
 

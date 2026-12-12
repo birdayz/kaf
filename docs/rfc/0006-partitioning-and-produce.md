@@ -1,8 +1,11 @@
 # RFC 0006: Partitioning and produce semantics
 
-- Status: Draft
+- Status: Accepted (implemented; open questions remain)
 - Created: 2026-12-08
 - Depends on: RFC 0001, RFC 0002
+
+> **Implementation status (2026-12).** Implemented: the partitioners (`kaf-core/src/partition.rs`), `kaf topic partition-check` verification, and the produce pipeline including transactions.
+> Open: the global default partitioner and default compression (questions below).
 
 ## Summary
 

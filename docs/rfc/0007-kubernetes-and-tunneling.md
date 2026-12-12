@@ -1,8 +1,11 @@
 # RFC 0007: Kubernetes and network tunneling (no server)
 
-- Status: Draft
+- Status: Accepted (implemented; open questions remain)
 - Created: 2026-12-08
 - Depends on: RFC 0001
+
+> **Implementation status (2026-12).** Implemented: `k8s://` port-forward tunneling (`kaf-k8s`, `kaf-tunnel`), Strimzi/CFK discovery, system `ssh -W` tunnels, doctor tunnel steps and the kubectl/Krew plugin; see the implementation notes. Live Kubernetes tests run in CI.
+> Not implemented: a built-in SSH client (system `ssh` by decision), automatic discovery without `config add` (open question). Desktop app integration depends on RFC 0003 (GPUI, alpha preview, Linux only).
 
 ## Summary
 

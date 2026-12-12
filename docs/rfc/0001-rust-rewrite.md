@@ -1,8 +1,11 @@
 # RFC 0001: kaf 2 — Rust rewrite
 
-- Status: Draft
+- Status: Accepted (partially implemented)
 - Created: 2026-12-08
 - Branch: `rust-rewrite`
+
+> **Implementation status (2026-12).** Implemented: the workspace and crate split (`kaf-client`, `kaf-core`, `kaf-codec`, `kaf-cli`, `kaf-tui`, `kaf-mcp`, `kaf-k8s`, `kaf-tunnel`, `kaf-cache`, `kaf-design`, `kaf-doctor`) behind krafka (vendored, see `vendor/krafka/PATCHES.md`), the single `kaf` binary with TUI and MCP, `kaf doctor`, exit codes, and the release workflow.
+> Not (fully) done: `--timeout` and `cluster info` from RFC 0002; MSK cluster lookup; M3 (onboarding verified on real cloud accounts) is not claimed. The desktop app (M6, `kaf-app`) is not in this branch: it is built with GPUI (not iced), is merging separately as an alpha preview and is tested on Linux only (RFC 0003). The open questions below are mostly still open or decided inline.
 
 ## Summary
 

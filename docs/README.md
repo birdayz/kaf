@@ -16,15 +16,15 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 
 | RFC | Title | Status |
 |-----|-------|--------|
-| [0001](rfc/0001-rust-rewrite.md) | kaf 2: Rust rewrite — goals, architecture, Kafka client, plan | Draft |
-| [0002](rfc/0002-cli-and-config.md) | CLI surface, configuration and cloud onboarding | Draft |
+| [0001](rfc/0001-rust-rewrite.md) | kaf 2: Rust rewrite — goals, architecture, Kafka client, plan | Accepted (partially implemented) |
+| [0002](rfc/0002-cli-and-config.md) | CLI surface, configuration and cloud onboarding | Accepted (partially implemented) |
 | [0003](rfc/0003-tui-and-gui.md) | TUI, native app and design system | Draft |
-| [0004](rfc/0004-mcp-server.md) | Integrated MCP server | Draft |
-| [0005](rfc/0005-schema-registry.md) | Schema Registry (Confluent, Redpanda; GUIDs, header IDs, contexts) | Draft |
-| [0006](rfc/0006-partitioning-and-produce.md) | Partitioning and produce semantics | Draft |
-| [0007](rfc/0007-kubernetes-and-tunneling.md) | Kubernetes and network tunneling (no server) | Draft |
+| [0004](rfc/0004-mcp-server.md) | Integrated MCP server | Accepted (implemented, stdio only) |
+| [0005](rfc/0005-schema-registry.md) | Schema Registry (Confluent, Redpanda; GUIDs, header IDs, contexts) | Accepted (implemented; open questions remain) |
+| [0006](rfc/0006-partitioning-and-produce.md) | Partitioning and produce semantics | Accepted (implemented; open questions remain) |
+| [0007](rfc/0007-kubernetes-and-tunneling.md) | Kubernetes and network tunneling (no server) | Accepted (implemented; open questions remain) |
 | [0008](rfc/0008-kafka-protocol-as-protobuf.md) | The Kafka protocol as generated protobuf | Deferred |
-| [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Draft |
+| [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Accepted (implemented; open questions remain) |
 | [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Draft |
 
 Start with the [README](../README.md) for install and usage.
