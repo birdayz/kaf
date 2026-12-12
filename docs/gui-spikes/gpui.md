@@ -51,10 +51,10 @@ cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, 
 
 ## Tests
 
-- Unit and view-logic tests (roughly 60) run in the normal suite, including gpui's headless
+- Most view logic is covered by unit and view-logic tests that run in the normal suite, including gpui's headless
   `TestAppContext` (no window, no GPU). They feed messages to the real `KafApp`, inspect the commands
   it sends and render every view through the test platform.
-- 15 tests talk to real brokers and registries (`KAF_TEST_BROKERS`, `KAF_TEST_REDPANDA_BROKERS`,
+- A separate group of tests talks to real brokers and registries (`KAF_TEST_BROKERS`, `KAF_TEST_REDPANDA_BROKERS`,
   `KAF_TEST_SCHEMA_REGISTRY`); they skip when the variables are unset and clean up through
   `kaf-testkit` (prefix `gpui-it-`). The ordinary suite uses a 32-partition group. The
   3,000-partition group test is `#[ignore]`d and runs only in CI's separate step
@@ -105,7 +105,7 @@ up to date.
   server error (5xx) / not a registry (garbage body).
 - **Chrome**: breadcrumbs, status bar (connection / offline, buffer, rate, render ms, RSS), command
   palette (Ctrl+K: commands, clusters, topics, groups, subjects, fuzzy), dark and light themes from
-  a copy of the `kaf-design` tokens (the app does not depend on that crate yet), Inter +
+  the app's own palette (it does not depend on `kaf-design`; its colors differ from those tokens), Inter +
   JetBrains Mono + Lucide bundled, tabular figures, window controls for client-side decorations.
 - **Keyboard**: ↑↓ / `j k`, PgUp/PgDn, Home/End, Enter, Esc (leaves a filter box, then clears it,
   then goes back), `/` filter, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,
@@ -180,7 +180,7 @@ a less rich row while tailing, or a pre-shaped row cache. Not done.
 
 ## Tests
 
-- **About 60 unit and view-logic tests**, including **gpui's headless `TestAppContext`** (no window, no GPU):
+- **Unit and view-logic tests** (the count has changed since the prototype), including **gpui's headless `TestAppContext`** (no window, no GPU):
   messages are fed to the real `KafApp` the way the backend would, the commands it sends are
   inspected, and every view is rendered through the test platform. Covered: list filter / sort /
   selection across refreshes; Unicode filters; groups surviving outages and partial failures;
@@ -188,7 +188,7 @@ a less rich row while tailing, or a pre-shaped row cache. Not done.
   (plan → arm → apply, refusal, read-only, delete confirmations); diff hunks, intra-line
   highlights, wrapping, change navigation; registry failure classification; config path handling;
   theme preference parsing.
-- **15 integration tests against real brokers and registries** (`KAF_TEST_BROKERS`,
+- **Integration tests against real brokers and registries** (`KAF_TEST_BROKERS`,
   `KAF_TEST_REDPANDA_BROKERS`, `KAF_TEST_SCHEMA_REGISTRY`; skipped when unset; cleanup via
   kaf-testkit, prefix `gpui-it-`): group lifecycle with live krafka members (join, **rebalance** to two
   members, refusals while non-empty, reset with preview + shift + latest + time targets, read-only
@@ -227,7 +227,9 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 - Reduced motion: `with_animation` renders the end state when `App::reduce_motion` is set; whether
   the Linux backend sets it from the OS was not checked. Idle animations were removed (a looping
   "Refreshing…" pulse made a slow refresh repaint every frame: a QA finding).
-- Contrast: tokens chosen for AA on text, not measured.
+- Contrast: tokens chosen for AA on text, not measured. The WCAG tests of `kaf-design` do not
+  apply to this palette, and not every pair is known to pass (for example the light-theme success
+  green on white is below 4.5:1 under that formula).
 
 ## IME and text input
 

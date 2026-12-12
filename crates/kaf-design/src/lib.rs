@@ -1,7 +1,8 @@
 //! kaf design tokens (RFC 0003).
 //!
-//! The single source of truth for colors, spacing and motion shared by
-//! `kaf ui` and the desktop app. Front ends never use raw colors: they pick a
+//! The source of truth for colors, spacing and motion of `kaf ui`. The desktop preview
+//! (`kaf-app-gpui`) does not depend on this crate and has its own palette in its
+//! `theme.rs`; the contrast tests here do not cover it. Front ends never use raw colors: they pick a
 //! semantic role from a [`Theme`] and map it to what the
 //! output device can show ([`ColorDepth`]).
 //!

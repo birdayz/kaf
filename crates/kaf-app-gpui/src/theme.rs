@@ -1,6 +1,8 @@
-//! Design tokens (RFC 0003 "Design system"). The semantic roles are a deliberate
-//! copy of the `kaf-design` tokens until the app consumes that crate directly, so a
-//! change to a color must be made in both places. Both themes are designed, not inverted.
+//! Color tokens of the desktop preview (RFC 0003 "Design system"). The semantic roles
+//! follow the same structure as the `kaf-design` tokens, but the values are the preview's
+//! own palette: it does not depend on `kaf-design`, no color here is taken from it, and the
+//! WCAG contrast tests of `kaf-design` do not cover these values. Changing one palette does
+//! not change the other. Both themes are designed, not inverted.
 
 use gpui::{Hsla, Rgba, rgb, rgba};
 

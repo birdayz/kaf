@@ -140,7 +140,7 @@ crates/
   kaf-cli/                 `kaf` binary: clap, renderers, prompts, completion
   kaf-tui/                 ratatui app, linked into `kaf ui`
   kaf-mcp/                 MCP server, linked into `kaf mcp`
-  kaf-design/              design tokens shared by TUI and app (RFC 0003)
+  kaf-design/              design tokens used by the TUI (RFC 0003); the desktop preview has its own palette
   kaf-app-gpui/            native desktop app (RFC 0003)
 crates/xtask/              release archives, package files, man pages and completions (see docs/releasing.md)
 docs/                      RFCs (this directory)
