@@ -183,6 +183,51 @@ Lag is measured against the last stable offset. `kaf group commit` moves a group
 (with a plan and `--dry-run`); `kaf consume -g` reads as the group and warns before joining one
 that has live members.
 
+### Infrastructure as code: manifests, apply, ACLs
+
+Topics, ACLs and consumer groups can be declared in a YAML (or JSON) manifest and reconciled
+with `kaf apply -f`, kubectl style. `produce` and `consume` stay separate commands.
+
+```yaml
+apiVersion: kaf/v1
+kind: Topic
+metadata:
+  name: orders
+spec:
+  partitions: 3
+  replicationFactor: 1
+  configs:
+    retention.ms: "604800000"
+---
+kind: Acl
+spec:
+  resourceType: topic
+  resourceName: orders
+  principal: User:alice
+  operation: read
+---
+kind: ConsumerGroup
+metadata:
+  name: billing
+spec:
+  offsets:
+    - {topic: orders, partition: 0, offset: 0}
+```
+
+```sh
+kaf apply -f infrastructure.yaml --dry-run   # preview: would create / configured / unchanged
+kaf apply -f infrastructure.yaml
+kaf topics -o yaml | kaf apply -f -          # get output feeds straight back into apply
+kaf delete -f infrastructure.yaml -y         # remove what the manifest declares
+kaf acls --topic orders                      # list ACL bindings (-o json|yaml|...)
+kaf acl create --topic orders --principal User:bob --operation write
+```
+
+See [examples/manifests/orders.yaml](examples/manifests/orders.yaml) and
+[RFC 0011](docs/rfc/0011-manifests-and-apply.md) for the format and the apply semantics
+(partitions only grow, configs are set but never pruned, a group manifest without offsets
+only checks that the group exists).
+
 ### Schema Registry
 
 Set `schema-registry-url` on the cluster or pass `--schema-registry URL` (or `KAF_SCHEMA_REGISTRY`).
