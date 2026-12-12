@@ -17,7 +17,7 @@ name: CI
 
 on:
   push:
-    branches: [master, rust-rewrite]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
@@ -34,7 +34,7 @@ env:
   CARGO_NET_RETRY: 10
   RUST_BACKTRACE: short
   # Caches are written by runs on the default branch only; PRs read them.
-  SAVE_CACHE: ${{ github.ref == 'refs/heads/rust-rewrite' || github.ref == 'refs/heads/master' }}
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/master' }}
 
 jobs:
   lint:
@@ -67,10 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14, windows-2022]
-    # The Windows unit tests have never run in CI (the compat and cache test suites
-    # use Unix APIs, so only libs and bins run there). Make it required once it is green.
-    continue-on-error: ${{ matrix.os == 'windows-2022' }}
+        os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -121,8 +118,11 @@ jobs:
         run: docker compose --profile redpanda --profile sasl up -d --wait --wait-timeout 300
       - name: Test suites (kaf-testkit gives every test unique names and cleans up after it)
         run: cargo test --workspace --locked --no-fail-fast
+      - name: Exercise the weekly compatibility smoke test
+        run: scripts/ci/smoke.sh
       - name: Leaked test resources (kaf-testkit sweep)
         if: always()
+        shell: bash
         run: |
           cargo run --locked -q -p kaf-testkit --bin kaf-test-sweep -- --min-age-minutes 0 | tee leaked.txt
           if [ -s leaked.txt ]; then
@@ -225,3 +225,11 @@ jobs:
           # Shell scripts: the installer is POSIX sh, the rest bash.
           shellcheck -s sh packaging/install.sh
           shellcheck -x scripts/ci/*.sh packaging/desktop/*/*.sh
+      - name: Check the weekly broker matrix
+        run: |
+          rows=$(scripts/ci/broker.sh names)
+          test -n "$rows"
+          for row in $rows; do
+            scripts/ci/broker.sh mode "$row"
+            scripts/ci/broker.sh env "$row"
+          done

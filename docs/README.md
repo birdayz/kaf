@@ -29,6 +29,7 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 
 Guides: [migrating from kaf 0.2](migrating-from-0.2.md),
 [kubectl plugin and Krew packaging](krew.md), [releasing](releasing.md),
+[continuous integration](ci.md), [broker compatibility](broker-compat.md),
 [performance and footprint](performance.md) (numbers, release profile, benchmarks).
 
 Migration: [kaf 0.2 → kaf 2 compatibility](compat-0.2.md) — every 0.2 command, alias and flag

@@ -89,7 +89,7 @@ jobs:
             target: aarch64-unknown-linux-musl
             packages: musl-tools
           - name: darwin-universal
-            os: macos-14
+            os: macos-15
             target: universal-apple-darwin
           - name: windows-amd64
             os: windows-2022
@@ -203,7 +203,7 @@ jobs:
   desktop-macos:
     needs: plan
     if: needs.plan.outputs.desktop != ''
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

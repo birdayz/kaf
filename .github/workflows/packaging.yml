@@ -7,7 +7,7 @@ name: Packaging
 
 on:
   push:
-    branches: [master, rust-rewrite]
+    branches: [master]
     paths:
       - "packaging/**"
       - "scripts/ci/**"
@@ -153,7 +153,7 @@ jobs:
           persist-credentials: false
       - name: install.sh (Linux, bash and dash)
         run: |
-          scripts/ci/test-install.sh
+          INSTALL_SHELL=bash scripts/ci/test-install.sh
           sudo apt-get install -y --no-install-recommends dash
           # The installer is POSIX sh: run the same checks under dash.
           INSTALL_SHELL=dash scripts/ci/test-install.sh
@@ -174,7 +174,7 @@ jobs:
             'apk add --no-cache bash curl python3 tar >/dev/null && bash scripts/ci/test-install.sh'
 
   install-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -190,8 +190,6 @@ jobs:
   install-windows:
     runs-on: windows-2022
     timeout-minutes: 15
-    # Not yet run on a real Windows host: informational until it is green.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

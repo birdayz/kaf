@@ -33,7 +33,7 @@ printf 'one\ntwo\nthree\n' | kaf produce "$topic" -k k1
 kaf produce "$topic" -k k1 --tombstone
 [ "$(kaf consume "$topic" | grep -c .)" -ge 3 ]
 kaf query "$topic" -k k1 > /dev/null
-grep -q '"topic"' <<< "$(kaf consume "$topic" --offset oldest -n 1 -o jsonl)"
+grep -q '"topic"' <<< "$(kaf consume "$topic" --offset oldest -l 1 -o jsonl)"
 
 if ! skipped configs; then
   step "topic configs"

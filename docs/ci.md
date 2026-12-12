@@ -2,13 +2,13 @@
 
 Workflows in `.github/workflows/`. Every third-party action is pinned to a commit SHA (the version is
 in the comment next to it; Dependabot updates both), every workflow starts from `permissions: contents: read`
-and jobs ask for more only where needed, runs are cancelled when a newer push supersedes them, and
+and jobs ask for more only where needed, superseded PR runs are cancelled, and
 `actionlint` and `zizmor` check all of this (job `workflows` in `ci.yml`).
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | push to `rust-rewrite`/`master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows), `integration`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
-| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `Dockerfile`, the release workflows | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, a real build of `kaf-git`), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage |
+| `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows), `integration`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
+| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `Dockerfile`, the release workflows | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
 | `release.yml`, `publish.yml` | tags, published releases | [releasing.md](releasing.md) |
@@ -28,8 +28,8 @@ cargo test --workspace --locked
 ```
 
 (without these variables the suites skip; `just test-all` does the same locally). The tests name their
-resources with `kaf-testkit` and delete them when done; afterwards the job runs `kaf-test-sweep` and warns
-about topics or groups that were left behind.
+resources with `kaf-testkit` and delete them when done. The job also runs the broker compatibility smoke
+test, then `kaf-test-sweep` to warn about topics or groups that were left behind.
 
 ## Broker compatibility
 
@@ -55,14 +55,13 @@ scripts/ci/broker.sh stop kafka-3.4
 - `deny.toml`: permissive licenses only (MPL-2.0 allowed for unmodified dependencies), RustSec advisories
   and yanked crates are errors, duplicate versions are warnings, only crates.io as a source.
   `cargo deny check` locally. A new license or an ignored advisory is a reviewed change to `deny.toml`.
-- Caches (`Swatinem/rust-cache`) are written only by runs on the default branches and never in release
+- Caches (`Swatinem/rust-cache`) are written only by runs on the default branch and never in release
   builds.
 
 ## Windows
 
-The Windows unit tests (`check (windows-2022)`) and the PowerShell installer test have not run on a real
-Windows host yet; both are `continue-on-error` until they have been green once. Some integration test
-files use Unix-only APIs, so Windows runs only lib and bin tests.
+Windows runs Clippy and unit tests on library and binary targets because some integration tests use
+Unix-only APIs. Packaging also runs the PowerShell installer tests on Windows and Linux.
 
 ## Things CI cannot check
 

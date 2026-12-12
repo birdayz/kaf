@@ -74,6 +74,8 @@ fn artifacts(tag: &str) -> anyhow::Result<Vec<Artifact>> {
 
 pub fn run(o: &Options) -> anyhow::Result<()> {
     fs::create_dir_all(&o.out)?;
+    // --placeholder checks the templates without any artifacts: dist may not exist.
+    fs::create_dir_all(&o.dist)?;
     let has_desktop = o.dist.join(&artifacts(&o.tag)?[4].name).exists()
         || o.dist.join(&artifacts(&o.tag)?[5].name).exists();
     // The desktop entry and icon travel with the desktop app: the AUR package
@@ -185,6 +187,22 @@ mod tests {
 
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn placeholder_render_from_clean_checkout_creates_dist() {
+        // CI: render --dist dist --placeholder before any artifact (or dist/) exists.
+        let dir = tempfile::tempdir().unwrap();
+        let o = Options {
+            tag: "v0.0.0-ci".into(),
+            dist: dir.path().join("dist"),
+            out: dir.path().join("out"),
+            repo: repo_root(),
+            placeholder: true,
+        };
+        run(&o).unwrap();
+        assert!(o.dist.join("kaf-desktop_v0.0.0-ci.desktop").exists());
+        assert!(o.out.join("kaf-desktop-bin.PKGBUILD").exists());
     }
 
     #[test]
