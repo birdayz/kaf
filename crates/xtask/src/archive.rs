@@ -85,9 +85,9 @@ pub fn package(p: &Package) -> anyhow::Result<PathBuf> {
     let path = p.out.join(&name);
     let files = entries(p)?;
     if platform(&p.target)?.2 {
-        write_zip(&path, &files)?;
+        write_zip(&path, &files, &p.tag)?;
     } else {
-        write_tar_gz(&path, &files)?;
+        write_tar_gz(&path, &files, &p.tag)?;
     }
     let sum = sha256_file(&path)?;
     fs::write(
@@ -97,11 +97,27 @@ pub fn package(p: &Package) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn write_tar_gz(path: &Path, files: &[(String, PathBuf, bool)]) -> anyhow::Result<()> {
+/// The archive doesn't ship the docs tree. Resolve the README's guide links
+/// against this release, not whatever version happens to be on master.
+fn entry_bytes(name: &str, src: &Path, tag: &str) -> anyhow::Result<Vec<u8>> {
+    let data = fs::read(src).with_context(|| format!("cannot read {}", src.display()))?;
+    if name != "README.md" {
+        return Ok(data);
+    }
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    let guide = "docs/user-guide.md";
+    let url = format!("{repo}/blob/{tag}/{guide}");
+    Ok(String::from_utf8(data)?
+        .replace(&format!("href=\"{guide}"), &format!("href=\"{url}"))
+        .replace(&format!("]({guide}"), &format!("]({url}"))
+        .into_bytes())
+}
+
+fn write_tar_gz(path: &Path, files: &[(String, PathBuf, bool)], tag: &str) -> anyhow::Result<()> {
     let gz = GzEncoder::new(File::create(path)?, Compression::best());
     let mut tar = tar::Builder::new(gz);
     for (name, src, exec) in files {
-        let data = fs::read(src).with_context(|| format!("cannot read {}", src.display()))?;
+        let data = entry_bytes(name, src, tag)?;
         let mut h = tar::Header::new_gnu();
         h.set_size(data.len() as u64);
         h.set_mode(if *exec { 0o755 } else { 0o644 });
@@ -114,14 +130,14 @@ fn write_tar_gz(path: &Path, files: &[(String, PathBuf, bool)]) -> anyhow::Resul
     Ok(())
 }
 
-fn write_zip(path: &Path, files: &[(String, PathBuf, bool)]) -> anyhow::Result<()> {
+fn write_zip(path: &Path, files: &[(String, PathBuf, bool)], tag: &str) -> anyhow::Result<()> {
     let mut zip = zip::ZipWriter::new(File::create(path)?);
     for (name, src, exec) in files {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(if *exec { 0o755 } else { 0o644 });
         zip.start_file(name, opts)?;
-        zip.write_all(&fs::read(src).with_context(|| format!("cannot read {}", src.display()))?)?;
+        zip.write_all(&entry_bytes(name, src, tag)?)?;
     }
     zip.finish()?;
     Ok(())
@@ -150,6 +166,15 @@ pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
+    fn check_guide_links(mut readme: impl std::io::Read) {
+        let mut text = String::new();
+        readme.read_to_string(&mut text).unwrap();
+        let guide = "https://github.com/birdayz/kaf/blob/v2.0.0/docs/user-guide.md";
+        assert!(text.contains(&format!("href=\"{guide}\"")));
+        assert!(text.contains(&format!("]({guide}#add-a-cluster)")));
+        assert!(!text.contains("](docs/user-guide.md"));
+    }
+
     fn fixture(dir: &Path) -> Package {
         for (d, f) in [("man", "kaf.1"), ("completions", "kaf.bash")] {
             fs::create_dir_all(dir.join("assets").join(d)).unwrap();
@@ -157,7 +182,7 @@ mod tests {
         }
         fs::write(dir.join("kaf"), "binary").unwrap();
         fs::write(dir.join("LICENSE"), "license").unwrap();
-        fs::write(dir.join("README.md"), "readme").unwrap();
+        fs::write(dir.join("README.md"), include_str!("../../../README.md")).unwrap();
         Package {
             tag: "v2.0.0".into(),
             target: "x86_64-unknown-linux-musl".into(),
@@ -202,6 +227,9 @@ mod tests {
             let e = e.unwrap();
             names.push(e.path().unwrap().to_string_lossy().into_owned());
             modes.push(e.header().mode().unwrap());
+            if e.path().unwrap() == Path::new("README.md") {
+                check_guide_links(e);
+            }
         }
         assert_eq!(
             names,
@@ -236,6 +264,7 @@ mod tests {
             .collect();
         assert_eq!(names[0], "kaf.exe");
         assert!(names.contains(&"LICENSE".to_owned()));
+        check_guide_links(z.by_name("README.md").unwrap());
     }
 
     #[test]

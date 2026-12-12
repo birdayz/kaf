@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the examples of README.md against a real broker and compares their output.
+"""Run the README and user guide examples against a real broker and compare their output.
 
 Marked examples are fenced ```console blocks preceded by an HTML comment:
 
@@ -15,7 +15,8 @@ rewritten to unique names (docs-readme-<nanos>-orders) that kaf-testkit can swee
 at the end. Each run uses an empty HOME, so no user config is read or written.
 
 Usage: KAF_TEST_BROKERS=localhost:9092 [KAF_TEST_SCHEMA_REGISTRY=http://localhost:8081] \
-       [KAF=target/debug/kaf] scripts/check-readme.py [README.md]
+       [KAF=target/debug/kaf] scripts/check-readme.py [FILE.md]
+Pass a file to check it instead of the two default documents.
 Without KAF_TEST_BROKERS the script says so and exits 0 (like the integration tests).
 It fails when no example ran, when the number of "<!-- check" markers differs from the number
 of blocks it parsed, and, with CI set, when an "sr" example would be skipped.
@@ -30,11 +31,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SHARED = ["big-orders", "orders-value", "orders", "payments-value", "payments", "billing"]
+SHARED = ["demo-orders", "big-orders", "orders-value", "orders", "payments-value", "payments", "billing"]
 
 
 def main() -> int:
-    readme = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "README.md"
     brokers = os.environ.get("KAF_TEST_BROKERS")
     if not brokers:
         print("check-readme: KAF_TEST_BROKERS is not set, skipping")
@@ -50,11 +50,18 @@ def main() -> int:
         print("check-readme: no kaf binary (set KAF=...)", file=sys.stderr)
         return 1
 
+    # Each document starts with a fresh cluster namespace and empty config.
+    files = [Path(sys.argv[1])] if len(sys.argv) > 1 else [ROOT / "README.md", ROOT / "docs/user-guide.md"]
+    return max(check(path, kaf, brokers, registry) for path in files)
+
+
+def check(readme: Path, kaf: str, brokers: str, registry) -> int:
+    print(f"Checking {readme.name}", flush=True)
     text = readme.read_text()
     blocks, markers = parse_blocks(text)
     failures = ran = skipped = 0
     if markers != len(blocks):
-        print(f"check-readme: {markers} '<!-- check' markers but {len(blocks)} blocks parsed; "
+        print(f"{readme.name}: {markers} '<!-- check' markers but {len(blocks)} blocks parsed; "
               "a marker must be directly followed by its fence", file=sys.stderr)
         return 1
 
@@ -99,9 +106,9 @@ def main() -> int:
     finally:
         cleanup(kaf, sr_env, prefix, registry)
         shutil.rmtree(home, ignore_errors=True)
-    print(f"check-readme: {ran} examples run, {skipped} skipped (no registry), {failures} failed")
+    print(f"{readme.name}: ran {ran}, {skipped} skipped (no registry), {failures} failed")
     if ran == 0:
-        print("check-readme: no example ran", file=sys.stderr)
+        print(f"{readme.name}: no example ran", file=sys.stderr)
         return 1
     return 1 if failures else 0
 

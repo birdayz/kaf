@@ -109,7 +109,7 @@ installable if you need it.
 | `config import ccloud` is an idempotent upsert of the cluster `ccloud` (S7). | It added a duplicate on every import. |
 | `config add-cluster` checks connectivity after adding (`--no-check` skips); it gains the auth flags (`--sasl-mechanism`, `--username`, `--password`, `--ca-file`, ...). `config get-clusters` has no `ls` alias; `config ls` is `select-cluster`, as in 0.2. Existing names are an error unless `--force`. | |
 | `config add-eventhub` takes the broker host from the connection string's `Endpoint=`, so sovereign clouds work. | 0.2 always appended `.servicebus.windows.net`. |
-| Shell completion no longer calls the cluster without limits or exits with an error into your prompt (X4): see the README. `kaf completion SHELL` prints a registration script (re-run your shell setup line if you pasted the old, static script). | |
+| Shell completion no longer calls the cluster without limits or exits with an error into your prompt (X4): see [Shell completion](user-guide.md#shell-completion). `kaf completion SHELL` prints a registration script (re-run your shell setup line if you pasted the old, static script). | |
 
 ## Checklist for scripts
 

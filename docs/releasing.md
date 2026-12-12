@@ -23,6 +23,7 @@ Every CLI archive is flat: `kaf` (`kaf.exe`), `LICENSE`, `README.md`, `man/*.1` 
 (`kaf.bash`, `_kaf`, `kaf.fish`, `_kaf.ps1`, `kaf.elv`). The names and layout are what Krew,
 Homebrew, the AUR packages, `cargo binstall` and the install scripts expect; `xtask` has a test that
 the templates and `packaging/install.sh` agree with it. Change them in all places or none.
+The archived README links to the user guide on GitHub at the release tag.
 
 The desktop jobs and package files run because the workspace has a `kaf-app*` crate
 (`crates/kaf-app-gpui`); they are skipped when it has none.
@@ -121,8 +122,8 @@ the AUR only accepts pushes to packages that exist and that your account maintai
    `aur_kaf.pub` into *My Account → SSH Public Key* on the AUR. Add the private key (`aur_kaf`, the whole
    file) as the repository secret `AUR_SSH_PRIVATE_KEY`; delete the local copy of it. (Your personal key
    works for the first push below; the bot key is only needed by CI.)
-3. **The name `kaf-bin` may already be taken**: the AUR has a `kaf-bin` for the Go versions (the README
-   badge points at it). If you do not maintain it, ask its maintainer to add you as co-maintainer or to
+3. **The name `kaf-bin` may already be taken**: the AUR has a [kaf-bin](https://aur.archlinux.org/packages/kaf-bin)
+   for the Go versions. If you do not maintain it, ask its maintainer to add you as co-maintainer or to
    disown it, or file an orphan/adoption request; the package keeps its history and its users, and the new
    PKGBUILD simply replaces the old one (`pkgver` 2.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
    are created by their first push.
