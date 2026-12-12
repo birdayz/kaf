@@ -650,7 +650,7 @@ impl Decoder {
             SchemaId::Id(i) => {
                 let (ctx, mut schema) = reg.schema_by_id_any_context(i).await?;
                 let verified =
-                    Compiled::verify_numeric(reg, Arc::make_mut(&mut schema), None).await;
+                    Compiled::verify_numeric(reg, &ctx, i, Arc::make_mut(&mut schema), None).await;
                 (ctx, schema, verified)
             }
             SchemaId::Guid(g) => {

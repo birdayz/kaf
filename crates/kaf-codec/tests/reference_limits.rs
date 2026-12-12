@@ -95,6 +95,56 @@ async fn each_extra_alias_charges_its_expanded_schema_not_another_fetch() {
 }
 
 #[tokio::test]
+async fn oversized_chunked_and_truncated_dependencies_are_never_cached() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Leave 128 bytes after charging the binding. Neither individual chunk
+    // exceeds that. Deliberately omit the terminating chunk: a client waiting
+    // for the complete response rather than bounding the stream gets EOF.
+    let mut child = dep("child");
+    child.name = "x".repeat(LIMIT - 128 - child.subject.len() - 1);
+    let refs = [child];
+    let chunk = " ".repeat(80);
+    for first in [
+        format!("Transfer-Encoding: chunked\r\n\r\n50\r\n{chunk}\r\n50\r\n{chunk}\r\n"),
+        "Content-Length: 129\r\n\r\n{".to_owned(),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg = client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let small =
+                json!({"subject":"child","version":1,"id":1,"schema":"\"int\""}).to_string();
+            for body in [
+                first,
+                format!("Content-Length: {}\r\n\r\n{small}", small.len()),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert!(
+                    lines
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .starts_with("GET /subjects/child/versions/1 ")
+                );
+                while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\n{body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let err = reg.resolve_references(&refs, ".").await.unwrap_err();
+        assert!(matches!(err, RegistryError::ReferenceLimit), "{err}");
+        let docs = reg.resolve_references(&refs, ".").await.unwrap();
+        assert_eq!(docs[0].info.schema, "\"int\"");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn metadata_and_parent_bodies_are_charged_before_caching_or_descending() {
     let parent = json!({"subject":"parent","version":1,"id":2,"schema":"\"long\"",
         "metadata":{"properties":{"note":"x".repeat(4*1024*1024)}}, "references":[dep("child")]});

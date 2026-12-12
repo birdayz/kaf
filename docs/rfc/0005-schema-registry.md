@@ -133,7 +133,7 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   missing from later lookups. kaf compares the available registry responses
   together. It refuses to attach an ID or GUID to a conflicting writer or
   different references. When the registry normalizes schema file text, kaf
-  checks the parsed writer before adopting its GUID. Inconsistent protection
+  checks the parsed writer before adopting its ID or GUID. Inconsistent protection
   metadata or rules cannot establish a safe field mask. A decoder retains
   known protection across ID and GUID frames without inferring an ID for a
   GUID-only response. A producer also remembers protection discovered on a
@@ -282,8 +282,14 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   documents, kaf allows up to 1,024 references and 8 MiB of expanded reference
   data per schema. This includes binding names, full dependency responses
   (including metadata) and schema text for additional aliases. JSON validator
-  retrievals have the same limits. Before validation kaf also bounds URI
-  expansion, counting inherited base paths and allowing for escaping.
+  retrievals have the same limits. Before validation kaf separately bounds
+  URI expansion and validator compilation. The former counts inherited base
+  paths and allows for escaping. The latter counts each reference target
+  (including repeated and local references) and each node's base URI and
+  escaped JSON pointer. These costs can multiply even for a small schema.
+  The compilation walk stops at 128 nested schema objects. Instance data in
+  examples, defaults, constants and enumerations is not a schema unless a
+  reference selects it.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
   compatibility with early kaf 2 builds, an ID-only Protobuf header (no index
@@ -323,8 +329,9 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   wildcards and unresolved metadata paths mask the whole side. JSON metadata
   paths apply through arrays as well as objects. For field encryption, kaf
   hides each Protobuf `Any` before unpacking it. A message carrying a Protobuf
-  extension or a metadata selector for a well-known Protobuf type triggers
-  whole-side masking. Synthetic map entries occupy indexes but cannot be
+  extension or a selected field of a well-known Protobuf type (inline tag
+  or metadata selector) triggers whole-side masking. Canonical Protobuf JSON
+  can replace a message with a scalar, leaving no field name to mask. Synthetic map entries occupy indexes but cannot be
   selected as writer messages. `ENCRYPT_PAYLOAD` shows the whole value as
   `<encrypted>`. kaf follows registered JSON Schema references by name and
   JSON pointer. Ambiguous references (including percent-encoded fragments

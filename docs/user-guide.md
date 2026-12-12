@@ -181,6 +181,13 @@ numeric schema ID in the payload prefix. If the registry supplies GUIDs, `--sche
 keeps framing out of the payload, including Protobuf message indexes. Use `prefix-guid` only
 when consumers understand GUID prefixes. Custom registry plugins are not built-in codecs.
 
+**Contexts.** Run `kaf schema contexts` to list them and `kaf schema ls --context billing` to list
+subjects in `.billing`. A qualified subject selects a context independently of where the schema
+ID is stored. For example, `kaf produce orders --value-schema ':.billing:orders-value' --schema-id-in header`
+writes the GUID in the record header with no magic byte in the value. Headers are detected
+automatically on consume. Numeric IDs can repeat across contexts. Set `context: .billing` in the
+cluster's `schema-registry:` block to look up IDs there first and resolve unqualified subjects.
+
 When copying records, keep the schema metadata from `-o jsonl` with each key and value. It
 identifies the schema and distinguishes Avro JSON bytes from decimal text. Numeric IDs can
 refer to different schemas in different registries. On automatic replay, kaf checks the

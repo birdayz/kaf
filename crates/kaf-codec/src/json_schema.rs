@@ -1,11 +1,14 @@
 //! JSON Schema: payloads are JSON; validation is optional (`--validate`).
 
+mod limits;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::registry::ReferenceBudget;
 
 use jsonschema::{Retrieve, Uri, Validator};
+use referencing::{Draft, Registry, uri};
 use serde_json::Value as Json;
 
 /// A parsed registry JSON Schema with its references.
@@ -21,7 +24,8 @@ pub(crate) struct References {
     names: HashMap<referencing::UriRef<String>, usize>,
     docs: Vec<(Json, usize)>,
     retrievals: Mutex<ReferenceBudget>,
-    uris: Mutex<ReferenceBudget>,
+    draft: Draft,
+    queue: Mutex<limits::Queue>,
 }
 
 impl References {
@@ -83,58 +87,17 @@ impl References {
             names,
             docs,
             retrievals: Mutex::default(),
-            uris: Mutex::default(),
+            draft: Draft::default(),
+            queue: Mutex::default(),
         })
     }
 
-    /// referencing queues resolved URIs before calling Retrieve. Bound the
-    /// queue *before* handing each document to it. Charge a conservative
-    /// upper bound including the inherited base and fragment escaping, also
-    /// for nested resources and schemas reached through local pointers.
-    fn preflight(&self, doc: &Json, base: &str) -> Result<(), String> {
-        fn visit(
-            node: &Json,
-            mut inherited: usize,
-            budget: &mut ReferenceBudget,
-        ) -> Result<(), crate::registry::RegistryError> {
-            match node {
-                Json::Object(map) => {
-                    for key in ["$id", "id"] {
-                        if let Some(id) = map.get(key).and_then(Json::as_str) {
-                            inherited = inherited
-                                .saturating_add(id.len().saturating_mul(3))
-                                .saturating_add(1);
-                            budget.charge(0, inherited)?;
-                        }
-                    }
-                    for key in ["$ref", "$schema", "$dynamicRef", "$recursiveRef"] {
-                        if let Some(reference) = map.get(key).and_then(Json::as_str) {
-                            budget.charge(
-                                1,
-                                inherited
-                                    .saturating_add(reference.len().saturating_mul(3))
-                                    .saturating_add(1),
-                            )?;
-                        }
-                    }
-                    for child in map.values() {
-                        visit(child, inherited, budget)?;
-                    }
-                }
-                Json::Array(items) => {
-                    for child in items {
-                        visit(child, inherited, budget)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-        let mut budget = self
-            .uris
+    fn preflight(&self, doc: &Json, base: &Uri<String>) -> Result<(), String> {
+        self.queue
             .lock()
-            .map_err(|_| "reference budget unavailable")?;
-        visit(doc, base.len(), &mut budget).map_err(|e| e.to_string())
+            .map_err(|_| "reference budget unavailable")?
+            .document(doc, base, self.draft.detect(doc).unwrap_or(self.draft))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn documents(&self) -> impl Iterator<Item = &Json> {
@@ -184,7 +147,7 @@ impl Retrieve for References {
             .lock()
             .map_err(|_| "reference budget unavailable")?
             .charge(1, *len)?;
-        self.preflight(doc, uri.as_str())?;
+        self.preflight(doc, uri)?;
         Ok(doc.clone())
     }
 }
@@ -204,10 +167,40 @@ impl JsonSchemaCodec {
     ) -> Result<Self, String> {
         let schema: Json =
             serde_json::from_str(schema).map_err(|e| format!("invalid JSON Schema: {e}"))?;
-        let docs = References::parse(references)?;
-        docs.preflight(&schema, "json-schema:///")?;
+        let mut docs = References::parse(references)?;
+        let invalid = |e| format!("invalid JSON Schema: {e}");
+        // Match jsonschema's draft selection for a registered custom meta-schema.
+        let draft = match Draft::default().detect(&schema) {
+            Err(referencing::Error::UnknownSpecification { specification }) => {
+                let meta = uri::from_str(&specification).map_err(invalid)?;
+                Draft::default()
+                    .detect(docs.lookup(&meta)?)
+                    .map_err(invalid)?
+            }
+            other => other.map_err(invalid)?,
+        };
+        docs.draft = draft;
+        let root = draft.create_resource_ref(&schema);
+        let base = uri::from_str(root.id().unwrap_or("json-schema:///")).map_err(invalid)?;
+        docs.preflight(&schema, &base)?;
+        // Populate exactly the registry that will be used to compile. Resolve
+        // pointers, anchors and nested IDs through it, not a second URI matcher.
+        let registry = Registry::options()
+            .draft(draft)
+            .retriever(docs)
+            .build([(base.as_str(), draft.create_resource(schema.clone()))])
+            .map_err(invalid)?;
+        let resolver = registry
+            .resolver(base)
+            .in_subresource(root)
+            .map_err(invalid)?;
+        limits::Compilation::default()
+            .visit(&schema, &resolver, draft, 0)
+            .map_err(|e| e.to_string())?;
         let validator = jsonschema::options()
-            .with_retriever(docs)
+            .with_draft(draft)
+            .with_registry(registry)
+            .with_retriever(referencing::DefaultRetriever)
             .build(&schema)
             .map_err(|e| format!("invalid JSON Schema: {e}"))?;
         Ok(Self { schema, validator })
@@ -337,6 +330,15 @@ mod tests {
     }
 
     #[test]
+    fn registered_meta_schema_selects_the_same_draft_for_collection_and_compilation() {
+        let schema = r#"{"$schema":"https://example.test/meta.json","items":[{"type":"integer"}]}"#;
+        let meta = r#"{"$schema":"http://json-schema.org/draft-07/schema#"}"#;
+        let c = JsonSchemaCodec::parse_refs(schema, [("meta.json", meta)]).unwrap();
+        c.validate(&json!([42])).unwrap();
+        assert!(c.validate(&json!(["42"])).is_err());
+    }
+
+    #[test]
     fn invalid_bindings_fail_before_retrieval() {
         for name in [
             "../address.json",
@@ -440,6 +442,124 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.contains("expanded bytes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn inherited_uris_and_escaped_property_locations_are_owned_even_by_boolean_nodes() {
+        let uri = format!("https://example.test/{}/parent.json", "x".repeat(32 * 1024));
+        let name = "/~".repeat(8 * 1024);
+        for count in [200, 300] {
+            let wide = json!({"allOf":vec![true;count]});
+            let text = wide.to_string();
+            let root = json!({"$ref":uri});
+            let property = json!({"properties":{(&name):wide}});
+            let indirect =
+                json!({"properties":{(&name):{"$ref":"#/$defs/wide"}},"$defs":{"wide":wide}});
+            for schema in [root, property, indirect] {
+                let result = JsonSchemaCodec::parse_refs(
+                    &schema.to_string(),
+                    [("parent.json", text.as_str())],
+                );
+                if count == 200 {
+                    result.unwrap();
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(err.contains("expanded bytes"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_uses_charge_the_resolved_target_not_just_distinct_retrievals() {
+        let large = json!({"description":"x".repeat(512*1024),"type":"string"});
+        let external = large.to_string();
+        for name in ["large.json", "#/$defs/large", "#/examples/0"] {
+            for n in [15, 16] {
+                let mut root = json!({"allOf":vec![json!({"$ref":name});n]});
+                if name == "#/$defs/large" {
+                    root["$defs"] = json!({"large":large});
+                }
+                if name == "#/examples/0" {
+                    root["examples"] = json!([large]);
+                }
+                let result = JsonSchemaCodec::parse_refs(
+                    &root.to_string(),
+                    [("large.json", external.as_str())],
+                );
+                if n == 15 {
+                    result.unwrap().validate(&json!("s")).unwrap();
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(err.contains("expanded bytes"), "{name}: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn literal_instance_data_only_becomes_a_schema_when_referenced() {
+        let data = vec![json!({"$ref":"not-a-schema.json"}); 1025];
+        let doc = json!({"examples":data,"const":data,"default":data,"enum":[data]});
+        JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap();
+        let mut pointed = json!({"examples":[{"allOf":data}]});
+        JsonSchemaCodec::parse(&pointed.to_string(), &[]).unwrap();
+        pointed["$ref"] = json!("#/examples/0");
+        let err = JsonSchemaCodec::parse(&pointed.to_string(), &[]).unwrap_err();
+        assert!(err.contains("1024 references"), "{err}");
+        let root = json!({"$ref":"https://example.test/doc.json#/examples/0"});
+        let child = json!({"examples":[{"allOf":data}]}).to_string();
+        let err = JsonSchemaCodec::parse_refs(&root.to_string(), [("doc.json", child.as_str())])
+            .unwrap_err();
+        assert!(err.contains("1024 references"), "{err}");
+    }
+
+    #[test]
+    fn the_queue_counts_occurrences_before_retrieval_even_for_one_local_pointer() {
+        let base = uri::from_str("").unwrap();
+        for n in [1024, 1025] {
+            let node = json!({"$ref":"#/$defs/thing"});
+            let root = json!({"$defs":{"thing":{"type":"string"}},"allOf":vec![node;n]});
+            let preflight = References::parse([]).unwrap().preflight(&root, &base);
+            let parsed = JsonSchemaCodec::parse(&root.to_string(), &[]);
+            if n == 1024 {
+                preflight.unwrap();
+                parsed.unwrap().validate(&json!("s")).unwrap();
+            } else {
+                for err in [preflight.unwrap_err(), parsed.unwrap_err()] {
+                    assert!(err.contains("1024 references"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queue_charges_escaping_across_fetched_documents_and_drafts() {
+        // 45 * 32 KiB per document. The pair exceeds 8 MiB only when
+        // allowing for percent escaping, not for unescaped inherited IDs.
+        for id in ["$id", "id"] {
+            for key in ["$ref", "$schema", "$dynamicRef", "$recursiveRef"] {
+                let doc = |name: &str| {
+                    let mut value = json!({(id):format!("https://example.test/{name}/{}", "x".repeat(32*1024)),
+                        "definitions":{"unused":{"allOf":vec![json!({(key):"#"});44]}}});
+                    if id == "id" {
+                        value["$schema"] = json!("http://json-schema.org/draft-04/schema#");
+                    }
+                    value.to_string()
+                };
+                let (a, b) = (doc("a"), doc("b"));
+                let refs = [("a", a.as_str()), ("b", b.as_str())];
+                let first = uri::from_str("https://example.test/a").unwrap();
+                let second = uri::from_str("https://example.test/b").unwrap();
+                for single in [&first, &second] {
+                    References::parse(refs).unwrap().retrieve(single).unwrap();
+                }
+                let docs = References::parse(refs).unwrap();
+                docs.retrieve(&first).unwrap();
+                let err = docs.retrieve(&second).unwrap_err().to_string();
+                assert!(err.contains("expanded bytes"), "{key} {id}: {err}");
+            }
         }
     }
 

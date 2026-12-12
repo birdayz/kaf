@@ -1205,7 +1205,17 @@ const GUID_HEADER: &[u8] = &[1; 17];
 async fn json_null_and_canonical_protobuf_wrappers_require_payload_masks() {
     let wrapper = r#"syntax="proto3"; import "google/protobuf/wrappers.proto";
         message Envelope { google.protobuf.StringValue ssn = 1; }"#;
+    let inline = r#"syntax="proto3"; package google.protobuf; import "confluent/meta.proto";
+        message StringValue { string value = 1 [(confluent.field_meta).tags = "PII"]; }"#;
     for (mode, ty, doc, path, input, header) in [
+        (
+            DecodeAs::Protobuf,
+            "PROTOBUF",
+            inline,
+            "",
+            &b"\x0a\x06secret"[..],
+            &[0, 0, 0, 0, 7, 0][..],
+        ),
         (DecodeAs::JsonSchema, "JSON", PII, "$", &b"null"[..], ID),
         (
             DecodeAs::Protobuf,
@@ -1217,7 +1227,9 @@ async fn json_null_and_canonical_protobuf_wrappers_require_payload_masks() {
         ),
     ] {
         let mut writer = tagged(ty, doc);
-        writer["metadata"] = json!({"tags":{(path):["PII"]}});
+        if !path.is_empty() {
+            writer["metadata"] = json!({"tags":{(path):["PII"]}});
+        }
         let m = serve(vec![route(
             "GET",
             "/schemas/ids/7",
@@ -1320,7 +1332,10 @@ async fn divergent_selective_masks_upgrade_both_cached_aliases() {
     root["guid"] = json!(G);
     let local =
         json!({"schemaType":"JSON","schema":PII,"subject":":.other:address","id":8,"version":1});
-    for different_context in [false, true] {
+    for (different_context, qualified) in [(false, false), (true, false), (true, true)] {
+        if qualified {
+            root["references"][0]["subject"] = json!(":.other:address");
+        }
         let mut numeric = root.clone();
         if !different_context {
             numeric["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
@@ -1374,7 +1389,12 @@ async fn divergent_selective_masks_upgrade_both_cached_aliases() {
                     .await
                     .unwrap()
                     .unwrap();
-                if i == 0 {
+                if qualified {
+                    assert_eq!(
+                        d.value,
+                        json!({"ssn":"A","card":"<encrypted>","home":{"ssn":"<encrypted>"}})
+                    );
+                } else if i == 0 {
                     assert_eq!(d.value["card"], "<encrypted>");
                     if one == GUID_HEADER && different_context {
                         assert_eq!(d.value["home"]["ssn"], "<encrypted>");

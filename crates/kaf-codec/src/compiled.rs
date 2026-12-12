@@ -95,6 +95,12 @@ impl Compiled {
         context: &str,
     ) -> Result<String, CodecError> {
         let id = schema.id.take();
+        reg.protect_input(
+            context,
+            None,
+            Some(guid),
+            Contract::enabled(schema.rule_set.as_ref()),
+        );
         let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
         if !matches(schema) {
             return Err(CodecError::Usage("the registry returned an invalid or mismatched schema GUID; check the registry URL".into()));
@@ -119,7 +125,14 @@ impl Compiled {
                 )));
             }
         };
+        reg.protect_input(
+            &ctx,
+            Some(id),
+            Some(guid),
+            Contract::enabled(destination.rule_set.as_ref()),
+        );
         Self::reconcile(schema, &[&destination])?;
+        schema.guid = Some(guid.to_string());
         schema.id = Some(id);
         Ok(ctx)
     }
@@ -142,16 +155,35 @@ impl Compiled {
     /// response until the global endpoint has also supplied its evidence.
     pub(crate) async fn verify_numeric(
         reg: &RegistryClient,
+        context: &str,
+        id: i32,
         schema: &mut Schema,
         local: Option<&Schema>,
     ) -> Result<(), CodecError> {
+        // A malformed GUID or a later failed lookup must not discard a rule
+        // learned for the requested ID, even on a previously cached writer.
+        let protected = Contract::enabled(schema.rule_set.as_ref())
+            || local.is_some_and(|s| Contract::enabled(s.rule_set.as_ref()));
+        reg.protect_input(context, Some(id), None, protected);
         let guid = Self::guid(schema)?.or(local.map(Self::guid).transpose()?.flatten());
         let global = match guid {
             Some(guid) => reg.schema_by_guid(guid).await.ok(),
             None => None,
         };
         let aliases: Vec<_> = local.into_iter().chain(global.as_deref()).collect();
-        Self::reconcile(schema, &aliases)
+        // GUID agreement is independent of writer and metadata agreement.
+        // A metadata conflict still protects aliases, a mismatched GUID cannot
+        // establish a new link. Reconcile rules even on an identity error.
+        let agreed = Self::agreed_guid(guid, &aliases);
+        let result = Self::reconcile(schema, &aliases);
+        reg.protect_input(
+            context,
+            Some(id),
+            agreed.as_ref().ok().copied().flatten(),
+            protected || Contract::enabled(schema.rule_set.as_ref()),
+        );
+        schema.guid = agreed?.map(|g| g.to_string());
+        result
     }
 
     /// Decide whether the writer is protected *before* checking any pair.
@@ -167,17 +199,7 @@ impl Compiled {
             }
         }
         let protected = Contract::enabled(schema.rule_set.as_ref());
-        let mut guid = Self::guid(schema)?;
         for alias in aliases {
-            if let Some(other) = Self::guid(alias)? {
-                if guid.is_some_and(|g| g != other) {
-                    return Err(CodecError::Usage(
-                        "the registry returned mismatched schema GUIDs; check the registry context"
-                            .into(),
-                    ));
-                }
-                guid = Some(other);
-            }
             if let Some(meta) = &alias.metadata {
                 if protected && schema.metadata.as_ref().is_some_and(|m| m != meta) {
                     return Err(CodecError::Usage("registry responses returned conflicting protection metadata; check the registry context".into()));
@@ -198,8 +220,25 @@ impl Compiled {
                 )));
             }
         }
-        schema.guid = guid.map(|g| g.to_string());
         Ok(())
+    }
+
+    fn agreed_guid(
+        mut guid: Option<uuid::Uuid>,
+        aliases: &[&Schema],
+    ) -> Result<Option<uuid::Uuid>, CodecError> {
+        for alias in aliases {
+            if let Some(other) = Self::guid(alias)? {
+                if guid.is_some_and(|g| g != other) {
+                    return Err(CodecError::Usage(
+                        "the registry returned mismatched schema GUIDs; check the registry context"
+                            .into(),
+                    ));
+                }
+                guid = Some(other);
+            }
+        }
+        Ok(guid)
     }
 
     /// A registry may normalize file text. Compare the parsed writer, not

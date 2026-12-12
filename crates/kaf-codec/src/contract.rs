@@ -139,8 +139,12 @@ impl Contract {
                 if m.is_map_entry() {
                     continue;
                 }
-                if let Some(mask) = proto_message_mask(&mut ctx, pool, &m) {
-                    c.named.insert(m.full_name().to_string(), mask);
+                match proto_message_mask(&mut ctx, pool, &m) {
+                    Some(Mask::Encrypted) => return Some(Self::whole()),
+                    Some(mask) => {
+                        c.named.insert(m.full_name().to_string(), mask);
+                    }
+                    None => {}
                 }
             }
         }
@@ -723,6 +727,11 @@ fn proto_message_mask(ctx: &mut Ctx, pool: &DescriptorPool, m: &MessageDescripto
         let key = format!("{}.{}", m.full_name(), f.name());
         let name = f.json_name().to_string();
         if ctx.covers(own.iter().map(String::as_str), &key) {
+            // Registry files can define a well-known type with inline tags.
+            // Its canonical JSON may omit the field name entirely.
+            if m.full_name().starts_with("google.protobuf.") {
+                return Some(Mask::Encrypted);
+            }
             fields.push((name, Mask::Encrypted));
             continue;
         }
@@ -983,6 +992,25 @@ mod tests {
                 json!({"home":[[{"ssn":ENCRYPTED}],{"ssn":ENCRYPTED}]})
             );
         }
+    }
+
+    #[test]
+    fn json_metadata_charges_missing_field_names_in_each_array_element() {
+        let name = "n".repeat(8192);
+        let doc = json!({"items":{"properties":{(&name):{}}}}).to_string();
+        let s = schema(
+            SchemaType::Json,
+            &doc,
+            encrypt_pii(),
+            Some(json!({"tags":{(format!("$.{name}")):["PII"]}})),
+        );
+        let c = Contract::of(&s, &[]).unwrap();
+        let mut small = json!([{}, {}]);
+        assert!(c.mask(&mut small).is_empty());
+        assert_eq!(small, json!([{}, {}]));
+        let mut large = Json::Array(vec![json!({}); 513]);
+        assert_eq!(c.mask(&mut large), ["$"]);
+        assert_eq!(large, ENCRYPTED);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::contract::Contract;
 use crate::decoder::{SchemaRef, SchemaSource};
 use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
-use crate::registry::{NewSchema, RegistryClient, Schema, SchemaType};
+use crate::registry::{NewSchema, RegistryClient, Schema, SchemaType, SubjectVersionInfo};
 use crate::subject::{Subject, SubjectVersion, Version};
 use crate::wire::{self, SchemaId};
 
@@ -188,7 +188,10 @@ impl EncodeSchema {
             || reg.protect_input(
                 self.info.context.as_deref().unwrap_or_default(),
                 self.info.id,
-                self.info.guid.as_deref(),
+                self.info
+                    .guid
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
                 false,
             ) {
             "protected input failed encoding or validation; check the input and writer schema"
@@ -240,7 +243,7 @@ impl Encoder {
                 let (context, s) = reg.schema_by_id_any_context(*id).await?;
                 let mut schema = Arc::unwrap_or_clone(s);
                 schema.id = Some(*id);
-                self.check_numeric(&context, &mut schema, None).await?;
+                Compiled::verify_numeric(reg, &context, *id, &mut schema, None).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Guid(g) => {
@@ -249,15 +252,8 @@ impl Encoder {
                     self.opts.placement,
                     IdPlacement::Prefix | IdPlacement::HeaderId
                 );
-                let checked =
-                    Compiled::verify_guid(reg, *g, &mut schema, numeric, reg.context()).await;
-                reg.protect_input(
-                    checked.as_deref().unwrap_or(reg.context()),
-                    schema.id,
-                    Some(&g.to_string()),
-                    Contract::enabled(schema.rule_set.as_ref()),
-                );
-                let context = checked?;
+                let context =
+                    Compiled::verify_guid(reg, *g, &mut schema, numeric, reg.context()).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
@@ -335,11 +331,18 @@ impl Encoder {
                 Subject::parse(&name, Some(&ctx))
             }
         };
+        let protect_file = |id| {
+            if Contract::enabled(schema.rule_set.as_ref()) {
+                self.registry
+                    .protect_input(&subject.context, Some(id), None, true);
+            }
+        };
         let (id, version, effective, unreadable) = if register {
             let r = self
                 .registry
                 .register(&subject, schema, self.opts.normalize)
                 .await?;
+            protect_file(r.id);
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
             let local = self
@@ -363,8 +366,14 @@ impl Encoder {
                 metadata: r.metadata,
                 rule_set: r.rule_set,
             };
-            self.check_numeric(&subject.context, &mut effective, local.as_deref())
-                .await?;
+            Compiled::verify_numeric(
+                &self.registry,
+                &subject.context,
+                r.id,
+                &mut effective,
+                local.as_deref(),
+            )
+            .await?;
             (r.id, r.version, effective, local.is_none())
         } else {
             match self
@@ -373,9 +382,8 @@ impl Encoder {
                 .await
             {
                 Ok(v) => {
-                    let effective = self
-                        .verified_version(&subject.context, v.to_schema())
-                        .await?;
+                    protect_file(v.id);
+                    let effective = self.verified_version(&subject.context, &v).await?;
                     (v.id, Some(v.version), effective, false)
                 }
                 Err(e) if e.is_not_found() => {
@@ -386,35 +394,25 @@ impl Encoder {
                 Err(e) => return Err(e.into()),
             }
         };
-        let protected = self.registry.protect_input(
-            &subject.context,
-            Some(id),
-            effective.guid.as_deref(),
-            Contract::enabled(effective.rule_set.as_ref())
-                || Contract::enabled(schema.rule_set.as_ref()),
-        );
-        if effective.guid.is_some() {
-            let conflict = || {
-                CodecError::Usage("schema file and registry returned conflicting writer schemas or references; check the subject and registry context".into())
-            };
-            if effective.schema_type != schema.schema_type
-                || effective.references != schema.references
-            {
+        let conflict = || {
+            CodecError::Usage("schema file and registry returned conflicting writer schemas or references; check the subject and registry context".into())
+        };
+        if effective.schema_type != schema.schema_type || effective.references != schema.references
+        {
+            return Err(conflict());
+        }
+        if effective.schema != schema.schema {
+            let registered = Compiled::from_registry(
+                &self.registry,
+                effective.schema_type,
+                &effective.schema,
+                &effective.references,
+                &subject.context,
+                "registered writer",
+            )
+            .await?;
+            if !compiled.same_writer(&registered) {
                 return Err(conflict());
-            }
-            if effective.schema != schema.schema {
-                let registered = Compiled::from_registry(
-                    &self.registry,
-                    effective.schema_type,
-                    &effective.schema,
-                    &effective.references,
-                    &subject.context,
-                    "registered writer",
-                )
-                .await?;
-                if !compiled.same_writer(&registered) {
-                    return Err(conflict());
-                }
             }
         }
         self.finish(
@@ -426,44 +424,27 @@ impl Encoder {
             effective.guid,
             Some(subject.qualified()),
             version,
-            protected || unreadable,
+            unreadable
+                || Contract::enabled(schema.rule_set.as_ref())
+                || Contract::enabled(effective.rule_set.as_ref()),
         )
-    }
-
-    /// A failed resolution can still reveal protection needed by a later
-    /// row. Keep the requested ID, but only link a successfully verified GUID.
-    async fn check_numeric(
-        &self,
-        context: &str,
-        schema: &mut Schema,
-        local: Option<&Schema>,
-    ) -> Result<(), CodecError> {
-        let result = Compiled::verify_numeric(&self.registry, schema, local).await;
-        let protected = Contract::enabled(schema.rule_set.as_ref())
-            || local.is_some_and(|s| Contract::enabled(s.rule_set.as_ref()));
-        self.registry.protect_input(
-            context,
-            schema.id,
-            if result.is_ok() {
-                schema.guid.as_deref()
-            } else {
-                None
-            },
-            protected,
-        );
-        result
     }
 
     async fn verified_version(
         &self,
         context: &str,
-        mut schema: Schema,
+        version: &SubjectVersionInfo,
     ) -> Result<Schema, CodecError> {
-        if let Some(id) = schema.id {
-            let local = self.registry.schema_by_id(context, id).await.ok();
-            self.check_numeric(context, &mut schema, local.as_deref())
-                .await?;
-        }
+        let mut schema = version.to_schema();
+        let local = self.registry.schema_by_id(context, version.id).await.ok();
+        Compiled::verify_numeric(
+            &self.registry,
+            context,
+            version.id,
+            &mut schema,
+            local.as_deref(),
+        )
+        .await?;
         Ok(schema)
     }
 
@@ -475,8 +456,7 @@ impl Encoder {
         let v = self.registry.version(subject, version, false).await?;
         Ok((
             subject.context.clone(),
-            self.verified_version(&subject.context, v.to_schema())
-                .await?,
+            self.verified_version(&subject.context, &v).await?,
             Some(v.subject.clone()),
             Some(v.version),
         ))

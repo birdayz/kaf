@@ -475,17 +475,19 @@ impl RegistryClient {
         &self,
         context: &str,
         id: Option<i32>,
-        guid: Option<&str>,
+        guid: Option<Uuid>,
         enabled: bool,
     ) -> bool {
         let mut known = lock(&self.protected_inputs);
         let id = id.map(|n| (context.to_owned(), n));
-        let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
         if let (Some(key), Some(g)) = (&id, guid) {
             known.aliases.entry(key.clone()).or_insert(g);
         }
         let linked = id.as_ref().and_then(|k| known.aliases.get(k)).copied();
+        // Two accepted GUIDs for one local ID indicate inconsistent registry
+        // replies. Suppress details for both and for any future alias of the ID.
         if enabled
+            || matches!((linked, guid), (Some(a), Some(b)) if a != b)
             || id.as_ref().is_some_and(|k| known.ids.contains(k))
             || guid.is_some_and(|g| known.guids.contains(&g))
             || linked.is_some_and(|g| known.guids.contains(&g))
