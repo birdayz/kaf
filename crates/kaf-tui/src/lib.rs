@@ -164,7 +164,7 @@ pub fn cluster_rows(config: &Config) -> Vec<ClusterRow> {
                     .get("color")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
-                via: c.via.clone(),
+                via: c.via.as_deref().map(kaf_core::via::redact_via),
             }
         })
         .collect()

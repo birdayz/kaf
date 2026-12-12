@@ -69,6 +69,20 @@ scripts/ci/broker.sh stop kafka-3.4
 - Caches (`Swatinem/rust-cache`) are written only by runs on the default branch and never in release
   builds.
 
+## Desktop app (GPUI)
+
+`kaf-app-gpui` is part of the workspace, so clippy, tests and the MSRV build compile it. On Linux the jobs
+`check`, `integration` and `msrv` first run `scripts/ci/gpui-deps.sh` (X11/Wayland/Vulkan/font/audio/dbus
+development packages; keep it in sync with `packaging/desktop/linux/build-in-container.sh`). The view tests use
+GPUI's headless `TestAppContext`, so no display or GPU is needed. `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+keeps the debug build small enough for the hosted runners. macOS needs no extra packages (shaders are compiled
+at run time, feature `runtime_shaders`).
+
+`packaging.yml` job `desktop-linux` builds the AppImage in `ubuntu:22.04` and runs `check-appimage.sh` on it;
+it fails if there is no `kaf-app*` crate, and it also runs when `Cargo.toml`, `Cargo.lock` or
+`crates/kaf-app*` change. It uses no cargo cache. The AppImage is checked statically and never started:
+that needs a display and a GPU.
+
 ## Windows
 
 Windows runs Clippy and unit tests on library and binary targets because some integration tests use

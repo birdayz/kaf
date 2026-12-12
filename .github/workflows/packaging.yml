@@ -12,6 +12,9 @@ on:
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
+      - "crates/kaf-app*/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "assets/brand/**"
       - "Dockerfile"
       - ".dockerignore"
@@ -23,6 +26,9 @@ on:
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
+      - "crates/kaf-app*/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "assets/brand/**"
       - "Dockerfile"
       - ".dockerignore"
@@ -267,8 +273,8 @@ jobs:
           docker buildx build --target prebuilt --platform linux/amd64 --load -t kaf:prebuilt .
           docker run --rm kaf:prebuilt --version
 
-  # The desktop app: the AppImage is built the way release.yml builds it. Needs the
-  # desktop crate (branch wip/gpui until merged): the jobs say so and succeed without it.
+  # The desktop app: the AppImage is built the way release.yml builds it, in ubuntu:22.04.
+  # The desktop crate (kaf-app*) must exist: the job fails without it instead of skipping.
   desktop-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -281,9 +287,8 @@ jobs:
         run: |
           app=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '[.packages[] | select(.name | test("^kaf-app")) | .name][0] // ""')
           echo "app=$app" >> "$GITHUB_OUTPUT"
-          [ -n "$app" ] || echo "::notice::no kaf-app* crate in this tree (branch wip/gpui): the AppImage build is skipped"
+          [ -n "$app" ] || { echo "::error::no kaf-app* crate in the workspace: nothing to package"; exit 1; }
       - name: Build and check the AppImage
-        if: steps.crate.outputs.app != ''
         env:
           APP_PACKAGE: ${{ steps.crate.outputs.app }}
         run: |

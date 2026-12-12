@@ -14,7 +14,7 @@ use std::sync::Arc;
 use kaf_client::ProxySpec;
 use kaf_tunnel::{SshDialer, SshTarget, Tunnel};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Via {
     Direct,
     K8s {
@@ -30,10 +30,26 @@ pub enum Via {
     },
 }
 
+/// Display a configured route without disclosing credentials, even when it
+/// cannot be parsed. Never echo a malformed URL in a diagnostic.
+pub fn redact_via(s: &str) -> String {
+    match s.parse::<Via>() {
+        Ok(v @ Via::Socks5 { .. }) => v.to_string(),
+        Ok(_) => s.to_owned(),
+        Err(_) => "[invalid via]".into(),
+    }
+}
+
+impl fmt::Debug for Via {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ViaError {
-    #[error("invalid via {value:?}: {reason}")]
-    Invalid { value: String, reason: String },
+    #[error("invalid via: {reason}")]
+    Invalid { reason: String },
     #[error(transparent)]
     K8s(#[from] kaf_k8s::Error),
     #[error("{0}")]
@@ -49,10 +65,7 @@ impl FromStr for Via {
     type Err = ViaError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let invalid = |reason: String| ViaError::Invalid {
-            value: s.to_string(),
-            reason,
-        };
+        let invalid = |reason: String| ViaError::Invalid { reason };
         let s = s.trim();
         if matches!(s, "" | "direct" | "none") {
             return Ok(Self::Direct);
@@ -70,6 +83,16 @@ impl FromStr for Via {
                     None => (opt(rest), None),
                 };
                 Ok(Self::K8s { context, namespace })
+            }
+            "ssh"
+                if rest
+                    .rsplit_once('@')
+                    .is_some_and(|(user, _)| user.contains(':')) =>
+            {
+                Err(invalid(
+                    "ssh expects [user@]host[:port]; use an SSH key or agent, not a password"
+                        .into(),
+                ))
             }
             "ssh" => rest
                 .trim_end_matches('/')
@@ -97,7 +120,7 @@ impl FromStr for Via {
                     _ => Err(invalid("socks5 needs host:port".into())),
                 }
             }
-            other => Err(invalid(format!("unknown scheme {other:?}; {EXPECTED}"))),
+            _ => Err(invalid(format!("unknown scheme; {EXPECTED}"))),
         }
     }
 }
@@ -133,6 +156,32 @@ impl Via {
             Self::K8s { context, .. } => context.as_deref(),
             _ => None,
         }
+    }
+}
+
+/// Tunnels shared by the Kafka and registry clients in one front end. Use the
+/// parsed route as the key: Display masks passwords and cannot identify routes.
+#[derive(Default)]
+pub struct Routes(std::sync::Mutex<std::collections::HashMap<Via, Arc<Route>>>);
+
+impl Routes {
+    /// Starts a route on first use (no network I/O; see [`start_lazy`]).
+    pub fn get(&self, via: &Via) -> Result<Arc<Route>, ViaError> {
+        let mut routes = self
+            .0
+            .lock()
+            .map_err(|_| ViaError::Setup("tunnel registry poisoned".into()))?;
+        if let Some(route) = routes.get(via) {
+            return Ok(route.clone());
+        }
+        let route = Arc::new(start_lazy(via)?);
+        routes.insert(via.clone(), route.clone());
+        Ok(route)
+    }
+
+    /// Most SOCKS5 errors hide the underlying failure. Include one if available.
+    pub fn last_error(&self) -> Option<String> {
+        self.0.lock().ok()?.values().find_map(|r| r.last_error())
     }
 }
 
@@ -286,6 +335,41 @@ mod tests {
         );
         assert_eq!(v("k8s://prod-eu/kafka").to_string(), "k8s://prod-eu/kafka");
         assert_eq!(v("k8s://").to_string(), "k8s:///");
+    }
+
+    #[test]
+    fn passwords_never_leak() {
+        let pw = "hunter2-secret";
+        for bad in [
+            format!("socks5://bob:{pw}@proxy"),
+            format!("http://bob:{pw}@proxy:1080"),
+            format!("ssh://bob:{pw}@proxy"),
+            format!("socks5://bob:{pw}"),
+            format!("socks5://bob:{pw}@proxy:0"),
+            format!("socks5h://bob:{pw}@:1080"),
+        ] {
+            let e = bad.parse::<Via>().unwrap_err();
+            assert!(!format!("{e} {e:?}").contains(pw), "{e}");
+        }
+        let via = v(&format!("socks5://bob:{pw}@proxy:1080"));
+        assert!(!format!("{via:?} {via}").contains(pw));
+        assert!(format!("{via:?}").contains("bob"));
+        assert_eq!(
+            redact_via(&format!("socks5://bob:{pw}@proxy:1080")),
+            "socks5://bob:***@proxy:1080"
+        );
+        assert_eq!(redact_via("k8s://c/ns"), "k8s://c/ns");
+    }
+
+    #[test]
+    fn route_key_distinguishes_passwords() {
+        let a = v("socks5://bob:one@proxy:1080");
+        let b = v("socks5://bob:two@proxy:1080");
+        assert_eq!(a.to_string(), b.to_string());
+        let routes = Routes::default();
+        let first = routes.get(&a).unwrap();
+        assert!(!Arc::ptr_eq(&first, &routes.get(&b).unwrap()));
+        assert!(Arc::ptr_eq(&first, &routes.get(&a).unwrap()));
     }
 
     #[test]

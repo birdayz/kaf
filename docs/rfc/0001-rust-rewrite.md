@@ -1,8 +1,11 @@
 # RFC 0001: kaf 2 — Rust rewrite
 
-- Status: Draft
+- Status: Accepted (partially implemented)
 - Created: 2026-12-08
 - Branch: `rust-rewrite`
+
+> **Implementation status (2026-12).** Implemented: the workspace and crate split (`kaf-client`, `kaf-core`, `kaf-codec`, `kaf-cli`, `kaf-tui`, `kaf-mcp`, `kaf-k8s`, `kaf-tunnel`, `kaf-cache`, `kaf-design`, `kaf-doctor`) behind krafka (vendored, see `vendor/krafka/PATCHES.md`), the single `kaf` binary with TUI and MCP, `kaf doctor`, exit codes, and the release workflow.
+> Not (fully) done: `--timeout` and `cluster info` from RFC 0002; MSK cluster lookup; M3 (onboarding verified on real cloud accounts) is not claimed. The desktop app (M6, `kaf-app-gpui`) is an alpha preview exercised on Linux/Wayland only (RFC 0003). The open questions below are mostly still open or decided inline.
 
 ## Summary
 
@@ -12,7 +15,7 @@ Rewrite kaf from scratch in Rust as one product with four front ends sharing one
 |-----------|-------------|---------|
 | CLI | `kaf <verb> ...` | Today's kaf, same muscle memory, scriptable output |
 | TUI | `kaf ui` | k9s-style interactive explorer in the terminal |
-| App | `kaf-app` (native desktop app) | High-fidelity visual explorer; framework chosen per RFC 0003 |
+| App | `kaf-app-gpui` (native desktop app) | High-fidelity visual explorer; framework chosen per RFC 0003 |
 | MCP | `kaf mcp` | Lets AI agents inspect (and, if allowed, operate) clusters |
 
 First-class, near-zero-effort setup for Confluent Cloud, Redpanda Cloud and Amazon MSK
@@ -138,7 +141,7 @@ crates/
   kaf-tui/                 ratatui app, linked into `kaf ui`
   kaf-mcp/                 MCP server, linked into `kaf mcp`
   kaf-design/              design tokens shared by TUI and app (RFC 0003)
-  kaf-app/                 native desktop app (after RFC 0003 decision)
+  kaf-app-gpui/            native desktop app (RFC 0003)
 crates/xtask/              release archives, package files, man pages and completions (see docs/releasing.md)
 docs/                      RFCs (this directory)
 ```

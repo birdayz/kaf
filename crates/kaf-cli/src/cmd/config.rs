@@ -185,6 +185,9 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
         ConfigCmd::View => {
             let mut c = ctx.config.clone();
             for cl in &mut c.clusters {
+                if let Some(v) = &mut cl.via {
+                    *v = kaf_core::via::redact_via(v);
+                }
                 if let Some(s) = &mut cl.sasl {
                     for v in [&mut s.password, &mut s.client_secret, &mut s.token] {
                         redact(v);

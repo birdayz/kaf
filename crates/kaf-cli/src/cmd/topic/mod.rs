@@ -172,19 +172,9 @@ fn hint(e: ClientError) -> anyhow::Error {
     }
 }
 
-/// `3.4 GiB`: binary units, one decimal from KiB up.
+/// `3.4 GiB`: the shared binary-size formatter (also used by the TUI).
 pub(crate) fn human_bytes(n: i64) -> String {
-    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-    if n.abs() < 1024 {
-        return format!("{n} B");
-    }
-    let mut v = n as f64 / 1024.0;
-    let mut unit = 0;
-    while v.abs() >= 1024.0 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
-        unit += 1;
-    }
-    format!("{v:.1} {}", UNITS[unit])
+    kaf_core::units::binary_size_signed(n)
 }
 
 #[derive(Serialize)]
@@ -266,5 +256,7 @@ mod tests {
         assert_eq!(super::human_bytes(1023), "1023 B");
         assert_eq!(super::human_bytes(1536), "1.5 KiB");
         assert_eq!(super::human_bytes(3_650_722_201), "3.4 GiB");
+        assert_eq!(super::human_bytes(1024 * 1024 - 1), "1.0 MiB");
+        assert_eq!(super::human_bytes(150 * 1024), "150 KiB");
     }
 }

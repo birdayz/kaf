@@ -15,6 +15,7 @@ pub mod schema_registry;
 pub mod secret;
 pub mod sr_probe;
 pub mod topics;
+pub mod units;
 pub mod via;
 
 pub use kaf_client as client;

@@ -1,6 +1,6 @@
 # RFC 0003: TUI, native app and design system
 
-- Status: Draft
+- Status: Accepted (desktop preview)
 - Created: 2026-12-08
 - Depends on: RFC 0001
 
@@ -234,6 +234,26 @@ from the plan above:
 
 ## Native app
 
+### Decision (2026-12-12)
+
+Use **GPUI** for one native Rust app (`kaf-app-gpui`), not separate platform shells.
+The GPUI and iced prototypes were compared visually. GPUI gave us the desired
+custom layout, a virtual list that handles a million rows, and headless tests of
+real view behavior. It links the shared Rust core directly. We did not build the
+SwiftUI spike: the choice is a single code base rather than a macOS-only app.
+Pin the framework snapshot because the API is still moving. See the
+[measurements, screenshots and risks](../gui-spikes/gpui.md).
+
+The **preview** is not a claim that the release criteria above are met. Only
+Linux/Wayland has had interactive testing. At 5k records/s, median frame CPU time
+was 18.5–23 ms. Screen readers, IME, and native behavior on other platforms still
+need validation. Onboarding and produce remain CLI operations. The preview uses
+local theme tokens and a bounded arena-backed message store, not the TUI ring:
+moving whole batches into the view avoids a per-record copy on the UI thread.
+Real streams stop with a visible notice at the record or byte limit; this is not
+a virtual view of the entire topic. These deviations and the remaining MVP scope
+below are follow-ups, not changes to the quality targets.
+
 ### Scope (MVP)
 
 1. Cluster sidebar with onboarding (same providers as RFC 0002) and status.
@@ -294,8 +314,7 @@ Recorded in `docs/gui-spikes/` per spike: side-by-side screenshots vs. mock, scr
 recordings, frame-time histograms (scroll, live tail, resize), startup time, memory
 at 1M records, bundle size, VoiceOver smoke test, IME, LOC and friction log.
 
-Decision is made by design review of the recordings first, numbers second, and
-recorded here; then this RFC moves to Accepted.
+The decision above records which parts of this evaluation were completed.
 
 ### Architecture constraints
 
@@ -307,8 +326,7 @@ recorded here; then this RFC moves to Accepted.
 
 ## Open questions
 
-1. Is "native app" macOS-first acceptable (SwiftUI), or must one code base cover all
-   three platforms from day one?
+1. **Decided 2026-12-12:** one GPUI code base; see the native app decision above.
 2. Mocks: who designs them? Proposal: we draft them with the design tokens and
    iterate on screenshots; a designer reviews.
 3. Should `kaf` with no arguments on a TTY open the TUI? (Proposed: no; print help.)

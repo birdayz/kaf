@@ -1,0 +1,36 @@
+[package]
+name = "kaf-app-gpui"
+description = "kaf desktop app (gpui): clusters, topics, message browser, consumer groups, schemas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kaf-app-gpui"
+path = "src/main.rs"
+
+[dependencies]
+# gpui-pre: weekly snapshots of Zed's gpui (the crates.io `gpui` 0.2.2 is from 2025-10).
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+clap.workspace = true
+kaf-core.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+regex.workspace = true
+fastrand.workspace = true
+futures.workspace = true
+similar.workspace = true
+
+[dev-dependencies]
+# Headless TestAppContext for view-logic tests (no window, no GPU).
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+kaf-testkit = { path = "../kaf-testkit" }
+krafka.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

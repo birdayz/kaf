@@ -16,7 +16,7 @@ use std::sync::Arc;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use kaf_core::config::{Config, ConfigPath};
 use kaf_core::profile::{Overrides, Profile};
-use kaf_core::via::Route;
+use kaf_core::via::{Route, Routes};
 
 use crate::output::{ColorChoice, Format, Out};
 
@@ -35,7 +35,13 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 )]
 struct Cli {
     /// Config file [default: ~/.kaf/config]
-    #[arg(long, global = true, env = "KAF_CONFIG", value_name = "PATH")]
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_CONFIG",
+        hide_env_values = true,
+        value_name = "PATH"
+    )]
     config: Option<PathBuf>,
 
     /// Use this cluster from the config for one invocation
@@ -54,13 +60,20 @@ struct Cli {
         long,
         global = true,
         env = "KAF_BROKERS",
+        hide_env_values = true,
         value_delimiter = ',',
         value_name = "HOST:PORT"
     )]
     brokers: Option<Vec<String>>,
 
     /// Schema Registry URL, overriding the selected cluster's
-    #[arg(long, global = true, env = "KAF_SCHEMA_REGISTRY", value_name = "URL")]
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_SCHEMA_REGISTRY",
+        hide_env_values = true,
+        value_name = "URL"
+    )]
     schema_registry: Option<String>,
 
     /// Output format [default: table]
@@ -85,7 +98,13 @@ struct Cli {
 
     /// Tunnel broker connections: k8s://[context]/[namespace], ssh://[user@]host[:port],
     /// socks5://host:port, or direct (overrides the cluster's via)
-    #[arg(long, global = true, env = "KAF_VIA", value_name = "URL")]
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_VIA",
+        hide_env_values = true,
+        value_name = "URL"
+    )]
     via: Option<String>,
 
     /// Kube context for Kubernetes discovery (`kubectl kaf`) [default: current context]
@@ -192,7 +211,7 @@ pub struct Ctx {
     /// `--cache`: whether reads go through the record cache (RFC 0010).
     pub cache_mode: kaf_core::cache::CacheMode,
     /// Started tunnels (RFC 0007), one per `via`; they live as long as the command.
-    pub routes: std::sync::Mutex<std::collections::HashMap<String, Arc<Route>>>,
+    pub routes: Routes,
 }
 
 impl Ctx {
@@ -228,21 +247,12 @@ impl Ctx {
         let Some(via) = profile.via()? else {
             return Ok(None);
         };
-        let mut routes = self
-            .routes
-            .lock()
-            .map_err(|_| anyhow::anyhow!("tunnel registry poisoned"))?;
-        if let Some(r) = routes.get(&via.to_string()) {
-            return Ok(Some(r.clone()));
-        }
-        let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
+        self.routes.get(&via).map(Some).map_err(|e| {
             anyhow::anyhow!(
                 "cannot set up via {via} for {}: {e}",
                 profile.display_name()
             )
-        })?);
-        routes.insert(via.to_string(), route.clone());
-        Ok(Some(route))
+        })
     }
 
     /// The Schema Registry client of the selected cluster, through its
@@ -279,7 +289,7 @@ impl Ctx {
             r.ready().await.map_err(|e| {
                 anyhow::anyhow!(
                     "cannot set up via {} for {}: {e}",
-                    profile.cluster.via.as_deref().unwrap_or_default(),
+                    kaf_core::via::redact_via(profile.cluster.via.as_deref().unwrap_or_default()),
                     profile.display_name()
                 )
             })?;
@@ -479,12 +489,7 @@ fn with_tunnel_error(ctx: &Ctx, e: anyhow::Error) -> anyhow::Error {
     if msg.contains("tunnel: ") {
         return e;
     }
-    let last = ctx
-        .routes
-        .lock()
-        .ok()
-        .and_then(|r| r.values().find_map(|r| r.last_error()));
-    match last {
+    match ctx.routes.last_error() {
         Some(t) => crate::exit::with_message(e, format!("{msg}; tunnel: {t}")),
         None => e,
     }

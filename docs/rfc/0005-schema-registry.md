@@ -1,8 +1,11 @@
 # RFC 0005: Schema Registry
 
-- Status: Draft
+- Status: Accepted (implemented; open questions remain)
 - Created: 2026-12-08
 - Depends on: RFC 0001, RFC 0002
+
+> **Implementation status (2026-12).** Implemented in `kaf-codec` and `kaf schema`: the registry client, Avro/Protobuf/JSON Schema/MessagePack codecs, prefix and header IDs, GUIDs, contexts, registry detection and encoding on produce; see the implementation notes.
+> Not decided or not implemented: AWS Glue decoding, executing data-contract rules and the produce ID-placement default (open questions below).
 
 ## Summary
 

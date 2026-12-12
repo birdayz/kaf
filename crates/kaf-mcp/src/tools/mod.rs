@@ -11,14 +11,13 @@ mod records;
 mod schemas;
 mod topics;
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kaf_core::client::Client;
 use kaf_core::codec::RegistryClient;
-use kaf_core::via::Route;
+use kaf_core::via::{Route, Routes};
 use rmcp::model::JsonObject;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -99,7 +98,7 @@ pub(crate) struct Ctx {
     /// Tunnels (RFC 0007) by `via`, shared by the clusters using the same
     /// one and by the Kafka and Schema Registry clients; they live as long
     /// as the server.
-    routes: Mutex<HashMap<String, Arc<Route>>>,
+    routes: Routes,
 }
 
 impl Ctx {
@@ -109,7 +108,7 @@ impl Ctx {
             scope,
             clients: (0..n).map(|_| OnceCell::new()).collect(),
             registries: (0..n).map(|_| OnceLock::new()).collect(),
-            routes: Mutex::new(HashMap::new()),
+            routes: Routes::default(),
         }
     }
 
@@ -175,22 +174,13 @@ impl Ctx {
         let Some(via) = c.profile.via().map_err(|e| config_error(e.to_string()))? else {
             return Ok(None);
         };
-        let mut routes = self
-            .routes
-            .lock()
-            .map_err(|_| ToolError::new(ErrorKind::Internal, "tunnel registry poisoned"))?;
-        if let Some(r) = routes.get(&via.to_string()) {
-            return Ok(Some(r.clone()));
-        }
-        let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
+        self.routes.get(&via).map(Some).map_err(|e| {
             ToolError::new(
                 ErrorKind::Connection,
                 format!("cluster {}: cannot set up via {via}: {e}", c.name),
             )
             .hint("check the tunnel target (kube context, ssh host, proxy) and credentials; ask the user")
-        })?);
-        routes.insert(via.to_string(), route.clone());
-        Ok(Some(route))
+        })
     }
 
     /// The Schema Registry of `c`, or `None` when it has none. The client (and

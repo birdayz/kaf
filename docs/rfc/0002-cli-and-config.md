@@ -1,8 +1,11 @@
 # RFC 0002: CLI surface, configuration and cloud onboarding
 
-- Status: Draft
+- Status: Accepted (partially implemented)
 - Created: 2026-12-08
 - Depends on: RFC 0001
+
+> **Implementation status (2026-12).** Implemented: the command tree and kaf 0.2 parity (see [compat-0.2.md](../compat-0.2.md)), config file and profiles, `kaf config add` onboarding flows and `kaf doctor`.
+> Not implemented: the global `--timeout` flag (each operation has its own deadline), `kaf cluster info`, and MSK `--cluster-arn` lookup / cluster-listing wizard (it fails with a hint to use `aws kafka get-bootstrap-brokers`). Onboarding against real cloud accounts is not claimed as verified here.
 
 ## Summary
 

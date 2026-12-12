@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use crate::{BoxStream, DialError, DialFuture, Dialer};
 
 /// `[user@]host[:port]` of an SSH bastion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SshTarget {
     pub user: Option<String>,
     pub host: String,

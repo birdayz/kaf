@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">A Kafka client for the terminal: CLI, TUI and MCP server, inspired by kubectl and docker.</p>
+<p align="center">A Kafka client with a CLI, terminal UI, MCP server and native desktop preview.</p>
 
 <p align="center">
   <a href="https://github.com/birdayz/kaf/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/birdayz/kaf/actions/workflows/ci.yml/badge.svg"></a>
@@ -30,7 +30,8 @@ places where 0.2 behaved incorrectly were changed on purpose and are listed in
 - **`kaf doctor`** walks a connection step by step (DNS, TCP, TLS, SASL, metadata, advertised listeners) and says which step failed.
 - **TUI:** `kaf ui` browses topics, records, consumer groups, brokers and schemas.
 - **MCP server:** `kaf mcp` gives AI agents read-only access to a cluster by default; writes are opt-in.
-- **One binary** for Linux, macOS and Windows, statically linked on Linux. No JVM, no runtime dependencies.
+- **One `kaf` binary** for the CLI, TUI and MCP server on Linux, macOS and Windows. Statically linked on Linux; no JVM.
+- **[Desktop preview](docs/gui-spikes/gpui.md)** (separate binary): browse messages, compare schema versions and preview group offset resets.
 
 <p align="center">
   <img alt="Terminal recording: kaf topics, topic describe, consume with a JSON and an Avro record, a jsonl pipeline, groups --lag, and kaf ui" src="docs/img/kaf-demo.gif" width="860">
@@ -40,7 +41,16 @@ kaf 2 has no release yet; the current version is 2.0.0-alpha.0. Until v2.0.0 is 
 latest GitHub release is still the Go version 0.2.14, and every install method marked "from v2.0.0"
 (including `releases/latest` URLs and the existing `kaf-bin` AUR package, Homebrew formula and
 container tags) installs or pulls that old version or nothing. Check `kaf --version` after
-installing. A desktop app is in progress and not part of this README.
+installing.
+
+## Desktop preview
+
+![kaf desktop message browser with schema chips and record detail](docs/gui-spikes/img/gpui-messages-chips-dark.png)
+
+Run `cargo run --release -p kaf-app-gpui -- --synthetic` to try it without a broker.
+Omit `--synthetic` to use your kaf config; `--cluster NAME` selects a cluster and `--via URL` overrides its route.
+The preview has been exercised on Linux/Wayland. See [build dependencies](docs/ci.md#desktop-app-gpui)
+and [measurements and limitations](docs/gui-spikes/gpui.md#measurements) before building.
 
 ## Install
 
