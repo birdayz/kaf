@@ -143,6 +143,33 @@ impl TlsSetup {
         })
     }
 
+    /// Trust roots the way the Schema Registry client builds them (kaf-codec
+    /// registry): the OS trust store always, plus every configured CA (both
+    /// `ca_pem` and `ca_file`). Doctor must accept what the real client accepts.
+    pub(crate) fn load_registry(spec: &TlsSpec) -> Result<Self, String> {
+        let mut setup = Self::load(spec)?;
+        let mut roots = (*setup.roots).clone();
+        // `load` ignores the file when a PEM is set; the client uses both.
+        if spec.ca_pem.is_some()
+            && let Some(path) = &spec.ca_file
+        {
+            let only_file = TlsSpec {
+                ca_file: Some(path.clone()),
+                ..Default::default()
+            };
+            roots
+                .roots
+                .extend(Self::load(&only_file)?.roots.roots.iter().cloned());
+        }
+        if spec.ca_pem.is_some() || spec.ca_file.is_some() {
+            let native = rustls_native_certs::load_native_certs();
+            roots.add_parsable_certificates(native.certs);
+        }
+        setup.root_count = roots.len();
+        setup.roots = Arc::new(roots);
+        Ok(setup)
+    }
+
     pub(crate) fn has_client_cert(&self) -> bool {
         self.client.is_some()
     }
@@ -480,6 +507,49 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ca_path() -> String {
+        format!("{}/tests/testdata/ca.pem", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// Audit F23: with a private CA configured, the registry check must still
+    /// trust the OS roots like the real registry client does.
+    #[test]
+    fn registry_roots_add_the_configured_ca_to_the_native_roots() {
+        let native = TlsSetup::load(&TlsSpec::default()).unwrap().root_count;
+        let spec = TlsSpec {
+            ca_file: Some(ca_path()),
+            ..Default::default()
+        };
+        assert_eq!(
+            TlsSetup::load(&spec).unwrap().root_count,
+            1,
+            "broker setup: only the CA"
+        );
+        assert_eq!(
+            TlsSetup::load_registry(&spec).unwrap().root_count,
+            native + 1
+        );
+
+        let pem = std::fs::read(ca_path()).unwrap();
+        let both = TlsSpec {
+            ca_pem: Some(pem),
+            ca_file: Some(ca_path()),
+            ..Default::default()
+        };
+        assert_eq!(
+            TlsSetup::load_registry(&both).unwrap().root_count,
+            native + 2,
+            "PEM and file are both trusted"
+        );
+        // Nothing configured: just the native roots, once.
+        assert_eq!(
+            TlsSetup::load_registry(&TlsSpec::default())
+                .unwrap()
+                .root_count,
+            native
+        );
+    }
 
     #[test]
     fn san_matching() {

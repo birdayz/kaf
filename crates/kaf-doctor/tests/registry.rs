@@ -152,6 +152,39 @@ async fn unknown_context_is_a_warning() {
     );
 }
 
+/// Audit F63: a registry without the contexts endpoint (404) warns about a
+/// configured context; a failed request (403) must not claim "no contexts".
+#[tokio::test]
+async fn contexts_404_warns_but_a_failed_request_does_not() {
+    let extra = "\n  schema-registry: {context: staging}";
+    let url = mock(|p, _| match p {
+        "GET /contexts" => (
+            404,
+            r#"{"error_code":404,"message":"HTTP 404 Not Found"}"#.into(),
+        ),
+        _ => ok_registry(p, None),
+    })
+    .await;
+    let r = check(&url, extra).await;
+    let s = step(&r, Check::Registry);
+    assert_eq!(s.status, Status::Warn, "{s:#?}");
+    assert!(hint(s).contains("has no contexts"), "{s:#?}");
+
+    let url = mock(|p, _| match p {
+        "GET /contexts" => (403, r#"{"error_code":40301,"message":"Forbidden"}"#.into()),
+        _ => ok_registry(p, None),
+    })
+    .await;
+    let r = check(&url, extra).await;
+    let s = step(&r, Check::Registry);
+    assert_eq!(s.status, Status::Ok, "{s:#?}");
+    assert!(s.hint.is_none(), "{s:#?}");
+    assert!(
+        s.details.iter().any(|d| d.contains("cannot list contexts")),
+        "{s:#?}"
+    );
+}
+
 #[tokio::test]
 async fn missing_credentials() {
     let url = mock(|p, a| match a {
