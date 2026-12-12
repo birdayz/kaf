@@ -33,13 +33,15 @@ def check_generator():
 ## [2.0.0] - UNRELEASED
 ## [2.0.0-rc.1] - 2027-01-15
 ### Changed
+## [0.2.14] - 2026-01-15
 
 [Unreleased]: https://example.org/future
 [2.0.0]: https://example.org/planned
 [2.0.0-rc.1]: https://example.org/tag
+[0.2.14]: https://example.org/stable
 """, index)
     assert 'href="https://example.org/tag"' in html and "example.org/future" not in html
-    assert "example.org/planned" not in html
+    assert 'href="https://example.org/stable"' in html and "example.org/planned" not in html
     assert [i["title"] for i in index if V2.match(i["title"])] == ["2.0.0 - UNRELEASED"]
     assert index[4]["title"] == "2.0.0-rc.1 - 2027-01-15"
     assert index[4]["url"] == "changelog.html#200-rc1---2027-01-15"
@@ -51,11 +53,16 @@ def check_generator():
 [Install kaf 2](../README.md#install) · [Configuration](#configuration)
 [Topics](#topics-and-records) · [Pipelines](#pipelines)
 
-See [Pipelines](#pipelines) or [install](../README.md#install).
+[Install kaf 2](../README.md#quick-start) before connecting to a broker.
 
+[Topics](#records) are partitioned logs. See [Pipelines](#pipelines) or [install](../README.md#install).
+
+## Records
 ## Pipelines
 """, [])
-    assert 'id="pipelines"' in guide
+    assert '<a href="start.html#quick-start">Install kaf 2</a> before connecting to a broker.' in guide
+    assert '<a href="#records">Topics</a> are partitioned logs.' in guide
+    assert 'id="records"' in guide and 'id="pipelines"' in guide
     assert guide.count('href="#pipelines"') == guide.count('href="start.html#install"') == 1
     assert "#topics-and-records" not in guide and "#configuration" not in guide
 
@@ -190,9 +197,8 @@ def check_search(page, url):
     page.route("**/search.json", lambda route: requests.append(route))
     page.goto(url + "guide.html")
     assert not requests
-    page.set_viewport_size({"width": 375, "height": 800})
     with page.expect_request("**/search.json"):
-        page.get_by_role("button", name="Search docs").click()
+        page.keyboard.press("/")
     expect(page.get_by_role("dialog")).to_be_visible()
     expect(page.get_by_role("searchbox")).to_be_focused()
     page.keyboard.press("Escape")
@@ -220,7 +226,10 @@ def check_search(page, url):
     page.keyboard.press("Enter")
     page.wait_for_url(url + "guide.html#schema-registry")
     expect(page.locator("dialog")).to_be_hidden()
-    page.keyboard.press("/")
+    page.set_viewport_size({"width": 375, "height": 800})
+    page.get_by_role("button", name="Search docs").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    expect(query).to_be_focused()
     query.fill("groups")
     assert len(requests) == 2
     for key in ("ArrowDown", "ArrowUp"):

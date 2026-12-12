@@ -33,7 +33,12 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: false
+      # Exercise the UTF-8 output on a non-UTF-8 host locale as well.
       - run: uv run --locked --project site site/build.py
+        env:
+          LC_ALL: C
+          PYTHONCOERCECLOCALE: "0"
+          PYTHONUTF8: "0"
       - run: uv run --locked --project site site/test.py
       - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
