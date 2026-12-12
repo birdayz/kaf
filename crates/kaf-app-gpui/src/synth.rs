@@ -259,6 +259,7 @@ pub fn group_rows(sg: &SynthGroups, t: f64, deleted: &HashSet<String>) -> Groups
                 partitions: g.partitions(),
                 coordinator: (g.seed % 3) as i32,
                 stale: false,
+                unavailable: None,
                 lag: Some(g.total_lag_at(t)),
                 history: (0..24)
                     .rev()

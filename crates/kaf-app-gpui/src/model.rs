@@ -52,8 +52,11 @@ pub struct GroupRow {
     pub partitions: u32,
     /// Broker that coordinates the group.
     pub coordinator: i32,
-    /// Carried over from the previous list because its coordinator didn't answer.
+    /// Carried over from the previous list because its coordinator didn't answer,
+    /// or because describing it / reading its lag failed this time.
     pub stale: bool,
+    /// Why describing this group or reading its lag failed in this refresh.
+    pub unavailable: Option<String>,
     /// Sum of partition lags; None when offsets could not be read.
     pub lag: Option<i64>,
     /// Past total lags (oldest first) when the source has them (synthetic);

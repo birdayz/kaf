@@ -91,6 +91,7 @@ fn group_rows(n: usize) -> GroupsSnapshot {
                 partitions: 6,
                 coordinator: (i % 3) as i32,
                 stale: false,
+                unavailable: None,
                 lag: Some(i as i64 * 10),
                 history: Vec::new(),
             })
@@ -325,7 +326,7 @@ fn reset_dialog_plans_then_applies_the_previewed_plan(cx: &mut TestAppContext) {
             },
             cx,
         );
-        app.dialog_confirm(w, cx);
+        app.dialog_confirm(w, cx, true);
     });
     let sent = rig.drain();
     assert!(
@@ -384,7 +385,7 @@ fn delete_group_needs_the_typed_name(cx: &mut TestAppContext) {
     rig.drain();
     rig.view.update_in(cx, |app, w, cx| {
         app.open_delete_group_dialog(w, cx);
-        app.dialog_confirm(w, cx);
+        app.dialog_confirm(w, cx, true);
         match app.group_detail.as_ref().unwrap().dialog.as_ref().unwrap() {
             Dialog::DeleteGroup { error, busy, .. } => {
                 assert!(error.is_some());
@@ -404,7 +405,7 @@ fn delete_group_needs_the_typed_name(cx: &mut TestAppContext) {
             panic!()
         };
         confirm.update(cx, |t, cx| t.set_text("g-0001", cx));
-        app.dialog_confirm(w, cx);
+        app.dialog_confirm(w, cx, true);
     });
     assert!(rig.drain().iter().any(|c| c.contains("DeleteGroup(")));
     // Deleting succeeded: back to the list.
@@ -1053,4 +1054,369 @@ fn explicit_config_is_honoured() {
     assert!(entries[1].read_only && entries[1].has_registry && !entries[0].has_registry);
     assert_eq!(profiles.len(), 2);
     assert!(label.contains("kaf-app-gpui-cfg"), "{label}");
+}
+
+fn named_groups(names: &[&str]) -> GroupsSnapshot {
+    let mut s = group_rows(0);
+    s.rows = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| GroupRow {
+            name: (*n).into(),
+            state: "Stable".into(),
+            kind: "classic".into(),
+            members: 1,
+            topics: 1,
+            partitions: 3,
+            coordinator: 0,
+            stale: false,
+            unavailable: None,
+            lag: Some(i as i64),
+            history: Vec::new(),
+        })
+        .collect();
+    s
+}
+
+#[gpui::test]
+fn filters_match_non_ascii_names(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    rig.view.update_in(cx, |app, w, cx| {
+        let c = app.cluster;
+        app.show_groups(w, cx);
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(named_groups(&[
+                    "qa-g-ünï-主题",
+                    "plain-group",
+                    "ÜBER-service",
+                ])),
+            },
+            cx,
+        );
+        for (q, want) in [
+            ("ünï", "qa-g-ünï-主题"),
+            ("主题", "qa-g-ünï-主题"),
+            ("über", "ÜBER-service"),
+            ("qa-g-ün", "qa-g-ünï-主题"),
+        ] {
+            app.groups.filter.update(cx, |t, cx| t.set_text(q, cx));
+            let q2 = app.groups.filter.read(cx).text().to_string();
+            app.groups.rebuild(&q2);
+            assert_eq!(app.groups.view.len(), 1, "{q}");
+            assert_eq!(app.groups.row(0).unwrap().name, want, "{q}");
+        }
+        // Topics and the palette use the same matcher.
+        app.topics = vec![TopicRow {
+            name: "straße-événements".into(),
+            partitions: 1,
+            replicas: 1,
+            records: None,
+            rate: None,
+            spark: [0; 12],
+        }];
+        app.topic_filter.update(cx, |t, cx| t.set_text("événe", cx));
+        app.refilter_topics(cx);
+        assert_eq!(app.topic_view.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn failed_describe_keeps_last_values_and_says_so(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    rig.view.update_in(cx, |app, w, cx| {
+        let c = app.cluster;
+        app.show_groups(w, cx);
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(group_rows(10)),
+            },
+            cx,
+        );
+        // At 2 s latency describe/lag time out for some groups: the refresh says so per group.
+        let mut snap = group_rows(10);
+        for r in snap.rows.iter_mut().take(4) {
+            r.partitions = 0;
+            r.lag = None;
+            r.members = 0;
+            r.unavailable = Some("timed out".into());
+        }
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(snap),
+            },
+            cx,
+        );
+        let rows = &app.groups.snapshot.as_ref().unwrap().rows;
+        let stale: Vec<_> = rows.iter().filter(|r| r.stale).collect();
+        assert_eq!(stale.len(), 4, "the 4 failed rows keep their old values");
+        assert!(
+            stale.iter().all(|r| r.partitions == 6 && r.lag.is_some()),
+            "last good values stay"
+        );
+        assert_eq!(
+            rows.iter().filter(|r| r.unavailable.is_some()).count(),
+            4,
+            "all four are reported"
+        );
+        // A group that never had good values stays unavailable (lag —), still reported.
+        let mut fresh = group_rows(10);
+        fresh.rows.push(GroupRow {
+            name: "new-group".into(),
+            unavailable: Some("timed out".into()),
+            lag: None,
+            partitions: 0,
+            ..fresh.rows[0].clone()
+        });
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(fresh),
+            },
+            cx,
+        );
+        let new = app
+            .groups
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.name == "new-group")
+            .unwrap()
+            .clone();
+        assert!(new.lag.is_none() && new.unavailable.is_some() && !new.stale);
+    });
+    cx.run_until_parked();
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+}
+
+#[test]
+fn retry_backoff_is_short_after_a_failure() {
+    use std::time::Duration;
+    assert_eq!(KafApp::backoff(1), Duration::from_secs(2));
+    assert_eq!(KafApp::backoff(2), Duration::from_secs(4));
+    assert_eq!(KafApp::backoff(3), Duration::from_secs(8));
+    assert_eq!(KafApp::backoff(4), Duration::from_secs(15));
+    assert_eq!(KafApp::backoff(30), Duration::from_secs(15));
+}
+
+#[gpui::test]
+fn a_failed_refresh_is_retried_in_seconds_not_a_full_poll(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    rig.view.update_in(cx, |app, w, cx| {
+        let c = app.cluster;
+        app.show_groups(w, cx);
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(group_rows(600)),
+            },
+            cx,
+        );
+        // 600 groups poll every 30 s; nothing is due right after a good refresh.
+        app.groups.requested = Some(Instant::now());
+        assert!(!app.tick_groups(), "idle: no request, no repaint");
+        // The refresh fails: retry after 2 s, not 30 s.
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Err("connection refused".into()),
+            },
+            cx,
+        );
+        assert_eq!(app.groups.fails, 1);
+        app.groups.requested = Some(Instant::now() - Duration::from_millis(2500));
+        assert!(app.tick_groups(), "retry started");
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(group_rows(600)),
+            },
+            cx,
+        );
+        assert_eq!(app.groups.fails, 0);
+        assert!(
+            app.offline[c].is_none(),
+            "the offline marker clears on the first success"
+        );
+    });
+}
+
+#[gpui::test]
+fn esc_leaves_the_filter_box_then_clears_then_goes_back(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    rig.view.update_in(cx, |app, w, cx| {
+        let c = app.cluster;
+        app.show_groups(w, cx);
+        app.handle(
+            Msg::Groups {
+                cluster: c,
+                result: Ok(group_rows(20)),
+            },
+            cx,
+        );
+        app.on_focus_filter(&FocusFilter, w, cx);
+        app.groups.filter.update(cx, |t, cx| t.set_text("g-00", cx));
+        let focused = |app: &KafApp, w: &Window, cx: &App| {
+            app.groups.filter.read(cx).focus_handle(cx).is_focused(w)
+        };
+        assert!(focused(app, w, cx));
+        // Esc 1: back to the list, filter text stays applied.
+        app.on_back(&Back, w, cx);
+        assert!(!focused(app, w, cx), "list shortcuts work again");
+        assert_eq!(app.groups.filter.read(cx).text(), "g-00");
+        // Esc 2: clears the filter.
+        app.on_back(&Back, w, cx);
+        assert_eq!(app.groups.filter.read(cx).text(), "");
+    });
+}
+
+fn long_schema(change_at: usize) -> SchemaVersion {
+    let lines: Vec<String> = (0..60)
+        .map(|i| {
+            format!(
+                "    \"field{i}\": \"{}\"",
+                if i == change_at { "CHANGED" } else { "same" }
+            )
+        })
+        .collect();
+    SchemaVersion {
+        version: 2,
+        id: 2,
+        format: "json".into(),
+        schema: format!("{{\n{}\n}}", lines.join(",\n")),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn diff_shows_hunks_with_context_and_jumps_between_changes() {
+    let mut a = long_schema(99);
+    a.version = 1;
+    // Two changes far apart: lines 5 and 50.
+    let mut b = long_schema(5);
+    b.schema = b
+        .schema
+        .replace("\"field50\": \"same\"", "\"field50\": \"ALSO\"");
+    let mut st = schemas::SubjectState::new("s".into(), None);
+    st.mode = schemas::SchemaMode::Unified;
+    st.apply(SubjectDetail {
+        versions: vec![a, b],
+        ..Default::default()
+    });
+    // Hunks: far fewer rows than the 60+ line schema, with "unchanged lines" separators.
+    assert!(st.unified.len() < 40, "{} rows", st.unified.len());
+    assert!(
+        st.unified
+            .iter()
+            .any(|c| c.fold && c.text.contains("unchanged")),
+        "gaps are folded"
+    );
+    assert_eq!(st.change_starts.len(), 2, "two change blocks");
+    // Context lines surround each change.
+    let first = st.change_starts[0];
+    assert!(st.unified[first.saturating_sub(1)].tag == similar::ChangeTag::Equal);
+    // n / p wrap around.
+    st.goto_change(1);
+    assert_eq!(st.cur_change, 1);
+    st.goto_change(1);
+    assert_eq!(st.cur_change, 0);
+    st.goto_change(-1);
+    assert_eq!(st.cur_change, 1);
+    // Everything on request.
+    st.diff_full = true;
+    st.apply_diff_view();
+    assert!(st.unified.len() > 60 && st.unified.iter().all(|c| !c.fold));
+    assert_eq!(st.change_starts.len(), 2);
+}
+
+#[gpui::test]
+fn enter_arms_a_reset_and_the_button_applies(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 3, false));
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
+        app.open_reset_dialog(w, cx);
+        let c = app.cluster;
+        let plan = PlanView {
+            id: 5,
+            group: "g-0001".into(),
+            to: "earliest".into(),
+            state: Some("Empty".into()),
+            rows: vec![PlanRow {
+                topic: "orders".into(),
+                partition: 0,
+                current: Some(100),
+                new: 0,
+                delta: Some(-100),
+                log_start: 0,
+                end: 200,
+                clamped: false,
+            }],
+        };
+        app.handle(
+            Msg::Plan {
+                cluster: c,
+                group: "g-0001".into(),
+                result: Ok(plan),
+            },
+            cx,
+        );
+        // First Enter only arms it: nothing is sent.
+        app.dialog_confirm(w, cx, false);
+    });
+    assert!(
+        rig.drain().iter().all(|c| !c.contains("ApplyReset")),
+        "Enter alone does not rewrite offsets"
+    );
+    rig.view.update_in(cx, |app, w, cx| {
+        // Second Enter confirms.
+        app.dialog_confirm(w, cx, false);
+    });
+    assert!(
+        rig.drain().iter().any(|c| c.contains("ApplyReset")),
+        "second Enter applies"
+    );
+    // An explicit click on Apply applies at once.
+    let (mut rig2, cx2) = (rig, cx);
+    rig2.view.update_in(cx2, |app, w, cx| {
+        let c = app.cluster;
+        app.group_detail.as_mut().unwrap().dialog = None;
+        app.open_reset_dialog(w, cx);
+        let plan = PlanView {
+            id: 6,
+            group: "g-0001".into(),
+            to: "earliest".into(),
+            state: None,
+            rows: vec![PlanRow {
+                topic: "orders".into(),
+                partition: 0,
+                current: None,
+                new: 0,
+                delta: None,
+                log_start: 0,
+                end: 5,
+                clamped: false,
+            }],
+        };
+        app.handle(
+            Msg::Plan {
+                cluster: c,
+                group: "g-0001".into(),
+                result: Ok(plan),
+            },
+            cx,
+        );
+        app.dialog_confirm(w, cx, true);
+    });
+    assert!(
+        rig2.drain()
+            .iter()
+            .any(|c| c.contains("ApplyReset(") && c.contains('6'))
+    );
 }

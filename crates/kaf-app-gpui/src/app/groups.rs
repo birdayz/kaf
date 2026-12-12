@@ -46,6 +46,8 @@ pub struct GroupsState {
     pub error: Option<String>,
     pub requested: Option<Instant>,
     pub received: Option<Instant>,
+    /// Consecutive failed refreshes (drives the retry backoff).
+    pub fails: u32,
     pub filter: Entity<TextInput>,
     pub sort: GroupSort,
     pub desc: bool,
@@ -69,6 +71,7 @@ impl GroupsState {
             error: None,
             requested: None,
             received: None,
+            fails: 0,
             filter,
             sort: GroupSort::Name,
             desc: false,
@@ -104,6 +107,25 @@ impl GroupsState {
                 }
             }
             snap.rows.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        // Groups whose describe or lag failed this time keep their previous values (stale).
+        if let Some(old) = &self.snapshot
+            && snap.rows.iter().any(|r| r.unavailable.is_some())
+        {
+            let by_name: HashMap<&str, &GroupRow> =
+                old.rows.iter().map(|r| (r.name.as_str(), r)).collect();
+            for r in snap.rows.iter_mut().filter(|r| r.unavailable.is_some()) {
+                if let Some(prev) = by_name.get(r.name.as_str())
+                    && prev.unavailable.is_none()
+                {
+                    let why = r.unavailable.take();
+                    *r = GroupRow {
+                        stale: true,
+                        unavailable: why,
+                        ..(*prev).clone()
+                    };
+                }
+            }
         }
         for r in &snap.rows {
             let h = self.hist.entry(r.name.clone()).or_default();
@@ -207,6 +229,10 @@ pub struct GroupDetailState {
     pub gone: Option<String>,
     pub requested: Option<Instant>,
     pub received: Option<Instant>,
+    /// Wall-clock time of the last successful refresh (static text: no ticking repaint).
+    pub updated: String,
+    /// Consecutive failed refreshes (drives the retry backoff).
+    pub fails: u32,
     pub hist: Vec<f32>,
     pub tab: DetailTab,
     pub sel: usize,
@@ -230,6 +256,8 @@ impl GroupDetailState {
             gone: None,
             requested: None,
             received: None,
+            updated: "—".into(),
+            fails: 0,
             hist: Vec::new(),
             tab: DetailTab::Partitions,
             sel: 0,
@@ -272,7 +300,7 @@ impl GroupDetailState {
             self.view.clear();
             return;
         };
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         let mut v: Vec<u32> = d
             .offsets
             .iter()
@@ -280,12 +308,12 @@ impl GroupDetailState {
             .filter(|(_, o)| !self.only_lagging || o.lag.unwrap_or(0) > 0)
             .filter(|(_, o)| {
                 q.is_empty() || {
-                    let key = format!("{}-{}", o.topic, o.partition).to_ascii_lowercase();
+                    let key = format!("{}-{}", o.topic, o.partition).to_lowercase();
                     q.split_whitespace().all(|w| {
                         key.contains(w)
                             || o.member
                                 .as_deref()
-                                .is_some_and(|m| m.to_ascii_lowercase().contains(w))
+                                .is_some_and(|m| m.to_lowercase().contains(w))
                     })
                 }
             })
@@ -364,12 +392,15 @@ pub enum Dialog {
         scope: Scope,
         plan: PlanState,
         applying: bool,
+        /// Enter was pressed once on this plan id: the next Enter applies it.
+        armed: Option<u64>,
         error: Option<String>,
         _sub: Subscription,
     },
     DeleteOffsets {
         scope: Scope,
         busy: bool,
+        armed: bool,
         error: Option<String>,
     },
     DeleteGroup {
@@ -443,6 +474,7 @@ impl KafApp {
         match result {
             Ok(snap) => {
                 self.groups.received = Some(Instant::now());
+                self.groups.fails = 0;
                 self.groups.error = None;
                 // Brokers that didn't answer: their groups stay (stale) instead of vanishing.
                 self.set_offline(cluster, None);
@@ -452,6 +484,7 @@ impl KafApp {
             Err(e) => {
                 // Keep the last good rows; show the error and mark the cluster offline.
                 self.set_offline(cluster, Some(e.clone()));
+                self.groups.fails += 1;
                 self.groups.error = Some(e);
             }
         }
@@ -483,12 +516,18 @@ impl KafApp {
             Ok(d) => {
                 st.error = None;
                 st.gone = None;
+                st.fails = 0;
+                st.updated = jiff::Timestamp::now()
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%H:%M:%S")
+                    .to_string();
                 st.apply(d, &q);
                 self.set_offline(cluster, None);
             }
             Err(e) if e.contains("no longer exists") => st.gone = Some(e),
             Err(e) => {
                 st.error = Some(e.clone());
+                st.fails += 1;
                 self.set_offline(cluster, Some(e));
             }
         }
@@ -569,7 +608,14 @@ impl KafApp {
     }
 
     /// Periodic refresh of the visible group views (called from the 1 s ticker).
-    pub(super) fn tick_groups(&mut self) {
+    /// Retry delay after `fails` consecutive failures: 2 s, 4 s, 8 s, then 15 s.
+    pub(super) fn backoff(fails: u32) -> Duration {
+        Duration::from_secs((1u64 << fails.min(4)).min(15))
+    }
+
+    /// Periodic refresh of the visible group views (called from the 1 s ticker).
+    /// Returns true when a request was started (the only reason to repaint).
+    pub(super) fn tick_groups(&mut self) -> bool {
         match self.view {
             View::Groups => {
                 let big = self
@@ -577,7 +623,9 @@ impl KafApp {
                     .snapshot
                     .as_ref()
                     .is_some_and(|s| s.rows.len() > 500);
-                let every = if big {
+                let every = if self.groups.fails > 0 {
+                    Self::backoff(self.groups.fails)
+                } else if big {
                     Duration::from_secs(30)
                 } else {
                     Duration::from_secs(5)
@@ -586,6 +634,7 @@ impl KafApp {
                     && self.groups.requested.is_none_or(|t| t.elapsed() >= every)
                 {
                     self.request_groups();
+                    return true;
                 }
             }
             View::GroupDetail => {
@@ -600,20 +649,24 @@ impl KafApp {
                     })
                 });
                 let Some(d) = self.group_detail.as_ref() else {
-                    return;
+                    return false;
                 };
                 let big = d.detail.as_ref().is_some_and(|x| x.offsets.len() > 1000);
-                let every = if big {
+                let every = if d.fails > 0 {
+                    Self::backoff(d.fails)
+                } else if big {
                     Duration::from_secs(10)
                 } else {
                     Duration::from_secs(3)
                 };
                 if !busy && d.gone.is_none() && d.requested.is_none_or(|t| t.elapsed() >= every) {
                     self.request_group_detail();
+                    return false;
                 }
             }
             _ => {}
         }
+        false
     }
 
     // ---- keyboard and navigation inside the group views ----
@@ -770,6 +823,7 @@ impl KafApp {
                 scope,
                 plan: PlanState::Idle,
                 applying: false,
+                armed: None,
                 error: None,
                 _sub: sub,
             });
@@ -801,6 +855,7 @@ impl KafApp {
             d.dialog = Some(Dialog::DeleteOffsets {
                 scope,
                 busy: false,
+                armed: false,
                 error: None,
             });
         }
@@ -930,7 +985,16 @@ impl KafApp {
         self.dialog_preview(window, cx);
     }
 
-    pub(super) fn dialog_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Enter or a click on the dialog's primary button. Enter on a reset plan or a
+    /// delete-offsets scope only *arms* it (the button then says what the next Enter
+    /// does); a click on the button is the explicit "Apply". Deleting a group needs
+    /// its typed name either way.
+    pub(super) fn dialog_confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        explicit: bool,
+    ) {
         let cluster = self.cluster;
         let Some(st) = self.group_detail.as_mut() else {
             return;
@@ -942,23 +1006,37 @@ impl KafApp {
             Some(Dialog::Reset {
                 plan,
                 applying,
+                armed,
                 error,
                 ..
             }) => match plan {
                 PlanState::Ready(p) if !p.rows.is_empty() && !*applying => {
-                    *applying = true;
-                    *error = None;
-                    cmd = Some(Cmd::ApplyReset(cluster, p.id, group));
+                    if explicit || *armed == Some(p.id) {
+                        *applying = true;
+                        *error = None;
+                        cmd = Some(Cmd::ApplyReset(cluster, p.id, group));
+                    } else {
+                        *armed = Some(p.id);
+                    }
                 }
                 PlanState::Idle | PlanState::Failed(_) => preview = true,
                 _ => {}
             },
-            Some(Dialog::DeleteOffsets { scope, busy, error }) if !*busy => {
-                *busy = true;
-                *error = None;
-                let scope = scope.clone();
-                let parts = self.scope_partitions(&scope);
-                cmd = Some(Cmd::DeleteOffsets(cluster, group, parts));
+            Some(Dialog::DeleteOffsets {
+                scope,
+                busy,
+                armed,
+                error,
+            }) if !*busy => {
+                if explicit || *armed {
+                    *busy = true;
+                    *error = None;
+                    let scope = scope.clone();
+                    let parts = self.scope_partitions(&scope);
+                    cmd = Some(Cmd::DeleteOffsets(cluster, group, parts));
+                } else {
+                    *armed = true;
+                }
             }
             Some(Dialog::DeleteGroup {
                 confirm,
@@ -1065,14 +1143,9 @@ impl KafApp {
             div()
                 .text_size(px(size::XS))
                 .text_color(t.text_muted)
+                // Static on purpose: a looping animation would repaint every frame for as
+                // long as a slow refresh runs (idle CPU, RFC 0003).
                 .child("Refreshing…")
-                .with_animation(
-                    "grp-refresh",
-                    Animation::new(Duration::from_millis(900))
-                        .repeat()
-                        .with_easing(pulsating_between(0.4, 1.0)),
-                    |el, d| el.opacity(d),
-                )
                 .into_any_element()
         });
         let toolbar = self.render_toolbar(
@@ -1272,6 +1345,39 @@ impl KafApp {
                 .into_any_element(),
             );
         }
+        if let Some(snap) = &g.snapshot {
+            let bad: Vec<&GroupRow> = snap
+                .rows
+                .iter()
+                .filter(|r| r.unavailable.is_some())
+                .collect();
+            if let Some(first) = bad.first() {
+                let kept = bad.iter().filter(|r| r.stale).count();
+                banners.push(
+                    banner(
+                        t,
+                        t.warning,
+                        Icon::Activity,
+                        &format!(
+                            "Lag unavailable for {} group{}",
+                            format_thousands(bad.len() as u64),
+                            if bad.len() == 1 { "" } else { "s" }
+                        ),
+                        Some(&format!(
+                            "{}: {}{}",
+                            first.name,
+                            first.unavailable.as_deref().unwrap_or(""),
+                            if kept > 0 {
+                                format!(" · showing last known values for {kept}")
+                            } else {
+                                String::new()
+                            }
+                        )),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
         if let Some(e) = &g.error
             && g.snapshot.is_some()
         {
@@ -1355,13 +1461,18 @@ impl KafApp {
                     None,
                     kind_label(&r.kind),
                 )))
-                .child(
-                    div()
-                        .w(px(128.))
-                        .flex_none()
-                        .flex()
-                        .child(pill(sc, state_label(&r.state))),
-                )
+                .child(div().w(px(128.)).flex_none().flex().child(if r.stale {
+                    pill(
+                        t.text_faint,
+                        if r.unavailable.is_some() {
+                            "stale · lag unavailable"
+                        } else {
+                            "stale · broker down"
+                        },
+                    )
+                } else {
+                    pill(sc, state_label(&r.state))
+                }))
                 .child(
                     div()
                         .w(px(64.))
@@ -1510,7 +1621,7 @@ impl KafApp {
         let n_members = d.members.len();
         let n_parts = d.offsets.len();
         let streams = d.streams.is_some();
-        let updated = st.received.map(|r| r.elapsed().as_secs()).unwrap_or(0);
+        let updated = st.updated.clone();
 
         let action =
             |id: &'static str, label: &'static str, ic: Icon, kind: BtnKind, key: &'static str| {
@@ -1716,13 +1827,7 @@ impl KafApp {
                         )),
                         t.text,
                     ))
-                    .child(stat_tile(
-                        t,
-                        "Updated",
-                        format!("{updated}s"),
-                        Some("ago".into()),
-                        t.text_muted,
-                    )),
+                    .child(stat_tile(t, "Updated", updated, None, t.text_muted)),
             );
 
         // Tabs + filter
@@ -2460,9 +2565,12 @@ impl KafApp {
                 scope,
                 plan,
                 applying,
+                armed,
                 error,
                 ..
             } => {
+                let armed_now =
+                    matches!((plan, armed), (PlanState::Ready(p), Some(id)) if p.id == *id);
                 let preset = *preset;
                 let presets = [
                     (ResetPreset::Earliest, "Earliest"),
@@ -2632,6 +2740,13 @@ impl KafApp {
                         "dlg-apply",
                         &if *applying {
                             "Applying…".to_string()
+                        } else if armed_now {
+                            format!(
+                                "Press Enter to reset {} partition{} of {}",
+                                format_thousands(n as u64),
+                                if n == 1 { "" } else { "s" },
+                                group
+                            )
                         } else if n > 0 {
                             format!(
                                 "Apply to {} partition{}",
@@ -2646,9 +2761,9 @@ impl KafApp {
                         can_apply,
                     )
                     .when(can_apply, |b| {
-                        b.on_click(
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.dialog_confirm(w, cx)),
-                        )
+                        b.on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                            this.dialog_confirm(w, cx, true)
+                        }))
                     })
                     .into_any_element(),
                 ]);
@@ -2660,7 +2775,12 @@ impl KafApp {
                     .child(foot)
                     .into_any_element()
             }
-            Dialog::DeleteOffsets { scope, busy, error } => {
+            Dialog::DeleteOffsets {
+                scope,
+                busy,
+                armed,
+                error,
+            } => {
                 let n = self.scope_partitions(scope).len();
                 let subscribed = !d.members.is_empty();
                 let body = div()
@@ -2680,6 +2800,12 @@ impl KafApp {
                         "dlg-delete",
                         &if *busy {
                             "Deleting…".to_string()
+                        } else if *armed {
+                            format!(
+                                "Press Enter to delete offsets of {} partition{}",
+                                format_thousands(n as u64),
+                                if n == 1 { "" } else { "s" }
+                            )
                         } else {
                             format!(
                                 "Delete offsets of {} partition{}",
@@ -2692,9 +2818,9 @@ impl KafApp {
                         !*busy && n > 0,
                     )
                     .when(!*busy && n > 0, |b| {
-                        b.on_click(
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.dialog_confirm(w, cx)),
-                        )
+                        b.on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                            this.dialog_confirm(w, cx, true)
+                        }))
                     })
                     .into_any_element(),
                 ]);
@@ -2748,9 +2874,9 @@ impl KafApp {
                         typed && !*busy,
                     )
                     .when(typed && !*busy, |b| {
-                        b.on_click(
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.dialog_confirm(w, cx)),
-                        )
+                        b.on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                            this.dialog_confirm(w, cx, true)
+                        }))
                     })
                     .into_any_element(),
                 ]);

@@ -54,7 +54,9 @@ actions!(
         DeleteCommittedOffsets,
         DeleteGroupAction,
         Refresh,
-        OpenSchema
+        OpenSchema,
+        NextChange,
+        PrevChange
     ]
 );
 
@@ -84,6 +86,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("d", DeleteGroupAction, browse),
         KeyBinding::new("r", Refresh, browse),
         KeyBinding::new("s", OpenSchema, browse),
+        KeyBinding::new("n", NextChange, browse),
+        KeyBinding::new("p", PrevChange, browse),
         KeyBinding::new("k", Up, browse),
         KeyBinding::new("j", Down, browse),
         KeyBinding::new("home", First, browse),
@@ -132,6 +136,9 @@ pub struct Perf {
     pub recording: bool,
     /// Frames painted so far (tests assert that views render).
     pub frames: u64,
+    /// Time spent building the element tree in render() (before layout and paint), ms.
+    pub build: Vec<f32>,
+    build_pending: f32,
 }
 
 impl Perf {
@@ -152,6 +159,7 @@ impl Perf {
                 self.recent_cpu.remove(0);
             }
             if self.recording {
+                self.build.push(self.build_pending);
                 self.cpu.push(cpu);
                 if let Some(l) = self.last_frame {
                     self.intervals.push((now - l).as_secs_f32() * 1000.0);
@@ -559,8 +567,9 @@ impl KafApp {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if this
                     .update(cx, |this, cx| {
-                        this.tick_groups();
-                        if matches!(this.view, View::GroupDetail | View::Groups) {
+                        // Repaint only when a request started (the "Refreshing…" label):
+                        // an idle app must not redraw on a timer.
+                        if this.tick_groups() {
                             cx.notify();
                         }
                     })
@@ -603,10 +612,10 @@ impl KafApp {
             process_start,
             bench,
             bench_started: None,
-            auto_open: initial
-                .topic
-                .clone()
-                .or_else(|| (bench != Bench::None).then(|| "orders".to_string())),
+            auto_open: initial.topic.clone().or_else(|| {
+                (bench != Bench::None && initial.view.is_none() && initial.group.is_none())
+                    .then(|| "orders".to_string())
+            }),
             config_label,
             offline: vec![None; n],
             pending_mutation: None,
@@ -775,6 +784,26 @@ impl KafApp {
 
     /// Applies queued navigation and mutation results that need a window.
     fn drain_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Scroll benchmark in the group and schema views: start once their data is in.
+        if self.bench == Bench::Scroll && self.bench_started.is_none() {
+            let ready = match self.view {
+                View::Groups => self.groups.snapshot.is_some(),
+                View::GroupDetail => self
+                    .group_detail
+                    .as_ref()
+                    .is_some_and(|d| d.detail.is_some()),
+                View::Schemas => self
+                    .schemas
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| self.schemas.infos.len() >= s.subjects.len()),
+                _ => false,
+            };
+            if ready {
+                self.bench_started = Some(Instant::now());
+                self.perf.borrow_mut().recording = true;
+            }
+        }
         if let Some((cluster, kind, group, result)) = self.pending_mutation.take() {
             self.on_mutation(cluster, kind, group, result, window, cx);
         }
@@ -850,14 +879,16 @@ impl KafApp {
         };
         if started.elapsed().as_secs_f32() > secs {
             let p = self.perf.borrow();
-            let m = self.msgs.as_ref().expect("open");
-            let name = if self.bench == Bench::Scroll {
-                "scroll"
-            } else {
-                "tail"
+            let records = self.msgs.as_ref().map_or(0, |m| m.store.len());
+            let name = match (self.bench, self.view) {
+                (Bench::Scroll, View::Groups) => "scroll-groups",
+                (Bench::Scroll, View::GroupDetail) => "scroll-group-partitions",
+                (Bench::Scroll, View::Schemas) => "scroll-subjects",
+                (Bench::Scroll, _) => "scroll",
+                _ => "tail",
             };
             eprintln!(
-                "bench {name}: frames={} interval_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} | cpu_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} | records={} rss_mib={:.0}",
+                "bench {name}: frames={} interval_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} | cpu_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} | build_ms(view fn) p50={:.2} p99={:.2} | records={} rss_mib={:.0}",
                 p.intervals.len(),
                 percentile(&p.intervals, 0.5),
                 percentile(&p.intervals, 0.95),
@@ -867,7 +898,9 @@ impl KafApp {
                 percentile(&p.cpu, 0.95),
                 percentile(&p.cpu, 0.99),
                 percentile(&p.cpu, 1.0),
-                m.store.len(),
+                percentile(&p.build, 0.5),
+                percentile(&p.build, 0.99),
+                records,
                 rss_bytes() as f64 / 1048576.0,
             );
             if let Ok(path) = std::env::var("KAF_FRAME_LOG") {
@@ -882,12 +915,19 @@ impl KafApp {
             cx.quit();
             return;
         }
+        let handle = match self.view {
+            View::Messages => self.msgs.as_ref().map(|m| m.scroll.clone()),
+            View::Groups => Some(self.groups.scroll.clone()),
+            View::GroupDetail => self.group_detail.as_ref().map(|d| d.scroll.clone()),
+            View::Schemas => Some(self.schemas.scroll.clone()),
+            _ => None,
+        };
         if self.bench == Bench::Scroll
-            && let Some(m) = self.msgs.as_ref()
+            && let Some(h) = handle
         {
-            // Constant-speed scroll through 1M rows: 2400 px/s, bouncing at the ends.
+            // Constant-speed scroll through the list: 2400 px/s, bouncing at the ends.
             let t = started.elapsed().as_secs_f32();
-            let base = m.scroll.0.borrow().base_handle.clone();
+            let base = h.0.borrow().base_handle.clone();
             let max = base.max_offset().y.as_f32().max(1.0);
             let pos = (t * 2400.0) % (2.0 * max);
             let y = if pos > max { 2.0 * max - pos } else { pos };
@@ -1133,7 +1173,7 @@ impl KafApp {
             }
             View::Groups | View::GroupDetail => {
                 if self.group_dialog_open() {
-                    self.dialog_confirm(window, cx);
+                    self.dialog_confirm(window, cx, false);
                 } else {
                     self.groups_confirm(window, cx);
                 }
@@ -1162,10 +1202,12 @@ impl KafApp {
         };
         let input = input.clone();
         let in_input = input.read(cx).focus_handle(cx).is_focused(window);
-        if in_input && !input.read(cx).text().is_empty() {
-            input.update(cx, |t, cx| t.set_text("", cx));
-        } else if in_input {
+        if in_input {
+            // Esc leaves the box (the filter text stays applied); list keys work again.
             window.focus(&self.browse_focus, cx);
+        } else if !input.read(cx).text().is_empty() {
+            // Esc on the list clears an active filter before navigating back.
+            input.update(cx, |t, cx| t.set_text("", cx));
         } else if self.view == View::Messages {
             self.close_topic();
         } else if self.view == View::GroupDetail {
@@ -1238,6 +1280,14 @@ impl KafApp {
         cx: &mut Context<Self>,
     ) {
         self.open_delete_group_dialog(window, cx);
+    }
+
+    fn on_next_change(&mut self, _: &NextChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(1, cx);
+    }
+
+    fn on_prev_change(&mut self, _: &PrevChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(-1, cx);
     }
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -1499,10 +1549,14 @@ fn status_dot(color: Hsla) -> Div {
 fn highlighted(text: &str, positions: &[usize], color: Hsla) -> StyledText {
     let hl: Vec<(Range<usize>, HighlightStyle)> = positions
         .iter()
-        .filter(|&&p| text.is_char_boundary(p) && text.is_char_boundary(p + 1))
-        .map(|&p| {
+        .filter_map(|&p| {
+            text.get(p..)
+                .and_then(|rest| rest.chars().next())
+                .map(|c| p..p + c.len_utf8())
+        })
+        .map(|range| {
             (
-                p..p + 1,
+                range,
                 HighlightStyle {
                     color: Some(color),
                     font_weight: Some(FontWeight::SEMIBOLD),
@@ -1618,6 +1672,7 @@ impl Render for KafApp {
         }
         let perf = self.perf.clone();
         let start = self.process_start;
+        let build_started = Instant::now();
         let main = match self.view {
             View::Topics => self.render_topics(&t, window, cx).into_any_element(),
             View::Messages => self.render_messages(&t, window, cx).into_any_element(),
@@ -1626,6 +1681,7 @@ impl Render for KafApp {
             View::Schemas => self.render_schemas(&t, window, cx),
             View::Subject => self.render_subject(&t, window, cx),
         };
+        self.perf.borrow_mut().build_pending = build_started.elapsed().as_secs_f32() * 1000.0;
         let dialog = if self.view == View::GroupDetail {
             self.render_dialog(&t, cx)
         } else {
@@ -1656,6 +1712,8 @@ impl Render for KafApp {
             .on_action(cx.listener(Self::on_delete_offsets))
             .on_action(cx.listener(Self::on_delete_group))
             .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_next_change))
+            .on_action(cx.listener(Self::on_prev_change))
             .on_action(cx.listener(Self::on_open_schema))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .when(

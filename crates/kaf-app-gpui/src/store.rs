@@ -226,41 +226,42 @@ impl Filter {
     }
 }
 
-/// Fuzzy match (subsequence, bonuses for word starts and runs). Returns a
-/// score and the matched byte positions. Case-insensitive, ASCII-fast.
+/// Fuzzy match (subsequence, bonuses for word starts and runs). Returns a score
+/// and the matched characters' byte offsets (char boundaries). Matching is per
+/// Unicode character with simple case folding, so `ünï`, `ÜNÏ` and `主题` work.
 pub fn fuzzy(needle: &str, hay: &str) -> Option<(i32, Vec<usize>)> {
     if needle.is_empty() {
         return Some((0, Vec::new()));
     }
-    let hb = hay.as_bytes();
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
     let mut positions = Vec::with_capacity(needle.len());
     let mut score = 0i32;
-    let mut hi = 0;
+    let mut chars = hay.char_indices().enumerate();
+    let mut before: Option<char> = None;
     let mut prev: Option<usize> = None;
     for nc in needle.chars() {
-        let nc = nc.to_ascii_lowercase();
+        let nc = fold(nc);
         let mut found = None;
-        while hi < hb.len() {
-            if (hb[hi] as char).to_ascii_lowercase() == nc {
-                found = Some(hi);
-                hi += 1;
+        for (ci, (bi, hc)) in chars.by_ref() {
+            let prior = before.replace(hc);
+            if fold(hc) == nc {
+                found = Some((ci, bi, prior));
                 break;
             }
-            hi += 1;
         }
-        let p = found?;
-        let word_start = p == 0 || matches!(hb[p - 1], b'.' | b'-' | b'_' | b'/' | b' ');
+        let (ci, bi, prior) = found?;
+        let word_start = prior.is_none_or(|c| matches!(c, '.' | '-' | '_' | '/' | ' '));
         score += 1;
         if word_start {
             score += 8;
         }
-        if prev == Some(p.wrapping_sub(1)) {
-            score += 5;
-        } else if let Some(pp) = prev {
-            score -= ((p - pp) as i32).min(6);
+        match prev {
+            Some(p) if p + 1 == ci => score += 5,
+            Some(p) => score -= ((ci - p) as i32).min(6),
+            None => {}
         }
-        prev = Some(p);
-        positions.push(p);
+        prev = Some(ci);
+        positions.push(bi);
     }
     if positions.first() == Some(&0) {
         score += 6;
@@ -328,6 +329,26 @@ mod tests {
         let (b, _) = fuzzy("oc", "toccata").unwrap();
         assert!(a > b);
         assert!(fuzzy("xyz", "orders").is_none());
+    }
+
+    #[test]
+    fn fuzzy_matches_non_ascii_text() {
+        let hay = "qa-g-ünï-主题";
+        for needle in ["ünï", "ÜNÏ", "qa-g-ün", "主题", "题", "g-ü主"] {
+            assert!(fuzzy(needle, hay).is_some(), "{needle} should match {hay}");
+        }
+        assert!(fuzzy("ünx", hay).is_none());
+        // Positions are char boundaries of the matched characters.
+        let (_, pos) = fuzzy("ï主", hay).unwrap();
+        assert_eq!(pos.len(), 2);
+        for p in pos {
+            assert!(hay.is_char_boundary(p));
+        }
+        assert_eq!(&hay[fuzzy("题", hay).unwrap().1[0]..][..3], "题");
+        // ASCII behaviour is unchanged: word-start and run bonuses.
+        assert!(fuzzy("oc", "orders.created").unwrap().0 > fuzzy("oc", "toccata").unwrap().0);
+        // Case folding of non-ASCII capitals.
+        assert!(fuzzy("äö", "ÄÖ").is_some());
     }
 
     #[test]

@@ -173,7 +173,12 @@ pub struct Cell {
     pub tag: ChangeTag,
     /// Changed character ranges inside a replaced line (intra-line highlight).
     pub emph: Vec<Range<usize>>,
+    /// A separator row standing for `text` hidden unchanged lines.
+    pub fold: bool,
 }
+
+/// Unchanged lines shown around each change in the hunk view.
+const CONTEXT: usize = 3;
 
 /// Soft-wrap width (characters) of the full-width code view and of one diff column.
 const WRAP_FULL: usize = 170;
@@ -220,6 +225,7 @@ fn wrap(c: &Cell, max: usize) -> Vec<Cell> {
                 .collect(),
             tag: c.tag,
             emph: c.emph.iter().filter_map(clip).collect(),
+            fold: false,
         });
         k += max;
     }
@@ -268,8 +274,15 @@ pub struct SubjectState {
     pub show_deleted: bool,
     pub scroll: UniformListScrollHandle,
     pub schema_lines: Vec<Cell>,
+    /// What the diff views show: hunks with context, or everything with `diff_full`.
     pub unified: Vec<Cell>,
     pub split: Vec<(Option<Cell>, Option<Cell>)>,
+    unified_full: Vec<Cell>,
+    split_full: Vec<(Option<Cell>, Option<Cell>)>,
+    pub diff_full: bool,
+    /// Rows (of the current diff mode) where a change block starts, and the one in view.
+    pub change_starts: Vec<usize>,
+    pub cur_change: usize,
     pub diff_note: Option<String>,
 }
 
@@ -284,6 +297,7 @@ fn line_cells(format: &str, text: &str, tag: ChangeTag) -> Vec<Cell> {
                     spans: schema_spans(format, l),
                     tag,
                     emph: Vec::new(),
+                    fold: false,
                 },
                 WRAP_FULL,
             )
@@ -307,6 +321,11 @@ impl SubjectState {
             schema_lines: Vec::new(),
             unified: Vec::new(),
             split: Vec::new(),
+            unified_full: Vec::new(),
+            split_full: Vec::new(),
+            diff_full: false,
+            change_starts: Vec::new(),
+            cur_change: 0,
             diff_note: None,
         }
     }
@@ -339,8 +358,11 @@ impl SubjectState {
         } else {
             None
         };
+        self.unified_full.clear();
+        self.split_full.clear();
         self.unified.clear();
         self.split.clear();
+        self.change_starts.clear();
         self.diff_note = None;
         let Some(cur) = cur else {
             self.schema_lines.clear();
@@ -376,6 +398,7 @@ impl SubjectState {
                 spans,
                 tag,
                 emph: Vec::new(),
+                fold: false,
             }
         };
         for op in diff.ops() {
@@ -388,7 +411,7 @@ impl SubjectState {
                         on += 1;
                         nn += 1;
                         let c = mk(nn, text, &new.format, ChangeTag::Equal);
-                        self.unified.extend(wrap(&c, WRAP_FULL));
+                        self.unified_full.extend(wrap(&c, WRAP_FULL));
                         let (l, r) = (
                             wrap(
                                 &Cell {
@@ -400,7 +423,7 @@ impl SubjectState {
                             wrap(&c, WRAP_HALF),
                         );
                         for i in 0..l.len().max(r.len()) {
-                            self.split.push((l.get(i).cloned(), r.get(i).cloned()));
+                            self.split_full.push((l.get(i).cloned(), r.get(i).cloned()));
                         }
                     }
                     ChangeTag::Delete => {
@@ -420,13 +443,13 @@ impl SubjectState {
                 i.emph = ir;
             }
             for c in dels.iter().chain(ins.iter()) {
-                self.unified.extend(wrap(c, WRAP_FULL));
+                self.unified_full.extend(wrap(c, WRAP_FULL));
             }
             for k in 0..dels.len().max(ins.len()) {
                 let l = dels.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
                 let r = ins.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
                 for i in 0..l.len().max(r.len()) {
-                    self.split.push((l.get(i).cloned(), r.get(i).cloned()));
+                    self.split_full.push((l.get(i).cloned(), r.get(i).cloned()));
                 }
             }
         }
@@ -436,6 +459,134 @@ impl SubjectState {
                 old.version, new.version
             ));
         }
+        self.apply_diff_view();
+    }
+
+    /// Builds what the diff views show (hunks with context unless `diff_full`), the
+    /// change positions, and puts the first change in view.
+    pub fn apply_diff_view(&mut self) {
+        let fold = |n: usize| Cell {
+            no: 0,
+            text: format!("⋯ {n} unchanged line{}", if n == 1 { "" } else { "s" }),
+            spans: Vec::new(),
+            tag: ChangeTag::Equal,
+            emph: Vec::new(),
+            fold: true,
+        };
+        let full = self.diff_full;
+        let keep_mask = |changed: &[bool]| -> Vec<bool> {
+            let mut keep = vec![full; changed.len()];
+            if !full {
+                for (i, c) in changed.iter().enumerate() {
+                    if *c {
+                        for k in keep
+                            .iter_mut()
+                            .take((i + CONTEXT + 1).min(changed.len()))
+                            .skip(i.saturating_sub(CONTEXT))
+                        {
+                            *k = true;
+                        }
+                    }
+                }
+            }
+            keep
+        };
+        let ch_u: Vec<bool> = self
+            .unified_full
+            .iter()
+            .map(|c| c.tag != ChangeTag::Equal)
+            .collect();
+        let ku = keep_mask(&ch_u);
+        let mut unified = Vec::new();
+        let mut hidden = 0;
+        for (c, k) in self.unified_full.iter().zip(&ku) {
+            if *k {
+                if hidden > 0 {
+                    unified.push(fold(hidden));
+                    hidden = 0;
+                }
+                unified.push(c.clone());
+            } else {
+                hidden += 1;
+            }
+        }
+        if hidden > 0 {
+            unified.push(fold(hidden));
+        }
+        let ch_s: Vec<bool> = self
+            .split_full
+            .iter()
+            .map(|(l, r)| {
+                l.as_ref().is_some_and(|c| c.tag != ChangeTag::Equal)
+                    || r.as_ref().is_some_and(|c| c.tag != ChangeTag::Equal)
+            })
+            .collect();
+        let ks = keep_mask(&ch_s);
+        let mut split = Vec::new();
+        hidden = 0;
+        for (p, k) in self.split_full.iter().zip(&ks) {
+            if *k {
+                if hidden > 0 {
+                    split.push((Some(fold(hidden)), Some(fold(hidden))));
+                    hidden = 0;
+                }
+                split.push(p.clone());
+            } else {
+                hidden += 1;
+            }
+        }
+        if hidden > 0 {
+            split.push((Some(fold(hidden)), Some(fold(hidden))));
+        }
+        self.unified = unified;
+        self.split = split;
+        self.cur_change = 0;
+        self.refresh_change_starts();
+        self.scroll_to_change();
+    }
+
+    /// Row indexes where a change block starts in the diff mode being shown.
+    pub fn refresh_change_starts(&mut self) {
+        let flags: Vec<bool> = if self.mode == SchemaMode::Split {
+            self.split
+                .iter()
+                .map(|(l, r)| {
+                    l.as_ref().is_some_and(|c| c.tag != ChangeTag::Equal)
+                        || r.as_ref().is_some_and(|c| c.tag != ChangeTag::Equal)
+                })
+                .collect()
+        } else {
+            self.unified
+                .iter()
+                .map(|c| c.tag != ChangeTag::Equal)
+                .collect()
+        };
+        self.change_starts = flags
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| **c && (*i == 0 || !flags[*i - 1]))
+            .map(|(i, _)| i)
+            .collect();
+        self.cur_change = self
+            .cur_change
+            .min(self.change_starts.len().saturating_sub(1));
+    }
+
+    pub fn scroll_to_change(&self) {
+        if let Some(i) = self.change_starts.get(self.cur_change) {
+            self.scroll
+                .scroll_to_item(i.saturating_sub(2), ScrollStrategy::Top);
+        }
+    }
+
+    /// Next (+1) or previous (-1) change block, wrapping around.
+    pub fn goto_change(&mut self, delta: isize) {
+        let n = self.change_starts.len() as isize;
+        if n == 0 {
+            return;
+        }
+        self.cur_change = (self.cur_change as isize + delta).rem_euclid(n) as usize;
+        self.scroll_to_change();
     }
 }
 
@@ -525,6 +676,17 @@ pub fn schema_spans(format: &str, line: &str) -> Vec<(Range<usize>, Tok)> {
 // ---- KafApp: data flow ------------------------------------------------------------
 
 impl KafApp {
+    /// Next (+1) / previous (-1) change in the diff views (`n` / `p`).
+    pub(super) fn step_change(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.view == View::Subject
+            && let Some(s) = self.subject.as_mut()
+            && s.mode != SchemaMode::Schema
+        {
+            s.goto_change(delta);
+            cx.notify();
+        }
+    }
+
     pub(super) fn request_subjects(&mut self) {
         self.schemas.loading = true;
         let _ = self.tx.send(Cmd::ListSubjects(
@@ -862,13 +1024,6 @@ impl KafApp {
                     format_thousands(enriched as u64),
                     format_thousands(total as u64)
                 ))
-                .with_animation(
-                    "sch-progress",
-                    Animation::new(Duration::from_millis(900))
-                        .repeat()
-                        .with_easing(pulsating_between(0.5, 1.0)),
-                    |el, d| el.opacity(d),
-                )
                 .into_any_element()
         });
         let toolbar = self.render_toolbar(
@@ -1499,7 +1654,13 @@ impl KafApp {
             Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(s) = this.subject.as_mut() {
                     s.mode = v;
-                    s.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    s.cur_change = 0;
+                    s.refresh_change_starts();
+                    if v == SchemaMode::Schema {
+                        s.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    } else {
+                        s.scroll_to_change();
+                    }
                 }
                 cx.notify();
             }))
@@ -1546,13 +1707,85 @@ impl KafApp {
                     )
                 },
             ))
-            .child(
+            .child(if mode == SchemaMode::Schema {
                 div()
                     .text_size(px(size::XS))
                     .text_color(t.text_faint)
                     .font_features(tnum())
-                    .child(format!("{} lines", st.schema_lines.len())),
-            );
+                    .child(format!("{} lines", st.schema_lines.len()))
+                    .into_any_element()
+            } else {
+                let n = st.change_starts.len();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(size::XS))
+                            .text_color(t.text_muted)
+                            .font_features(tnum())
+                            .child(if n == 0 {
+                                "No changes".to_string()
+                            } else {
+                                format!("Change {} of {n}", st.cur_change + 1)
+                            }),
+                    )
+                    .child(
+                        button(
+                            t,
+                            "chg-prev",
+                            "",
+                            Some(Icon::ArrowUp),
+                            BtnKind::Default,
+                            n > 0,
+                        )
+                        .when(n > 0, |b| {
+                            b.on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.step_change(-1, cx)),
+                            )
+                        }),
+                    )
+                    .child(
+                        button(
+                            t,
+                            "chg-next",
+                            "",
+                            Some(Icon::ArrowDown),
+                            BtnKind::Default,
+                            n > 0,
+                        )
+                        .when(n > 0, |b| {
+                            b.on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.step_change(1, cx)),
+                            )
+                        }),
+                    )
+                    .child(
+                        button(
+                            t,
+                            "diff-full",
+                            if st.diff_full {
+                                "Changes only"
+                            } else {
+                                "Show all lines"
+                            },
+                            None,
+                            BtnKind::Default,
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                if let Some(s) = this.subject.as_mut() {
+                                    s.diff_full = !s.diff_full;
+                                    s.apply_diff_view();
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .into_any_element()
+            });
 
         let lines_el: AnyElement = match mode {
             SchemaMode::Schema => {
@@ -1826,6 +2059,21 @@ fn render_code_line(
     numbers: bool,
     diff: Option<ChangeTag>,
 ) -> AnyElement {
+    if c.fold {
+        return div()
+            .id(id)
+            .w_full()
+            .h(px(CODE_LINE_H))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.surface)
+            .text_color(t.text_faint)
+            .text_size(px(size::XS))
+            .font_family(UI_FONT)
+            .child(c.text.clone())
+            .into_any_element();
+    }
     let emph_bg = match diff {
         Some(ChangeTag::Insert) => t.success.opacity(0.32),
         _ => t.danger.opacity(0.32),

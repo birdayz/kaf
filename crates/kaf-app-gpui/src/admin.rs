@@ -141,33 +141,45 @@ async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
         .collect();
     let failed_brokers: Vec<i32> = listings.failures.iter().map(|f| f.broker).collect();
     let described = c.describe_listed(&listings.groups).await?;
+    // Per-group failures are kept, not swallowed: the UI keeps the previous values of
+    // those groups, marks them stale and says how many (and why) in a banner.
+    let mut unavailable: HashMap<String, String> = HashMap::new();
     let mut ok: Vec<GroupDescription> = Vec::new();
     let mut share: Vec<String> = Vec::new();
     for (l, d) in listings.groups.iter().zip(&described) {
-        if let Ok(d) = d {
-            if l.group_type == "share" {
-                share.push(d.name.clone());
-            } else {
-                ok.push(d.clone());
+        match d {
+            Ok(d) if l.group_type == "share" => share.push(d.name.clone()),
+            Ok(d) => ok.push(d.clone()),
+            Err(e) => {
+                unavailable.insert(l.name.clone(), e.to_string());
             }
         }
     }
     let lags = c.groups_lag(&ok, LagBasis::default()).await?;
-    let mut lag_by_name: HashMap<String, (i64, u32, BTreeSet<String>)> = lags
-        .into_iter()
-        .filter_map(Result::ok)
-        .map(|l| {
-            let topics = l.partitions.iter().map(|p| p.topic.clone()).collect();
-            (
-                l.group.clone(),
-                (l.total_lag, l.partitions.len() as u32, topics),
-            )
-        })
-        .collect();
+    let mut lag_by_name: HashMap<String, (i64, u32, BTreeSet<String>)> = HashMap::new();
+    for (d, l) in ok.iter().zip(lags) {
+        match l {
+            Ok(l) => {
+                let topics = l.partitions.iter().map(|p| p.topic.clone()).collect();
+                lag_by_name.insert(
+                    l.group.clone(),
+                    (l.total_lag, l.partitions.len() as u32, topics),
+                );
+            }
+            Err(e) => {
+                unavailable.insert(d.name.clone(), e.to_string());
+            }
+        }
+    }
     for name in share {
-        if let Ok(l) = c.share_group_lag(&name, LagBasis::default()).await {
-            let topics = l.partitions.iter().map(|p| p.topic.clone()).collect();
-            lag_by_name.insert(name, (l.total_lag, l.partitions.len() as u32, topics));
+        match c.share_group_lag(&name, LagBasis::default()).await {
+            Ok(l) => {
+                let topics = l.partitions.iter().map(|p| p.topic.clone()).collect();
+                lag_by_name.insert(name, (l.total_lag, l.partitions.len() as u32, topics));
+            }
+            Err(e) => {
+                unavailable.insert(name, e.to_string());
+            }
         }
     }
     let rows = listings
@@ -190,6 +202,7 @@ async fn live_groups(c: &Client) -> kaf_core::client::Result<GroupsSnapshot> {
                 partitions: lag.map_or(0, |l| l.1),
                 coordinator: g.coordinator,
                 stale: false,
+                unavailable: unavailable.get(&g.name).cloned(),
                 lag: lag.map(|l| l.0),
                 history: Vec::new(),
             }
@@ -348,9 +361,14 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The CLI's wording: group X has 2 active members (state Stable); ... Stop its consumers first.
 fn non_empty_message(group: &str, members: usize, state: &str) -> String {
+    non_empty_for(group, members, state, "offsets can only be changed")
+}
+
+fn non_empty_for(group: &str, members: usize, state: &str, what: &str) -> String {
     format!(
-        "NON_EMPTY_GROUP: group {group} has {members} active member{} (state {state}); offsets can only be changed while the group is empty. Stop its consumers first.",
+        "group {group} has {members} active member{} (state {state}); {what} while the group is empty. Stop its consumers first.",
         if members == 1 { "" } else { "s" }
     )
 }
@@ -614,14 +632,39 @@ async fn delete_group_inner(ctx: &Ctx, group: &str) -> Result<String, String> {
         let d = synth::group_detail(&s.groups, group, s.now(), &ov)
             .ok_or_else(|| format!("Group {group} no longer exists."))?;
         if !d.is_empty() {
-            return Err(non_empty_message(&d.name, d.members.len(), &d.state)
-                .replace("offsets can only be changed", "a group can only be deleted"));
+            return Err(non_empty_for(
+                &d.name,
+                d.members.len(),
+                &d.state,
+                "a group can only be deleted",
+            ));
         }
         lock(&s.deleted_groups).insert(group.to_string());
         return Ok(format!("Deleted group {group}"));
     }
     let c = ctx.client.clone().ok_or_else(not_connected)?;
-    c.delete_group(group).await.map_err(|e| e.to_string())?;
+    // Say it in words before the broker answers "NON_EMPTY_GROUP: NonEmptyGroup".
+    match c.describe_group(group).await {
+        Ok(d) if !d.members.is_empty() => {
+            return Err(non_empty_for(
+                group,
+                d.members.len(),
+                &d.state,
+                "a group can only be deleted",
+            ));
+        }
+        Err(kaf_core::client::Error::GroupNotFound(_)) => {
+            return Err(format!("Group {group} no longer exists."));
+        }
+        _ => {}
+    }
+    c.delete_group(group).await.map_err(|e| match e {
+        // Raced with a member joining between the check and the delete.
+        kaf_core::client::Error::Broker { code: 68, .. } => {
+            format!("group {group} has active members; a group can only be deleted while the group is empty. Stop its consumers first.")
+        }
+        e => e.to_string(),
+    })?;
     Ok(format!("Deleted group {group}"))
 }
 
@@ -989,6 +1032,38 @@ mod tests {
             "{:?}",
             f.hints
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_an_active_group_says_so_in_words() {
+        let synth = Arc::new(Synth::new(50, 10, None));
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = Ctx {
+            tx,
+            cluster: 1,
+            cluster_name: "dev".into(),
+            read_only: false,
+            no_registry: false,
+            synth: Some(synth),
+            client: None,
+            registry: None,
+            plans: Arc::default(),
+            next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        // orders-projector has 6 live members in the synthetic cluster.
+        delete_group(ctx.clone(), "orders-projector".into()).await;
+        let Some(Msg::Mutation { result: Err(e), .. }) = rx.recv().await else {
+            panic!("refused")
+        };
+        assert!(e.contains("has 6 active members (state "), "{e}");
+        assert!(e.contains("Stop its consumers first"), "{e}");
+        assert!(!e.contains("NON_EMPTY"), "no raw broker code: {e}");
+        // The empty group is deleted.
+        delete_group(ctx, "audit-archiver".into()).await;
+        let Some(Msg::Mutation { result: Ok(m), .. }) = rx.recv().await else {
+            panic!("deleted")
+        };
+        assert!(m.contains("Deleted group"));
     }
 
     #[test]
