@@ -163,7 +163,7 @@ fn rows() -> Vec<Row> {
         row(co, "consume", "--proto-type T --key-proto-type T", Same, "", vec![Flags("consume", &["--proto-type", "--key-proto-type"]), Test("proto_and_msgpack")]),
         row(co, "consume", "--decode-msgpack", Same, "Alias of `--value-format msgpack`.", vec![Flags("consume", &["--decode-msgpack"]), Test("proto_and_msgpack")]),
         row(co, "consume", "-p, --partitions P,P", Same, "", vec![Flags("consume", &["-p", "--partitions"]), Test("consume_flags")]),
-        row(co, "consume", "-l, --limit-messages N", Same, "Per partition, as in 0.2; `--max-messages` caps the total.", vec![Flags("consume", &["-l", "--limit-messages"]), Test("consume_flags")]),
+        row(co, "consume", "-l, --limit-messages N", Same, "Per partition, as in 0.2 (`-l 0` is unlimited, the 0.2 default); `--max-messages` caps the total (`--max-messages 0` prints nothing and exits at once).", vec![Flags("consume", &["-l", "--limit-messages"]), Test("consume_flags")]),
         row(co, "consume", "-g, --group G / --commit", Changed, "Without `-f` a group consumer stops at the end of the partitions like a plain one (0.2 never returned).", vec![Flags("consume", &["-g", "--group", "--commit"]), Test("consume_flags")]),
         row(co, "consume", "--header KEY:VALUE[,KEY:VALUE]", Changed, "A record matches when every filter matches one of its headers. 0.2 required every header of the record to be one of the filters, so a record with an extra header never matched. A comma starts a new filter only before `KEY:`, so values may contain commas.", vec![Flags("consume", &["--header"]), Test("consume_flags")]),
         row(co, "consume", "--read-committed", Same, "", vec![Flags("consume", &["--read-committed"]), Test("consume_flags")]),
@@ -646,7 +646,7 @@ prompt, kaf 2 refuses without a terminal, so the suite also runs them with `--no
         "\n## Differences that are not flags\n\n\
 - **Output**: table columns are stable (new ones are appended; `groups`: CONSUMERS is now MEMBERS); \
 `consume -o json-each-row` keeps the 0.2 schema (RFC 0002, RFC 0009). Diagnostics and the produce summary go to stderr.\n\
-- **Exit codes**: failures exit 1, usage errors 2 (0.2 printed errors to stdout and exited 1).\n\
+- **Exit codes**: exit 0 on success, 1 for general failures, 2 for usage errors, 3 not found, 4 authentication or authorization failure, 5 partial failure (0.2 printed errors to stdout and exited 1 for everything).\n\
 - **Confirmations**: destructive commands confirm on a terminal and never run on a pipe without `-y` \
 (0.2: `topic delete` and `group delete` never asked).\n\
 - **json-each-row**: a record without a key has `\"key\":null` (0.2 wrote `\"\"`); `produce --input json-each-row` reads both.\n\

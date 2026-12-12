@@ -40,21 +40,61 @@ fn is_plugin_name(argv0: &OsStr) -> bool {
 /// `--namespace X` (also `=` forms) become kaf's global `--kube-context` and
 /// `--kube-namespace`. (`-n` already means other things in kaf, e.g. `--tail`.)
 ///
-/// Arguments after `--` or after a `schema`/`schemas` word are left alone:
-/// those commands have their own `--context` (Schema Registry context). Use
-/// `--kube-context` there.
+/// Arguments after a `schema`/`schemas` *subcommand* are left alone: those
+/// commands have their own `--context` (Schema Registry context), so there
+/// `--kube-context` must be used. The subcommand is the first argument that is
+/// neither an option nor the value of a global option, so a topic or cluster
+/// named `schema` (`consume schema --context prod`) is still translated.
+/// Everything after `--` is left alone too.
 pub fn rewrite_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    /// Global options that take their value as the next argument.
+    const TAKES_VALUE: &[&str] = &[
+        "-c",
+        "--cluster",
+        "-b",
+        "--brokers",
+        "--config",
+        "--schema-registry",
+        "-o",
+        "--output",
+        "--columns",
+        "--sort",
+        "--color",
+        "--via",
+        "--kube-context",
+        "--kube-namespace",
+        "--context",
+        "--namespace",
+    ];
     let mut verbatim = false;
+    let mut is_first = true;
+    let mut expects_value = false;
+    let mut seen_subcommand = false;
     args.into_iter()
         .map(|a| {
+            // argv[0] is the program name.
+            if std::mem::take(&mut is_first) {
+                return a;
+            }
             let Some(s) = a.to_str() else { return a };
             if verbatim {
                 return a;
             }
-            if matches!(s, "--" | "schema" | "schemas") {
+            if std::mem::take(&mut expects_value) {
+                return a;
+            }
+            if s == "--" {
                 verbatim = true;
                 return a;
             }
+            if !s.starts_with('-') {
+                if !seen_subcommand {
+                    seen_subcommand = true;
+                    verbatim = matches!(s, "schema" | "schemas");
+                }
+                return a;
+            }
+            expects_value = !seen_subcommand && TAKES_VALUE.contains(&s);
             for (from, to) in [
                 ("--context", "--kube-context"),
                 ("--namespace", "--kube-namespace"),
@@ -222,6 +262,82 @@ mod tests {
         assert_eq!(
             rewrite_args(args(&["kaf", "consume", "t", "--", "--context"])),
             args(&["kaf", "consume", "t", "--", "--context"])
+        );
+    }
+
+    #[test]
+    fn a_topic_or_cluster_named_schema_is_not_the_schema_command() {
+        let args = |v: &[&str]| -> Vec<OsString> { v.iter().map(OsString::from).collect() };
+        // `schema` as an argument of another command: kubectl spellings still apply.
+        assert_eq!(
+            rewrite_args(args(&[
+                "kaf",
+                "consume",
+                "schema",
+                "--context",
+                "prod",
+                "--namespace=kafka"
+            ])),
+            args(&[
+                "kaf",
+                "consume",
+                "schema",
+                "--kube-context",
+                "prod",
+                "--kube-namespace=kafka"
+            ])
+        );
+        assert_eq!(
+            rewrite_args(args(&[
+                "kaf",
+                "topic",
+                "describe",
+                "schemas",
+                "--namespace",
+                "kafka"
+            ])),
+            args(&[
+                "kaf",
+                "topic",
+                "describe",
+                "schemas",
+                "--kube-namespace",
+                "kafka"
+            ])
+        );
+        // The value of a global option is not the subcommand.
+        assert_eq!(
+            rewrite_args(args(&[
+                "kaf",
+                "-c",
+                "schema",
+                "topics",
+                "--context",
+                "prod"
+            ])),
+            args(&["kaf", "-c", "schema", "topics", "--kube-context", "prod"])
+        );
+        // kubectl-spelled options before the schema command are translated; the
+        // schema command's own options are not.
+        assert_eq!(
+            rewrite_args(args(&[
+                "kaf",
+                "--namespace",
+                "kafka",
+                "schema",
+                "ls",
+                "--context",
+                ".a"
+            ])),
+            args(&[
+                "kaf",
+                "--kube-namespace",
+                "kafka",
+                "schema",
+                "ls",
+                "--context",
+                ".a"
+            ])
         );
     }
 

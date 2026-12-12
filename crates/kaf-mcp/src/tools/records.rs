@@ -351,7 +351,9 @@ impl Output for ConsumeOutput {
 const READ_BUDGET: Duration = Duration::from_millis(CONSUME_DEADLINE.as_millis() as u64 * 8 / 10);
 
 /// Read cutoff measured from the start of the tool call, so connection and
-/// setup time counts against the budget (review F26).
+/// setup time counts against the budget: the tool's own deadline covers them
+/// too, and a read that only started its clock afterwards could outlive it
+/// and lose the partial result.
 fn read_deadline(started: tokio::time::Instant) -> tokio::time::Instant {
     started + READ_BUDGET
 }
@@ -442,9 +444,34 @@ pub async fn consume(ctx: &Ctx, args: ConsumeArgs) -> Result<ConsumeOutput, Tool
 
 type Positions = BTreeMap<i32, (i64, Option<i64>)>;
 
+/// Where `read_records` gets its batches (a real stream, or a scripted one in tests).
+#[allow(async_fn_in_trait)]
+trait BatchSource {
+    /// Next offset and end snapshot per partition before anything is read.
+    fn initial_positions(&self) -> Positions;
+    async fn next_batch(
+        &mut self,
+    ) -> Result<Option<Vec<kaf_core::record::Record>>, kaf_core::client::Error>;
+}
+
+impl BatchSource for RecordSource {
+    fn initial_positions(&self) -> Positions {
+        self.ranges()
+            .iter()
+            .map(|r| (r.partition, (r.start.unwrap_or(r.low), r.end)))
+            .collect()
+    }
+
+    async fn next_batch(
+        &mut self,
+    ) -> Result<Option<Vec<kaf_core::record::Record>>, kaf_core::client::Error> {
+        RecordSource::next_batch(self).await
+    }
+}
+
 /// Reads until the end snapshot, `limit` matching records or the time budget.
-async fn read_records(
-    stream: &mut RecordSource,
+async fn read_records<S: BatchSource>(
+    stream: &mut S,
     filter: &RecordFilter,
     decoder: &DecoderChain,
     exact: bool,
@@ -452,11 +479,7 @@ async fn read_records(
     limit: usize,
     deadline: tokio::time::Instant,
 ) -> Result<(Vec<Record>, Positions, bool), kaf_core::client::Error> {
-    let mut next: Positions = stream
-        .ranges()
-        .iter()
-        .map(|r| (r.partition, (r.start.unwrap_or(r.low), r.end)))
-        .collect();
+    let mut next = stream.initial_positions();
     let mut out = Vec::new();
     loop {
         let Ok(batch) = tokio::time::timeout_at(deadline, stream.next_batch()).await else {
@@ -476,7 +499,7 @@ async fn read_records(
             } else {
                 // Decoding may fetch schemas from the registry: stay in budget.
                 // The position is not advanced yet, so the interrupted record
-                // is returned again on continuation (review F27).
+                // is returned again on continuation.
                 match tokio::time::timeout_at(deadline, DecodedRecord::decode(rec, decoder)).await {
                     Ok(d) => d,
                     Err(_) => return Ok((out, next, true)),
@@ -982,10 +1005,145 @@ mod tests {
         assert!(check_partitions("t", &[rec(Some(3))], 3).is_some());
     }
 
-    #[test]
-    fn read_deadline_counts_from_call_start() {
+    /// Scripted source: each batch is delivered after its delay.
+    struct Script {
+        positions: Positions,
+        batches: std::collections::VecDeque<(Duration, Vec<kaf_core::record::Record>)>,
+    }
+
+    impl BatchSource for Script {
+        fn initial_positions(&self) -> Positions {
+            self.positions.clone()
+        }
+
+        async fn next_batch(
+            &mut self,
+        ) -> Result<Option<Vec<kaf_core::record::Record>>, kaf_core::client::Error> {
+            let Some((delay, batch)) = self.batches.pop_front() else {
+                return Ok(None);
+            };
+            tokio::time::sleep(delay).await;
+            Ok(Some(batch))
+        }
+    }
+
+    fn rec(offset: i64, value: &'static [u8]) -> kaf_core::record::Record {
+        kaf_core::record::Record {
+            topic: "t".into(),
+            partition: 0,
+            offset,
+            timestamp: 0,
+            timestamp_type: TimestampType::Create,
+            headers: Vec::new(),
+            key: None,
+            value: Some(Bytes::from_static(value)),
+        }
+    }
+
+    fn script(batches: Vec<(Duration, Vec<kaf_core::record::Record>)>) -> Script {
+        Script {
+            positions: BTreeMap::from([(0, (5, Some(8)))]),
+            batches: batches.into(),
+        }
+    }
+
+    /// A schema lookup that never finishes for the value `slow`.
+    struct SlowSchema;
+
+    impl kaf_core::record::decode::ValueDecoder for SlowSchema {
+        fn decode(&self, _: &str, _: &[CoreHeader], _: &[u8], _: bool) -> Option<Decoded> {
+            None
+        }
+
+        fn prepare<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [CoreHeader],
+            bytes: &'a [u8],
+            _: bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                if bytes == b"slow" {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn record_interrupted_by_a_slow_decode_is_returned_again_on_continuation() {
+        let mut src = script(vec![(
+            Duration::ZERO,
+            vec![rec(5, b"ok"), rec(6, b"slow"), rec(7, b"ok")],
+        )]);
+        let chain = DecoderChain(vec![Box::new(SlowSchema)]);
+        let deadline = tokio::time::Instant::now() + READ_BUDGET;
+        let (out, next, truncated) = read_records(
+            &mut src,
+            &RecordFilter::default(),
+            &chain,
+            false,
+            100,
+            10,
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(truncated);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].offset, 5);
+        // Offset 6 was cut off mid-decode: resume there, not after it.
+        assert_eq!(next[&0].0, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn setup_time_is_charged_to_the_read_budget() {
         let started = tokio::time::Instant::now();
-        assert_eq!(read_deadline(started) - started, READ_BUDGET);
+        // Connecting and opening the stream takes 3 s of the call.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let three_s = Duration::from_secs(3);
+        let mut src = script(vec![
+            (three_s, vec![rec(5, b"a")]),
+            (three_s, vec![rec(6, b"b")]),
+            (three_s, vec![rec(7, b"c")]),
+        ]);
+        let (out, next, truncated) = read_records(
+            &mut src,
+            &RecordFilter::default(),
+            &DecoderChain::default(),
+            true,
+            100,
+            10,
+            read_deadline(started),
+        )
+        .await
+        .unwrap();
+        // Batch 1 arrives at 6 s; batch 2 would arrive at 9 s, after the
+        // 8 s cutoff. A clock started after setup would have allowed it.
+        assert!(truncated);
+        assert_eq!(out.len(), 1);
+        assert_eq!(next[&0].0, 6);
+        assert!(tokio::time::Instant::now() - started <= CONSUME_DEADLINE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_records_cannot_overrun_the_budget() {
+        let mut src = script(vec![(Duration::ZERO, vec![rec(5, b"a"), rec(6, b"b")])]);
+        let deadline = tokio::time::Instant::now();
+        let (out, next, truncated) = read_records(
+            &mut src,
+            &RecordFilter::default(),
+            &DecoderChain::default(),
+            true,
+            100,
+            10,
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(truncated);
+        assert!(out.is_empty());
+        assert_eq!(next[&0].0, 5);
     }
 
     #[test]

@@ -1316,12 +1316,49 @@ mod tests {
         assert!(!dbg.contains("hunter2") && !dbg.contains("tok"), "{dbg}");
     }
 
+    /// A local port nothing listens on: connecting fails for real.
+    fn refused_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// The registry request itself fails (no OAuth): the Transport error and
+    /// the retry notices must show neither user info nor the query of the base URL.
     #[tokio::test]
-    async fn transport_and_oauth_errors_do_not_leak_urls() {
+    async fn transport_errors_do_not_leak_registry_urls() {
+        let port = refused_port();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = notices.clone();
+        let mut c = RegistryConfig::new(&format!(
+            "http://user:hunter2@127.0.0.1:{port}/?k=hidden-query"
+        ));
+        c.retries = 1;
+        c.on_retry = Some(RetryNotice(Arc::new(move |m| {
+            lock(&sink).push(m.to_string());
+        })));
+        let client = RegistryClient::new(c).unwrap();
+        let err = client.subjects(None, false).await.unwrap_err();
+        assert!(matches!(err, RegistryError::Transport { .. }), "{err:?}");
+        let mut all = vec![err.to_string()];
+        all.extend(lock(&notices).iter().cloned());
+        assert!(all.len() > 1, "expected a retry notice: {all:?}");
+        for text in all {
+            for leak in ["hunter2", "hidden-query", "user:"] {
+                assert!(!text.contains(leak), "{leak} leaked: {text}");
+            }
+            assert!(text.contains("127.0.0.1"), "{text}");
+        }
+    }
+
+    /// The token endpoint fails first: the OAuth error must not leak its URL's
+    /// user info or query either.
+    #[tokio::test]
+    async fn oauth_errors_do_not_leak_token_urls() {
+        let port = refused_port();
         let mut c = RegistryConfig::new("http://user:hunter2@127.0.0.1:1/?k=hidden-query");
         c.retries = 0;
         c.auth = RegistryAuth::OAuth(OAuthConfig {
-            token_url: "http://cid:hunter3@127.0.0.1:1/token?s=hidden-query-2".into(),
+            token_url: format!("http://cid:hunter3@127.0.0.1:{port}/token?s=hidden-query-2"),
             client_id: "id".into(),
             client_secret: "s".into(),
             scope: None,
@@ -1329,9 +1366,11 @@ mod tests {
             identity_pool: None,
         });
         let client = RegistryClient::new(c).unwrap();
-        let e = client.subjects(None, false).await.unwrap_err().to_string();
+        let err = client.subjects(None, false).await.unwrap_err();
+        assert!(matches!(err, RegistryError::OAuth { .. }), "{err:?}");
+        let e = err.to_string();
         for leak in ["hunter2", "hunter3", "hidden-query"] {
-            assert!(!e.contains(leak), "{e}");
+            assert!(!e.contains(leak), "{leak} leaked: {e}");
         }
     }
 

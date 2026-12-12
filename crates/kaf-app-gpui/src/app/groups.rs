@@ -391,7 +391,15 @@ pub enum Dialog {
         value: Entity<TextInput>,
         scope: Scope,
         plan: PlanState,
+        /// The newest preview request (0 = none yet). Only its answer is
+        /// accepted, and only while `plan` is `Loading`: changing the target
+        /// or scope sets the plan back to `Idle`, so older answers are dropped.
+        req: u64,
+        /// The input text the newest preview was made for.
+        planned_text: String,
         applying: bool,
+        /// The request of the apply in flight (valid while `applying`).
+        apply_req: u64,
         /// Enter was pressed once on this plan id: the next Enter applies it.
         armed: Option<u64>,
         error: Option<String>,
@@ -400,12 +408,16 @@ pub enum Dialog {
     DeleteOffsets {
         scope: Scope,
         busy: bool,
+        /// The request in flight (valid while `busy`).
+        req: u64,
         armed: bool,
         error: Option<String>,
     },
     DeleteGroup {
         confirm: Entity<TextInput>,
         busy: bool,
+        /// The request in flight (valid while `busy`).
+        req: u64,
         error: Option<String>,
     },
 }
@@ -537,12 +549,18 @@ impl KafApp {
         &mut self,
         cluster: usize,
         group: String,
+        req: u64,
         result: Result<PlanView, String>,
     ) {
         if cluster != self.cluster {
             return;
         }
-        let Some(Dialog::Reset { plan, .. }) = self
+        // Only the answer to the newest preview of this open dialog counts: a
+        // superseded or late one (target or scope changed since) must not become
+        // the plan that Apply sends.
+        let Some(Dialog::Reset {
+            plan, req: current, ..
+        }) = self
             .group_detail
             .as_mut()
             .filter(|s| s.name == group)
@@ -550,61 +568,119 @@ impl KafApp {
         else {
             return;
         };
+        if *current != req || !matches!(plan, PlanState::Loading) {
+            return;
+        }
         *plan = match result {
             Ok(p) => PlanState::Ready(p),
             Err(e) => PlanState::Failed(e),
         };
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_mutation(
         &mut self,
         cluster: usize,
         kind: MutationKind,
         group: String,
+        req: u64,
         result: Result<String, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if cluster != self.cluster {
-            return;
-        }
+        let here = cluster == self.cluster;
+        // The answer belongs to a dialog only while that dialog is still the one
+        // that sent it (same cluster, group and request). A dialog that was
+        // closed, replaced or reopened since never sees it.
+        let own = here
+            && self
+                .group_detail
+                .as_ref()
+                .filter(|s| s.name == group)
+                .and_then(|s| s.dialog.as_ref())
+                .is_some_and(|d| match d {
+                    Dialog::Reset {
+                        applying: true,
+                        apply_req,
+                        ..
+                    } => *apply_req == req,
+                    Dialog::DeleteOffsets {
+                        busy: true, req: r, ..
+                    }
+                    | Dialog::DeleteGroup {
+                        busy: true, req: r, ..
+                    } => *r == req,
+                    _ => false,
+                });
+        let prefix = if here {
+            String::new()
+        } else {
+            let name = self
+                .clusters
+                .get(cluster)
+                .map_or("another cluster", |c| c.name.as_str());
+            format!("{name}: ")
+        };
         match result {
             Ok(text) => {
-                if let Some(st) = self.group_detail.as_mut().filter(|s| s.name == group) {
+                if own && let Some(st) = self.group_detail.as_mut() {
                     st.dialog = None;
                 }
-                self.show_toast(&text, cx);
-                match kind {
-                    MutationKind::DeleteGroup => {
-                        self.group_detail = None;
-                        self.view = View::Groups;
-                        self.request_groups();
+                self.show_toast(&format!("{prefix}{text}"), cx);
+                if here {
+                    let on_screen = self.view == View::GroupDetail
+                        && self.group_detail.as_ref().is_some_and(|s| s.name == group);
+                    match kind {
+                        MutationKind::DeleteGroup => {
+                            if self.group_detail.as_ref().is_some_and(|s| s.name == group) {
+                                self.group_detail = None;
+                                if on_screen {
+                                    self.view = View::Groups;
+                                }
+                            }
+                            self.request_groups();
+                        }
+                        _ => {
+                            if on_screen {
+                                self.request_group_detail();
+                            }
+                            if self.view == View::Groups {
+                                self.request_groups();
+                            }
+                        }
                     }
-                    _ => self.request_group_detail(),
+                    if matches!(self.view, View::Groups | View::GroupDetail) {
+                        window.focus(&self.browse_focus, cx);
+                    }
                 }
-                window.focus(&self.browse_focus, cx);
             }
             Err(e) => {
-                if let Some(st) = self.group_detail.as_mut().filter(|s| s.name == group) {
-                    match st.dialog.as_mut() {
-                        Some(Dialog::Reset {
-                            applying, error, ..
-                        }) => {
-                            *applying = false;
-                            *error = Some(e);
+                if own {
+                    if let Some(st) = self.group_detail.as_mut() {
+                        match st.dialog.as_mut() {
+                            Some(Dialog::Reset {
+                                applying, error, ..
+                            }) => {
+                                *applying = false;
+                                *error = Some(e);
+                            }
+                            Some(
+                                Dialog::DeleteOffsets { busy, error, .. }
+                                | Dialog::DeleteGroup { busy, error, .. },
+                            ) => {
+                                *busy = false;
+                                *error = Some(e);
+                            }
+                            None => {}
                         }
-                        Some(
-                            Dialog::DeleteOffsets { busy, error, .. }
-                            | Dialog::DeleteGroup { busy, error, .. },
-                        ) => {
-                            *busy = false;
-                            *error = Some(e);
-                        }
-                        None => {}
                     }
+                } else {
+                    // Its dialog is gone (closed or replaced): say what happened anyway.
+                    self.show_toast(&format!("{prefix}{group}: {e}"), cx);
                 }
             }
         }
+        cx.notify();
     }
 
     /// Periodic refresh of the visible group views (called from the 1 s ticker).
@@ -799,15 +875,18 @@ impl KafApp {
         let value = cx.new(|cx| TextInput::new("", cx));
         let sub = cx.subscribe(&value, |this, input, _: &InputEvent, cx| {
             let text = input.read(cx).text().trim().to_string();
-            if let Some(Dialog::Reset { plan, error, .. }) =
-                this.group_detail.as_mut().and_then(|d| d.dialog.as_mut())
+            if let Some(Dialog::Reset {
+                plan,
+                error,
+                planned_text,
+                ..
+            }) = this.group_detail.as_mut().and_then(|d| d.dialog.as_mut())
             {
-                // A plan in flight (or for exactly this text) stays; any other edit invalidates it.
-                let keep = match plan {
-                    PlanState::Loading => true,
-                    PlanState::Ready(p) => p.to == text,
-                    _ => false,
-                };
+                // A plan (ready or still in flight) stays only for exactly the text
+                // it was made for; any other edit drops it, so a late answer for the
+                // old text finds no plan to fill (see `on_plan`).
+                let keep = matches!(plan, PlanState::Loading | PlanState::Ready(_))
+                    && *planned_text == text;
                 if !keep {
                     *plan = PlanState::Idle;
                 }
@@ -822,7 +901,10 @@ impl KafApp {
                 value,
                 scope,
                 plan: PlanState::Idle,
+                req: 0,
+                planned_text: String::new(),
                 applying: false,
+                apply_req: 0,
                 armed: None,
                 error: None,
                 _sub: sub,
@@ -855,6 +937,7 @@ impl KafApp {
             d.dialog = Some(Dialog::DeleteOffsets {
                 scope,
                 busy: false,
+                req: 0,
                 armed: false,
                 error: None,
             });
@@ -877,6 +960,7 @@ impl KafApp {
             d.dialog = Some(Dialog::DeleteGroup {
                 confirm,
                 busy: false,
+                req: 0,
                 error: None,
             });
         }
@@ -897,6 +981,39 @@ impl KafApp {
         }
     }
 
+    /// Switches the reset dialog's preset. The plan of the old preset is dropped
+    /// (a late answer for it is ignored); Earliest and Latest preview at once,
+    /// the others wait for a typed target.
+    pub(super) fn set_reset_preset(
+        &mut self,
+        p: ResetPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut focus = None;
+        if let Some(Dialog::Reset {
+            preset,
+            plan,
+            error,
+            value,
+            ..
+        }) = self.group_detail.as_mut().and_then(|d| d.dialog.as_mut())
+        {
+            *preset = p;
+            *plan = PlanState::Idle;
+            *error = None;
+            value.update(cx, |v, _| v.set_placeholder(p.placeholder()));
+            if !matches!(p, ResetPreset::Earliest | ResetPreset::Latest) {
+                focus = Some(value.read(cx).focus_handle(cx));
+            }
+        }
+        match focus {
+            Some(f) => window_focus(window, &f, cx),
+            None => self.dialog_preview(window, cx),
+        }
+        cx.notify();
+    }
+
     /// Computes the plan for the current preset, value and scope.
     pub(super) fn dialog_preview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(st) = self.group_detail.as_ref() else {
@@ -913,6 +1030,7 @@ impl KafApp {
             return;
         };
         let text = value.read(cx).text().trim().to_string();
+        let planned = text.clone();
         let to = match preset {
             ResetPreset::Earliest => "earliest".to_string(),
             ResetPreset::Latest => "latest".to_string(),
@@ -934,14 +1052,24 @@ impl KafApp {
             }
             return;
         }
-        if let Some(Dialog::Reset { plan, error, .. }) =
-            self.group_detail.as_mut().and_then(|d| d.dialog.as_mut())
+        self.next_req += 1;
+        let id = self.next_req;
+        if let Some(Dialog::Reset {
+            plan,
+            error,
+            req,
+            planned_text,
+            ..
+        }) = self.group_detail.as_mut().and_then(|d| d.dialog.as_mut())
         {
             *plan = PlanState::Loading;
             *error = None;
+            *req = id;
+            *planned_text = planned;
         }
         let _ = self.tx.send(Cmd::PlanReset(
             self.cluster,
+            id,
             ResetSpec {
                 group,
                 to,
@@ -996,6 +1124,9 @@ impl KafApp {
         explicit: bool,
     ) {
         let cluster = self.cluster;
+        // Id for the mutation this call may send (ids are never reused).
+        self.next_req += 1;
+        let id = self.next_req;
         let Some(st) = self.group_detail.as_mut() else {
             return;
         };
@@ -1006,6 +1137,7 @@ impl KafApp {
             Some(Dialog::Reset {
                 plan,
                 applying,
+                apply_req,
                 armed,
                 error,
                 ..
@@ -1013,8 +1145,9 @@ impl KafApp {
                 PlanState::Ready(p) if !p.rows.is_empty() && !*applying => {
                     if explicit || *armed == Some(p.id) {
                         *applying = true;
+                        *apply_req = id;
                         *error = None;
-                        cmd = Some(Cmd::ApplyReset(cluster, p.id, group));
+                        cmd = Some(Cmd::ApplyReset(cluster, id, p.id, group));
                     } else {
                         *armed = Some(p.id);
                     }
@@ -1025,15 +1158,17 @@ impl KafApp {
             Some(Dialog::DeleteOffsets {
                 scope,
                 busy,
+                req,
                 armed,
                 error,
             }) if !*busy => {
                 if explicit || *armed {
                     *busy = true;
+                    *req = id;
                     *error = None;
                     let scope = scope.clone();
                     let parts = self.scope_partitions(&scope);
-                    cmd = Some(Cmd::DeleteOffsets(cluster, group, parts));
+                    cmd = Some(Cmd::DeleteOffsets(cluster, id, group, parts));
                 } else {
                     *armed = true;
                 }
@@ -1041,12 +1176,14 @@ impl KafApp {
             Some(Dialog::DeleteGroup {
                 confirm,
                 busy,
+                req,
                 error,
             }) if !*busy => {
                 if confirm.read(cx).text().trim() == group {
                     *busy = true;
+                    *req = id;
                     *error = None;
-                    cmd = Some(Cmd::DeleteGroup(cluster, group));
+                    cmd = Some(Cmd::DeleteGroup(cluster, id, group));
                 } else {
                     *error = Some(format!("Type {group} exactly to confirm."));
                 }
@@ -2606,28 +2743,7 @@ impl KafApp {
                                 el.text_color(t.text_muted).hover(|s| s.bg(t.hover))
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                                let mut focus = None;
-                                if let Some(Dialog::Reset {
-                                    preset,
-                                    plan,
-                                    error,
-                                    value,
-                                    ..
-                                }) = this.group_detail.as_mut().and_then(|d| d.dialog.as_mut())
-                                {
-                                    *preset = p;
-                                    *plan = PlanState::Idle;
-                                    *error = None;
-                                    value.update(cx, |v, _| v.set_placeholder(p.placeholder()));
-                                    if !matches!(p, ResetPreset::Earliest | ResetPreset::Latest) {
-                                        focus = Some(value.read(cx).focus_handle(cx));
-                                    }
-                                }
-                                match focus {
-                                    Some(f) => window_focus(w, &f, cx),
-                                    None => this.dialog_preview(w, cx),
-                                }
-                                cx.notify();
+                                this.set_reset_preset(p, w, cx);
                             }))
                             .child(*label)
                     }));
@@ -2780,6 +2896,7 @@ impl KafApp {
                 busy,
                 armed,
                 error,
+                ..
             } => {
                 let n = self.scope_partitions(scope).len();
                 let subscribed = !d.members.is_empty();
@@ -2836,6 +2953,7 @@ impl KafApp {
                 confirm,
                 busy,
                 error,
+                ..
             } => {
                 let typed = confirm.read(cx).text().trim() == group;
                 let body = div()

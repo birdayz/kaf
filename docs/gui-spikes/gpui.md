@@ -51,7 +51,7 @@ fixes folded in; see "QA" below).
   server error (5xx) / not a registry (garbage body).
 - **Chrome**: breadcrumbs, status bar (connection / offline, buffer, rate, render ms, RSS), command
   palette (Ctrl+K: commands, clusters, topics, groups, subjects, fuzzy), dark and light themes from
-  local tokens (`kaf-design` exists on rust-rewrite now but the spike keeps its own copy), Inter +
+  a copy of the `kaf-design` tokens (the app does not depend on that crate yet), Inter +
   JetBrains Mono + Lucide bundled, tabular figures, window controls for client-side decorations.
 - **Keyboard**: ↑↓ / `j k`, PgUp/PgDn, Home/End, Enter, Esc (leaves a filter box, then clears it,
   then goes back), `/` filter, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,

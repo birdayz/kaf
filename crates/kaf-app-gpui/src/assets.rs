@@ -47,8 +47,11 @@ pub fn load_fonts(cx: &App) {
 macro_rules! icons {
     ($($name:ident => $file:literal),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[allow(dead_code)]
         pub enum Icon { $($name),* }
+        /// File stems of every bundled icon, for the test that keeps assets/icons and
+        /// this list in step.
+        #[cfg(test)]
+        const ICON_FILES: &[&str] = &[$($file),*];
         impl Icon {
             fn bytes(self) -> &'static [u8] {
                 match self {
@@ -65,7 +68,6 @@ icons! {
     Search => "search",
     List => "list",
     Radio => "radio",
-    Pause => "pause",
     Play => "play",
     ChevronRight => "chevron-right",
     ChevronDown => "chevron-down",
@@ -73,16 +75,13 @@ icons! {
     Moon => "moon",
     Command => "command",
     Layers => "layers",
-    Circle => "circle",
     Copy => "copy",
     Filter => "filter",
     X => "x",
     Hash => "hash",
-    Clock => "clock",
     Key => "key-round",
     Braces => "braces",
     ArrowDownToLine => "arrow-down-to-line",
-    Table => "table-2",
     Users => "users",
     FileJson => "file-json",
     Activity => "activity",
@@ -99,4 +98,39 @@ pub fn icon(i: Icon, size: f32, color: Hsla) -> Svg {
         .size(px(size))
         .flex_none()
         .text_color(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An icon file nobody lists is embedded for nothing (or never shipped); a listed
+    /// icon without a file does not compile. Every variant must also be used, which the
+    /// compiler enforces now that the enum has no dead-code allowance.
+    #[test]
+    fn icon_directory_matches_the_icon_list() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .expect("assets/icons")
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter_map(|n| n.strip_suffix(".svg").map(str::to_string))
+            .collect();
+        on_disk.sort();
+        let mut listed: Vec<String> = ICON_FILES.iter().map(|s| s.to_string()).collect();
+        listed.sort();
+        assert_eq!(on_disk, listed);
+    }
+
+    #[test]
+    fn every_icon_is_an_svg() {
+        for f in ICON_FILES {
+            let bytes = std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets/icons")
+                    .join(format!("{f}.svg")),
+            )
+            .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "{f}");
+        }
+    }
 }

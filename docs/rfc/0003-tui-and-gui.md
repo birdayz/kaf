@@ -38,8 +38,9 @@ These are release blockers, measured in CI or in a review checklist:
 ## Design system (`docs/design/`)
 
 Single source of truth: Rust constants in the `kaf-design` crate
-(`crates/kaf-design/src/tokens.rs`), used by TUI and app. Changes to tokens are
-reviewed like API changes.
+(`crates/kaf-design/src/tokens.rs`), used by the TUI. The desktop preview keeps its
+own copy in `kaf-app-gpui/src/theme.rs` until the app depends on `kaf-design`; the two
+must be changed together. Changes to tokens are reviewed like API changes.
 
 > Amended 2026-12-08: the tokens are Rust constants rather than
 > `docs/design/tokens.toml` compiled by a build script. Constants are type-checked,
@@ -319,7 +320,8 @@ The decision above records which parts of this evaluation were completed.
 ### Architecture constraints
 
 - `kaf-app` depends only on `kaf-core` and `kaf-design` (+ `kaf-ffi` for a
-  native shell).
+  native shell). The preview (`kaf-app-gpui`) is the exception: it copies the
+  `kaf-design` tokens instead of depending on the crate.
 - Tokio runtime owned by the app, never on the UI thread; UI receives snapshots/
   diffs over channels and coalesces updates per frame.
 - Same `~/.kaf/config` as the CLI.

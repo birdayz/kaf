@@ -270,29 +270,18 @@ pub fn fuzzy(needle: &str, hay: &str) -> Option<(i32, Vec<usize>)> {
     Some((score, positions))
 }
 
-/// Human count: 950, 12.3k, 1.2M.
+/// Human count: 950, 12.3k, 1.2M. Exact below 10 000; scaling and rounding are
+/// shared with the TUI (`999_999` is `1.0M`, never `1000.0k`).
 pub fn human_count(n: u64) -> String {
-    match n {
-        0..=9_999 => n.to_string(),
-        10_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
-        _ => format!("{:.1}B", n as f64 / 1e9),
+    if n < 10_000 {
+        return n.to_string();
     }
+    kaf_core::units::scaled(n as f64, 1000.0, &["", "k", "M", "B", "T"], "")
 }
 
+/// Binary size, formatted by the shared `kaf_core::units` like the CLI and TUI.
 pub fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
+    kaf_core::units::binary_size(n)
 }
 
 #[cfg(test)]
@@ -356,5 +345,8 @@ mod tests {
         assert_eq!(human_count(1_234_567), "1.2M");
         assert_eq!(human_count(12_345), "12.3k");
         assert_eq!(human_bytes(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(human_bytes(1024 * 1024 - 1), "1.0 MiB");
+        assert_eq!(human_count(9_999), "9999");
+        assert_eq!(human_count(999_999), "1.0M");
     }
 }

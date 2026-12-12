@@ -126,7 +126,7 @@ Implementation notes (records, amended with the implementation):
 
 | kaf 0.2 | kaf 2 | | Notes |
 |---------|-------|-|-------|
-| `groups`, `group ls` | same | Δ | queries all brokers (failed brokers are reported, exit 1); columns NAME, STATE, TYPE, MEMBERS (kaf 0.2: CONSUMERS), + LAG with `--lag`; `-o wide` adds PROTOCOL, COORDINATOR |
+| `groups`, `group ls` | same | Δ | queries all brokers (failed brokers are reported, exit 5: partial failure); columns NAME, STATE, TYPE, MEMBERS (kaf 0.2: CONSUMERS), + LAG with `--lag`; `-o wide` adds PROTOCOL, COORDINATOR |
 | `group describe G [-t T] [--no-members]` | same | Δ | adds protocol type `consumer` (KIP-848) groups; an unknown group is an error naming `kaf groups` (0.2 printed an empty group) |
 | `group delete G...` | same | Δ | group required; confirms on TTY; refuses non-empty groups |
 | `group delete-offsets G -t T [-p\|--all-partitions\|--offset-map] [--noconfirm]` | same | = | `--noconfirm` = `-y` |

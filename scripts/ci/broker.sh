@@ -77,6 +77,7 @@ start_redpanda() {
 
 # Test-suite switches for what a broker cannot do (docs/broker-compat.md, notes 5 and 10/11).
 test_env() {
+  echo "KAF_TEST_BROKER_ROW=$name"
   echo "KAF_TEST_BROKERS=localhost:$port"
   case "$name" in
     kafka-2.* ) echo "KAF_TEST_NO_TOPIC_IDS=1" ;;

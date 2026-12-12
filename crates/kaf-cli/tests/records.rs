@@ -664,11 +664,151 @@ async fn consume_max_messages_zero_prints_nothing() {
     let env = Env::new(b);
     let t = env.topic("maxzero", 1).await;
     env.ok(&["produce", &t], b"a\nb\nc\n");
-    // Same as -l 0: the limit is checked before a record is written.
     let out = env.ok(&["consume", &t, "--max-messages", "0", "-o", "value"], b"");
     assert!(out.trim().is_empty(), "{out:?}");
     let out = env.ok(&["consume", &t, "--max-messages", "1", "-o", "value"], b"");
     assert_eq!(out.lines().count(), 1, "{out:?}");
+
+    // Even --follow ends at once (an empty topic would otherwise wait for
+    // records forever): bounded, and it succeeds.
+    let empty = env.topic("maxzero-empty", 1).await;
+    let (out, err, status) =
+        kaf_bounded(&env, &["consume", &empty, "-f", "--max-messages", "0"], 20);
+    assert_eq!(
+        status,
+        Some(true),
+        "-f --max-messages 0 must exit 0 quickly: {err}"
+    );
+    assert!(out.is_empty());
+}
+
+/// `--max-messages 0` must not join a group (that would rebalance its
+/// members) or commit offsets, with or without --follow.
+#[tokio::test]
+async fn consume_max_messages_zero_never_joins_a_group() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b.clone());
+    let t = env.topic("maxzero-grp", 1).await;
+    env.ok(&["produce", &t], b"a\nb\nc\n");
+    let group = env.cleanup.group(unique("g-maxzero"));
+    for follow in [false, true] {
+        let mut args = vec![
+            "consume",
+            &t,
+            "-g",
+            &group,
+            "--commit",
+            "--max-messages",
+            "0",
+        ];
+        if follow {
+            args.push("-f");
+        }
+        let (out, err, status) = kaf_bounded(&env, &args, 20);
+        assert_eq!(status, Some(true), "follow={follow}: {err}");
+        assert!(out.is_empty());
+        assert_eq!(group_members(&b, &group).await, 0);
+    }
+    // Nothing was committed: the group still starts at the beginning.
+    let all = env.ok(&["consume", &t, "-g", &group, "-o", "value"], b"");
+    assert_eq!(all.lines().count(), 3, "{all:?}");
+}
+
+/// `-l 0` is "no limit" as in kaf 0.2, where 0 was the flag's default; it is
+/// not an early exit. Covers plain, follow and group consumption.
+#[tokio::test]
+async fn consume_limit_zero_means_unlimited() {
+    let Some(b) = brokers() else { return };
+    let env = Env::new(b);
+    let t = env.topic("limitzero", 2).await;
+    env.ok(
+        &["produce", &t, "--partitioner", "round-robin"],
+        b"a\nb\nc\nd\n",
+    );
+
+    let out = env.ok(&["consume", &t, "-l", "0", "-o", "value"], b"");
+    assert_eq!(out.lines().count(), 4, "{out:?}");
+    // The positive limit is still per partition.
+    let out = env.ok(&["consume", &t, "-l", "1", "-o", "value"], b"");
+    assert_eq!(out.lines().count(), 2, "{out:?}");
+
+    // --follow with -l 0 keeps following; --max-messages ends it after all
+    // four records (bounded, so a regression to "exit at once" or "hang"
+    // both fail).
+    let (out, err, status) = kaf_bounded(
+        &env,
+        &[
+            "consume",
+            &t,
+            "-f",
+            "-l",
+            "0",
+            "--max-messages",
+            "4",
+            "-o",
+            "value",
+        ],
+        30,
+    );
+    assert_eq!(status, Some(true), "{err}");
+    assert_eq!(out.lines().count(), 4, "{out:?}");
+
+    // As a group member (no live members, so no confirmation is needed).
+    let group = env.cleanup.group(unique("g-limitzero"));
+    let out = env.ok(
+        &[
+            "consume", &t, "-g", &group, "-l", "0", "--commit", "-o", "value",
+        ],
+        b"",
+    );
+    assert_eq!(out.lines().count(), 4, "{out:?}");
+}
+
+/// Runs `kaf` without a terminal (stdin closed, stdout piped) and kills it
+/// after `secs`. Returns (stdout, stderr, Some(success)), or `None` for the
+/// status when it had to be killed.
+fn kaf_bounded(env: &Env, args: &[&str], secs: u64) -> (String, String, Option<bool>) {
+    use std::io::Read;
+    let mut child = Command::new(kaf_bin())
+        .args(["-b", &env.brokers, "--color", "never"])
+        .args(args)
+        .env("KAF_CONFIG", env.config.path().join("config"))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s.success());
+        }
+        if std::time::Instant::now() >= deadline {
+            // SIGINT first so a group member leaves the group.
+            let _ = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    (out.join().unwrap(), err.join().unwrap(), status)
 }
 
 /// Stops the child on drop, so a failed assertion cannot leak a group member.

@@ -130,8 +130,6 @@ impl Builder<'_> {
         let mut line = self.push(depth, key);
         match v {
             Value::Object(_) | Value::Array(_) => {
-                let id = self.next_id;
-                self.next_id += 1;
                 let (open, close, n, unit) = match v {
                     Value::Object(m) => ("{", "}", m.len(), "key"),
                     Value::Array(a) => ("[", "]", a.len(), "item"),
@@ -145,6 +143,10 @@ impl Builder<'_> {
                     self.lines.push(line);
                     return;
                 }
+                // Only non-empty containers take an id, matching `count_containers`
+                // and `default_folds`; empty ones are never foldable.
+                let id = self.next_id;
+                self.next_id += 1;
                 let folded = self.folded.contains(&id);
                 line.fold = Some((id, folded));
                 if folded {
@@ -275,5 +277,41 @@ mod tests {
         let ids: Vec<u32> = folded.iter().filter_map(|l| l.fold.map(|f| f.0)).collect();
         assert_eq!(ids, [0, 1, 3]);
         assert_eq!(folded[1].summary.as_deref(), Some("1 key"));
+    }
+
+    fn fold_ids(lines: &[Line]) -> Vec<(u32, bool)> {
+        lines.iter().filter_map(|l| l.fold).collect()
+    }
+
+    #[test]
+    fn empty_containers_take_no_id() {
+        let v: Value = serde_json::from_str(r#"{"a": [], "b": {"x": {"y": 1}}, "e": {}}"#).unwrap();
+        assert_eq!(count_containers(&v), 3);
+        let open = tree(&v, &HashSet::new());
+        assert_eq!(
+            fold_ids(&open),
+            [(0, false), (1, false), (2, false)],
+            "root, b, x"
+        );
+        // Depth 2 folds "x" (the third container), not "b".
+        let folds = default_folds(&v, 2);
+        assert_eq!(folds, HashSet::from([2]));
+        let t = tree(&v, &folds);
+        assert_eq!(fold_ids(&t), [(0, false), (1, false), (2, true)]);
+    }
+
+    #[test]
+    fn folding_a_subtree_with_empties_keeps_later_ids() {
+        let v: Value =
+            serde_json::from_str(r#"{"a": {"e": [], "f": {"g": 1}, "h": {}}, "c": {"d": 1}}"#)
+                .unwrap();
+        let open = tree(&v, &HashSet::new());
+        assert_eq!(
+            fold_ids(&open),
+            [(0, false), (1, false), (2, false), (3, false)]
+        );
+        // Folding "a" must not renumber "c".
+        let t = tree(&v, &HashSet::from([1]));
+        assert_eq!(fold_ids(&t), [(0, false), (1, true), (3, false)]);
     }
 }

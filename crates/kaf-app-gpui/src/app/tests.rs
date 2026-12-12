@@ -290,7 +290,8 @@ fn reset_dialog_plans_then_applies_the_previewed_plan(cx: &mut TestAppContext) {
     rig.view
         .update_in(cx, |app, w, cx| app.open_reset_dialog(w, cx));
     let sent = rig.drain_raw();
-    let Some(Cmd::PlanReset(_, spec)) = sent.into_iter().find(|c| matches!(c, Cmd::PlanReset(..)))
+    let Some(Cmd::PlanReset(_, _, spec)) =
+        sent.into_iter().find(|c| matches!(c, Cmd::PlanReset(..)))
     else {
         panic!("plan requested")
     };
@@ -322,6 +323,7 @@ fn reset_dialog_plans_then_applies_the_previewed_plan(cx: &mut TestAppContext) {
             Msg::Plan {
                 cluster: c,
                 group: "g-0001".into(),
+                req: reset_req(app),
                 result: Ok(plan),
             },
             cx,
@@ -341,6 +343,7 @@ fn reset_dialog_plans_then_applies_the_previewed_plan(cx: &mut TestAppContext) {
             c,
             MutationKind::ResetOffsets,
             "g-0001".into(),
+            mutation_req(app),
             Ok("Reset 3 partitions of g-0001".into()),
             w,
             cx,
@@ -362,6 +365,7 @@ fn reset_of_a_non_empty_group_shows_the_refusal(cx: &mut TestAppContext) {
             Msg::Plan {
                 cluster: c,
                 group: "g-0001".into(),
+                req: reset_req(app),
                 result: Err(
                     "NON_EMPTY_GROUP: group g-0001 has 1 active member (state Stable)".into(),
                 ),
@@ -415,6 +419,7 @@ fn delete_group_needs_the_typed_name(cx: &mut TestAppContext) {
             c,
             MutationKind::DeleteGroup,
             "g-0001".into(),
+            mutation_req(app),
             Ok("Deleted group g-0001".into()),
             w,
             cx,
@@ -472,6 +477,372 @@ fn partition_jump_opens_the_browser_at_the_committed_offset(cx: &mut TestAppCont
         // Esc returns to the group, not the topic list.
         app.close_topic();
         assert!(app.view == View::GroupDetail);
+    });
+}
+
+fn reset_req(app: &KafApp) -> u64 {
+    match app.group_detail.as_ref().unwrap().dialog.as_ref() {
+        Some(Dialog::Reset { req, .. }) => *req,
+        _ => panic!("reset dialog expected"),
+    }
+}
+
+/// The request id of the mutation the open dialog has in flight.
+fn mutation_req(app: &KafApp) -> u64 {
+    match app.group_detail.as_ref().unwrap().dialog.as_ref() {
+        Some(Dialog::Reset { apply_req, .. }) => *apply_req,
+        Some(Dialog::DeleteOffsets { req, .. } | Dialog::DeleteGroup { req, .. }) => *req,
+        _ => panic!("dialog expected"),
+    }
+}
+
+fn plan_id(app: &KafApp) -> Option<u64> {
+    match app.group_detail.as_ref().unwrap().dialog.as_ref() {
+        Some(Dialog::Reset {
+            plan: groups::PlanState::Ready(p),
+            ..
+        }) => Some(p.id),
+        _ => None,
+    }
+}
+
+fn plan_idle(app: &KafApp) -> bool {
+    matches!(
+        app.group_detail.as_ref().unwrap().dialog.as_ref(),
+        Some(Dialog::Reset {
+            plan: groups::PlanState::Idle,
+            ..
+        })
+    )
+}
+
+fn plan_view(id: u64, to: &str) -> PlanView {
+    PlanView {
+        id,
+        group: "g-0001".into(),
+        to: to.into(),
+        state: Some("Empty".into()),
+        rows: vec![PlanRow {
+            topic: "orders".into(),
+            partition: 0,
+            current: Some(100),
+            new: 0,
+            delta: Some(-100),
+            log_start: 0,
+            end: 200,
+            clamped: false,
+        }],
+    }
+}
+
+fn plan_msg(app: &KafApp, req: u64, id: u64, to: &str) -> Msg {
+    Msg::Plan {
+        cluster: app.cluster,
+        group: "g-0001".into(),
+        req,
+        result: Ok(plan_view(id, to)),
+    }
+}
+
+fn mutation_msg(
+    app: &KafApp,
+    kind: MutationKind,
+    group: &str,
+    req: u64,
+    r: Result<&str, &str>,
+) -> Msg {
+    Msg::Mutation {
+        cluster: app.cluster,
+        kind,
+        group: group.into(),
+        req,
+        result: r.map(String::from).map_err(String::from),
+    }
+}
+
+fn toast_text(app: &KafApp) -> String {
+    app.toast
+        .as_ref()
+        .map(|t| t.0.to_string())
+        .unwrap_or_default()
+}
+
+#[gpui::test]
+fn a_late_plan_never_replaces_a_changed_target(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 3, false));
+    rig.drain();
+    // Earliest is previewed on open (request A); the user then picks Offset.
+    let a = rig.view.update_in(cx, |app, w, cx| {
+        app.open_reset_dialog(w, cx);
+        let a = reset_req(app);
+        app.set_reset_preset(groups::ResetPreset::Offset, w, cx);
+        assert!(plan_idle(app), "changing the preset drops the plan");
+        a
+    });
+    rig.drain();
+    // A's answer arrives late: it must not become the plan.
+    rig.view.update_in(cx, |app, _w, cx| {
+        let m = plan_msg(app, a, 1, "earliest");
+        app.handle(m, cx);
+        assert!(plan_idle(app));
+    });
+    // The user types a target.
+    rig.view.update_in(cx, |app, _w, cx| {
+        let Some(Dialog::Reset { value, .. }) = app.group_detail.as_ref().unwrap().dialog.as_ref()
+        else {
+            panic!()
+        };
+        value.update(cx, |t, cx| t.set_text("42", cx));
+    });
+    let b = rig.view.update_in(cx, |app, w, cx| {
+        assert!(plan_idle(app));
+        app.dialog_confirm(w, cx, false);
+        reset_req(app)
+    });
+    assert_ne!(a, b);
+    let sent = rig.drain_raw();
+    let Some(Cmd::PlanReset(_, req, spec)) =
+        sent.into_iter().find(|c| matches!(c, Cmd::PlanReset(..)))
+    else {
+        panic!("preview of the typed target")
+    };
+    assert_eq!((req, spec.to.as_str()), (b, "42"));
+    rig.view.update_in(cx, |app, _w, cx| {
+        let m = plan_msg(app, b, 2, "42");
+        app.handle(m, cx);
+        assert_eq!(plan_id(app), Some(2));
+        // The old answer shows up again (duplicate or very late): still ignored.
+        let m = plan_msg(app, a, 1, "earliest");
+        app.handle(m, cx);
+        assert_eq!(plan_id(app), Some(2));
+    });
+}
+
+#[gpui::test]
+fn out_of_order_plans_keep_the_newest_preview(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 3, false));
+    rig.drain();
+    // Earliest (A) is previewed on open, then the user clicks Latest (B).
+    let (a, b) = rig.view.update_in(cx, |app, w, cx| {
+        app.open_reset_dialog(w, cx);
+        let a = reset_req(app);
+        app.set_reset_preset(groups::ResetPreset::Latest, w, cx);
+        (a, reset_req(app))
+    });
+    assert_ne!(a, b);
+    rig.view.update_in(cx, |app, w, cx| {
+        // A answers while B is still loading: ignored, B stays pending.
+        let m = plan_msg(app, a, 1, "earliest");
+        app.handle(m, cx);
+        assert_eq!(plan_id(app), None);
+        // B answers, then A arrives after it.
+        let m = plan_msg(app, b, 2, "latest");
+        app.handle(m, cx);
+        let m = plan_msg(app, a, 1, "earliest");
+        app.handle(m, cx);
+        assert_eq!(plan_id(app), Some(2), "latest stays");
+        // Apply sends exactly B's plan.
+        app.dialog_confirm(w, cx, true);
+    });
+    assert!(
+        rig.drain_raw()
+            .iter()
+            .any(|c| matches!(c, Cmd::ApplyReset(_, _, 2, _))),
+    );
+}
+
+#[gpui::test]
+fn mutation_answers_only_reach_the_dialog_that_sent_them(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 3, false));
+    rig.drain();
+    // First delete (X) is started, then the dialog is closed with Esc while it runs.
+    let x = rig.view.update_in(cx, |app, w, cx| {
+        app.open_delete_offsets_dialog(w, cx);
+        app.dialog_confirm(w, cx, true);
+        let x = mutation_req(app);
+        assert!(app.close_dialog(w, cx));
+        x
+    });
+    // A second dialog starts its own delete (Y).
+    let y = rig.view.update_in(cx, |app, w, cx| {
+        app.open_delete_offsets_dialog(w, cx);
+        app.dialog_confirm(w, cx, true);
+        mutation_req(app)
+    });
+    assert_ne!(x, y);
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
+        // X fails late: Y's dialog is untouched, the failure is shown as a toast.
+        let m = mutation_msg(app, MutationKind::DeleteOffsets, "g-0001", x, Err("boom"));
+        app.handle(m, cx);
+        app.drain_pending(w, cx);
+        match app.group_detail.as_ref().unwrap().dialog.as_ref() {
+            Some(Dialog::DeleteOffsets {
+                busy, error, req, ..
+            }) => {
+                assert!(*busy && error.is_none() && *req == y);
+            }
+            _ => panic!("dialog stays"),
+        }
+        assert!(toast_text(app).contains("boom"), "{}", toast_text(app));
+        // X succeeds late: Y's dialog stays open too.
+        let m = mutation_msg(
+            app,
+            MutationKind::DeleteOffsets,
+            "g-0001",
+            x,
+            Ok("Deleted offsets of g-0001"),
+        );
+        app.handle(m, cx);
+        app.drain_pending(w, cx);
+        assert!(matches!(
+            app.group_detail.as_ref().unwrap().dialog.as_ref(),
+            Some(Dialog::DeleteOffsets { busy: true, .. })
+        ));
+        // Y's own answer closes it.
+        let m = mutation_msg(
+            app,
+            MutationKind::DeleteOffsets,
+            "g-0001",
+            y,
+            Ok("Deleted offsets of g-0001"),
+        );
+        app.handle(m, cx);
+        app.drain_pending(w, cx);
+        assert!(app.group_detail.as_ref().unwrap().dialog.is_none());
+    });
+}
+
+#[gpui::test]
+fn deleting_a_group_you_left_does_not_pull_you_back(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 2, false));
+    let req = rig.view.update_in(cx, |app, w, cx| {
+        app.open_delete_group_dialog(w, cx);
+        let Some(Dialog::DeleteGroup { confirm, .. }) =
+            app.group_detail.as_ref().unwrap().dialog.as_ref()
+        else {
+            panic!()
+        };
+        confirm.update(cx, |t, cx| t.set_text("g-0001", cx));
+        app.dialog_confirm(w, cx, true);
+        mutation_req(app)
+    });
+    // Meanwhile the user opened another group.
+    let mut other = offsets("orders", 2, false);
+    other.name = "g-0002".into();
+    open_detail(&mut rig, cx, "g-0002", other);
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
+        app.groups.loading = false;
+        app.groups.requested = None;
+        let m = mutation_msg(
+            app,
+            MutationKind::DeleteGroup,
+            "g-0001",
+            req,
+            Ok("Deleted group g-0001"),
+        );
+        app.handle(m, cx);
+        app.drain_pending(w, cx);
+        assert!(app.view == View::GroupDetail);
+        assert_eq!(app.group_detail.as_ref().unwrap().name, "g-0002");
+        assert!(toast_text(app).contains("Deleted group g-0001"));
+    });
+    assert!(
+        rig.drain().iter().any(|c| c.contains("ListGroups")),
+        "the list is refreshed"
+    );
+}
+
+#[gpui::test]
+fn two_mutation_answers_in_one_batch_are_both_applied(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    open_detail(&mut rig, cx, "g-0001", offsets("orders", 2, false));
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
+        app.open_delete_offsets_dialog(w, cx);
+        app.dialog_confirm(w, cx, true);
+        let x = mutation_req(app);
+        // Both answers arrive before the next frame: the dialog's own one, then
+        // a failure of an earlier request nobody waits for any more.
+        let m = mutation_msg(
+            app,
+            MutationKind::DeleteOffsets,
+            "g-0001",
+            x,
+            Ok("Deleted offsets of g-0001"),
+        );
+        app.handle(m, cx);
+        let m = mutation_msg(
+            app,
+            MutationKind::ResetOffsets,
+            "g-0001",
+            x + 100,
+            Err("late failure"),
+        );
+        app.handle(m, cx);
+        app.drain_pending(w, cx);
+        assert!(app.group_detail.as_ref().unwrap().dialog.is_none());
+        assert!(
+            toast_text(app).contains("late failure"),
+            "{}",
+            toast_text(app)
+        );
+        // An answer for another cluster names it instead of vanishing.
+        let other = (app.cluster + 1) % app.clusters.len();
+        let name = app.clusters[other].name.clone();
+        app.handle(
+            Msg::Mutation {
+                cluster: other,
+                kind: MutationKind::DeleteGroup,
+                group: "g-0001".into(),
+                req: 1,
+                result: Ok("Deleted group g-0001".into()),
+            },
+            cx,
+        );
+        app.drain_pending(w, cx);
+        assert!(toast_text(app).starts_with(&name), "{}", toast_text(app));
+        assert!(app.view == View::GroupDetail);
+    });
+}
+
+#[gpui::test]
+fn jump_from_a_group_without_lag_selects_the_last_record(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    let mut detail = offsets("orders", 1, false);
+    detail.offsets[0].committed = Some(500);
+    detail.offsets[0].end = 500;
+    detail.offsets[0].lag = Some(0);
+    open_detail(&mut rig, cx, "g-0001", detail);
+    rig.drain();
+    rig.view
+        .update_in(cx, |app, w, cx| app.open_selected_partition(w, cx));
+    let sent = rig.drain_raw();
+    assert!(sent.iter().any(|c| matches!(
+        c,
+        Cmd::Open {
+            focus: Some((0, 500)),
+            ..
+        }
+    )));
+    rig.view.update_in(cx, |app, _w, cx| {
+        let session = app.session;
+        let mut b = Batch::with_capacity(200, 4096);
+        for o in 300..500 {
+            b.push(o, 0, o, Some(b"k"), Some(b"{}"), None);
+        }
+        app.handle(Msg::Records { session, batch: b }, cx);
+        assert!(!app.msgs.as_ref().unwrap().focus_done, "waits for the end");
+        app.handle(Msg::Loaded { session }, cx);
+        let m = app.msgs.as_ref().unwrap();
+        let ix = m.sel.expect("selected");
+        assert_eq!(m.store.get(ix).unwrap().meta.offset, 499);
+        assert!(m.focus_done && !m.follow);
     });
 }
 
@@ -1363,6 +1734,7 @@ fn enter_arms_a_reset_and_the_button_applies(cx: &mut TestAppContext) {
             Msg::Plan {
                 cluster: c,
                 group: "g-0001".into(),
+                req: reset_req(app),
                 result: Ok(plan),
             },
             cx,
@@ -1408,6 +1780,7 @@ fn enter_arms_a_reset_and_the_button_applies(cx: &mut TestAppContext) {
             Msg::Plan {
                 cluster: c,
                 group: "g-0001".into(),
+                req: reset_req(app),
                 result: Ok(plan),
             },
             cx,

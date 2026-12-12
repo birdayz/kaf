@@ -51,16 +51,22 @@ fn flavor(r: &kaf_doctor::Report) -> &Flavor {
 }
 
 #[tokio::test]
-async fn apache_kafka_passes() {
+async fn configured_broker_passes() {
     let Some(b) = env("KAF_TEST_BROKERS") else {
         return;
     };
     let r = all_ok(&format!("brokers: [{b}]")).await;
-    assert!(
-        matches!(flavor(&r), Flavor::ApacheKafka | Flavor::Kafka),
-        "{:?}",
-        flavor(&r)
-    );
+    // In a Redpanda compatibility row the whole suite, not just the
+    // Redpanda-specific tests, runs against the same broker.
+    if std::env::var("KAF_TEST_REDPANDA_BROKERS").as_ref() == Ok(&b) {
+        assert!(matches!(flavor(&r), Flavor::Redpanda), "{:?}", flavor(&r));
+    } else {
+        assert!(
+            matches!(flavor(&r), Flavor::ApacheKafka | Flavor::Kafka),
+            "{:?}",
+            flavor(&r)
+        );
+    }
     assert_eq!(step(&r, Check::Tls).status, Status::Skip);
     assert_eq!(step(&r, Check::SaslHandshake).status, Status::Skip);
 }

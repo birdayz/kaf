@@ -93,7 +93,7 @@ Dropped without a replacement: sarama logging (`-v` is now kaf's own debug log),
 | `consume` | `--proto-type T --key-proto-type T` | = |  | help, `proto_and_msgpack` |
 | `consume` | `--decode-msgpack` | = | Alias of `--value-format msgpack`. | help, `proto_and_msgpack` |
 | `consume` | `-p, --partitions P,P` | = |  | help, `consume_flags` |
-| `consume` | `-l, --limit-messages N` | = | Per partition, as in 0.2; `--max-messages` caps the total. | help, `consume_flags` |
+| `consume` | `-l, --limit-messages N` | = | Per partition, as in 0.2 (`-l 0` is unlimited, the 0.2 default); `--max-messages` caps the total (`--max-messages 0` prints nothing and exits at once). | help, `consume_flags` |
 | `consume` | `-g, --group G / --commit` | Δ | Without `-f` a group consumer stops at the end of the partitions like a plain one (0.2 never returned). | help, `consume_flags` |
 | `consume` | `--header KEY:VALUE[,KEY:VALUE]` | Δ | A record matches when every filter matches one of its headers. 0.2 required every header of the record to be one of the filters, so a record with an extra header never matched. A comma starts a new filter only before `KEY:`, so values may contain commas. | help, `consume_flags` |
 | `consume` | `--read-committed` | = |  | help, `consume_flags` |
@@ -174,7 +174,7 @@ Run verbatim by `readme_examples` (topic, group and broker names are replaced by
 ## Differences that are not flags
 
 - **Output**: table columns are stable (new ones are appended; `groups`: CONSUMERS is now MEMBERS); `consume -o json-each-row` keeps the 0.2 schema (RFC 0002, RFC 0009). Diagnostics and the produce summary go to stderr.
-- **Exit codes**: failures exit 1, usage errors 2 (0.2 printed errors to stdout and exited 1).
+- **Exit codes**: exit 0 on success, 1 for general failures, 2 for usage errors, 3 not found, 4 authentication or authorization failure, 5 partial failure (0.2 printed errors to stdout and exited 1 for everything).
 - **Confirmations**: destructive commands confirm on a terminal and never run on a pipe without `-y` (0.2: `topic delete` and `group delete` never asked).
 - **json-each-row**: a record without a key has `"key":null` (0.2 wrote `""`); `produce --input json-each-row` reads both.
 - **Config**: 0.2 files load unchanged (every `examples/*.yaml` of 0.2 is part of the suite).

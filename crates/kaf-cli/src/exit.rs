@@ -55,6 +55,25 @@ pub fn with_message(e: impl Into<anyhow::Error>, message: String) -> anyhow::Err
     anyhow::Error::new(Coded { message, code })
 }
 
+/// The message printed for an error: its chain joined with ": " (like anyhow's
+/// `{:#}`), without a cause that is identical to the message so far or already its complete
+/// trailing ": cause" (an incidental substring is kept). Errors whose Display
+/// embeds their `#[source]` (`#[error("...: {source}")]`) would otherwise print
+/// the cause twice. The typed chain itself is untouched, so [`code`] still sees it.
+pub fn chain_message(e: &anyhow::Error) -> String {
+    let mut msg = String::new();
+    for cause in e.chain() {
+        let text = cause.to_string();
+        if msg.is_empty() {
+            msg = text;
+        } else if msg != text && !msg.ends_with(&format!(": {text}")) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+    }
+    msg
+}
+
 /// The exit code for an error, from the first typed cause in its chain.
 pub fn code(e: &anyhow::Error) -> u8 {
     for cause in e.chain() {
@@ -124,6 +143,43 @@ mod tests {
             code(&anyhow::Error::new(PartialFailure("x".into()))),
             PARTIAL
         );
+    }
+
+    #[test]
+    fn embedded_source_is_printed_once() {
+        use kaf_core::profile::ProfileError;
+        use kaf_core::secret::SecretError;
+        let e = anyhow::Error::new(ProfileError::Secret {
+            cluster: "a".into(),
+            source: SecretError::Command {
+                reason: "exit status: 23".into(),
+            },
+        });
+        let msg = chain_message(&e);
+        assert_eq!(
+            msg,
+            "cluster \"a\": secret command failed: exit status: 23; check the cmd: reference in the cluster config"
+        );
+        assert_eq!(code(&e), ERROR);
+        // Unrelated context and distinct causes are kept, in order.
+        let e = e.context("loading profile");
+        assert!(chain_message(&e).starts_with("loading profile: cluster \"a\": secret"));
+        let e = anyhow::Error::new(ClientError::Auth("bad".into())).context("while listing");
+        assert_eq!(
+            chain_message(&e),
+            format!("while listing: {}", ClientError::Auth("bad".into()))
+        );
+        assert_eq!(code(&e), AUTH);
+    }
+
+    #[test]
+    fn incidental_substrings_are_kept() {
+        // "disk" occurs inside the outer text but is not its trailing ": disk".
+        let e = anyhow::Error::new(std::io::Error::other("disk")).context("disk full on node 1");
+        assert_eq!(chain_message(&e), "disk full on node 1: disk");
+        // An identical cause is dropped.
+        let e = anyhow::Error::new(std::io::Error::other("boom")).context("boom");
+        assert_eq!(chain_message(&e), "boom");
     }
 
     #[test]

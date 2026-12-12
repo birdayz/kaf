@@ -270,7 +270,7 @@ fn starts_filter(rest: &str) -> bool {
         .is_some_and(|(k, _)| !k.is_empty() && !k.contains(|c: char| c == ',' || c.is_whitespace()))
 }
 
-pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
+pub async fn consume(ctx: &Ctx, mut a: ConsumeArgs) -> anyhow::Result<()> {
     let (format, delimiter) = a.output.resolve(ctx)?;
     let filter = RecordFilter {
         key: a.filter.key.as_ref().map(|k| k.as_bytes().to_vec()),
@@ -296,9 +296,16 @@ pub async fn consume(ctx: &Ctx, a: ConsumeArgs) -> anyhow::Result<()> {
     let diag = io::stderr().is_terminal();
     // Before connecting: bad .proto files or proto types fail fast.
     let (decoder, codec) = a.decode.build(ctx)?;
-    // Even --follow must terminate immediately at a zero limit. Don't join
-    // (and rebalance) a group when no records can be consumed or committed.
-    if a.max_messages == Some(0) || a.limit_messages == Some(0) {
+    // `-l 0` is "no limit", as in kaf 0.2 (the flag's default was 0 and only a
+    // positive value limited), so a script that passes the default explicitly
+    // keeps reading everything.
+    if a.limit_messages == Some(0) {
+        a.limit_messages = None;
+    }
+    // `--max-messages 0` (new in kaf 2) can never print anything, so even
+    // --follow ends immediately, before connecting: no group is joined (which
+    // would rebalance its members) and nothing is committed.
+    if a.max_messages == Some(0) {
         return Ok(());
     }
 
