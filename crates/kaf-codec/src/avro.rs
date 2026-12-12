@@ -142,6 +142,15 @@ impl AvroCodec {
         self.to_json(&value, &self.schema, style)
     }
 
+    /// Check duplicates before a JSON object can collapse into a map and
+    /// hide a malformed big-decimal, just as on the binary read path.
+    pub(crate) fn check_input_keys(&self, bytes: &[u8]) -> Result<(), String> {
+        if self.check_map_keys {
+            serde_json::from_slice::<unique_keys::UniqueKeys>(bytes).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Encodes JSON as a Confluent Avro payload. Numeric strings are decimals.
     pub fn encode(&self, json: &Json) -> Result<Vec<u8>, String> {
         self.encode_with_style(json, AvroJson::Plain)
@@ -438,51 +447,51 @@ impl AvroCodec {
                         .map(|i| AV::Union(i as u32, Box::new(AV::Null)))
                         .ok_or_else(|| mismatch("a non-null value"));
                 }
-                // Avro JSON: {"branch": value}. Plain input also accepts this
-                // shorthand, but the object itself may be a record or map.
+                // Plain JSON and defaults contain unwrapped values. In particular,
+                // {"map":{}} may be a literal entry, even if {} also fits the branch.
+                let mut errors = Vec::new();
+                if style != InputStyle::Avro {
+                    for (i, v) in variants.iter().enumerate() {
+                        if matches!(v, Schema::Null) {
+                            continue;
+                        }
+                        match self.json_to_avro(j, v, path, style) {
+                            Ok(x) => return Ok(AV::Union(i as u32, Box::new(x))),
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                }
+                // Plain input accepts Avro's tag shorthand only as a fallback.
                 if style != InputStyle::SchemaDefault
                     && let Json::Object(o) = j
                     && o.len() == 1
                     && let Some((k, inner)) = o.iter().next()
                 {
-                    // A short name must never shadow an exact match (ns.D vs D).
                     let mut short = None;
-                    let mut exact = None;
                     let mut ambiguous = false;
                     for (i, v) in variants.iter().enumerate() {
                         let name = self.branch_name(self.resolve(v)?)?;
                         if name == *k {
-                            exact = Some(i);
-                            break;
+                            let x = self.json_to_avro(inner, v, path, style)?;
+                            return Ok(AV::Union(i as u32, Box::new(x)));
                         }
                         if name.rsplit('.').next() == Some(k.as_str()) && short.replace(i).is_some()
                         {
                             ambiguous = true;
                         }
                     }
-                    if exact.is_none() && ambiguous {
-                        if style == InputStyle::Avro {
-                            return Err(format!(
-                                "{path}: ambiguous union branch {k:?}; use the full name"
-                            ));
-                        }
-                    } else if let Some(i) = exact.or(short) {
-                        match self.json_to_avro(inner, &variants[i], path, style) {
-                            Ok(x) => return Ok(AV::Union(i as u32, Box::new(x))),
-                            Err(e) if style == InputStyle::Avro => return Err(e),
-                            Err(_) => {} // Plain JSON may be an unwrapped record.
-                        }
+                    if ambiguous {
+                        return Err(format!(
+                            "{path}: ambiguous union branch {k:?}; use the full name"
+                        ));
+                    }
+                    if let Some(i) = short {
+                        let x = self.json_to_avro(inner, &variants[i], path, style)?;
+                        return Ok(AV::Union(i as u32, Box::new(x)));
                     }
                 }
-                let mut errors = Vec::new();
-                for (i, v) in variants.iter().enumerate() {
-                    if matches!(v, Schema::Null) {
-                        continue;
-                    }
-                    match self.json_to_avro(j, v, path, style) {
-                        Ok(x) => return Ok(AV::Union(i as u32, Box::new(x))),
-                        Err(e) => errors.push(e),
-                    }
+                if style == InputStyle::Avro {
+                    return Err(mismatch("a tagged Avro union branch"));
                 }
                 Err(format!(
                     "{path}: value matches no branch of the union: {}",
@@ -1248,6 +1257,23 @@ mod tests {
     }
 
     #[test]
+    fn map_keys_that_also_form_valid_union_tags_survive_replay() {
+        let c = AvroCodec::parse(r#"{"type":"record","name":"R","fields":[
+            {"name":"m","type":[{"type":"map","values":{"type":"map","values":"string"}},"null"],"default":{"map":{}}},
+            {"name":"s","type":[{"type":"map","values":"string"},"string"],"default":{"string":"hello"}}]}"#, &[]).unwrap();
+        let plain = json!({"m":{"map":{}}, "s":{"string":"hello"}});
+        let tagged = json!({"m":{"map":{"map":{}}}, "s":{"map":{"string":"hello"}}});
+        for (style, expected) in [(AvroJson::Plain, plain), (AvroJson::Avro, tagged)] {
+            let wire = c.encode_with_style(&json!({}), style).unwrap();
+            assert_eq!(wire[0], 0);
+            assert_eq!(wire[8], 0); // s is a map, not the string branch
+            let decoded = c.decode(&wire, style).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(c.encode_with_style(&decoded, style).unwrap(), wire);
+        }
+    }
+
+    #[test]
     fn big_decimal_validates_lengths_scale_and_nested_bytes() {
         let root =
             AvroCodec::parse(r#"{"type":"bytes","logicalType":"big-decimal"}"#, &[]).unwrap();
@@ -1349,6 +1375,22 @@ mod tests {
         let duplicate = [2, 4, 2, b'k', 2, 2, 2, 2, b'k', 0, 0, 0];
         let err = c.decode(&duplicate, AvroJson::Plain).unwrap_err();
         assert!(err.contains("duplicate Avro map key"), "{err}");
+    }
+
+    #[test]
+    fn only_a_referenced_record_contains_a_map() {
+        let reference = r#"{"type":"record","name":"Amounts","fields":[
+            {"name":"m","type":{"type":"map","values":{"type":"bytes","logicalType":"big-decimal"}}}]}"#;
+        let c = AvroCodec::parse(
+            r#"{"type":"record","name":"R","fields":[{"name":"a","type":"Amounts"}]}"#,
+            &[reference],
+        )
+        .unwrap();
+        let duplicate = [4, 2, b'k', 2, 2, 2, b'k', 6, 2, 1, 0, 0];
+        for style in [AvroJson::Plain, AvroJson::Avro] {
+            let err = c.decode(&duplicate, style).unwrap_err();
+            assert!(err.contains("duplicate Avro map key"), "{err}");
+        }
     }
 
     #[test]

@@ -175,7 +175,10 @@ enum SchemaKey {
 
 #[derive(Debug)]
 struct Entry {
-    compiled: Compiled,
+    format: SchemaType,
+    // Protected entries keep their identity and mask even on preparation
+    // failure. Ordinary preparation failures are cached as lookup errors.
+    compiled: Result<Compiled, &'static str>,
     /// Encryption rules of the schema (RFC 0005 "Data contracts").
     contract: Option<Contract>,
     context: String,
@@ -326,7 +329,7 @@ impl Decoder {
                         match self.cached_entry(frame.id) {
                             Ok(entry) => {
                                 let decoded = if let Some(want) = mode.expected()
-                                    && want != entry.compiled.schema_type()
+                                    && want != entry.format
                                 {
                                     Err(format!(
                                         "expected {}; use --{what}-format auto",
@@ -353,8 +356,7 @@ impl Decoder {
                                     Err(e) => {
                                         let msg = format!(
                                             "{what} of topic {topic}: {} payload does not decode with schema {}: {e}",
-                                            entry.compiled.schema_type(),
-                                            frame.id
+                                            entry.format, frame.id
                                         );
                                         if entry.contract.is_some() {
                                             // Never pass protected data to local or raw rendering.
@@ -487,6 +489,16 @@ impl Decoder {
         }
 
         if let Some(desc) = local {
+            let reserved = if is_key {
+                wire::KEY_SCHEMA_ID_HEADER
+            } else {
+                wire::VALUE_SCHEMA_ID_HEADER
+            };
+            if headers.iter().any(|(name, _)| name.as_ref() == reserved) {
+                return Err(CodecError::Decode(format!(
+                    "{what} of topic {topic} has an invalid {reserved} header; cannot treat it as unframed Protobuf"
+                )));
+            }
             return protobuf::decode(desc, bytes)
                 .map(|value| {
                     Some(Decoded {
@@ -541,28 +553,46 @@ impl Decoder {
             SchemaId::Id(i) => reg.schema_by_id_any_context(i).await?,
             SchemaId::Guid(g) => (DEFAULT_CONTEXT.to_string(), reg.schema_by_guid(g).await?),
         };
-        let compiled = Compiled::from_registry(
-            reg,
-            schema.schema_type,
-            &schema.schema,
-            &schema.references,
-            &context,
-            &id.to_string(),
-        )
-        .await?;
+        let protected = Contract::enabled(schema.rule_set.as_ref());
+        let prepared = reg
+            .resolve_references(&schema.references, &context)
+            .await
+            .map_err(CodecError::from)
+            .and_then(|refs| {
+                let compiled =
+                    Compiled::compile(schema.schema_type, &schema.schema, &refs, &id.to_string())?;
+                let contract = if protected {
+                    let mask = match &compiled {
+                        Compiled::Protobuf(p) => {
+                            Contract::of_protobuf(&schema, p.file().parent_pool())
+                        }
+                        _ => {
+                            let named: Vec<_> = refs
+                                .iter()
+                                .map(|r| (r.name.as_str(), r.info.schema.as_str()))
+                                .collect();
+                            Contract::of_named(&schema, &named)
+                        }
+                    };
+                    Some(mask.unwrap_or_else(Contract::whole))
+                } else {
+                    None
+                };
+                Ok((compiled, contract))
+            });
+        let (compiled, contract) = match prepared {
+            Ok((compiled, contract)) => (Ok(compiled), contract),
+            Err(_) if protected => (
+                Err(
+                    "cannot prepare protected writer schema; check schema syntax and access to its references",
+                ),
+                Some(Contract::whole()),
+            ),
+            Err(e) => return Err(e),
+        };
         let (num, guid) = match id {
             SchemaId::Id(i) => (Some(i), schema.guid.clone()),
             SchemaId::Guid(g) => (schema.id, Some(g.to_string())),
-        };
-        let contract = if schema.rule_set.is_some() {
-            let refs = reg.resolve_references(&schema.references, &context).await?;
-            let texts: Vec<&str> = refs.iter().map(|r| r.info.schema.as_str()).collect();
-            match &compiled {
-                Compiled::Protobuf(p) => Contract::of_protobuf(&schema, p.file().parent_pool()),
-                _ => Contract::of(&schema, &texts),
-            }
-        } else {
-            None
         };
         if let Some(c) = &contract {
             self.warn_once(
@@ -575,6 +605,7 @@ impl Decoder {
             );
         }
         Ok(Entry {
+            format: schema.schema_type,
             compiled,
             contract,
             context,
@@ -584,6 +615,7 @@ impl Decoder {
     }
 
     fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
+        let compiled = entry.compiled.as_ref().map_err(|e| e.to_string())?;
         let payload = frame.payload;
         let encrypted_payload = entry.contract.as_ref().is_some_and(|c| c.payload);
         // Validators and decoders may include offending values in errors. Drop
@@ -596,10 +628,10 @@ impl Decoder {
                 error
             }
         };
-        if !frame.header_indexes.is_empty() && !matches!(entry.compiled, Compiled::Protobuf(_)) {
+        if !frame.header_indexes.is_empty() && !matches!(compiled, Compiled::Protobuf(_)) {
             return Err("unexpected bytes after a non-Protobuf schema header ID".into());
         }
-        let (mut value, message_type) = match &entry.compiled {
+        let (mut value, message_type) = match compiled {
             Compiled::Protobuf(p) => {
                 let selected = frame
                     .protobuf_parts()
@@ -669,7 +701,7 @@ impl Decoder {
         encrypted: Vec<String>,
     ) -> SchemaRef {
         let mut r = SchemaRef {
-            format: entry.compiled.schema_type(),
+            format: entry.format,
             id: entry.id,
             guid: entry.guid.clone(),
             subject: None,

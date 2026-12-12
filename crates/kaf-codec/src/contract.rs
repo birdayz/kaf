@@ -41,8 +41,26 @@ pub struct Contract {
 }
 
 impl Contract {
+    /// Protection is known as soon as the ID lookup returns, before any
+    /// references are fetched or the writer schema is compiled.
+    pub(crate) fn enabled(rules: Option<&Json>) -> bool {
+        rules.is_some_and(|r| rules_of_type(r, "ENCRYPT") || rules_of_type(r, "ENCRYPT_PAYLOAD"))
+    }
+
+    pub(crate) fn whole() -> Self {
+        Self {
+            payload: true,
+            ..Default::default()
+        }
+    }
+
     /// The contract of a registry schema, or `None` without encryption rules.
     pub fn of(schema: &Schema, references: &[&str]) -> Option<Self> {
+        let refs: Vec<_> = references.iter().map(|text| ("", *text)).collect();
+        Self::of_named(schema, &refs)
+    }
+
+    pub(crate) fn of_named(schema: &Schema, references: &[(&str, &str)]) -> Option<Self> {
         let rules = schema.rule_set.as_ref()?;
         let tags = encrypt_tags(rules)?;
         let payload = rules_of_type(rules, "ENCRYPT_PAYLOAD");
@@ -52,7 +70,7 @@ impl Contract {
             ..Default::default()
         };
         if tags.is_empty() {
-            return (c.payload).then_some(c);
+            return Some(Self::whole());
         }
         let ctx = Ctx {
             tags: &tags,
@@ -60,7 +78,11 @@ impl Contract {
         };
         match schema.schema_type {
             SchemaType::Avro => {
-                for text in references.iter().copied().chain([schema.schema.as_str()]) {
+                for text in references
+                    .iter()
+                    .map(|(_, text)| *text)
+                    .chain([schema.schema.as_str()])
+                {
                     if let Ok(j) = serde_json::from_str::<Json>(text) {
                         let m = avro_mask(&ctx, &j, "", &mut c.named);
                         c.root = m;
@@ -68,9 +90,7 @@ impl Contract {
                 }
             }
             SchemaType::Json => {
-                if let Ok(j) = serde_json::from_str::<Json>(&schema.schema) {
-                    c.root = json_mask(&ctx, &j, &j);
-                }
+                c.root = json_mask(&ctx, &schema.schema, references).ok().flatten();
             }
             SchemaType::Protobuf => {}
         }
@@ -109,9 +129,16 @@ impl Contract {
         for (name, mask) in &self.named {
             collect_paths(mask, name, &mut fields);
         }
+        if let Some(root) = &self.root {
+            collect_paths(root, "$", &mut fields);
+        }
         fields.sort();
         self.fields = fields;
-        (self.payload || self.root.is_some() || !self.named.is_empty()).then_some(self)
+        // A missing mask is not evidence that the data is safe to show.
+        if self.fields.is_empty() {
+            return Some(Self::whole());
+        }
+        Some(self)
     }
 
     /// Replaces encrypted fields of an Avro or JSON Schema value; returns the
@@ -381,28 +408,80 @@ fn qualify(name: &str, ns: &str) -> String {
 
 // ---- JSON Schema ----
 
-fn json_mask(ctx: &Ctx, s: &Json, root: &Json) -> Option<Mask> {
-    let o = s.as_object()?;
-    if let Some(r) = o.get("$ref").and_then(Json::as_str)
-        && let Some(path) = r.strip_prefix('#')
-        && let Some(target) = root.pointer(path)
-        && !path.is_empty()
-    {
-        // Resolved inline; recursion through self-references stops at depth 8.
-        return json_mask_depth(ctx, target, root, 0);
+/// Resolve only registered resources and JSON pointers. If we cannot trace
+/// every branch (e.g. recursive refs), discard the partial mask, not the rule.
+fn json_mask(ctx: &Ctx, schema: &str, references: &[(&str, &str)]) -> Result<Option<Mask>, ()> {
+    let root = serde_json::from_str(schema).map_err(|_| ())?;
+    let mut docs = HashMap::new();
+    for &(name, text) in references {
+        let doc = serde_json::from_str(text).map_err(|_| ())?;
+        if name.is_empty() || docs.insert(name, doc).is_some() {
+            return Err(());
+        }
     }
-    json_mask_depth(ctx, s, root, 0)
+    let mut budget = 4096;
+    json_mask_node(ctx, &root, &root, &docs, 0, &mut budget)
 }
 
-fn json_mask_depth(ctx: &Ctx, s: &Json, root: &Json, depth: usize) -> Option<Mask> {
-    if depth > 8 {
-        return None;
+fn json_mask_node(
+    ctx: &Ctx,
+    s: &Json,
+    root: &Json,
+    docs: &HashMap<&str, Json>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Option<Mask>, ()> {
+    if depth > 32 || *budget == 0 {
+        return Err(());
     }
-    let o = s.as_object()?;
-    if let Some(r) = o.get("$ref").and_then(Json::as_str)
-        && let Some(target) = r.strip_prefix('#').and_then(|p| root.pointer(p))
+    *budget -= 1;
+    let Some(o) = s.as_object() else {
+        return Ok(None);
+    };
+    if ctx.covers(str_list(o.get("confluent:tags")), "") {
+        return Ok(Some(Mask::Encrypted));
+    }
+    // Unsupported schema applicators can hide fields even when a sibling's
+    // mask is known. Fall back to the whole side rather than part of it.
+    if [
+        "$dynamicRef",
+        "$recursiveRef",
+        "patternProperties",
+        "prefixItems",
+        "if",
+        "then",
+        "else",
+        "contains",
+        "dependentSchemas",
+        "dependencies",
+        "not",
+        "additionalItems",
+    ]
+    .iter()
+    .any(|k| o.contains_key(*k))
+        || [
+            "additionalProperties",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+        ]
+        .iter()
+        .any(|k| o.get(*k).is_some_and(Json::is_object))
+        || o.get("items").is_some_and(Json::is_array)
     {
-        return json_mask_depth(ctx, target, root, depth + 1);
+        return Err(());
+    }
+    let mut parts = Vec::new();
+    if let Some(r) = o.get("$ref").and_then(Json::as_str) {
+        let (name, path) = r.split_once('#').unwrap_or((r, ""));
+        let doc = if name.is_empty() {
+            root
+        } else {
+            docs.get(name).ok_or(())?
+        };
+        let target = doc.pointer(path).ok_or(())?;
+        if let Some(m) = json_mask_node(ctx, target, doc, docs, depth + 1, budget)? {
+            parts.push(m);
+        }
     }
     let title = o.get("title").and_then(Json::as_str).unwrap_or_default();
     let mut fields = Vec::new();
@@ -415,32 +494,30 @@ fn json_mask_depth(ctx: &Ctx, s: &Json, root: &Json, depth: usize) -> Option<Mas
         let key = format!("{title}.{name}");
         if ctx.covers(str_list(p.get("confluent:tags")), &key) {
             fields.push((name.clone(), Mask::Encrypted));
-        } else if let Some(m) = json_mask_depth(ctx, p, root, depth + 1) {
+        } else if let Some(m) = json_mask_node(ctx, p, root, docs, depth + 1, budget)? {
             fields.push((name.clone(), m));
         }
     }
-    let mut parts = Vec::new();
     if !fields.is_empty() {
         parts.push(Mask::Record(fields));
     }
-    if let Some(m) = o
-        .get("items")
-        .and_then(|i| json_mask_depth(ctx, i, root, depth + 1))
+    if let Some(items) = o.get("items")
+        && let Some(m) = json_mask_node(ctx, items, root, docs, depth + 1, budget)?
     {
         parts.push(Mask::Items(Box::new(m)));
     }
     for k in ["allOf", "anyOf", "oneOf"] {
         for b in o.get(k).and_then(Json::as_array).into_iter().flatten() {
-            if let Some(m) = json_mask_depth(ctx, b, root, depth + 1) {
+            if let Some(m) = json_mask_node(ctx, b, root, docs, depth + 1, budget)? {
                 parts.push(m);
             }
         }
     }
-    match parts.len() {
+    Ok(match parts.len() {
         0 => None,
         1 => parts.pop(),
         _ => Some(Mask::Union(parts)),
-    }
+    })
 }
 
 // ---- Protobuf ----

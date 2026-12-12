@@ -97,7 +97,10 @@ Decoded records carry schema info in structured outputs:
                  "version":3,"context":".","source":"prefix-v0"}
 ```
 
-(`subject`/`version` resolved lazily; `source` = `header`, `prefix-v0`, `prefix-v1`.)
+`subject` and `version` are resolved lazily. `source` is `header`, `prefix-v0`,
+`prefix-v1` or `local`. For `local`, an `id` or `guid` means that local
+Protobuf descriptors decoded a registry frame. Neither is present on a bare
+local message. See JSONL replay below before copying framed messages.
 
 ## Encoding (produce)
 
@@ -230,6 +233,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   JSONL can carry binary data. With `--avro-json`, `key_schema.avro_json` or
   `value_schema.avro_json` is true. This distinguishes physical decimal bytes
   (e.g. `"1"` = 0x31, or 0.49 at scale 2) from decimal text (`"1"` = 1.00).
+  Plain input tries the unwrapped value first, then a branch tag. Schema
+  defaults are unwrapped physical values. Use Avro JSON when multiple union
+  branches accept the same plain value. When a schema contains both maps
+  and big-decimals, kaf rejects duplicate map keys before accepting binary
+  records or JSON input so an earlier invalid field cannot be overwritten.
   Fields missing from the input take the schema default, or null for nullable
   unions; unknown fields are errors. Like Confluent's Java Avro serializer, kaf
   writes a top-level `bytes` schema (including bytes-backed logical types) without
@@ -272,10 +280,15 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   rule's tags (`confluent:tags` on Avro/JSON Schema fields,
   `(confluent.field_meta).tags` on Protobuf fields, or `metadata.tags` entries keyed
   `full.Record.name.field`). `ENCRYPT_PAYLOAD` shows the whole value as
-  `<encrypted>`. `value_schema.encrypted` lists the paths, one warning is printed per
-  schema, and `produce` refuses to re-encode records with encrypted fields even
-  with explicit schema selectors (use `consume --exact` to copy the bytes).
-  kaf never decrypts.
+  `<encrypted>`. kaf follows registered JSON Schema references by name and
+  JSON pointer. Once the registry reports encryption rules, an unavailable
+  reference, invalid writer schema or indeterminate field mask means the
+  entire side is masked. `key_schema.encrypted` and `value_schema.encrypted`
+  list the paths (`$` for the whole side). kaf warns once per schema and
+  omits payload details from codec errors on both consume and produce.
+  `produce` refuses to re-encode masked records even with explicit schema
+  selectors (use `consume --exact` to copy the bytes). kaf does not execute
+  encryption or decryption rules.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
   version, id, guid, type, schema, references, metadata, rule set). **`import`**
   registers versions references-first and rewrites reference versions to the
@@ -284,8 +297,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   (incl. `message_type` for Protobuf). For registry-resolved keys and values,
   `produce --input jsonl` uses the same ID and placement. Explicit schema
   selectors and `--schema-id-in` override the recorded settings. On automatic
-  replay a numeric lookup must match the input GUID, or the input context
-  when no GUID was recorded. An explicit schema selector replaces that
+  replay the recorded format must match, and a numeric lookup must match
+  the input GUID, or the input context when no GUID was recorded. Without a
+  GUID, two registries can have different schemas of the same type at the
+  same context and ID. An explicit schema selector replaces that
   identity check. Replacing ordinary headers with `-H` preserves each replayed
   schema header's ID kind. Replacing a key removes its inherited schema headers.
   Use `consume --exact -o jsonl` for byte-for-byte copies: re-encoding can

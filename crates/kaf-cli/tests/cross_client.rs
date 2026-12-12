@@ -236,6 +236,43 @@ fn confluent_registry_codec_matrix() {
             .collect();
         let count = if fmt == "json" { 4 } else { 3 };
         assert_eq!(actual, vec![expected; count], "{fmt}");
+        if fmt == "json" {
+            // Only a GUID-capable registry can catch -H changing numeric
+            // headers into GUIDs: both identifiers are present in JSONL.
+            let mut row = rows[0].clone();
+            let mut headers = Vec::new();
+            let mut expected = Vec::new();
+            for side in ["key", "value"] {
+                let info = &mut row[format!("{side}_schema")];
+                uuid::Uuid::parse_str(info["guid"].as_str().unwrap()).unwrap();
+                let id = i32::try_from(info["id"].as_i64().unwrap()).unwrap();
+                let bytes = [&[0][..], &id.to_be_bytes()].concat();
+                let name = format!("__{side}_schema_id");
+                info["source"] = json!("header");
+                headers.push(json!({"key":name,"value_encoding":"base64","value":kaf_core::record::b64_encode(&bytes)}));
+                expected.push((name, bytes));
+            }
+            row["headers"] = json!(headers);
+            e.ok(
+                &["produce", &copy, "--input", "jsonl", "-H", "trace:new"],
+                row.to_string().as_bytes(),
+            );
+            let exact = e.ok(&["consume", &copy, "--exact", "-o", "jsonl"], b"");
+            assert_eq!(exact.lines().count(), count + 1);
+            let last = kaf_core::record::input::parse_record_object(
+                exact.lines().last().unwrap().as_bytes(),
+                1,
+            )
+            .unwrap()
+            .record;
+            assert_eq!(last.headers.len(), 3);
+            assert_eq!(last.headers[0].key, "trace");
+            assert_eq!(last.headers[0].value.as_deref(), Some(b"new".as_slice()));
+            for (h, (name, bytes)) in last.headers[1..].iter().zip(expected) {
+                assert_eq!(h.key, name);
+                assert_eq!(h.value.as_deref(), Some(bytes.as_slice()));
+            }
+        }
     }
 }
 

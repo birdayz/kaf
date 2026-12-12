@@ -183,16 +183,18 @@ when consumers understand GUID prefixes. Custom registry plugins are not built-i
 
 When copying records, keep the schema metadata from `-o jsonl` with each key and value. It
 identifies the schema and distinguishes Avro JSON bytes from decimal text. Numeric IDs can
-refer to different schemas in different registry contexts. On automatic replay, kaf checks
-the destination schema against the recorded GUID, or the recorded context if there's no GUID.
-Choosing a destination with `--key-schema` or `--value-schema` overrides this check. For Protobuf
+refer to different schemas in different registries. On automatic replay, kaf checks the
+format and the recorded GUID. Without a GUID, kaf checks the recorded context instead. This
+cannot distinguish two schemas of the same format, context and ID in different registries.
+Choosing a destination with `--key-schema` or `--value-schema` overrides these checks. For Protobuf
 decoded with local files, copy framed records with `consume --exact -o jsonl` to retain the
 schema ID and message indexes.
 
-When kaf detects encryption rules, it displays protected fields as `<encrypted>`. A format,
-framing, decoding or validation error then masks the entire key or value instead of displaying
-the original data. kaf cannot re-encode masked records. Use `consume --exact -o jsonl` to copy
-the original bytes without decoding or masking them.
+When kaf detects encryption rules, it displays protected fields as `<encrypted>`. If kaf can't
+resolve the protected fields or the format, framing, decoding or validation check fails, it
+masks the entire key or value. kaf suppresses payload details in codec errors for these
+schemas, but it doesn't encrypt or decrypt data. It cannot re-encode masked records.
+Use `consume --exact -o jsonl` to copy the original bytes without decoding or masking them.
 
 Remove the local override before checking other clusters or installing the MCP server:
 

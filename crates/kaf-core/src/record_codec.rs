@@ -67,37 +67,33 @@ impl ValueDecoder for SchemaDecoder {
         bytes: &[u8],
         is_key: bool,
     ) -> Option<Decoded> {
-        match self
+        let d = match self
             .0
             .decode_prepared(topic, &id_headers(headers), bytes, is_key)
         {
-            Ok(Some(d)) => {
-                let info = match &d.schema {
-                    Some(s) => SchemaInfo {
-                        avro_json: s.format == kaf_codec::SchemaType::Avro
-                            && self.0.options().avro_json == AvroJson::Avro,
-                        ..schema_info(s)
-                    },
-                    None => SchemaInfo {
-                        format: "msgpack".into(),
-                        ..Default::default()
-                    },
-                };
-                Some(Decoded::from_value(&d.value, Some(info)))
-            }
-            Ok(None) => None,
+            Ok(Some(d)) => d,
+            Ok(None) => return None,
             Err(CodecError::EncryptedFrame { message, masked }) => {
                 self.0.report(message);
-                Some(Decoded::from_value(
-                    &masked.value,
-                    masked.schema.as_ref().map(schema_info),
-                ))
+                *masked
             }
             Err(e) => {
                 self.0.report(e.to_string());
-                None
+                return None;
             }
-        }
+        };
+        let info = match &d.schema {
+            Some(s) => SchemaInfo {
+                avro_json: s.format == kaf_codec::SchemaType::Avro
+                    && self.0.options().avro_json == AvroJson::Avro,
+                ..schema_info(s)
+            },
+            None => SchemaInfo {
+                format: "msgpack".into(),
+                ..Default::default()
+            },
+        };
+        Some(Decoded::from_value(&d.value, Some(info)))
     }
 
     fn prepare<'a>(
@@ -292,9 +288,7 @@ impl RecordEncoder {
                         None,
                     )
                 }
-                (Some(Fixed::Registry(schema)), _) => {
-                    self.encode_registry(schema, b, what, style)?
-                }
+                (Some(Fixed::Registry(schema)), _) => self.encode_registry(schema, b, style)?,
                 (None, Some(info)) => match self
                     .input_schema(
                         topic,
@@ -306,7 +300,7 @@ impl RecordEncoder {
                 {
                     Some(InputSchema::Registry(schema)) => {
                         check_schema_identity(&schema, info, what)?;
-                        self.encode_registry(&schema, b, what, style)?
+                        self.encode_registry(&schema, b, style)?
                     }
                     Some(InputSchema::Local(desc)) => {
                         let json = parse_json(b, what)?;
@@ -351,15 +345,13 @@ impl RecordEncoder {
         &self,
         schema: &EncodeSchema,
         bytes: &[u8],
-        what: &str,
         style: AvroJson,
     ) -> Result<EncodedParts, CodecError> {
-        let json = parse_json(bytes, what)?;
         let enc = self
             .encoder
             .as_ref()
             .ok_or_else(|| CodecError::Usage("no schema registry configured".into()))?;
-        let e = enc.encode_with_style(schema, &json, style)?;
+        let e = enc.encode_json(schema, bytes, style)?;
         Ok((e.bytes, e.header))
     }
 
@@ -467,6 +459,12 @@ fn check_schema_identity(
     info: &SchemaInfo,
     what: &str,
 ) -> Result<(), CodecError> {
+    if !info.format.is_empty() && info.format.parse() != Ok(schema.schema_type()) {
+        return Err(CodecError::Usage(format!(
+            "the destination {what} schema format ({}) differs from the recorded format; check schema-registry.context or select --{what}-schema explicitly",
+            schema.schema_type()
+        )));
+    }
     let matches = match (&info.guid, &schema.info.guid) {
         (Some(expected), Some(actual)) => uuid::Uuid::parse_str(expected)
             .is_ok_and(|id| uuid::Uuid::parse_str(actual).is_ok_and(|other| other == id)),

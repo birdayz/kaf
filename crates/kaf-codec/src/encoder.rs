@@ -10,10 +10,11 @@ use uuid::Uuid;
 
 use crate::avro::AvroJson;
 use crate::compiled::Compiled;
+use crate::contract::Contract;
 use crate::decoder::{SchemaRef, SchemaSource};
 use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
-use crate::registry::{NewSchema, RegistryClient, SchemaType};
+use crate::registry::{NewSchema, RegistryClient, Schema, SchemaType};
 use crate::subject::{Subject, SubjectVersion, Version};
 use crate::wire::{self, SchemaId};
 
@@ -168,6 +169,8 @@ pub struct EncodeSchema {
     compiled: Arc<Compiled>,
     message: Option<(MessageDescriptor, Vec<i32>)>,
     is_key: bool,
+    /// Payload errors can contain actual field values, even on validation failure.
+    protected: bool,
     /// Placement used to resolve this schema, including the header ID kind.
     placement: IdPlacement,
     /// Schema info, as `key_schema` / `value_schema` in record output.
@@ -177,6 +180,19 @@ pub struct EncodeSchema {
 impl EncodeSchema {
     pub fn schema_type(&self) -> SchemaType {
         self.compiled.schema_type()
+    }
+
+    fn input_error(&self, detail: String) -> CodecError {
+        let what = if self.is_key { "key" } else { "value" };
+        let reason = if self.protected {
+            "protected input failed encoding or validation; check the input and writer schema"
+        } else {
+            &detail
+        };
+        CodecError::Encode(format!(
+            "cannot encode {what} as {}: {reason}",
+            self.schema_type()
+        ))
     }
 }
 
@@ -213,19 +229,12 @@ impl Encoder {
     ) -> Result<EncodeSchema, CodecError> {
         let reg = &self.registry;
         let ctx = self.opts.context.as_deref();
-        let (schema_type, text, refs, context, id, guid, subject, version) = match selector {
+        let (context, schema, subject, version) = match selector {
             SchemaSelector::Id(id) => {
                 let (context, s) = reg.schema_by_id_any_context(*id).await?;
-                (
-                    s.schema_type,
-                    s.schema.clone(),
-                    s.references.clone(),
-                    context,
-                    Some(*id),
-                    s.guid.clone(),
-                    None,
-                    None,
-                )
+                let mut schema = Arc::unwrap_or_clone(s);
+                schema.id = Some(*id);
+                (context, schema, None, None)
             }
             SchemaSelector::Guid(g) => {
                 let source = reg.schema_by_guid(*g).await?;
@@ -251,16 +260,10 @@ impl Encoder {
                 } else {
                     (crate::subject::DEFAULT_CONTEXT.to_string(), source.clone())
                 };
-                (
-                    s.schema_type,
-                    s.schema.clone(),
-                    s.references.clone(),
-                    context,
-                    source.id,
-                    Some(g.to_string()),
-                    None,
-                    None,
-                )
+                let mut schema = Arc::unwrap_or_clone(s);
+                schema.id = source.id;
+                schema.guid = Some(g.to_string());
+                (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
             SchemaSelector::Auto => {
@@ -271,9 +274,9 @@ impl Encoder {
         };
         let compiled = Compiled::from_registry(
             reg,
-            schema_type,
-            &text,
-            &refs,
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
             &context,
             &describe(selector),
         )
@@ -283,10 +286,11 @@ impl Encoder {
             is_key,
             message_type,
             context,
-            id,
-            guid,
+            schema.id,
+            schema.guid,
             subject,
             version,
+            Contract::enabled(schema.rule_set.as_ref()),
         )
     }
 
@@ -336,19 +340,31 @@ impl Encoder {
                 Subject::parse(&name, Some(&ctx))
             }
         };
-        let (id, version, guid) = if register {
+        let (id, version, guid, protected) = if register {
             let r = self
                 .registry
                 .register(&subject, schema, self.opts.normalize)
                 .await?;
-            (r.id, r.version, r.guid)
+            // Registration may return only an ID. Check the effective rules,
+            // including server defaults, and withhold error details if unreadable.
+            let protected = self
+                .registry
+                .schema_by_id(&subject.context, r.id)
+                .await
+                .map_or(true, |s| Contract::enabled(s.rule_set.as_ref()));
+            (r.id, r.version, r.guid, protected)
         } else {
             match self
                 .registry
                 .lookup(&subject, schema, self.opts.normalize)
                 .await
             {
-                Ok(v) => (v.id, Some(v.version), v.guid),
+                Ok(v) => (
+                    v.id,
+                    Some(v.version),
+                    v.guid,
+                    Contract::enabled(v.rule_set.as_ref()),
+                ),
                 Err(e) if e.is_not_found() => {
                     return Err(CodecError::Usage(format!(
                         "the schema file is not registered under subject {subject}; pass --register to register it"
@@ -366,35 +382,19 @@ impl Encoder {
             guid,
             Some(subject.qualified()),
             version,
+            protected || Contract::enabled(schema.rule_set.as_ref()),
         )
     }
 
-    #[allow(clippy::type_complexity)]
     async fn by_subject(
         &self,
         subject: &Subject,
         version: Version,
-    ) -> Result<
-        (
-            SchemaType,
-            String,
-            Vec<crate::registry::Reference>,
-            String,
-            Option<i32>,
-            Option<String>,
-            Option<String>,
-            Option<i32>,
-        ),
-        CodecError,
-    > {
+    ) -> Result<(String, Schema, Option<String>, Option<i32>), CodecError> {
         let v = self.registry.version(subject, version, false).await?;
         Ok((
-            v.schema_type,
-            v.schema.clone(),
-            v.references.clone(),
             subject.context.clone(),
-            Some(v.id),
-            v.guid.clone(),
+            v.to_schema(),
             Some(v.subject.clone()),
             Some(v.version),
         ))
@@ -411,6 +411,7 @@ impl Encoder {
         guid: Option<String>,
         subject: Option<String>,
         version: Option<i32>,
+        protected: bool,
     ) -> Result<EncodeSchema, CodecError> {
         let message = match &compiled {
             Compiled::Protobuf(p) => {
@@ -463,6 +464,7 @@ impl Encoder {
             compiled: Arc::new(compiled),
             message,
             is_key,
+            protected,
             placement: self.opts.placement,
             info,
         })
@@ -473,6 +475,23 @@ impl Encoder {
         self.encode_with_style(schema, value, AvroJson::Plain)
     }
 
+    /// Parse and encode one JSON document, before duplicate object keys
+    /// can be lost or payload-sensitive diagnostics reach the caller.
+    pub fn encode_json(
+        &self,
+        schema: &EncodeSchema,
+        bytes: &[u8],
+        style: AvroJson,
+    ) -> Result<Encoded, CodecError> {
+        if let Compiled::Avro(a) = &*schema.compiled {
+            a.check_input_keys(bytes)
+                .map_err(|e| schema.input_error(e))?;
+        }
+        let value = serde_json::from_slice(bytes)
+            .map_err(|e| schema.input_error(format!("expected JSON: {e}")))?;
+        self.encode_with_style(schema, &value, style)
+    }
+
     /// Use the Avro representation recorded on this side of a JSONL row.
     pub fn encode_with_style(
         &self,
@@ -480,13 +499,7 @@ impl Encoder {
         value: &Json,
         style: AvroJson,
     ) -> Result<Encoded, CodecError> {
-        let what = if schema.is_key { "key" } else { "value" };
-        let fail = |e: String| {
-            CodecError::Encode(format!(
-                "cannot encode {what} as {}: {e}",
-                schema.schema_type()
-            ))
-        };
+        let fail = |e| schema.input_error(e);
         let id = match schema.placement {
             IdPlacement::Prefix | IdPlacement::HeaderId => schema
                 .info

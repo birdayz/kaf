@@ -330,6 +330,49 @@ fn decimal_jsonl_replay_distinguishes_digits_from_code_points() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_input_stays_out_of_produce_jsonl_and_stderr() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(mut e) = env() else { return };
+    let topic = e.topic("protected");
+    let schema = json!({"type":"object", "properties":{
+        "ssn":{"type":"string","confluent:tags":["PII"], "minLength":16}
+    }});
+    let body = json!({"schemaType":"JSON", "schema":schema.to_string(), "id":7, "subject":"s", "version":1,
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]}}).to_string();
+    let m = serve(vec![
+        route("GET", "/schemas/ids/7", 200, &body),
+        route("GET", "/subjects/s/versions/latest", 200, &body),
+    ])
+    .await;
+    e.registry = m.url;
+    for (flag, selector) in [("--value-schema", "id:7"), ("--key-schema", "s")] {
+        let input = br#"{"key":{"ssn":"private-123"},"value":{"ssn":"private-123"}}"#;
+        let (out, err, ok) = e.kaf(
+            &[
+                "produce",
+                &topic,
+                "--input",
+                "jsonl",
+                flag,
+                selector,
+                "--validate",
+                "-o",
+                "jsonl",
+            ],
+            input,
+        );
+        assert!(!ok);
+        let row: Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            row["error"].as_str().unwrap().contains("protected input"),
+            "{out}"
+        );
+        assert!(err.contains("protected input"), "{err}");
+        assert!(!out.contains("private-123") && !err.contains("private-123"));
+    }
+}
+
 #[test]
 fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
     let Some(e) = env() else { return };
@@ -365,6 +408,18 @@ fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
     assert_eq!(row["value"], json!({"n":42}));
     assert_eq!(row["value_schema"]["id"], id);
     assert_eq!(row["value_schema"]["source"], "header");
+    // The default Protobuf value has no message bytes when indexes are in the header.
+    let mut empty = input.clone();
+    empty["value"] = json!("");
+    e.ok(
+        &["produce", &src, "--input", "jsonl"],
+        empty.to_string().as_bytes(),
+    );
+    let pretty = e.ok(&["consume", &src, "-o", "pretty"], b"");
+    assert!(
+        pretty.contains(r#""n": 0"#) && !pretty.contains("(empty)"),
+        "{pretty}"
+    );
     e.ok(&["produce", &dst, "--input", "jsonl"], line.as_bytes());
     e.ok(
         &["produce", &dst, "--input", "jsonl", "-H", "trace:new"],
