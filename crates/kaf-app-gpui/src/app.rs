@@ -654,6 +654,8 @@ impl KafApp {
                     } else if let Status::Err(e) = &self.statuses[cluster] {
                         self.topics_loading = false;
                         self.topics_error = Some(e.clone());
+                        // --view groups|schemas on a dead cluster shows that view's error state.
+                        self.apply_initial_nav();
                     }
                 }
             }
@@ -3124,7 +3126,9 @@ impl KafApp {
         let selected = m.sel == Some(ix);
         let (date, time) = fmt_time(tz, r.meta.timestamp);
         let (key, _) = preview(r.key, 64);
-        let (val, is_json) = preview(r.value, 280);
+        // ~170 characters fit the value column at 1080p; shaping more is wasted work, and
+        // with a live tail every visible row is new each frame.
+        let (val, is_json) = preview(r.value, 180);
         let mut extra = Vec::new();
         if let Some(re) = m.filter.regex() {
             for mm in re.find_iter(val.as_bytes()).take(8) {

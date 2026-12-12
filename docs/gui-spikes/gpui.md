@@ -1,233 +1,263 @@
 # GUI spike: gpui
 
-Throwaway prototype of the kaf desktop app in [gpui](https://gpui.rs) (Zed's UI
-framework), built to choose the app framework (RFC 0003 "Native app" → "Spikes").
-Code: `crates/kaf-app-gpui` (binary `kaf-app-gpui`, `publish = false`). The same mock
-is built in iced by a parallel spike (`docs/gui-spikes/iced.md` on `wip/iced`).
+Throwaway prototype of the kaf desktop app in [gpui](https://gpui.rs) (Zed's UI framework),
+built to choose the app framework (RFC 0003 "Native app" → "Spikes"). Code:
+`crates/kaf-app-gpui` (binary `kaf-app-gpui`, `publish = false`). The same mock was built in
+iced by a parallel spike (`docs/gui-spikes/iced.md` on `wip/iced`).
 
-**Status: the spike is complete and committed, but the GPU-dependent measurements
-(frame times, startup, idle CPU, HiDPI, resize) are still TODO.** The GPU had to be
-released for the user's game after the screenshots were taken. Everything marked
-**TODO(gpu)** below is missing, not "good".
+The spike started as the RFC mock (cluster sidebar → topics → message browser) and was then
+grown into a small real app: **Consumer groups** and **Schemas** views with mutations, tested
+against real Kafka, Redpanda and a Schema Registry and attacked by a QA agent (two rounds,
+fixes folded in; see "QA" below).
 
 ## What was built
 
-- **Cluster sidebar**: clusters from `~/.kaf/config` via `kaf_core::config` /
-  `kaf_core::profile` (falls back to `localhost:9092` and `localhost:19092`), probed in
-  the background (connect + DescribeCluster, 5 s timeout) with a pulsing "connecting"
-  dot, status dot, broker count and latency, inline error, PROD chip. Per-cluster accent
-  (prod = red bar on top of the header). `--synthetic` shows four fake clusters,
-  one unreachable.
-- **Topic list**: 10k topics (synthetic) or `Client::list_topics` (real);
-  `uniform_list` virtualization; fuzzy filter (own subsequence matcher with word-start
-  and run bonuses, matched characters highlighted); keyboard navigation; skeleton, empty
-  and error states with hints; throughput sparklines, tabular numerals.
-- **Message browser**: virtualized table (time, partition with data-palette dot, offset,
-  key, syntax-highlighted value preview) over an arena-backed buffer (one `Vec<u8>`
-  per batch plus a 48-byte record struct; stable indexes); live tail toggle (real:
-  `consume` with `follow`; synthetic: 5k records/s), follow mode with a "N new · Jump to
-  latest" pill when scrolled away; incremental substring filter (smart case, key + value,
-  time-boxed to 6 ms per frame, match count and scan progress, matches highlighted in the
-  rows).
-- **Detail pane**: timestamp (exact + relative), key, size, headers, value as a
-  folded/pretty JSON tree with syntax colors, per-container fold toggles, expand / collapse
-  all, copy (toast). Non-JSON values are shown as text.
-- **Chrome**: breadcrumb header, status bar (connection, buffer size, records/s, load
-  time, render ms, RSS), **command palette** (Ctrl+K: commands, clusters, topics; fuzzy),
-  dark and light themes from local design tokens (`src/theme.rs`; `kaf-design` does not
-  exist yet), Inter + JetBrains Mono + Lucide icons bundled, tabular figures (`tnum`),
-  toast and palette enter animations (150-160 ms ease-out), pulsing live dot.
-- **Keyboard**: ↑↓ / `j k`, PgUp/PgDn, Home/End / `g G`, Enter open, Esc back/clear,
-  `/` filter, `f` live tail, Space detail pane, `y` / Ctrl+C copy, Ctrl+K palette,
-  Ctrl+Shift+L theme.
-- **Real data**: `kaf-core` and `kaf-client` used directly, no IPC; the Tokio runtime
-  lives on its own thread and sends batches over a bounded channel, coalesced per UI
-  update. An integration test (`source::tests::kafka_stream_reads_records_and_headers`,
-  runs with `KAF_TEST_BROKERS`) creates a topic, produces 50 records with headers and
-  reads them through the same stream the app uses; it passes against Kafka (9092) and
-  Redpanda (19092).
+- **Cluster sidebar**: clusters from the kaf config (`--config PATH` / `KAF_CONFIG` / `~/.kaf/config`,
+  same contract as the CLI), probed in the background; status dot, broker count, latency,
+  PROD chip, per-cluster accent on the header, a real *offline* state when a request fails
+  after a successful connect (the dot does not stay green during an outage).
+- **Topics**: 10k topics (synthetic) or `ListTopics`, virtualized, Unicode-aware fuzzy filter
+  with match highlighting, sparklines, skeleton / empty / error states.
+- **Message browser**: virtualized table over 1M records (arena-backed buffer), live tail, filter
+  with match counts, JSON detail pane with folding; **schema chips** (`avro #101`, from kaf-core's
+  `SchemaDecoder` at ingest) in the table and detail pane, `S` or click jumps to the subject version.
+- **Consumer groups**: list (state, type incl. KIP-848/share/streams/connect, members, partitions,
+  lag, per-group lag trend sparkline, state filter chips, sort by any column, filter) that scales to
+  5k+ groups; group detail with lag-over-time chart, stat tiles, per-partition table with
+  committed / end / lag bars sorted by lag (4,000 partitions fine), members and assignments
+  (range-compressed), streams tasks; refresh every 3 s / 5 s (30 s above 500 groups) with backoff
+  after failures; **jump from a partition to the message browser at its committed offset** (reads
+  only that partition from just before it; Esc returns to the group).
+  Actions (all confirm; read-only clusters disable them with an explanation):
+  **reset offsets** with a plan preview table (earliest / latest / offset / timestamp / relative time /
+  shift; per partition current → new, change, log range, clamping; non-empty groups are refused with
+  the CLI's wording; Enter only *arms* the apply, the button or a second Enter confirms),
+  **delete committed offsets**, **delete group** (type the name). Partial failures keep the last good
+  values (stale rows + a banner "Lag unavailable for N groups: first error"), a dead broker keeps
+  the list with a red banner instead of wiping it.
+- **Schemas**: subject list (type, latest version, ID, references; filter, type chips, sort, contexts)
+  that scales to 5k subjects (list is one request, details stream in chunks); subject detail with
+  version list (latest / deleted badges, "Show deleted"), pretty-printed syntax-highlighted
+  schema (Avro, JSON Schema, Protobuf), references (click to navigate) and referenced-by, compatibility
+  (own vs inherited) and mode, **diff** (unified or side by side, previous or latest, hunks with 3 lines
+  of context and folded gaps, intra-line highlights, `n`/`p` jump between changes, "Show all lines"),
+  copy. Failures are classified: not configured / unreachable / credentials rejected (401, 403) /
+  server error (5xx) / not a registry (garbage body).
+- **Chrome**: breadcrumbs, status bar (connection / offline, buffer, rate, render ms, RSS), command
+  palette (Ctrl+K: commands, clusters, topics, groups, subjects, fuzzy), dark and light themes from
+  local tokens (`kaf-design` exists on rust-rewrite now but the spike keeps its own copy), Inter +
+  JetBrains Mono + Lucide bundled, tabular figures, window controls for client-side decorations.
+- **Keyboard**: ↑↓ / `j k`, PgUp/PgDn, Home/End, Enter, Esc (leaves a filter box, then clears it,
+  then goes back), `/` filter, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,
+  Shift+D delete offsets, `s` open schema, `n`/`p` next/previous change, Ctrl+1/2/3 views,
+  Ctrl+K palette, Ctrl+Shift+L theme.
+- **Theme**: starts **dark** unless the OS *explicitly* prefers light (gpui reports "no
+  preference" as Light, so the app asks the XDG settings portal / gsettings itself); the toggle
+  in the sidebar, Ctrl+Shift+L and the palette change it and the choice is stored in
+  `~/.config/kaf/app.json` (`ui.theme`); `--dark` / `--light` override.
+- **Data**: `kaf-core` / `kaf-client` / `kaf-codec` used directly (no IPC). Tokio on its own thread,
+  bounded channel into the UI. `--synthetic` generates 10k topics, 1M records at 5k/s, 5.2k groups
+  (one with 4,000 partitions, a read-only prod cluster, an unreachable DR cluster) and 5k subjects
+  (refs, soft-deleted versions, contexts), with `--registry-fault down|401|503|garbage|missing`.
 
 Run it:
 
 ```sh
-cargo run --release -p kaf-app-gpui -- --synthetic             # 10k topics, 1M records, 5k/s tail
-cargo run --release -p kaf-app-gpui                            # clusters from ~/.kaf/config
-cargo run --release -p kaf-app-gpui -- --synthetic --light --open orders
+cargo run --release -p kaf-app-gpui                              # clusters from ~/.kaf/config
+cargo run --release -p kaf-app-gpui -- --synthetic               # scale data, no broker needed
+cargo run --release -p kaf-app-gpui -- --synthetic --cluster staging --view groups
+cargo run --release -p kaf-app-gpui -- --synthetic --subject orders-value@3 --diff split --light
 cargo run --release -p kaf-app-gpui -- --synthetic --bench startup|scroll|tail   # prints numbers, quits
 ```
 
-Flags: `--topics N --records N --rate N --dark|--light --open TOPIC --palette`.
-
 ## Screenshots
 
-1920×1080, scale 1, headless sway on the RX 7900 XTX (RADV), release build. PNGs are
-quantized to 128 colors to keep them small.
+1920×1080, scale 1, headless sway on the RX 7900 XTX (RADV, GLES2 compositor), release build,
+synthetic data unless noted; PNGs quantized to 96 colors. Dark first, light where it differs.
 
 | | |
 |---|---|
-| Message browser, 1M records, detail pane (dark) ![](img/gpui-messages-dark.png) | Same, light ![](img/gpui-messages-light.png) |
-| Topic list, 10k topics, fuzzy filter `pay.stl` (dark) ![](img/gpui-topics-dark.png) | Topic list, light ![](img/gpui-topics-light.png) |
-| Live tail at 5k records/s on top of 1M, scrolled away: "12.6k new" pill ![](img/gpui-live-tail-dark.png) | Command palette, fuzzy `ordrs` ![](img/gpui-palette-dark.png) |
-| Filter `Grace`: 99,984 matches highlighted ![](img/gpui-messages-filter-dark.png) | |
+| **Consumer groups**, 5,200 groups, trend sparklines ![](img/gpui-groups-dark.png) | Light ![](img/gpui-groups-light.png) |
+| **Group detail**: lag chart, partitions with lag bars ![](img/gpui-group-detail-dark.png) | Light ![](img/gpui-group-detail-light.png) |
+| Group with **4,000 partitions** ![](img/gpui-group-huge-dark.png) | **Read-only** cluster: actions disabled, banner ![](img/gpui-group-readonly-dark.png) |
+| **Reset offsets** with plan preview (empty group) ![](img/gpui-reset-preview-dark.png) | Light ![](img/gpui-reset-preview-light.png) |
+| Reset of a group with **active members**: refused ![](img/gpui-reset-refused-dark.png) | **Delete group**: type the name ![](img/gpui-delete-group-dark.png) |
+| Cluster unreachable ![](img/gpui-groups-unreachable-dark.png) | **Schemas**, 5,000 subjects ![](img/gpui-schemas-dark.png) |
+| Schemas, light ![](img/gpui-schemas-light.png) | **Subject** (Avro, pretty-printed, references) ![](img/gpui-subject-avro-dark.png) |
+| **Diff**, unified, hunks + intra-line ![](img/gpui-subject-diff-dark.png) | Light ![](img/gpui-subject-diff-light.png) |
+| **Diff**, side by side (Protobuf) ![](img/gpui-subject-diff-split-dark.png) | Light ![](img/gpui-subject-diff-split-light.png) |
+| Registry **503** ![](img/gpui-schemas-503-dark.png) | Registry **401** ![](img/gpui-schemas-401-dark.png) |
+| **Message browser** with schema chips (1M records) ![](img/gpui-messages-chips-dark.png) | Light ![](img/gpui-messages-chips-light.png) |
+| Topic list, 10k topics ![](img/gpui-topics-dark.png) | Light ![](img/gpui-topics-light.png) |
+| **HiDPI** (output scale 2, 1920×1080 crop of 3840×2160), light ![](img/gpui-hidpi-group-detail-light-2x-crop.png) | HiDPI dark, side-by-side diff ![](img/gpui-hidpi-diff-split-dark-2x-crop.png) |
+| HiDPI, reset preview, light ![](img/gpui-hidpi-reset-light-2x-crop.png) | |
 
-Not captured: real-Kafka window screenshot, binary values, HiDPI. **TODO(gpu)**.
-No recordings (GPU).
+No screen recordings.
 
 ## Measurements
 
-Machine: AMD RX 7900 XTX (Vulkan/RADV), release build (`lto = "thin"`,
-`codegen-units = 1`, stripped). Screenshots were taken on a shared headless sway while
-other work ran, so in-app timings below are indicative only.
+Machine: AMD RX 7900 XTX (Vulkan/RADV), release build (`lto = "thin"`, `codegen-units = 1`,
+stripped), run in a headless sway (wlroots GLES2) on a **shared, busy machine** (other agents
+building and testing): treat CPU figures as ±30 %.
 
 | Metric | Result |
 |---|---|
-| Startup (process → first frame) | **TODO(gpu)**: `--bench startup` prints `first_paint_ms` |
-| Idle CPU | **TODO(gpu)** (gpui redraws only on invalidation; the pulsing animations request frames while visible, so "connecting" and "Live" states are not idle) |
-| RSS, topic list with 10k topics | 90 MiB (status bar, release) |
-| RSS with 1M records buffered | 483–495 MiB (status bar, 3 runs); buffer itself 391 MiB (≈ 311 MiB payload for 1M × ~330 B records + 48 B/record struct, headers extra); baseline ≈ 90 MiB |
-| 1M records generated + appended (headless, release) | 0.83 s (generation dominates; in the app this runs off-thread in 25k batches, "loaded in 0.84–1.07 s") |
-| Substring filter over 1M records | 69 ms, single-threaded, 99,676 matches for `Grace` (UI shows progress; runs in 6 ms slices per frame, so it never blocks input) |
-| Fuzzy filter over 10k topic names | 0.44 ms (UI thread, per keystroke) |
-| Render time per frame (render() → paint, 120-frame average from the status bar) | 4–9 ms in topic list / message browser / live tail at 1080p (indicative, shared GPU/CPU, includes layout of the visible ~35 rows + detail pane). Proper p50/p95/p99 over a scripted scroll: **TODO(gpu)** (`--bench scroll|tail`, `KAF_FRAME_LOG=file` dumps per-frame data) |
-| Scroll 1M rows, live tail 5k/s: frame interval histogram | **TODO(gpu)** |
-| Live tail rate | status bar showed 5000/s on top of 1M; the "N new" pill counted 12.6k records in ~2.5 s of tail while scrolled away |
-| Release binary | 38.0 MB stripped (752 crates; includes all of kaf-core / krafka / kube / AWS; fonts 1.8 MB, icons 116 KB). iced spike: 29.5 MB, 594 crates. gpui's own share was not isolated. |
-| Lines of code | 5,596 Rust lines incl. 8 tests: app.rs 3,142 (state, navigation, all views) · source.rs 882 (backends + tests) · input.rs 626 (text field) · store.rs 294 · json.rs 279 · theme.rs 151 · main.rs 147 · assets.rs 75 |
-| Clean release build | ≈ 2.5 min with `-j 4`-ish and the shared dep cache (first build incl. gpui and its ~150 extra crates: several minutes) |
+| Startup (process → first frame; synthetic, window shown) | 108–111 ms (4 runs, GLES2 compositor); 118–198 ms with a software compositor |
+| Idle CPU, 20 s | topics list 0 %; message browser with 1M records 0.2 %; schemas list 0.1 %; groups list 5.2k (30 s refresh) 0.6 %; group detail (3 s refresh) 1 % |
+| RSS | 90 MiB with 10k topics / 5.2k groups / 5k subjects; 495–498 MiB with 1M records buffered (buffer itself 404 MiB) |
+| Frame CPU time (render → layout → paint recorded), scrolling 2,400 px/s | 1M-row message table p50 8.1 / p99 10.3 ms (max 13–16); 5.2k-group list 5.1 / 6.8; 4,000-partition group 4.5 / 8.4; 5k-subject list 3.9 / 5.1 |
+| ↳ same, while the window is being resized (groups list) | p50 4.9, p99 9.4, max 13 ms |
+| ↳ building the view tree (`view fn`) | 0.1 ms p50, 0.2 ms p99: all cost is layout/paint |
+| **Live tail 5k records/s on top of 1M** | frame CPU p50 **18.5–23 ms**, p99 22–31 ms: **over the 16.7 ms budget** (see below) |
+| ↳ live tail at 100 records/s | p50 10 ms, p99 17 ms |
+| Substring filter over 1M records | 69 ms, single thread, in 6 ms slices per frame (never blocks input) |
+| Fuzzy filter over 10k topic names (UI thread, per keystroke) | 0.4 ms (headless timing test); the group and subject lists use the same matcher on 5k names |
+| Group detail with 3,000 partitions, real Kafka | list+plan+apply 147 ms; describe + lag + render data 116 ms |
+| 1,500 real groups listed (list + describe + lag), local Kafka | 348 ms total (0.23 ms per group); creating them took 11.7 s |
+| 1,200 real subjects: list / enrich (type, latest, id, refs) | 3.5 ms / 175 ms on a local Redpanda registry |
+| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf; 29.5 MB for the iced spike, which has fewer features) |
+| Lines of Rust (rustfmt-expanded builder chains inflate this) | 17.2k total: views ~9.3k (app 3.9k, groups 3.0k, schemas 2.1k, widgets 0.3k), backends + synthetic data + models 3.8k, text input 0.6k, JSON/theme/glue 0.7k, tests 2.6k (in separate files plus inline) |
+| Build | clean release ≈ 5 min with `-j 4` (gpui and ~150 more crates); incremental release of this crate ≈ 2 min |
 
-Method: `--bench` modes print numbers to stderr and quit (`src/app.rs`, `bench_tick`);
-the CPU-only numbers are `cargo test --release -p kaf-app-gpui -- --ignored --nocapture headless_timings`.
-The scroll bench drives the list's scroll offset at 2,400 px/s bouncing through the
-1M rows; the tail bench enables the 5k/s generator. Frame *intervals* come from the
-canvas paint callback, so (as in the iced spike) they are paced by the compositor.
+**Frame intervals are not reported.** On the headless compositors available here the frame
+callbacks pace the app at 36–43 ms *independently of the work* (a trivial list shows the same),
+so intervals only measure the compositor. Frame CPU time is the usable number; the GPU side was
+not measured (no GPU timestamps in gpui).
+
+**Why the live tail is slow:** at 5k records/s every visible row is new on every frame, so gpui
+re-shapes ~35 rows × (time, key, syntax-highlighted 180-char JSON, chip) each frame, ~0.5 ms per
+row; scrolling reuses shaped lines from its cache. Shortening the preview (280 → 180 chars) helped
+by ~20 %. Real fixes are product choices, not framework limits: render follow mode at ≤ 30 fps,
+a less rich row while tailing, or a pre-shaped row cache. Not done.
+
+## Tests
+
+- **55 unit and view-logic tests**, including **gpui's headless `TestAppContext`** (no window, no GPU):
+  messages are fed to the real `KafApp` the way the backend would, the commands it sends are
+  inspected, and every view is rendered through the test platform. Covered: list filter / sort /
+  selection across refreshes; Unicode filters; groups surviving outages and partial failures;
+  retry backoff; Esc behaviour; jumps from partitions and from schema chips; reset dialog
+  (plan → arm → apply, refusal, read-only, delete confirmations); diff hunks, intra-line
+  highlights, wrapping, change navigation; registry failure classification; config path handling;
+  theme preference parsing.
+- **13 integration tests against real brokers and registries** (`KAF_TEST_BROKERS`,
+  `KAF_TEST_REDPANDA_BROKERS`, `KAF_TEST_SCHEMA_REGISTRY`; skipped when unset; cleanup via
+  kaf-testkit, prefix `gpui-it-`): group lifecycle with live krafka members (join, **rebalance** to two
+  members, refusals while non-empty, reset with preview + shift + latest + time targets, read-only
+  refusal, delete offsets and group) on Kafka 4.1 **and** Redpanda; group deleted between list and detail;
+  a **3,000-partition** group; **1,500 groups**; Avro, JSON Schema and **Protobuf with references**,
+  soft-deleted versions, compatibility and mode; **1,200 subjects**; registry down, **401**, **503**,
+  garbage body (fake HTTP servers), not configured; schema chips on real wire-format records.
+- Not testable here: killing a broker (the QA agent did it with toxiproxy), pointer-driven paths
+  (the virtual display has no pointer; QA reached keyboard paths only), screen readers.
+
+## QA
+
+Two rounds by a separate QA agent against real clusters with chaos injection (report on `wip/qa`).
+No critical bug; the majors were: schemas shown minified on one line (fixed: pretty-print + line diff),
+the group list wiped by a broker outage (fixed: last rows kept, stale/offline markers), Unicode
+filters never matching (fixed: char-based matching), silent partial failures (fixed: per-group
+errors counted and shown), repaint at idle with a real 5k-group list (fixed: no looping animation,
+no timer-driven redraws), misleading registry headlines (fixed: 5 failure classes). Minor:
+retry backoff, diff hunks and change keys, Esc behaviour, human delete-group error, Enter no longer
+rewrites offsets in one keystroke. **Q10 (upstream, harness only):** gpui 0.3.14 panics at startup
+(`wayland/client.rs`, `keymap_state.unwrap()` on Modifiers arriving before the Keymap) when a virtual
+keyboard created earlier outlives the app instance; QA's harness restarts its keyboard holder. Real
+keyboards are not affected as far as tested. Not fixed (upstream).
 
 ## Accessibility
 
-- gpui 0.3 integrates **AccessKit** (the `accesskit` crate and, on Linux,
-  `accesskit_unix` / AT-SPI are in the dependency tree), and elements take
-  `.role(Role::…)`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`,
-  `.on_a11y_action()`. This is a real difference to iced, which has nothing upstream.
-- The spike labels rows (cluster, topic, record), the live-tail switch, buttons and
-  palette options. **Not verified with a screen reader** (no Orca run; GPU was off
-  limits). Unknowns: whether a 1M-row virtualized list exposes a usable accessibility
-  tree (only visible rows exist), whether text in `StyledText` is exposed, focus
-  movement between our custom text field and the list.
-- The a11y API is recent (the Zed project itself is not accessible yet); treat it as
-  "possible, unproven". Reduced motion is respected by `with_animation` (it renders the
-  static end state when `App::reduce_motion` is set); who sets that flag from the OS on
-  Linux was not checked.
-- Keyboard control is complete in the spike but hand-written (actions + key bindings
-  with key contexts); there is no tab-stop/focus-ring design for lists.
+- gpui integrates **AccessKit** (the `accesskit` crate, `accesskit_unix` / AT-SPI on Linux); elements take
+  `.role()`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. iced has nothing
+  comparable upstream. The spike labels rows (cluster, topic, group, partition, subject, version, record),
+  buttons, switches, palette options and nav links.
+- **Not verified with a screen reader** (no Orca run). Open questions: whether a 1M-row virtualized
+  list exposes a usable tree (only visible rows exist), whether `StyledText` content is exposed,
+  focus movement between the custom text field, lists and dialogs, modal focus trapping.
+- Keyboard control is complete but hand-written (actions + key contexts); contexts with a
+  text input need `Browse && !TextInput` so list shortcuts don't eat typed letters.
+- Reduced motion: `with_animation` renders the end state when `App::reduce_motion` is set; whether
+  the Linux backend sets it from the OS was not checked. Idle animations were removed (a looping
+  "Refreshing…" pulse made a slow refresh repaint every frame: a QA finding).
+- Contrast: tokens chosen for AA on text, not measured.
 
 ## IME and text input
 
-- gpui has **no text field widget**. I copied the single-line input from gpui's
-  `input` example (626 lines incl. glue): cursor, selection, clipboard, mouse selection,
-  grapheme-agnostic char movement, paste. It implements `EntityInputHandler`
-  (UTF-16 ranges, marked text with underline), which is the IME hook (fcitx5/ibus via
-  text-input-v3 on Wayland, XIM on X11). **IME not tested** (no input method set up).
-  Missing: undo/redo, word movement and deletion, double-click select, scrolling of long
-  text. `gpui-component` ships a full-featured input (and a rope-based code editor) that
-  I did not try.
-- Typing works with synthetic input (`wtype`): on the headless sway the *first*
-  character of each `wtype` call was dropped unless preceded by a modifier tap
-  (`wtype -k Shift_L …`); gpui's keystroke log shows the event never arrived, so it
-  looks like a wtype/virtual-keyboard keymap quirk, not an app bug (the iced spike saw
-  something similar), but I did not isolate it.
-- Text in the table and JSON tree is **not selectable** (same as iced); a
-  "select a value and copy it" interaction would have to be built from the text layout
-  API (`TextLayout::index_for_position` exists).
+- gpui has **no text field widget**. The spike carries a ~600-line single-line input adapted from gpui's
+  `input` example (cursor, selection, clipboard, mouse selection, UTF-16 `EntityInputHandler` with
+  marked text, i.e. the IME hook). **IME not tested** (no input method here). Missing: undo/redo, word
+  movement/deletion, double-click select, horizontal scrolling of long text, multi-line.
+  `gpui-component` ships fuller inputs but is a second version-locked dependency; not adopted.
+- Table, JSON tree and schema text are **not selectable** (same as iced); copy is by button.
+- Synthetic typing via `wtype` on the virtual display drops the first character unless preceded by a
+  modifier tap (harness quirk, not the app).
 
 ## Wayland, HiDPI, dark mode
 
-- Native Wayland (also X11 via features; default build includes both). `app_id` set.
-  Works on sway: tiled, fullscreen. Window decorations: gpui asks for server-side
-  decorations and falls back to client-side when the compositor has none (GNOME). The
-  spike contains title-bar drag, double-click maximize, window-menu and
-  minimize/maximize/close buttons plus a 6 px resize band for the CSD case, but that path
-  is **untested** (sway uses SSD/none). With CSD gpui also expects the app to draw its own
-  shadow/rounded frame, which is not done.
-- HiDPI: gpui is scale-aware by design (logical pixels); **TODO(gpu)**: screenshot at
-  output scale 2 and check text/icon crispness.
-- Dark mode: `window.appearance()` and `observe_window_appearance` are wired to switch
-  the theme automatically (backed by the XDG settings portal on Linux) unless
-  `--dark|--light` or the toggle overrides it. Not verified on a desktop that flips
-  appearance at runtime. Themes switch instantly.
-- No native menus/dialogs verified (`cx.set_menus` exists, macOS-centric; file dialogs
-  via `cx.prompt_for_paths` use the portal). Not exercised.
+- Native Wayland (X11 also built); `app_id` set; works tiled, floating, fullscreen on sway. gpui asks for
+  server-side decorations and falls back to client-side ones; the spike draws title-bar drag,
+  double-click maximize, a window menu, min/max/close and a resize band for the CSD case
+  (**untested** on a CSD compositor such as GNOME; no app-drawn shadow).
+- HiDPI: crisp at output scale 2 (crops above), logical-pixel layout, nothing to do per view.
+- Dark mode: **default dark**; follows the OS only when it explicitly prefers dark or light (see above);
+  user choice persists; both themes designed separately; switching is instant.
+- Not exercised: native menus, file dialogs, notifications, drag and drop, X11, Windows, macOS.
 
 ## Friction log
 
-Roughly in order of pain:
+1. **Which gpui?** crates.io `gpui` 0.2.2 is stale (Oct 2025); current gpui ships as weekly
+   `gpui-pre*` snapshots. 0.3.15/0.3.16 failed to compile on stable rustc 1.99 (unstable
+   `str::trim_prefix`), so the spike pins `=0.3.14`; APIs changed during the spike
+   (`on_scroll_wheel` → `on_scroll`, `BoxShadow.inset`, `ScrollWheelEvent` → `ScrollEvent`). A git
+   dependency on zed is the alternative. No semver promise either way.
+2. **The examples are the documentation.** `examples/` in the crate (input, uniform_list, a11y,
+   animation, painting) were the only reference; the Tailwind-like fluent API is quick once known.
+3. **No widgets.** No text input, buttons, dialogs/modals, popovers, tooltips, tabs, segmented controls,
+   scrollbars (uniform_list has none: the spike shows no scrollbar), tables with selection, menus,
+   charts. All hand-built here (`app/widgets.rs`, `input.rs`); line and area charts are paths in a canvas.
+4. **Gotchas that cost time:** `KeyBinding::new("secondary-…")` panics on Linux (map the modifier
+   yourself); list rows need `w_full()`; `flex` children don't shrink without `min_w_0`; a looping
+   animation repaints every frame as long as it is visible; a modal card stretches to `max_h` unless the
+   scrim uses `items_start`; `uniform_list` needs uniform heights (variable heights need the more complex
+   `list`); long diff lines need manual wrapping into fixed-height rows.
+5. **Ownership/borrowing in render code.** `Entity<T>` + `cx.notify()`, `cx.listener` for every
+   handler, and building children while borrowing `self` and `cx` forced splitting render functions
+   and cloning small state. A learning curve, not a blocker; large views need components (app.rs is
+   3.9k lines, groups 3k).
+6. **Testing is a strength:** `TestAppContext` runs the real views headlessly (focus, actions, rendering,
+   subscriptions), which made the view-logic tests above cheap and deterministic.
+7. **Fonts and text:** bundling Inter / JetBrains Mono works; OpenType features (`tnum`) work;
+   `truncate()` gives real ellipsis; highlighted runs via `StyledText`. Shaping cost shows up in
+   fast-changing lists (live tail).
+8. **Build weight:** ~750 crates, 36 MB binary, 5-minute clean release.
 
-1. **Which gpui?** crates.io `gpui` is 0.2.2 from October 2025 (stale). Current gpui is
-   published as weekly snapshots under `gpui-pre` (+ `gpui-pre-platform` etc.; 0.3.x).
-   The newest two (0.3.15/0.3.16) **fail to compile on stable rustc 1.99** (the macro crate
-   uses the unstable `str::trim_prefix`); I pinned 0.3.14. The alternative is a git
-   dependency on zed-industries/zed (huge, slow clone). Either way: pinned, hand-upgraded,
-   no semver promise. API renames showed up even within my week (`on_scroll_wheel` →
-   `on_scroll`, `BoxShadow.inset` added, `ScrollWheelEvent` → `ScrollEvent`).
-2. **Docs are the examples.** `examples/` in the crate (hello_world, input, uniform_list,
-   data_table, a11y, animation) were the real documentation; everything else was reading
-   source. Tailwind-like fluent API (`.flex().gap_2().px_4()`) is quick once known.
-3. **No text input, no widgets.** Buttons, inputs, lists with selection, popovers, tooltips,
-   scrollbars (the `uniform_list` has none: I have no visible scrollbar in the spike!), a
-   command palette: all hand-built. `gpui-component` (longbridge, 60+ components, depends on
-   `gpui-pre` too, version-locked to a particular snapshot) would fill this; I evaluated but
-   did not adopt it to keep full control of the look. Adopting it means tracking *its* gpui pin.
-4. **`KeyBinding::new("secondary-…")` panics** at startup on Linux (needs an OS argument it
-   doesn't get); mapped it to ctrl/cmd myself.
-5. **Layout surprises.** Children of `flex` don't shrink without `min_w_0`; list rows
-   needed `w_full()` or collapsed to content width (screenshots 1 and 2 were wrong until I
-   fixed it); margins on rows broke `uniform_list`'s fixed-height assumption (wrapped them
-   in a padded div). `uniform_list` supports only uniform heights, which is fine here
-   (the JSON tree is also uniform), but a variable-height list needs `list` (more complex).
-6. **Rendering state in the view struct.** Everything is `Entity<T>` + `cx.notify()`;
-   closures need `cx.listener`; borrowing `self` while building children and calling
-   `cx` fights the borrow checker (I had to split render functions and clone state). It's
-   a learning curve, not a blocker. 3k lines in one file is too much; a real app needs
-   components.
-7. **Focus/keyboard model is good but manual**: key contexts, actions, `track_focus`. The
-   palette, filter inputs and list navigation each needed explicit focus handoff.
-8. **Fonts via `add_fonts`**: bundling Inter/JetBrains Mono works; OpenType features
-   (`tnum`, `cv11`) work through `font_features`; `truncate()` gives real ellipsis
-   (iced can't). Variable fonts were not tried (used static weights).
-9. **Build weight**: 752 crates, 38 MB binary; gpui drags in its own http client, wgpu,
-   cosmic-text, font-kit, zbus, etc.
+Pleasant: shadows, rounded borders, opacity, gradients, path drawing, easing animations and SVG
+icons are all there, so the look is Zed-class with little code; `uniform_list` + scroll handles did
+1M rows; the Tokio-thread + channel architecture fit; kaf-core/kaf-client/kaf-codec are used
+directly; real Kafka and registries worked first try.
 
-What was pleasant:
+## Open issues / what I'd worry about
 
-- **Fidelity tools are right there**: shadows (multi-layer), rounded borders, opacity,
-  gradients, real text shaping, animation (`with_animation`, easing, repeat), SVG icons
-  with tint. The result looks like a Zed-class app with little effort (see screenshots).
-- `uniform_list` + scroll handle did 1M rows with `scroll_to_bottom`, `scroll_to_item`,
-  momentum scrolling; per-frame render stayed single-digit ms.
-- Same architecture fit as iced: Tokio on a thread, channel into the UI, `cx.spawn` pump with
-  coalescing; `kaf-core`/`kaf-client` used directly. Real Kafka worked first try.
-- Built-in a11y, IME and clipboard plumbing exist in the framework (unlike iced).
-
-What I'd worry about for a production app:
-
-- **API churn and distribution**: weekly snapshots, pinned versions, a toolchain bug already
-  hit (rustc 1.99). Zed's priorities drive the roadmap, not ours.
-- **Widgets**: either adopt `gpui-component` (a second moving dependency) or own an
-  input, table, menu, tooltip, scrollbar, dialog set. Text input quality (undo, word nav,
-  IME composition rendering, multi-line) is the first gap.
-- **Platform maturity**: Linux/Wayland worked here; Windows and Linux are second-class in
-  Zed. CSD on GNOME needs app-drawn frame; X11, Windows, macOS not tried.
-- **Accessibility** exists but is unproven for virtualized lists.
-- Binary size (38 MB) and compile times are higher than iced's.
-
-## Not done / still to verify (needs the GPU)
-
-- `--bench startup`, `--bench scroll`, `--bench tail` (frame-time histograms via
-  `KAF_FRAME_LOG`), idle CPU (`pidstat`), resize frame times.
-- HiDPI (output scale 2), real-Kafka screenshot, binary payload view, recordings.
-- Orca smoke test, IME with fcitx5/ibus, CSD on a GNOME-like compositor, X11.
-- Consumer groups, schemas, seek by offset/time, produce: out of scope.
+- **Accessibility is possible but unproven** (no Orca test; virtualized lists unknown).
+- **Dependency risk:** weekly snapshots, pinned version, already broke on a stable toolchain; Zed's
+  priorities drive gpui. Budget for periodic hand upgrades.
+- **Widget ownership:** text input quality (undo, word movement, IME composition rendering, multi-line),
+  selectable text, tables with column resize/selection, menus, tooltips, drag and drop.
+- **Live tail at 5k/s costs ~19 ms/frame** on this machine; needs a design decision (throttle or lighter rows).
+- **Platforms:** Linux/Wayland only exercised; Windows and X11 untested; CSD frame on GNOME incomplete.
+- No frame-interval/GPU measurements (compositor-paced headless setup); no recordings.
+- Real-broker outage handling (stale rows, offline marker, backoff) is covered by unit tests and QA's
+  toxiproxy runs, not by my own live test (I could not stop a shared broker).
+- `--via` tunnels (RFC 0007) are not wired into the app; clusters behind a tunnel won't connect.
 
 ## Verdict (gpui)
 
-See the summary in the hand-off message; short version: highest fidelity ceiling and the
-only candidate here with accessibility/IME plumbing upstream, at the cost of a moving
-dependency, thinner widgets and (so far) unmeasured frame times. Pending the numbers above.
+gpui produced the closest thing to the "Zed / Linear" look with the least custom drawing, kept the
+whole message table and both new views under ~10 ms per frame at 5k–1M rows, idled at ~0 % CPU,
+reused kaf-core directly, and has the only accessibility and IME hooks upstream among the two
+candidates. The cost is a moving dependency pinned to a weekly snapshot, a thin widget layer we
+must own (text input above all), a larger binary, and accessibility we have not been able to
+verify. Recommendation: **choose gpui for the desktop app**, with two gates in the first weeks:
+(1) an Orca/AT-SPI smoke test of a virtualized list and a dialog, and (2) a decision on a vendored
+or pinned gpui plus a small in-house component crate (input, table, modal, menu). If either fails,
+iced is the predictable fallback.
