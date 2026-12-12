@@ -210,7 +210,9 @@ Decisions made while implementing, deviating from or refining the text above:
   references. Strimzi mutual-TLS users (`user.crt`/`user.key` in the user Secret)
   are therefore supported by `config add k8s` (`--user` picks one).
 - **kubectl plugin mode** (`kubectl-kaf` as `argv[0]`): current context/namespace,
-  the single discovered cluster by default, `--context`/`--namespace` spellings;
+  the single discovered cluster by default, `--context`/`--namespace` spellings (not
+  after the `schema`/`schemas` subcommand or `--`, where `--context` is the Schema
+  Registry context: use `--kube-context`/`--kube-namespace` there);
   see docs/krew.md. A "Kubernetes" entry in the interactive `kaf config add` wizard
   walks through context, cluster, listener and user.
 - **Not done yet:** TUI grouping by source, discovered clusters appearing without

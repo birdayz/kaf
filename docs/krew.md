@@ -13,7 +13,13 @@ is set), kaf
 - shows `kubectl kaf` in usage and help;
 - accepts kubectl's spelling `--context NAME` and `--namespace NAME` (also `=`
   forms) for where to look, in addition to `--kube-context` / `--kube-namespace`
-  (env `KAF_KUBE_CONTEXT`, `KAF_KUBE_NAMESPACE`) that work in every mode;
+  (env `KAF_KUBE_CONTEXT`, `KAF_KUBE_NAMESPACE`) that work in every mode.
+  One exception: after the `schema` / `schemas` subcommand (and after `--`) the
+  arguments are passed to kaf unchanged, because `kaf schema --context` selects a
+  Schema Registry context. There, use `--kube-context` / `--kube-namespace`, e.g.
+  `kubectl kaf schema ls --kube-namespace kafka`. A topic or cluster that happens to
+  be named `schema` is an ordinary argument, so `kubectl kaf consume schema
+  --context prod` is translated as usual;
 - for every command that talks to a cluster (everything except `config`, `k8s`,
   `completion`, `mcp`) **defaults to the current kube context and namespace**:
   it discovers Kafka clusters there and uses the only one found, through the
