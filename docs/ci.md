@@ -9,9 +9,28 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 |---|---|---|
 | `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
 | `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app*/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
+| `pages.yml` | pull requests, site changes on `master`, manual | build the documentation, test in Chrome and check links; only `master` deploys to [GitHub Pages](https://nerden.de/kaf/) |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
 | `release.yml`, `publish.yml` | tags, published releases | [releasing.md](releasing.md) |
+
+## Documentation site
+
+The site renders the README, user guide, desktop instructions, migration guide, broker matrix and
+changelog. Edit those Markdown files rather than the generated HTML. Templates and styles live
+in `site/`. Run these commands from the repository root with [uv](https://docs.astral.sh/uv/).
+The browser check uses `google-chrome` or `chromium` on `PATH`, or Playwright’s own browser
+(`uv run --locked --project site playwright install chromium`).
+
+```sh
+uv run --locked --project site site/build.py
+uv run --locked --project site site/test.py
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/site
+```
+
+Open <http://127.0.0.1:8000/kaf/>. The build job has read-only access. Only the deploy job in
+the `github-pages` environment can publish the checked artifact. The repository's Pages source
+is GitHub Actions; the project inherits the account's custom domain.
 
 ## Integration tests
 

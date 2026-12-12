@@ -1,0 +1,30 @@
+{% set groups = [
+  ('Getting started', 'play', [
+    ('Install kaf', 'start.html#install'),
+    ('Quick start', 'start.html#quick-start'),
+    ('Add a cluster', 'guide.html#add-a-cluster'),
+    ('Migrate from 0.2', 'migration.html')]),
+  ('Kafka operations', 'layers', [
+    ('Topics and records', 'guide.html#topics-and-records'),
+    ('Pipelines', 'guide.html#pipelines'),
+    ('Consumer groups', 'guide.html#consumer-groups'),
+    ('Schema Registry', 'guide.html#schema-registry')]),
+  ('Interfaces', 'command', [
+    ('Terminal UI', 'guide.html#terminal-ui'),
+    ('Desktop preview', 'desktop.html'),
+    ('Kubernetes', 'guide.html#kubernetes'),
+    ('MCP server', 'guide.html#mcp-server')]),
+  ('Reference', 'list', [
+    ('Configuration', 'guide.html#configuration'),
+    ('Output formats', 'guide.html#output-formats'),
+    ('Shell completion', 'guide.html#shell-completion'),
+    ('Broker compatibility', 'brokers.html')])
+] %}
+<nav class="directory" aria-label="Documentation">
+  {% for heading, symbol, links in groups %}
+  <section>
+    <h3>{{ icon(symbol)|safe }}{{ heading }}</h3>
+    {% for label, url in links %}<a href="{{ url }}">{{ label }}</a>{% endfor %}
+  </section>
+  {% endfor %}
+</nav>

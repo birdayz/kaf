@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · kaf</title>
+  <meta name="description" content="{{ title }}. Documentation for kaf, the CLI and terminal UI for Apache Kafka and Redpanda.">
+  <link rel="icon" href="icon-32.png">
+  <script>
+    try {
+      const theme = localStorage.getItem('kaf.theme');
+      if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <nav class="wrap" aria-label="Main">
+      <a class="brand" href="index.html" aria-label="kaf home">
+        <img class="dark" src="wordmark-on-dark.svg" alt="kaf" width="72" height="36">
+        <img class="light" src="wordmark-on-light.svg" alt="kaf" width="72" height="36">
+      </a>
+      <a href="start.html"{% if filename not in ['index.html', 'changelog.html'] %} aria-current="page"{% endif %}>Docs</a>
+      <a class="changes" href="changelog.html"{% if filename == 'changelog.html' %} aria-current="page"{% endif %}>Changelog</a>
+      <div class="tools">
+        <button id="find" hidden aria-label="Search docs" aria-keyshortcuts="/">{{ icon('search')|safe }}<span>Search docs</span><kbd>/</kbd></button>
+        <button id="theme" hidden aria-label="Switch theme" title="Switch theme">{{ icon('sun')|safe }}{{ icon('moon')|safe }}</button>
+        <a class="github" aria-label="GitHub repository" href="{{ repo }}">
+          <svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.88.31-1.61.82-2.17-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82A7.65 7.65 0 0 1 8 3.84c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.17 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </nav>
+  </header>
+  {% block main %}{% endblock %}
+  <footer class="wrap">
+    <span>kaf {{ version }}</span>
+    <a href="{{ repo }}/blob/master/LICENSE">Apache 2.0</a>
+    <a href="{{ repo }}/issues">Report an issue</a>
+    {% if source is defined %}<a href="{{ repo }}/blob/master/{{ source }}">Page source</a>{% endif %}
+  </footer>
+  <template id="copy"><button aria-label="Copy command" title="Copy command">{{ icon('copy')|safe }}</button></template>
+  <div id="notice" role="status"></div>
+  <dialog aria-label="Search documentation">
+    <form method="dialog">{{ icon('search')|safe }}<input type="text" inputmode="search" role="searchbox" aria-label="Search docs" placeholder="Search docs" autofocus autocomplete="off">
+      <button type="button" aria-label="Close search">{{ icon('x')|safe }}</button>
+    </form>
+    <div id="results" aria-label="Search results"></div>
+  </dialog>
+</body>
+</html>
