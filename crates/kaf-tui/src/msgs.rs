@@ -520,7 +520,8 @@ fn spawn_find(
                     partitions: bounds.iter().map(|b| b.partition).collect(),
                     from: pos.clone(),
                     until: until.clone(),
-                    limit: bounds.len().max(1) * 4,
+                    limit: 4,
+                    per_partition: true,
                 };
                 let mut rx = ct.search(spec);
                 let mut hits = Vec::new();

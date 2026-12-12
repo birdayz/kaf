@@ -269,6 +269,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
         from: BTreeMap::new(),
         until: BTreeMap::new(),
         limit: usize::MAX,
+        per_partition: false,
     };
     async fn collect(ct: &Arc<CachedTopic>, spec: SearchSpec) -> (Vec<ConsumedRecord>, usize) {
         let mut rx = ct.search(spec);
@@ -322,6 +323,7 @@ async fn windows_merge_by_time_and_search_finds_everything() {
             from: BTreeMap::new(),
             until: BTreeMap::new(),
             limit: 2,
+            per_partition: false,
         },
     )
     .await;

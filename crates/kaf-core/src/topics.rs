@@ -203,13 +203,21 @@ pub fn resolve_topics(all: &[TopicSummary], patterns: &[String]) -> Result<Vec<T
     for pat in patterns {
         let before = chosen.len();
         if is_glob(pat) {
-            chosen.extend(
-                all.iter()
-                    .filter(|t| !t.is_internal && glob_match(pat, &t.name))
-                    .map(|t| t.name.as_str()),
-            );
-            if chosen.len() == before && !all.iter().any(|t| glob_match(pat, &t.name)) {
-                missing.push(format!("{pat} (no match)"));
+            let matched: Vec<&str> = all
+                .iter()
+                .filter(|t| !t.is_internal && glob_match(pat, &t.name))
+                .map(|t| t.name.as_str())
+                .collect();
+            let none = matched.is_empty();
+            chosen.extend(matched);
+            if none {
+                if all.iter().any(|t| glob_match(pat, &t.name)) {
+                    missing.push(format!(
+                        "{pat} (matches only internal topics; name them explicitly)"
+                    ));
+                } else {
+                    missing.push(format!("{pat} (no match)"));
+                }
             }
         } else if all.iter().any(|t| &t.name == pat) {
             chosen.insert(pat.as_str());
@@ -531,6 +539,19 @@ mod tests {
         assert_eq!(
             names(resolve_topics(&all, &s(&["__consumer_offsets"])).unwrap()),
             s(&["__consumer_offsets"])
+        );
+        // A glob that only internal topics match is an error, not "0 topics".
+        match resolve_topics(&all, &s(&["__*"])) {
+            Err(TopicOpError::NotFound(m)) => assert_eq!(
+                m,
+                s(&["__* (matches only internal topics; name them explicitly)"])
+            ),
+            other => panic!("{other:?}"),
+        }
+        // Overlapping globs are fine.
+        assert_eq!(
+            names(resolve_topics(&all, &s(&["tmp-a", "tmp-*"])).unwrap()),
+            s(&["tmp-a", "tmp-b"])
         );
         match resolve_topics(&all, &s(&["orders", "nope", "x*"])) {
             Err(TopicOpError::NotFound(m)) => assert_eq!(m, s(&["nope", "x* (no match)"])),

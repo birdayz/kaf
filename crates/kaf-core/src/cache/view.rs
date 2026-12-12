@@ -634,8 +634,11 @@ impl ViewWindow {
             partitions: self.bounds.iter().map(|b| b.partition).collect(),
             from,
             until: Default::default(),
-            // One candidate per partition is enough to pick the nearest.
-            limit: self.bounds.len().max(1),
+            // One candidate per partition is enough to pick the nearest; the
+            // limit must be per partition, or one partition's hits could use
+            // it up before a nearer match in another is seen.
+            limit: 1,
+            per_partition: true,
         };
         let mut rx = self.topic.search(spec);
         let mut hits = Vec::new();
