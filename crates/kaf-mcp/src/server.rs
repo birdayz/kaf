@@ -161,7 +161,7 @@ impl KafServer {
                     ErrorKind::Timeout,
                     format!("{name} did not finish within {}s", def.deadline.as_secs()),
                 )
-                .hint("the cluster may be slow or unreachable; narrow the request, retry once, or call diagnose")),
+                .hint(timeout_hint(def.read_only, def.idempotent))),
             },
             () = context.ct.cancelled() => Err(ToolError::new(ErrorKind::Timeout, "cancelled by the client")),
         };
@@ -332,4 +332,26 @@ pub async fn serve_stdio(server: KafServer) -> Result<(), ServeError> {
         .await
         .map_err(|e| ServeError::Session(e.to_string()))?;
     Ok(())
+}
+
+/// Retry advice after a deadline. A mutation may already have been applied
+/// when the future was dropped, so non-idempotent ones must be checked first (review F68).
+fn timeout_hint(read_only: bool, idempotent: bool) -> &'static str {
+    if read_only || idempotent {
+        "the cluster may be slow or unreachable; narrow the request, retry once, or call diagnose"
+    } else {
+        "the change may already have been applied; check the current state (describe_group, consume) before retrying, as a blind retry can apply it twice"
+    }
+}
+
+#[cfg(test)]
+mod timeout_hint_tests {
+    use super::timeout_hint;
+
+    #[test]
+    fn non_idempotent_mutations_are_not_blindly_retried() {
+        assert!(timeout_hint(true, true).contains("retry once"));
+        assert!(timeout_hint(false, true).contains("retry once"));
+        assert!(timeout_hint(false, false).contains("already have been applied"));
+    }
 }
