@@ -1,6 +1,7 @@
 """Exercise the published files at the Pages project path, not the domain root."""
 
 import json
+import re
 import shutil
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -8,10 +9,11 @@ from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
-from build import OUT as OUTPUT, link, render
+from build import OUT as OUTPUT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
 INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
+V2 = re.compile(r"^2\.0\.0(?:\s|$)")
 QUICK_START = """kaf topic create demo-orders
 echo '{"id":42,"total":19.95}' | kaf produce demo-orders -k customer-7
 kaf consume demo-orders -o value
@@ -28,20 +30,34 @@ def check_generator():
     html = render("CHANGELOG.md", """# Changelog
 ## [Unreleased]
 ### Changed
-## [2.4.0] - 2027-01-15
+## [2.0.0] - UNRELEASED
+## [2.0.0-rc.1] - 2027-01-15
 ### Changed
 
 [Unreleased]: https://example.org/future
-[2.4.0]: https://example.org/tag
+[2.0.0]: https://example.org/planned
+[2.0.0-rc.1]: https://example.org/tag
 """, index)
     assert 'href="https://example.org/tag"' in html and "example.org/future" not in html
-    assert index[3]["title"] == "2.4.0 - 2027-01-15"
-    assert index[3]["url"] == "changelog.html#240---2027-01-15"
+    assert "example.org/planned" not in html
+    assert [i["title"] for i in index if V2.match(i["title"])] == ["2.0.0 - UNRELEASED"]
+    assert index[4]["title"] == "2.0.0-rc.1 - 2027-01-15"
+    assert index[4]["url"] == "changelog.html#200-rc1---2027-01-15"
     assert [i["url"] for i in index if i["title"] == "Changed"] == [
         "changelog.html#changed", "changelog.html#changed-1"
     ]
-    assert link("docs/user-guide.md", "../README.md#install") == "start.html#install"
-    assert link("docs/user-guide.md", "#pipelines") == "#pipelines"
+    guide = render("docs/user-guide.md", """# User guide
+
+[Install kaf 2](../README.md#install) · [Configuration](#configuration)
+[Topics](#topics-and-records) · [Pipelines](#pipelines)
+
+See [Pipelines](#pipelines) or [install](../README.md#install).
+
+## Pipelines
+""", [])
+    assert 'id="pipelines"' in guide
+    assert guide.count('href="#pipelines"') == guide.count('href="start.html#install"') == 1
+    assert "#topics-and-records" not in guide and "#configuration" not in guide
 
 
 def check_pages(page, url):
@@ -67,7 +83,7 @@ def check_pages(page, url):
             assert page.locator("article pre, article table").evaluate_all(
                 "els => els.every(el => (el.scrollWidth > el.clientWidth) === (el.tabIndex === 0))"
             ), (name, width)
-    index = json.loads((OUTPUT / "search.json").read_text())
+    index = json.loads((OUTPUT / "search.json").read_text(encoding="utf-8"))
     assert len({url for url, _ in headings}) == len(headings)
     assert sorted(headings) == sorted((item["url"], item["title"]) for item in index)
 
@@ -88,7 +104,7 @@ def check_articles(page, url):
     expect(page.locator("td").filter(has_text="--acks leader")).to_contain_text("--acks none (both disable idempotence)")
     page.goto(url + "changelog.html")
     expect(page.locator("#unreleased")).to_be_visible()
-    expect(page.locator("h2").filter(has_text="2.0.0")).to_be_visible()
+    expect(page.locator("h2").filter(has_text=V2)).to_be_visible()
     expect(page.locator("article li").filter(has_text="kaf ui --demo").first).to_be_visible()
     expect(page.locator('h2:has-text("Unreleased") a')).to_have_count(0)
     page.goto(url + "start.html")
@@ -99,7 +115,6 @@ def check_articles(page, url):
     page.wait_for_url(url + "guide.html#add-a-cluster")
     expect(page.locator('article img[src="tui-messages.png"]')).to_be_visible()
     expect(page.locator('article img[src="cli-pipeline.png"]')).to_be_visible()
-    expect(page.locator("article a[href^='#']")).to_have_count(0)
     expect(page.locator("article table").first).to_contain_text("KAF_BROKERS")
     repo = "https://github.com/birdayz/kaf"
     expect(page.locator('article a[href="' + repo + '/tree/master/examples"]')).to_be_visible()
@@ -175,8 +190,11 @@ def check_search(page, url):
     page.route("**/search.json", lambda route: requests.append(route))
     page.goto(url + "guide.html")
     assert not requests
+    page.set_viewport_size({"width": 375, "height": 800})
     with page.expect_request("**/search.json"):
-        page.keyboard.press("/")
+        page.get_by_role("button", name="Search docs").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    expect(page.get_by_role("searchbox")).to_be_focused()
     page.keyboard.press("Escape")
     page.keyboard.press("Control+k")
     query = page.get_by_role("searchbox")
@@ -193,6 +211,7 @@ def check_search(page, url):
     results = page.locator("#results a")
     expect(results).to_have_count(1)
     expect(results.first).to_have_attribute("href", "guide.html#configuration")
+    expect(results.first).to_contain_text("Configuration", use_inner_text=True)
     query.fill("not-a-search-hit")
     expect(results).to_have_count(0)
     expect(page.locator("#results")).to_contain_text("No matching")
@@ -211,8 +230,10 @@ def check_search(page, url):
     page.keyboard.press("ArrowDown")
     expect(results.nth(1)).to_be_focused()
     expect(results.first).to_have_attribute("href", "guide.html#consumer-groups")
+    expect(results.first).to_contain_text("Consumer groups", use_inner_text=True)
     expect(results.first.locator("small")).to_have_text("User guide")
     expect(results.nth(1)).to_have_attribute("href", "migration.html#consumer-groups")
+    expect(results.nth(1)).to_contain_text("Consumer groups", use_inner_text=True)
     expect(results.nth(1).locator("small")).to_have_text("Migrating from 0.2")
     page.keyboard.press("Enter")
     page.wait_for_url(url + "migration.html#consumer-groups")
