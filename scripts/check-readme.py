@@ -56,11 +56,12 @@ def main() -> int:
 
 
 def check(readme: Path, kaf: str, brokers: str, registry) -> int:
+    print(f"Checking {readme.name}", flush=True)
     text = readme.read_text()
     blocks, markers = parse_blocks(text)
     failures = ran = skipped = 0
     if markers != len(blocks):
-        print(f"check-readme: {markers} '<!-- check' markers but {len(blocks)} blocks parsed; "
+        print(f"{readme.name}: {markers} '<!-- check' markers but {len(blocks)} blocks parsed; "
               "a marker must be directly followed by its fence", file=sys.stderr)
         return 1
 
@@ -107,7 +108,7 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
         shutil.rmtree(home, ignore_errors=True)
     print(f"{readme.name}: ran {ran}, {skipped} skipped (no registry), {failures} failed")
     if ran == 0:
-        print("check-readme: no example ran", file=sys.stderr)
+        print(f"{readme.name}: no example ran", file=sys.stderr)
         return 1
     return 1 if failures else 0
 

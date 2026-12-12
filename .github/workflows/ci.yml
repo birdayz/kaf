@@ -139,7 +139,7 @@ jobs:
           fi
           grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' integration.log
           grep -Fxq 'test compacted_topics_are_revalidated_each_session ... ok' integration.log
-      - name: Verify the README examples
+      - name: Verify the README and user guide examples
         run: |
           python3 scripts/test_check_readme.py
           KAF=target/debug/kaf python3 scripts/check-readme.py

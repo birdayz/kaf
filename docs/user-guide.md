@@ -2,6 +2,9 @@
 
 [Install kaf 2](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [MCP server](#mcp-server)
 
+From a checkout, install the alpha with `cargo install --path crates/kaf-cli --locked`.
+The [release channels](releasing.md#channels) are for published builds, not the kaf 2 alpha.
+
 ## Working with records
 
 The examples below build on one another. Run them from the repository root against a
@@ -102,7 +105,13 @@ that has live members.
 
 ### Schema Registry
 
-Set `schema-registry-url` on the cluster or pass `--schema-registry URL` (or `KAF_SCHEMA_REGISTRY`).
+Set `schema-registry-url` on the cluster or pass `--schema-registry URL`. To run these examples
+locally, start Redpanda’s registry alongside the Kafka broker:
+
+```sh
+docker compose --profile redpanda up -d --wait redpanda
+export KAF_SCHEMA_REGISTRY=http://localhost:18081
+```
 
 <!-- check sr -->
 ```console
@@ -285,6 +294,9 @@ Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 general err
 Specification: [RFC 0009](rfc/0009-output-and-pipelines.md).
 
 ## Shell completion
+
+Cluster names come from the local config. Topic and group lookups have a 1.5 second deadline.
+If a lookup fails, completion returns no candidates without printing errors at the prompt.
 
 ```sh
 source <(kaf completion bash)                 # ~/.bashrc
