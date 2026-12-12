@@ -1056,7 +1056,15 @@ const MAX_BYTES: usize = 512 << 20;
 /// Fixed bookkeeping cost charged per record on top of its payload.
 const RECORD_OVERHEAD: usize = 64;
 
-/// Admits records into the bounded buffer of a real stream.
+/// Cost charged per header: the `(String, String)` pair plus allocator slack.
+const HEADER_OVERHEAD: usize = 48;
+
+/// Cost charged for a schema chip (the `Arc<Chip>` and its fields).
+const CHIP_OVERHEAD: usize = 64;
+
+/// Admits records into the bounded buffer of a real stream. Sizes are what is
+/// actually stored (decoded JSON or raw value, key, header strings, schema chip,
+/// fixed overheads), not the bytes fetched from the broker.
 #[derive(Debug)]
 struct StreamBudget {
     max_records: usize,
@@ -1075,10 +1083,15 @@ impl StreamBudget {
         }
     }
 
+    /// Whether one more record of `size` bytes fits.
+    fn fits(&self, size: usize) -> bool {
+        self.records < self.max_records && size <= self.max_bytes.saturating_sub(self.bytes)
+    }
+
     /// Charges one record of `size` bytes; `false` (nothing charged) when it
     /// does not fit.
     fn admit(&mut self, size: usize) -> bool {
-        if self.records >= self.max_records || self.bytes.saturating_add(size) > self.max_bytes {
+        if !self.fits(size) {
             return false;
         }
         self.records += 1;
@@ -1086,9 +1099,15 @@ impl StreamBudget {
         true
     }
 
-    /// No further record can be admitted.
+    /// No further record can be admitted: the record limit is reached or not even
+    /// a minimal record (overhead only) fits in the remaining bytes.
     fn full(&self) -> bool {
-        self.records >= self.max_records || self.bytes >= self.max_bytes
+        !self.fits(RECORD_OVERHEAD)
+    }
+
+    /// Bytes still available, to cap up-front allocations.
+    fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.bytes)
     }
 
     fn reason(&self) -> StopReason {
@@ -1099,15 +1118,33 @@ impl StreamBudget {
     }
 }
 
-/// Buffered size of one consumed record.
-fn record_size(r: &kaf_core::client::records::ConsumedRecord) -> usize {
+/// Stored size of a record: key and value bytes as buffered, headers (strings plus
+/// per-header overhead), the schema chip, and the per-record overhead.
+fn stored_size(
+    key: usize,
+    value: usize,
+    headers: Option<&[(String, String)]>,
+    chip: Option<&crate::store::Chip>,
+) -> usize {
     RECORD_OVERHEAD
-        + r.key.as_ref().map_or(0, |k| k.len())
-        + r.value.as_ref().map_or(0, |v| v.len())
-        + r.headers
-            .iter()
-            .map(|h| h.key.len() + h.value.as_ref().map_or(0, |v| v.len()))
-            .sum::<usize>()
+        .saturating_add(key)
+        .saturating_add(value)
+        .saturating_add(headers.map_or(0, |hs| {
+            hs.iter().fold(0usize, |n, (k, v)| {
+                n.saturating_add(HEADER_OVERHEAD + k.len() + v.len())
+            })
+        }))
+        .saturating_add(chip.map_or(0, |c| {
+            CHIP_OVERHEAD + c.format.len() + c.subject.as_ref().map_or(0, |s| s.len())
+        }))
+}
+
+/// Lower bound of the stored header size, computed without allocating (lossy
+/// conversion never shrinks below the raw length; a missing value is `"null"`).
+fn headers_lower_bound(headers: &[kaf_core::client::Header]) -> usize {
+    headers.iter().fold(0usize, |n, h| {
+        n.saturating_add(HEADER_OVERHEAD + h.key.len() + h.value.as_ref().map_or(4, |v| v.len()))
+    })
 }
 
 /// Schema-aware decoding of values (Confluent wire format, schema ID headers),
@@ -1181,23 +1218,27 @@ async fn kafka_stream(
                     }
                     continue;
                 }
-                // Admit only what fits the record and byte limits (audit: no silent
+                // Admit by the size of what is stored (decoded JSON or raw value,
+                // key, headers, chip), record by record (audit: no silent
                 // truncation, bounded memory); the rest is reported via Stopped.
-                let n_fetched = recs.len();
-                let admitted = recs
-                    .iter()
-                    .take_while(|r| budget.admit(record_size(r)))
-                    .count();
-                let recs = &recs[..admitted];
-                let bytes: usize = recs
+                let raw: usize = recs
                     .iter()
                     .map(|r| {
                         r.value.as_ref().map_or(0, |v| v.len())
                             + r.key.as_ref().map_or(0, |k| k.len())
                     })
                     .sum();
-                let mut batch = Batch::with_capacity(recs.len(), bytes);
-                for r in recs {
+                let mut batch = Batch::with_capacity(recs.len(), raw.min(budget.remaining_bytes()));
+                let mut rejected = false;
+                for r in &recs {
+                    let key_len = r.key.as_ref().map_or(0, |k| k.len());
+                    // Cheap pre-check before decoding or allocating anything.
+                    if budget.full()
+                        || !budget.fits(RECORD_OVERHEAD + key_len + headers_lower_bound(&r.headers))
+                    {
+                        rejected = true;
+                        break;
+                    }
                     // Schema decoding: only values that look schema-framed (magic byte 0
                     // or schema ID headers) are sent through the registry.
                     let mut decoded: Option<(String, crate::store::Chip)> = None;
@@ -1218,6 +1259,18 @@ async fn kafka_stream(
                             decoded = chip.map(|c| (d.json.get().to_string(), c));
                         }
                     }
+                    let value_len = match &decoded {
+                        Some((json, _)) => json.len(),
+                        None => r.value.as_ref().map_or(0, |v| v.len()),
+                    };
+                    // Value (decoded or raw) and key alone already too big: skip
+                    // building header strings.
+                    if !budget.fits(
+                        RECORD_OVERHEAD + key_len + value_len + headers_lower_bound(&r.headers),
+                    ) {
+                        rejected = true;
+                        break;
+                    }
                     let headers = (!r.headers.is_empty()).then(|| {
                         r.headers
                             .iter()
@@ -1233,6 +1286,16 @@ async fn kafka_stream(
                             .collect::<Vec<_>>()
                             .into_boxed_slice()
                     });
+                    let size = stored_size(
+                        key_len,
+                        value_len,
+                        headers.as_deref(),
+                        decoded.as_ref().map(|(_, c)| c),
+                    );
+                    if !budget.admit(size) {
+                        rejected = true;
+                        break;
+                    }
                     match decoded {
                         Some((json, chip)) => batch.push_chip(
                             r.timestamp,
@@ -1253,10 +1316,12 @@ async fn kafka_stream(
                         ),
                     }
                 }
-                if !recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err() {
+                // Admitted records are always delivered before Stopped, in order.
+                if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err()
+                {
                     return;
                 }
-                if budget.full() || admitted < n_fetched {
+                if rejected || budget.full() {
                     let reason = budget.reason();
                     let _ = tx.send(Msg::Stopped { session, reason }).await;
                     return;
@@ -1331,20 +1396,70 @@ mod tests {
 
     #[test]
     fn budget_limits_records_and_bytes() {
-        let mut b = StreamBudget::new(3, 100);
-        assert!(b.admit(40) && b.admit(40));
-        assert!(!b.admit(40), "byte limit");
-        assert!(!b.full());
-        assert!(b.admit(20));
+        let mut b = StreamBudget::new(3, 200);
+        assert!(b.admit(80) && b.admit(80));
+        assert!(!b.admit(80), "byte limit");
+        assert!(!b.full(), "40 bytes left still fit a minimal record");
+        assert!(b.admit(40));
         assert!(b.full());
         assert!(!b.admit(0), "record limit");
         assert_eq!(
             b.reason(),
             StopReason::Limit {
                 records: 3,
-                bytes: 100
+                bytes: 200
             }
         );
+    }
+
+    #[test]
+    fn budget_is_full_when_no_minimal_record_fits() {
+        let mut b = StreamBudget::new(10, 100);
+        assert!(b.admit(50));
+        assert!(!b.full());
+        assert!(b.admit(40), "10 bytes left");
+        assert!(b.full(), "less than the per-record overhead is left");
+        assert_eq!(b.remaining_bytes(), 10);
+    }
+
+    #[test]
+    fn stored_size_counts_everything_stored() {
+        assert_eq!(stored_size(0, 0, None, None), RECORD_OVERHEAD);
+        let headers = [("ab".to_string(), "cde".to_string())];
+        let chip = crate::store::Chip {
+            format: "avro".into(),
+            id: Some(1),
+            subject: Some("s-value".into()),
+            version: Some(1),
+        };
+        assert_eq!(
+            stored_size(3, 10, Some(&headers), Some(&chip)),
+            RECORD_OVERHEAD + 3 + 10 + HEADER_OVERHEAD + 5 + CHIP_OVERHEAD + 4 + 7
+        );
+    }
+
+    #[test]
+    fn header_lower_bound_never_exceeds_stored_size() {
+        let hs = vec![
+            Header::new("k", None),
+            Header::new("bin", Some(Bytes::from_static(&[0xff, 0xfe]))),
+        ];
+        let stored: Vec<(String, String)> = hs
+            .iter()
+            .map(|h| {
+                (
+                    h.key.clone(),
+                    h.value
+                        .as_ref()
+                        .map(|v| String::from_utf8_lossy(v).into_owned())
+                        .unwrap_or_else(|| "null".into()),
+                )
+            })
+            .collect();
+        assert!(
+            headers_lower_bound(&hs) <= stored_size(0, 0, Some(&stored), None) - RECORD_OVERHEAD
+        );
+        assert_eq!(headers_lower_bound(&hs[..1]), HEADER_OVERHEAD + 1 + 4);
     }
 
     #[test]
