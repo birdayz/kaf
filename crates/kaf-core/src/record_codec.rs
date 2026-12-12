@@ -651,7 +651,8 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("no schema registry is configured"),
+                .contains("no schema registry is configured")
+                && error.to_string().contains("consume --exact -o jsonl"),
             "{error}"
         );
     }

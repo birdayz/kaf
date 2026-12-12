@@ -126,7 +126,10 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   Without unqualified references, a GUID frame remains usable if the numeric
   ID cannot be verified. kaf then omits the ID, subject and version. If the
   endpoints agree on the GUID but disagree on protection metadata, kaf
-  masks protected records and refuses to encode with that GUID.
+  masks protected records and refuses to encode. Numeric selections with
+  a GUID also check the global endpoint for protection rules when available.
+  Inconsistent rules, metadata, schema text or references for the same
+  protected GUID cannot establish a safe field mask.
 - Auto-registration is **off** by default (`--register` to opt in), matching what
   production registries usually require.
 - Partitioning hashes the **serialized** key bytes (incl. the 5-byte prefix), exactly
@@ -261,9 +264,12 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   fewer before checking the ID. This includes empty bytes with a V0 prefix
   and Avro payloads of up to five bytes with header IDs.
 - **JSON Schema references** use the referring document's retrieval URI as
-  the base. Registry names match absolute URIs or relative path suffixes.
-  Empty, duplicate or ambiguous reference names are errors: validation and
-  masking must not choose different documents based on lookup order.
+  the base. Absolute names match normalized URIs exactly. Relative names
+  match path segments, never text inside a query. Use plain paths without
+  parent segments. Distinct names for the same subject version remain
+  distinct bindings. Empty, duplicate or ambiguous reference names are
+  errors: validation and masking must not choose different documents based
+  on lookup order.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
   compatibility with early kaf 2 builds, an ID-only Protobuf header (no index
@@ -292,12 +298,17 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   maps the schema IDs of their keys and values to subjects (preferring subjects named
   after the topic when an ID is shared) and adds subjects named after the topic that
   the sample did not show. `found_by` says which (`sample` with a record count, or
-  `name`), so record-name-strategy subjects are found too.
+  `name`), so record-name-strategy subjects are found too. For GUIDs,
+  `get` and `for-topic` query subjects only with a verified context and
+  numeric ID. Without one they warn that they cannot list those subjects.
 - **Encryption rules.** Schemas whose rule set has enabled `ENCRYPT` rules show the
   fields they cover as `<encrypted>`; the covered fields are those tagged with the
   rule's tags (`confluent:tags` on Avro/JSON Schema fields,
   `(confluent.field_meta).tags` on Protobuf fields, or `metadata.tags` entries keyed
-  `full.Record.name.field`). `ENCRYPT_PAYLOAD` shows the whole value as
+  `full.Record.name.field` or JSON paths like `$.home.ssn`). Selected
+  wildcard patterns mask the whole side. For field encryption, kaf hides
+  each Protobuf `Any` value rather than assuming it knows which fields of
+  its runtime message are safe. `ENCRYPT_PAYLOAD` shows the whole value as
   `<encrypted>`. kaf follows registered JSON Schema references by name and
   JSON pointer. Ambiguous references (including percent-encoded fragments
   and embedded resource IDs), unsupported schema applicators and excessive

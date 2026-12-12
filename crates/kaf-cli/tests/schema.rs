@@ -373,6 +373,113 @@ async fn protected_input_stays_out_of_produce_jsonl_and_stderr() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guid_inspection_only_uses_subjects_of_a_verified_context_id() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(mut e) = env() else { return };
+    let topic = e.topic("inspect-guid");
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let selector = format!("guid:{guid}");
+    let proto = r#"syntax = "proto3"; message Count { int32 n = 1; }"#;
+    let header = [&[1; 17][..], &[0]].concat();
+    let row = json!({"value":b64_encode(&[8,42]),"value_encoding":"base64",
+        "headers":[{"key":"__value_schema_id","value":b64_encode(&header),"value_encoding":"base64"}]});
+    e.ok(
+        &["produce", &topic, "--input", "jsonl"],
+        row.to_string().as_bytes(),
+    );
+    // Stock 8.4.1 omits the ID. Also exercise providers that return one.
+    for (id, matches, empty) in [
+        (None, true, false),
+        (Some(7), false, false),
+        (Some(7), true, true),
+        (Some(7), true, false),
+    ] {
+        let global = json!({"schemaType":"PROTOBUF","schema":proto,"guid":guid,"id":id});
+        let local = json!({"schemaType":"PROTOBUF","schema":proto,"guid":if matches {guid} else {"02020202-0202-0202-0202-020202020202"}});
+        let versions = if empty {
+            json!([])
+        } else {
+            json!([{"subject":":.billing:Count","version":3}])
+        };
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &global.to_string(),
+            ),
+            route(
+                "GET",
+                "/contexts/.billing/schemas/ids/7",
+                200,
+                &local.to_string(),
+            ),
+            route(
+                "GET",
+                "/contexts/.billing/schemas/ids/7/versions",
+                200,
+                &versions.to_string(),
+            ),
+            route("GET", "/contexts/.billing/subjects", 200, "[]"),
+            route(
+                "GET",
+                "/schemas/ids/7/versions",
+                200,
+                r#"[{"subject":"Wrong","version":4}]"#,
+            ),
+        ])
+        .await;
+        e.registry = m.url;
+        let inspect = |cmd, arg| {
+            let (out, err, ok) = e.kaf(
+                &["schema", cmd, arg, "--context", "billing", "-o", "json"],
+                b"",
+            );
+            assert!(ok, "{err}");
+            (serde_json::from_str::<Value>(&out).unwrap(), err)
+        };
+        let (got, err) = inspect("get", &selector);
+        let (rows, sample_err) = inspect("for-topic", &topic);
+        let verified = matches && id.is_some();
+        assert_eq!(got["context"], ".billing");
+        assert_eq!(got["id"], json!(verified.then_some(7)));
+        assert_eq!(err.contains("no verified numeric ID"), !verified, "{err}");
+        assert_eq!(
+            sample_err.contains("no verified numeric ID"),
+            !verified,
+            "{sample_err}"
+        );
+        assert_eq!(
+            sample_err.contains("no subject has it"),
+            empty,
+            "{sample_err}"
+        );
+        if verified && !empty {
+            assert_eq!(got["used_by"], versions);
+            assert_eq!(rows[0]["subject"], ":.billing:Count");
+            assert_eq!(rows[0]["id"], 7);
+            assert_eq!(rows[0]["version"], 3);
+            assert_eq!(rows[0]["found_by"], "sample");
+        } else {
+            assert_eq!(got["used_by"], json!([]));
+            assert_eq!(rows, json!([]));
+        }
+        let reqs = m.recorded.requests.lock().unwrap();
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.starts_with("GET /schemas/ids/7/versions"))
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.contains("/contexts/.billing/schemas/ids/7/versions"))
+                .count(),
+            if verified { 2 } else { 0 }
+        );
+    }
+}
+
 #[test]
 fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
     let Some(e) = env() else { return };

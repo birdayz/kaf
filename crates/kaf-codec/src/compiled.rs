@@ -57,6 +57,25 @@ impl Compiled {
         }
     }
 
+    /// Resolve a global GUID for browsing without attributing another
+    /// context's subjects to it. An unverified numeric ID is never returned.
+    pub async fn guid_in_context(
+        reg: &RegistryClient,
+        guid: uuid::Uuid,
+        context: &str,
+    ) -> Result<(String, std::sync::Arc<Schema>), CodecError> {
+        let mut schema = reg.schema_by_guid(guid).await?;
+        let ctx = Self::verify_guid(
+            reg,
+            guid,
+            std::sync::Arc::make_mut(&mut schema),
+            false,
+            context,
+        )
+        .await?;
+        Ok((ctx, schema))
+    }
+
     /// A GUID is global but numeric IDs and unqualified references are not.
     /// Keep a numeric ID only after verification. Even on error, keep any
     /// encryption rule learned for this GUID so the decoder can mask the side.
@@ -65,6 +84,7 @@ impl Compiled {
         guid: uuid::Uuid,
         schema: &mut Schema,
         numeric: bool,
+        context: &str,
     ) -> Result<String, CodecError> {
         let id = schema.id.take();
         let matches = |s: &Schema| {
@@ -77,18 +97,18 @@ impl Compiled {
             return Err(CodecError::Usage("the registry returned an invalid or mismatched schema GUID; check the registry URL".into()));
         }
         let Some(id) = id else {
-            return Ok(reg.context().to_string());
+            return Ok(context.to_string());
         };
         let required = numeric
             || schema
                 .references
                 .iter()
                 .any(|r| crate::subject::Subject::split_qualified(&r.subject).is_none());
-        let (ctx, destination) = match reg.schema_by_id_any_context(id).await {
+        let (ctx, destination) = match reg.schema_by_id_in_context(context, id).await {
             Ok((ctx, s)) if matches(&s) => (ctx, s),
             // Without local references, a GUID frame is self-sufficient.
             // Do not attribute another context's subjects to this schema.
-            _ if !required => return Ok(reg.context().to_string()),
+            _ if !required => return Ok(context.to_string()),
             Err(e) => return Err(e.into()),
             Ok((ctx, _)) => {
                 return Err(CodecError::Usage(format!(
@@ -96,6 +116,29 @@ impl Compiled {
                 )));
             }
         };
+        Self::reconcile(schema, &destination)?;
+        schema.id = Some(id);
+        Ok(ctx)
+    }
+
+    /// Also reconcile in the opposite direction. A numeric selection must
+    /// not bypass tags or conflicts returned by its verified GUID alias.
+    pub(crate) async fn verify_numeric(
+        reg: &RegistryClient,
+        schema: &mut Schema,
+    ) -> Result<(), CodecError> {
+        if let Some(guid) = schema
+            .guid
+            .as_deref()
+            .and_then(|g| uuid::Uuid::parse_str(g).ok())
+            && let Ok(global) = reg.schema_by_guid(guid).await
+        {
+            Self::reconcile(schema, &global)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile(schema: &mut Schema, destination: &Schema) -> Result<(), CodecError> {
         if Contract::enabled(destination.rule_set.as_ref()) {
             if Contract::enabled(schema.rule_set.as_ref())
                 && schema.rule_set != destination.rule_set
@@ -112,8 +155,21 @@ impl Compiled {
             }
             schema.metadata.get_or_insert_with(|| meta.clone());
         }
-        schema.id = Some(id);
-        Ok(ctx)
+        if Contract::enabled(schema.rule_set.as_ref())
+            && (schema.schema_type != destination.schema_type
+                || schema.schema != destination.schema
+                || schema.references != destination.references)
+        {
+            return Err(CodecError::Usage("schema ID and GUID returned conflicting protected schemas or references; check the registry context".into()));
+        }
+        if let (Some(a), Some(b)) = (&schema.guid, &destination.guid)
+            && !a.eq_ignore_ascii_case(b)
+        {
+            return Err(CodecError::Usage(
+                "the registry returned mismatched schema GUIDs; check the registry context".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Fetches references from the registry and compiles.

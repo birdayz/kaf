@@ -831,63 +831,6 @@ async fn explicit_schema_cannot_publish_masked_protobuf_fields() {
 }
 
 #[tokio::test]
-async fn field_encryption_masks_payload_and_diagnostics_on_failure() {
-    let schema = json!({"type":"object", "properties":{
-        "ssn":{"type":"string","confluent:tags":["PII"], "minLength":16}
-    }});
-    let body = json!({"schemaType":"JSON", "schema":schema.to_string(),
-        "ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]}});
-    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
-    let payload = br#"{"ssn":"QUJD"}"#;
-    for (header, reason) in [
-        (&NUMERIC[..5], "protected payload"),
-        (NUMERIC, "unexpected bytes after"),
-    ] {
-        for mode in [DecodeAs::Auto, DecodeAs::JsonSchema] {
-            let dec = SchemaDecoder(Arc::new(
-                Decoder::new(
-                    Some(client(&m.url, ".")),
-                    DecoderOptions {
-                        value: mode,
-                        validate: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            ));
-            let headers = [Header::new(
-                wire::VALUE_SCHEMA_ID_HEADER,
-                Some(Bytes::copy_from_slice(header)),
-            )];
-            dec.prepare("t", &headers, payload, false).await;
-            let d = dec.decode("t", &headers, payload, false).unwrap();
-            assert_eq!(d.json.get(), r#""<encrypted>""#);
-            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
-            let warnings = dec.0.take_warnings().join(" ");
-            assert!(
-                warnings.contains(reason) && !warnings.contains("QUJD"),
-                "{warnings}"
-            );
-            if mode == DecodeAs::JsonSchema {
-                let err = dec
-                    .0
-                    .decode_prepared(
-                        "t",
-                        &[(wire::VALUE_SCHEMA_ID_HEADER, Some(header))],
-                        payload,
-                        false,
-                    )
-                    .unwrap_err();
-                assert!(
-                    err.to_string().contains(reason) && !format!("{err:?}").contains("QUJD"),
-                    "{err}"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn strict_legacy_encrypted_payload_does_not_require_readable_indexes() {
     let body = json!({"schemaType":"PROTOBUF", "schema":COUNT,
         "ruleSet":{"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]}});

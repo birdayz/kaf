@@ -76,6 +76,108 @@ async fn check_failure(url: &str, format: DecodeAs, header: &[u8], payload: &[u8
 }
 
 #[tokio::test]
+async fn field_encryption_masks_payload_and_diagnostics_on_failure() {
+    let body = tagged("JSON", PII);
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+    for (header, reason) in [
+        (ID, "protected payload"),
+        (&[0, 0, 0, 0, 7, 0][..], "unexpected bytes after"),
+    ] {
+        check_failure(
+            &m.url,
+            DecodeAs::JsonSchema,
+            header,
+            br#"{"ssn":"QUJD"}"#,
+            reason,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn dynamic_protobuf_any_values_do_not_escape_static_masks() {
+    let text = r#"syntax="proto3"; import "confluent/meta.proto"; import "google/protobuf/any.proto";
+        message Envelope { google.protobuf.Any item = 1; repeated google.protobuf.Any many = 2;
+            map<string, google.protobuf.Any> by_name = 3; string city = 4; }
+        message User { string ssn = 1 [(confluent.field_meta).tags = "PII"]; }"#;
+    let body = tagged("PROTOBUF", text);
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+    let enc = validator(&m.url);
+    let schema = enc
+        .resolve("t", &SchemaSelector::Id(7), false, Some("Envelope"))
+        .await
+        .unwrap();
+    let item = json!({"@type":"type.googleapis.com/User","ssn":"QUJD"});
+    let wire = enc
+        .encode(
+            &schema,
+            &json!({"item":item,"many":[item],"byName":{"x":item},"city":"Berlin"}),
+        )
+        .unwrap();
+    let dec = decoder(&m.url, DecodeAs::Protobuf);
+    let result = dec
+        .0
+        .decode("t", &[] as &[(&str, Option<&[u8]>)], &wire.bytes, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.value,
+        json!({"item":"<encrypted>","many":["<encrypted>"],"byName":{"x":"<encrypted>"},"city":"Berlin"})
+    );
+    let mut paths = result.schema.unwrap().encrypted;
+    paths.sort();
+    assert_eq!(paths, ["byName[x]", "item", "many[0]"]);
+}
+
+#[tokio::test]
+async fn json_metadata_paths_follow_references_compositions_and_arrays() {
+    let writer = json!({"title":"User","properties":{"ssn":{},"card":{"confluent:tags":["PII"]},
+        "home":{"$ref":"address.json"},"visits":{"items":{"allOf":[{"$ref":"address.json"}]}}}});
+    let addr = json!({"schemaType":"JSON","id":8,"subject":"address","version":1,"schema":r#"{"properties":{"ssn":{},"city":{}}}"#});
+    for malformed in [false, true] {
+        let mut writer = writer.clone();
+        if malformed {
+            writer["properties"]["extra"] = json!({"confluent:tags":[7]});
+        }
+        let mut root = tagged("JSON", &writer.to_string());
+        root["references"] = json!([{"name":"address.json","subject":"address","version":1}]);
+        root["metadata"] =
+            json!({"tags":{"$.ssn":["PII"],"$.home.ssn":["PII"],"$.visits.ssn":["PII"]}});
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &root.to_string()),
+            route(
+                "GET",
+                "/subjects/address/versions/1",
+                200,
+                &addr.to_string(),
+            ),
+        ])
+        .await;
+        let dec = decoder(&m.url, DecodeAs::JsonSchema);
+        let input = br#"{"ssn":"QUJD","card":"QUJD","home":{"ssn":"QUJD","city":"Berlin"},"visits":[{"ssn":"QUJD"}],"extra":"public"}"#;
+        let result = dec
+            .0
+            .decode("t", &[(HEADER, Some(ID))], input, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut paths = result.schema.unwrap().encrypted;
+        if malformed {
+            assert_eq!(result.value, "<encrypted>");
+            assert_eq!(paths, ["$"]);
+        } else {
+            assert_eq!(
+                result.value,
+                json!({"ssn":"<encrypted>","card":"<encrypted>","home":{"ssn":"<encrypted>","city":"Berlin"},"visits":[{"ssn":"<encrypted>"}],"extra":"public"})
+            );
+            paths.sort();
+            assert_eq!(paths, ["card", "home.ssn", "ssn", "visits[0].ssn"]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_public_protobuf_indexes_are_disclosed() {
     let proto = tagged("PROTOBUF", PROTO);
     let public = [0, 0, 0, 0, 7, 2, 84];
@@ -219,7 +321,7 @@ async fn enabled_rules_survive_preparation_errors_and_incomplete_masks() {
 
 #[tokio::test]
 async fn protected_preparation_coalesces_racing_lookups() {
-    for text in [PII, "invalid JSON Schema"] {
+    for (text, denied) in [(PII, false), (PII, true), ("invalid JSON Schema", false)] {
         let body = tagged("JSON", text);
         let mut id = route("GET", "/schemas/ids/7", 200, &body.to_string());
         // If a second lookup were issued it could finish later with a denial.
@@ -239,6 +341,9 @@ async fn protected_preparation_coalesces_racing_lookups() {
             r#"{"error_code":403,"message":"denied"}"#.into(),
             vec![],
         ));
+        if denied {
+            versions.responses.swap(0, 1);
+        }
         let m = serve(vec![id, versions]).await;
         let dec = decoder(&m.url, DecodeAs::Auto);
         let headers = [(HEADER, Some(ID))];
@@ -250,8 +355,8 @@ async fn protected_preparation_coalesces_racing_lookups() {
             assert_eq!(d.value, "<encrypted>");
             let schema = d.schema.unwrap();
             assert_eq!(schema.encrypted, ["$"]);
-            assert_eq!(schema.subject.as_deref(), Some("t-value"));
-            assert_eq!(schema.version, Some(3));
+            assert_eq!(schema.subject.as_deref(), (!denied).then_some("t-value"));
+            assert_eq!(schema.version, (!denied).then_some(3));
         }
         let requests = m.recorded.requests.lock().unwrap();
         assert_eq!(
@@ -319,6 +424,71 @@ async fn json_reference_pointers_use_the_referenced_document_and_keep_siblings()
             assert_eq!(d.value, "<encrypted>");
             assert_eq!(d.schema.unwrap().encrypted, ["$"]);
         }
+    }
+}
+
+#[tokio::test]
+async fn json_reference_aliases_are_bindings_not_extra_fetches() {
+    let private = json!({"subject":"private","id":8,"version":1,"schemaType":"JSON","schema":r#"{"type":"string","confluent:tags":["PII"]}"#});
+    let public = json!({"subject":"public","id":9,"version":1,"schemaType":"JSON","schema":r#"{"type":"string"}"#});
+    for (name, second, ambiguous) in [
+        ("dir/secret.json", "other.json", false),
+        ("dir/secret.json", "secret.json", true),
+        ("HTTPS://example.org/secret.json", "secret.json", true),
+        ("dir/./secret.json", "secret.json", true),
+    ] {
+        let doc =
+            json!({"properties":{"a":{"$ref":"alias.json"},"b":{"$ref":name},"c":{"$ref":second}}});
+        let mut writer = tagged("JSON", &doc.to_string());
+        writer["references"] = json!([{"name":"alias.json","subject":"private","version":1},
+            {"name":name,"subject":"private","version":1},{"name":second,"subject":"public","version":1}]);
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+            route(
+                "GET",
+                "/subjects/private/versions/1",
+                200,
+                &private.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/public/versions/1",
+                200,
+                &public.to_string(),
+            ),
+        ])
+        .await;
+        let dec = decoder(&m.url, DecodeAs::Auto);
+        let result = dec
+            .0
+            .decode(
+                "t",
+                &[(HEADER, Some(ID))],
+                br#"{"a":"QUJD","b":"QUJD","c":"Berlin"}"#,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        if ambiguous {
+            assert_eq!(result.value, "<encrypted>", "{name}");
+            assert_eq!(result.schema.unwrap().encrypted, ["$"]);
+        } else {
+            assert_eq!(
+                result.value,
+                json!({"a":"<encrypted>","b":"<encrypted>","c":"Berlin"})
+            );
+        }
+        assert_eq!(
+            m.recorded
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("/subjects/private/versions/1"))
+                .count(),
+            1
+        );
     }
 }
 
@@ -457,7 +627,7 @@ async fn guid_references_use_configured_context_or_mask_on_identity_conflict() {
         json!({"schemaType":"JSON", "schema":"{}", "subject":"address","id":8,"version":1});
     let conflict =
         json!({"schemaType":"JSON","schema":"{}","guid":"02020202-0202-0202-0202-020202020202"});
-    for id in [None, Some(7)] {
+    for (id, status) in [(None, 200), (Some(7), 200), (Some(7), 403)] {
         root["id"] = json!(id);
         let m = serve(vec![
             route(
@@ -469,8 +639,12 @@ async fn guid_references_use_configured_context_or_mask_on_identity_conflict() {
             route(
                 "GET",
                 "/contexts/.other/schemas/ids/7",
-                200,
-                &conflict.to_string(),
+                status,
+                &if status == 403 {
+                    r#"{"error_code":403,"message":"denied"}"#.to_string()
+                } else {
+                    conflict.to_string()
+                },
             ),
             route(
                 "GET",
@@ -488,11 +662,8 @@ async fn guid_references_use_configured_context_or_mask_on_identity_conflict() {
         .await;
         let mut cfg = RegistryConfig::new(&m.url);
         cfg.context = ".other".into();
-        let dec = Decoder::new(
-            Some(Arc::new(RegistryClient::new(cfg).unwrap())),
-            DecoderOptions::default(),
-        )
-        .unwrap();
+        let reg = Arc::new(RegistryClient::new(cfg).unwrap());
+        let dec = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
         let input = br#"{"sibling":"QUJD","home":{"ssn":"QUJD"},"city":"Berlin"}"#;
         let d = dec
             .decode("t", &[(HEADER, Some([1_u8; 17]))], input, false)
@@ -510,6 +681,26 @@ async fn guid_references_use_configured_context_or_mask_on_identity_conflict() {
             let schema = d.schema.unwrap();
             assert_eq!(schema.encrypted, ["$"]);
             assert_eq!(schema.id, None);
+            let enc = Encoder::new(
+                reg,
+                EncoderOptions {
+                    placement: IdPlacement::Header,
+                    ..Default::default()
+                },
+            );
+            let selector = SchemaSelector::parse(&format!("guid:{guid}"), None).unwrap();
+            let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+            if status == 403 {
+                assert!(err.to_string().contains("403"), "{err}");
+            }
+            assert!(
+                !m.recorded
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.starts_with("GET /subjects/"))
+            );
             assert!(
                 dec.take_warnings()
                     .join(" ")
@@ -740,79 +931,130 @@ async fn guid_identity_and_encode_framing_errors_are_not_input_errors() {
 async fn verified_guid_preserves_rules_and_tags_from_both_endpoints() {
     let guid = "01010101-0101-0101-0101-010101010101";
     let selector = SchemaSelector::parse(&format!("guid:{guid}"), None).unwrap();
-    let schema = json!({"title":"User","properties":{"ssn":{"$ref":"id.json"},"card":{"confluent:tags":["PII"]}}});
-    let base = json!({"guid":guid,"id":7,"schemaType":"JSON","schema":schema.to_string(),
-        "references":[{"name":"id.json","subject":"id","version":1}]});
     let dep = json!({"subject":"id","id":8,"version":1,"schemaType":"JSON","schema":r#"{"type":"string"}"#});
-    let mut tagged = base.clone();
-    tagged["metadata"] = json!({"tags":{"User.ssn":["PII"]}});
-    let mut ruled = base.clone();
-    ruled["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]});
-    for conflict in [None, Some("protection metadata"), Some("encryption rules")] {
-        let (mut a, mut b) = (tagged.clone(), ruled.clone());
-        match conflict {
-            Some("protection metadata") => b["metadata"] = json!({}),
-            Some(_) => a["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]}),
-            None => {}
+    for reference in [true, false] {
+        let mut schema = json!({"title":"User","properties":{"ssn":{"type":"string"},"card":{"confluent:tags":["PII"]},"city":{"type":"string"}}});
+        let mut base = json!({"guid":guid,"id":7,"schemaType":"JSON"});
+        if reference {
+            schema["properties"]["ssn"] = json!({"$ref":"id.json"});
+            base["references"] = json!([{"name":"id.json","subject":"id","version":1}]);
         }
-        for (src, dst) in [(&a, &b), (&b, &a)] {
-            let m = serve(vec![
-                route(
-                    "GET",
-                    &format!("/schemas/guids/{guid}"),
-                    200,
-                    &src.to_string(),
-                ),
-                route("GET", "/schemas/ids/7", 200, &dst.to_string()),
-                route("GET", "/subjects/id/versions/1", 200, &dep.to_string()),
-            ])
-            .await;
-            let enc = Encoder::new(
-                client(&m.url),
-                EncoderOptions {
-                    placement: IdPlacement::Header,
-                    ..Default::default()
-                },
-            );
-            let resolved = enc.resolve("t", &selector, false, None).await;
-            let dec = decoder(&m.url, DecodeAs::Auto);
-            let d = dec
-                .0
-                .decode(
-                    "t",
-                    &[(HEADER, Some([1u8; 17]))],
-                    br#"{"ssn":"QUJD","card":"QUJD","city":"Berlin"}"#,
-                    false,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let meta = d.schema.unwrap();
-            if let Some(reason) = conflict {
-                let err = resolved.unwrap_err();
-                assert!(
-                    err.to_string().contains(&format!("conflicting {reason}")),
-                    "{err}"
+        base["schema"] = json!(schema.to_string());
+        for conflict in [
+            None,
+            Some("protection metadata"),
+            Some("encryption rules"),
+            Some("protected schemas"),
+        ] {
+            let (mut a, mut b) = (base.clone(), base.clone());
+            a["metadata"] = json!({"tags":{"User.ssn":["PII"]}});
+            b["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT","tags":["PII"]}]});
+            match conflict {
+                Some("protection metadata") => b["metadata"] = json!({}),
+                Some("encryption rules") => {
+                    a["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]})
+                }
+                Some(_) => {
+                    let mut extra = schema.clone();
+                    extra["properties"]["city"]["confluent:tags"] = json!(["PII"]);
+                    b["schema"] = json!(extra.to_string());
+                }
+                None => {}
+            }
+            for (src, dst) in [(&a, &b), (&b, &a)] {
+                let mut version = dst.clone();
+                version["subject"] = json!("s");
+                version["version"] = json!(1);
+                let m = serve(vec![
+                    route(
+                        "GET",
+                        &format!("/schemas/guids/{guid}"),
+                        200,
+                        &src.to_string(),
+                    ),
+                    route("GET", "/schemas/ids/7", 200, &dst.to_string()),
+                    route("GET", "/subjects/id/versions/1", 200, &dep.to_string()),
+                    route(
+                        "GET",
+                        "/subjects/s/versions/latest",
+                        200,
+                        &version.to_string(),
+                    ),
+                ])
+                .await;
+                let enc = Encoder::new(
+                    client(&m.url),
+                    EncoderOptions {
+                        placement: IdPlacement::Header,
+                        validate: true,
+                        ..Default::default()
+                    },
                 );
-                assert_eq!(d.value, "<encrypted>");
-                assert_eq!(meta.encrypted, ["$"]);
-                assert_eq!(meta.id, None);
-                assert!(
-                    dec.0
-                        .take_warnings()
-                        .join(" ")
-                        .contains("registry context and schema identity")
-                );
-            } else {
-                resolved.unwrap();
-                assert_eq!(
-                    d.value,
-                    json!({"ssn":"<encrypted>","card":"<encrypted>","city":"Berlin"})
-                );
-                let mut paths = meta.encrypted;
-                paths.sort();
-                assert_eq!(paths, ["card", "ssn"]);
-                assert_eq!(meta.id, Some(7));
+                for sel in [
+                    &selector,
+                    &SchemaSelector::Id(7),
+                    &SchemaSelector::parse("s", None).unwrap(),
+                ] {
+                    let resolved = enc.resolve("t", sel, false, None).await;
+                    if let Some(reason) = conflict {
+                        let err = resolved.unwrap_err();
+                        assert!(
+                            err.to_string().contains(&format!("conflicting {reason}")),
+                            "{err}"
+                        );
+                    } else {
+                        let bad = enc
+                            .encode(&resolved.unwrap(), &json!({"city":{"secret":"QUJD"}}))
+                            .unwrap_err();
+                        assert!(
+                            bad.to_string().contains("protected input")
+                                && !bad.to_string().contains("QUJD"),
+                            "{bad}"
+                        );
+                    }
+                }
+                let guid_header = &[1u8; 17][..];
+                for order in [[ID, guid_header, ID], [guid_header, ID, guid_header]] {
+                    let dec = decoder(&m.url, DecodeAs::Auto);
+                    for header in order {
+                        let d = dec
+                            .0
+                            .decode(
+                                "t",
+                                &[(HEADER, Some(header))],
+                                br#"{"ssn":"QUJD","card":"QUJD","city":"Berlin"}"#,
+                                false,
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let meta = d.schema.unwrap();
+                        if conflict.is_some() {
+                            assert_eq!(d.value, "<encrypted>");
+                            assert_eq!(meta.encrypted, ["$"]);
+                            if header == guid_header {
+                                assert_eq!(meta.id, None);
+                            }
+                        } else {
+                            assert_eq!(
+                                d.value,
+                                json!({"ssn":"<encrypted>","card":"<encrypted>","city":"Berlin"})
+                            );
+                            let mut paths = meta.encrypted;
+                            paths.sort();
+                            assert_eq!(paths, ["card", "ssn"]);
+                            assert_eq!(meta.id, Some(7));
+                        }
+                    }
+                    if conflict.is_some() {
+                        assert!(
+                            dec.0
+                                .take_warnings()
+                                .join(" ")
+                                .contains("registry context and schema identity")
+                        );
+                    }
+                }
             }
         }
     }

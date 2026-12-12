@@ -523,9 +523,19 @@ impl RegistryClient {
         &self,
         id: i32,
     ) -> Result<(String, Arc<Schema>), RegistryError> {
-        match self.schema_by_id(&self.context, id).await {
-            Ok(s) => Ok((self.context.clone(), s)),
-            Err(e) if e.is_not_found() && self.context != DEFAULT_CONTEXT => {
+        self.schema_by_id_in_context(&self.context, id).await
+    }
+
+    /// Use an explicit context (schema --context), falling back only on 404.
+    pub async fn schema_by_id_in_context(
+        &self,
+        context: &str,
+        id: i32,
+    ) -> Result<(String, Arc<Schema>), RegistryError> {
+        let ctx = normalize_context(context);
+        match self.schema_by_id(&ctx, id).await {
+            Ok(s) => Ok((ctx, s)),
+            Err(e) if e.is_not_found() && ctx != DEFAULT_CONTEXT => {
                 let s = self.schema_by_id(DEFAULT_CONTEXT, id).await?;
                 Ok((DEFAULT_CONTEXT.to_string(), s))
             }
@@ -785,14 +795,16 @@ impl RegistryClient {
     }
 
     /// Resolves references recursively, dependencies first, each subject version
-    /// once. Unqualified reference subjects are looked up in `context`.
+    /// once. Keep distinct JSON reference names even when they identify
+    /// the same subject version. Unqualified subjects use the given context.
     pub async fn resolve_references(
         &self,
         references: &[Reference],
         context: &str,
     ) -> Result<Vec<ResolvedReference>, RegistryError> {
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::<_, Arc<SubjectVersionInfo>>::new();
+        let mut bindings = HashSet::new();
         // Iterative DFS with an explicit stack: (reference, depth, children_done).
         let mut stack: Vec<(Reference, String, usize, Option<Arc<SubjectVersionInfo>>)> =
             references
@@ -806,20 +818,19 @@ impl RegistryClient {
             }
             let subject = Subject::parse(&r.subject, Some(&ctx));
             let key = (subject.qualified(), r.version);
-            match fetched {
+            match fetched.or_else(|| seen.get(&key).cloned()) {
                 Some(info) => {
-                    if seen.insert(key) {
+                    let alias = (info.schema_type == SchemaType::Json).then(|| r.name.clone());
+                    if bindings.insert((key.clone(), alias)) {
+                        seen.insert(key, info.clone());
                         out.push(ResolvedReference {
-                            name: r.name.clone(),
+                            name: r.name,
                             subject,
                             info,
                         });
                     }
                 }
                 None => {
-                    if seen.contains(&key) {
-                        continue;
-                    }
                     let version = if r.version <= 0 {
                         Version::Latest
                     } else {

@@ -575,9 +575,9 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
     let reg = &sr.reg;
     let (schema, context, num, guid) = if let Some(g) = id.strip_prefix("guid:") {
         let g = uuid::Uuid::parse_str(g).map_err(|e| anyhow!("invalid GUID {g:?}: {e}"))?;
-        let s = reg.schema_by_guid(g).await?;
+        let (context, s) = Compiled::guid_in_context(reg, g, &sr.id_context()).await?;
         let num = s.id;
-        (s, DEFAULT_CONTEXT.to_string(), num, Some(g.to_string()))
+        (s, context, num, Some(g.to_string()))
     } else {
         let n: i32 = id
             .strip_prefix("id:")
@@ -601,8 +601,16 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
         (s, ctx, Some(n), guid)
     };
     let used_by = match num {
-        Some(n) => reg.subjects_for_id(&context, n).await.unwrap_or_default(),
-        None => Vec::new(),
+        Some(n) => reg.subjects_for_id(&context, n).await.unwrap_or_else(|e| {
+            eprintln!("warning: cannot list subjects for schema ID {n} in {context}: {e}");
+            Vec::new()
+        }),
+        None => {
+            eprintln!(
+                "warning: no verified numeric ID for {id} in {context}; cannot list subjects"
+            );
+            Vec::new()
+        }
     };
     let g = GotSchema {
         id: num,
@@ -1456,39 +1464,45 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
 
     // 1. Subjects of the schemas the records actually use.
     let mut sampled = 0;
+    let mut framed = false;
     if sample > 0 {
         match sample_ids(sr.ctx, topic, sample).await {
             Ok((seen, n)) => {
                 sampled = n;
+                framed = !seen.is_empty();
                 for ((role, id), count) in seen {
-                    let (context, versions) = match id {
-                        SchemaId::Id(i) => {
-                            let ctx = sr.id_context();
-                            match reg.subjects_for_id(&ctx, i).await {
-                                Ok(v) if !v.is_empty() => (ctx, v),
-                                _ => (
-                                    DEFAULT_CONTEXT.to_string(),
-                                    reg.subjects_for_id(DEFAULT_CONTEXT, i)
-                                        .await
-                                        .unwrap_or_default(),
-                                ),
-                            }
-                        }
-                        SchemaId::Guid(_) => (DEFAULT_CONTEXT.to_string(), Vec::new()),
+                    let ctx = sr.id_context();
+                    let resolved = match id {
+                        SchemaId::Id(i) => reg
+                            .schema_by_id_in_context(&ctx, i)
+                            .await
+                            .map(|(ctx, s)| (ctx, Some(i), s.schema_type))
+                            .map_err(CodecError::from),
+                        SchemaId::Guid(g) => Compiled::guid_in_context(reg, g, &ctx)
+                            .await
+                            .map(|(ctx, s)| (ctx, s.id, s.schema_type)),
                     };
-                    let _ = context;
-                    let (id_num, schema_type) = match id {
-                        SchemaId::Id(i) => (
-                            i,
-                            reg.schema_by_id_any_context(i)
-                                .await
-                                .ok()
-                                .map(|(_, s)| s.schema_type),
-                        ),
-                        SchemaId::Guid(g) => match reg.schema_by_guid(g).await {
-                            Ok(s) => (s.id.unwrap_or(0), Some(s.schema_type)),
-                            Err(_) => (0, None),
-                        },
+                    let (context, id_num, schema_type) = match resolved {
+                        Ok((context, Some(n), ty)) => (context, n, ty),
+                        Ok((context, None, _)) => {
+                            eprintln!(
+                                "warning: no verified numeric ID for schema {id} in {context}; cannot list subjects"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("warning: cannot resolve schema {id} for {topic}: {e}");
+                            continue;
+                        }
+                    };
+                    let versions = match reg.subjects_for_id(&context, id_num).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot list subjects for schema {id} in {context}: {e}"
+                            );
+                            continue;
+                        }
                     };
                     // Subjects named after the topic win over other subjects sharing the schema.
                     let named: Vec<&SubjectVersionRef> = versions
@@ -1517,7 +1531,7 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
                             role,
                             version: v.version,
                             id: id_num,
-                            schema_type: schema_type.unwrap_or_default(),
+                            schema_type,
                             records: Some(count),
                             found_by: "sample",
                         });
@@ -1569,9 +1583,10 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
     if rows.is_empty() && is_human(sr.out()) {
         if std::io::stderr().is_terminal() {
             eprintln!(
-                "No subjects found for topic {topic}: {} record{} sampled, none registry-framed, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
+                "No subjects found for topic {topic}: {} record{} sampled{}, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
                 sampled,
-                if sampled == 1 { "" } else { "s" }
+                if sampled == 1 { "" } else { "s" },
+                if framed { "" } else { ", none registry-framed" }
             );
         }
         return Ok(());

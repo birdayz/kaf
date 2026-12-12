@@ -494,7 +494,7 @@ async fn non_protobuf_headers_reject_message_indexes() {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("non-Protobuf schema header")
-                && warnings[0].contains("falling back to JSON, text or binary rendering")
+                && !warnings[0].contains("falling back")
         );
     }
 }

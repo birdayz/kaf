@@ -233,6 +233,7 @@ impl Encoder {
             SchemaSelector::Id(id) => {
                 let (context, s) = reg.schema_by_id_any_context(*id).await?;
                 let mut schema = Arc::unwrap_or_clone(s);
+                Compiled::verify_numeric(reg, &mut schema).await?;
                 schema.id = Some(*id);
                 (context, schema, None, None)
             }
@@ -242,7 +243,8 @@ impl Encoder {
                     self.opts.placement,
                     IdPlacement::Prefix | IdPlacement::HeaderId
                 );
-                let context = Compiled::verify_guid(reg, *g, &mut schema, numeric).await?;
+                let context =
+                    Compiled::verify_guid(reg, *g, &mut schema, numeric, reg.context()).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
@@ -327,11 +329,24 @@ impl Encoder {
                 .await?;
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
-            let protected = self
-                .registry
-                .schema_by_id(&subject.context, r.id)
-                .await
-                .map_or(true, |s| Contract::enabled(s.rule_set.as_ref()));
+            let protected = match self.registry.schema_by_id(&subject.context, r.id).await {
+                Ok(s) => {
+                    let mut effective = Arc::unwrap_or_clone(s);
+                    if let Some(guid) = &r.guid {
+                        if effective
+                            .guid
+                            .as_ref()
+                            .is_some_and(|g| !g.eq_ignore_ascii_case(guid))
+                        {
+                            return Err(CodecError::Usage("registration and schema ID returned different GUIDs; check the registry context".into()));
+                        }
+                        effective.guid = Some(guid.clone());
+                    }
+                    Compiled::verify_numeric(&self.registry, &mut effective).await?;
+                    Contract::enabled(effective.rule_set.as_ref())
+                }
+                Err(_) => true,
+            };
             (r.id, r.version, r.guid, protected)
         } else {
             match self
@@ -339,12 +354,17 @@ impl Encoder {
                 .lookup(&subject, schema, self.opts.normalize)
                 .await
             {
-                Ok(v) => (
-                    v.id,
-                    Some(v.version),
-                    v.guid,
-                    Contract::enabled(v.rule_set.as_ref()),
-                ),
+                Ok(v) => {
+                    let effective = self
+                        .verified_version(&subject.context, v.to_schema())
+                        .await?;
+                    (
+                        v.id,
+                        Some(v.version),
+                        v.guid,
+                        Contract::enabled(effective.rule_set.as_ref()),
+                    )
+                }
                 Err(e) if e.is_not_found() => {
                     return Err(CodecError::Usage(format!(
                         "the schema file is not registered under subject {subject}; pass --register to register it"
@@ -366,6 +386,22 @@ impl Encoder {
         )
     }
 
+    async fn verified_version(
+        &self,
+        context: &str,
+        mut schema: Schema,
+    ) -> Result<Schema, CodecError> {
+        if schema.guid.is_some()
+            && let Some(id) = schema.id
+        {
+            if let Ok(local) = self.registry.schema_by_id(context, id).await {
+                Compiled::reconcile(&mut schema, &local)?;
+            }
+            Compiled::verify_numeric(&self.registry, &mut schema).await?;
+        }
+        Ok(schema)
+    }
+
     async fn by_subject(
         &self,
         subject: &Subject,
@@ -374,7 +410,8 @@ impl Encoder {
         let v = self.registry.version(subject, version, false).await?;
         Ok((
             subject.context.clone(),
-            v.to_schema(),
+            self.verified_version(&subject.context, v.to_schema())
+                .await?,
             Some(v.subject.clone()),
             Some(v.version),
         ))
@@ -460,8 +497,10 @@ impl Encoder {
         self.encode_with_style(schema, value, AvroJson::Plain)
     }
 
-    /// Parse and encode one JSON document, before duplicate object keys
-    /// can be lost or payload-sensitive diagnostics reach the caller.
+    /// Parse and encode one JSON document. Avro schemas with both maps and
+    /// big-decimals reject duplicate keys before parsing into a JSON value;
+    /// otherwise the last key wins. Protected inputs omit payload details
+    /// from diagnostics.
     pub fn encode_json(
         &self,
         schema: &EncodeSchema,

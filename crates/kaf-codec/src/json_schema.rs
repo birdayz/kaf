@@ -14,7 +14,7 @@ pub struct JsonSchemaCodec {
 
 /// Serves referenced schemas by their reference name: an absolute URI, or a
 /// relative name resolved against the referencing schema.
-pub(crate) struct References(HashMap<String, Json>);
+pub(crate) struct References(HashMap<referencing::UriRef<String>, Json>);
 
 impl References {
     pub(crate) fn parse<'a>(
@@ -24,8 +24,26 @@ impl References {
         for (name, text) in refs {
             let doc: Json = serde_json::from_str(text)
                 .map_err(|e| format!("invalid referenced JSON Schema {name}: {e}"))?;
-            let key = name.strip_prefix("./").unwrap_or(name);
-            if key.is_empty() || docs.insert(key.to_string(), doc).is_some() {
+            let raw = name.strip_prefix("./").unwrap_or(name);
+            let key = referencing::UriRef::parse(raw)
+                .map_err(|e| format!("invalid JSON Schema reference name {name:?}: {e}"))?
+                .normalize();
+            // Relative dot segments require a retrieval base. Do not ignore
+            // such a binding and accidentally match a shorter public suffix.
+            if key.fragment().is_some()
+                || (!key.has_scheme()
+                    && (key.authority().is_some()
+                        || key
+                            .path()
+                            .as_str()
+                            .split('/')
+                            .any(|p| matches!(p, "." | ".."))))
+            {
+                return Err(format!(
+                    "use an absolute URI or a plain path for JSON Schema reference {name:?}"
+                ));
+            }
+            if raw.is_empty() || docs.insert(key, doc).is_some() {
                 return Err(format!(
                     "empty or duplicate JSON Schema reference name {name:?}"
                 ));
@@ -43,9 +61,17 @@ impl References {
     pub(crate) fn lookup(&self, uri: &Uri<String>) -> Result<&Json, String> {
         let u = uri.as_str();
         let mut matches = self.0.iter().filter(|(name, _)| {
-            u == name.as_str()
-                || u.strip_suffix(name.as_str())
-                    .is_some_and(|p| p.ends_with('/'))
+            if name.has_scheme() {
+                return u == name.as_str();
+            }
+            let path = uri.path().as_str();
+            let relative = name.path().as_str();
+            name.query() == uri.query()
+                && (path == relative
+                    || (!relative.starts_with('/')
+                        && path
+                            .strip_suffix(relative)
+                            .is_some_and(|p| p.ends_with('/'))))
         });
         let (_, doc) = matches
             .next()
@@ -178,6 +204,30 @@ mod tests {
                 "{names:?}"
             );
         }
+    }
+
+    #[test]
+    fn registry_names_are_normalized_and_match_only_paths_or_exact_absolute_uris() {
+        let absolute = "https://example.test/address.json";
+        let short = "address.json";
+        for name in [short, absolute] {
+            let root = json!({"$ref":format!("https://example.test/other?next=/{name}")});
+            assert!(
+                JsonSchemaCodec::parse(&root.to_string(), &[(name.into(), "{}".into())]).is_err()
+            );
+        }
+        let upper = "HTTPS://EXAMPLE.TEST/address.json";
+        let root = json!({"$ref":absolute}).to_string();
+        JsonSchemaCodec::parse(&root, &[(upper.into(), "{}".into())]).unwrap();
+        for name in [upper, "dir/./address.json"] {
+            let root = json!({"$ref":name}).to_string();
+            let refs = [(name.into(), "{}".into()), (short.into(), "{}".into())];
+            assert!(JsonSchemaCodec::parse(&root, &refs).is_err());
+        }
+        let root = json!({"$ref":format!("https://example.test/nested/{absolute}")});
+        assert!(
+            JsonSchemaCodec::parse(&root.to_string(), &[(absolute.into(), "{}".into())]).is_err()
+        );
     }
 
     #[test]

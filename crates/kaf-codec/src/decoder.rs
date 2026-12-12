@@ -401,10 +401,7 @@ impl Decoder {
                                         if strict {
                                             return Err(CodecError::Decode(msg));
                                         }
-                                        self.warn_once(
-                                        format!("decode {}", frame.id),
-                                        format!("{msg}; falling back to JSON, text or binary rendering"),
-                                    );
+                                        self.warn_once(format!("decode {}", frame.id), msg);
                                     }
                                 }
                             }
@@ -564,12 +561,21 @@ impl Decoder {
         };
         let (context, schema, verified) = match id {
             SchemaId::Id(i) => {
-                let (ctx, schema) = reg.schema_by_id_any_context(i).await?;
-                (ctx, schema, Ok(()))
+                let (ctx, mut schema) = reg.schema_by_id_any_context(i).await?;
+                let verified = Compiled::verify_numeric(reg, Arc::make_mut(&mut schema)).await;
+                (ctx, schema, verified)
             }
             SchemaId::Guid(g) => {
                 let mut schema = reg.schema_by_guid(g).await?;
-                match Compiled::verify_guid(reg, g, Arc::make_mut(&mut schema), false).await {
+                match Compiled::verify_guid(
+                    reg,
+                    g,
+                    Arc::make_mut(&mut schema),
+                    false,
+                    reg.context(),
+                )
+                .await
+                {
                     Ok(ctx) => (ctx, schema, Ok(())),
                     Err(e) => (reg.context().to_string(), schema, Err(e)),
                 }

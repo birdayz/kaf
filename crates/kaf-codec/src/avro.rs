@@ -303,6 +303,9 @@ impl AvroCodec {
             (AV::Decimal(d), Schema::Decimal(ds)) => {
                 let bytes = Vec::<u8>::try_from(d).map_err(|e| e.to_string())?;
                 check_decimal_size(bytes.len())?;
+                if decimal_digits(&bytes) > ds.precision.get() {
+                    return Err(format!("decimal exceeds precision {}", ds.precision));
+                }
                 if plain {
                     Json::String(decimal_to_string(&bytes, ds.scale))
                 } else {
@@ -1455,6 +1458,58 @@ mod tests {
                 .unwrap_err()
                 .contains("codec limit")
         );
+    }
+
+    #[test]
+    fn nested_decimal_precision_and_independent_big_decimal_storage_limits() {
+        let schema = |precision| {
+            format!(
+                r#"{{"type":"bytes","logicalType":"decimal","precision":{precision},"scale":0}}"#
+            )
+        };
+        assert!(AvroCodec::parse(&schema(4096), &[]).is_ok());
+        assert!(
+            AvroCodec::parse(&schema(4097), &[])
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        let fixed = r#"{"type":"fixed","name":"D","size":2,"logicalType":"decimal","precision":2,"scale":0}"#;
+        for (field, bytes) in [(schema(2), [2, 123]), (fixed.to_string(), [0, 123])] {
+            let s = format!(
+                r#"{{"type":"record","name":"R","fields":[{{"name":"d","type":{field}}}]}}"#
+            );
+            let c = AvroCodec::parse(&s, &[]).unwrap();
+            for style in [AvroJson::Plain, AvroJson::Avro] {
+                assert!(
+                    c.decode(&bytes, style)
+                        .unwrap_err()
+                        .contains("decimal exceeds precision 2")
+                );
+                c.decode(&[bytes[0], 99], style).unwrap();
+            }
+        }
+        let root =
+            AvroCodec::parse(r#"{"type":"bytes","logicalType":"big-decimal"}"#, &[]).unwrap();
+        for n in [4096, 4097] {
+            let mut raw = vec![];
+            prost::encoding::encode_varint((n as u64 - 3) * 2, &mut raw);
+            raw.resize(n - 2, 0);
+            raw.extend([1, 0]);
+            assert_eq!(raw.len(), n);
+            let physical = code_points(&raw);
+            let encoded = root.encode_with_style(&physical, AvroJson::Avro);
+            let plain = root.decode(&raw, AvroJson::Plain);
+            let avro = root.decode(&raw, AvroJson::Avro);
+            if n == 4096 {
+                assert_eq!(encoded.unwrap(), raw);
+                assert_eq!(plain.unwrap(), "1");
+                assert_eq!(avro.unwrap(), physical);
+            } else {
+                for e in [encoded.unwrap_err(), plain.unwrap_err(), avro.unwrap_err()] {
+                    assert!(e.contains("codec limit"), "{e}");
+                }
+            }
+        }
     }
 
     #[test]
