@@ -31,6 +31,6 @@ pub use prost_reflect;
 pub use protobuf::LocalProtos;
 pub use registry::{
     OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryError, RegistryProxy,
-    RegistryTls, SchemaType,
+    RegistryTls, RetryNotice, SchemaType,
 };
 pub use subject::{Subject, SubjectVersion, Version};

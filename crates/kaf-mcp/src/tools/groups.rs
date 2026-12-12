@@ -54,8 +54,9 @@ pub struct GroupEntry {
     pub state: Option<String>,
     /// classic, consumer (KIP-848), share, streams, ...
     pub group_type: String,
-    /// Classic protocol type: consumer, connect, ... (may be empty).
-    pub protocol_type: String,
+    /// Classic protocol type: consumer, connect, ...; null when unknown (as in
+    /// describe_group).
+    pub protocol_type: Option<String>,
     /// Null when the group could not be described.
     pub members: Option<usize>,
     /// Total lag (last stable offset based), when with_lag is set.
@@ -158,7 +159,7 @@ pub async fn list_groups(ctx: &Ctx, args: ListGroupsArgs) -> Result<ListGroupsOu
                 members: d.as_ref().map(|d| d.members.len()),
                 name: g.name,
                 group_type: g.group_type,
-                protocol_type: g.protocol_type,
+                protocol_type: protocol_type(g.protocol_type),
             }
         })
         .collect();
@@ -191,6 +192,12 @@ pub struct DescribeGroupArgs {
     /// next_cursor from a previous call, to get the next page of offsets.
     #[serde(default)]
     pub cursor: Option<String>,
+}
+
+/// ListGroups reports "" for groups without a protocol type; describe_group
+/// reports null. Both tools say null.
+fn protocol_type(raw: String) -> Option<String> {
+    Some(raw).filter(|p| !p.is_empty())
 }
 
 /// Members listed per call; `members_total` has the real number.
@@ -773,6 +780,15 @@ pub async fn delete_group_offsets(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_protocol_type_is_null_like_describe_group() {
+        assert_eq!(super::protocol_type(String::new()), None);
+        assert_eq!(
+            super::protocol_type("consumer".into()),
+            Some("consumer".into())
+        );
+    }
+
     use super::*;
 
     fn lag(topic: &str, partition: i32, lag: i64) -> kaf_core::client::PartitionLag {

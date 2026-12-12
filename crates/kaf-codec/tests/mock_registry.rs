@@ -293,6 +293,48 @@ async fn auth_headers_and_failover() {
     assert!(req.contains("authorization: basic dtpw"), "{req}");
 }
 
+/// A registry that accepts connections but never answers must not hang a
+/// command: requests time out, retries are announced and the overall deadline
+/// ends the operation.
+#[tokio::test]
+async fn stalled_registry_hits_the_deadline_and_reports_retries() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        while let Ok((c, _)) = listener.accept().await {
+            conns.push(c); // never answer
+        }
+    });
+    let mut cfg = RegistryConfig::new(&url);
+    cfg.timeout = std::time::Duration::from_millis(300);
+    cfg.deadline = std::time::Duration::from_millis(1500);
+    cfg.retries = 10;
+    let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = notes.clone();
+    cfg.on_retry = Some(kaf_codec::RetryNotice(std::sync::Arc::new(move |m| {
+        sink.lock().unwrap().push(m.to_string());
+    })));
+    let started = std::time::Instant::now();
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .subjects(None, false)
+        .await
+        .unwrap_err();
+    let took = started.elapsed();
+    held.abort();
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert!(
+        err.to_string().contains("cannot reach schema registry"),
+        "{err}"
+    );
+    let notes = notes.lock().unwrap();
+    assert!(
+        !notes.is_empty() && notes[0].contains("retrying"),
+        "{notes:?}"
+    );
+}
+
 #[tokio::test]
 async fn unreachable_registry_has_a_helpful_error() {
     let mut cfg = RegistryConfig::new("http://127.0.0.1:1");

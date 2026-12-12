@@ -21,8 +21,12 @@ pub use types::*;
 
 use crate::subject::{DEFAULT_CONTEXT, Subject, Version, normalize_context};
 
-/// Default request timeout.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default timeout of a single request. Short, so a stalled registry is
+/// noticed (and retried) quickly; the overall bound is [`DEFAULT_DEADLINE`].
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default overall deadline of one operation, retries included (the global
+/// `--timeout` default).
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
 /// Default number of retries for 429/5xx/connection errors.
 pub const DEFAULT_RETRIES: u32 = 3;
 
@@ -107,6 +111,17 @@ impl fmt::Debug for RegistryProxy {
     }
 }
 
+/// Called with a one-line message whenever a request is about to be retried,
+/// so front ends can show progress (e.g. on stderr when it is a terminal).
+#[derive(Clone)]
+pub struct RetryNotice(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl fmt::Debug for RetryNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RetryNotice")
+    }
+}
+
 /// Everything needed to talk to a registry.
 #[derive(Clone, Debug)]
 pub struct RegistryConfig {
@@ -114,8 +129,13 @@ pub struct RegistryConfig {
     pub urls: Vec<String>,
     pub auth: RegistryAuth,
     pub tls: RegistryTls,
+    /// Timeout of one request.
     pub timeout: Duration,
+    /// Overall deadline of one operation: no request or retry outlasts it.
+    pub deadline: Duration,
     pub retries: u32,
+    /// Told about retries.
+    pub on_retry: Option<RetryNotice>,
     /// Context used for schema ID lookups first (then the default context).
     pub context: String,
     /// Reach the registry through this SOCKS5 proxy.
@@ -134,7 +154,9 @@ impl RegistryConfig {
             auth: RegistryAuth::None,
             tls: RegistryTls::default(),
             timeout: DEFAULT_TIMEOUT,
+            deadline: DEFAULT_DEADLINE,
             retries: DEFAULT_RETRIES,
+            on_retry: None,
             context: DEFAULT_CONTEXT.to_string(),
             proxy: None,
         }
@@ -230,6 +252,9 @@ pub struct RegistryClient {
     auth: RegistryAuth,
     token: tokio::sync::Mutex<Option<CachedToken>>,
     retries: u32,
+    timeout: Duration,
+    deadline: Duration,
+    on_retry: Option<RetryNotice>,
     context: String,
     by_id: Mutex<HashMap<(String, i32), Arc<Schema>>>,
     by_guid: Mutex<HashMap<Uuid, Arc<Schema>>>,
@@ -342,11 +367,20 @@ impl RegistryClient {
             auth: config.auth,
             token: tokio::sync::Mutex::new(None),
             retries: config.retries,
+            timeout: config.timeout,
+            deadline: config.deadline,
+            on_retry: config.on_retry,
             context: normalize_context(&config.context),
             by_id: Mutex::default(),
             by_guid: Mutex::default(),
             versions: Mutex::default(),
         })
+    }
+
+    fn notify(&self, msg: &str) {
+        if let Some(n) = &self.on_retry {
+            (n.0)(msg);
+        }
     }
 
     /// The (first) base URL, without credentials.
@@ -801,7 +835,15 @@ impl RegistryClient {
     ) -> Result<T, RegistryError> {
         let mut attempt: u32 = 0;
         let mut token_refreshed = false;
+        let started = std::time::Instant::now();
         loop {
+            let remaining = self.deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(RegistryError::Transport {
+                    url: redact(&self.bases[0]),
+                    message: format!("no answer within {}s", self.deadline.as_secs()),
+                });
+            }
             let base = &self.bases[attempt as usize % self.bases.len()];
             let mut url = base.clone();
             if let Ok(mut segs) = url.path_segments_mut() {
@@ -815,6 +857,7 @@ impl RegistryClient {
             let mut req = self
                 .http
                 .request(method.clone(), url)
+                .timeout(self.timeout.min(remaining))
                 .header(reqwest::header::ACCEPT, ACCEPT);
             req = match &self.auth {
                 RegistryAuth::None => req,
@@ -855,7 +898,21 @@ impl RegistryClient {
             let can_retry = attempt < self.retries;
             match req.send().await {
                 Err(e) => {
-                    if can_retry && (e.is_connect() || e.is_timeout() || e.is_request()) {
+                    if can_retry
+                        && (e.is_connect() || e.is_timeout() || e.is_request())
+                        && started.elapsed() < self.deadline
+                    {
+                        self.notify(&format!(
+                            "schema registry {} not answering ({}); retrying ({}/{})",
+                            redact(base),
+                            if e.is_timeout() {
+                                "timed out".to_string()
+                            } else {
+                                error_chain(&e)
+                            },
+                            attempt + 1,
+                            self.retries
+                        ));
                         backoff(attempt, None).await;
                         attempt += 1;
                         continue;
@@ -881,7 +938,13 @@ impl RegistryClient {
                         *self.token.lock().await = None;
                         continue;
                     }
-                    if can_retry && retryable(status) {
+                    if can_retry && retryable(status) && started.elapsed() < self.deadline {
+                        self.notify(&format!(
+                            "schema registry {} answered {status}; retrying ({}/{})",
+                            redact(base),
+                            attempt + 1,
+                            self.retries
+                        ));
                         backoff(attempt, retry_after).await;
                         attempt += 1;
                         continue;

@@ -923,57 +923,7 @@ async fn commit(
         .await
         .map_err(|e| group_hint(e, group))?;
 
-    let mut t = Table::new(vec![
-        Column::left("TOPIC"),
-        Column::right("PARTITION"),
-        Column::right("CURRENT"),
-        Column::right("NEW"),
-        Column::right("DELTA"),
-        Column::left("TARGET").wide_only(),
-        Column::right("LOG START").wide_only(),
-        Column::right("END").wide_only(),
-    ]);
-    for o in &plan.offsets {
-        let delta = match o.delta {
-            Some(d) => {
-                let s = if d > 0 {
-                    format!("+{d}")
-                } else {
-                    d.to_string()
-                };
-                let h = if d > 0 {
-                    format!("+{}", group_digits(d))
-                } else {
-                    group_digits(d)
-                };
-                Cell::text(s).human(h).style(match d {
-                    0 => Style::Muted,
-                    d if d < 0 => Style::Warn,
-                    _ => Style::Normal,
-                })
-            }
-            None => Cell::text("-"),
-        };
-        let mut new = Cell::int(o.new).style(Style::Strong);
-        if o.clamped {
-            new = new
-                .clone()
-                .human(format!("{} (clamped)", new.human.unwrap_or_default()));
-        }
-        t.row(vec![
-            Cell::text(o.topic.clone()),
-            Cell::int(o.partition.into()),
-            match o.current {
-                Some(c) => Cell::int(c),
-                None => Cell::text("-").human("no commit").style(Style::Muted),
-            },
-            new,
-            delta,
-            Cell::text(o.target.to_string()),
-            Cell::int(o.log_start),
-            Cell::int(o.end),
-        ]);
-    }
+    let t = plan_table(&plan);
     let state = match &plan.state {
         Some(s) => s.clone(),
         None => "new group".into(),
@@ -1011,6 +961,65 @@ async fn commit(
         plural(plan.offsets.len())
     ));
     Ok(())
+}
+
+/// The `group commit` preview: one row per partition.
+fn plan_table(plan: &kaf_core::client::OffsetPlan) -> Table {
+    let mut t = Table::new(vec![
+        Column::left("TOPIC"),
+        Column::right("PARTITION"),
+        Column::right("CURRENT"),
+        Column::right("NEW"),
+        Column::right("DELTA"),
+        Column::left("NOTE"),
+        Column::left("TARGET").wide_only(),
+        Column::right("LOG START").wide_only(),
+        Column::right("END").wide_only(),
+    ]);
+    for o in &plan.offsets {
+        let delta = match o.delta {
+            Some(d) => {
+                let s = if d > 0 {
+                    format!("+{d}")
+                } else {
+                    d.to_string()
+                };
+                let h = if d > 0 {
+                    format!("+{}", group_digits(d))
+                } else {
+                    group_digits(d)
+                };
+                Cell::text(s).human(h).style(match d {
+                    0 => Style::Muted,
+                    d if d < 0 => Style::Warn,
+                    _ => Style::Normal,
+                })
+            }
+            None => Cell::text("-"),
+        };
+        let new = Cell::int(o.new).style(Style::Strong);
+        // Visible in every format: the target was outside the log (audit G3).
+        let note = if o.clamped {
+            Cell::text("clamped").style(Style::Warn)
+        } else {
+            Cell::text("")
+        };
+        t.row(vec![
+            Cell::text(o.topic.clone()),
+            Cell::int(o.partition.into()),
+            match o.current {
+                Some(c) => Cell::int(c),
+                None => Cell::text("-").human("no commit").style(Style::Muted),
+            },
+            new,
+            delta,
+            note,
+            Cell::text(o.target.to_string()),
+            Cell::int(o.log_start),
+            Cell::int(o.end),
+        ]);
+    }
+    t
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,13 +1121,16 @@ fn note(msg: &str) {
     }
 }
 
-/// Fails after printing a partial result, so scripts notice.
+/// Fails after printing a partial result, so scripts notice. Many similar
+/// problems (one per group on a slow cluster) are summarised: the first one
+/// and a count; `-v` lists them all.
 fn partial(warnings: &[String]) -> anyhow::Result<()> {
     if warnings.is_empty() {
         return Ok(());
     }
-    for w in warnings {
-        eprintln!("warning: {w}");
+    let verbose = tracing::enabled!(tracing::Level::DEBUG);
+    for line in summarize(warnings, verbose) {
+        eprintln!("warning: {line}");
     }
     Err(crate::exit::PartialFailure(format!(
         "result is incomplete: {} problem{} (see warnings above)",
@@ -1126,6 +1138,21 @@ fn partial(warnings: &[String]) -> anyhow::Result<()> {
         plural(warnings.len())
     ))
     .into())
+}
+
+/// The warning lines to print: all of them up to 3 (or with `verbose`),
+/// else the first and a count.
+fn summarize(warnings: &[String], verbose: bool) -> Vec<String> {
+    if verbose || warnings.len() <= 3 {
+        return warnings.to_vec();
+    }
+    vec![
+        warnings[0].clone(),
+        format!(
+            "{} more problems like this (first shown above); use -v to list them all",
+            warnings.len() - 1
+        ),
+    ]
 }
 
 /// Asks on the terminal (`-y` skips); declining aborts the command.
@@ -1275,6 +1302,43 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_preview_marks_clamped_targets() {
+        use kaf_core::client::{OffsetPlan, PlannedOffset};
+        let row = |partition, new, clamped| PlannedOffset {
+            topic: "t".into(),
+            partition,
+            target: OffsetTarget::Exact(99_999),
+            current: Some(10),
+            new,
+            delta: Some(new - 10),
+            log_start: 0,
+            end: 3000,
+            clamped,
+        };
+        let plan = OffsetPlan {
+            group: "g".into(),
+            state: Some("Empty".into()),
+            offsets: vec![row(0, 3000, true), row(1, 20, false)],
+        };
+        let t = plan_table(&plan);
+        let note = t.columns.iter().position(|c| c.name == "NOTE").unwrap();
+        assert_eq!(t.rows[0][note].exact, "clamped");
+        assert_eq!(t.rows[1][note].exact, "");
+    }
+
+    #[test]
+    fn many_warnings_are_summarised() {
+        let few: Vec<String> = (0..3).map(|i| format!("w{i}")).collect();
+        assert_eq!(summarize(&few, false), few);
+        let many: Vec<String> = (0..5015).map(|i| format!("w{i}")).collect();
+        let s = summarize(&many, false);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0], "w0");
+        assert!(s[1].starts_with("5014 more problems"), "{}", s[1]);
+        assert_eq!(summarize(&many, true).len(), 5015);
+    }
 
     #[test]
     fn partition_ranges() {
