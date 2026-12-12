@@ -513,13 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn via_password_is_redacted() {
-        let mut v = "socks5://bob:hunter2@proxy:1080".to_string();
-        v = kaf_core::via::redact_via(&v);
-        assert!(!v.contains("hunter2"), "{v}");
-    }
-
-    #[test]
     fn redaction_keeps_references() {
         for (v, want) in [
             ("pw", "REDACTED"),

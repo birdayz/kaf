@@ -35,7 +35,13 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 )]
 struct Cli {
     /// Config file [default: ~/.kaf/config]
-    #[arg(long, global = true, env = "KAF_CONFIG", value_name = "PATH")]
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_CONFIG",
+        hide_env_values = true,
+        value_name = "PATH"
+    )]
     config: Option<PathBuf>,
 
     /// Use this cluster from the config for one invocation
@@ -54,13 +60,20 @@ struct Cli {
         long,
         global = true,
         env = "KAF_BROKERS",
+        hide_env_values = true,
         value_delimiter = ',',
         value_name = "HOST:PORT"
     )]
     brokers: Option<Vec<String>>,
 
     /// Schema Registry URL, overriding the selected cluster's
-    #[arg(long, global = true, env = "KAF_SCHEMA_REGISTRY", value_name = "URL")]
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_SCHEMA_REGISTRY",
+        hide_env_values = true,
+        value_name = "URL"
+    )]
     schema_registry: Option<String>,
 
     /// Output format [default: table]
@@ -85,7 +98,13 @@ struct Cli {
 
     /// Tunnel broker connections: k8s://[context]/[namespace], ssh://[user@]host[:port],
     /// socks5://host:port, or direct (overrides the cluster's via)
-    #[arg(long, global = true, env = "KAF_VIA", value_name = "URL")]
+    #[arg(
+        long,
+        global = true,
+        env = "KAF_VIA",
+        hide_env_values = true,
+        value_name = "URL"
+    )]
     via: Option<String>,
 
     /// Kube context for Kubernetes discovery (`kubectl kaf`) [default: current context]

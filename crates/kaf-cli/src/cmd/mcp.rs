@@ -173,6 +173,9 @@ fn tools(ctx: &Ctx, a: ServeArgs) -> anyhow::Result<()> {
 
 fn install(ctx: &Ctx, a: InstallArgs) -> anyhow::Result<()> {
     let client: McpClient = a.client.into();
+    // Fail closed before anything is printed or written: the launch args end up
+    // in client config files, `--print` output and `claude mcp add-json` argv.
+    reject_inline_credentials(ctx)?;
     // Validate the flags now rather than when the client first starts kaf.
     server(
         ctx,
@@ -288,6 +291,54 @@ fn launch_args(ctx: &Ctx, a: &ServeArgs) -> anyhow::Result<Vec<String>> {
     Ok(args)
 }
 
+/// Refuses `--via` / `--schema-registry` values (flags or `KAF_VIA` /
+/// `KAF_SCHEMA_REGISTRY`) that embed credentials. Messages never echo the value.
+fn reject_inline_credentials(ctx: &Ctx) -> anyhow::Result<()> {
+    let checks = [
+        ("--via", "KAF_VIA", ctx.overrides.via.as_deref()),
+        (
+            "--schema-registry",
+            "KAF_SCHEMA_REGISTRY",
+            ctx.overrides.schema_registry.as_deref(),
+        ),
+    ];
+    for (flag, env, value) in checks {
+        if let Some(v) = value
+            && has_inline_credentials(v)
+        {
+            anyhow::bail!(
+                "{flag} (or {env}) contains inline credentials; `kaf mcp install` will not write \
+                 them into a client config or print them. Put the credentials in the cluster's \
+                 config (`kaf config add` / `kaf config edit`, using env:/keyring: references) \
+                 and select it with -c, or drop the credentials from the URL"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// True when a URL-ish value carries a password or token: `user:pass@` (or any
+/// userinfo except a bare ssh user), or a secret-looking query parameter.
+fn has_inline_credentials(v: &str) -> bool {
+    let t = v.trim();
+    let (scheme, rest) = t.split_once("://").unwrap_or(("", t));
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        let ssh = scheme.eq_ignore_ascii_case("ssh");
+        if userinfo.contains(':') || !ssh {
+            return true;
+        }
+    }
+    let query = tail.split_once('?').map_or("", |(_, q)| q);
+    query.split(['&', ';', '#']).any(|kv| {
+        let k = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
+        ["pass", "secret", "token", "key", "auth", "cred", "sig"]
+            .iter()
+            .any(|w| k.contains(w))
+    })
+}
+
 /// Quotes arguments for a POSIX shell, for commands users copy.
 fn shell_join(args: &[String]) -> String {
     args.iter()
@@ -308,6 +359,32 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_inline_credentials() {
+        for v in [
+            "socks5://bob:hunter2@proxy:1080",
+            "socks5h://bob:@proxy:1080",
+            "ssh://bob:pw@host",
+            "https://user:pw@sr:8081",
+            "https://token@sr:8081",
+            "https://sr:8081/?api_key=abc",
+            "http://sr/x?a=1&password=z",
+        ] {
+            assert!(has_inline_credentials(v), "{v}");
+        }
+        for v in [
+            "socks5://proxy:1080",
+            "ssh://bob@host:22",
+            "ssh://host",
+            "k8s://ctx/ns",
+            "direct",
+            "http://sr:8081",
+            "https://sr/path@x",
+        ] {
+            assert!(!has_inline_credentials(v), "{v}");
+        }
+    }
 
     #[test]
     fn shell_quoting() {
