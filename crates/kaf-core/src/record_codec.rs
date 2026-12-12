@@ -241,6 +241,7 @@ impl RecordEncoder {
 
     /// Like [Self::encode], but replace the input headers (produce -H) without
     /// losing the original ID kind needed to regenerate each schema header.
+    /// A failed or cancelled encode leaves the entire input untouched.
     pub async fn encode_with_headers(
         &self,
         topic: &str,
@@ -249,16 +250,19 @@ impl RecordEncoder {
         value_schema: Option<&SchemaInfo>,
         headers: Option<&[Header]>,
     ) -> Result<(), CodecError> {
-        let original = headers.map(|h| std::mem::replace(&mut record.headers, h.to_vec()));
-        for (is_key, info) in [(true, key_schema), (false, value_schema)] {
+        let mut staged = [None, None];
+        for (slot, (is_key, info)) in staged
+            .iter_mut()
+            .zip([(true, key_schema), (false, value_schema)])
+        {
             let bytes = if is_key { &record.key } else { &record.value };
             let Some(b) = bytes else { continue };
             let fixed = if is_key { &self.key } else { &self.value };
             let what = if is_key { "key" } else { "value" };
             if let Some(info) = info.filter(|i| !i.encrypted.is_empty()) {
                 return Err(CodecError::Usage(format!(
-                    "the {what} has fields shown as <encrypted> ({}): kaf cannot decrypt or re-encrypt them, so it cannot re-encode the record; copy the original bytes with consume --exact",
-                    info.encrypted.join(", ")
+                    "the {what} contains masked data ({} paths): kaf cannot decrypt or re-encrypt it; copy the original bytes with consume --exact -o jsonl",
+                    info.encrypted.len()
                 )));
             }
             // A local descriptor can decode a registry frame, but does not
@@ -290,12 +294,7 @@ impl RecordEncoder {
                 }
                 (Some(Fixed::Registry(schema)), _) => self.encode_registry(schema, b, style)?,
                 (None, Some(info)) => match self
-                    .input_schema(
-                        topic,
-                        info,
-                        original.as_deref().unwrap_or(&record.headers),
-                        is_key,
-                    )
+                    .input_schema(topic, info, &record.headers, is_key)
                     .await?
                 {
                     Some(InputSchema::Registry(schema)) => {
@@ -315,6 +314,15 @@ impl RecordEncoder {
                     None => continue,
                 },
                 (None, None) => continue,
+            };
+            *slot = Some((encoded, header));
+        }
+        if let Some(replacements) = headers {
+            record.headers = replacements.to_vec();
+        }
+        for (is_key, side) in [true, false].into_iter().zip(staged) {
+            let Some((encoded, header)) = side else {
+                continue;
             };
             let encoded = Some(Bytes::from(encoded));
             if is_key {

@@ -218,6 +218,356 @@ async fn enabled_rules_survive_preparation_errors_and_incomplete_masks() {
 }
 
 #[tokio::test]
+async fn protected_preparation_coalesces_racing_lookups() {
+    for text in [PII, "invalid JSON Schema"] {
+        let body = tagged("JSON", text);
+        let mut id = route("GET", "/schemas/ids/7", 200, &body.to_string());
+        // If a second lookup were issued it could finish later with a denial.
+        id.responses.push_back((
+            403,
+            r#"{"error_code":403,"message":"denied"}"#.into(),
+            vec![],
+        ));
+        let m = serve(vec![id]).await;
+        let dec = decoder(&m.url, DecodeAs::Auto);
+        let headers = [(HEADER, Some(ID))];
+        let input = br#"{"ssn":"QUJD"}"#;
+        let read = || dec.0.decode("t", &headers, input, false);
+        let (one, two) = tokio::join!(read(), read());
+        for result in [one, two, read().await] {
+            let d = result.unwrap().unwrap();
+            assert_eq!(d.value, "<encrypted>");
+            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+        }
+        let requests = m.recorded.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("GET /schemas/ids/7 "))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_reference_pointers_use_the_referenced_document_and_keep_siblings() {
+    let tag = json!({"type":"string","confluent:tags":["PII"]});
+    let doc = json!({"$defs":{"Address":{"type":"object","properties":{"ssn":{"$ref":"#/$defs/Secret"}}},"Secret":tag,
+        "home addr":{"properties":{"ssn":tag}}, "home%20addr":{"type":"object"}}});
+    let address = json!({"schemaType":"JSON", "schema":doc.to_string(), "subject":"address", "id":8,"version":1});
+    for (home, selective) in [
+        (json!({"$ref":"address.json#/$defs/Address"}), true),
+        (json!({"$ref":"address.json#/$defs/home%20addr"}), false),
+        (
+            json!({"$id":"nested.json","$defs":{"Secret":tag},"properties":{"ssn":{"$ref":"#/$defs/Secret"}}}),
+            false,
+        ),
+    ] {
+        let writer = json!({"type":"object","$defs":{"Secret":{"type":"string"}},
+            "properties":{"sibling":tag,"home":home,"city":{"type":"string"}}});
+        let mut root = tagged("JSON", &writer.to_string());
+        root["references"] = json!([{"name":"address.json","subject":"address","version":1}]);
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &root.to_string()),
+            route(
+                "GET",
+                "/subjects/address/versions/1",
+                200,
+                &address.to_string(),
+            ),
+        ])
+        .await;
+        let dec = decoder(&m.url, DecodeAs::JsonSchema);
+        let input = br#"{"sibling":"QUJD","home":{"ssn":"QUJD"},"city":"Berlin"}"#;
+        let d = dec
+            .0
+            .decode("t", &[(HEADER, Some(ID))], input, false)
+            .await
+            .unwrap()
+            .unwrap();
+        if selective {
+            assert_eq!(
+                d.value,
+                json!({"sibling":"<encrypted>","home":{"ssn":"<encrypted>"},"city":"Berlin"})
+            );
+            let mut paths = d.schema.unwrap().encrypted;
+            paths.sort();
+            assert_eq!(paths, ["home.ssn", "sibling"]);
+        } else {
+            assert_eq!(d.value, "<encrypted>");
+            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn guid_references_use_configured_context_or_mask_on_identity_conflict() {
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let doc = json!({"properties":{"home":{"$ref":"address.json"},
+        "sibling":{"confluent:tags":["PII"]},"city":{"type":"string"}}});
+    let mut root = tagged("JSON", &doc.to_string());
+    root["references"] = json!([{"name":"address.json","subject":"address","version":1}]);
+    root["guid"] = json!(guid);
+    let local =
+        json!({"schemaType":"JSON", "schema":PII, "subject":":.other:address","id":8,"version":1});
+    let default =
+        json!({"schemaType":"JSON", "schema":"{}", "subject":"address","id":8,"version":1});
+    let conflict =
+        json!({"schemaType":"JSON","schema":"{}","guid":"02020202-0202-0202-0202-020202020202"});
+    for id in [None, Some(7)] {
+        root["id"] = json!(id);
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &root.to_string(),
+            ),
+            route(
+                "GET",
+                "/contexts/.other/schemas/ids/7",
+                200,
+                &conflict.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/:.other:address/versions/1",
+                200,
+                &local.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/address/versions/1",
+                200,
+                &default.to_string(),
+            ),
+        ])
+        .await;
+        let mut cfg = RegistryConfig::new(&m.url);
+        cfg.context = ".other".into();
+        let dec = Decoder::new(
+            Some(Arc::new(RegistryClient::new(cfg).unwrap())),
+            DecoderOptions::default(),
+        )
+        .unwrap();
+        let input = br#"{"sibling":"QUJD","home":{"ssn":"QUJD"},"city":"Berlin"}"#;
+        let d = dec
+            .decode("t", &[(HEADER, Some([1_u8; 17]))], input, false)
+            .await
+            .unwrap()
+            .unwrap();
+        if id.is_none() {
+            assert_eq!(
+                d.value,
+                json!({"sibling":"<encrypted>","home":{"ssn":"<encrypted>"},"city":"Berlin"})
+            );
+            assert_eq!(d.schema.unwrap().context.as_deref(), Some(".other"));
+        } else {
+            assert_eq!(d.value, "<encrypted>");
+            assert_eq!(d.schema.unwrap().encrypted, ["$"]);
+        }
+        assert!(
+            !m.recorded
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("GET /subjects/address/"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn encrypted_field_paths_stay_in_metadata_not_unescaped_diagnostics() {
+    let name = "private\n\r\x1b[31m";
+    let doc = json!({"properties":{(name):{"confluent:tags":["PII"]}}});
+    let body = tagged("JSON", &doc.to_string());
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+    let dec = decoder(&m.url, DecodeAs::JsonSchema);
+    let payload = json!({(name):"QUJD"}).to_string();
+    let d = dec
+        .0
+        .decode("t", &[(HEADER, Some(ID))], payload.as_bytes(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.schema.unwrap().encrypted, [name]);
+    let warnings = dec.0.take_warnings().join(" ");
+    assert!(
+        warnings.contains("private") && !warnings.chars().any(char::is_control),
+        "{warnings:?}"
+    );
+    let enc = kaf_core::record_codec::RecordEncoder::new(None, "t", Default::default())
+        .await
+        .unwrap();
+    let mut r = kaf_core::record::ProduceRecord {
+        value: Some(Bytes::from_static(b"{}")),
+        ..Default::default()
+    };
+    let info = kaf_core::record::decode::SchemaInfo {
+        encrypted: vec![format!("map[{name}].ssn")],
+        ..Default::default()
+    };
+    let err = enc
+        .encode("t", &mut r, None, Some(&info))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cannot decrypt")
+            && !err.contains("private")
+            && !err.chars().any(char::is_control),
+        "{err:?}"
+    );
+}
+
+fn validator(url: &str) -> Encoder {
+    Encoder::new(
+        client(url),
+        EncoderOptions {
+            validate: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn assert_validation(enc: &Encoder, schema: &kaf_core::codec::EncodeSchema, protected: bool) {
+    let err = enc
+        .encode(schema, &json!({"ssn":"QUJD"}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err.contains("protected input"), protected, "{err}");
+    assert_eq!(err.contains("QUJD"), !protected, "{err}");
+}
+
+#[tokio::test]
+async fn only_enabled_encryption_rules_trigger_protection() {
+    for (rule, protected) in [
+        (
+            json!({"type":"ENCRYPT","disabled":true,"tags":["PII"]}),
+            false,
+        ),
+        (json!({"type":"ENCRYPT_PAYLOAD","disabled":true}), false),
+        (json!({"type":"CEL","tags":["PII"]}), false),
+        (json!({"type":"ENCRYPT"}), true),
+    ] {
+        let body = json!({"schemaType":"JSON","schema":PII,"ruleSet":{"domainRules":[rule]}});
+        let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
+        let dec = decoder(&m.url, DecodeAs::JsonSchema);
+        let input = json!({"ssn":"QUJDQUJDQUJDQUJD"});
+        let d = dec
+            .0
+            .decode(
+                "t",
+                &[(HEADER, Some(ID))],
+                input.to_string().as_bytes(),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d.value,
+            if protected {
+                json!("<encrypted>")
+            } else {
+                input
+            }
+        );
+        assert_eq!(d.schema.unwrap().encrypted.is_empty(), !protected);
+        let enc = validator(&m.url);
+        let schema = enc
+            .resolve("t", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap();
+        assert_validation(&enc, &schema, protected);
+    }
+}
+
+#[tokio::test]
+async fn file_rule_or_denied_post_registration_lookup_protects_input() {
+    for (status, local) in [(403, false), (200, true), (200, false)] {
+        let body = json!({"schemaType":"JSON","schema":PII,"id":7,"subject":"t-value","version":1})
+            .to_string();
+        let response = if status == 403 {
+            r#"{"error_code":403,"message":"denied"}"#
+        } else {
+            &body
+        };
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", status, response),
+            route("POST", "/subjects/t-value/versions", 200, r#"{"id":7}"#),
+            route("POST", "/subjects/t-value", 200, &body),
+        ])
+        .await;
+        let enc = validator(&m.url);
+        let mut file = NewSchema::new(SchemaType::Json, PII);
+        if local {
+            file.rule_set = Some(tagged("JSON", PII)["ruleSet"].clone());
+        }
+        for register in [true, false] {
+            let schema = enc
+                .from_file("t", &file, None, register, false, None)
+                .await
+                .unwrap();
+            assert_validation(&enc, &schema, local || (register && status == 403));
+        }
+    }
+}
+
+#[tokio::test]
+async fn guid_to_id_keeps_protection_from_either_lookup() {
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let mut protected = tagged("JSON", PII);
+    protected["guid"] = json!(guid);
+    protected["id"] = json!(7);
+    let public = json!({"schemaType":"JSON","schema":PII,"guid":guid,"id":7});
+    for (source, dest) in [(&protected, &public), (&public, &protected)] {
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &source.to_string(),
+            ),
+            route("GET", "/schemas/ids/7", 200, &dest.to_string()),
+        ])
+        .await;
+        let enc = validator(&m.url);
+        let selector = SchemaSelector::parse(&format!("guid:{guid}"), None).unwrap();
+        let schema = enc.resolve("t", &selector, false, None).await.unwrap();
+        assert_validation(&enc, &schema, true);
+    }
+    protected["guid"] = json!("not-a-guid");
+    let m = serve(vec![route(
+        "GET",
+        "/schemas/ids/7",
+        200,
+        &protected.to_string(),
+    )])
+    .await;
+    for placement in [IdPlacement::Header, IdPlacement::PrefixGuid] {
+        let enc = Encoder::new(
+            client(&m.url),
+            EncoderOptions {
+                placement,
+                ..Default::default()
+            },
+        );
+        let err = enc
+            .resolve("t", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid schema GUID") && !err.contains("protected input"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn protected_input_diagnostics_cover_guid_lookup_registration_and_physical_input() {
     let guid = "01010101-0101-0101-0101-010101010101";
     for (ty, text, value) in [

@@ -65,10 +65,10 @@ impl AvroCodec {
         }
         let mut wire = schema.clone();
         let mut has_map = false;
-        let mut has_decimal = physical_big_decimals(&mut wire, &mut has_map)?;
+        let mut has_decimal = prepare_wire_schema(&mut wire, &mut has_map)?;
         let wire_schema = has_decimal.then(|| Box::new(wire));
         for reference in &mut schemata {
-            has_decimal |= physical_big_decimals(reference, &mut has_map)?;
+            has_decimal |= prepare_wire_schema(reference, &mut has_map)?;
         }
         Ok(Self {
             schema,
@@ -302,6 +302,7 @@ impl AvroCodec {
             ) => Json::from(*t),
             (AV::Decimal(d), Schema::Decimal(ds)) => {
                 let bytes = Vec::<u8>::try_from(d).map_err(|e| e.to_string())?;
+                check_decimal_size(bytes.len())?;
                 if plain {
                     Json::String(decimal_to_string(&bytes, ds.scale))
                 } else {
@@ -505,7 +506,9 @@ impl AvroCodec {
                         r.name.fullname(None)
                     )));
                 };
-                if let Some(unknown) = o.keys().find(|k| !r.lookup.contains_key(*k)) {
+                // The lookup includes reader aliases. Writer input must use
+                // canonical names, exactly the keys consumed below.
+                if let Some(unknown) = o.keys().find(|k| field(r, k).is_err()) {
                     return Err(format!(
                         "{path}: unknown field {unknown:?} for record {} (fields: {})",
                         r.name.fullname(None),
@@ -556,6 +559,7 @@ impl AvroCodec {
                         format!("{path}: decimal does not fit in {} bytes", f.size)
                     })?;
                 }
+                check_decimal_size(bytes.len())?;
                 if d.precision.get() < decimal_digits(&bytes) {
                     return Err(format!("{path}: decimal exceeds precision {}", d.precision));
                 }
@@ -574,9 +578,14 @@ impl AvroCodec {
                     Json::String(s) => s.clone(),
                     _ => return Err(mismatch("a decimal (string or number)")),
                 };
+                check_decimal_size(s.len())?;
                 let decimal = s
                     .parse::<apache_avro::BigDecimal>()
                     .map_err(|e| format!("{path}: invalid decimal {s:?}: {e}"))?;
+                check_decimal_size(
+                    usize::try_from(decimal.fractional_digit_count().unsigned_abs())
+                        .unwrap_or(usize::MAX),
+                )?;
                 Self::payload(&Schema::BigDecimal, &[], AV::BigDecimal(decimal)).map(AV::Bytes)
             }
             Schema::Uuid(UuidSchema::Bytes | UuidSchema::Fixed(_))
@@ -662,29 +671,48 @@ impl AvroCodec {
     }
 }
 
-/// Replace big-decimal wherever it appears in the datum reader/writer schemas.
+// Bound decimal conversion work and scale-based padding before any formatting.
+// A single raw byte can otherwise request billions of fractional digits.
+const DECIMAL_LIMIT: usize = 4096;
+
+fn check_decimal_size(n: usize) -> Result<(), String> {
+    if n > DECIMAL_LIMIT {
+        return Err(format!(
+            "Avro decimal exceeds the codec limit of {DECIMAL_LIMIT} digits of precision or scale, or {DECIMAL_LIMIT} physical bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Check decimal bounds and replace big-decimal in reader/writer schemas.
 /// Keep the original logical types in the JSON conversion schema and name map.
-fn physical_big_decimals(schema: &mut Schema, has_map: &mut bool) -> Result<bool, String> {
+fn prepare_wire_schema(schema: &mut Schema, has_map: &mut bool) -> Result<bool, String> {
     let mut changed = false;
     match schema {
+        Schema::Decimal(d) => {
+            check_decimal_size(d.precision.get().max(d.scale))?;
+            if let InnerDecimalSchema::Fixed(f) = &d.inner {
+                check_decimal_size(f.size)?;
+            }
+        }
         Schema::BigDecimal => {
             *schema = Schema::Bytes;
             changed = true;
         }
         Schema::Record(r) => {
             for field in &mut r.fields {
-                changed |= physical_big_decimals(&mut field.schema, has_map)?;
+                changed |= prepare_wire_schema(&mut field.schema, has_map)?;
             }
         }
-        Schema::Array(a) => changed = physical_big_decimals(&mut a.items, has_map)?,
+        Schema::Array(a) => changed = prepare_wire_schema(&mut a.items, has_map)?,
         Schema::Map(m) => {
             *has_map = true;
-            changed = physical_big_decimals(&mut m.types, has_map)?;
+            changed = prepare_wire_schema(&mut m.types, has_map)?;
         }
         Schema::Union(u) => {
             let mut variants = u.variants().to_vec();
             for v in &mut variants {
-                changed |= physical_big_decimals(v, has_map)?;
+                changed |= prepare_wire_schema(v, has_map)?;
             }
             if changed {
                 *u = apache_avro::schema::UnionSchema::new(variants).map_err(|e| e.to_string())?;
@@ -698,6 +726,9 @@ fn physical_big_decimals(schema: &mut Schema, has_map: &mut bool) -> Result<bool
 /// apache-avro resolves big-decimal without checking for trailing bytes.
 /// Check the integer length before it can allocate, then require exactly one scale.
 fn resolve_bytes(bytes: &[u8], schema: &Schema) -> Result<AV, String> {
+    if matches!(schema, Schema::Decimal(_) | Schema::BigDecimal) {
+        check_decimal_size(bytes.len())?;
+    }
     if matches!(schema, Schema::BigDecimal) {
         // Avro longs are zigzag LEB128. prost checks for overflow in byte ten,
         // which apache-avro 0.23 silently truncates. The scale may have either sign.
@@ -711,7 +742,10 @@ fn resolve_bytes(bytes: &[u8], schema: &Schema) -> Result<AV, String> {
             .ok()
             .and_then(|n| rest.get(n..))
             .ok_or(invalid)?;
-        prost::encoding::decode_varint(&mut rest).map_err(|_| "invalid big-decimal scale")?;
+        let scale =
+            prost::encoding::decode_varint(&mut rest).map_err(|_| "invalid big-decimal scale")?;
+        // Bound both positive and negative scales (zigzag unsigned form).
+        check_decimal_size(usize::try_from(scale.div_ceil(2)).unwrap_or(usize::MAX))?;
         if !rest.is_empty() {
             return Err("unexpected bytes after the big-decimal scale".into());
         }
@@ -759,6 +793,7 @@ fn field<'a>(
     r.lookup
         .get(name)
         .and_then(|&i| r.fields.get(i))
+        .filter(|f| f.name == name)
         .ok_or_else(|| format!("field {name} not in record {}", r.name.fullname(None)))
 }
 
@@ -921,6 +956,8 @@ pub(crate) fn decimal_from_str(s: &str, scale: usize) -> Result<Vec<u8>, String>
             "decimal {s:?} has more than {scale} fractional digits"
         ));
     }
+    let int_part = int_part.trim_start_matches('0');
+    check_decimal_size(int_part.len().saturating_add(scale))?;
     let digits = format!("{int_part}{frac_trimmed:0<scale$}");
     // Base-256 magnitude from decimal digits.
     let mut mag: Vec<u8> = vec![0];
@@ -1218,6 +1255,93 @@ mod tests {
                 .unwrap(),
             [2, 49]
         );
+    }
+
+    #[test]
+    fn writer_aliases_cannot_swallow_tags_or_maps() {
+        let a = r#"{"type":"record","name":"A","fields":[{"name":"n","aliases":["R"],"type":"int","default":0}]}"#;
+        let c = AvroCodec::parse(
+            &format!(
+                r#"[{a},{{"type":"record","name":"R","fields":[{{"name":"x","type":"int"}}]}}]"#
+            ),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c.encode(&json!({"R":{"x":7}})).unwrap(), [2, 14]);
+        let c =
+            AvroCodec::parse(&format!(r#"[{a},{{"type":"map","values":"string"}}]"#), &[]).unwrap();
+        assert_eq!(
+            c.encode(&json!({"R":"x"})).unwrap(),
+            [2, 2, 2, b'R', 2, b'x', 0]
+        );
+        let c = AvroCodec::parse(a, &[]).unwrap();
+        assert!(
+            c.encode(&json!({"R":7,"n":1}))
+                .unwrap_err()
+                .contains("unknown field")
+        );
+
+        let c = AvroCodec::parse(r#"["null","string"]"#, &[]).unwrap();
+        assert_eq!(
+            c.encode(&json!({"string":"ada"})).unwrap(),
+            [2, 6, b'a', b'd', b'a']
+        );
+        assert!(
+            c.encode_with_style(&json!("ada"), AvroJson::Avro)
+                .unwrap_err()
+                .contains("tagged Avro union")
+        );
+    }
+
+    #[test]
+    fn decimal_conversion_bounds_schema_and_payload_sizes() {
+        let huge =
+            r#"{"type":"bytes","logicalType":"decimal","precision":2147483647,"scale":2147483647}"#;
+        assert!(
+            AvroCodec::parse(huge, &[])
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        let nested = format!(r#"{{"type":"array","items":{huge}}}"#);
+        assert!(
+            AvroCodec::parse(&nested, &[])
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        assert!(
+            decimal_from_str("1", usize::MAX)
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        let c = AvroCodec::parse(
+            r#"{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}"#,
+            &[],
+        )
+        .unwrap();
+        let long = vec![1; DECIMAL_LIMIT + 1];
+        assert!(
+            c.decode(&long, AvroJson::Plain)
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        assert!(
+            c.encode_with_style(&code_points(&long), AvroJson::Avro)
+                .unwrap_err()
+                .contains("codec limit")
+        );
+        let c = AvroCodec::parse(r#"{"type":"bytes","logicalType":"big-decimal"}"#, &[]).unwrap();
+        for input in ["1e4097", "1e-4097"] {
+            assert!(c.encode(&json!(input)).unwrap_err().contains("codec limit"));
+        }
+        for scale in [8193, 8194] {
+            let mut field = vec![2, 1];
+            prost::encoding::encode_varint(scale, &mut field);
+            assert!(
+                c.decode(&field, AvroJson::Plain)
+                    .unwrap_err()
+                    .contains("codec limit")
+            );
+        }
     }
 
     #[test]

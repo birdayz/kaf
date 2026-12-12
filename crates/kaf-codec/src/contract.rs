@@ -24,7 +24,11 @@ enum Mask {
     Record(Vec<(String, Mask)>),
     /// Array items or map values.
     Items(Box<Mask>),
+    /// Avro JSON alone wraps a branch in a one-key object.
     Union(Vec<Mask>),
+    /// JSON Schema compositions apply at the current instance only.
+    All(Vec<Mask>),
+    ArrayItems(Box<Mask>),
     /// A named type, resolved in [`Contract::named`].
     Named(String),
 }
@@ -32,7 +36,8 @@ enum Mask {
 /// The encryption rules of one schema and the fields they cover.
 #[derive(Clone, Debug, Default)]
 pub struct Contract {
-    /// An `ENCRYPT_PAYLOAD` rule: the whole value is ciphertext.
+    /// Mask the whole side, either for ENCRYPT_PAYLOAD or because the
+    /// field-level mask could not be established safely.
     pub payload: bool,
     root: Option<Mask>,
     named: HashMap<String, Mask>,
@@ -44,7 +49,7 @@ impl Contract {
     /// Protection is known as soon as the ID lookup returns, before any
     /// references are fetched or the writer schema is compiled.
     pub(crate) fn enabled(rules: Option<&Json>) -> bool {
-        rules.is_some_and(|r| rules_of_type(r, "ENCRYPT") || rules_of_type(r, "ENCRYPT_PAYLOAD"))
+        rules.is_some_and(|r| encryption_rules(r).next().is_some())
     }
 
     pub(crate) fn whole() -> Self {
@@ -63,12 +68,8 @@ impl Contract {
     pub(crate) fn of_named(schema: &Schema, references: &[(&str, &str)]) -> Option<Self> {
         let rules = schema.rule_set.as_ref()?;
         let tags = encrypt_tags(rules)?;
-        let payload = rules_of_type(rules, "ENCRYPT_PAYLOAD");
         let meta = metadata_tags(schema.metadata.as_ref());
-        let mut c = Contract {
-            payload,
-            ..Default::default()
-        };
+        let mut c = Contract::default();
         if tags.is_empty() {
             return Some(Self::whole());
         }
@@ -102,10 +103,7 @@ impl Contract {
     pub fn of_protobuf(schema: &Schema, pool: &DescriptorPool) -> Option<Self> {
         let rules = schema.rule_set.as_ref()?;
         let tags = encrypt_tags(rules)?;
-        let mut c = Contract {
-            payload: rules_of_type(rules, "ENCRYPT_PAYLOAD"),
-            ..Default::default()
-        };
+        let mut c = Contract::default();
         let meta = metadata_tags(schema.metadata.as_ref());
         let ctx = Ctx {
             tags: &tags,
@@ -125,15 +123,19 @@ impl Contract {
     }
 
     fn finish(mut self) -> Option<Self> {
-        let mut fields: Vec<String> = Vec::new();
+        let mut walk = Walk::new();
         for (name, mask) in &self.named {
-            collect_paths(mask, name, &mut fields);
+            if collect_paths(mask, name, &mut walk).is_err() {
+                return Some(Self::whole());
+            }
         }
-        if let Some(root) = &self.root {
-            collect_paths(root, "$", &mut fields);
+        if let Some(root) = &self.root
+            && collect_paths(root, "$", &mut walk).is_err()
+        {
+            return Some(Self::whole());
         }
-        fields.sort();
-        self.fields = fields;
+        walk.paths.sort();
+        self.fields = walk.paths;
         // A missing mask is not evidence that the data is safe to show.
         if self.fields.is_empty() {
             return Some(Self::whole());
@@ -144,95 +146,123 @@ impl Contract {
     /// Replaces encrypted fields of an Avro or JSON Schema value; returns the
     /// paths replaced.
     pub fn mask(&self, value: &mut Json) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.payload {
-            *value = Json::String(ENCRYPTED.into());
-            out.push("$".into());
-        } else if let Some(root) = &self.root {
-            self.apply(value, root, "", &mut out);
-        }
-        out
+        self.mask_root(value, self.root.as_ref())
     }
 
     /// Replaces encrypted fields of a Protobuf message of type `message`.
     pub fn mask_message(&self, value: &mut Json, message: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.payload {
-            *value = Json::String(ENCRYPTED.into());
-            out.push("$".into());
-        } else if let Some(m) = self.named.get(message) {
-            self.apply(value, m, "", &mut out);
-        }
-        out
+        self.mask_root(value, self.named.get(message))
     }
 
-    fn apply(&self, v: &mut Json, m: &Mask, path: &str, out: &mut Vec<String>) {
-        let join = |k: &str| {
-            if path.is_empty() {
-                k.to_string()
-            } else {
-                format!("{path}.{k}")
-            }
-        };
+    fn mask_root(&self, value: &mut Json, mask: Option<&Mask>) -> Vec<String> {
+        let mut walk = Walk::new();
+        if self.payload || mask.is_some_and(|m| self.apply(value, m, "", &mut walk).is_err()) {
+            *value = Json::String(ENCRYPTED.into());
+            return vec!["$".into()];
+        }
+        walk.paths
+    }
+
+    fn apply(&self, v: &mut Json, m: &Mask, path: &str, walk: &mut Walk) -> Result<(), ()> {
+        walk.budget.visit()?;
+        walk.budget.charge(path.len())?;
         match (m, &mut *v) {
             (Mask::Encrypted, Json::Null) => {}
             (Mask::Encrypted, v) => {
                 *v = Json::String(ENCRYPTED.into());
-                out.push(path.to_string());
+                walk.paths
+                    .push(if path.is_empty() { "$" } else { path }.to_string());
             }
             (Mask::Named(n), v) => {
-                let hit = self.named.get(n).or_else(|| {
-                    // Unqualified names: match on the last segment.
-                    self.named
-                        .iter()
-                        .find(|(k, _)| {
-                            k.rsplit('.').next() == Some(n.rsplit('.').next().unwrap_or(n))
-                        })
-                        .map(|(_, m)| m)
-                });
-                if let Some(m) = hit {
-                    self.apply(v, m, path, out);
+                if let Some(m) = self.named.get(n) {
+                    self.apply(v, m, path, walk)?;
                 }
             }
             (Mask::Record(fields), Json::Object(o)) => {
                 for (name, fm) in fields {
+                    walk.budget.visit()?;
+                    walk.budget.charge(name.len())?;
                     if let Some(fv) = o.get_mut(name) {
-                        self.apply(fv, fm, &join(name), out);
-                    }
-                }
-                // Avro JSON wraps union values: {"Record": {...}}.
-                if o.len() == 1 && fields.iter().all(|(n, _)| !o.contains_key(n)) {
-                    for inner in o.values_mut() {
-                        self.apply(inner, m, path, out);
+                        let child = if path.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{path}.{name}")
+                        };
+                        self.apply(fv, fm, &child, walk)?;
                     }
                 }
             }
-            (Mask::Items(im), Json::Array(items)) => {
+            (Mask::Items(im) | Mask::ArrayItems(im), Json::Array(items)) => {
                 for (i, it) in items.iter_mut().enumerate() {
-                    self.apply(it, im, &format!("{path}[{i}]"), out);
+                    self.apply(it, im, &format!("{path}[{i}]"), walk)?;
                 }
             }
             (Mask::Items(im), Json::Object(map)) => {
                 for (k, it) in map.iter_mut() {
-                    self.apply(it, im, &format!("{path}[{k}]"), out);
+                    walk.budget.charge(k.len())?;
+                    self.apply(it, im, &format!("{path}[{k}]"), walk)?;
                 }
             }
-            (Mask::Union(branches), v) => {
+            (Mask::Union(branches) | Mask::All(branches), v) => {
                 for b in branches {
-                    self.apply(v, b, path, out);
+                    self.apply(v, b, path, walk)?;
                 }
-                if let Json::Object(o) = v
+                if matches!(m, Mask::Union(_))
+                    && let Json::Object(o) = v
                     && o.len() == 1
                 {
                     for inner in o.values_mut() {
                         for b in branches {
-                            self.apply(inner, b, path, out);
+                            self.apply(inner, b, path, walk)?;
                         }
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
+    }
+}
+
+/// Compilation bounds the mask itself. Separately bound work on each record:
+/// repeated branches and collections can otherwise multiply the traversal.
+struct Walk {
+    budget: Budget,
+    paths: Vec<String>,
+}
+
+impl Walk {
+    fn new() -> Self {
+        Self {
+            budget: Budget::new(65_536),
+            paths: Vec::new(),
+        }
+    }
+}
+
+// A single long map key can be repeated in thousands of field paths. Bound
+// expanded text as well as visits, both when following refs and at runtime.
+struct Budget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn new(nodes: usize) -> Self {
+        Self {
+            nodes,
+            bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    fn visit(&mut self) -> Result<(), ()> {
+        self.nodes = self.nodes.checked_sub(1).ok_or(())?;
+        Ok(())
+    }
+
+    fn charge(&mut self, len: usize) -> Result<(), ()> {
+        self.bytes = self.bytes.checked_sub(len).ok_or(())?;
+        Ok(())
     }
 }
 
@@ -252,39 +282,30 @@ impl Ctx<'_> {
     }
 }
 
-/// Tags of enabled `ENCRYPT` rules; `None` without any encryption rule.
-fn encrypt_tags(rules: &Json) -> Option<HashSet<String>> {
-    let mut tags = HashSet::new();
-    let mut any = false;
-    for r in all_rules(rules) {
-        let ty = r.get("type").and_then(Json::as_str).unwrap_or_default();
-        if r.get("disabled").and_then(Json::as_bool).unwrap_or(false) {
-            continue;
-        }
-        if ty == "ENCRYPT" || ty == "ENCRYPT_PAYLOAD" {
-            any = true;
-            for t in r.get("tags").and_then(Json::as_array).into_iter().flatten() {
-                if let Some(t) = t.as_str() {
-                    tags.insert(t.to_string());
-                }
-            }
-        }
-    }
-    any.then_some(tags)
-}
-
-fn rules_of_type(rules: &Json, ty: &str) -> bool {
-    all_rules(rules).any(|r| {
-        r.get("type").and_then(Json::as_str) == Some(ty)
-            && !r.get("disabled").and_then(Json::as_bool).unwrap_or(false)
-    })
-}
-
-fn all_rules(rules: &Json) -> impl Iterator<Item = &Json> {
+fn encryption_rules(rules: &Json) -> impl Iterator<Item = &Json> {
     ["domainRules", "migrationRules", "encodingRules"]
         .into_iter()
         .filter_map(|k| rules.get(k).and_then(Json::as_array))
         .flatten()
+        .filter(|rule| {
+            matches!(
+                rule.get("type").and_then(Json::as_str),
+                Some("ENCRYPT" | "ENCRYPT_PAYLOAD")
+            ) && rule.get("disabled").and_then(Json::as_bool) != Some(true)
+        })
+}
+
+/// An untagged rule cannot be narrowed to a set of fields. Mask everything.
+fn encrypt_tags(rules: &Json) -> Option<HashSet<String>> {
+    let mut tags = HashSet::new();
+    for r in encryption_rules(rules) {
+        let selected = str_list(r.get("tags"));
+        if r["type"] == "ENCRYPT_PAYLOAD" || selected.is_empty() {
+            return Some(HashSet::new());
+        }
+        tags.extend(selected.into_iter().map(str::to_string));
+    }
+    (!tags.is_empty()).then_some(tags)
 }
 
 fn metadata_tags(meta: Option<&Json>) -> HashMap<String, Vec<String>> {
@@ -311,20 +332,25 @@ fn str_list(v: Option<&Json>) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-fn collect_paths(m: &Mask, prefix: &str, out: &mut Vec<String>) {
+fn collect_paths(m: &Mask, prefix: &str, walk: &mut Walk) -> Result<(), ()> {
+    walk.budget.visit()?;
+    walk.budget.charge(prefix.len())?;
     match m {
         Mask::Record(fields) => {
             for (n, f) in fields {
-                match f {
-                    Mask::Encrypted => out.push(format!("{prefix}.{n}")),
-                    other => collect_paths(other, &format!("{prefix}.{n}"), out),
-                }
+                collect_paths(f, &format!("{prefix}.{n}"), walk)?;
             }
         }
-        Mask::Items(i) => collect_paths(i, prefix, out),
-        Mask::Union(bs) => bs.iter().for_each(|b| collect_paths(b, prefix, out)),
-        Mask::Encrypted | Mask::Named(_) => {}
+        Mask::Items(i) | Mask::ArrayItems(i) => collect_paths(i, prefix, walk)?,
+        Mask::Union(bs) | Mask::All(bs) => {
+            for b in bs {
+                collect_paths(b, prefix, walk)?;
+            }
+        }
+        Mask::Encrypted => walk.paths.push(prefix.to_string()),
+        Mask::Named(_) => {}
     }
+    Ok(())
 }
 
 // ---- Avro ----
@@ -348,16 +374,14 @@ fn avro_mask(ctx: &Ctx, s: &Json, ns: &str, named: &mut HashMap<String, Mask>) -
         Json::Object(o) => match o.get("type").and_then(Json::as_str) {
             Some("record" | "error") => {
                 let name = o.get("name").and_then(Json::as_str).unwrap_or_default();
-                let ns = o
-                    .get("namespace")
-                    .and_then(Json::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        name.rsplit_once('.')
-                            .map(|(n, _)| n.to_string())
-                            .unwrap_or_else(|| ns.to_string())
-                    });
-                let full = qualify(name, &ns);
+                // An Avro fullname overrides an explicit namespace as well
+                // as the enclosing namespace, including for nested records.
+                let ns = name
+                    .rsplit_once('.')
+                    .map(|(n, _)| n)
+                    .or_else(|| o.get("namespace").and_then(Json::as_str))
+                    .unwrap_or(ns);
+                let full = qualify(name, ns);
                 let mut fields = Vec::new();
                 for f in o
                     .get("fields")
@@ -367,11 +391,12 @@ fn avro_mask(ctx: &Ctx, s: &Json, ns: &str, named: &mut HashMap<String, Mask>) -
                 {
                     let fname = f.get("name").and_then(Json::as_str).unwrap_or_default();
                     let key = format!("{full}.{fname}");
+                    // Even a masked field can define a named type used by
+                    // later, untagged fields. Discover those definitions first.
+                    let nested = f.get("type").and_then(|t| avro_mask(ctx, t, ns, named));
                     if ctx.covers(str_list(f.get("confluent:tags")), &key) {
                         fields.push((fname.to_string(), Mask::Encrypted));
-                    } else if let Some(t) = f.get("type")
-                        && let Some(m) = avro_mask(ctx, t, &ns, named)
-                    {
+                    } else if let Some(m) = nested {
                         fields.push((fname.to_string(), m));
                     }
                 }
@@ -419,8 +444,25 @@ fn json_mask(ctx: &Ctx, schema: &str, references: &[(&str, &str)]) -> Result<Opt
             return Err(());
         }
     }
-    let mut budget = 4096;
+    // A pointer can skip the node that introduces a different base URI.
+    if std::iter::once(&root)
+        .chain(docs.values())
+        .any(has_resource_id)
+    {
+        return Err(());
+    }
+    let mut budget = Budget::new(4096);
     json_mask_node(ctx, &root, &root, &docs, 0, &mut budget)
+}
+
+fn has_resource_id(node: &Json) -> bool {
+    match node {
+        Json::Array(a) => a.iter().any(has_resource_id),
+        Json::Object(o) => o.iter().any(|(k, v)| {
+            (matches!(k.as_str(), "$id" | "id") && v.is_string()) || has_resource_id(v)
+        }),
+        _ => false,
+    }
 }
 
 fn json_mask_node(
@@ -429,12 +471,12 @@ fn json_mask_node(
     root: &Json,
     docs: &HashMap<&str, Json>,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Option<Mask>, ()> {
-    if depth > 32 || *budget == 0 {
+    if depth > 32 {
         return Err(());
     }
-    *budget -= 1;
+    budget.visit()?;
     let Some(o) = s.as_object() else {
         return Ok(None);
     };
@@ -472,6 +514,12 @@ fn json_mask_node(
     }
     let mut parts = Vec::new();
     if let Some(r) = o.get("$ref").and_then(Json::as_str) {
+        // A URI fragment is percent-decoded before JSON pointer lookup.
+        // Never follow a literal escape or guess the base of an embedded ID.
+        budget.charge(r.len())?;
+        if r.contains('%') {
+            return Err(());
+        }
         let (name, path) = r.split_once('#').unwrap_or((r, ""));
         let doc = if name.is_empty() {
             root
@@ -491,8 +539,10 @@ fn json_mask_node(
         .into_iter()
         .flatten()
     {
+        budget.charge(title.len() + name.len())?;
         let key = format!("{title}.{name}");
         if ctx.covers(str_list(p.get("confluent:tags")), &key) {
+            budget.visit()?;
             fields.push((name.clone(), Mask::Encrypted));
         } else if let Some(m) = json_mask_node(ctx, p, root, docs, depth + 1, budget)? {
             fields.push((name.clone(), m));
@@ -504,7 +554,7 @@ fn json_mask_node(
     if let Some(items) = o.get("items")
         && let Some(m) = json_mask_node(ctx, items, root, docs, depth + 1, budget)?
     {
-        parts.push(Mask::Items(Box::new(m)));
+        parts.push(Mask::ArrayItems(Box::new(m)));
     }
     for k in ["allOf", "anyOf", "oneOf"] {
         for b in o.get(k).and_then(Json::as_array).into_iter().flatten() {
@@ -516,7 +566,7 @@ fn json_mask_node(
     Ok(match parts.len() {
         0 => None,
         1 => parts.pop(),
-        _ => Some(Mask::Union(parts)),
+        _ => Some(Mask::All(parts)),
     })
 }
 
@@ -643,6 +693,41 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_avro_definition_also_masks_later_named_uses() {
+        let source = r#"{"type":"record","name":"shop.R","namespace":"ignored","fields":[
+            {"name":"primary","confluent:tags":["PII"],"type":{"type":"record","name":"Person","fields":[
+                {"name":"ssn","type":"string","confluent:tags":["PII"]},{"name":"city","type":"string"}]}},
+            {"name":"secondary","type":"Person"}]}"#;
+        let c = Contract::of(&schema(SchemaType::Avro, source, encrypt_pii(), None), &[]).unwrap();
+        assert!(c.fields.contains(&"shop.Person.ssn".to_string()));
+        let person = json!({"ssn":"QUJD", "city":"Berlin"});
+        let mut v = json!({"primary":person,"secondary":person});
+        assert_eq!(c.mask(&mut v), ["primary", "secondary.ssn"]);
+        assert_eq!(
+            v,
+            json!({"primary":ENCRYPTED, "secondary":{"ssn":ENCRYPTED,"city":"Berlin"}})
+        );
+    }
+
+    #[test]
+    fn repeated_map_keys_cannot_amplify_mask_paths_without_limit() {
+        let source = r#"{"type":"map","values":{"type":"array","items":{
+            "type":"record","name":"Person","fields":[
+                {"name":"ssn","type":"string","confluent:tags":["PII"]}]}}}"#;
+        let c = Contract::of(&schema(SchemaType::Avro, source, encrypt_pii(), None), &[]).unwrap();
+        let mut v = json!({("k".repeat(8192)): vec![json!({"ssn":"QUJD"}); 513]});
+        assert_eq!(c.mask(&mut v), ["$"]);
+        assert_eq!(v, ENCRYPTED);
+
+        // The same amplification can occur in schema-derived warnings.
+        let fields: serde_json::Map<_, _> = (0..513)
+            .map(|i| (i.to_string(), json!({"confluent:tags":["PII"]})))
+            .collect();
+        let c = protected_json(json!({"properties":{("k".repeat(8192)):{"properties":fields}}}));
+        assert!(c.payload);
+    }
+
+    #[test]
     fn no_rules_disabled_rules_and_payload() {
         let text = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"string","confluent:tags":["PII"]}]}"#;
         let plain = Schema {
@@ -681,6 +766,73 @@ mod tests {
             v,
             json!({"name": "a", "ssn": "<encrypted>", "home": {"street": "<encrypted>"}})
         );
+    }
+
+    fn protected_json(doc: Json) -> Contract {
+        Contract::of(
+            &schema(SchemaType::Json, &doc.to_string(), encrypt_pii(), None),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn composition_never_treats_a_public_json_object_as_an_avro_wrapper() {
+        let leaf = json!({"properties":{"secret":{"confluent:tags":["PII"]}}});
+        let mut doc = leaf.clone();
+        let mut value = json!({"secret":"public"});
+        for _ in 0..32 {
+            let mut next = leaf.clone();
+            next["allOf"] = Json::Array(vec![doc]);
+            doc = next;
+            value = json!({"public":value});
+        }
+        let c = protected_json(doc);
+        let mut copy = value.clone();
+        assert!(c.mask(&mut copy).is_empty());
+        assert_eq!(copy, value);
+        let mut value = json!({"public":{"secret":"public"}});
+        assert!(c.mask(&mut value).is_empty());
+        assert_eq!(value["public"]["secret"], "public");
+    }
+
+    #[test]
+    fn item_masks_keep_siblings_visible_and_fall_back_on_work_limit() {
+        let c = protected_json(json!({"properties":{"name":{"type":"string"},
+            "ids":{"type":"array","items":{"type":"string","confluent:tags":["PII"]}}}}));
+        assert_eq!(c.fields, ["$.ids"]);
+        let mut v = json!({"name":"Ada","ids":["a","b"]});
+        assert_eq!(c.mask(&mut v), ["ids[0]", "ids[1]"]);
+        assert_eq!(v, json!({"name":"Ada","ids":[ENCRYPTED, ENCRYPTED]}));
+        let mut large = json!({"ids":[]});
+        large["ids"] = Json::Array(vec![Json::Null; 65_537]);
+        assert_eq!(c.mask(&mut large), ["$"]);
+        assert_eq!(large, ENCRYPTED);
+        let root = protected_json(json!({"type":"string","confluent:tags":["PII"]}));
+        let mut text = json!("private");
+        assert_eq!(root.mask(&mut text), ["$"]);
+        assert_eq!(text, ENCRYPTED);
+    }
+
+    #[test]
+    fn incomplete_json_masks_never_keep_only_the_obvious_fields() {
+        let tag = json!({"confluent:tags":["PII"]});
+        let base = json!({"properties":{"sibling":tag}});
+        for mut extra in [
+            json!({"patternProperties":{"^secret":tag}}),
+            json!({"$ref":"#/$defs/embedded/$defs/node", "$defs":{
+                "embedded":{"$id":"nested", "$defs":{"node":{"$ref":"#/$defs/value"}, "value":tag}},
+                "value":{}}}),
+            json!({"additionalProperties":tag}),
+            json!({"items":[tag]}),
+            json!({"allOf":vec![json!({});4097]}),
+        ] {
+            extra["properties"] = base["properties"].clone();
+            let c = protected_json(extra);
+            let mut v = json!({"sibling":"x", "secret":"QUJD"});
+            assert_eq!(c.mask(&mut v), ["$"]);
+            assert_eq!(v, ENCRYPTED);
+        }
     }
 
     #[test]

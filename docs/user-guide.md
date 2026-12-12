@@ -193,8 +193,12 @@ schema ID and message indexes.
 When kaf detects encryption rules, it displays protected fields as `<encrypted>`. If kaf can't
 resolve the protected fields or the format, framing, decoding or validation check fails, it
 masks the entire key or value. kaf suppresses payload details in codec errors for these
-schemas, but it doesn't encrypt or decrypt data. It cannot re-encode masked records.
-Use `consume --exact -o jsonl` to copy the original bytes without decoding or masking them.
+schemas, but it doesn't encrypt or decrypt data.
+
+`produce` rejects masked JSONL only when you keep the `encrypted` metadata in `key_schema` or
+`value_schema`. Don't replay masked `json`, `json-each-row` or JSONL without that metadata:
+it can publish the literal text `<encrypted>`. Use `consume --exact -o jsonl` to copy the
+original bytes without decoding or masking them.
 
 Remove the local override before checking other clusters or installing the MCP server:
 

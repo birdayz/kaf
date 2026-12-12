@@ -119,6 +119,56 @@ async fn replay_keeps_mixed_header_kinds_and_id_only_metadata() {
 }
 
 #[tokio::test]
+async fn failed_and_cancelled_header_replacement_leave_both_sides_retryable() {
+    let body = json!({"schemaType":"PROTOBUF","schema":COUNT,"id":7,"guid":GUID}).to_string();
+    let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body)]).await;
+    let enc = RecordEncoder::new(Some(client(&m.url, ".")), "t", EncodeSettings::default())
+        .await
+        .unwrap();
+    let info = SchemaInfo {
+        format: "protobuf".into(),
+        source: Some("header".into()),
+        guid: Some(GUID.into()),
+        id: Some(7),
+        ..Default::default()
+    };
+    let mut r = value(b"not JSON");
+    r.key = Some(Bytes::from_static(br#"{"n":42}"#));
+    r.headers = vec![
+        Header::new(
+            wire::KEY_SCHEMA_ID_HEADER,
+            Some(Bytes::from_static(NUMERIC)),
+        ),
+        Header::new(
+            wire::VALUE_SCHEMA_ID_HEADER,
+            Some(Bytes::from_static(NUMERIC)),
+        ),
+    ];
+    let original = r.clone();
+    let trace = [Header::new("trace", Some(Bytes::from_static(b"new")))];
+    // Poll until the first registry wait and drop the pending future.
+    tokio::select! {
+        biased;
+        result = enc.encode_with_headers("t", &mut r,Some(&info),Some(&info),Some(&trace)) => panic!("expected a pending lookup: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(r, original);
+    let err = enc
+        .encode_with_headers("t", &mut r, Some(&info), Some(&info), Some(&trace))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot encode value"), "{err}");
+    assert_eq!(r, original);
+    r.value = Some(Bytes::from_static(br#"{"n":1}"#));
+    enc.encode_with_headers("t", &mut r, Some(&info), Some(&info), Some(&trace))
+        .await
+        .unwrap();
+    assert_eq!(r.key.as_deref(), Some(&[8, 42][..]));
+    assert_eq!(r.value.as_deref(), Some(&[8, 1][..]));
+    assert_eq!(r.headers, [trace.to_vec(), original.headers].concat());
+}
+
+#[tokio::test]
 async fn prefix_override_resolves_guid_only_rows_or_reports_missing_id() {
     for (id, destination) in [
         (Some(7), Some(GUID)),
@@ -219,6 +269,39 @@ async fn guid_to_numeric_compiles_references_in_verified_context() {
         Some(&[0, 0, 0, 0, 7, 0, 10, 2, 8, 42][..])
     );
     assert!(r.headers.is_empty());
+    for (source, header) in [("header", true), ("prefix-v1", false)] {
+        let dec = SchemaDecoder(Arc::new(
+            Decoder::new(Some(client(&m.url, ".other")), DecoderOptions::default()).unwrap(),
+        ));
+        let framing = [&[1; 17][..], &[0]].concat();
+        let mut wire = value(&[10, 2, 8, 42]);
+        if header {
+            wire.headers.push(Header::new(
+                wire::VALUE_SCHEMA_ID_HEADER,
+                Some(Bytes::from(framing)),
+            ));
+        } else {
+            wire.value = Some(Bytes::from([framing.as_slice(), &[10, 2, 8, 42]].concat()));
+        }
+        let bytes = wire.value.as_ref().unwrap();
+        dec.prepare("t", &wire.headers, bytes, false).await;
+        let d = dec.decode("t", &wire.headers, bytes, false).unwrap();
+        let meta = d.schema.unwrap();
+        assert_eq!(meta.context.as_deref(), Some(".other"));
+        assert_eq!(meta.source.as_deref(), Some(source));
+        assert_eq!(d.json.get(), r#"{"count":{"n":42}}"#);
+        let mut copy = value(d.json.get().as_bytes());
+        copy.headers.clone_from(&wire.headers);
+        let enc = RecordEncoder::new(
+            Some(client(&m.url, ".other")),
+            "t",
+            EncodeSettings::default(),
+        )
+        .await
+        .unwrap();
+        enc.encode("t", &mut copy, None, Some(&meta)).await.unwrap();
+        assert_eq!(copy, wire);
+    }
     assert!(
         m.recorded
             .requests
@@ -426,20 +509,21 @@ async fn same_context_and_id_do_not_override_a_known_different_format() {
 #[tokio::test]
 async fn duplicate_physical_big_decimal_in_jsonl_is_rejected_before_map_materialization() {
     use kaf_core::record::input::parse_record_object;
-    let body = json!({"schemaType":"AVRO", "schema":r#"{"type":"map","values":{"type":"bytes","logicalType":"big-decimal"}}"#});
+    let body = json!({"schemaType":"AVRO", "schema":r#"{"type":"record","name":"Mixed","fields":[
+        {"name":"n","type":"int"},{"name":"amounts","type":{"type":"map","values":{"type":"bytes","logicalType":"big-decimal"}}}]}"#});
     let m = serve(vec![route("GET", "/schemas/ids/7", 200, &body.to_string())]).await;
     let enc = RecordEncoder::new(Some(client(&m.url, ".")), "t", EncodeSettings::default())
         .await
         .unwrap();
     for (input, valid) in [
-        (br#"{"value":{"k":"\u0002","k":"\u0002\u0001\u0000"},"value_encoding":"json","value_schema":{"format":"avro","avro_json":true,"id":7}}"#.as_slice(), false),
-        (br#"{"value":{"k":"\u0002\u0001\u0000"},"value_encoding":"json","value_schema":{"format":"avro","avro_json":true,"id":7}}"#.as_slice(), true),
+        (br#"{"value":{"n":42,"amounts":{"k":"\u0002","k":"\u0002\u0001\u0000"}},"value_encoding":"json","value_schema":{"format":"avro","avro_json":true,"id":7}}"#.as_slice(), false),
+        (br#"{"value":{"n":42,"amounts":{"k":"\u0002\u0001\u0000"}},"value_encoding":"json","value_schema":{"format":"avro","avro_json":true,"id":7}}"#.as_slice(), true),
     ] {
         let mut row = parse_record_object(input, 1).unwrap();
         let result = enc.encode("t", &mut row.record, None, row.value_schema.as_ref()).await;
         if valid {
             result.unwrap();
-            assert_eq!(row.record.value.as_deref(),Some(&[0,0,0,0,7,2,2,b'k',6,2,1,0,0][..]));
+            assert_eq!(row.record.value.as_deref(),Some(&[0,0,0,0,7,84,2,2,b'k',6,2,1,0,0][..]));
         } else {
             let err = result.unwrap_err();
             assert!(err.to_string().contains("duplicate Avro map key"),"{err}");
@@ -477,12 +561,14 @@ async fn framed_local_protobuf_cannot_be_silently_replayed_unframed() {
         assert!(warnings.contains("truncated message indexes"), "{warnings}");
         for truncated in [&[0, 0, 0, 7][..], &[1; 16]] {
             let headers = [Header::new(name, Some(Bytes::copy_from_slice(truncated)))];
-            assert!(dec.decode("t", &headers, &[8, 42], key).is_none());
-            let err = dec
-                .0
-                .decode_prepared("t", &[(name, Some(truncated))], &[8, 42], key)
-                .unwrap_err();
-            assert!(err.to_string().contains(name), "{err}");
+            for payload in [&[8, 42][..], &[0, 0, 0, 0, 9, 0, 8, 42]] {
+                assert!(dec.decode("t", &headers, payload, key).is_none());
+                let err = dec
+                    .0
+                    .decode_prepared("t", &[(name, Some(truncated))], payload, key)
+                    .unwrap_err();
+                assert!(err.to_string().contains(name), "{err}");
+            }
         }
         // Four legacy indexes followed by an invalid tag. The same bytes
         // without the header are valid Count with two unknown fields.

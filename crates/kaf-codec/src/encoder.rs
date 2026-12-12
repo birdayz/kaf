@@ -238,31 +238,11 @@ impl Encoder {
             }
             SchemaSelector::Guid(g) => {
                 let source = reg.schema_by_guid(*g).await?;
-                // The GUID endpoint is global. Its numeric ID may identify a
-                // different schema in the producer's configured context.
-                let (context, s) = if matches!(
+                let numeric = matches!(
                     self.opts.placement,
                     IdPlacement::Prefix | IdPlacement::HeaderId
-                ) && let Some(id) = source.id
-                {
-                    let (ctx, destination) = reg.schema_by_id_any_context(id).await?;
-                    if destination
-                        .guid
-                        .as_deref()
-                        .and_then(|v| Uuid::parse_str(v).ok())
-                        != Some(*g)
-                    {
-                        return Err(CodecError::Usage(format!(
-                            "schema ID {id} in destination context {ctx} does not verify GUID {g}; check schema-registry.context or use --schema-id-in prefix-guid or header"
-                        )));
-                    }
-                    (ctx, destination)
-                } else {
-                    (crate::subject::DEFAULT_CONTEXT.to_string(), source.clone())
-                };
-                let mut schema = Arc::unwrap_or_clone(s);
-                schema.id = source.id;
-                schema.guid = Some(g.to_string());
+                );
+                let (context, schema) = Compiled::guid_schema(reg, *g, &source, numeric).await?;
                 (context, schema, None, None)
             }
             SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
@@ -442,6 +422,11 @@ impl Encoder {
                     "this registry does not return schema GUIDs (Confluent Platform 8+ / Cloud only); use --schema-id-in prefix".into(),
                 ));
             }
+            IdPlacement::PrefixGuid | IdPlacement::Header
+                if guid.as_deref().is_some_and(|g| Uuid::parse_str(g).is_err()) =>
+            {
+                return Err(CodecError::Usage("the registry returned an invalid schema GUID; check the registry or use --schema-id-in prefix".into()));
+            }
             _ => {}
         }
         let source = match self.opts.placement {
@@ -505,14 +490,14 @@ impl Encoder {
                 .info
                 .id
                 .map(SchemaId::Id)
-                .ok_or_else(|| fail("schema has no ID".into()))?,
+                .ok_or_else(|| CodecError::Usage("schema has no ID".into()))?,
             IdPlacement::PrefixGuid | IdPlacement::Header => schema
                 .info
                 .guid
                 .as_deref()
                 .and_then(|g| Uuid::parse_str(g).ok())
                 .map(SchemaId::Guid)
-                .ok_or_else(|| fail("schema has no valid GUID".into()))?,
+                .ok_or_else(|| CodecError::Usage("schema has no valid GUID".into()))?,
         };
         let mut framing = wire::header_value(id);
         let body = match (&*schema.compiled, &schema.message) {

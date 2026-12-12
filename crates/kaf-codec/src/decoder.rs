@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use prost_reflect::MessageDescriptor;
 use serde::Serialize;
 use serde_json::Value as Json;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::avro::AvroJson;
@@ -24,7 +25,7 @@ use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
 use crate::registry::{RegistryClient, SchemaType, SubjectVersionRef};
-use crate::subject::{DEFAULT_CONTEXT, Subject};
+use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
 use crate::{json_schema, msgpack};
 
@@ -186,6 +187,10 @@ struct Entry {
     guid: Option<String>,
 }
 
+/// One in-flight lookup per ID. A late failure cannot overwrite an entry
+/// whose encryption rules are already known to another caller.
+type EntryCell = Arc<OnceCell<Result<Arc<Entry>, String>>>;
+
 /// Decodes record keys and values. Share one per consume session: it caches
 /// schemas, compiled codecs and subject lookups.
 pub struct Decoder {
@@ -193,7 +198,7 @@ pub struct Decoder {
     opts: DecoderOptions,
     key_proto: Option<MessageDescriptor>,
     value_proto: Option<MessageDescriptor>,
-    entries: Mutex<HashMap<SchemaKey, Result<Arc<Entry>, String>>>,
+    entries: Mutex<HashMap<SchemaKey, EntryCell>>,
     subjects: Mutex<HashMap<(String, i32), SubjectLookup>>,
     warned: Mutex<HashSet<String>>,
     warnings: Mutex<Vec<String>>,
@@ -322,6 +327,19 @@ impl Decoder {
             _ => {}
         }
 
+        let check_local_header = || {
+            let reserved = if is_key {
+                wire::KEY_SCHEMA_ID_HEADER
+            } else {
+                wire::VALUE_SCHEMA_ID_HEADER
+            };
+            if headers.iter().any(|(name, _)| name.as_ref() == reserved) {
+                return Err(CodecError::Decode(format!(
+                    "{what} of topic {topic} has an invalid {reserved} header; cannot safely decode with a local Protobuf type"
+                )));
+            }
+            Ok(())
+        };
         match wire::find_frame(headers, bytes, is_key) {
             Prefix::Registry(frame) => {
                 match &self.registry {
@@ -417,6 +435,9 @@ impl Decoder {
                 }
                 // Local Protobuf for framed payloads (e.g. registry unreachable).
                 if let Some(desc) = local {
+                    if frame.source != IdSource::Header {
+                        check_local_header()?;
+                    }
                     let decoded = frame
                         .protobuf_parts()
                         .map_err(|e| e.to_string())
@@ -489,16 +510,7 @@ impl Decoder {
         }
 
         if let Some(desc) = local {
-            let reserved = if is_key {
-                wire::KEY_SCHEMA_ID_HEADER
-            } else {
-                wire::VALUE_SCHEMA_ID_HEADER
-            };
-            if headers.iter().any(|(name, _)| name.as_ref() == reserved) {
-                return Err(CodecError::Decode(format!(
-                    "{what} of topic {topic} has an invalid {reserved} header; cannot treat it as unframed Protobuf"
-                )));
-            }
+            check_local_header()?;
             return protobuf::decode(desc, bytes)
                 .map(|value| {
                     Some(Decoded {
@@ -529,6 +541,7 @@ impl Decoder {
     fn cached_entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
         lock(&self.entries)
             .get(&schema_key(id))
+            .and_then(|cell| cell.get())
             .cloned()
             .unwrap_or_else(
                 || Err("schema was not loaded (Decoder::prepare was not called)".into()),
@@ -536,50 +549,56 @@ impl Decoder {
     }
 
     async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
-        let key = schema_key(id);
-        if let Some(hit) = lock(&self.entries).get(&key) {
-            return hit.clone();
-        }
-        let result = self.load(id).await.map(Arc::new).map_err(|e| e.to_string());
-        lock(&self.entries).insert(key, result.clone());
-        result
+        let cell = lock(&self.entries)
+            .entry(schema_key(id))
+            .or_default()
+            .clone();
+        cell.get_or_init(|| async { self.load(id).await.map(Arc::new).map_err(|e| e.to_string()) })
+            .await
+            .clone()
     }
 
     async fn load(&self, id: SchemaId) -> Result<Entry, CodecError> {
         let Some(reg) = &self.registry else {
             return Err(CodecError::Usage("no schema registry configured".into()));
         };
-        let (context, schema) = match id {
-            SchemaId::Id(i) => reg.schema_by_id_any_context(i).await?,
-            SchemaId::Guid(g) => (DEFAULT_CONTEXT.to_string(), reg.schema_by_guid(g).await?),
+        let (context, schema, verified) = match id {
+            SchemaId::Id(i) => {
+                let (ctx, schema) = reg.schema_by_id_any_context(i).await?;
+                (ctx, schema, Ok(()))
+            }
+            SchemaId::Guid(g) => {
+                let source = reg.schema_by_guid(g).await?;
+                match Compiled::guid_schema(reg, g, &source, false).await {
+                    Ok((ctx, schema)) => (ctx, Arc::new(schema), Ok(())),
+                    Err(e) => (reg.context().to_string(), source, Err(e)),
+                }
+            }
         };
         let protected = Contract::enabled(schema.rule_set.as_ref());
-        let prepared = reg
-            .resolve_references(&schema.references, &context)
-            .await
-            .map_err(CodecError::from)
-            .and_then(|refs| {
-                let compiled =
-                    Compiled::compile(schema.schema_type, &schema.schema, &refs, &id.to_string())?;
-                let contract = if protected {
-                    let mask = match &compiled {
-                        Compiled::Protobuf(p) => {
-                            Contract::of_protobuf(&schema, p.file().parent_pool())
-                        }
-                        _ => {
-                            let named: Vec<_> = refs
-                                .iter()
-                                .map(|r| (r.name.as_str(), r.info.schema.as_str()))
-                                .collect();
-                            Contract::of_named(&schema, &named)
-                        }
-                    };
-                    Some(mask.unwrap_or_else(Contract::whole))
-                } else {
-                    None
+        let prepared = async {
+            verified?;
+            let refs = reg.resolve_references(&schema.references, &context).await?;
+            let compiled =
+                Compiled::compile(schema.schema_type, &schema.schema, &refs, &id.to_string())?;
+            let contract = if protected {
+                let mask = match &compiled {
+                    Compiled::Protobuf(p) => Contract::of_protobuf(&schema, p.file().parent_pool()),
+                    _ => {
+                        let named: Vec<_> = refs
+                            .iter()
+                            .map(|r| (r.name.as_str(), r.info.schema.as_str()))
+                            .collect();
+                        Contract::of_named(&schema, &named)
+                    }
                 };
-                Ok((compiled, contract))
-            });
+                Some(mask.unwrap_or_else(Contract::whole))
+            } else {
+                None
+            };
+            Ok::<_, CodecError>((compiled, contract))
+        }
+        .await;
         let (compiled, contract) = match prepared {
             Ok((compiled, contract)) => (Ok(compiled), contract),
             Err(_) if protected => (
@@ -595,14 +614,18 @@ impl Decoder {
             SchemaId::Guid(g) => (schema.id, Some(g.to_string())),
         };
         if let Some(c) = &contract {
-            self.warn_once(
-                format!("encrypted {id}"),
-                format!(
-                    "schema {id} has data-contract encryption rules ({}); {} shown as {ENCRYPTED}, kaf does not decrypt",
-                    if c.payload { "whole payload".to_string() } else { c.fields.join(", ") },
-                    if c.payload { "values are" } else { "those fields are" },
-                ),
-            );
+            let scope = if c.payload {
+                "the whole payload".into()
+            } else {
+                c.fields
+                    .iter()
+                    .map(|p| p.escape_debug().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            self.warn_once(format!("encrypted {id}"), format!(
+                "schema {id} has data-contract encryption rules; kaf masks {scope} as {ENCRYPTED} and does not decrypt"
+            ));
         }
         Ok(Entry {
             format: schema.schema_type,

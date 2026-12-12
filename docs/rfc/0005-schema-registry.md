@@ -119,6 +119,10 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
 - ID placement: `prefix` (default; classic V0 int ID), `prefix-guid` or `header`.
   The latter two require GUIDs. JSONL replay also preserves existing numeric
   schema headers, even on registries that return both an ID and a GUID.
+  For GUID reads and writes, unqualified reference subjects use the configured
+  context. If the GUID endpoint also supplies a numeric ID, kaf verifies the
+  ID against the GUID before using that ID or resolving unqualified references
+  in the selected context (including fallback to the default context).
 - Auto-registration is **off** by default (`--register` to opt in), matching what
   production registries usually require.
 - Partitioning hashes the **serialized** key bytes (incl. the 5-byte prefix), exactly
@@ -238,6 +242,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   branches accept the same plain value. When a schema contains both maps
   and big-decimals, kaf rejects duplicate map keys before accepting binary
   records or JSON input so an earlier invalid field cannot be overwritten.
+  Use canonical field names for writing; Avro aliases are for readers. To
+  bound conversion and padding, the codec limits decimal precision, absolute
+  scale and physical decimal size (bytes) to 4096 each. Text input for
+  big-decimal is also limited to 4096 bytes.
   Fields missing from the input take the schema default, or null for nullable
   unions; unknown fields are errors. Like Confluent's Java Avro serializer, kaf
   writes a top-level `bytes` schema (including bytes-backed logical types) without
@@ -281,13 +289,17 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   `(confluent.field_meta).tags` on Protobuf fields, or `metadata.tags` entries keyed
   `full.Record.name.field`). `ENCRYPT_PAYLOAD` shows the whole value as
   `<encrypted>`. kaf follows registered JSON Schema references by name and
-  JSON pointer. Once the registry reports encryption rules, an unavailable
-  reference, invalid writer schema or indeterminate field mask means the
-  entire side is masked. `key_schema.encrypted` and `value_schema.encrypted`
+  JSON pointer. Ambiguous references (including percent-encoded fragments
+  and embedded resource IDs), unsupported schema applicators and excessive
+  mask depth or work trigger whole-side masking. Once the registry reports
+  encryption rules, an unavailable reference, invalid writer schema or
+  indeterminate field mask also means the entire side is masked. `key_schema.encrypted` and `value_schema.encrypted`
   list the paths (`$` for the whole side). kaf warns once per schema and
   omits payload details from codec errors on both consume and produce.
-  `produce` refuses to re-encode masked records even with explicit schema
-  selectors (use `consume --exact` to copy the bytes). kaf does not execute
+  `produce` rejects masked JSONL sides that retain this metadata, even with
+  explicit schema selectors. Legacy `json`, `json-each-row` and JSONL stripped
+  of metadata can publish literal placeholders. Do not replay those outputs.
+  Use `consume --exact -o jsonl` to copy original bytes. kaf does not execute
   encryption or decryption rules.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
   version, id, guid, type, schema, references, metadata, rule set). **`import`**
