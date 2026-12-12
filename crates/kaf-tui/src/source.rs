@@ -36,9 +36,12 @@ pub enum Request {
     Stream(StreamSpec),
     /// Change something on the cluster; the result comes back as
     /// [`Update::Mutated`].
-    Mutate(Mutation),
-    /// Preview an offset reset; the plan comes back as [`Update::ResetPlan`].
-    PlanReset(ResetSpec),
+    /// The id is the UI's: the answer carries it back so a late answer to an
+    /// abandoned request is not taken for the current one (review F32).
+    Mutate(u64, Mutation),
+    /// Preview an offset reset; the plan comes back as [`Update::ResetPlan`]
+    /// with the same id, and is applied by [`Mutation::ApplyReset`] with it.
+    PlanReset(u64, ResetSpec),
     /// The topics in view (plus a margin). On big clusters only these get
     /// watermarks (records, throughput); the list is refetched when the set
     /// gains a topic that has none yet.
@@ -96,11 +99,12 @@ pub enum Update {
     RecordsReset(String),
     /// Result of a [`Mutation`]: a success message for a toast, or why not.
     Mutated {
+        id: u64,
         verb: String,
         result: Result<String, Failure>,
     },
     /// The offset reset the user is about to confirm.
-    ResetPlan(Result<PlanView, Failure>),
+    ResetPlan(u64, Result<PlanView, Failure>),
     /// Reachability of a configured cluster (not tied to a session).
     Probe(String, Reach),
     /// Result of writing an export file: (path, records) or why not.
@@ -154,7 +158,7 @@ pub(crate) struct Live {
     pub(crate) registry: Option<Arc<RegistryClient>>,
     /// Why the registry could not be set up (bad config), shown in Schemas.
     pub(crate) registry_error: Option<String>,
-    pub(crate) plan: Arc<Mutex<Option<client::OffsetPlan>>>,
+    pub(crate) plan: Arc<live::Plans>,
     /// The record cache for this cluster (RFC 0010); `None` when disabled.
     pub(crate) cache: Option<kaf_core::cache::RecordCache>,
 }
@@ -350,7 +354,7 @@ async fn run(
                         }
                     }
                 }
-                Some(Request::Mutate(m)) => {
+                Some(Request::Mutate(id, m)) => {
                     let (b, tx) = (backend.clone(), done_tx.clone());
                     tokio::spawn(async move {
                         let verb = m.verb();
@@ -358,7 +362,7 @@ async fn run(
                         let refresh = result.is_ok();
                         let _ = tx.send(Done {
                             resource: None,
-                            update: Update::Mutated { verb, result },
+                            update: Update::Mutated { id, verb, result },
                             refresh,
                         });
                     });
@@ -368,13 +372,13 @@ async fn run(
                         let _ = tx.send(cmd);
                     }
                 }
-                Some(Request::PlanReset(spec)) => {
+                Some(Request::PlanReset(id, spec)) => {
                     let (b, tx) = (backend.clone(), done_tx.clone());
                     tokio::spawn(async move {
-                        let plan = plan_reset(&b, spec).await;
+                        let plan = plan_reset(&b, id, spec).await;
                         let _ = tx.send(Done {
                             resource: None,
-                            update: Update::ResetPlan(plan),
+                            update: Update::ResetPlan(id, plan),
                             refresh: false,
                         });
                     });
@@ -562,9 +566,9 @@ async fn mutate(b: &Backend, m: Mutation) -> Result<String, Failure> {
     }
 }
 
-async fn plan_reset(b: &Backend, spec: ResetSpec) -> Result<PlanView, Failure> {
+async fn plan_reset(b: &Backend, id: u64, spec: ResetSpec) -> Result<PlanView, Failure> {
     match b {
-        Backend::Live(l) => live::plan_reset(l.client.as_ref(), &l.plan, spec).await,
+        Backend::Live(l) => live::plan_reset(l.client.as_ref(), &l.plan, id, spec).await,
         Backend::Demo(d) => d.plan_reset(&spec),
     }
 }

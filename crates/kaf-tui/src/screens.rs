@@ -269,10 +269,15 @@ pub fn build_with(name: &str, styles: Styles) -> App {
         "form_error" => {
             key(&mut app, KeyCode::Char('c'));
             typed(&mut app, "orders");
-            app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            let e = app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            let id = e.into_iter().find_map(|e| match e {
+                crate::app::Effect::Request(crate::source::Request::Mutate(id, _)) => Some(id),
+                _ => None,
+            });
             apply(
                 &mut app,
                 Update::Mutated {
+                    id: id.unwrap_or_default(),
                     verb: "create topic orders".into(),
                     result: Err(Failure::error(
                         "TOPIC_ALREADY_EXISTS: Topic 'orders' already exists.",
@@ -291,13 +296,13 @@ pub fn build_with(name: &str, styles: Styles) -> App {
             key(&mut app, KeyCode::Char('o'));
             typed(&mut app, "-1h");
             let e = key_effects(&mut app, KeyCode::Enter);
-            if let Some(crate::source::Request::PlanReset(spec)) =
+            if let Some(crate::source::Request::PlanReset(id, spec)) =
                 e.into_iter().find_map(|e| match e {
                     crate::app::Effect::Request(r) => Some(r),
                     _ => None,
                 })
             {
-                apply(&mut app, Update::ResetPlan(demo.plan_reset(&spec)));
+                apply(&mut app, Update::ResetPlan(id, demo.plan_reset(&spec)));
             }
         }
         "partitions" => {

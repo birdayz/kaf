@@ -65,8 +65,11 @@ pub enum Mutation {
         topic: String,
         edit: ConfigEdit,
     },
-    /// Apply the plan from the last [`Update::ResetPlan`](crate::source::Update).
-    ApplyReset,
+    /// Apply the plan the preview request `plan` computed (the id of its
+    /// [`Update::ResetPlan`](crate::source::Update)), not whichever finished last.
+    ApplyReset {
+        plan: u64,
+    },
 }
 
 impl Mutation {
@@ -77,7 +80,7 @@ impl Mutation {
             Self::CreateTopic(c) => format!("create topic {}", c.name),
             Self::DeleteTopic(t) => format!("delete topic {t}"),
             Self::AlterConfig { topic, edit } => format!("change {} on {topic}", edit.name()),
-            Self::ApplyReset => "reset offsets".into(),
+            Self::ApplyReset { .. } => "reset offsets".into(),
         }
     }
 }

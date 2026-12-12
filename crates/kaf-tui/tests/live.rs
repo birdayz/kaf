@@ -278,19 +278,25 @@ async fn mutations_against_a_real_broker() {
     .await;
 
     // Create with explicit partitions and a config.
-    session.send(Request::Mutate(Mutation::CreateTopic(CreateTopicSpec {
-        name: topic.clone(),
-        partitions: Some(2),
-        replication_factor: None,
-        configs: vec![("retention.ms".into(), "3600000".into())],
-    })));
+    session.send(Request::Mutate(
+        1,
+        Mutation::CreateTopic(CreateTopicSpec {
+            name: topic.clone(),
+            partitions: Some(2),
+            replication_factor: None,
+            configs: vec![("retention.ms".into(), "3600000".into())],
+        }),
+    ));
     let msg = mutated(&mut rx, "create").await.expect("create topic");
     assert_eq!(msg, format!("Created topic {topic}"));
     // A second create fails with the broker's reason, not a panic.
-    session.send(Request::Mutate(Mutation::CreateTopic(CreateTopicSpec {
-        name: topic.clone(),
-        ..Default::default()
-    })));
+    session.send(Request::Mutate(
+        1,
+        Mutation::CreateTopic(CreateTopicSpec {
+            name: topic.clone(),
+            ..Default::default()
+        }),
+    ));
     let err = mutated(&mut rx, "duplicate create")
         .await
         .expect_err("already exists");
@@ -302,23 +308,29 @@ async fn mutations_against_a_real_broker() {
 
     // Produce keyed records to partition 0, then a tombstone.
     for i in 0..6 {
-        session.send(Request::Mutate(Mutation::Produce(ProduceSpec {
-            topic: topic.clone(),
-            key: Some(format!("k{i}")),
-            value: Some(format!(r#"{{"n":{i}}}"#)),
-            headers: vec![("h".into(), Some("v".into())), ("null".into(), None)],
-            partition: Some(0),
-        })));
+        session.send(Request::Mutate(
+            1,
+            Mutation::Produce(ProduceSpec {
+                topic: topic.clone(),
+                key: Some(format!("k{i}")),
+                value: Some(format!(r#"{{"n":{i}}}"#)),
+                headers: vec![("h".into(), Some("v".into())), ("null".into(), None)],
+                partition: Some(0),
+            }),
+        ));
         let m = mutated(&mut rx, "produce").await.expect("produce");
         assert!(m.starts_with(&format!("Produced to {topic} [0] @ ")), "{m}");
     }
-    session.send(Request::Mutate(Mutation::Produce(ProduceSpec {
-        topic: topic.clone(),
-        key: Some("gone".into()),
-        value: None,
-        headers: vec![],
-        partition: Some(1),
-    })));
+    session.send(Request::Mutate(
+        1,
+        Mutation::Produce(ProduceSpec {
+            topic: topic.clone(),
+            key: Some("gone".into()),
+            value: None,
+            headers: vec![],
+            partition: Some(1),
+        }),
+    ));
     mutated(&mut rx, "tombstone").await.expect("tombstone");
     let marks = client
         .watermarks(&topic, &[0, 1])
@@ -346,13 +358,16 @@ async fn mutations_against_a_real_broker() {
     assert_eq!(batch[0].key.as_deref(), Some(&b"gone"[..]));
 
     // Incremental config edit: set one key, others untouched; then reset it.
-    session.send(Request::Mutate(Mutation::AlterConfig {
-        topic: topic.clone(),
-        edit: ConfigEdit::Set {
-            name: "max.message.bytes".into(),
-            value: "2000000".into(),
+    session.send(Request::Mutate(
+        1,
+        Mutation::AlterConfig {
+            topic: topic.clone(),
+            edit: ConfigEdit::Set {
+                name: "max.message.bytes".into(),
+                value: "2000000".into(),
+            },
         },
-    }));
+    ));
     mutated(&mut rx, "set config").await.expect("set config");
     // The mutation already waited for the change to be visible.
     let cfg = client.topic_configs(&topic).await.expect("configs");
@@ -367,12 +382,15 @@ async fn mutations_against_a_real_broker() {
         Some("3600000"),
         "audit T1: other overrides survive"
     );
-    session.send(Request::Mutate(Mutation::AlterConfig {
-        topic: topic.clone(),
-        edit: ConfigEdit::Reset {
-            name: "max.message.bytes".into(),
+    session.send(Request::Mutate(
+        1,
+        Mutation::AlterConfig {
+            topic: topic.clone(),
+            edit: ConfigEdit::Reset {
+                name: "max.message.bytes".into(),
+            },
         },
-    }));
+    ));
     mutated(&mut rx, "reset config")
         .await
         .expect("reset config");
@@ -397,13 +415,16 @@ async fn mutations_against_a_real_broker() {
     let _ = g.next_batch().await.expect("batch");
     g.commit(&[(0, 3)]).await.expect("commit");
     g.close().await.expect("leave");
-    session.send(Request::PlanReset(ResetSpec {
-        group: group.clone(),
-        to: "earliest".into(),
-        partitions: vec![(topic.clone(), 0)],
-    }));
+    session.send(Request::PlanReset(
+        5,
+        ResetSpec {
+            group: group.clone(),
+            to: "earliest".into(),
+            partitions: vec![(topic.clone(), 0)],
+        },
+    ));
     let plan = wait_for(&mut rx, "plan", |u| match u {
-        Update::ResetPlan(p) => Some(p),
+        Update::ResetPlan(5, p) => Some(p),
         _ => None,
     })
     .await
@@ -413,13 +434,29 @@ async fn mutations_against_a_real_broker() {
         (Some(3), 0, Some(-3))
     );
     assert_eq!(plan.changes(), 1);
+    // A second preview that finishes later must not replace the plan that was
+    // confirmed (review F5): plans are applied by id.
+    session.send(Request::PlanReset(
+        6,
+        ResetSpec {
+            group: group.clone(),
+            to: "latest".into(),
+            partitions: vec![(topic.clone(), 0)],
+        },
+    ));
+    wait_for(&mut rx, "second plan", |u| match u {
+        Update::ResetPlan(6, p) => Some(p),
+        _ => None,
+    })
+    .await
+    .expect("second plan");
     // Nothing changed yet; applying the previewed plan moves it.
     let committed = client
         .committed_offsets(&group, None)
         .await
         .expect("committed");
     assert_eq!(committed[0].offset, Some(3));
-    session.send(Request::Mutate(Mutation::ApplyReset));
+    session.send(Request::Mutate(1, Mutation::ApplyReset { plan: 5 }));
     mutated(&mut rx, "apply reset").await.expect("apply");
     let committed = client
         .committed_offsets(&group, None)
@@ -427,28 +464,31 @@ async fn mutations_against_a_real_broker() {
         .expect("committed");
     assert_eq!(committed[0].offset, Some(0));
     // Applying twice has no plan left.
-    session.send(Request::Mutate(Mutation::ApplyReset));
+    session.send(Request::Mutate(1, Mutation::ApplyReset { plan: 5 }));
     assert!(mutated(&mut rx, "second apply").await.is_err());
     // An unparseable target fails before touching the group.
-    session.send(Request::PlanReset(ResetSpec {
-        group: group.clone(),
-        to: "someday".into(),
-        partitions: vec![(topic.clone(), 0)],
-    }));
+    session.send(Request::PlanReset(
+        7,
+        ResetSpec {
+            group: group.clone(),
+            to: "someday".into(),
+            partitions: vec![(topic.clone(), 0)],
+        },
+    ));
     let bad = wait_for(&mut rx, "bad plan", |u| match u {
-        Update::ResetPlan(p) => Some(p),
+        Update::ResetPlan(7, p) => Some(p),
         _ => None,
     })
     .await;
     assert!(bad.is_err());
 
     // Delete.
-    session.send(Request::Mutate(Mutation::DeleteTopic(topic.clone())));
+    session.send(Request::Mutate(1, Mutation::DeleteTopic(topic.clone())));
     assert_eq!(
         mutated(&mut rx, "delete").await.expect("delete"),
         format!("Deleted topic {topic}")
     );
-    session.send(Request::Mutate(Mutation::DeleteTopic(topic.clone())));
+    session.send(Request::Mutate(1, Mutation::DeleteTopic(topic.clone())));
     assert!(
         mutated(&mut rx, "delete again").await.is_err(),
         "unknown topic is an error"

@@ -25,7 +25,7 @@ use crate::model::{
     SubjectDetail, TopicDetail, TopicRow,
 };
 use crate::msgs::{FindUpdate, WINDOW_ROWS, WindowCmd, WindowUpdate};
-use crate::mutate::{Mutation, PlanView};
+use crate::mutate::PlanView;
 use crate::source::{Envelope, Focus, Request, StreamSpec, Update};
 use crate::theme::Styles;
 use crate::ui::table::TableState;
@@ -268,9 +268,13 @@ pub enum Overlay {
 #[derive(Clone, Debug)]
 pub struct PlanState {
     pub plan: PlanView,
+    /// The preview request that computed `plan`: what applying names (F5).
+    pub plan_id: u64,
     pub scroll: usize,
     /// Applying.
     pub busy: bool,
+    /// The request that is applying it.
+    pub req: Option<u64>,
     pub error: Option<(String, Vec<String>)>,
 }
 
@@ -459,8 +463,8 @@ pub struct App {
     marks_wanted: Vec<String>,
     marks_sent: Vec<String>,
     cache: HashMap<ListId, (CacheKey, Vec<Item>)>,
-    /// The mutation waiting for the cluster's answer.
-    pending: Option<Mutation>,
+    /// The requests waiting for the cluster's answer.
+    pending: mutations::Requests,
 }
 
 /// What a cached item list was computed from.
@@ -513,7 +517,7 @@ impl App {
             marks_wanted: Vec::new(),
             marks_sent: Vec::new(),
             cache: HashMap::new(),
-            pending: None,
+            pending: mutations::Requests::default(),
         }
     }
 
@@ -635,8 +639,10 @@ impl App {
                     self.lists.remove(&ListId::Records);
                 }
             }
-            Update::Mutated { verb, result } => effects = self.on_mutated(&verb, result),
-            Update::ResetPlan(r) => self.on_reset_plan(r),
+            Update::Mutated { id, verb, result } => {
+                effects = self.on_mutated(id, &verb, result);
+            }
+            Update::ResetPlan(id, r) => self.on_reset_plan(id, r),
             Update::Exported(r) => match r {
                 Ok((path, n)) => self.toast(
                     ToastKind::Success,
@@ -1173,7 +1179,7 @@ impl App {
         self.subject = None;
         self.messages = None;
         self.overlay = None;
-        self.pending = None;
+        self.pending.clear();
         self.cache.clear();
         self.lists.retain(|id, _| *id == ListId::Clusters);
         self.stack = vec![Page::Tab(Tab::Topics)];
@@ -2133,6 +2139,7 @@ mod tests {
     use super::*;
     use crate::demo::{Demo, T0};
     use crate::model::TopicRow;
+    use crate::mutate::Mutation;
 
     fn app() -> App {
         let mut a = App::new(Init {
@@ -3091,12 +3098,13 @@ mod tests {
         let e = a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(
             e,
-            vec![Effect::Request(Request::Mutate(Mutation::CreateTopic(
-                crate::mutate::CreateTopicSpec {
+            vec![Effect::Request(Request::Mutate(
+                1,
+                Mutation::CreateTopic(crate::mutate::CreateTopicSpec {
                     name: "tui.demos".into(),
                     ..Default::default()
-                }
-            )))]
+                })
+            ))]
         );
         let Some(Overlay::Form(f)) = &a.overlay else {
             panic!()
@@ -3106,6 +3114,7 @@ mod tests {
         a.apply(Envelope {
             epoch: 1,
             update: Update::Mutated {
+                id: 1,
                 verb: "create topic".into(),
                 result: Ok("Created topic tui.demos".into()),
             },
@@ -3123,6 +3132,7 @@ mod tests {
         a.apply(Envelope {
             epoch: 1,
             update: Update::Mutated {
+                id: 1,
                 verb: "create topic".into(),
                 result: Err(Failure::error(
                     "TOPIC_ALREADY_EXISTS: topic exists",
@@ -3153,9 +3163,10 @@ mod tests {
         let e = key(&mut a, KeyCode::Enter);
         assert_eq!(
             e,
-            vec![Effect::Request(Request::Mutate(Mutation::DeleteTopic(
-                "audit.log".into()
-            )))]
+            vec![Effect::Request(Request::Mutate(
+                1,
+                Mutation::DeleteTopic("audit.log".into())
+            ))]
         );
     }
 
@@ -3169,6 +3180,7 @@ mod tests {
         let e = a.apply(Envelope {
             epoch: 1,
             update: Update::Mutated {
+                id: 1,
                 verb: "delete topic orders".into(),
                 result: Ok("Deleted topic orders".into()),
             },
@@ -3220,26 +3232,31 @@ mod tests {
         key(&mut a, KeyCode::Char('o'));
         typed(&mut a, "earliest");
         let e = key(&mut a, KeyCode::Enter);
-        let [Effect::Request(Request::PlanReset(spec))] = &e[..] else {
+        let [Effect::Request(Request::PlanReset(pid, spec))] = &e[..] else {
             panic!("{e:?}")
         };
+        let pid = *pid;
         assert_eq!(spec.group, "recommendations-trainer");
         assert_eq!(spec.partitions.len(), 6);
         // The plan arrives: preview overlay.
         let plan = Demo::new().plan_reset(spec).unwrap();
         a.apply(Envelope {
             epoch: 1,
-            update: Update::ResetPlan(Ok(plan)),
+            update: Update::ResetPlan(pid, Ok(plan)),
         });
         assert!(matches!(a.overlay, Some(Overlay::Plan(_))));
         let e = key(&mut a, KeyCode::Enter);
         assert_eq!(
             e,
-            vec![Effect::Request(Request::Mutate(Mutation::ApplyReset))]
+            vec![Effect::Request(Request::Mutate(
+                2,
+                Mutation::ApplyReset { plan: pid }
+            ))]
         );
         a.apply(Envelope {
             epoch: 1,
             update: Update::Mutated {
+                id: 2,
                 verb: "reset offsets".into(),
                 result: Ok("Reset 6 partitions".into()),
             },
@@ -3258,13 +3275,14 @@ mod tests {
         key(&mut a, KeyCode::Char('o'));
         typed(&mut a, "latest");
         let e = key(&mut a, KeyCode::Enter);
-        let [Effect::Request(Request::PlanReset(spec))] = &e[..] else {
+        let [Effect::Request(Request::PlanReset(pid, spec))] = &e[..] else {
             panic!()
         };
+        let pid = *pid;
         let err = Demo::new().plan_reset(spec).unwrap_err();
         a.apply(Envelope {
             epoch: 1,
-            update: Update::ResetPlan(Err(err)),
+            update: Update::ResetPlan(pid, Err(err)),
         });
         let Some(Overlay::Form(f)) = &a.overlay else {
             panic!()
@@ -3292,6 +3310,7 @@ mod tests {
         assert!(matches!(
             &e[..],
             [Effect::Request(Request::Mutate(
+                _,
                 Mutation::AlterConfig { .. }
             ))]
         ));
@@ -3309,6 +3328,223 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(matches!(a.overlay, Some(Overlay::Form(_))));
+    }
+
+    /// Submits the open form with ctrl-s; returns the id of its request.
+    fn submit(a: &mut App) -> u64 {
+        let e = a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let [Effect::Request(r)] = &e[..] else {
+            panic!("{e:?}")
+        };
+        match r {
+            Request::Mutate(id, _) | Request::PlanReset(id, _) => *id,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    fn answer(a: &mut App, id: u64, result: Result<String, Failure>) {
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                id,
+                verb: "produce to orders".into(),
+                result,
+            },
+        });
+    }
+
+    #[test]
+    fn the_late_answer_of_an_abandoned_mutation_does_not_touch_the_next_form() {
+        // Review F32: Esc on produce A, submit produce B; A's late failure
+        // used to unlock B (so it could be submitted twice) and A's late
+        // success used to close B.
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('p'));
+        let first = submit(&mut a);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.overlay.is_none());
+        key(&mut a, KeyCode::Char('p'));
+        let second = submit(&mut a);
+        assert_ne!(first, second);
+
+        answer(
+            &mut a,
+            first,
+            Err(Failure::error("request timed out", vec![])),
+        );
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!("B must stay open")
+        };
+        assert!(f.busy && f.error.is_none(), "B is still waiting");
+        assert!(
+            a.toasts
+                .iter()
+                .any(|t| t.text.contains("request timed out")),
+            "A's failure is shown as a toast"
+        );
+        // B cannot be submitted again while it waits.
+        assert!(
+            a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                .is_empty()
+        );
+
+        answer(&mut a, first, Ok("late".into()));
+        assert!(
+            matches!(&a.overlay, Some(Overlay::Form(f)) if f.busy),
+            "a late success of A does not close B"
+        );
+        answer(&mut a, second, Ok("Produced".into()));
+        assert!(a.overlay.is_none(), "B's own answer closes it");
+    }
+
+    #[test]
+    fn an_abandoned_answer_does_not_close_a_form_that_was_not_sent() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('p'));
+        let first = submit(&mut a);
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Char('p'));
+        answer(&mut a, first, Ok("Produced".into()));
+        assert!(
+            matches!(&a.overlay, Some(Overlay::Form(f)) if !f.busy),
+            "the new, unsent form stays open"
+        );
+    }
+
+    /// Opens the reset form of the demo group and submits `to`.
+    fn submit_reset(a: &mut App, to: &str) -> (u64, crate::mutate::ResetSpec) {
+        key(a, KeyCode::Char('o'));
+        typed(a, to);
+        let e = key(a, KeyCode::Enter);
+        let [Effect::Request(Request::PlanReset(id, spec))] = &e[..] else {
+            panic!("{e:?}")
+        };
+        (*id, spec.clone())
+    }
+
+    #[test]
+    fn a_plan_that_finishes_late_is_neither_shown_nor_applied() {
+        // Review F5: Esc on a slow preview A, preview B; A finishing after B
+        // (or before it) must not replace the plan Enter applies.
+        let mut a = writable_app();
+        a.run(Action::OpenGroup("recommendations-trainer".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Group(
+                "recommendations-trainer".into(),
+                Demo::new().group_at("recommendations-trainer", T0),
+            ),
+        });
+        let (first, spec_a) = submit_reset(&mut a, "earliest");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.overlay.is_none());
+        let (second, spec_b) = submit_reset(&mut a, "earliest");
+        assert_ne!(first, second);
+        let plan_a = Demo::new().plan_reset(&spec_a).unwrap();
+        let mut plan_b = Demo::new().plan_reset(&spec_b).unwrap();
+        plan_b.to = "earliest (b)".into(); // tell the two previews apart
+        assert_ne!(plan_a, plan_b);
+
+        // A finishes while B's form waits: not shown.
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(first, Ok(plan_a.clone())),
+        });
+        assert!(matches!(&a.overlay, Some(Overlay::Form(f)) if f.busy));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(second, Ok(plan_b.clone())),
+        });
+        let Some(Overlay::Plan(p)) = &a.overlay else {
+            panic!("B's preview is shown")
+        };
+        assert_eq!((p.plan.clone(), p.plan_id), (plan_b, second));
+        // A finishing after B's preview is on screen changes nothing.
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(first, Ok(plan_a)),
+        });
+        assert!(matches!(&a.overlay, Some(Overlay::Plan(p)) if p.plan_id == second));
+        // Enter names the plan that is shown.
+        let e = key(&mut a, KeyCode::Enter);
+        assert!(
+            matches!(&e[..], [Effect::Request(Request::Mutate(_, Mutation::ApplyReset { plan }))] if *plan == second),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_late_plan_error_does_not_unlock_the_next_form() {
+        let mut a = writable_app();
+        a.run(Action::OpenGroup("recommendations-trainer".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Group(
+                "recommendations-trainer".into(),
+                Demo::new().group_at("recommendations-trainer", T0),
+            ),
+        });
+        let (first, _) = submit_reset(&mut a, "earliest");
+        key(&mut a, KeyCode::Esc);
+        submit_reset(&mut a, "earliest");
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(first, Err(Failure::error("boom", vec![]))),
+        });
+        assert!(matches!(&a.overlay, Some(Overlay::Form(f)) if f.busy && f.error.is_none()));
+    }
+
+    #[test]
+    fn a_stale_apply_answer_does_not_close_a_newer_preview() {
+        let mut a = writable_app();
+        a.run(Action::OpenGroup("recommendations-trainer".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Group(
+                "recommendations-trainer".into(),
+                Demo::new().group_at("recommendations-trainer", T0),
+            ),
+        });
+        let (pid, spec) = submit_reset(&mut a, "earliest");
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(pid, Demo::new().plan_reset(&spec)),
+        });
+        let e = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::Mutate(apply_id, _))] = &e[..] else {
+            panic!("{e:?}")
+        };
+        let apply_id = *apply_id;
+        key(&mut a, KeyCode::Esc); // stop waiting for the apply
+        let (pid2, spec2) = submit_reset(&mut a, "earliest");
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::ResetPlan(pid2, Demo::new().plan_reset(&spec2)),
+        });
+        assert!(matches!(&a.overlay, Some(Overlay::Plan(p)) if !p.busy));
+        answer(&mut a, apply_id, Ok("Reset 6 partitions".into()));
+        assert!(
+            matches!(&a.overlay, Some(Overlay::Plan(_))),
+            "the new preview stays"
+        );
+    }
+
+    #[test]
+    fn produce_copy_refuses_binary_fields() {
+        // Review F34: the hex preview is not the record's bytes.
+        let mut a = writable_app();
+        a.run(Action::Messages("orders".into()));
+        let mut rec = Demo::records_at("orders", T0, 1).remove(0).record;
+        rec.value = Some(kaf_core::record::Bytes::from_static(&[0xff, 0x00]));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Records("orders".into(), Ok(vec![DecodedRecord::plain(rec)])),
+        });
+        let first = a.selected_row().unwrap();
+        assert!(first.binary.contains(&"value".to_string()), "{first:?}");
+        key(&mut a, KeyCode::Char('c'));
+        assert!(a.overlay.is_none(), "no form with the preview text");
+        assert!(a.toasts.iter().any(|t| t.text.contains("binary")));
     }
 
     #[test]
