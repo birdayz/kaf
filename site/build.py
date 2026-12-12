@@ -37,7 +37,7 @@ def content(source, text):
         text = re.sub(r"^## \[([^\]]+)\] - UNRELEASED", r"## \1 - UNRELEASED", text, flags=re.M)
     elif source == "docs/user-guide.md":
         # The site has its own navigation and the same screenshots as the README.
-        text = re.sub(r"^\[(Install kaf 2|Topics)\]\([^)]*\) · \[.*$", "", text, flags=re.M)
+        text = re.sub(r"^\[(Install kaf(?: 2)?|Topics)\]\([^)]*\) · \[.*$", "", text, flags=re.M)
         text = text.replace("## Terminal UI\n", "## Terminal UI\n\n![Message browser](img/tui-messages.png)\n")
     elif source == "docs/gui-spikes/gpui.md":
         # Leave the historical prototype report on GitHub.
@@ -108,7 +108,7 @@ def build():
         shutil.copy(fonts / name, OUT)
 
     env = Environment(loader=FileSystemLoader(SITE), autoescape=True, undefined=StrictUndefined)
-    env.globals.update(repo=REPO, version=PACKAGE["version"], rust=PACKAGE["rust-version"],
+    env.globals.update(repo=REPO, version=PACKAGE["version"],
                        icon=lambda name: (icons / f"{name}.svg").read_text(encoding="utf-8"))
     index = []
     for source, (filename, title) in PAGES.items():
@@ -116,7 +116,9 @@ def build():
         html = env.get_template("docs.html").render(title=title, source=source, filename=filename, article=article)
         (OUT / filename).write_text(html, encoding="utf-8")
     (OUT / "search.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
-    install = re.search(r"^cargo install .+$", (ROOT / "README.md").read_text(encoding="utf-8"), re.M)[0]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Install script\n", 1)[1].split("### Package managers\n", 1)[0]
+    install = re.search(r"^```sh\n(.+)\n```$", section, re.M)[1]
     (OUT / "index.html").write_text(env.get_template("home.html").render(
         title="Apache Kafka in your terminal", filename="index.html", install=install), encoding="utf-8")
     print(f"Built {len(PAGES) + 1} pages and indexed {len(index)} sections in {OUT}")

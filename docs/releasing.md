@@ -158,6 +158,14 @@ with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`
 
 ## Channels
 
+When the first kaf 2 release is published, test the attached `kaf-installer.sh`
+and `kaf-installer.ps1` against its real downloads. Replace the pinned 0.2.14
+installer in [Install](../README.md#install), update the stable version on the
+[homepage](../site/home.html) and in the [user guide](user-guide.md), and check
+[the copy buttons](../site/test.py). Keep installers first, package managers
+second and Cargo under developer builds. Use a versioned URL for prereleases:
+`releases/latest` can still point at an older stable release.
+
 | Channel | Source | Notes |
 |---|---|---|
 | install script | `packaging/install.sh` / `install.ps1` (release assets `kaf-installer.*`) | options: `--version`, `--install-dir`, `--desktop`, `--no-cli`, `--kubectl-plugin`, `--require-signature`, `--uninstall`; tested against a fake release on every PR |

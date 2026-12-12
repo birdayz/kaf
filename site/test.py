@@ -12,7 +12,8 @@ from playwright.sync_api import expect, sync_playwright
 from build import OUT as OUTPUT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
-INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
+INSTALL = 'curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/v0.2.14/godownloader.sh | sh -s -- -b "$HOME/.local/bin" v0.2.14'
+DEV_INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
 V2 = re.compile(r"^2\.0\.0(?:\s|$)")
 QUICK_START = """kaf topic create demo-orders
 echo '{"id":42,"total":19.95}' | kaf produce demo-orders -k customer-7
@@ -116,6 +117,12 @@ def check_articles(page, url):
     expect(page.locator('h2:has-text("Unreleased") a')).to_have_count(0)
     page.goto(url + "start.html")
     expect(page.locator("article")).to_contain_text(INSTALL)
+    expect(page.locator("article h3").nth(0)).to_have_text("Install script")
+    expect(page.locator("article h3").nth(1)).to_have_text("Package managers")
+    expect(page.locator("article h3").nth(2)).to_have_text("Developers: kaf 2 alpha")
+    assert page.locator("article table code").all_text_contents() == [
+        "yay -S kaf-bin", "brew install kaf", "scoop install kaf"
+    ]
     expect(page.locator('article a[href="https://rustup.rs/"]')).to_be_visible()
     expect(page.locator('article a[href="cli-pipeline.png"]')).to_be_visible()
     page.get_by_role("link", name="kaf config add").click()
@@ -135,6 +142,8 @@ def check_home(page, url):
             page.locator(f'[aria-controls="{name}"]').click()
         expect(page.locator(".preview > div:not(.switcher):visible")).to_have_id(name)
         expect(page.locator('.switcher [aria-pressed="true"]')).to_have_attribute("aria-controls", name)
+    expect(page.locator(".install")).to_contain_text("0.2.14 stable")
+    expect(page.locator(".install")).not_to_contain_text("cargo install")
     copy(page, page.locator(".install"), INSTALL)
     check_theme(page, "dark")
     page.locator("#theme").click()
@@ -146,8 +155,9 @@ def check_home(page, url):
     page.reload()
     check_theme(page, "dark")
     copy(page, page.locator(".snippet:has(.language-console)"), QUICK_START)
-    shell = page.locator(".snippet:has(.language-sh)").first
-    copy(page, shell, INSTALL + "\nkaf ui --demo")
+    shell = page.locator(".snippet:has(.language-sh)")
+    copy(page, shell.nth(0), INSTALL)
+    copy(page, shell.nth(1), DEV_INSTALL)
 
 
 def check_theme(page, theme):

@@ -1,9 +1,10 @@
 # kaf user guide
 
-[Install kaf 2](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [MCP server](#mcp-server)
+[Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [MCP server](#mcp-server)
 
-From a checkout, install the alpha with `cargo install --path crates/kaf-cli --locked`.
-The [release channels](releasing.md#channels) are for published builds, not the kaf 2 alpha.
+This guide covers the [kaf 2 alpha](../README.md#developers-kaf-2-alpha).
+The [install script and package managers](../README.md#install) provide the stable 0.2 CLI.
+See [release channels](releasing.md#channels) for packaging details.
 
 ## Working with records
 

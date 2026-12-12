@@ -22,13 +22,35 @@
 
 ## Install
 
-**kaf 2 is in alpha.** The [stable release](https://github.com/birdayz/kaf/releases/tag/v0.2.14) is 0.2.14.
-Install kaf 2 with [Rust](https://rustup.rs/) 1.95 or newer and try it without a broker:
+### Install script
+
+On Linux and macOS, install the [stable CLI (0.2.14)](https://github.com/birdayz/kaf/releases/tag/v0.2.14):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/v0.2.14/godownloader.sh | sh -s -- -b "$HOME/.local/bin" v0.2.14
+```
+
+The [script](https://github.com/birdayz/kaf/blob/v0.2.14/godownloader.sh) checks the download's SHA-256 checksum.
+Add `~/.local/bin` to your `PATH` if needed, then run `kaf --version`.
+
+### Package managers
+
+| Platform | Stable CLI |
+| --- | --- |
+| Arch Linux ([AUR](https://aur.archlinux.org/packages/kaf-bin)) | `yay -S kaf-bin` |
+| macOS or Linux ([Homebrew](https://formulae.brew.sh/formula/kaf)) | `brew install kaf` |
+| Windows ([Scoop](https://github.com/ScoopInstaller/Main/blob/master/bucket/kaf.json)) | `scoop install kaf` |
+
+### Developers: kaf 2 alpha
+
+The examples below use **kaf 2**, including the terminal UI and Schema Registry commands.
+The stable packages do not include these features. To build the alpha with [Rust](https://rustup.rs/) 1.95 or newer:
 
 ```sh
 cargo install --git https://github.com/birdayz/kaf --locked kaf
-kaf ui --demo
 ```
+
+Run `kaf --version` to check which binary is on your `PATH`, then try `kaf ui --demo` without a broker.
 
 ## Quick start
 

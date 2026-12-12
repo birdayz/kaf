@@ -103,9 +103,10 @@ footer span { margin-right: auto; font-family: var(--mono); }
 .install h2 { font-size: 21px; display: flex; align-items: center; gap: 14px; }
 .install h2 a { font: 13px var(--mono); letter-spacing: normal; color: var(--accent); }
 .install p { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+.install p a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .install a:hover { text-decoration: underline; }
-.install > :last-child { flex: 1; min-width: 0; max-width: 700px; }
-.install pre { white-space: pre-wrap; overflow-wrap: anywhere; text-wrap: balance; }
+.install > :last-child { flex: 1; min-width: 0; max-width: 780px; }
+.install pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .docs-index { padding: 48px 0 60px; }
 .docs-index .directory { margin-top: 30px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 26px; }
 .directory h3 { display: flex; align-items: center; gap: 10px; font-size: 16px; margin-bottom: 12px; }
