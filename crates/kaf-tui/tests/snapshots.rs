@@ -171,7 +171,7 @@ fn draw(app: &mut kaf_tui::app::App, w: u16, h: u16) {
     }
 }
 
-/// Audit F36: the empty palette drew ten rows past the popup on 12-14 rows.
+/// The empty palette drew ten rows past the popup on 12-14 rows.
 #[test]
 fn empty_palette_on_short_terminals_never_panics() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -182,7 +182,7 @@ fn empty_palette_on_short_terminals_never_panics() {
     }
 }
 
-/// Audit F35: the plan's apply error wrote below the clamped popup.
+/// The plan's apply error wrote below the clamped popup.
 #[test]
 fn plan_with_error_on_short_terminals_never_panics() {
     for h in 12..=16 {

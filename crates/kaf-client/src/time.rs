@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn relative_times_that_overflow_are_errors_not_panics() {
-        // F53: ~292 million years in ms fits i64, but not added to now.
+        // ~292 million years in ms fits i64, but not added to now.
         assert!(parse_timestamp("+106751991167d", NOW).is_err());
         assert!(parse_timestamp("-106751991167d", i64::MIN + 1).is_err());
         assert_eq!(parse_timestamp("+1ms", i64::MAX - 1).unwrap(), i64::MAX);

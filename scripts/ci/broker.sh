@@ -86,6 +86,7 @@ test_env() {
   if [ "$kind" = redpanda ]; then
     echo "KAF_TEST_REDPANDA_BROKERS=localhost:$port"
     echo "KAF_TEST_SCHEMA_REGISTRY=http://localhost:$registry_port"
+    echo "KAF_TEST_REGISTRY_URL=http://localhost:$registry_port"
   fi
 }
 

@@ -14,7 +14,7 @@ use crate::source::Request;
 /// Requests sent to the session and not answered yet. Each gets an id that
 /// comes back with its answer, so an answer is applied only to the form or
 /// preview that sent it: Esc on a busy form stops waiting but the request
-/// keeps running, and its late answer must not touch the next form (F5, F32).
+/// keeps running, and its late answer must not touch the next form.
 #[derive(Debug, Default)]
 pub(super) struct Requests {
     last: u64,
@@ -94,7 +94,7 @@ impl App {
         let form = match copy {
             Some(r) if !r.binary.is_empty() => {
                 // The row only has a hex preview of these bytes: producing it
-                // would write different data (F34).
+                // would write different data.
                 self.toast(
                     ToastKind::Error,
                     format!(
@@ -320,7 +320,7 @@ impl App {
     ) -> Vec<Effect> {
         let pending = self.pending.mutations.remove(&id);
         // Only the form or preview that sent this request is waiting for it.
-        // The answer to an abandoned one (Esc) is just a toast (F32).
+        // The answer to an abandoned one (Esc) is just a toast.
         let current = match &self.overlay {
             Some(Overlay::Form(f)) => f.busy && f.req == Some(id),
             Some(Overlay::Plan(p)) => p.busy && p.req == Some(id),
@@ -357,7 +357,7 @@ impl App {
     pub(super) fn on_reset_plan(&mut self, id: u64, r: Result<PlanView, Failure>) {
         // Only the form that asked for this preview takes it. A preview the
         // user abandoned (Esc) must not show up in a later form, and the plan
-        // that is applied is the one with the id shown (F5).
+        // that is applied is the one with the id shown.
         if !matches!(&self.overlay, Some(Overlay::Form(f)) if f.busy && f.req == Some(id)) {
             return;
         }

@@ -409,8 +409,8 @@ impl AvroCodec {
                     Json::String(s) => match decimal_from_str(s, d.scale) {
                         Ok(b) => b,
                         // Only non-decimal text may be the Avro-JSON bytes form; a
-                        // well-formed decimal that does not fit the scale is an error
-                        // (audit F3), never reinterpreted as raw bytes.
+                        // well-formed decimal that does not fit the scale is an error,
+                        // never reinterpreted as raw bytes.
                         Err(e) if looks_like_decimal(s) => return Err(format!("{path}: {e}")),
                         Err(e) => from_code_points(j).ok_or_else(|| format!("{path}: {e}"))?,
                     },
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn decimal_scale_overflow_is_not_reinterpreted_as_bytes() {
-        // audit F3: "12.345" on decimal(38,2) used to become raw ASCII bytes.
+        // "12.345" on decimal(38,2) used to become raw ASCII bytes.
         let c = AvroCodec::parse(
             r#"{"type":"bytes","logicalType":"decimal","precision":38,"scale":2}"#,
             &[],

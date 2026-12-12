@@ -232,7 +232,7 @@ fn find_message(
         if in_scope(&m) {
             return Ok(m);
         }
-        // An imported message would get indexes relative to its own file (audit F14).
+        // An imported message would get indexes relative to its own file.
         if file.is_some() && !m.is_map_entry() {
             return Err(format!(
                 "message type {name:?} belongs to imported file {:?}, not to this schema",
@@ -354,7 +354,7 @@ message Refund { int64 order_id = 1; }
         assert_eq!(s.message_for_indexes(&idx).unwrap(), line);
         assert_eq!(message_indexes(&s.message("Refund").unwrap()), [1]);
         assert!(s.message_for_indexes(&[5]).is_err());
-        // audit F14: imported messages would get indexes of their own file.
+        // imported messages would get indexes of their own file.
         let e = s.message("common.Money").unwrap_err();
         assert!(e.contains("imported file"), "{e}");
         assert!(s.message("Nope").unwrap_err().contains("shop.Order"));

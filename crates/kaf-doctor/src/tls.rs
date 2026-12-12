@@ -512,7 +512,7 @@ mod tests {
         format!("{}/tests/testdata/ca.pem", env!("CARGO_MANIFEST_DIR"))
     }
 
-    /// Audit F23: with a private CA configured, the registry check must still
+    /// With a private CA configured, the registry check must still
     /// trust the OS roots like the real registry client does.
     #[test]
     fn registry_roots_add_the_configured_ca_to_the_native_roots() {

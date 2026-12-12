@@ -37,7 +37,7 @@ pub enum Request {
     /// Change something on the cluster; the result comes back as
     /// [`Update::Mutated`].
     /// The id is the UI's: the answer carries it back so a late answer to an
-    /// abandoned request is not taken for the current one (review F32).
+    /// abandoned request is not taken for the current one.
     Mutate(u64, Mutation),
     /// Preview an offset reset; the plan comes back as [`Update::ResetPlan`]
     /// with the same id, and is applied by [`Mutation::ApplyReset`] with it.

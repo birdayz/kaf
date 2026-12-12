@@ -48,7 +48,7 @@ pub enum DetectedAuth {
     /// Anonymous access works.
     None,
     /// It answers like a registry but refuses anonymous access: the user has to
-    /// supply credentials. The probe never sends any (audit F20: the Kafka SASL
+    /// supply credentials. The probe never sends any (the Kafka SASL
     /// password must not go to an endpoint that is only guessed from a host name,
     /// often over plain http).
     Required,
@@ -104,7 +104,7 @@ fn is_cloud_host(host: &str) -> bool {
 }
 
 /// Host part of `host:port` or `[v6]:port`; a bare IPv6 address (as brokers
-/// advertise them in Metadata, without brackets) is returned unchanged (F60).
+/// advertise them in Metadata, without brackets) is returned unchanged.
 fn host_of(broker: &str) -> String {
     let b = broker.trim();
     let b = b.split("://").last().unwrap_or(b);
@@ -185,7 +185,7 @@ pub async fn detect(cluster: &Cluster, opts: &ProbeOptions) -> Option<Detected> 
 }
 
 /// Probes all URLs in parallel. An anonymously reachable registry wins over one
-/// that wants credentials (F21); otherwise the first in list order.
+/// that wants credentials; otherwise the first in list order.
 async fn probe_all(cluster: &Cluster, urls: Vec<String>, deadline: Instant) -> Option<Detected> {
     let probes = urls.iter().map(|u| probe_url(cluster, u, deadline));
     best(
@@ -235,7 +235,7 @@ async fn probe_url(cluster: &Cluster, url: &str, deadline: Instant) -> Option<De
 
 /// True for a 401/403 whose body is a registry error (`error_code` 401xx /
 /// 403xx). Any other web server behind basic auth also answers 401/403 and must
-/// not be taken for a registry (F21).
+/// not be taken for a registry.
 fn is_registry_auth_error(e: &RegistryError) -> bool {
     match (e.status(), e.error_code()) {
         (Some(401), Some(c)) => (40100..40200).contains(&c),

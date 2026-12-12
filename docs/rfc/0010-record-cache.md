@@ -245,7 +245,10 @@ record gets an empty segment at its start when an older segment still holds
 records there (after `forget`, a truncation or an eviction), and offsets after
 the range that a replaced segment used to serve are uncovered **before** the
 replacement so a failed write cannot leave them pointing at the wrong file.
-Surviving indexes still mark segment boundaries until repaired or evicted. A reader's `Seg` is bound to one data file
+Surviving indexes still mark segment boundaries until repaired or evicted.
+A reader checks that the extents file did not change while it listed segments
+and their identities. After four inconsistent snapshots it fetches from the
+broker instead of trusting mismatched files. A reader's `Seg` is bound to one data file
 (device/inode): a segment replaced under the same base is remapped, never served
 from the old map, and live segments are remapped when a data or index file has
 grown (key and time lookups included; a torn map tail is rescanned from the last

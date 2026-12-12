@@ -9,7 +9,6 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -134,23 +133,29 @@ impl Env {
 #[test]
 fn confluent_serializers_to_kaf_and_back() {
     let Some(e) = env() else { return };
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let base = format!("schema-xc-{n}");
-    let topics: Vec<String> = ["avro", "json", "proto"]
-        .iter()
-        .map(|s| format!("{base}-{s}"))
-        .collect();
+    let base = kaf_testkit::unique("schema-xc");
+    let old = kaf_testkit::redpanda_23();
+    let formats: &[&str] = if old {
+        &["avro", "proto"]
+    } else {
+        &["avro", "json", "proto"]
+    };
+    let topics: Vec<String> = formats.iter().map(|s| format!("{base}-{s}")).collect();
+    let topic = |fmt: &str| &topics[formats.iter().position(|f| *f == fmt).unwrap()];
     for t in &topics {
         e.cleanup.topic(t.as_str());
         e.ok(&["topic", "create", t, "-p", "1", "-y"], b"");
     }
-    e.confluent(&["produce", &base]);
+    if old {
+        // Clean up even if the registry unexpectedly accepts JSON Schema.
+        e.cleanup.subject(format!("{base}-json-value"));
+        e.confluent(&["produce", &base, "--expect-json-422"]);
+    } else {
+        e.confluent(&["produce", &base]);
+    }
 
     // Confluent -> kaf.
-    let avro = e.jsonl(&topics[0]);
+    let avro = e.jsonl(topic("avro"));
     assert_eq!(avro.len(), 2);
     assert_eq!(
         avro[0]["value"],
@@ -160,19 +165,21 @@ fn confluent_serializers_to_kaf_and_back() {
     assert_eq!(avro[1]["value"]["amount"], "-0.01");
     assert_eq!(
         avro[0]["value_schema"]["subject"],
-        format!("{}-value", topics[0]).as_str()
+        format!("{}-value", topic("avro")).as_str()
     );
     assert_eq!(avro[0]["value_schema"]["source"], "prefix-v0");
 
-    let json = e.jsonl(&topics[1]);
-    assert_eq!(
-        json[0]["value"],
-        serde_json::json!({"name": "ada", "age": 36})
-    );
-    assert_eq!(json[0]["value_schema"]["format"], "json");
+    if !old {
+        let json = e.jsonl(topic("json"));
+        assert_eq!(
+            json[0]["value"],
+            serde_json::json!({"name": "ada", "age": 36})
+        );
+        assert_eq!(json[0]["value_schema"]["format"], "json");
+    }
 
     // Message indexes: Payment is the first message, Refund the second.
-    let proto = e.jsonl(&topics[2]);
+    let proto = e.jsonl(topic("proto"));
     assert_eq!(
         proto[0]["value"],
         serde_json::json!({"id": "p1", "cents": "250"})
@@ -200,25 +207,28 @@ fn confluent_serializers_to_kaf_and_back() {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     };
-    let a = read("avro", &copies[0]);
+    let copy = |fmt: &str| &copies[formats.iter().position(|f| *f == fmt).unwrap()];
+    let a = read("avro", copy("avro"));
+    assert_eq!(a.len(), 2);
     assert_eq!(a[0]["customer"], "ada");
     assert_eq!(a[1]["customer"], Value::Null);
-    assert_eq!(
-        read("json", &copies[1]),
-        [serde_json::json!({"name": "ada", "age": 36})]
-    );
+    if !old {
+        assert_eq!(
+            read("json", copy("json")),
+            [serde_json::json!({"name": "ada", "age": 36})]
+        );
+    }
     // The Confluent deserializer is told the Payment class; the first record is one.
-    assert_eq!(
-        read("proto", &copies[2])[0],
-        serde_json::json!({"id": "p1", "cents": "250"})
-    );
+    let p = read("proto", copy("proto"));
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0], serde_json::json!({"id": "p1", "cents": "250"}));
 
     // Fresh records written by kaf from JSON with the subject's schema.
     let fresh = format!("{base}-fresh");
     e.cleanup.topic(fresh.as_str());
     e.ok(&["topic", "create", &fresh, "-p", "1", "-y"], b"");
     e.ok(
-        &["produce", &fresh, "--value-schema", &format!("{}-value", topics[0])],
+        &["produce", &fresh, "--value-schema", &format!("{}-value", topic("avro"))],
         b"{\"id\":9,\"customer\":\"kaf\",\"amount\":\"3.10\",\"created\":\"2025-05-05T05:05:05.005Z\"}\n",
     );
     let f = e.confluent(&["consume", &fresh, "avro"]);

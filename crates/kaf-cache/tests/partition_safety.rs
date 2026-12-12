@@ -1,5 +1,5 @@
 //! Stale maps, replaced segments, unreadable segments, torn tails and empty
-//! refetches (review F1, F2, F7, F8, F9).
+//! refetches.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
@@ -50,7 +50,7 @@ fn plain(o: i64) -> (Vec<u8>, Vec<u8>, i64) {
     )
 }
 
-/// F1: a segment mapped before it grew must still answer key and time lookups
+/// A segment mapped before it grew must still answer key and time lookups
 /// for the appended suffix, on the very same handle.
 #[test]
 fn find_key_and_seek_time_see_records_appended_after_the_map_was_cached() {
@@ -71,7 +71,7 @@ fn find_key_and_seek_time_see_records_appended_after_the_map_was_cached() {
     assert_eq!(part.try_seek_time(1600, 0..200), Ok(Some(160)));
 }
 
-/// F2: a refetch that returns no records must not resurrect what an older
+/// A refetch that returns no records must not resurrect what an older
 /// segment still holds for the range.
 #[test]
 fn empty_refetch_after_forget_does_not_resurrect_old_records() {
@@ -160,7 +160,7 @@ fn failed_gap_repair_does_not_leave_shadowed_offsets_covered() {
     assert_eq!(reader.range(0..30).count(), 30);
 }
 
-/// F7: a handle that mapped a segment must not keep serving it after another
+/// A handle that mapped a segment must not keep serving it after another
 /// writer replaced the segment (same base, same size).
 #[test]
 fn replaced_segment_is_not_served_from_the_old_map() {
@@ -194,7 +194,7 @@ fn unlink_segment(p: &PartitionCache, base: i64) {
     }
 }
 
-/// F8: a segment that vanished after the snapshot is skipped and reported; the
+/// A segment that vanished after the snapshot is skipped and reported; the
 /// later segments are still read.
 #[test]
 fn unreadable_segment_does_not_end_range_or_scan() {
@@ -276,7 +276,7 @@ fn torn_tail_case(matcher: &Matcher, cut_back: u64) {
     assert!(it.unavailable().is_empty());
 }
 
-/// F9: a map that ends inside a frame must not end or misalign the scan.
+/// A map that ends inside a frame must not end or misalign the scan.
 #[test]
 fn scan_resumes_at_the_last_frame_boundary_when_a_torn_map_grows() {
     let regex = Matcher::regex(regex::bytes::Regex::new("NEEDLE").unwrap(), Field::Value);

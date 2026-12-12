@@ -152,7 +152,7 @@ async fn unknown_context_is_a_warning() {
     );
 }
 
-/// Audit F63: a registry without the contexts endpoint (404) warns about a
+/// A registry without the contexts endpoint (404) warns about a
 /// configured context; a failed request (403) must not claim "no contexts".
 #[tokio::test]
 async fn contexts_404_warns_but_a_failed_request_does_not() {

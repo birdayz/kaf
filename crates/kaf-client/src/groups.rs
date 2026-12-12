@@ -852,7 +852,7 @@ impl Client {
         tps: impl Iterator<Item = &'a Tp>,
     ) -> Result<HashMap<Tp, Ends>> {
         // A partition asked for twice would have its answer consumed by the
-        // first lookup and fail the second (F52).
+        // first lookup and fail the second.
         let tps: Vec<TopicPartition> = tps
             .collect::<BTreeSet<_>>()
             .into_iter()

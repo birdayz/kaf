@@ -3,7 +3,7 @@
 //! gpui reports "no preference" (XDG color-scheme = default) as Light, so the
 //! OS is only followed when it explicitly says dark or light; otherwise kaf
 //! starts in dark (its primary look). The user's own choice (toggle button,
-//! Ctrl+Shift+L, palette) wins and is stored in \`~/.config/kaf/app.json\`.
+//! Ctrl+Shift+L, palette) wins and is stored in `~/.config/kaf/app.json`.
 
 use std::path::PathBuf;
 use std::process::Command;

@@ -309,13 +309,13 @@ pub(crate) fn spawn_messages(
             }
         }
         // live_task and find_task are AbortOnDrop guards: they also die when
-        // this session itself is aborted (review F33).
+        // this session itself is aborted.
         drop((live_task, find_task));
     })
 }
 
 /// Aborts its task when dropped. A dropped `JoinHandle` only detaches, and
-/// an aborted session never reaches the cleanup after its loop (review F33).
+/// an aborted session never reaches the cleanup after its loop.
 struct AbortOnDrop(JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -597,7 +597,7 @@ mod abort_tests {
 
     #[test]
     fn dropping_the_guard_aborts_the_task() {
-        // review F33: children die with a session that is aborted.
+        // children die with a session that is aborted.
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();

@@ -313,6 +313,19 @@ fn msgpack_and_listing() {
 
     let ctx = unique("ctx");
     let subject = unique("listed");
+    if kaf_testkit::redpanda_23() {
+        // No contexts: listing a context is a 404. Flat subjects still list and delete.
+        let (_, err, ok) = e.kaf(&["schemas", "--context", &ctx, "-o", "name"], b"");
+        assert!(!ok && err.contains("HTTP 404"), "{err}");
+        e.cleanup.subject(subject.as_str());
+        let f = e.file("s.avsc", r#"{"type":"record","name":"R","fields":[]}"#);
+        e.ok(&["schema", "register", &subject, "-f", &f], b"");
+        let names = e.ok(&["schemas", &subject, "-o", "name"], b"");
+        assert_eq!(names.trim(), subject);
+        e.ok(&["schema", "delete", &subject, "--permanent", "-y"], b"");
+        assert_eq!(e.ok(&["schemas", &subject, "-o", "name"], b"").trim(), "");
+        return;
+    }
     // The subject lives in the context: register it qualified so a failing
     // test still cleans it up.
     e.cleanup.subject(format!(":.{ctx}:{subject}"));

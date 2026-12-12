@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(parse_date("2024-02-29"), Some(19_782));
         assert_eq!(parse_date("2023-02-29"), None);
         assert_eq!(parse_date("2024-1-1"), None);
-        // audit F16: a multi-byte char at the split point must not panic.
+        // a multi-byte char at the split point must not panic.
         assert_eq!(parse_date("1234€56789"), None);
     }
 

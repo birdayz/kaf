@@ -42,7 +42,7 @@ impl Profile {
             message,
         };
         // k8s-secret: references are read in the tunnel's kube context, like the
-        // Kafka secrets and the CA, never the current one (review F4).
+        // Kafka secrets and the CA, never the current one.
         let kube_context = self
             .via()?
             .and_then(|v| v.kube_context().map(str::to_string));

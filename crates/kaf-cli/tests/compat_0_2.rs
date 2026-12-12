@@ -851,7 +851,7 @@ fn config_lifecycle() {
     ]);
     assert!(ok(&["config", "get-clusters"]).contains("ns.servicebus.windows.net:9093"));
     // Destructive: without a terminal it needs -y (kaf 0.2's --noconfirm is an
-    // alias) and changes nothing otherwise (audit F43).
+    // alias) and changes nothing otherwise.
     let r = sb.run(&["config", "remove-cluster", "one"], b"");
     assert!(!r.ok() && r.err.contains("confirmation"), "{}", r.err);
     assert!(ok(&["config", "get-clusters"]).contains("one.invalid"));
@@ -1294,18 +1294,39 @@ fn group_flows() {
         ],
         b"",
     );
-    sb.ok(
-        &[
-            "group",
-            "delete-offsets",
-            &grp,
-            "-t",
-            &t,
-            "--all-partitions",
-            "--noconfirm",
-        ],
-        b"",
-    );
+    let delete_all: [&str; 7] = [
+        "group",
+        "delete-offsets",
+        &grp,
+        "-t",
+        &t,
+        "--all-partitions",
+        "--noconfirm",
+    ];
+    if kaf_testkit::redpanda_23() {
+        // Old Redpanda refuses OffsetDelete of an empty admin-only group with
+        // GROUP_SUBSCRIBED_TO_TOPIC; the offsets stay and the group is
+        // still deletable below.
+        let r = sb.kaf(&delete_all, b"");
+        assert!(!r.ok(), "{}", r.out);
+        for p in 0..2 {
+            let line = format!("{t}/{p}: GROUP_SUBSCRIBED_TO_TOPIC");
+            assert!(r.err.contains(&line), "{line}: {}", r.err);
+        }
+        assert!(r.err.contains("2 of 2 partitions failed"), "{}", r.err);
+        let d = sb.ok(&["group", "describe", &grp, "-o", "json"], b"");
+        let d: serde_json::Value = serde_json::from_str(&d).expect("describe json");
+        assert_eq!(d["state"], "Empty", "{d}");
+        let committed: Vec<_> = d["offsets"]
+            .as_array()
+            .expect("offsets")
+            .iter()
+            .map(|o| (o["partition"].as_i64(), o["committed"].as_i64()))
+            .collect();
+        assert_eq!(committed, [(Some(0), Some(0)), (Some(1), Some(0))], "{d}");
+    } else {
+        sb.ok(&delete_all, b"");
+    }
     // delete: refuses on a pipe, then deletes. Kafka keeps an empty group
     // without offsets until it expires; Redpanda removes it right away, and
     // deleting a group that doesn't exist is rightly an error.

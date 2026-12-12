@@ -76,7 +76,7 @@ pub(crate) enum Refresh {
 /// A `Seg` is bound to one data file (`id`): if another writer replaces the
 /// segment of the same base (`SegWriter::create` unlinks and recreates it),
 /// the `Seg` never maps or serves the new file, and the next snapshot gets a
-/// new `Seg` instead (review F7).
+/// new `Seg` instead.
 #[derive(Debug)]
 pub(crate) struct Seg {
     pub base: i64,
@@ -361,14 +361,19 @@ impl PartitionCache {
             return g.clone();
         }
         let prev = self.core.snap.read().map(|g| g.clone()).ok();
-        let fresh = Arc::new(self.load(stamp, prev.as_deref()));
+        let fresh = Arc::new(self.load(stamp, prev.as_deref(), list_segments));
         if let Ok(mut g) = self.core.snap.write() {
             *g = fresh.clone();
         }
         fresh
     }
 
-    fn load(&self, mut stamp: Option<Stamp>, prev: Option<&Snap>) -> Snap {
+    fn load(
+        &self,
+        mut stamp: Option<Stamp>,
+        prev: Option<&Snap>,
+        mut list: impl FnMut(&Path) -> Vec<i64>,
+    ) -> Snap {
         // Extents first, then the segment list: a writer publishes extents
         // after its files exist, so listed segments are a superset. An evictor
         // publishes first and unlinks after, so if the extents changed while we
@@ -376,18 +381,25 @@ impl PartitionCache {
         let mut tries = 0;
         let (extents, bases) = loop {
             let extents = read_extents(&self.core.dir).unwrap_or_default();
-            let bases = list_segments(&self.core.dir);
+            let bases: Vec<_> = list(&self.core.dir)
+                .into_iter()
+                .map(|b| (b, segment_id(&self.core.dir, b)))
+                .collect();
             let after = stamp_of(&self.extents_path());
-            tries += 1;
-            if after == stamp || tries == 4 {
+            if after == stamp {
                 break (extents, bases);
+            }
+            tries += 1;
+            if tries == 4 {
+                // A busy writer won every race. Treat this read as a cache
+                // miss rather than pair stale extents with different files.
+                return Snap::default();
             }
             stamp = after;
         };
         let segs = bases
             .into_iter()
-            .map(|b| {
-                let id = segment_id(&self.core.dir, b);
+            .map(|(b, id)| {
                 // Reuse only the same file: a replaced segment must be remapped.
                 prev.and_then(|p| p.segs.iter().find(|s| s.base == b && s.id == id).cloned())
                     .unwrap_or_else(|| {
@@ -504,7 +516,7 @@ impl PartitionCache {
         };
         for piece in snap.extents.covered(&r) {
             for plan in snap.plan(&piece) {
-                // The segment may have grown since its maps were cached (review F1).
+                // The segment may have grown since its maps were cached.
                 let Some(maps) = plan.seg.fresh_maps() else {
                     note_unavailable(&mut out.unavailable, plan.lo..plan.hi);
                     continue;
@@ -555,7 +567,7 @@ impl PartitionCache {
     /// segment holding `range` (covered by the extents) cannot be read, so
     /// the answer is unknown from there on: an earlier or later record may
     /// qualify. Callers fall back to the broker; the cache never claims
-    /// coverage it cannot serve (review F8).
+    /// coverage it cannot serve.
     pub fn try_seek_time(
         &self,
         ts: i64,
@@ -999,7 +1011,7 @@ impl Iterator for Matches {
             // which is always a frame boundary. Without one the window runs
             // to the end of the map, which may be inside a frame a writer was
             // still appending when the map was made: stop at the last
-            // complete frame instead (review F9).
+            // complete frame instead.
             let mut end = window_end(&c.maps, c.pos, SCAN_WINDOW);
             if end >= c.maps.data.len() {
                 end = complete_end(&c.maps, c.pos);
@@ -1170,10 +1182,57 @@ pub(crate) fn evict_segment(dir: &Path, base: i64) -> Result<Option<u64>> {
     // Offsets of the segment up to the next one resolve to the previous
     // segment once its files are gone, which may still hold stale records
     // there: the whole span is forgotten, including the known-empty tail
-    // after its last record (cheap to fetch again; review F2).
+    // after its last record (cheap to fetch again).
     extents.cut(&(base..next));
     let json = serde_json::to_vec(&extents)
         .map_err(|e| Error::Corrupt(format!("cannot encode extents: {e}")))?;
     write_atomic(&dir.join(EXTENTS_FILE), &json)?;
     Ok(Some(remove_segment_files(dir, base)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Isolation, RecordCache};
+
+    #[test]
+    fn eviction_during_listing_cannot_pair_old_coverage_with_missing_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+        let part = cache
+            .partition("c", "t", 0, Isolation::ReadUncommitted)
+            .expect("partition");
+        let append = || {
+            part.append(0..1, &[NewRecord::new(0, 0, None, Some(b"record"))])
+                .expect("append");
+        };
+        append();
+        let mut calls = 0;
+        let snap = part.load(stamp_of(&part.extents_path()), None, |dir| {
+            calls += 1;
+            if calls == 1 {
+                evict_segment(dir, 0).expect("evict").expect("unlocked");
+            }
+            list_segments(dir)
+        });
+        assert_eq!(calls, 2);
+        assert!(snap.extents.is_empty());
+        assert!(snap.segs.is_empty());
+
+        // Force a stamp change on every retry, even on coarse filesystems.
+        part.clear().expect("clear");
+        let mut calls = 0;
+        let snap = part.load(None, None, |dir| {
+            calls += 1;
+            if calls % 2 == 1 {
+                append();
+            } else {
+                part.clear().expect("clear");
+            }
+            list_segments(dir)
+        });
+        assert_eq!(calls, 4);
+        assert!(snap.extents.is_empty());
+        assert!(snap.segs.is_empty());
+    }
 }

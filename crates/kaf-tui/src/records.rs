@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn binary_fields_are_flagged_so_they_are_not_copied_as_preview_text() {
-        // Review F34: the hex preview is not the data.
+        // the hex preview is not the data.
         let mut rec = record(Some(&[0xff, 0x01]), Some(&[0xff, 0x00]));
         rec.record
             .headers

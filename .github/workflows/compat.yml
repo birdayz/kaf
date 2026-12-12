@@ -62,6 +62,8 @@ jobs:
         with:
           key: compat
           save-if: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        if: startsWith(matrix.broker, 'redpanda-')
       - name: Build kaf
         run: cargo build --locked -p kaf
       - name: Start ${{ matrix.broker }}
@@ -80,7 +82,17 @@ jobs:
         run: scripts/ci/smoke.sh
       - name: Test suites
         if: env.MODE == 'full'
-        run: cargo test --locked --no-fail-fast -p kaf-client -p kaf-core -p kaf -p kaf-mcp -p kaf-doctor -p kaf-tui
+        shell: bash
+        run: |
+          cargo test --locked --no-fail-fast -p kaf-client -p kaf-core -p kaf -p kaf-mcp -p kaf-doctor -p kaf-tui -- --show-output --color never 2>&1 | tee compat.log
+          if [[ "$KAF_TEST_BROKER_ROW" == redpanda-* ]]; then
+            : "${KAF_TEST_SCHEMA_REGISTRY:?}" "${KAF_TEST_REGISTRY_URL:?}"
+            grep -Fxq 'test confluent_serializers_to_kaf_and_back ... ok' compat.log
+            if grep -F 'confluent-kafka is not available through uv; skipping' compat.log || grep -F 'uv not found (' compat.log; then
+              echo '::error::The Confluent serializer round trip did not run'
+              exit 1
+            fi
+          fi
       - name: Broker log
         if: failure()
         env:

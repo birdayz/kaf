@@ -268,7 +268,7 @@ pub enum Overlay {
 #[derive(Clone, Debug)]
 pub struct PlanState {
     pub plan: PlanView,
-    /// The preview request that computed `plan`: what applying names (F5).
+    /// The preview request that computed `plan`: what applying names.
     pub plan_id: u64,
     pub scroll: usize,
     /// Applying.
@@ -686,7 +686,7 @@ impl App {
             Err(e) => {
                 m.error = Some(e);
                 // A failed window request must not leave the in-flight flag
-                // set, or edge scrolling never loads again (review F31).
+                // set, or edge scrolling never loads again.
                 if let Some(w) = m.window.as_mut() {
                     w.pending = false;
                 }
@@ -1301,7 +1301,7 @@ impl App {
             ListId::Records => {
                 if let Some(m) = &mut self.messages {
                     m.detail = !m.detail;
-                    // A hidden pane cannot keep the keys (review F71).
+                    // A hidden pane cannot keep the keys.
                     if !m.detail {
                         m.pane_focus = false;
                     }
@@ -2573,7 +2573,7 @@ mod tests {
 
     #[test]
     fn failed_window_request_clears_pending() {
-        // review F31
+        // A failed window request must not leave it pending forever.
         let mut a = messages_app();
         a.messages.as_mut().unwrap().window = Some(WindowState {
             pending: true,
@@ -2590,7 +2590,7 @@ mod tests {
 
     #[test]
     fn hiding_the_detail_pane_drops_pane_focus() {
-        // review F71
+        // A hidden detail pane cannot keep the keys.
         let mut a = messages_app();
         key(&mut a, KeyCode::Tab);
         assert!(a.messages.as_ref().unwrap().pane_focus);
@@ -2601,7 +2601,7 @@ mod tests {
 
     #[test]
     fn palette_wheel_stops_at_the_last_match() {
-        // review F70
+        // Scrolling past the end of the matches stays on the last one.
         let mut a = app();
         key(&mut a, KeyCode::Char(':'));
         for _ in 0..200 {
@@ -3422,7 +3422,7 @@ mod tests {
 
     #[test]
     fn the_late_answer_of_an_abandoned_mutation_does_not_touch_the_next_form() {
-        // Review F32: Esc on produce A, submit produce B; A's late failure
+        // Esc on produce A, submit produce B; A's late failure
         // used to unlock B (so it could be submitted twice) and A's late
         // success used to close B.
         let mut a = writable_app();
@@ -3491,7 +3491,7 @@ mod tests {
 
     #[test]
     fn a_plan_that_finishes_late_is_neither_shown_nor_applied() {
-        // Review F5: Esc on a slow preview A, preview B; A finishing after B
+        // Esc on a slow preview A, preview B; A finishing after B
         // (or before it) must not replace the plan Enter applies.
         let mut a = writable_app();
         a.run(Action::OpenGroup("recommendations-trainer".into()));
@@ -3598,7 +3598,7 @@ mod tests {
 
     #[test]
     fn produce_copy_refuses_binary_fields() {
-        // Review F34: the hex preview is not the record's bytes.
+        // the hex preview is not the record's bytes.
         let mut a = writable_app();
         a.run(Action::Messages("orders".into()));
         let mut rec = Demo::records_at("orders", T0, 1).remove(0).record;

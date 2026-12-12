@@ -19,6 +19,17 @@ use krafka::admin::{DeleteConsumerGroupsOptions, DeleteTopicsOptions};
 
 pub use sweep::{Candidate, Report, SweepOptions, TEST_PREFIXES, sweep};
 
+/// The compatibility matrix pins these two rows to Redpanda 23.x. They
+/// have no registry contexts or JSON Schema and differ from Kafka on
+/// aborted records and OffsetDelete for groups created by admin commits.
+/// Never infer that behavior from the presence of a second test broker.
+pub fn redpanda_23() -> bool {
+    matches!(
+        std::env::var("KAF_TEST_BROKER_ROW").as_deref(),
+        Ok("redpanda-23.1" | "redpanda-23.3")
+    )
+}
+
 /// Nanoseconds since the epoch.
 pub fn now_nanos() -> u128 {
     SystemTime::now()

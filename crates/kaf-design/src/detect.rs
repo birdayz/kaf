@@ -183,7 +183,7 @@ mod unix {
         let mut buf = Vec::with_capacity(64);
         let mut chunk = [0u8; 64];
         while !has_da1_reply(&buf) {
-            // Expired: still parse what arrived (audit F62).
+            // Expired: still parse what arrived.
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };

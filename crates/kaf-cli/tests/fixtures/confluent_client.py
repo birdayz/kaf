@@ -16,8 +16,9 @@ Run with "uv run --script"; needs network access once to fetch the dependencies.
 
 import json
 import sys
+import time
 
-from confluent_kafka import Consumer, Producer, TopicPartition
+from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
 from confluent_kafka.schema_registry import SchemaRegistryClient, SchemaReference, Schema
 from confluent_kafka.schema_registry.avro import AvroDeserializer, AvroSerializer
 from confluent_kafka.schema_registry.json_schema import JSONDeserializer, JSONSerializer
@@ -64,8 +65,12 @@ def proto_classes():
     }
 
 
-def produce(brokers, registry, topic):
-    """Topics are TOPIC-avro, TOPIC-json and TOPIC-proto (one partition each)."""
+def produce(brokers, registry, topic, expect_json_422=False):
+    """Topics are TOPIC-avro, TOPIC-json and TOPIC-proto (one partition each).
+
+    With expect_json_422 (old Redpanda registries without JSON Schema support) the
+    JSON Schema registration must fail with HTTP 422 and TOPIC-json gets no record.
+    """
     from decimal import Decimal
     import datetime
 
@@ -82,7 +87,18 @@ def produce(brokers, registry, topic):
         p.produce(avro_topic, value=avro(v, ctx(avro_topic)))
 
     js = JSONSerializer(JSON_SCHEMA, sr, conf={"auto.register.schemas": True})
-    p.produce(json_topic, value=js({"name": "ada", "age": 36}, ctx(json_topic)))
+    if expect_json_422:
+        from confluent_kafka.schema_registry.error import SchemaRegistryError
+
+        try:
+            js({"name": "ada", "age": 36}, ctx(json_topic))
+        except SchemaRegistryError as e:
+            if e.http_status_code != 422:
+                raise
+        else:
+            raise SystemExit("expected HTTP 422 for JSON Schema, but the registry accepted it")
+    else:
+        p.produce(json_topic, value=js({"name": "ada", "age": 36}, ctx(json_topic)))
 
     cls = proto_classes()
     pay = ProtobufSerializer(cls["Payment"], sr, {"use.deprecated.format": False})
@@ -98,8 +114,8 @@ def consume(brokers, registry, topic, fmt):
 
     sr = SchemaRegistryClient({"url": registry})
     c = Consumer({"bootstrap.servers": brokers, "group.id": "kaf-cross-" + topic,
-                  "enable.auto.commit": False, "auto.offset.reset": "earliest"})
-    c.assign([TopicPartition(topic, 0, 0)])
+                  "enable.auto.commit": False, "auto.offset.reset": "earliest",
+                  "enable.partition.eof": True})
     if fmt == "avro":
         de = AvroDeserializer(sr)
     elif fmt == "json":
@@ -108,23 +124,30 @@ def consume(brokers, registry, topic, fmt):
         de = ProtobufDeserializer(proto_classes()["Payment"], {"use.deprecated.format": False})
     else:
         raise SystemExit("unknown format " + fmt)
-    empty = 0
-    while empty < 2:
-        m = c.poll(2.0)
-        if m is None:
-            empty += 1
-            continue
-        if m.error():
-            raise SystemExit(str(m.error()))
-        v = de(m.value(), SerializationContext(topic, MessageField.VALUE))
-        print(json.dumps(MessageToDict(v) if fmt == "proto" else v, default=str))
-    c.close()
+    # The producer has finished. Wait for the broker's end-of-partition:
+    # two empty polls during metadata discovery are not EOF.
+    try:
+        c.assign([TopicPartition(topic, 0, 0)])
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            m = c.poll(1.0)
+            if m is None:
+                continue
+            if m.error():
+                if m.error().code() == KafkaError._PARTITION_EOF:
+                    return
+                raise SystemExit(str(m.error()))
+            v = de(m.value(), SerializationContext(topic, MessageField.VALUE))
+            print(json.dumps(MessageToDict(v) if fmt == "proto" else v, default=str))
+        raise SystemExit(f"{topic}: timed out waiting for partition EOF")
+    finally:
+        c.close()
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "produce":
-        produce(*sys.argv[2:5])
+        produce(*sys.argv[2:5], expect_json_422="--expect-json-422" in sys.argv[5:])
     elif cmd == "check":
         print("ok")
     elif cmd == "consume":

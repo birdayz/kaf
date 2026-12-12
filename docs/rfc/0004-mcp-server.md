@@ -170,7 +170,13 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   Tunnels start on first use (one per distinct `via`, shared by clusters using it)
   and live as long as the server. The Schema Registry clients go through the same
   tunnel as the cluster's brokers, like in the CLI.
-  `kaf mcp install` repeats `--via` and `--schema-registry` in the client's args.
+  `kaf mcp install` repeats `--via` and `--schema-registry` (also when set through `KAF_VIA` /
+  `KAF_SCHEMA_REGISTRY`) in the client's args, unless the value could carry a secret: it refuses,
+  before printing or writing anything, a Schema Registry URL with userinfo, a query string or a
+  fragment, a `socks5://` or `socks5h://` URL with userinfo, and an `ssh://` URL with a password.
+  The error does not echo the value. Credentials belong in the cluster's config as `env:` or
+  `keyring:` references, selected with `-c`, because the launch args end up in client config files,
+  `--print` output and `claude mcp add-json` argv.
 - **Pagination** cursors are the last name of the previous page, so pages stay
   correct while topics are created or deleted.
 - **`alter_topic_config`** waits (up to 2 s, like `kaf topic set-config`) until a

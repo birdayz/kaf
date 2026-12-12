@@ -463,7 +463,7 @@ impl Config {
         let text = serde_yaml_ng::to_string(self).map_err(|e| err(std::io::Error::other(e)))?;
         let (tmp_path, mut file) = tempfile_in(dir).map_err(err)?;
         // The temporary file holds the whole config, secrets included: it is
-        // removed on every failure path (audit F57).
+        // removed on every failure path.
         let guard = TempGuard(tmp_path);
         file.write_all(text.as_bytes()).map_err(err)?;
         file.sync_all().map_err(err)?;
@@ -684,7 +684,7 @@ clusters:
     #[test]
     fn failed_save_leaves_no_temporary_file() {
         // A directory at the target makes the final rename fail (on Unix and
-        // Windows) after the temporary file was written (audit F57).
+        // Windows) after the temporary file was written.
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("config");
         fs::create_dir(&target).unwrap();

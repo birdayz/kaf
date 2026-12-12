@@ -335,7 +335,7 @@ pub async fn serve_stdio(server: KafServer) -> Result<(), ServeError> {
 }
 
 /// Retry advice after a deadline. A mutation may already have been applied
-/// when the future was dropped, so non-idempotent ones must be checked first (review F68).
+/// when the future was dropped, so non-idempotent ones must be checked first.
 fn timeout_hint(read_only: bool, idempotent: bool) -> &'static str {
     if read_only || idempotent {
         "the cluster may be slow or unreachable; narrow the request, retry once, or call diagnose"

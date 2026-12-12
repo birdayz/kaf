@@ -345,7 +345,7 @@ pub fn plan(app: &App, p: &PlanState, area: Rect, buf: &mut Buffer) {
     let x = r.x + 2;
     let w = r.width.saturating_sub(4);
     let mut y = r.y + 1;
-    // The popup height is clamped on short terminals: never write past it (audit F35).
+    // The popup height is clamped on short terminals: never write past it.
     let bottom = r.bottom().saturating_sub(1);
     let changes = p.plan.changes();
     let mut summary = vec![

@@ -140,7 +140,7 @@ pub async fn sweep(brokers: &str, opts: &SweepOptions) -> Result<Report, String>
         if is_stale(&t, opts, now) == Some(true) {
             stale_topics.push(t);
         } else if unknown_age(&t, opts) {
-            // Not young names (audit F69): those have a known age.
+            // Not young names: those have a known age.
             report.unknown_age += 1;
         }
     }

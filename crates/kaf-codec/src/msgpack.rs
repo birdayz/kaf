@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_strings_are_lossy_not_null() {
-        // audit F54
+        // Invalid UTF-8 becomes U+FFFD instead of null.
         assert_eq!(
             decode(&[0xa2, 0xff, 0xfe]).unwrap(),
             json!("\u{fffd}\u{fffd}")

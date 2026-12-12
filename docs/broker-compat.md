@@ -1,7 +1,8 @@
 # Broker compatibility
 
-Measured 2026-12-08 against real brokers in Docker, one at a time, with kaf at
-`wip/compat` (krafka 0.33.1, which officially targets Apache Kafka 3.9+). Each broker
+The table records the 2026-12-08 runs against real brokers in Docker, with the
+2026-12-12 Redpanda 23.x findings in notes 11 and 13. kaf uses krafka 0.33.1,
+which officially targets Apache Kafka 3.9+. Each broker
 got the `kaf-client`, `kaf-core`, `kaf` (CLI), `kaf-mcp`, `kaf-doctor` and `kaf-tui`
 integration tests (`KAF_TEST_BROKERS` = that broker; the TUI's live test is the `kaf ui`
 check) and a scripted smoke test of every CLI command (nodes, topics, topic
@@ -10,9 +11,12 @@ describe/commit/delete-offsets/peek/delete, consume incl. `-g`, `--read-committe
 timestamps, produce incl. all compressions, `--acks leader`, tombstone and
 `--transactional-id`, query, doctor).
 
-**Recommended minimum: Apache Kafka 2.4** (everything works, tested). Kafka 2.2/2.3 are
-usable with the gaps listed below; before 2.2 consumer groups do not work. Redpanda:
-23.2+ in full; 23.1 lacks only `topic truncate`. The 2.1–2.3 limits follow from the API
+**Recommended minimum: Apache Kafka 2.4** for the CLI. Disk caching requires
+topic IDs (Kafka 2.8+); on older brokers kaf reads directly from the broker.
+Kafka 2.2/2.3 are usable with the gaps listed below; before 2.2 consumer groups
+do not work. Redpanda 23.1 lacks `topic truncate`, and both 23.x rows have
+limitations on group offset deletion and Schema Registry support (notes 11 and 13).
+The 2.1–2.3 limits follow from the API
 versions krafka requires and were each confirmed on a real broker, but 2.2 itself was
 not run.
 
@@ -32,7 +36,7 @@ Legend: ✅ works · ⚠️ degraded (see note) · ❌ fails with a clear error
 | query | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | groups / group describe / peek / topic lag | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | group commit (admin, empty group) | ✅ | ⚠️ 8 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| group delete-offsets | ❌ 9 | ❌ 9 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| group delete-offsets | ❌ 9 | ❌ 9 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ 13 | ⚠️ 13 |
 | group delete | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `kaf ui` (live test), MCP tools | ➖ | ➖ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 1 | ✅ 1 |
 | Test suites (client/core/cli/mcp/doctor/tui) | ➖ | ➖ | 1 fail 10 | pass | pass | pass | pass | pass | pass except truncate 5 | pass 11 |
@@ -78,14 +82,21 @@ Notes:
    (LeaveGroup is not honored; the group is Stable until the session times out), so a
    `group commit`/`delete` within that window gives `NON_EMPTY_GROUP`. Not seen on 2.4+.
 9. OffsetDelete needs Kafka 2.4.
-10. Kafka 2.4: the one failing test asserted a topic ID (topic IDs need 2.8). Everything
-    else passed. The test now skips that assertion with `KAF_TEST_NO_TOPIC_IDS=1`
-    (added after the run; not re-run on 2.4).
-11. Redpanda 23.3 has no topic IDs and no KIP-848; the tests accept both.
+10. Kafka 2.4: the one failing test asserted a topic ID. On rows with
+    `KAF_TEST_NO_TOPIC_IDS=1` the cache tests now check the broker-only path
+    if no IDs are returned. The original 2.4 measurement predates this change.
+11. Redpanda 23.1.21 and 23.3.18 have no topic IDs. Their registries reject
+    JSON Schema registration (HTTP 422) and listing subjects within a context
+    (HTTP 404). Use flat subjects with Avro or Protobuf on these versions.
+    Redpanda 23.3 also lacks KIP-848.
 12. `kaf doctor` failed on Kafka before 2.4 ("CompactArray length is negative"): those
     brokers answer ApiVersions v3 with UNSUPPORTED_VERSION in the v0 body layout, which
     doctor's raw wire client decoded with the v3 layout before it could retry at v0. kaf
     bug, fixed in `kaf-doctor/src/wire.rs` (verified on 2.3; 2.1 shares the path).
+13. Redpanda 23.1.21 and 23.3.18 refuse OffsetDelete for groups created only by
+    admin commits, even when `group describe` shows Empty with no members.
+    The broker returns `GROUP_SUBSCRIBED_TO_TOPIC` and leaves the offsets intact.
+    Do not delete the whole group unless you intend to remove **all** its offsets.
 
 ## Differences that are not bugs
 

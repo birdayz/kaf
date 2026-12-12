@@ -1,4 +1,4 @@
-//! End-to-end tests of consume/produce/query against a real broker. Skipped
+//! End-to-end tests of consume/produce/query. Broker tests are skipped
 //! unless KAF_TEST_BROKERS is set (e.g. `localhost:9092`).
 
 use std::io::Write;
@@ -682,10 +682,38 @@ async fn consume_max_messages_zero_prints_nothing() {
     assert!(out.is_empty());
 }
 
-/// `--max-messages 0` must not join a group (that would rebalance its
-/// members) or commit offsets, with or without --follow.
+/// A group can look empty after a transient join and exit. Check the
+/// socket as well: there must be no connection, let alone a JoinGroup.
+#[test]
+fn consume_max_messages_zero_never_connects() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let env = Env::new(listener.local_addr().unwrap().to_string());
+    for follow in [false, true] {
+        let mut args = vec![
+            "consume",
+            "topic",
+            "-g",
+            "group",
+            "--commit",
+            "--max-messages",
+            "0",
+        ];
+        if follow {
+            args.push("-f");
+        }
+        let (out, err, status) = kaf_bounded(&env, &args, 10);
+        assert_eq!(status, Some(true), "follow={follow}: {err}");
+        assert!(out.is_empty());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
 #[tokio::test]
-async fn consume_max_messages_zero_never_joins_a_group() {
+async fn consume_max_messages_zero_leaves_group_offsets_untouched() {
     let Some(b) = brokers() else { return };
     let env = Env::new(b.clone());
     let t = env.topic("maxzero-grp", 1).await;

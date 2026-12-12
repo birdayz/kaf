@@ -2,19 +2,73 @@
 
 The native kaf app is built with [GPUI](https://gpui.rs), Zed's UI framework
 ([framework decision](../rfc/0003-tui-and-gui.md#decision-2026-12-12)). The source is in
-`crates/kaf-app-gpui` (binary `kaf-app-gpui`). This page includes the original prototype measurements.
+`crates/kaf-app-gpui` (binary `kaf-app-gpui`). It is a preview: it is built from the workspace,
+but no release artifact exists yet. This page has three parts: how to use it, what it cannot do
+today, and, below the line, the report of the prototype it grew from (kept for its measurements and
+design notes; the numbers there describe the prototype, not the current code).
 
-The preview honors `current-cluster`, `--cluster`, and `via` routes for Kafka and Schema Registry.
-`--via` or `KAF_VIA` overrides all configured routes (`direct` disables tunnels).
-Real streams start at the earliest available record, or near the selected group offset.
-At one million records or a 512 MiB buffer budget, the tail stops with a notice. Buffered
-records stay browsable; newer records are not loaded. This is not a limit on process RSS.
-Use `--licenses` for the bundled font and icon licenses.
+## Run it
 
-The spike started as the RFC mock (cluster sidebar → topics → message browser) and was then
-grown into a small real app: **Consumer groups** and **Schemas** views with mutations, tested
-against real Kafka, Redpanda and a Schema Registry and attacked by a QA agent (two rounds,
-fixes folded in; see "QA" below).
+Build dependencies for Linux are in [ci.md](../ci.md#desktop-app-gpui)
+(`scripts/ci/gpui-deps.sh`).
+
+```sh
+cargo run --release -p kaf-app-gpui                              # clusters from ~/.kaf/config
+cargo run --release -p kaf-app-gpui -- --synthetic               # generated data, no broker needed
+cargo run --release -p kaf-app-gpui -- --synthetic --cluster staging --view groups
+cargo run --release -p kaf-app-gpui -- --synthetic --subject orders-value@3 --diff split --light
+cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, tail
+```
+
+- The config file is `--config PATH`, `KAF_CONFIG` or `~/.kaf/config`, as in the CLI. The app starts
+  on `current-cluster`; `--cluster NAME` selects another one.
+- Kafka and Schema Registry connections follow the cluster's `via` route. `--via` or `KAF_VIA`
+  overrides all configured routes (`direct` disables tunnels).
+- Message streams start at the earliest available record, or near the selected group offset.
+  At one million records or a 512 MiB buffer budget the tail stops with a notice. Buffered
+  records stay browsable; newer records are not loaded. This is not a limit on process memory.
+- `--synthetic` generates 10,000 topics, a 1M-record stream at 5k records/s, about 5,200 groups
+  (one with 4,000 partitions, a read-only production cluster, an unreachable DR cluster) and 5,000
+  subjects. `--registry-fault down|401|503|garbage|missing` simulates registry failures.
+- The theme starts dark unless the OS explicitly prefers light; `--dark` and `--light` override, and
+  the toggle (sidebar, Ctrl+Shift+L, palette) stores the choice in `~/.config/kaf/app.json`.
+- `--licenses` prints the licenses of the bundled fonts and icons.
+- Ctrl+K opens the command palette; Ctrl+1/2/3 switch between topics, groups and schemas.
+  Mutations (reset offsets, delete offsets, delete group) always ask for confirmation, show a plan
+  where the CLI does, and are disabled on clusters marked `read-only: true`.
+
+## Current limits
+
+- Exercised on Linux/Wayland only (sway). X11 is built but not tested; Windows and macOS are not
+  exercised. Client-side window decorations (for example on GNOME) are untested.
+- Live tail at 5,000 records/s on top of a 1M-record buffer costs about 19 ms of frame CPU time,
+  above a 60 fps budget; at 100 records/s it is within budget.
+- Not verified with a screen reader, and input methods (IME) are not tested. The text field is a
+  small single-line input: no undo/redo, word movement, or multi-line.
+- Table, JSON tree and schema text cannot be selected; use the copy buttons.
+- Pointer-driven paths were not driven in automated checks (the headless display has no pointer).
+- gpui is pinned to a weekly snapshot (`gpui-pre =0.3.14`), so upgrades are manual.
+
+## Tests
+
+- Unit and view-logic tests (roughly 60) run in the normal suite, including gpui's headless
+  `TestAppContext` (no window, no GPU). They feed messages to the real `KafApp`, inspect the commands
+  it sends and render every view through the test platform.
+- 15 tests talk to real brokers and registries (`KAF_TEST_BROKERS`, `KAF_TEST_REDPANDA_BROKERS`,
+  `KAF_TEST_SCHEMA_REGISTRY`); they skip when the variables are unset and clean up through
+  `kaf-testkit` (prefix `gpui-it-`). The ordinary suite uses a 32-partition group. The
+  3,000-partition group test is `#[ignore]`d and runs only in CI's separate step
+  (see [ci.md](../ci.md#desktop-app-gpui)).
+
+---
+
+# Prototype report (historical)
+
+The rest of this page is the report written when the app was a prototype. It started as the RFC mock
+(cluster sidebar, topics, message browser) and grew into Consumer groups and Schemas views with
+mutations, tested against real Kafka, Redpanda and a Schema Registry and attacked in two rounds of
+QA (see "QA" below). Counts, sizes and timings in it were measured on the prototype and are not kept
+up to date.
 
 ## What was built
 
@@ -66,16 +120,6 @@ fixes folded in; see "QA" below).
   (one with 4,000 partitions, a read-only prod cluster, an unreachable DR cluster) and 5k subjects
   (refs, soft-deleted versions, contexts), with `--registry-fault down|401|503|garbage|missing`.
 
-Run it:
-
-```sh
-cargo run --release -p kaf-app-gpui                              # clusters from ~/.kaf/config
-cargo run --release -p kaf-app-gpui -- --synthetic               # scale data, no broker needed
-cargo run --release -p kaf-app-gpui -- --synthetic --cluster staging --view groups
-cargo run --release -p kaf-app-gpui -- --synthetic --subject orders-value@3 --diff split --light
-cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, tail
-```
-
 ## Screenshots
 
 1920×1080, scale 1, headless sway on the RX 7900 XTX (RADV, GLES2 compositor), release build,
@@ -103,8 +147,7 @@ No screen recordings.
 ## Measurements
 
 Machine: AMD RX 7900 XTX (Vulkan/RADV), release build (`lto = "thin"`, `codegen-units = 1`,
-stripped), run in a headless sway (wlroots GLES2) on a **shared, busy machine** (other agents
-building and testing): treat CPU figures as ±30 %.
+stripped), run in a headless sway (wlroots GLES2) while other builds were running: treat CPU figures as ±30 %.
 
 | Metric | Result |
 |---|---|
@@ -121,8 +164,7 @@ building and testing): treat CPU figures as ±30 %.
 | Group detail with 3,000 partitions, real Kafka | list+plan+apply 147 ms; describe + lag + render data 116 ms |
 | 1,500 real groups listed (list + describe + lag), local Kafka | 348 ms total (0.23 ms per group); creating them took 11.7 s |
 | 1,200 real subjects: list / enrich (type, latest, id, refs) | 3.5 ms / 175 ms on a local Redpanda registry |
-| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf; 29.5 MB for the iced spike, which has fewer features) |
-| Lines of Rust (rustfmt-expanded builder chains inflate this) | 17.2k total: views ~9.3k (app 3.9k, groups 3.0k, schemas 2.1k, widgets 0.3k), backends + synthetic data + models 3.8k, text input 0.6k, JSON/theme/glue 0.7k, tests 2.6k (in separate files plus inline) |
+| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf; an iced prototype with fewer features was 29.5 MB) |
 | Build | clean release ≈ 5 min with `-j 4` (gpui and ~150 more crates); incremental release of this crate ≈ 2 min |
 
 **Frame intervals are not reported.** On the headless compositors available here the frame
@@ -138,7 +180,7 @@ a less rich row while tailing, or a pre-shaped row cache. Not done.
 
 ## Tests
 
-- **55 unit and view-logic tests**, including **gpui's headless `TestAppContext`** (no window, no GPU):
+- **About 60 unit and view-logic tests**, including **gpui's headless `TestAppContext`** (no window, no GPU):
   messages are fed to the real `KafApp` the way the backend would, the commands it sends are
   inspected, and every view is rendered through the test platform. Covered: list filter / sort /
   selection across refreshes; Unicode filters; groups surviving outages and partial failures;
@@ -146,12 +188,12 @@ a less rich row while tailing, or a pre-shaped row cache. Not done.
   (plan → arm → apply, refusal, read-only, delete confirmations); diff hunks, intra-line
   highlights, wrapping, change navigation; registry failure classification; config path handling;
   theme preference parsing.
-- **13 integration tests against real brokers and registries** (`KAF_TEST_BROKERS`,
+- **15 integration tests against real brokers and registries** (`KAF_TEST_BROKERS`,
   `KAF_TEST_REDPANDA_BROKERS`, `KAF_TEST_SCHEMA_REGISTRY`; skipped when unset; cleanup via
   kaf-testkit, prefix `gpui-it-`): group lifecycle with live krafka members (join, **rebalance** to two
   members, refusals while non-empty, reset with preview + shift + latest + time targets, read-only
   refusal, delete offsets and group) on Kafka 4.1 **and** Redpanda; group deleted between list and detail;
-  a **3,000-partition** group; **1,500 groups**; Avro, JSON Schema and **Protobuf with references**,
+  a **3,000-partition** group (ignored by default, run in CI's separate step; the ordinary suite uses 32 partitions); **1,500 groups**; Avro, JSON Schema and **Protobuf with references**,
   soft-deleted versions, compatibility and mode; **1,200 subjects**; registry down, **401**, **503**,
   garbage body (fake HTTP servers), not configured; schema chips on real wire-format records.
 - Not testable here: killing a broker (the QA agent did it with toxiproxy), pointer-driven paths
@@ -159,7 +201,7 @@ a less rich row while tailing, or a pre-shaped row cache. Not done.
 
 ## QA
 
-Two rounds by a separate QA agent against real clusters with chaos injection (report on `wip/qa`).
+Two rounds by a separate QA agent against real clusters with chaos injection.
 No critical bug; the majors were: schemas shown minified on one line (fixed: pretty-print + line diff),
 the group list wiped by a broker outage (fixed: last rows kept, stale/offline markers), Unicode
 filters never matching (fixed: char-based matching), silent partial failures (fixed: per-group
@@ -175,7 +217,7 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 
 - gpui integrates **AccessKit** (the `accesskit` crate, `accesskit_unix` / AT-SPI on Linux); elements take
   `.role()`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. iced has nothing
-  comparable upstream. The spike labels rows (cluster, topic, group, partition, subject, version, record),
+  comparable upstream. The prototype labels rows (cluster, topic, group, partition, subject, version, record),
   buttons, switches, palette options and nav links.
 - **Not verified with a screen reader** (no Orca run). Open questions: whether a 1M-row virtualized
   list exposes a usable tree (only visible rows exist), whether `StyledText` content is exposed,
@@ -189,7 +231,7 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 
 ## IME and text input
 
-- gpui has **no text field widget**. The spike carries a ~600-line single-line input adapted from gpui's
+- gpui has **no text field widget**. The prototype carries a ~600-line single-line input adapted from gpui's
   `input` example (cursor, selection, clipboard, mouse selection, UTF-16 `EntityInputHandler` with
   marked text, i.e. the IME hook). **IME not tested** (no input method here). Missing: undo/redo, word
   movement/deletion, double-click select, horizontal scrolling of long text, multi-line.
@@ -201,7 +243,7 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 ## Wayland, HiDPI, dark mode
 
 - Native Wayland (X11 also built); `app_id` set; works tiled, floating, fullscreen on sway. gpui asks for
-  server-side decorations and falls back to client-side ones; the spike draws title-bar drag,
+  server-side decorations and falls back to client-side ones; the prototype draws title-bar drag,
   double-click maximize, a window menu, min/max/close and a resize band for the CSD case
   (**untested** on a CSD compositor such as GNOME; no app-drawn shadow).
 - HiDPI: crisp at output scale 2 (crops above), logical-pixel layout, nothing to do per view.
@@ -213,13 +255,13 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 
 1. **Which gpui?** crates.io `gpui` 0.2.2 is stale (Oct 2025); current gpui ships as weekly
    `gpui-pre*` snapshots. 0.3.15/0.3.16 failed to compile on stable rustc 1.99 (unstable
-   `str::trim_prefix`), so the spike pins `=0.3.14`; APIs changed during the spike
+   `str::trim_prefix`), so the app pins `=0.3.14`; APIs changed during the prototype
    (`on_scroll_wheel` → `on_scroll`, `BoxShadow.inset`, `ScrollWheelEvent` → `ScrollEvent`). A git
    dependency on zed is the alternative. No semver promise either way.
 2. **The examples are the documentation.** `examples/` in the crate (input, uniform_list, a11y,
    animation, painting) were the only reference; the Tailwind-like fluent API is quick once known.
 3. **No widgets.** No text input, buttons, dialogs/modals, popovers, tooltips, tabs, segmented controls,
-   scrollbars (uniform_list has none: the spike shows no scrollbar), tables with selection, menus,
+   scrollbars (uniform_list has none: the prototype shows no scrollbar), tables with selection, menus,
    charts. All hand-built here (`app/widgets.rs`, `input.rs`); line and area charts are paths in a canvas.
 4. **Gotchas that cost time:** `KeyBinding::new("secondary-…")` panics on Linux (map the modifier
    yourself); list rows need `w_full()`; `flex` children don't shrink without `min_w_0`; a looping
@@ -229,7 +271,7 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 5. **Ownership/borrowing in render code.** `Entity<T>` + `cx.notify()`, `cx.listener` for every
    handler, and building children while borrowing `self` and `cx` forced splitting render functions
    and cloning small state. A learning curve, not a blocker; large views need components (app.rs is
-   3.9k lines, groups 3k).
+   several thousand lines, as is the groups view).
 6. **Testing is a strength:** `TestAppContext` runs the real views headlessly (focus, actions, rendering,
    subscriptions), which made the view-logic tests above cheap and deterministic.
 7. **Fonts and text:** bundling Inter / JetBrains Mono works; OpenType features (`tnum`) work;

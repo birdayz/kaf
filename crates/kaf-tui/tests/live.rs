@@ -435,7 +435,7 @@ async fn mutations_against_a_real_broker() {
     );
     assert_eq!(plan.changes(), 1);
     // A second preview that finishes later must not replace the plan that was
-    // confirmed (review F5): plans are applied by id.
+    // confirmed: plans are applied by id.
     session.send(Request::PlanReset(
         6,
         ResetSpec {

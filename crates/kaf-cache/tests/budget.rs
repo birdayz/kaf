@@ -129,7 +129,7 @@ fn files_are_private() {
     }
 }
 
-/// Review F2: after a segment is evicted, its known-empty tail must not fall
+/// After a segment is evicted, its known-empty tail must not fall
 /// back to an older segment, so coverage is forgotten up to the next segment.
 #[test]
 fn eviction_forgets_the_whole_span_up_to_the_next_segment() {

@@ -130,7 +130,7 @@ fn local_opts(port: u16) -> ProbeOptions {
     }
 }
 
-/// Audit F20: the Kafka SASL password is never sent to a probed endpoint.
+/// The Kafka SASL password is never sent to a probed endpoint.
 #[tokio::test]
 async fn never_forwards_the_sasl_password() {
     let (port, seen) = spawn_server(
@@ -151,7 +151,7 @@ async fn never_forwards_the_sasl_password() {
     );
 }
 
-/// Audit F21: a 401/403 from an unrelated web server is not a registry.
+/// A 401/403 from an unrelated web server is not a registry.
 #[tokio::test]
 async fn auth_protected_non_registry_is_ignored() {
     let (port, _) = spawn_server("401 Unauthorized", "<html>login</html>").await;

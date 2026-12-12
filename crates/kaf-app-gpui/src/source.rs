@@ -1522,7 +1522,7 @@ mod tests {
         assert!(t.iter().any(|t| t.name == "orders"));
     }
 
-    /// Headless timings for the spike report:
+    /// Headless timings of the data path:
     /// `cargo test --release -p kaf-app-gpui -- --ignored --nocapture headless_timings`.
     #[test]
     #[ignore]

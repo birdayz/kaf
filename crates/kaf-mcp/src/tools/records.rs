@@ -974,7 +974,7 @@ pub async fn produce(ctx: &Ctx, args: ProduceArgs) -> Result<ProduceOutput, Tool
 }
 
 /// Rejects explicit partitions outside `0..n` before anything is written
-/// (review F28: negative values used to pass and fail mid-batch).
+/// (negative values used to pass and fail mid-batch).
 fn check_partitions(topic: &str, records: &[ClientRecord], n: i32) -> Option<ToolError> {
     let p = records
         .iter()

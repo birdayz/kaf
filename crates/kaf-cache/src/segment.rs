@@ -49,7 +49,7 @@ pub(crate) fn key_hash(key: &[u8]) -> u32 {
 
 /// Identity of a file (not of its path): changes when the file is unlinked and
 /// recreated under the same name, which `SegWriter::create` does when it
-/// replaces a segment of the same base (audit/review F7).
+/// replaces a segment of the same base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileId {
     #[cfg(unix)]

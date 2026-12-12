@@ -803,7 +803,7 @@ mod tests {
             "1073741824 (1.0 GiB)"
         );
         assert_eq!(human_config("cleanup.policy", "compact"), "compact");
-        // Audit F73.
+        // Negative sentinel values read as "same as retention".
         assert_eq!(
             human_config("local.retention.ms", "-2"),
             "-2 (same as retention)"

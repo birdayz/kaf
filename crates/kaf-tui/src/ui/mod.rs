@@ -678,7 +678,7 @@ fn palette(app: &mut App, p: &crate::app::Palette, area: Rect, buf: &mut Buffer)
         "─".repeat(usize::from(r.width.saturating_sub(2))),
         s.border(),
     );
-    // Only draw the rows the (clamped) popup has room for (audit F36).
+    // Only draw the rows the (clamped) popup has room for.
     let room = inner.height.saturating_sub(2);
     if room == 0 {
         return;
