@@ -33,8 +33,8 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: false
-      - run: uv run --locked site/build.py
-      - run: uv run --locked site/test.py
+      - run: uv run --locked --project site site/build.py
+      - run: uv run --locked --project site site/test.py
       - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           # Don't exclude target/ as the Markdown-only .lychee.toml does.

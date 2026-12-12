@@ -11,7 +11,7 @@
 #   docs         links and anchors in README.md and docs/                 Linux
 #   workflows    actionlint, zizmor, shellcheck                           Linux
 #
-# Elsewhere: compat.yml (broker versions, weekly), packaging.yml (AUR, installers,
+# Elsewhere: pages.yml (documentation site), compat.yml (weekly brokers), packaging.yml (AUR, installers,
 # Homebrew, Docker; on packaging changes), audit.yml (weekly advisories and external links),
 # release.yml and publish.yml. See docs/ci.md.
 name: CI

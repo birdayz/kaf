@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["jinja2>=3.1.6", "markdown-it-py>=4.0"]
-# ///
 """Render the user-facing Markdown as a standalone GitHub Pages project site."""
 
 import json
@@ -31,8 +27,7 @@ PAGES = {
 }
 
 
-def content(source):
-    text = (ROOT / source).read_text()
+def content(source, text):
     if source == "README.md":
         # Reuse the install and live-tested quick start, without the GitHub masthead.
         text = "# Getting started\n\n" + text[text.index("## Install"):text.index("## Terminal UI")]
@@ -71,9 +66,9 @@ def highlight(code, language, _attrs):
     return escape(code)
 
 
-def render(source, index):
+def render(source, text, index):
     md = MarkdownIt("commonmark", {"html": False, "highlight": highlight}).enable(["table", "strikethrough"])
-    tokens = md.parse(content(source))
+    tokens = md.parse(content(source, text))
     filename, title = PAGES[source]
     ids = set()
     for i, token in enumerate(tokens):
@@ -118,10 +113,10 @@ def build():
     index = []
     for source, (filename, title) in PAGES.items():
         html = env.get_template("docs.html").render(title=title, source=source, filename=filename,
-                                                    article=render(source, index))
+                                                    article=render(source, (ROOT / source).read_text(), index))
         (OUT / filename).write_text(html)
     (OUT / "search.json").write_text(json.dumps(index, ensure_ascii=False))
-    install = re.search(r"^cargo install .+$", content("README.md"), re.M)[0]
+    install = re.search(r"^cargo install .+$", (ROOT / "README.md").read_text(), re.M)[0]
     (OUT / "index.html").write_text(env.get_template("home.html").render(
         title="Apache Kafka in your terminal", filename="index.html", install=install))
     print(f"Built {len(PAGES) + 1} pages and indexed {len(index)} sections in {OUT}")

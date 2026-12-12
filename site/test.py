@@ -1,19 +1,15 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["playwright==1.66.0"]
-# ///
 """Exercise the published files at the Pages project path, not the domain root."""
 
 import json
 import shutil
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
-OUTPUT = Path(__file__).resolve().parents[1] / "target/site/kaf"
+from build import OUT as OUTPUT, link, render
+
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
 INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
 QUICK_START = """kaf topic create demo-orders
@@ -27,6 +23,27 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
 
+def check_generator():
+    index = []
+    html = render("CHANGELOG.md", """# Changelog
+## [Unreleased]
+### Changed
+## [2.4.0] - 2027-01-15
+### Changed
+
+[Unreleased]: https://example.org/future
+[2.4.0]: https://example.org/tag
+""", index)
+    assert 'href="https://example.org/tag"' in html and "example.org/future" not in html
+    assert index[3]["title"] == "2.4.0 - 2027-01-15"
+    assert index[3]["url"] == "changelog.html#240---2027-01-15"
+    assert [i["url"] for i in index if i["title"] == "Changed"] == [
+        "changelog.html#changed", "changelog.html#changed-1"
+    ]
+    assert link("docs/user-guide.md", "../README.md#install") == "start.html#install"
+    assert link("docs/user-guide.md", "#pipelines") == "#pipelines"
+
+
 def check_pages(page, url):
     assert {p.name for p in OUTPUT.glob("*.html")} == PAGES
     headings = []
@@ -34,10 +51,11 @@ def check_pages(page, url):
         page.goto(url + name)
         expect(page.locator("h1")).to_have_count(1)
         page.evaluate("document.fonts.ready")
-        assert page.evaluate("[...document.fonts].every(font => font.status === 'loaded')"), name
+        fonts = page.evaluate("[...document.fonts].filter(f => f.status === 'loaded').map(f => f.family + ':' + f.weight)")
+        assert {"Inter:normal", "Inter:600 800", "JetBrains:normal"} <= set(fonts), (name, fonts)
         assert page.evaluate("[...document.images].every(img => img.naturalWidth > 0)"), name
         assert "<!-- check" not in page.locator("main").inner_text()
-        for anchor, text in page.locator("article :is(h1,h2,h3)").evaluate_all(
+        for anchor, text in page.locator("article :is(h1,h2,h3,h4,h5,h6)").evaluate_all(
             "els => els.map(el => [el.id, el.textContent])"
         ):
             assert anchor
@@ -47,16 +65,21 @@ def check_pages(page, url):
             page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (name, width)
             assert page.locator("article pre, article table").evaluate_all(
-                "els => els.every(el => el.scrollWidth <= el.clientWidth || el.tabIndex === 0)"
+                "els => els.every(el => (el.scrollWidth > el.clientWidth) === (el.tabIndex === 0))"
             ), (name, width)
     index = json.loads((OUTPUT / "search.json").read_text())
     assert len({url for url, _ in headings}) == len(headings)
     assert sorted(headings) == sorted((item["url"], item["title"]) for item in index)
-    assert ("changelog.html#changed", "Changed") in headings
-    assert ("changelog.html#changed-1", "Changed") in headings
 
 
 def check_articles(page, url):
+    page.goto(url + "brokers.html")
+    matrix = page.locator("article table").first
+    expect(matrix.locator("thead")).to_contain_text("Kafka 2.1")
+    expect(matrix.locator("thead")).to_contain_text("Redpanda 23.3")
+    headers = matrix.locator("th").all_text_contents()
+    row = matrix.locator("tr").filter(has_text="topic truncate").locator("td")
+    expect(row.nth(headers.index("Redpanda 23.1"))).to_contain_text("❌ 5")
     page.goto(url + "desktop.html")
     expect(page.locator("article")).to_contain_text("cargo run --release -p kaf-app-gpui")
     expect(page.locator("#current-limits")).to_be_visible()
@@ -64,6 +87,9 @@ def check_articles(page, url):
     page.goto(url + "migration.html")
     expect(page.locator("td").filter(has_text="--acks leader")).to_contain_text("--acks none (both disable idempotence)")
     page.goto(url + "changelog.html")
+    expect(page.locator("#unreleased")).to_be_visible()
+    expect(page.locator("h2").filter(has_text="2.0.0")).to_be_visible()
+    expect(page.locator("article li").filter(has_text="kaf ui --demo").first).to_be_visible()
     expect(page.locator('h2:has-text("Unreleased") a')).to_have_count(0)
     page.goto(url + "start.html")
     expect(page.locator("article")).to_contain_text(INSTALL)
@@ -117,6 +143,14 @@ def copy(page, container, expected):
 
 
 def check_navigation(page, url):
+    page.set_viewport_size({"width": 375, "height": 800})
+    for path, selector in [("brokers.html", "article table"), ("start.html", "pre:has(.language-console)")]:
+        page.goto(url + path)
+        area = page.locator(selector).first
+        area.focus()
+        page.keyboard.press("ArrowRight")
+        page.wait_for_function("el => el.scrollLeft > 0", arg=area.element_handle())
+    page.set_viewport_size({"width": 1280, "height": 800})
     page.goto(url + "guide.html#configuration")
     yaml = page.locator(".snippet:has(.language-yaml)")
     copy(page, yaml, yaml.locator("code").text_content().rstrip())
@@ -148,7 +182,8 @@ def check_search(page, url):
     query = page.get_by_role("searchbox")
     expect(query).to_be_focused()
     assert len(requests) == 1
-    requests[0].fulfill(status=503)
+    expect(page.locator("#results")).to_contain_text("Loading")
+    requests[0].fulfill(status=503, json=[])
     expect(page.locator("#results")).to_contain_text("Could not load")
     page.get_by_role("button", name="Close search").click()
     page.unroute("**/search.json")
@@ -175,14 +210,18 @@ def check_search(page, url):
     page.keyboard.press("ArrowDown")
     page.keyboard.press("ArrowDown")
     expect(results.nth(1)).to_be_focused()
-    target = results.nth(1).get_attribute("href")
+    expect(results.first).to_have_attribute("href", "guide.html#consumer-groups")
+    expect(results.first.locator("small")).to_have_text("User guide")
+    expect(results.nth(1)).to_have_attribute("href", "migration.html#consumer-groups")
+    expect(results.nth(1).locator("small")).to_have_text("Migrating from 0.2")
     page.keyboard.press("Enter")
-    page.wait_for_url(url + target)
+    page.wait_for_url(url + "migration.html#consumer-groups")
     expect(page.locator("dialog")).to_be_hidden()
 
 
-def check_restricted_browser(browser, url):
+def check_restricted_browser(browser, url, errors):
     page = browser.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
     page.add_init_script("Object.defineProperty(window, 'localStorage', {get: () => {throw Error()}})")
     page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true})")
     page.goto(url)
@@ -192,6 +231,7 @@ def check_restricted_browser(browser, url):
     check_theme(page, "light")
     page.close()
     page = browser.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
     page.add_init_script("navigator.clipboard.writeText = async () => {throw Error()}")
     page.goto(url)
     page.locator(".install button").click()
@@ -219,11 +259,12 @@ def check(browser, url):
     check_home(page, url)
     check_navigation(page, url)
     check_search(page, url)
-    check_restricted_browser(browser, url)
+    check_restricted_browser(browser, url, errors)
     assert not errors, errors
 
 
 if __name__ == "__main__":
+    check_generator()
     handler = partial(Handler, directory=OUTPUT.parent)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, sync_playwright() as pw:
         Thread(target=server.serve_forever, daemon=True).start()

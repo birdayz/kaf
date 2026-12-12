@@ -20,11 +20,11 @@ The site renders the README, user guide, desktop instructions, migration guide, 
 changelog. Edit those Markdown files rather than the generated HTML. Templates and styles live
 in `site/`. Run these commands from the repository root with [uv](https://docs.astral.sh/uv/).
 The browser check uses `google-chrome` or `chromium` on `PATH`, or Playwright’s own browser
-(`uv run --with playwright==1.66.0 playwright install chromium`).
+(`uv run --locked --project site playwright install chromium`).
 
 ```sh
-uv run --locked site/build.py
-uv run --locked site/test.py
+uv run --locked --project site site/build.py
+uv run --locked --project site site/test.py
 python3 -m http.server 8000 --bind 127.0.0.1 --directory target/site
 ```
 

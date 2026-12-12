@@ -1,0 +1,8 @@
+[project]
+name = "kaf-docs"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = ["jinja2>=3.1.6", "markdown-it-py>=4.0"]
+
+[dependency-groups]
+dev = ["playwright==1.66.0"]
