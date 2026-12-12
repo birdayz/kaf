@@ -1,8 +1,9 @@
 [package]
 name = "kaf-app-gpui"
-description = "Throwaway gpui spike of the kaf desktop app (RFC 0003 \"Spikes\")"
+description = "kaf desktop app (gpui): clusters, topics, message browser, consumer groups, schemas"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
