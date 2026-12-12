@@ -14,12 +14,19 @@
 # built (dist/linux_amd64/kaf, dist/linux_arm64/kaf) instead of compiling again.
 
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev
+# gcc: ring and mimalloc compile C; musl-dev: libc headers. Both are in the image already
+# (kept explicit: the build breaks without them).
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /src
-COPY . .
-# Official musl targets link statically by default. The cache mounts keep
+# Only what the build reads: the workspace (vendor/krafka is [patch.crates-io]'d in).
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY vendor vendor
+COPY LICENSE README.md ./
+# Official musl targets link statically by default; strip at link time like release.yml does
+# (the release profile's strip = true only removes debug info on musl). The cache mounts keep
 # repeated local builds fast; nothing from them ends up in the image.
-ENV CARGO_BUILD_BUILD_DIR=/cache/target CARGO_TARGET_DIR=/cache/target
+ENV CARGO_BUILD_BUILD_DIR=/cache/target CARGO_TARGET_DIR=/cache/target RUSTFLAGS="-C link-arg=-s"
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/cache/target \
     cargo build --release --locked -p kaf \
@@ -32,6 +39,7 @@ ENTRYPOINT ["/usr/local/bin/kaf"]
 LABEL org.opencontainers.image.title="kaf" \
       org.opencontainers.image.description="Kafka CLI, terminal UI and MCP server" \
       org.opencontainers.image.source="https://github.com/birdayz/kaf" \
+      org.opencontainers.image.documentation="https://github.com/birdayz/kaf/blob/rust-rewrite/README.md" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 FROM base AS prebuilt

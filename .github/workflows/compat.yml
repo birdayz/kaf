@@ -40,9 +40,8 @@ jobs:
         env:
           WANT: ${{ inputs.brokers }}
         run: |
-          rows=$(scripts/ci/broker.sh names)
-          if [ -n "$WANT" ]; then rows=$(printf '%s\n' $WANT); fi
-          echo "matrix=$(printf '%s\n' $rows | jq -R . | jq -sc '{broker: .}')" >> "$GITHUB_OUTPUT"
+          if [ -n "$WANT" ]; then rows=$(tr -s ' ,' '\n' <<< "$WANT"); else rows=$(scripts/ci/broker.sh names); fi
+          echo "matrix=$(jq -R . <<< "$rows" | jq -sc '{broker: .}')" >> "$GITHUB_OUTPUT"
 
   compat:
     name: ${{ matrix.broker }}

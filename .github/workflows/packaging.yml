@@ -8,7 +8,7 @@ name: Packaging
 on:
   push:
     branches: [master, rust-rewrite]
-    paths: &paths
+    paths:
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
@@ -19,7 +19,16 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/publish.yml"
   pull_request:
-    paths: *paths
+    paths:
+      - "packaging/**"
+      - "scripts/ci/**"
+      - "crates/xtask/**"
+      - "assets/brand/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/packaging.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/publish.yml"
   workflow_dispatch:
 
 concurrency:
@@ -95,7 +104,9 @@ jobs:
           if [ "${{ matrix.package }}" = kaf-git ]; then
             cp packaging/aur/kaf-git/PKGBUILD /pkg/PKGBUILD
             # Build this checkout instead of the published repository.
-            sed -i "s|git+https://github.com/birdayz/kaf.git|git+file://$PWD#commit=$(git rev-parse HEAD)|" /pkg/PKGBUILD
+            # shellcheck disable=SC2016  # $url is a PKGBUILD variable, not ours
+            sed -i 's|git+$url.git|git+file://'"$PWD"'#commit='"$(git rev-parse HEAD)"'|' /pkg/PKGBUILD
+            grep -q "git+file://" /pkg/PKGBUILD
           else
             cp "rendered/${{ matrix.package }}.PKGBUILD" /pkg/PKGBUILD
           fi
@@ -112,7 +123,7 @@ jobs:
         working-directory: /pkg
         run: |
           namcap PKGBUILD | tee /tmp/namcap.txt
-          ! grep -E "(^| )E: " /tmp/namcap.txt
+          if grep -E "(^| )E: " /tmp/namcap.txt; then exit 1; fi
       # The release assets of a real tag do not exist yet, so only kaf-git (source) is built.
       - name: Build kaf-git from this checkout
         if: matrix.package == 'kaf-git'
@@ -123,7 +134,7 @@ jobs:
         working-directory: /pkg
         run: |
           namcap ./*.pkg.tar.zst | tee /tmp/namcap-pkg.txt
-          ! grep -E "(^| )E: " /tmp/namcap-pkg.txt
+          if grep -E "(^| )E: " /tmp/namcap-pkg.txt; then exit 1; fi
           pacman -U --noconfirm ./*.pkg.tar.zst
           kaf --version
           test -L /usr/bin/kubectl-kaf

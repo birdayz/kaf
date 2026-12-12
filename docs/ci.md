@@ -1,0 +1,71 @@
+# Continuous integration
+
+Workflows in `.github/workflows/`. Every third-party action is pinned to a commit SHA (the version is
+in the comment next to it; Dependabot updates both), every workflow starts from `permissions: contents: read`
+and jobs ask for more only where needed, runs are cancelled when a newer push supersedes them, and
+`actionlint` and `zizmor` check all of this (job `workflows` in `ci.yml`).
+
+| Workflow | When | What |
+|---|---|---|
+| `ci.yml` | push to `rust-rewrite`/`master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows), `integration`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
+| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `Dockerfile`, the release workflows | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, a real build of `kaf-git`), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage |
+| `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
+| `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
+| `release.yml`, `publish.yml` | tags, published releases | [releasing.md](releasing.md) |
+
+## Integration tests
+
+The `integration` job starts the services of `compose.yaml` (the same as local development: `docker
+compose --profile redpanda --profile sasl up -d --wait`): Apache Kafka 4.1 on 9092, Kafka with
+SASL_PLAINTEXT on 9094 (PLAIN, SCRAM-SHA-256/512; user `kaf` / `kaf-secret`), Redpanda on 19092 with its
+Schema Registry on 18081. All suites then run with
+
+```sh
+KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SASL_BROKERS=localhost:9094 \
+KAF_TEST_REDPANDA_BROKERS=localhost:19092 \
+KAF_TEST_SCHEMA_REGISTRY=http://localhost:18081 KAF_TEST_REGISTRY_URL=http://localhost:18081 \
+cargo test --workspace --locked
+```
+
+(without these variables the suites skip; `just test-all` does the same locally). The tests name their
+resources with `kaf-testkit` and delete them when done; afterwards the job runs `kaf-test-sweep` and warns
+about topics or groups that were left behind.
+
+## Broker compatibility
+
+`scripts/ci/broker.sh names|start|env|mode|stop NAME` starts one row of the compatibility table in
+Docker (Confluent Platform images for Kafka 2.1-3.6, `apache/kafka` for 3.7 and 4.1, Redpanda 23.1, 23.3
+and latest). `compat.yml` runs, per row, `scripts/ci/smoke.sh` (a walk through the CLI) and for Kafka 2.4+
+and Redpanda the suites of `kaf-client kaf-core kaf kaf-mcp kaf-doctor kaf-tui`. To reproduce a row:
+
+```sh
+cargo build -p kaf
+scripts/ci/broker.sh start kafka-3.4
+eval "$(scripts/ci/broker.sh env kafka-3.4 | sed 's/^/export /')"
+KAF=target/debug/kaf scripts/ci/smoke.sh
+cargo test -p kaf-client -p kaf-core -p kaf -p kaf-mcp -p kaf-doctor -p kaf-tui
+scripts/ci/broker.sh stop kafka-3.4
+```
+
+## Rust toolchain, MSRV and dependencies
+
+- CI uses the current stable toolchain; `msrv` builds the whole workspace (all targets) with the
+  `workspace.package.rust-version`, and `lint` fails if a workspace crate does not inherit it
+  (`rust-version.workspace = true`), so the field is never "unused".
+- `deny.toml`: permissive licenses only (MPL-2.0 allowed for unmodified dependencies), RustSec advisories
+  and yanked crates are errors, duplicate versions are warnings, only crates.io as a source.
+  `cargo deny check` locally. A new license or an ignored advisory is a reviewed change to `deny.toml`.
+- Caches (`Swatinem/rust-cache`) are written only by runs on the default branches and never in release
+  builds.
+
+## Windows
+
+The Windows unit tests (`check (windows-2022)`) and the PowerShell installer test have not run on a real
+Windows host yet; both are `continue-on-error` until they have been green once. Some integration test
+files use Unix-only APIs, so Windows runs only lib and bin tests.
+
+## Things CI cannot check
+
+First real releases: the signing and attestation steps, the publish workflow (tap, AUR, Krew, ghcr.io) and
+the macOS dmg on a real Mac need a real tag and the repository secrets (see releasing.md). The workflows
+are linted and the scripts they call are tested, but a workflow only proves itself by running.

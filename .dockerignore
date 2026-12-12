@@ -1,4 +1,4 @@
-# Keep the build context small and the image reproducible.
+# Keep the build context small.
 .git
 .cargo
 .github
@@ -6,6 +6,9 @@ target
 # dist/ is deliberately NOT ignored: the prebuilt target copies dist/linux_<arch>/kaf.
 docs
 examples
+tests
+scripts
+packaging
 asciicinema.*
 compose.yaml
 **/*.log

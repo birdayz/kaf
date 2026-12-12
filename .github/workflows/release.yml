@@ -9,7 +9,8 @@
 # (container image, Homebrew tap, AUR, Krew). Running this workflow by hand
 # (workflow_dispatch) is a dry run: it builds and renders, signs and publishes nothing.
 #
-# Why not cargo-dist: see docs/releasing.md.
+# No dependency cache in this workflow on purpose: a poisoned cache must not be able to
+# reach a release binary. Why not cargo-dist: see docs/releasing.md.
 name: Release
 
 on:
@@ -44,9 +45,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: false
       - name: Version, tag and changelog must agree
         id: v
         env:
@@ -109,15 +107,11 @@ jobs:
           toolchain: stable
           targets: >-
             ${{ matrix.target == 'universal-apple-darwin' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-          save-if: false
       - name: Install musl-gcc (ring and mimalloc compile C for musl)
         if: matrix.packages
         env:
           PACKAGES: ${{ matrix.packages }}
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends "$PACKAGES"
 
       # Vendored krafka (vendor/krafka, [patch.crates-io]) and the release profile
       # (opt-level, thin LTO, strip, unwinding panics) come from Cargo.toml; mimalloc is
@@ -219,10 +213,6 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-apple-darwin,aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: desktop-macos
-          save-if: false
       - name: Build both architectures and make one universal binary
         env:
           APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
@@ -288,9 +278,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: "{archive-*,desktop-*}"
@@ -336,8 +323,11 @@ jobs:
         run: |
           flags=""
           [ "$PRERELEASE" = true ] && flags="--prerelease"
-          files=$(cd dist && ls kaf_* kaf-desktop_* SHA256SUMS SHA256SUMS.sigstore.json kaf.rb kaf-desktop.rb \
-            kaf-bin.PKGBUILD kaf-desktop-bin.PKGBUILD kaf-installer.sh kaf-installer.ps1 2> /dev/null | sed 's|^|dist/|')
+          files=()
+          for f in dist/kaf_* dist/kaf-desktop_* dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/kaf.rb dist/kaf-desktop.rb \
+            dist/kaf-bin.PKGBUILD dist/kaf-desktop-bin.PKGBUILD dist/kaf-installer.sh dist/kaf-installer.ps1; do
+            [ -f "$f" ] && files+=("$f")
+          done
           # shellcheck disable=SC2086
           gh release create "$TAG" --draft --verify-tag $flags \
-            --title "kaf $VERSION" --notes-file dist/notes.md $files
+            --title "kaf $VERSION" --notes-file dist/notes.md "${files[@]}"
