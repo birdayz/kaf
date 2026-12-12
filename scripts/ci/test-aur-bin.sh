@@ -30,7 +30,8 @@ cargo run --locked -q -p xtask -- package --tag "$tag" --target x86_64-unknown-l
 for n in linux_arm64.tar.gz darwin_universal.tar.gz windows_amd64.zip; do cp "$dist/kaf_${tag}_linux_amd64.tar.gz" "$dist/kaf_${tag}_$n"; done
 echo dmg > "$dist/kaf-desktop_${tag}_darwin_universal.dmg"
 # A real AppImage of a trivial program: the packaging script is the one of the desktop app.
-BIN=$(command -v true) TAG=$tag OUT="$dist" "$root/packaging/desktop/linux/build-appimage.sh" > /dev/null
+# (The window-system libraries of the real app are not needed for a trivial program.)
+EXTRA_LIBS="" BIN=$(type -P true) TAG=$tag OUT="$dist" "$root/packaging/desktop/linux/build-appimage.sh" > /dev/null
 cargo run --locked -q -p xtask -- render --tag "$tag" --dist "$dist" --out "$dist" --repo "$root"
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -68,12 +69,12 @@ kaf topics --help | head -3
 kaf config get-clusters > /dev/null
 test -L /usr/bin/kubectl-kaf
 kubectl-kaf --help | grep -q "kubectl kaf"
-test -f /usr/share/man/man1/kaf.1.gz
-test -f /usr/share/man/man1/kaf-topic-create.1.gz
-test -f /usr/share/bash-completion/completions/kaf
-test -f /usr/share/zsh/site-functions/_kaf
-test -f /usr/share/fish/vendor_completions.d/kaf.fish
-test -f /usr/share/licenses/kaf-bin/LICENSE
+# The Arch container image does not extract man pages (NoExtract), so ask the package.
+files=$(pacman -Ql kaf-bin)
+for f in man/man1/kaf.1.gz man/man1/kaf-topic-create.1.gz bash-completion/completions/kaf zsh/site-functions/_kaf \
+  fish/vendor_completions.d/kaf.fish licenses/kaf-bin/LICENSE; do
+  grep -q "/usr/share/$f$" <<< "$files" || { echo "kaf-bin lacks $f"; exit 1; }
+done
 kaf completion bash | grep -q COMPLETE
 
 echo "=== installed kaf-desktop-bin"

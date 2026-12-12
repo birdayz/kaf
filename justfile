@@ -24,9 +24,13 @@ test-install:
 
 # One row of docs/broker-compat.md: start it, run the CLI smoke test, stop it (e.g. just compat kafka-3.4)
 compat NAME:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo build -p kaf
+    trap 'scripts/ci/broker.sh stop {{NAME}}' EXIT
     scripts/ci/broker.sh start {{NAME}}
-    eval "$(scripts/ci/broker.sh env {{NAME}} | sed 's/^/export /')"; KAF=target/debug/kaf scripts/ci/smoke.sh; scripts/ci/broker.sh stop {{NAME}}
+    eval "$(scripts/ci/broker.sh env {{NAME}} | sed 's/^/export /')"
+    KAF=target/debug/kaf scripts/ci/smoke.sh
 
 # Start a local Kafka (localhost:9092)
 up:

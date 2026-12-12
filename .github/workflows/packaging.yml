@@ -91,6 +91,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # Full history: makepkg clones this checkout (kaf-git) and needs the commit reachable.
+          fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rendered
@@ -103,7 +105,9 @@ jobs:
           mkdir /pkg
           if [ "${{ matrix.package }}" = kaf-git ]; then
             cp packaging/aur/kaf-git/PKGBUILD /pkg/PKGBUILD
-            # Build this checkout instead of the published repository.
+            # Build this checkout instead of the published repository: makepkg clones it with
+            # --mirror, so the commit (a PR merge commit, detached) must hang from a branch.
+            git branch -f ci-head HEAD
             # shellcheck disable=SC2016  # $url is a PKGBUILD variable, not ours
             sed -i 's|git+$url.git|git+file://'"$PWD"'#commit='"$(git rev-parse HEAD)"'|' /pkg/PKGBUILD
             grep -q "git+file://" /pkg/PKGBUILD
@@ -138,11 +142,38 @@ jobs:
           pacman -U --noconfirm ./*.pkg.tar.zst
           kaf --version
           test -L /usr/bin/kubectl-kaf
-          test -f /usr/share/man/man1/kaf.1
-          test -f /usr/share/bash-completion/completions/kaf
-          test -f /usr/share/zsh/site-functions/_kaf
-          test -f /usr/share/licenses/kaf-git/LICENSE
+          # The Arch container image does not extract man pages (NoExtract): ask the package.
+          files=$(pacman -Ql kaf-git)
+          for f in man/man1/kaf.1.gz bash-completion/completions/kaf zsh/site-functions/_kaf \
+            fish/vendor_completions.d/kaf.fish licenses/kaf-git/LICENSE; do
+            grep -q "/usr/share/$f$" <<< "$files" || { echo "kaf-git lacks $f"; exit 1; }
+          done
           kaf completion bash | grep -q COMPLETE
+
+  # kaf-bin and kaf-desktop-bin cannot be built from a placeholder render (their sources are release
+  # assets), so this builds a fake release (the static musl kaf packed by xtask, a tiny real AppImage
+  # made by the desktop packaging script), serves it on localhost and runs makepkg, namcap and the
+  # installed binaries in an Arch container (scripts/ci/test-aur-bin.sh).
+  aur-bin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: aur-bin
+          save-if: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools squashfs-tools
+      - run: cargo build --locked --target x86_64-unknown-linux-musl -p kaf
+      - run: KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh
 
   install-scripts:
     runs-on: ubuntu-24.04
