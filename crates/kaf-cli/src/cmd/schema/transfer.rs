@@ -40,23 +40,46 @@ pub(super) struct Exported {
 
 /// File-name-safe directory name for a subject (percent-encoding).
 ///
-/// Injective and safe on case-insensitive file systems: upper-case letters
-/// are encoded too (so `Orders` and `orders` differ even when case is folded),
-/// and a leading `.` is encoded so no name is `.`, `..` or hidden.
+/// Readable for ordinary names, injective, and safe on case-insensitive and
+/// Windows file systems: upper-case letters are encoded (so `Orders` and
+/// `orders` differ when case is folded), a leading or trailing `.` is encoded
+/// (Win32 strips trailing periods; no name is `.`, `..` or hidden), DOS device
+/// names (`con`, `nul`, `com1`, also with an extension such as `con.txt`) get
+/// their first letter encoded, and the empty subject becomes `%empty`
+/// (a `%` is otherwise always followed by two hex digits).
 fn dir_name(subject: &str) -> String {
+    if subject.is_empty() {
+        return "%empty".into();
+    }
+    let last = subject.len() - 1;
     let mut s = String::new();
     for (i, b) in subject.bytes().enumerate() {
         let plain = b.is_ascii_lowercase()
             || b.is_ascii_digit()
             || matches!(b, b'-' | b'_')
-            || (b == b'.' && i > 0);
+            || (b == b'.' && i > 0 && i < last);
         if plain {
             s.push(b as char);
         } else {
             s.push_str(&format!("%{b:02X}"));
         }
     }
+    let stem = s.split('.').next().unwrap_or_default();
+    if is_dos_device(stem) {
+        // The stem is lower-case ASCII here, so its first byte is one char.
+        let first = s.as_bytes()[0];
+        s = format!("%{first:02X}{}", &s[1..]);
+    }
     s
+}
+
+/// Windows reserved device names, matched on the stem before the first dot.
+fn is_dos_device(stem: &str) -> bool {
+    matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        || ["com", "lpt"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
+        })
 }
 
 pub(super) async fn export(
@@ -386,18 +409,59 @@ mod tests {
         assert_eq!(dir_name("Orders"), "%4Frders");
         // '.' and '..' never become path components; dots inside names stay.
         assert_eq!(dir_name("."), "%2E");
-        assert_eq!(dir_name(".."), "%2E.");
         assert_eq!(dir_name(".hidden"), "%2Ehidden");
         assert_eq!(dir_name("a.b"), "a.b");
+        // Win32 strips trailing periods: they must not survive.
+        assert_eq!(dir_name("a."), "a%2E");
+        assert_eq!(dir_name(".."), "%2E%2E");
+        assert_eq!(dir_name("a.."), "a.%2E");
+        // DOS device names, with or without extension, are defused.
+        assert_eq!(dir_name("con"), "%63on");
+        assert_eq!(dir_name("nul.txt"), "%6Eul.txt");
+        assert_eq!(dir_name("com1"), "%63om1");
+        assert_eq!(dir_name("lpt9.v1"), "%6Cpt9.v1");
+        assert_eq!(dir_name("aux"), "%61ux");
+        assert_eq!(dir_name("CON"), "%43%4F%4E");
+        // Similar but legal names stay readable.
+        assert_eq!(dir_name("console"), "console");
+        assert_eq!(dir_name("com10"), "com10");
+        assert_eq!(dir_name("com"), "com");
+        assert_eq!(dir_name("my.con"), "my.con");
+        assert_eq!(dir_name(""), "%empty");
         // '%' itself is encoded, so an encoded name cannot be forged.
         assert_eq!(dir_name("%4Frders"), "%254%46rders");
         let names = [
-            "a", "A", "%41", ".", "..", "%2E", "a.b", "a%2Eb", "é", "%C3%A9",
+            "a",
+            "A",
+            "%41",
+            ".",
+            "..",
+            "...",
+            "%2E",
+            "a.b",
+            "a%2Eb",
+            "a.",
+            "a..",
+            "é",
+            "%C3%A9",
+            "",
+            "%empty",
+            "con",
+            "%63on",
+            "con.txt",
+            "%63on.txt",
+            "nul",
+            "com1",
+            "lpt1.x",
         ];
         let mut seen = std::collections::HashSet::new();
         for n in names {
             let d = dir_name(n);
             assert!(!matches!(d.as_str(), "" | "." | ".."), "{n}");
+            assert!(
+                !d.ends_with('.') && !is_dos_device(d.split('.').next().unwrap_or("")),
+                "{n}: {d}"
+            );
             assert!(seen.insert(d.to_ascii_lowercase()), "collision for {n}");
         }
     }
