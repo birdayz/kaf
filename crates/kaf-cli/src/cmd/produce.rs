@@ -247,6 +247,21 @@ struct Failure {
     error: String,
 }
 
+impl Failure {
+    fn new(line: u64, e: &anyhow::Error) -> Self {
+        Self {
+            line,
+            error: crate::exit::chain_message(e),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.error)
+    }
+}
+
 pub async fn produce(ctx: &Ctx, a: ProduceArgs) -> anyhow::Result<()> {
     let per_record = match ctx.out.format {
         None => false,
@@ -580,18 +595,13 @@ async fn pipeline(
                 stats: &mut Stats|
      -> anyhow::Result<()> {
         stats.failed += 1;
+        let failure = Failure::new(line, &e);
         if per_record {
-            serde_json::to_writer(
-                &mut *out,
-                &Failure {
-                    line,
-                    error: crate::exit::chain_message(&e),
-                },
-            )?;
+            serde_json::to_writer(&mut *out, &failure)?;
             writeln!(out)?;
         }
         if a.continue_on_error {
-            eprintln!("error: line {line}: {}", crate::exit::chain_message(&e));
+            eprintln!("error: {failure}");
             Ok(())
         } else {
             Err(e.context(format!("line {line}")))
@@ -753,6 +763,17 @@ async fn partition_count_with_grace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jsonl_and_diagnostic_share_one_copy_of_an_embedded_cause() {
+        let e = anyhow::anyhow!("bad datum").context("encoding value: bad datum");
+        let failure = Failure::new(3, &e);
+        assert_eq!(failure.to_string(), "line 3: encoding value: bad datum");
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"line": 3, "error": "encoding value: bad datum"})
+        );
+    }
 
     #[test]
     fn failed_commit_drops_the_sent_summary() {

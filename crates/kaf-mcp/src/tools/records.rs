@@ -452,8 +452,8 @@ type Positions = BTreeMap<i32, (i64, Option<i64>)>;
 /// The stream lifecycle shared with the paused-clock tests, which simulate
 /// both a slow open and slow batches without a real broker.
 trait BatchSource {
-    /// Report the final source and release the stream. Consuming self makes
-    /// it impossible to sample the fetch counters before reading the batches.
+    /// Report the final source (known only after reading the batches) and
+    /// release the stream.
     async fn finish(self) -> &'static str;
     /// Next offset and end snapshot per partition before anything is read.
     fn initial_positions(&self) -> Positions;

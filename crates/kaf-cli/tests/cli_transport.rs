@@ -130,6 +130,89 @@ fn config_add_reports_missing_secret_once() {
 }
 
 #[test]
+fn schema_sampling_warns_once_and_falls_back_to_subject_names() {
+    let dir = sandbox();
+    let registry = serve(|_, path, _| match path {
+        "/subjects" => (200, r#"["events-value"]"#.into()),
+        "/subjects/events-value/versions/latest" => (200, version_info("events-value", 1)),
+        _ => (
+            404,
+            r#"{"error_code":404,"message":"unexpected path"}"#.into(),
+        ),
+    });
+    std::fs::write(
+        dir.path().join("config"),
+        r#"current-cluster: demo
+clusters:
+  - name: demo
+    brokers: ["127.0.0.1:1"]
+    SASL: {mechanism: PLAIN, username: test, password: "env:KAF_DIAG_MISSING"}
+"#,
+    )
+    .unwrap();
+    let out = kaf(dir.path())
+        .env_remove("KAF_DIAG_MISSING")
+        .args([
+            "--schema-registry",
+            &registry.url,
+            "schema",
+            "for-topic",
+            "events",
+            "--sample",
+            "1",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("cannot sample records of events"), "{err}");
+    assert_eq!(
+        err.matches("environment variable KAF_DIAG_MISSING is not set")
+            .count(),
+        1,
+        "{err}"
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["subject"], "events-value");
+    assert_eq!(rows[0]["found_by"], "name");
+}
+
+#[test]
+fn import_warns_once_about_a_skipped_profile() {
+    let dir = sandbox();
+    let file = dir.path().join("rpk.yaml");
+    std::fs::write(
+        &file,
+        r#"profiles:
+  - name: incomplete
+    kafka_api:
+      brokers: ["{{ BOOTSTRAP }}"]
+"#,
+    )
+    .unwrap();
+    let out = kaf(dir.path())
+        .args([
+            "config",
+            "import",
+            "rpk",
+            "--no-sr-probe",
+            "--no-check",
+            "--file",
+        ])
+        .arg(file)
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains(r#"skipped "incomplete""#), "{err}");
+    assert_eq!(err.matches("{{ BOOTSTRAP }}").count(), 1, "{err}");
+    assert!(err.contains("nothing imported"), "{err}");
+}
+
+#[test]
 fn plugin_keeps_registry_context_after_cache_option() {
     let dir = sandbox();
     let registry = serve(|_, path, _| match path {
