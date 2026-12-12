@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use kaf_core::units::scaled;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Compact count: `840`, `9.1k`, `402k`, `1.2M`, `88.0M`, `3.4B`.
@@ -18,35 +19,9 @@ pub fn rate(r: f64) -> String {
     scaled(r.max(0.0), 1000.0, &["", "k", "M", "B", "T"], "")
 }
 
-/// Binary size: `512 B`, `3.4 GiB`, `800 MiB`.
+/// Binary size: `512 B`, `3.4 GiB`, `800 MiB` (shared with the CLI).
 pub fn bytes(n: u64) -> String {
-    scaled(
-        n as f64,
-        1024.0,
-        &["B", "KiB", "MiB", "GiB", "TiB", "PiB"],
-        " ",
-    )
-}
-
-fn scaled(mut v: f64, base: f64, units: &[&str], sep: &str) -> String {
-    let mut i = 0;
-    while v >= base && i + 1 < units.len() {
-        v /= base;
-        i += 1;
-    }
-    if i == 0 {
-        return format!("{v:.0}{sep}{}", units[0]);
-    }
-    // Round first so 999.96k becomes 1.0M rather than "1000k".
-    if (v * 10.0).round() / 10.0 >= base && i + 1 < units.len() {
-        v /= base;
-        i += 1;
-    }
-    if v < 100.0 {
-        format!("{v:.1}{sep}{}", units[i])
-    } else {
-        format!("{v:.0}{sep}{}", units[i])
-    }
+    kaf_core::units::binary_size(n)
 }
 
 /// Exact number with digit grouping: `1,204,332` (RFC 0009).
