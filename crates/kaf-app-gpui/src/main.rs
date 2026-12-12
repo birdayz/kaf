@@ -3,7 +3,7 @@
 //! Usage: kaf-app-gpui [--config PATH | KAF_CONFIG=PATH] [--synthetic] [--topics N] [--records N] [--rate N]
 //!                     [--groups N] [--subjects N] [--registry-fault down|401|503|garbage|missing]
 //!                     [--dark|--light] [--bench startup|scroll|tail]
-//!                     [--via URL | KAF_VIA]
+//!                     [--via URL | KAF_VIA]  (see --help)
 //!                     [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC]
 //!                     [--group NAME] [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
 //!                     [--reset-to TARGET] [--diff unified|split] [--palette]
@@ -22,7 +22,10 @@ mod store;
 mod synth;
 mod theme;
 
+use std::process::ExitCode;
 use std::time::Instant;
+
+use clap::Parser as _;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 
@@ -40,123 +43,222 @@ pub fn platform_key(k: &str) -> &'static str {
     Box::leak(k.replace("secondary", m).into_boxed_str())
 }
 
-const HELP: &str =
-    "kaf-app-gpui [--via k8s://[ctx]/[ns]|ssh://[user@]host[:port]|socks5://host:port|direct] [--synthetic] [--topics N] [--records N] [--rate N] [--groups N] [--subjects N]
-              [--registry-fault down|401|503|garbage|missing] [--dark|--light] [--bench startup|scroll|tail]
-              [--cluster NAME] [--view topics|groups|schemas] [--open TOPIC] [--group NAME]
-              [--subject NAME[@VERSION]] [--dialog reset|delete-offsets|delete-group]
-              [--reset-to TARGET] [--diff unified|split] [--palette]";
-
-fn main() {
-    let process_start = Instant::now();
-    let mut synthetic = false;
-    let mut opts = SyntheticOpts {
-        topics: 10_000,
-        records: 1_000_000,
-        rate: 5_000,
-        groups: 5_200,
-        subjects: 5_000,
-        fault: None,
-    };
-    let mut bench = Bench::None;
-    let mut config: Option<std::path::PathBuf> = std::env::var_os("KAF_CONFIG")
-        .filter(|v| !v.is_empty())
-        .map(Into::into);
-    let mut via: Option<String> = std::env::var("KAF_VIA").ok().filter(|v| !v.is_empty());
-    let mut initial = Initial::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        let mut num = |what: &str| -> usize {
-            args.next()
-                .and_then(|v| v.replace('_', "").parse().ok())
-                .unwrap_or_else(|| {
-                    eprintln!("kaf-app-gpui: {what} needs a number");
-                    std::process::exit(2)
-                })
-        };
-        match a.as_str() {
-            "--synthetic" => synthetic = true,
-            "--config" => {
-                config = args.next().map(Into::into);
-                if config.is_none() {
-                    eprintln!("kaf-app-gpui: --config needs a path");
-                    std::process::exit(2);
-                }
-            }
-            "--via" => {
-                via = args.next();
-                if via.is_none() {
-                    eprintln!("kaf-app-gpui: --via needs a URL");
-                    std::process::exit(2);
-                }
-            }
-            "--topics" => opts.topics = num("--topics"),
-            "--records" => opts.records = num("--records"),
-            "--rate" => opts.rate = num("--rate") as u32,
-            "--groups" => opts.groups = num("--groups"),
-            "--subjects" => opts.subjects = num("--subjects"),
-            "--registry-fault" => {
-                opts.fault = match args.next().as_deref() {
-                    Some("down") => Some(admin::RegistryFault::Down),
-                    Some("401") => Some(admin::RegistryFault::Unauthorized),
-                    Some("missing") => Some(admin::RegistryFault::Missing),
-                    Some("503") => Some(admin::RegistryFault::Unavailable),
-                    Some("garbage") => Some(admin::RegistryFault::Garbage),
-                    _ => {
-                        eprintln!("kaf-app-gpui: --registry-fault down|401|503|garbage|missing");
-                        std::process::exit(2)
-                    }
-                }
-            }
-            "--open" => initial.topic = args.next(),
-            "--cluster" => initial.cluster = args.next(),
-            "--view" => initial.view = args.next(),
-            "--group" => initial.group = args.next(),
-            "--dialog" => initial.dialog = args.next(),
-            "--reset-to" => initial.reset_to = args.next(),
-            "--diff" => initial.diff = args.next(),
-            "--subject" => {
-                initial.subject = args.next().map(|s| match s.rsplit_once('@') {
-                    Some((n, v)) => (n.to_string(), v.parse().ok()),
-                    None => (s, None),
-                })
-            }
-            "--palette" => initial.palette = true,
-            "--dark" => initial.theme = Some(theme::Mode::Dark),
-            "--light" => initial.theme = Some(theme::Mode::Light),
-            "--bench" => {
-                bench = match args.next().as_deref() {
-                    Some("startup") => Bench::Startup,
-                    Some("scroll") => Bench::Scroll,
-                    Some("tail") => Bench::Tail,
-                    _ => {
-                        eprintln!("kaf-app-gpui: --bench startup|scroll|tail");
-                        std::process::exit(2)
-                    }
-                }
-            }
-            "-h" | "--help" => {
-                println!("{HELP}");
-                return;
-            }
-            other => {
-                eprintln!("kaf-app-gpui: unknown argument {other:?} (see --help)");
-                std::process::exit(2)
-            }
-        }
+/// Parses a count; `_` separators are allowed (`1_000_000`). Overflow is an error.
+fn number<T: std::str::FromStr>(v: &str) -> Result<T, String> {
+    let digits = v.replace('_', "");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{v:?} is not a non-negative number"));
     }
+    digits.parse().map_err(|_| format!("{v:?} is out of range"))
+}
+
+fn non_empty(v: &str) -> Result<String, String> {
+    if v.trim().is_empty() {
+        Err("value must not be empty".into())
+    } else {
+        Ok(v.to_string())
+    }
+}
+
+/// `NAME[@VERSION]`; VERSION is a number or `latest`.
+fn subject(v: &str) -> Result<(String, Option<i32>), String> {
+    let (name, version) = match v.rsplit_once('@') {
+        Some((n, "latest")) => (n, None),
+        Some((n, ver)) => (
+            n,
+            Some(
+                ver.parse::<i32>()
+                    .map_err(|_| format!("bad subject version {ver:?}"))?,
+            ),
+        ),
+        None => (v, None),
+    };
+    non_empty(name).map(|n| (n, version))
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum FaultArg {
+    Down,
+    #[value(name = "401")]
+    Unauthorized,
+    #[value(name = "503")]
+    Unavailable,
+    Garbage,
+    Missing,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum BenchArg {
+    Startup,
+    Scroll,
+    Tail,
+}
+
+/// kaf desktop app (gpui).
+///
+/// Config comes from --config or KAF_CONFIG (default: the kaf config file); the
+/// route to the clusters from --via or KAF_VIA. Options are mostly startup hooks
+/// for screenshots, tests and benchmarks.
+#[derive(clap::Parser)]
+#[command(name = "kaf-app-gpui", version)]
+struct Cli {
+    /// Config file path (env: KAF_CONFIG)
+    #[arg(long, value_name = "PATH", value_parser = non_empty)]
+    config: Option<String>,
+    /// Route: k8s://[ctx]/[ns], ssh://[user@]host[:port], socks5://host:port or direct (env: KAF_VIA)
+    #[arg(long, value_name = "URL", value_parser = non_empty)]
+    via: Option<String>,
+    /// Use generated data instead of a real cluster
+    #[arg(long)]
+    synthetic: bool,
+    /// Synthetic topics (underscores allowed)
+    #[arg(long, value_name = "N", value_parser = number::<usize>, default_value = "10000")]
+    topics: usize,
+    /// Synthetic records
+    #[arg(long, value_name = "N", value_parser = number::<usize>, default_value = "1000000")]
+    records: usize,
+    /// Synthetic live records per second
+    #[arg(long, value_name = "N", value_parser = number::<u32>, default_value = "5000")]
+    rate: u32,
+    /// Synthetic consumer groups
+    #[arg(long, value_name = "N", value_parser = number::<usize>, default_value = "5200")]
+    groups: usize,
+    /// Synthetic schema subjects
+    #[arg(long, value_name = "N", value_parser = number::<usize>, default_value = "5000")]
+    subjects: usize,
+    /// Simulate a schema registry failure
+    #[arg(long, value_name = "FAULT", value_enum)]
+    registry_fault: Option<FaultArg>,
+    /// Dark theme
+    #[arg(long, conflicts_with = "light")]
+    dark: bool,
+    /// Light theme
+    #[arg(long)]
+    light: bool,
+    /// Run a benchmark
+    #[arg(long, value_name = "NAME", value_enum)]
+    bench: Option<BenchArg>,
+    /// Open this cluster
+    #[arg(long, value_name = "NAME", value_parser = non_empty)]
+    cluster: Option<String>,
+    /// Start in this view: topics|groups|schemas
+    #[arg(long, value_name = "VIEW", value_parser = non_empty)]
+    view: Option<String>,
+    /// Open this topic
+    #[arg(long, value_name = "TOPIC", value_parser = non_empty)]
+    open: Option<String>,
+    /// Open this consumer group
+    #[arg(long, value_name = "NAME", value_parser = non_empty)]
+    group: Option<String>,
+    /// Open this subject, NAME[@VERSION]
+    #[arg(long, value_name = "NAME[@VERSION]", value_parser = subject)]
+    subject: Option<(String, Option<i32>)>,
+    /// Open a dialog: reset|delete-offsets|delete-group
+    #[arg(long, value_name = "DIALOG", value_parser = non_empty)]
+    dialog: Option<String>,
+    /// Offset reset target
+    #[arg(long, value_name = "TARGET", value_parser = non_empty)]
+    reset_to: Option<String>,
+    /// Schema diff mode: unified|split
+    #[arg(long, value_name = "MODE", value_parser = non_empty)]
+    diff: Option<String>,
+    /// Open the command palette
+    #[arg(long)]
+    palette: bool,
+}
+
+/// Parsed launch options.
+struct Launch {
+    synthetic: bool,
+    opts: SyntheticOpts,
+    bench: Bench,
+    config: Option<std::path::PathBuf>,
+    via: Option<String>,
+    initial: Initial,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn launch(cli: Cli, env_config: Option<String>, env_via: Option<String>) -> Result<Launch, String> {
+    let via = cli.via.or(env_via);
     // An unparsable --via must stop the app: it would otherwise be ignored per cluster.
     if let Some(v) = &via {
-        if let Err(e) = v.parse::<kaf_core::via::Via>() {
-            eprintln!("kaf-app-gpui: --via: {e}");
-            std::process::exit(2);
-        }
-        if synthetic {
-            eprintln!("kaf-app-gpui: --via has no effect with --synthetic");
-            std::process::exit(2);
+        v.parse::<kaf_core::via::Via>()
+            .map_err(|e| format!("--via: {e}"))?;
+        if cli.synthetic {
+            return Err("--via has no effect with --synthetic".into());
         }
     }
-    let backend = source::start(
+    let fault = cli.registry_fault.map(|f| match f {
+        FaultArg::Down => admin::RegistryFault::Down,
+        FaultArg::Unauthorized => admin::RegistryFault::Unauthorized,
+        FaultArg::Unavailable => admin::RegistryFault::Unavailable,
+        FaultArg::Garbage => admin::RegistryFault::Garbage,
+        FaultArg::Missing => admin::RegistryFault::Missing,
+    });
+    Ok(Launch {
+        synthetic: cli.synthetic,
+        opts: SyntheticOpts {
+            topics: cli.topics,
+            records: cli.records,
+            rate: cli.rate,
+            groups: cli.groups,
+            subjects: cli.subjects,
+            fault,
+        },
+        bench: match cli.bench {
+            None => Bench::None,
+            Some(BenchArg::Startup) => Bench::Startup,
+            Some(BenchArg::Scroll) => Bench::Scroll,
+            Some(BenchArg::Tail) => Bench::Tail,
+        },
+        config: cli.config.or(env_config).map(Into::into),
+        via,
+        initial: Initial {
+            cluster: cli.cluster,
+            view: cli.view,
+            topic: cli.open,
+            group: cli.group,
+            subject: cli.subject,
+            dialog: cli.dialog,
+            reset_to: cli.reset_to,
+            diff: cli.diff,
+            palette: cli.palette,
+            theme: match (cli.dark, cli.light) {
+                (true, _) => Some(theme::Mode::Dark),
+                (_, true) => Some(theme::Mode::Light),
+                _ => None,
+            },
+        },
+    })
+}
+
+fn main() -> ExitCode {
+    let process_start = Instant::now();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
+        }
+    };
+    let Launch {
+        synthetic,
+        opts,
+        bench,
+        config,
+        via,
+        mut initial,
+    } = match launch(cli, env_nonempty("KAF_CONFIG"), env_nonempty("KAF_VIA")) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("kaf-app-gpui: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let backend = match source::start(
         if synthetic {
             Mode::Synthetic(opts)
         } else {
@@ -164,7 +266,14 @@ fn main() {
         },
         config,
         via,
-    );
+        &mut initial.cluster,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("kaf-app-gpui: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     gpui_platform::application().run(move |cx: &mut App| {
         assets::load_fonts(cx);
@@ -207,16 +316,77 @@ fn main() {
             eprintln!("kaf-app-gpui: cannot open window: {e:#}");
             cx.quit();
         }
-        if std::env::var_os("KAF_DEBUG_KEYS").is_some() {
-            cx.observe_keystrokes(|e, _, _| {
-                eprintln!(
-                    "key: {:?} action={:?}",
-                    e.keystroke,
-                    e.action.as_ref().map(|a| a.name())
-                )
-            })
-            .detach();
-        }
         cx.activate(true);
     });
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Result<Launch, String> {
+        let cli = Cli::try_parse_from(std::iter::once("kaf-app-gpui").chain(args.iter().copied()))
+            .map_err(|e| e.to_string())?;
+        launch(cli, None, None)
+    }
+
+    #[test]
+    fn numbers_accept_underscores() {
+        let l = parse(&["--synthetic", "--topics", "1_000", "--rate", "2_500"]).unwrap();
+        assert_eq!((l.opts.topics, l.opts.rate), (1000, 2500));
+        assert_eq!(parse(&[]).unwrap().opts.records, 1_000_000);
+    }
+
+    #[test]
+    fn bad_values_fail_closed() {
+        for bad in [
+            &["--rate", "4294967296"][..],
+            &["--topics", "-1"],
+            &["--topics", "_"],
+            &["--topics"],
+            &["--cluster"],
+            &["--cluster", ""],
+            &["--via"],
+            &["--via", "bogus://x"],
+            &["--registry-fault", "nope"],
+            &["--bench", "nope"],
+            &["--subject", "a@x"],
+            &["--dark", "--light"],
+            &["--nope"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} should fail");
+        }
+    }
+
+    #[test]
+    fn via_and_synthetic_conflict() {
+        assert!(parse(&["--synthetic", "--via", "direct"]).is_err());
+        assert_eq!(
+            parse(&["--via", "direct"]).unwrap().via.as_deref(),
+            Some("direct")
+        );
+    }
+
+    #[test]
+    fn initial_options() {
+        let l = parse(&[
+            "--cluster",
+            "c",
+            "--open",
+            "t",
+            "--subject",
+            "s@3",
+            "--light",
+            "--registry-fault",
+            "401",
+        ])
+        .unwrap();
+        assert_eq!(l.initial.cluster.as_deref(), Some("c"));
+        assert_eq!(l.initial.topic.as_deref(), Some("t"));
+        assert_eq!(l.initial.subject, Some(("s".into(), Some(3))));
+        assert!(matches!(l.initial.theme, Some(theme::Mode::Light)));
+        assert_eq!(l.opts.fault, Some(admin::RegistryFault::Unauthorized));
+    }
 }

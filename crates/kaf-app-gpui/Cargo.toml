@@ -15,6 +15,7 @@ path = "src/main.rs"
 # gpui-pre: weekly snapshots of Zed's gpui (the crates.io `gpui` 0.2.2 is from 2025-10).
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+clap.workspace = true
 kaf-core.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
