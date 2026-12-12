@@ -738,3 +738,139 @@ async fn view_window_scrolls_jumps_and_finds_over_the_whole_topic() {
     assert!(back >= 19, "walking back finds the earlier ones ({back})");
     c.delete_topics(&[topic]).await.expect("delete");
 }
+
+// ---- Damaged cache files: refetched from the broker, never skipped ----
+
+fn seg_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.is_dir() {
+            seg_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "seg") {
+            out.push(p);
+        }
+    }
+}
+
+/// Empties the data file of partition 0 and cuts the last bytes off the
+/// others: the extents still claim every record.
+fn damage_cache(root: &std::path::Path) -> usize {
+    let mut files = Vec::new();
+    seg_files(root, &mut files);
+    for p in &files {
+        let partition = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let len = std::fs::metadata(p).expect("meta").len();
+        let new_len = if partition == "0" {
+            0
+        } else {
+            len.saturating_sub(3)
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .expect("open seg")
+            .set_len(new_len)
+            .expect("truncate");
+    }
+    files.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_cache_files_are_refetched_never_silently_skipped() {
+    let Some(b) = brokers() else { return };
+    let c = client(b).await;
+    let topic = unique("damage");
+    create(&c, &topic, 2, vec![]).await;
+    produce(&c, &topic, 600, "d").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let cache = RecordCache::open(dir.path(), u64::MAX).expect("cache");
+
+    let plain = drain(
+        cached_consume(&c, None, &opts(&topic))
+            .await
+            .expect("plain"),
+    )
+    .await;
+    assert_eq!(plain.len(), 600);
+    let cold = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("cold"),
+    )
+    .await;
+    assert_eq!(brief(&cold), brief(&plain));
+
+    // Whole-stream read: the damaged ranges come from the broker.
+    assert!(damage_cache(dir.path()) >= 2);
+    let again = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("damaged"),
+    )
+    .await;
+    assert_eq!(brief(&again), brief(&plain), "nothing skipped");
+
+    // Key lookups (key index) over a damaged cache.
+    assert!(damage_cache(dir.path()) >= 2);
+    let want: Vec<_> = plain
+        .iter()
+        .filter(|r| r.key.as_deref() == Some(&b"k7"[..]))
+        .cloned()
+        .collect();
+    let got = drain(
+        cached_consume(&c, Some(cache.clone()), &opts(&topic))
+            .await
+            .expect("key")
+            .with_key(b"k7"),
+    )
+    .await;
+    assert_eq!(brief(&got), brief(&want), "key matches in damaged ranges");
+
+    // Range reads (the windows and the TUI read through this).
+    assert!(damage_cache(dir.path()) >= 2);
+    let ct = Arc::new(
+        CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
+            .await
+            .expect("topic"),
+    );
+    let bounds = ct.offsets().await.expect("offsets");
+    for b in &bounds {
+        let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+        let want: Vec<_> = plain
+            .iter()
+            .filter(|r| r.partition == b.partition)
+            .cloned()
+            .collect();
+        assert_eq!(brief(&recs), brief(&want), "partition {}", b.partition);
+    }
+
+    // Time seeks fall back to the broker when the index cannot be trusted.
+    assert!(damage_cache(dir.path()) >= 2);
+    let ts = plain[450].timestamp;
+    let cold_ct = CachedTopic::open(c.clone(), None, &topic, false)
+        .await
+        .expect("uncached");
+    let by_broker = cold_ct.seek_time(ts, &bounds).await.expect("broker seek");
+    let local = ct.seek_time(ts, &bounds).await.expect("local seek");
+    assert_eq!(local, by_broker);
+
+    // Reading refetches whatever the seek forgot; after that the cache serves
+    // everything again without the broker.
+    for b in &bounds {
+        ct.read(b.partition, b.low..b.high, b)
+            .await
+            .expect("repair");
+    }
+    let before = ct.stats().snapshot();
+    for b in &bounds {
+        let recs = ct.read(b.partition, b.low..b.high, b).await.expect("read");
+        assert_eq!(recs.len() as i64, b.high - b.low);
+    }
+    let after = ct.stats().snapshot();
+    assert_eq!(after.broker_fetches, before.broker_fetches, "repaired");
+    c.delete_topics(&[topic]).await.expect("delete");
+}

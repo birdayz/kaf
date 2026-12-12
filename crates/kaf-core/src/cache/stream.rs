@@ -14,7 +14,7 @@ use kaf_client::records::{
 };
 use kaf_client::{Client, Result};
 
-use super::topic::{CachedTopic, to_consumed};
+use super::topic::{CachedTopic, forget_all, to_consumed};
 
 /// Records per batch served from the cache.
 const BATCH: usize = 2000;
@@ -98,12 +98,13 @@ impl CachedStream {
             };
             self.topic.validate(partition).await;
             let part = self.topic.part(partition);
-            let extents = part.as_ref().map(|p| p.extents());
+            let mut extents = part.as_ref().map(|p| p.extents());
             let covered_to = extents
                 .as_ref()
                 .and_then(|e| e.containing(next))
                 .map(|e| e.end.min(end));
-            let (batch, new_next) = if let (Some(p), Some(to)) = (&part, covered_to) {
+            let mut local_done = None;
+            if let (Some(p), Some(to)) = (&part, covered_to) {
                 let p = p.clone();
                 let key = self.key.clone();
                 let topic = self.topic.topic().to_string();
@@ -112,11 +113,20 @@ impl CachedStream {
                 })
                 .await
                 .map_err(|e| kaf_client::Error::Other(e.to_string()))?;
-                self.topic
-                    .stats()
-                    .cached_records
-                    .fetch_add(local.0.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                local
+                self.topic.stats().cached_records.fetch_add(
+                    local.recs.len() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                if local.lost_from.is_some_and(|from| from <= next) {
+                    // The cache cannot serve `next` (its coverage was
+                    // forgotten): read the broker below, never skip it.
+                    extents = part.as_ref().map(|p| p.extents());
+                } else {
+                    local_done = Some((local.recs, local.next));
+                }
+            }
+            let (batch, new_next) = if let Some(done) = local_done {
+                done
             } else {
                 let next_cov = extents
                     .as_ref()
@@ -148,34 +158,62 @@ impl CachedStream {
     }
 }
 
+/// What [`local_batch`] read from the cache.
+struct Local {
+    recs: Vec<ConsumedRecord>,
+    /// Where to continue.
+    next: i64,
+    /// The first covered offset the cache could not read: records and `next`
+    /// stop before it, and its coverage was forgotten (best effort) so it is
+    /// fetched from the broker.
+    lost_from: Option<i64>,
+}
+
 /// Records of `range` from the cache: at most `BATCH`, or every record with
-/// `key`. Returns them and the offset to continue from.
+/// `key`.
 fn local_batch(
     part: &kaf_cache::PartitionCache,
     range: std::ops::Range<i64>,
     key: Option<&[u8]>,
     topic: &str,
     partition: i32,
-) -> (Vec<ConsumedRecord>, i64) {
-    if let Some(key) = key {
-        let recs = part
-            .find_key(key, range.clone())
-            .into_iter()
-            .filter_map(|o| part.get(o))
-            .map(|r| to_consumed(topic, partition, &r.view()))
-            .collect();
-        return (recs, range.end);
-    }
+) -> Local {
     let mut out = Vec::new();
     let mut next = range.end;
-    for r in part.range(range.clone()) {
-        if out.len() >= BATCH {
-            next = r.offset();
-            break;
+    let mut lost;
+    if let Some(key) = key {
+        let found = part.try_find_key(key, range.clone());
+        lost = found.unavailable;
+        for o in found.offsets {
+            match part.get(o) {
+                Some(r) => out.push(to_consumed(topic, partition, &r.view())),
+                // Vouched for by the key index but not readable: unknown.
+                None => lost.push(o..o + 1),
+            }
         }
-        out.push(to_consumed(topic, partition, &r.view()));
+        lost.sort_by_key(|r| r.start);
+    } else {
+        let mut it = part.range(range.clone());
+        for r in it.by_ref() {
+            if out.len() >= BATCH {
+                next = r.offset();
+                break;
+            }
+            out.push(to_consumed(topic, partition, &r.view()));
+        }
+        lost = it.unavailable().to_vec();
     }
-    (out, next)
+    let lost_from = lost.first().map(|r| r.start);
+    if let Some(from) = lost_from {
+        out.retain(|r| r.offset < from);
+        next = next.min(from);
+        let _ = forget_all(part, &lost);
+    }
+    Local {
+        recs: out,
+        next,
+        lost_from,
+    }
 }
 
 /// A stream of records: from the broker alone, or through the cache.

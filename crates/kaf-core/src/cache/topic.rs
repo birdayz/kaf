@@ -244,20 +244,34 @@ impl CachedTopic {
         let end = range.end.min(bounds.high);
         let mut cursor = range.start;
         let mut out = Vec::new();
+        // Set when the cache cannot be repaired: the rest comes from the broker.
+        let mut bypass = false;
         while cursor < end {
-            if let Some(part) = &part {
+            if let (Some(part), false) = (&part, bypass) {
                 let covered = part.extents();
                 if let Some(e) = covered.containing(cursor) {
                     let to = e.end.min(end);
-                    let recs: Vec<ConsumedRecord> = part
-                        .range(cursor..to)
+                    let mut it = part.range(cursor..to);
+                    let mut recs: Vec<ConsumedRecord> = it
+                        .by_ref()
                         .map(|r| to_consumed(&self.topic, partition, &r.view()))
                         .collect();
+                    let lost = it.unavailable().to_vec();
+                    if let Some(first) = lost.first() {
+                        // Covered but unreadable (a segment vanished, a torn
+                        // or corrupt tail): serve what precedes it, forget
+                        // the rest so it is fetched from the broker (and
+                        // written back) below, never skipped.
+                        recs.retain(|r| r.offset < first.start);
+                        cursor = first.start.max(cursor);
+                        bypass = !forget_all(part, &lost);
+                    } else {
+                        cursor = to;
+                    }
                     self.stats
                         .cached_records
                         .fetch_add(recs.len() as u64, Ordering::Relaxed);
                     out.extend(recs);
-                    cursor = to;
                     continue;
                 }
                 // Missing: up to the next covered offset, or the end.
@@ -501,6 +515,14 @@ pub fn divergence(
         // from where the surviving history ends is suspect.
         Some(end_offset.min(cached_end))
     }
+}
+
+/// Forgets coverage the cache claims but could not read, so that the offsets
+/// are fetched again. `false` if that failed (the cache cannot be repaired).
+pub(crate) fn forget_all(part: &PartitionCache, ranges: &[Range<i64>]) -> bool {
+    ranges
+        .iter()
+        .fold(true, |ok, r| part.forget(r.clone()).is_ok() && ok)
 }
 
 fn round_up(v: i64, to: i64) -> i64 {

@@ -250,8 +250,12 @@ from the old map, and live segments are remapped when a data or index file has
 grown (key and time lookups included; a torn map tail is rescanned from the last
 frame boundary). A covered segment that cannot be opened is skipped, never the
 end of the range: `RangeIter::unavailable()`, `Matches::unavailable()` and
-`try_seek_time` report what could not be read, so callers fetch it from the
-broker. Tested by killing writer processes (`SIGKILL`) at random points.
+`try_find_key` and `try_seek_time` report what could not be read. `CachedTopic::read`, the
+cached stream, search and time seeks forget those ranges (best effort) and fetch
+them from the broker, which also writes them back; a covered record is never
+skipped. A data file shorter than its index (emptied or truncated) is
+unavailable, not an empty segment; indexes are mapped before the data, so the
+data map always covers what the indexes reference. Tested by killing writer processes (`SIGKILL`) at random points.
 
 **Isolation levels (deviation).** The Kafka client library behind `kaf-client`
 does not expose aborted-transaction ranges, control batches or producer IDs, so
