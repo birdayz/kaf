@@ -73,6 +73,12 @@ pub enum Msg {
         session: u64,
         error: String,
     },
+    /// The stream ended without an error: no more records will arrive for this
+    /// session. The records already delivered stay available.
+    Stopped {
+        session: u64,
+        reason: StopReason,
+    },
     Groups {
         cluster: usize,
         result: Result<GroupsSnapshot, String>,
@@ -133,6 +139,18 @@ pub enum Cmd {
     ListSubjects(usize, Option<String>),
     EnrichSubjects(usize, Vec<String>, u64),
     SubjectDetail(usize, String, bool),
+}
+
+/// Why a record stream stopped without failing. Never used for errors
+/// ([`Msg::StreamError`]); both mean "no more records will arrive".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The buffer limit was reached: this many records / bytes (0 = not
+    /// measured) are buffered and the tail is not running any more.
+    Limit { records: usize, bytes: usize },
+    /// The source has nothing more to deliver (stream closed, or a synthetic
+    /// tail with rate 0).
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -484,7 +502,10 @@ pub(crate) fn route_for(routes: &Routes, profile: &Profile) -> Result<Option<Arc
         return Ok(Some(r.clone()));
     }
     let route = Arc::new(kaf_core::via::start_lazy(&via).map_err(|e| {
-        format!("cannot set up via {via} for {}: {e}", profile.display_name())
+        format!(
+            "cannot set up via {via} for {}: {e}",
+            profile.display_name()
+        )
     })?);
     routes.insert(key, route.clone());
     Ok(Some(route))
@@ -929,19 +950,42 @@ async fn synthetic_stream(
         }
     }
     let _ = tx.send(Msg::Loaded { session }).await;
-    // Live tail: opts.rate records/s in 10 ms ticks.
+    // Live tail: opts.rate records/s (0 = none), paced by elapsed time so any
+    // rate is honoured (also below 100/s and across skipped ticks).
+    if opts.rate == 0 {
+        let _ = tx
+            .send(Msg::Stopped {
+                session,
+                reason: StopReason::Ended,
+            })
+            .await;
+        return;
+    }
+    // Backfill plus live never buffer more than this (bounded memory).
+    let limit = opts.records.max(MAX_RECORDS);
+    let mut buffered = done;
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let per_tick = (opts.rate as f64 / 100.0).max(1.0);
-    let mut carry = 0.0;
+    let mut pacer = Pacer::new(opts.rate);
     loop {
         tick.tick().await;
         if !live.load(Ordering::Relaxed) {
+            pacer.pause();
             continue;
         }
-        carry += per_tick;
-        let n = carry as usize;
-        carry -= n as f64;
+        if buffered >= limit {
+            let reason = StopReason::Limit {
+                records: buffered,
+                bytes: 0,
+            };
+            let _ = tx.send(Msg::Stopped { session, reason }).await;
+            return;
+        }
+        let n = pacer.take(Instant::now()).min(limit - buffered);
+        if n == 0 {
+            continue;
+        }
+        buffered += n;
         let now = now_ms();
         let batch = synthetic_batch_chips(
             &mut rng,
@@ -958,8 +1002,113 @@ async fn synthetic_stream(
     }
 }
 
-/// Upper bound of buffered records for a real topic (spike: no eviction).
+/// Paces the synthetic live tail from elapsed time: fractional records carry
+/// over, so rates below 100/s work and skipped ticks are made up (bounded).
+#[derive(Debug)]
+struct Pacer {
+    rate: f64,
+    carry: f64,
+    last: Option<Instant>,
+}
+
+impl Pacer {
+    /// Longest interval credited at once, so a stall never causes a burst.
+    const MAX_STEP: Duration = Duration::from_millis(250);
+
+    fn new(rate: u32) -> Self {
+        Self {
+            rate: rate as f64,
+            carry: 0.0,
+            last: None,
+        }
+    }
+
+    /// Whole records due at `now` (the first call only starts the clock).
+    fn take(&mut self, now: Instant) -> usize {
+        let dt = self
+            .last
+            .map_or(Duration::ZERO, |l| now.saturating_duration_since(l))
+            .min(Self::MAX_STEP);
+        self.last = Some(now);
+        self.carry += self.rate * dt.as_secs_f64();
+        let n = self.carry as usize;
+        self.carry -= n as f64;
+        n
+    }
+
+    /// Live is off: time passing earns nothing.
+    fn pause(&mut self) {
+        self.last = None;
+        self.carry = 0.0;
+    }
+}
+
+/// Upper bound of buffered records for a real topic (no eviction). When it is
+/// reached the stream stops and reports [`StopReason::Limit`]; the buffered
+/// records stay browsable, the tail does not continue.
 const MAX_RECORDS: usize = 1_000_000;
+
+/// Upper bound of buffered payload bytes (keys, values, headers plus a fixed
+/// per-record overhead) for a real topic, so a few huge records cannot exhaust
+/// memory long before `MAX_RECORDS`.
+const MAX_BYTES: usize = 512 << 20;
+
+/// Fixed bookkeeping cost charged per record on top of its payload.
+const RECORD_OVERHEAD: usize = 64;
+
+/// Admits records into the bounded buffer of a real stream.
+#[derive(Debug)]
+struct StreamBudget {
+    max_records: usize,
+    max_bytes: usize,
+    records: usize,
+    bytes: usize,
+}
+
+impl StreamBudget {
+    fn new(max_records: usize, max_bytes: usize) -> Self {
+        Self {
+            max_records,
+            max_bytes,
+            records: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Charges one record of `size` bytes; `false` (nothing charged) when it
+    /// does not fit.
+    fn admit(&mut self, size: usize) -> bool {
+        if self.records >= self.max_records || self.bytes.saturating_add(size) > self.max_bytes {
+            return false;
+        }
+        self.records += 1;
+        self.bytes += size;
+        true
+    }
+
+    /// No further record can be admitted.
+    fn full(&self) -> bool {
+        self.records >= self.max_records || self.bytes >= self.max_bytes
+    }
+
+    fn reason(&self) -> StopReason {
+        StopReason::Limit {
+            records: self.records,
+            bytes: self.bytes,
+        }
+    }
+}
+
+/// Buffered size of one consumed record.
+fn record_size(r: &kaf_core::client::records::ConsumedRecord) -> usize {
+    RECORD_OVERHEAD
+        + r.key.as_ref().map_or(0, |k| k.len())
+        + r.value.as_ref().map_or(0, |v| v.len())
+        + r.headers
+            .iter()
+            .map(|h| h.key.len() + h.value.as_ref().map_or(0, |v| v.len()))
+            .sum::<usize>()
+}
 
 /// Schema-aware decoding of values (Confluent wire format, schema ID headers),
 /// as in the TUI: the first decoder that recognizes a value wins; records no
@@ -1020,7 +1169,7 @@ async fn kafka_stream(
             return;
         }
     };
-    let mut total = 0usize;
+    let mut budget = StreamBudget::new(MAX_RECORDS, MAX_BYTES);
     let mut idle = 0;
     loop {
         match stream.next_batch().await {
@@ -1032,6 +1181,14 @@ async fn kafka_stream(
                     }
                     continue;
                 }
+                // Admit only what fits the record and byte limits (audit: no silent
+                // truncation, bounded memory); the rest is reported via Stopped.
+                let n_fetched = recs.len();
+                let admitted = recs
+                    .iter()
+                    .take_while(|r| budget.admit(record_size(r)))
+                    .count();
+                let recs = &recs[..admitted];
                 let bytes: usize = recs
                     .iter()
                     .map(|r| {
@@ -1040,7 +1197,7 @@ async fn kafka_stream(
                     })
                     .sum();
                 let mut batch = Batch::with_capacity(recs.len(), bytes);
-                for r in &recs {
+                for r in recs {
                     // Schema decoding: only values that look schema-framed (magic byte 0
                     // or schema ID headers) are sent through the registry.
                     let mut decoded: Option<(String, crate::store::Chip)> = None;
@@ -1096,15 +1253,24 @@ async fn kafka_stream(
                         ),
                     }
                 }
-                total += recs.len();
-                if tx.send(Msg::Records { session, batch }).await.is_err() {
+                if !recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err() {
                     return;
                 }
-                if total >= MAX_RECORDS {
+                if budget.full() || admitted < n_fetched {
+                    let reason = budget.reason();
+                    let _ = tx.send(Msg::Stopped { session, reason }).await;
                     return;
                 }
             }
-            Ok(None) => return,
+            Ok(None) => {
+                let _ = tx
+                    .send(Msg::Stopped {
+                        session,
+                        reason: StopReason::Ended,
+                    })
+                    .await;
+                return;
+            }
             Err(e) => {
                 let _ = tx
                     .send(Msg::StreamError {
@@ -1161,6 +1327,51 @@ mod tests {
             let v = &b.arena[r.val_off as usize..(r.val_off + r.val_len) as usize];
             serde_json::from_slice::<serde_json::Value>(v).expect("valid JSON");
         }
+    }
+
+    #[test]
+    fn budget_limits_records_and_bytes() {
+        let mut b = StreamBudget::new(3, 100);
+        assert!(b.admit(40) && b.admit(40));
+        assert!(!b.admit(40), "byte limit");
+        assert!(!b.full());
+        assert!(b.admit(20));
+        assert!(b.full());
+        assert!(!b.admit(0), "record limit");
+        assert_eq!(
+            b.reason(),
+            StopReason::Limit {
+                records: 3,
+                bytes: 100
+            }
+        );
+    }
+
+    #[test]
+    fn pacer_honours_rates() {
+        let t0 = Instant::now();
+        let run = |rate: u32, secs: u64| {
+            let mut p = Pacer::new(rate);
+            let mut n = p.take(t0);
+            for i in 1..=secs * 100 {
+                n += p.take(t0 + Duration::from_millis(i * 10));
+            }
+            n
+        };
+        assert_eq!(run(0, 10), 0, "rate 0 produces nothing");
+        // Float carry may lose one record at the very end.
+        assert!(
+            (99..=100).contains(&run(10, 10)),
+            "sub-100 rates are not rounded up"
+        );
+        assert!((9..=10).contains(&run(1, 10)));
+        assert!((4_999..=5_000).contains(&run(5_000, 1)));
+        // A stall is credited at most MAX_STEP, and pausing earns nothing.
+        let mut p = Pacer::new(1_000);
+        p.take(t0);
+        assert_eq!(p.take(t0 + Duration::from_secs(60)), 250);
+        p.pause();
+        assert_eq!(p.take(t0 + Duration::from_secs(120)), 0);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::assets::{Icon, icon};
 use crate::input::{InputEvent, TextInput};
 use crate::json::{self, Tok};
 use crate::model::*;
-use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, TopicRow};
+use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, StopReason, TopicRow};
 use crate::store::{Filter, Store, fuzzy, human_bytes, human_count};
 use crate::theme::{MONO_FONT, Mode, Theme, UI_FONT, size};
 use groups::{GroupDetailState, GroupsState};
@@ -306,6 +306,48 @@ impl Detail {
     }
 }
 
+impl Messages {
+    /// The stream is still running (neither failed nor stopped).
+    fn can_tail(&self) -> bool {
+        self.error.is_none() && self.stopped.is_none()
+    }
+
+    /// The stream failed: keep the buffered records, show the error, never live.
+    fn on_stream_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.loaded = true;
+        self.live = false;
+    }
+
+    /// The stream stopped without failing: same, with the reason as notice.
+    fn on_stopped(&mut self, reason: StopReason) {
+        self.stopped = Some(reason);
+        self.loaded = true;
+        self.live = false;
+    }
+
+    /// Unambiguous status of a dead stream, for the header; `None` while running.
+    fn tail_notice(&self) -> Option<String> {
+        if let Some(e) = &self.error {
+            return Some(format!("Stream failed, tail stopped: {e}"));
+        }
+        Some(match self.stopped? {
+            StopReason::Limit { records, bytes } => {
+                let size = if bytes > 0 {
+                    format!(" / {}", human_bytes(bytes as u64))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Buffer limit reached ({} records{size}): tail stopped, newer records are not loaded",
+                    human_count(records as u64)
+                )
+            }
+            StopReason::Ended => "Stream ended: tail stopped".to_string(),
+        })
+    }
+}
+
 struct Messages {
     session: u64,
     topic: TopicRow,
@@ -313,6 +355,8 @@ struct Messages {
     filter: Filter,
     loaded: bool,
     error: Option<String>,
+    /// The stream stopped without an error (limit reached, source ended).
+    stopped: Option<StopReason>,
     sel: Option<usize>,
     scroll: UniformListScrollHandle,
     live: bool,
@@ -715,8 +759,13 @@ impl KafApp {
             }
             Msg::StreamError { session, error } => {
                 if let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) {
-                    m.error = Some(error);
-                    m.loaded = true;
+                    m.on_stream_error(error);
+                }
+            }
+            Msg::Stopped { session, reason } => {
+                if let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) {
+                    m.on_stopped(reason);
+                    m.resolve_focus();
                 }
             }
             Msg::Groups { cluster, result } => self.on_groups(cluster, result, cx),
@@ -1053,6 +1102,7 @@ impl KafApp {
             filter: Filter::new(""),
             loaded: false,
             error: None,
+            stopped: None,
             sel: None,
             scroll: UniformListScrollHandle::new(),
             live: !self.synthetic,
@@ -1086,6 +1136,10 @@ impl KafApp {
 
     fn set_live(&mut self, on: bool) {
         if let Some(m) = self.msgs.as_mut() {
+            // A dead stream cannot be resumed by the toggle; never claim live.
+            if on && !m.can_tail() {
+                return;
+            }
             m.live = on;
             m.follow = true;
             m.unseen = 0;
@@ -2206,7 +2260,7 @@ impl KafApp {
             .as_ref()
             .filter(|_| self.view == View::Messages)
             .map(|m| {
-                let on = m.live;
+                let on = m.live && m.can_tail();
                 div()
                     .id("live")
                     .role(Role::Switch)
@@ -2248,6 +2302,8 @@ impl KafApp {
                     })
                     .child(div().font_weight(FontWeight::MEDIUM).child(if on {
                         "Live"
+                    } else if !m.can_tail() {
+                        "Tail stopped"
                     } else {
                         "Live tail"
                     }))
@@ -2904,6 +2960,7 @@ impl KafApp {
                 Icon::Database,
                 format!("{} buffered", human_count(m.store.len() as u64)),
             ))
+            .children(m.tail_notice().map(|n| chip(Icon::Radio, n)))
             .when(!m.loaded, |el| {
                 el.child(
                     div()
@@ -2970,7 +3027,7 @@ impl KafApp {
             })
             .child(div().flex_1().child("Value"));
         let count = m.visible_len();
-        let body: AnyElement = if let Some(e) = &m.error {
+        let body: AnyElement = if let Some(e) = m.error.as_ref().filter(|_| m.store.len() == 0) {
             empty_state(
                 t,
                 Icon::Radio,
@@ -3905,6 +3962,68 @@ fn resize_edge(
 
 fn window_focus_browse(this: &mut KafApp, w: &mut Window, cx: &mut Context<KafApp>) {
     w.focus(&this.browse_focus, cx);
+}
+
+/// Headless tests of the tail status (stopped / failed streams never claim live).
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    fn messages() -> Messages {
+        Messages {
+            session: 1,
+            topic: TopicRow {
+                name: "t".into(),
+                partitions: 1,
+                replicas: 1,
+                records: None,
+                rate: None,
+                spark: [0; 12],
+            },
+            store: Store::default(),
+            filter: Filter::new(""),
+            loaded: false,
+            error: None,
+            stopped: None,
+            sel: None,
+            scroll: UniformListScrollHandle::new(),
+            live: true,
+            follow: true,
+            unseen: 0,
+            rate: RateMeter { window: Vec::new() },
+            detail: None,
+            show_detail: true,
+            opened: Instant::now(),
+            load_time: None,
+            focus: None,
+            focus_done: false,
+            focus_scan: 0,
+        }
+    }
+
+    #[test]
+    fn limit_stops_tail_and_says_so() {
+        let mut m = messages();
+        assert!(m.can_tail() && m.tail_notice().is_none());
+        m.on_stopped(StopReason::Limit {
+            records: 1_000_000,
+            bytes: 0,
+        });
+        assert!(!m.live && m.loaded && !m.can_tail());
+        let n = m.tail_notice().unwrap();
+        assert!(n.contains("limit") && n.contains("tail stopped"), "{n}");
+    }
+
+    #[test]
+    fn error_stops_tail() {
+        let mut m = messages();
+        m.on_stream_error("boom".into());
+        assert!(!m.live && !m.can_tail());
+        assert!(m.tail_notice().unwrap().contains("boom"));
+        let mut m = messages();
+        m.on_stopped(StopReason::Ended);
+        assert!(m.tail_notice().unwrap().contains("ended"));
+    }
 }
 
 #[cfg(test)]
