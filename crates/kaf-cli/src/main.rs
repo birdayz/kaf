@@ -351,7 +351,7 @@ fn main() -> ExitCode {
             } else {
                 "error:"
             };
-            eprintln!("{label} {e:#}");
+            eprintln!("{label} {}", exit::chain_message(&e));
             ExitCode::from(exit::code(&e))
         }
     }
@@ -485,7 +485,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
 /// The Kafka and Schema Registry clients only see a generic SOCKS5 failure
 /// when the tunnel cannot reach something; say why (RFC 0007).
 fn with_tunnel_error(ctx: &Ctx, e: anyhow::Error) -> anyhow::Error {
-    let msg = format!("{e:#}");
+    let msg = exit::chain_message(&e);
     if msg.contains("tunnel: ") {
         return e;
     }
