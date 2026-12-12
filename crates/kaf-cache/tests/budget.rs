@@ -11,6 +11,19 @@ fn fill(p: &kaf_cache::PartitionCache, a: i64, b: i64) {
     p.append(a..b, &recs).unwrap();
 }
 
+/// Sets the mtime of every `.seg` file under `dir` to `when`.
+fn age_segments(dir: &std::path::Path, when: std::time::SystemTime) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_dir() {
+            age_segments(&path, when);
+        } else if path.extension().is_some_and(|x| x == "seg") {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_modified(when).unwrap();
+        }
+    }
+}
+
 #[test]
 fn eviction_drops_the_least_recently_used_segments_and_their_coverage() {
     let dir = tempfile::tempdir().unwrap();
@@ -22,8 +35,10 @@ fn eviction_drops_the_least_recently_used_segments_and_their_coverage() {
     fill(&p, 0, 2000); // ~1 MB in ~20 segments
     let before = cache.total_bytes();
     assert!(before > 900_000, "{before}");
-    // Touch the newest data so the oldest is the LRU victim.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // Age every segment file explicitly (no wall-clock sleep), then touch the
+    // newest data so the oldest is the LRU victim.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    age_segments(dir.path(), old);
     assert!(p.get(1999).is_some());
     drop(p);
     cache.set_budget(500_000);

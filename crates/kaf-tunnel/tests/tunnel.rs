@@ -86,9 +86,18 @@ async fn dropping_the_tunnel_stops_the_listener() {
     let t = Tunnel::start(Arc::new(DirectDialer)).await.unwrap();
     let addr = t.address();
     drop(t);
-    tokio::task::yield_now().await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    // Teardown is asynchronous: poll (bounded) until the port refuses.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if tokio::net::TcpStream::connect(addr).await.is_err() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "listener still accepting 10s after drop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(unix)]
