@@ -375,8 +375,24 @@ async fn recreated_topics_never_show_old_records_and_deleted_ranges_are_kept() {
     c.delete_topics(std::slice::from_ref(&topic))
         .await
         .expect("delete");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    create(&c, &topic, 1, vec![]).await;
+    // Deletion is asynchronous: retry create until the old topic is gone.
+    let spec = NewTopicSpec {
+        name: topic.clone(),
+        partitions: 1,
+        replication_factor: -1,
+        configs: vec![],
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match c.create_topic(&spec, false).await {
+            Ok(_) => break,
+            Err(e) if std::time::Instant::now() < deadline => {
+                eprintln!("recreate not yet possible: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("recreate topic: {e}"),
+        }
+    }
     produce(&c, &topic, 50, "new").await;
     let ct2 = CachedTopic::open(c.clone(), Some(cache.clone()), &topic, false)
         .await
