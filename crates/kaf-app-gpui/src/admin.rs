@@ -373,13 +373,50 @@ fn non_empty_for(group: &str, members: usize, state: &str, what: &str) -> String
     )
 }
 
+/// How many unapplied plans a backend remembers; older ones expire (applying
+/// one then says "preview it again").
+const MAX_PLANS: usize = 8;
+
+/// Remembers `plan` under `id` and forgets the oldest ones beyond [`MAX_PLANS`].
+/// Ids come from one increasing counter, so the smallest id is the oldest.
+fn store_plan<T>(map: &mut HashMap<u64, T>, id: u64, plan: T) {
+    map.insert(id, plan);
+    while map.len() > MAX_PLANS {
+        let Some(oldest) = map.keys().min().copied() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+#[cfg(test)]
 pub async fn plan_reset(ctx: Ctx, spec: ResetSpec) {
+    plan_reset_req(ctx, 0, spec).await
+}
+
+#[cfg(test)]
+pub async fn apply_reset(ctx: Ctx, plan_id: u64, group: String) {
+    apply_reset_req(ctx, 0, plan_id, group).await
+}
+
+#[cfg(test)]
+pub async fn delete_offsets(ctx: Ctx, group: String, partitions: Vec<(String, i32)>) {
+    delete_offsets_req(ctx, 0, group, partitions).await
+}
+
+#[cfg(test)]
+pub async fn delete_group(ctx: Ctx, group: String) {
+    delete_group_req(ctx, 0, group).await
+}
+
+pub async fn plan_reset_req(ctx: Ctx, req: u64, spec: ResetSpec) {
     let result = plan_reset_inner(&ctx, &spec).await;
     let _ = ctx
         .tx
         .send(Msg::Plan {
             cluster: ctx.cluster,
             group: spec.group.clone(),
+            req,
             result,
         })
         .await;
@@ -447,7 +484,7 @@ async fn plan_reset_inner(ctx: &Ctx, spec: &ResetSpec) -> Result<PlanView, Strin
             state: Some(d.state),
             rows,
         };
-        lock(&s.plans).insert(id, view.clone());
+        store_plan(&mut *lock(&s.plans), id, view.clone());
         return Ok(view);
     }
     let c = ctx.client.clone().ok_or_else(not_connected)?;
@@ -482,11 +519,11 @@ async fn plan_reset_inner(ctx: &Ctx, spec: &ResetSpec) -> Result<PlanView, Strin
             })
             .collect(),
     };
-    lock(&ctx.plans).insert(view.id, plan);
+    store_plan(&mut *lock(&ctx.plans), view.id, plan);
     Ok(view)
 }
 
-pub async fn apply_reset(ctx: Ctx, plan_id: u64, group: String) {
+pub async fn apply_reset_req(ctx: Ctx, req: u64, plan_id: u64, group: String) {
     let result = apply_reset_inner(&ctx, plan_id).await;
     let _ = ctx
         .tx
@@ -494,6 +531,7 @@ pub async fn apply_reset(ctx: Ctx, plan_id: u64, group: String) {
             cluster: ctx.cluster,
             kind: MutationKind::ResetOffsets,
             group,
+            req,
             result,
         })
         .await;
@@ -558,7 +596,7 @@ fn summarize(
     }
 }
 
-pub async fn delete_offsets(ctx: Ctx, group: String, partitions: Vec<(String, i32)>) {
+pub async fn delete_offsets_req(ctx: Ctx, req: u64, group: String, partitions: Vec<(String, i32)>) {
     let result = delete_offsets_inner(&ctx, &group, &partitions).await;
     let _ = ctx
         .tx
@@ -566,6 +604,7 @@ pub async fn delete_offsets(ctx: Ctx, group: String, partitions: Vec<(String, i3
             cluster: ctx.cluster,
             kind: MutationKind::DeleteOffsets,
             group,
+            req,
             result,
         })
         .await;
@@ -610,7 +649,7 @@ async fn delete_offsets_inner(
     summarize(&outcomes, "Deleted offsets of", group)
 }
 
-pub async fn delete_group(ctx: Ctx, group: String) {
+pub async fn delete_group_req(ctx: Ctx, req: u64, group: String) {
     let result = delete_group_inner(&ctx, &group).await;
     let _ = ctx
         .tx
@@ -618,6 +657,7 @@ pub async fn delete_group(ctx: Ctx, group: String) {
             cluster: ctx.cluster,
             kind: MutationKind::DeleteGroup,
             group,
+            req,
             result,
         })
         .await;
@@ -1064,6 +1104,56 @@ mod tests {
             panic!("deleted")
         };
         assert!(m.contains("Deleted group"));
+    }
+
+    #[test]
+    fn plan_store_keeps_only_the_newest_plans() {
+        let mut map = HashMap::new();
+        for id in 1..=20u64 {
+            store_plan(&mut map, id, id * 10);
+            assert!(map.len() <= MAX_PLANS);
+        }
+        assert_eq!(map.len(), MAX_PLANS);
+        assert!(!map.contains_key(&12), "old plans expire");
+        assert_eq!(map.get(&20), Some(&200), "the newest stays");
+        assert_eq!(map.get(&13), Some(&130), "the newest {MAX_PLANS} stay");
+    }
+
+    #[tokio::test]
+    async fn answers_echo_the_request_id() {
+        let synth = Arc::new(Synth::new(50, 10, None));
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = Ctx {
+            tx,
+            cluster: 1,
+            cluster_name: "dev".into(),
+            read_only: false,
+            no_registry: false,
+            synth: Some(synth),
+            client: None,
+            registry: None,
+            plans: Arc::default(),
+            next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        delete_group_req(ctx.clone(), 41, "audit-archiver".into()).await;
+        let Some(Msg::Mutation { req, .. }) = rx.recv().await else {
+            panic!("mutation answer")
+        };
+        assert_eq!(req, 41);
+        plan_reset_req(
+            ctx,
+            42,
+            ResetSpec {
+                group: "audit-archiver".into(),
+                to: "earliest".into(),
+                partitions: Vec::new(),
+            },
+        )
+        .await;
+        let Some(Msg::Plan { req, .. }) = rx.recv().await else {
+            panic!("plan answer")
+        };
+        assert_eq!(req, 42);
     }
 
     #[test]

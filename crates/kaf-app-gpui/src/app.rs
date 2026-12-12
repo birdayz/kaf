@@ -348,6 +348,15 @@ impl Messages {
     }
 }
 
+/// A mutation answer waiting for a window to be applied.
+struct PendingMutation {
+    cluster: usize,
+    kind: MutationKind,
+    group: String,
+    req: u64,
+    result: Result<String, String>,
+}
+
 struct Messages {
     session: u64,
     topic: TopicRow,
@@ -371,6 +380,10 @@ struct Messages {
     focus: Option<(i32, i64, String)>,
     focus_done: bool,
     focus_scan: usize,
+    /// The last record of the focus partition seen so far (the closest one
+    /// before the wanted offset): what the jump selects when the stream ends
+    /// without a record at or past the offset, e.g. a group with no lag.
+    focus_best: Option<usize>,
 }
 
 impl Messages {
@@ -382,21 +395,20 @@ impl Messages {
         if self.focus_done {
             return;
         }
-        let mut best: Option<usize> = None;
+        let mut exact = false;
         while self.focus_scan < self.store.len() {
             let ix = self.focus_scan;
             self.focus_scan += 1;
             let Some(r) = self.store.get(ix) else { break };
             if r.meta.partition == p {
+                self.focus_best = Some(ix);
                 if r.meta.offset >= o {
-                    best = Some(ix);
+                    exact = true;
                     break;
                 }
-                best = Some(ix);
             }
         }
-        let exact = best.is_some_and(|ix| self.store.get(ix).is_some_and(|r| r.meta.offset >= o));
-        if let Some(ix) = best
+        if let Some(ix) = self.focus_best
             && (exact || self.loaded)
         {
             self.focus_done = true;
@@ -497,7 +509,10 @@ pub struct KafApp {
     /// Last request failure per cluster while its connection was up at probe time:
     /// the sidebar and status bar show "offline" until a request succeeds again.
     offline: Vec<Option<String>>,
-    pending_mutation: Option<(usize, MutationKind, String, Result<String, String>)>,
+    /// Mutation answers not yet applied (they need a window), in arrival order.
+    pending_mutations: Vec<PendingMutation>,
+    /// Source of request ids for plan previews and mutations.
+    next_req: u64,
     groups: GroupsState,
     group_detail: Option<GroupDetailState>,
     group_offsets_filter: Entity<TextInput>,
@@ -662,7 +677,8 @@ impl KafApp {
             }),
             config_label,
             offline: vec![None; n],
-            pending_mutation: None,
+            pending_mutations: Vec::new(),
+            next_req: 0,
             groups: GroupsState::new(group_filter),
             group_detail: None,
             group_offsets_filter,
@@ -792,14 +808,22 @@ impl KafApp {
             Msg::Plan {
                 cluster,
                 group,
+                req,
                 result,
-            } => self.on_plan(cluster, group, result),
+            } => self.on_plan(cluster, group, req, result),
             Msg::Mutation {
                 cluster,
                 kind,
                 group,
+                req,
                 result,
-            } => self.pending_mutation = Some((cluster, kind, group, result)),
+            } => self.pending_mutations.push(PendingMutation {
+                cluster,
+                kind,
+                group,
+                req,
+                result,
+            }),
             Msg::Subjects {
                 cluster,
                 context,
@@ -855,8 +879,8 @@ impl KafApp {
                 self.perf.borrow_mut().recording = true;
             }
         }
-        if let Some((cluster, kind, group, result)) = self.pending_mutation.take() {
-            self.on_mutation(cluster, kind, group, result, window, cx);
+        for m in std::mem::take(&mut self.pending_mutations) {
+            self.on_mutation(m.cluster, m.kind, m.group, m.req, m.result, window, cx);
         }
         for nav in std::mem::take(&mut self.pending) {
             match nav {
@@ -1116,6 +1140,7 @@ impl KafApp {
             focus,
             focus_done: false,
             focus_scan: 0,
+            focus_best: None,
         });
         self.view = View::Messages;
         cx.notify();
@@ -3998,6 +4023,7 @@ mod tail_tests {
             focus: None,
             focus_done: false,
             focus_scan: 0,
+            focus_best: None,
         }
     }
 

@@ -92,12 +92,16 @@ pub enum Msg {
     Plan {
         cluster: usize,
         group: String,
+        /// The preview request this answers (see `Cmd::PlanReset`).
+        req: u64,
         result: Result<PlanView, String>,
     },
     Mutation {
         cluster: usize,
         kind: MutationKind,
         group: String,
+        /// The mutation request this answers (see `Cmd::ApplyReset`).
+        req: u64,
         result: Result<String, String>,
     },
     Subjects {
@@ -133,10 +137,14 @@ pub enum Cmd {
     Close,
     ListGroups(usize),
     GroupDetail(usize, String),
-    PlanReset(usize, ResetSpec),
-    ApplyReset(usize, u64, String),
-    DeleteOffsets(usize, String, Vec<(String, i32)>),
-    DeleteGroup(usize, String),
+    /// Cluster, request id (echoed in the answer), spec.
+    PlanReset(usize, u64, ResetSpec),
+    /// Cluster, request id, plan id, group.
+    ApplyReset(usize, u64, u64, String),
+    /// Cluster, request id, group, partitions.
+    DeleteOffsets(usize, u64, String, Vec<(String, i32)>),
+    /// Cluster, request id, group.
+    DeleteGroup(usize, u64, String),
     ListSubjects(usize, Option<String>),
     EnrichSubjects(usize, Vec<String>, u64),
     SubjectDetail(usize, String, bool),
@@ -428,17 +436,29 @@ async fn run(
             Cmd::GroupDetail(i, n) => {
                 spawn_admin(&state, i, move |c| Box::pin(admin::group_detail(c, n))).await
             }
-            Cmd::PlanReset(i, spec) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::plan_reset(c, spec))).await
+            Cmd::PlanReset(i, req, spec) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::plan_reset_req(c, req, spec))
+                })
+                .await
             }
-            Cmd::ApplyReset(i, id, g) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::apply_reset(c, id, g))).await
+            Cmd::ApplyReset(i, req, id, g) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::apply_reset_req(c, req, id, g))
+                })
+                .await
             }
-            Cmd::DeleteOffsets(i, g, p) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::delete_offsets(c, g, p))).await
+            Cmd::DeleteOffsets(i, req, g, p) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::delete_offsets_req(c, req, g, p))
+                })
+                .await
             }
-            Cmd::DeleteGroup(i, g) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::delete_group(c, g))).await
+            Cmd::DeleteGroup(i, req, g) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::delete_group_req(c, req, g))
+                })
+                .await
             }
             Cmd::ListSubjects(i, ctx) => {
                 spawn_admin(&state, i, move |c| Box::pin(admin::list_subjects(c, ctx))).await
