@@ -39,10 +39,18 @@ pub(super) struct Exported {
 }
 
 /// File-name-safe directory name for a subject (percent-encoding).
+///
+/// Injective and safe on case-insensitive file systems: upper-case letters
+/// are encoded too (so `Orders` and `orders` differ even when case is folded),
+/// and a leading `.` is encoded so no name is `.`, `..` or hidden.
 fn dir_name(subject: &str) -> String {
     let mut s = String::new();
-    for b in subject.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+    for (i, b) in subject.bytes().enumerate() {
+        let plain = b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b'-' | b'_')
+            || (b == b'.' && i > 0);
+        if plain {
             s.push(b as char);
         } else {
             s.push_str(&format!("%{b:02X}"));
@@ -67,11 +75,17 @@ pub(super) async fn export(
         bail!("no subjects to export");
     }
     let mut exported = Vec::new();
+    // Directory names (case-folded) already taken, so subjects never share one.
+    let mut taken: HashMap<String, &str> = HashMap::new();
     for name in &names {
         let subject = Subject::parse(name, None);
-        let active = reg.versions(&subject, false).await.unwrap_or_default();
+        let dname = dir_name(name);
+        if let Some(other) = taken.insert(dname.to_ascii_lowercase(), name) {
+            bail!("subjects {other:?} and {name:?} map to the same export directory {dname:?}");
+        }
+        let active = super::active_versions(reg, &subject).await?;
         let versions = reg.versions(&subject, deleted).await?;
-        let sub_dir = dir.join(dir_name(name));
+        let sub_dir = dir.join(dname);
         std::fs::create_dir_all(&sub_dir)
             .with_context(|| format!("cannot create {}", sub_dir.display()))?;
         for v in versions {
@@ -360,5 +374,31 @@ mod tests {
     fn safe_dir_names() {
         assert_eq!(dir_name("orders-value"), "orders-value");
         assert_eq!(dir_name(":.ctx:a/b"), "%3A.ctx%3Aa%2Fb");
+    }
+
+    #[test]
+    fn dir_names_are_injective_even_when_case_is_folded() {
+        // Case-insensitive file systems (macOS, Windows) must not merge these.
+        assert_ne!(
+            dir_name("Orders-value").to_ascii_lowercase(),
+            dir_name("orders-value").to_ascii_lowercase()
+        );
+        assert_eq!(dir_name("Orders"), "%4Frders");
+        // '.' and '..' never become path components; dots inside names stay.
+        assert_eq!(dir_name("."), "%2E");
+        assert_eq!(dir_name(".."), "%2E.");
+        assert_eq!(dir_name(".hidden"), "%2Ehidden");
+        assert_eq!(dir_name("a.b"), "a.b");
+        // '%' itself is encoded, so an encoded name cannot be forged.
+        assert_eq!(dir_name("%4Frders"), "%254%46rders");
+        let names = [
+            "a", "A", "%41", ".", "..", "%2E", "a.b", "a%2Eb", "é", "%C3%A9",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for n in names {
+            let d = dir_name(n);
+            assert!(!matches!(d.as_str(), "" | "." | ".."), "{n}");
+            assert!(seen.insert(d.to_ascii_lowercase()), "collision for {n}");
+        }
     }
 }

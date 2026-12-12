@@ -312,7 +312,10 @@ fn msgpack_and_listing() {
     assert_eq!(v["value_schema"]["format"], "msgpack");
 
     let ctx = unique("ctx");
-    let subject = e.cleanup.subject(unique("listed"));
+    let subject = unique("listed");
+    // The subject lives in the context: register it qualified so a failing
+    // test still cleans it up.
+    e.cleanup.subject(format!(":.{ctx}:{subject}"));
     let f = e.file("s.avsc", r#"{"type":"record","name":"R","fields":[]}"#);
     e.ok(
         &["schema", "register", &subject, "-f", &f, "--context", &ctx],

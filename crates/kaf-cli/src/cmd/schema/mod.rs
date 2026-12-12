@@ -477,6 +477,24 @@ struct VersionRow {
     deleted: bool,
 }
 
+/// Active (not soft-deleted) versions of a subject. Only "not found" means
+/// there are none; any other failure is an error, so a transient registry
+/// problem cannot mark live versions as deleted.
+pub(super) async fn active_versions(
+    reg: &RegistryClient,
+    subject: &Subject,
+) -> anyhow::Result<Vec<i32>> {
+    absent_is_empty(reg.versions(subject, false).await)
+        .map_err(|e| not_found_hint(e, subject).context("cannot list the active versions"))
+}
+
+fn absent_is_empty(r: Result<Vec<i32>, RegistryError>) -> Result<Vec<i32>, RegistryError> {
+    match r {
+        Err(e) if e.is_not_found() => Ok(Vec::new()),
+        other => other,
+    }
+}
+
 async fn versions(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
     let subject = sr.subject(s);
     let reg = &sr.reg;
@@ -485,11 +503,7 @@ async fn versions(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
         .await
         .map_err(|e| not_found_hint(e, &subject))?;
     let active: BTreeSet<i32> = if deleted {
-        reg.versions(&subject, false)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+        active_versions(reg, &subject).await?.into_iter().collect()
     } else {
         all.iter().copied().collect()
     };
@@ -1684,6 +1698,29 @@ fn not_found_hint(e: RegistryError, subject: &Subject) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api(status: u16) -> RegistryError {
+        RegistryError::Api {
+            status,
+            code: None,
+            message: "x".into(),
+            url: "u".into(),
+        }
+    }
+
+    #[test]
+    fn only_not_found_means_no_active_versions() {
+        assert_eq!(absent_is_empty(Ok(vec![1, 2])).unwrap(), [1, 2]);
+        assert!(absent_is_empty(Err(api(404))).unwrap().is_empty());
+        for status in [429, 500, 503] {
+            assert!(absent_is_empty(Err(api(status))).is_err(), "{status}");
+        }
+        let transport = RegistryError::Transport {
+            url: "u".into(),
+            message: "timeout".into(),
+        };
+        assert!(absent_is_empty(Err(transport)).is_err());
+    }
 
     #[test]
     fn infers_schema_types() {
