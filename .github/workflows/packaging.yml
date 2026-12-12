@@ -72,8 +72,7 @@ jobs:
         run: |
           ruby -c rendered/kaf.rb
           ruby -c rendered/kaf-desktop.rb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils
+          scripts/ci/apt-install.sh desktop-file-utils
           desktop-file-validate packaging/desktop/kaf-desktop.desktop
       - name: The Krew manifest has what the index requires
         run: python3 scripts/ci/check-krew.py packaging/krew/kaf.yaml
@@ -178,7 +177,7 @@ jobs:
         with:
           key: aur-bin
           save-if: false
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools squashfs-tools
+      - run: scripts/ci/apt-install.sh musl-tools squashfs-tools
       - run: cargo build --locked --target x86_64-unknown-linux-musl -p kaf
       - run: KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh
 
@@ -192,7 +191,7 @@ jobs:
       - name: install.sh (Linux, bash and dash)
         run: |
           INSTALL_SHELL=bash scripts/ci/test-install.sh
-          sudo apt-get install -y --no-install-recommends dash
+          scripts/ci/apt-install.sh dash
           # The installer is POSIX sh: run the same checks under dash.
           INSTALL_SHELL=dash scripts/ci/test-install.sh
       - name: install.ps1 (PowerShell on Linux)

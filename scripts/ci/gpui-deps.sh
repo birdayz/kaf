@@ -11,11 +11,6 @@ packages=(
   libxcb-xfixes0-dev libxcb-randr0-dev libxcb-cursor-dev
   libfontconfig1-dev libfreetype-dev libvulkan-dev libasound2-dev libdbus-1-dev libssl-dev zlib1g-dev
 )
-flags=(-y -qq --no-install-recommends)
+flags=(-qq)
 [ "${1:-}" = --simulate ] && flags+=(-s)
-
-sudo=()
-[ "$(id -u)" -eq 0 ] || sudo=(sudo)
-export DEBIAN_FRONTEND=noninteractive
-"${sudo[@]}" apt-get update -qq
-"${sudo[@]}" apt-get install "${flags[@]}" "${packages[@]}"
+exec "$(dirname "$0")/apt-install.sh" "${flags[@]}" "${packages[@]}"

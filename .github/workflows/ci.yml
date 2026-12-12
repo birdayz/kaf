@@ -228,7 +228,7 @@ jobs:
         with:
           key: musl
           save-if: ${{ env.SAVE_CACHE }}
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: scripts/ci/apt-install.sh musl-tools
       - run: cargo build --locked --target x86_64-unknown-linux-musl -p kaf
       - name: The binary is static and starts
         run: |

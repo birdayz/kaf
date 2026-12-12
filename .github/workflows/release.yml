@@ -111,7 +111,7 @@ jobs:
         if: matrix.packages
         env:
           PACKAGES: ${{ matrix.packages }}
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends "$PACKAGES"
+        run: scripts/ci/apt-install.sh "$PACKAGES"
 
       # Vendored krafka (vendor/krafka, [patch.crates-io]) and the release profile
       # (opt-level, thin LTO, strip, unwinding panics) come from Cargo.toml; mimalloc is
