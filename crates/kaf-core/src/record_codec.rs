@@ -10,7 +10,7 @@ use kaf_codec::registry::{NewSchema, RegistryClient};
 use kaf_codec::subject::{SubjectVersion, Version};
 use kaf_codec::wire;
 use kaf_codec::{
-    CodecError, Decoder, EncodeSchema, Encoder, EncoderOptions, IdPlacement, LocalProtos,
+    AvroJson, CodecError, Decoder, EncodeSchema, Encoder, EncoderOptions, IdPlacement, LocalProtos,
     SchemaRef, SchemaSelector, SchemaSource, Subject, protobuf,
 };
 use prost_reflect::MessageDescriptor;
@@ -23,6 +23,7 @@ use crate::record::{Bytes, Header, ProduceRecord};
 pub fn schema_info(s: &SchemaRef) -> SchemaInfo {
     SchemaInfo {
         format: s.format.as_str().to_string(),
+        avro_json: false,
         id: s.id.map(i64::from),
         guid: s.guid.clone(),
         subject: s.subject.clone(),
@@ -71,7 +72,11 @@ impl ValueDecoder for SchemaDecoder {
         {
             Ok(Some(d)) => {
                 let info = match &d.schema {
-                    Some(s) => schema_info(s),
+                    Some(s) => SchemaInfo {
+                        avro_json: s.format == kaf_codec::SchemaType::Avro
+                            && self.0.options().avro_json == AvroJson::Avro,
+                        ..schema_info(s)
+                    },
                     None => SchemaInfo {
                         format: "msgpack".into(),
                         ..Default::default()
@@ -114,6 +119,8 @@ pub struct EncodeSettings {
     /// Register schema files (otherwise they must already be registered).
     pub register: bool,
     pub options: EncoderOptions,
+    /// Explicit --schema-id-in overrides both profile and JSONL placement.
+    pub placement_override: Option<IdPlacement>,
     /// Protobuf message types: select the message of a registry schema, or
     /// encode unframed with local .proto files (kaf 0.2).
     pub key_proto_type: Option<String>,
@@ -133,6 +140,7 @@ enum Fixed {
 pub struct RecordEncoder {
     registry: Option<Arc<RegistryClient>>,
     options: EncoderOptions,
+    placement_override: Option<IdPlacement>,
     local: Option<Arc<LocalProtos>>,
     key: Option<Fixed>,
     value: Option<Fixed>,
@@ -145,8 +153,11 @@ impl RecordEncoder {
     pub async fn new(
         registry: Option<Arc<RegistryClient>>,
         topic: &str,
-        s: EncodeSettings,
+        mut s: EncodeSettings,
     ) -> Result<Self, CodecError> {
+        if let Some(placement) = s.placement_override {
+            s.options.placement = placement;
+        }
         let need_registry = || {
             CodecError::Usage(
                 "--key-schema/--value-schema need a schema registry; set schema-registry-url or pass --schema-registry URL".into(),
@@ -203,6 +214,7 @@ impl RecordEncoder {
         Ok(Self {
             registry,
             options: s.options,
+            placement_override: s.placement_override,
             local: s.local_protos,
             key,
             value,
@@ -233,6 +245,12 @@ impl RecordEncoder {
                     info.encrypted.join(", ")
                 )));
             }
+            // The same schema ID can occur in both styles in a single stream.
+            let style = if info.is_some_and(|i| i.avro_json) {
+                AvroJson::Avro
+            } else {
+                AvroJson::Plain
+            };
             let (encoded, header) = match (fixed, info) {
                 (Some(Fixed::Local(desc)), _) => {
                     let json = parse_json(b, what)?;
@@ -241,10 +259,15 @@ impl RecordEncoder {
                         None,
                     )
                 }
-                (Some(Fixed::Registry(schema)), _) => self.encode_registry(schema, b, what)?,
-                (None, Some(info)) => match self.input_schema(topic, info, is_key).await? {
+                (Some(Fixed::Registry(schema)), _) => {
+                    self.encode_registry(schema, b, what, style)?
+                }
+                (None, Some(info)) => match self
+                    .input_schema(topic, info, &record.headers, is_key)
+                    .await?
+                {
                     Some(InputSchema::Registry(schema)) => {
-                        self.encode_registry(&schema, b, what)?
+                        self.encode_registry(&schema, b, what, style)?
                     }
                     Some(InputSchema::Local(desc)) => {
                         let json = parse_json(b, what)?;
@@ -290,9 +313,10 @@ impl RecordEncoder {
         schema: &EncodeSchema,
         bytes: &[u8],
         what: &str,
+        style: AvroJson,
     ) -> Result<EncodedParts, CodecError> {
         let json = parse_json(bytes, what)?;
-        let placement = placement_of(schema.info.source);
+        let placement = schema.placement;
         let reg = self
             .registry
             .clone()
@@ -304,7 +328,7 @@ impl RecordEncoder {
                 ..self.options.clone()
             },
         );
-        let e = enc.encode(schema, &json)?;
+        let e = enc.encode_with_style(schema, &json, style)?;
         Ok((e.bytes, e.header))
     }
 
@@ -312,6 +336,7 @@ impl RecordEncoder {
         &self,
         topic: &str,
         info: &SchemaInfo,
+        headers: &[Header],
         is_key: bool,
     ) -> Result<Option<InputSchema>, CodecError> {
         match info.format.as_str() {
@@ -330,13 +355,12 @@ impl RecordEncoder {
             }
             _ => {}
         }
-        let placement = match info.source.as_deref() {
-            Some("prefix-v1") => IdPlacement::PrefixGuid,
-            Some("header") => IdPlacement::Header,
-            _ => IdPlacement::Prefix,
-        };
+        let placement = self
+            .placement_override
+            .unwrap_or_else(|| input_placement(info, headers, is_key));
         let selector = match (placement, &info.guid, info.id, &info.subject) {
-            (IdPlacement::PrefixGuid | IdPlacement::Header, Some(g), _, _) => {
+            (IdPlacement::PrefixGuid | IdPlacement::Header, Some(g), _, _)
+            | (_, Some(g), None, _) => {
                 SchemaSelector::parse(&format!("guid:{g}"), None).map_err(CodecError::Usage)?
             }
             (_, _, Some(id), _) => SchemaSelector::Id(
@@ -405,11 +429,23 @@ enum InputSchema {
     Msgpack,
 }
 
-fn placement_of(s: SchemaSource) -> IdPlacement {
-    match s {
-        SchemaSource::PrefixV1 => IdPlacement::PrefixGuid,
-        SchemaSource::Header => IdPlacement::Header,
-        SchemaSource::PrefixV0 | SchemaSource::Local => IdPlacement::Prefix,
+fn input_placement(info: &SchemaInfo, headers: &[Header], is_key: bool) -> IdPlacement {
+    match info.source.as_deref() {
+        Some("prefix-v1") => IdPlacement::PrefixGuid,
+        Some("header") => {
+            // The registry can return both identifiers. The original header
+            // determines which one was actually on the wire.
+            match wire::find_frame(&id_headers(headers), &[], is_key) {
+                wire::Prefix::Registry(frame) if matches!(frame.id, wire::SchemaId::Id(_)) => {
+                    IdPlacement::HeaderId
+                }
+                wire::Prefix::None if info.guid.is_none() && info.id.is_some() => {
+                    IdPlacement::HeaderId
+                }
+                _ => IdPlacement::Header,
+            }
+        }
+        _ => IdPlacement::Prefix,
     }
 }
 
@@ -501,6 +537,65 @@ mod tests {
         enc.encode("t", &mut r, Some(&info), None).await.unwrap();
         let names: Vec<&str> = r.headers.iter().map(|h| h.key.as_str()).collect();
         assert_eq!(names, ["other"]);
+    }
+
+    #[test]
+    fn replay_uses_the_last_header_on_each_side_when_both_ids_are_known() {
+        let info = SchemaInfo {
+            format: "protobuf".into(),
+            id: Some(7),
+            guid: Some("01010101-0101-0101-0101-010101010101".into()),
+            source: Some("header".into()),
+            ..Default::default()
+        };
+        let guid = Bytes::from([&[1; 17][..], &[0]].concat());
+        let headers = [
+            Header::new(wire::KEY_SCHEMA_ID_HEADER, Some(guid.clone())),
+            Header::new(wire::VALUE_SCHEMA_ID_HEADER, Some(guid)),
+            Header::new(
+                wire::KEY_SCHEMA_ID_HEADER,
+                Some(Bytes::from_static(&[0, 0, 0, 0, 7, 0])),
+            ),
+        ];
+        assert_eq!(
+            input_placement(&info, &headers, true),
+            IdPlacement::HeaderId
+        );
+        assert_eq!(input_placement(&info, &headers, false), IdPlacement::Header);
+    }
+
+    #[tokio::test]
+    async fn numeric_override_does_not_drop_a_guid_only_schema() {
+        let info = SchemaInfo {
+            format: "json".into(),
+            guid: Some("01010101-0101-0101-0101-010101010101".into()),
+            source: Some("header".into()),
+            ..Default::default()
+        };
+        let enc = RecordEncoder::new(
+            None,
+            "t",
+            EncodeSettings {
+                placement_override: Some(IdPlacement::Prefix),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut r = ProduceRecord {
+            value: Some(Bytes::from_static(b"{}")),
+            ..Default::default()
+        };
+        let error = enc
+            .encode("t", &mut r, None, Some(&info))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no schema registry is configured"),
+            "{error}"
+        );
     }
 
     #[test]

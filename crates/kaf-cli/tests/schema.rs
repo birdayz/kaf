@@ -5,7 +5,8 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use kaf_core::record::{b64_decode, b64_encode, input::parse_record_object};
+use serde_json::{Value, json};
 
 struct Env {
     brokers: String,
@@ -246,12 +247,131 @@ fn framed_null_and_raw_bytes_survive_jsonl_replay() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["key"], "\u{2}ÿ");
     assert_eq!(rows[0]["key_schema"]["format"], "avro");
+    let id = i32::try_from(rows[0]["key_schema"]["id"].as_i64().unwrap()).unwrap();
+    let expected = [&[0][..], &id.to_be_bytes(), &[2, 0xff]].concat();
+    for t in [&src, &dst] {
+        let exact = e.ok(&["consume", t, "--exact", "-o", "jsonl"], b"");
+        let row: Value = serde_json::from_str(exact.lines().next().unwrap()).unwrap();
+        assert_eq!(row["key_encoding"], "base64");
+        assert_eq!(b64_decode(row["key"].as_str().unwrap()).unwrap(), expected);
+    }
     assert!(rows[0]["value"].is_null());
     assert_eq!(rows[0]["value_encoding"], "json");
     assert_eq!(rows[0]["value_schema"]["format"], format);
     assert!(rows[1]["value"].is_null());
     assert!(rows[1].get("value_encoding").is_none());
     assert!(rows[1].get("value_schema").is_none());
+}
+
+#[test]
+fn decimal_jsonl_replay_distinguishes_digits_from_code_points() {
+    let Some(e) = env() else { return };
+    let src = e.topic("decimal");
+    let dst = e.topic("decimal-copy");
+    let schema = e.file(
+        "decimal.avsc",
+        r#"{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}"#,
+    );
+    e.ok(
+        &[
+            "produce",
+            &src,
+            "--register",
+            "--key-schema-file",
+            &schema,
+            "--value-schema-file",
+            &schema,
+            "-K",
+            ":",
+        ],
+        b"0.49:125.94\n",
+    );
+    let plain = e.ok(&["consume", &src, "-o", "jsonl"], b"");
+    let physical = e.ok(&["consume", &src, "--avro-json", "-o", "jsonl"], b"");
+    let row: Value = serde_json::from_str(&physical).unwrap();
+    assert_eq!(row["key"], "1");
+    assert_eq!(row["value"], "12");
+    assert_eq!(row["key_schema"]["avro_json"], true);
+    assert_eq!(row["value_schema"]["avro_json"], true);
+    // Same cached schemas, different styles across rows and within one row.
+    let mut mixed: Value = serde_json::from_str(&plain).unwrap();
+    mixed["key"] = row["key"].clone();
+    mixed["key_schema"] = row["key_schema"].clone();
+    e.ok(
+        &["produce", &dst, "--input", "jsonl"],
+        format!("{plain}{physical}{mixed}").as_bytes(),
+    );
+    let rows = e.jsonl(&dst);
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["key"], "0.49");
+        assert_eq!(row["value"], "125.94");
+        assert!(row["value_schema"].get("avro_json").is_none());
+    }
+}
+
+#[test]
+fn numeric_protobuf_header_replays_unless_placement_is_overridden() {
+    let Some(e) = env() else { return };
+    let src = e.topic("numeric-header");
+    let dst = e.topic("numeric-header-copy");
+    let proto = e.file(
+        "n.proto",
+        r#"syntax = "proto3"; message Count { int32 n = 1; }"#,
+    );
+    let reg: Value = serde_json::from_str(&e.ok(
+        &[
+            "schema",
+            "register",
+            &format!("{src}-value"),
+            "-f",
+            &proto,
+            "-o",
+            "json",
+        ],
+        b"",
+    ))
+    .unwrap();
+    let id = i32::try_from(reg["id"].as_i64().unwrap()).unwrap();
+    let header = [&[0][..], &id.to_be_bytes(), &[0]].concat();
+    let input = json!({"value": b64_encode(&[8,42]), "value_encoding":"base64",
+        "headers":[{"key":"__value_schema_id", "value":b64_encode(&header), "value_encoding":"base64"}]});
+    e.ok(
+        &["produce", &src, "--input", "jsonl"],
+        input.to_string().as_bytes(),
+    );
+    let line = e.ok(&["consume", &src, "-o", "jsonl"], b"");
+    let row: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(row["value"], json!({"n":42}));
+    assert_eq!(row["value_schema"]["id"], id);
+    assert_eq!(row["value_schema"]["source"], "header");
+    e.ok(&["produce", &dst, "--input", "jsonl"], line.as_bytes());
+    e.ok(
+        &[
+            "produce",
+            &dst,
+            "--input",
+            "jsonl",
+            "--schema-id-in",
+            "prefix",
+        ],
+        line.as_bytes(),
+    );
+    let exact = e.ok(&["consume", &dst, "--exact", "-o", "jsonl"], b"");
+    let rows: Vec<_> = exact
+        .lines()
+        .map(|l| parse_record_object(l.as_bytes(), 1).unwrap().record)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].value.as_deref(), Some(&[8, 42][..]));
+    assert_eq!(rows[0].headers.len(), 1);
+    assert_eq!(rows[0].headers[0].key, "__value_schema_id");
+    assert_eq!(rows[0].headers[0].value.as_deref(), Some(header.as_slice()));
+    assert!(rows[1].headers.is_empty());
+    assert_eq!(
+        rows[1].value.as_deref().unwrap(),
+        [header.as_slice(), &[8, 42]].concat()
+    );
 }
 
 #[test]

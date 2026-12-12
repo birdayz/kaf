@@ -8,6 +8,7 @@ use prost_reflect::MessageDescriptor;
 use serde_json::Value as Json;
 use uuid::Uuid;
 
+use crate::avro::AvroJson;
 use crate::compiled::Compiled;
 use crate::decoder::{SchemaRef, SchemaSource};
 use crate::error::CodecError;
@@ -123,13 +124,15 @@ impl FromStr for SubjectStrategy {
 /// Where the schema ID goes (`--schema-id-in`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IdPlacement {
-    /// `0x00` + int32 ID: works with every consumer.
+    /// `0x00` + int32 ID (classic Confluent framing).
     #[default]
     Prefix,
     /// `0x01` + GUID.
     PrefixGuid,
     /// `__key_schema_id` / `__value_schema_id` header with the GUID; no prefix.
     Header,
+    /// Replay a numeric schema ID header; not a CLI placement for new records.
+    HeaderId,
 }
 
 impl FromStr for IdPlacement {
@@ -165,6 +168,8 @@ pub struct EncodeSchema {
     compiled: Arc<Compiled>,
     message: Option<(MessageDescriptor, Vec<i32>)>,
     is_key: bool,
+    /// Placement used to resolve this schema, including the header ID kind.
+    pub placement: IdPlacement,
     /// Schema info, as `key_schema` / `value_schema` in record output.
     pub info: SchemaRef,
 }
@@ -405,7 +410,7 @@ impl Encoder {
             _ => None,
         };
         match self.opts.placement {
-            IdPlacement::Prefix if id.is_none() => {
+            IdPlacement::Prefix | IdPlacement::HeaderId if id.is_none() => {
                 return Err(CodecError::Usage(
                     "the registry returned no numeric ID for this schema; use --schema-id-in prefix-guid or header".into(),
                 ));
@@ -420,7 +425,7 @@ impl Encoder {
         let source = match self.opts.placement {
             IdPlacement::Prefix => SchemaSource::PrefixV0,
             IdPlacement::PrefixGuid => SchemaSource::PrefixV1,
-            IdPlacement::Header => SchemaSource::Header,
+            IdPlacement::Header | IdPlacement::HeaderId => SchemaSource::Header,
         };
         let info = SchemaRef {
             format: compiled.schema_type(),
@@ -437,12 +442,23 @@ impl Encoder {
             compiled: Arc::new(compiled),
             message,
             is_key,
+            placement: self.opts.placement,
             info,
         })
     }
 
     /// Encodes a JSON value with a resolved schema.
     pub fn encode(&self, schema: &EncodeSchema, value: &Json) -> Result<Encoded, CodecError> {
+        self.encode_with_style(schema, value, AvroJson::Plain)
+    }
+
+    /// Use the Avro representation recorded on this side of a JSONL row.
+    pub fn encode_with_style(
+        &self,
+        schema: &EncodeSchema,
+        value: &Json,
+        style: AvroJson,
+    ) -> Result<Encoded, CodecError> {
         let what = if schema.is_key { "key" } else { "value" };
         let fail = |e: String| {
             CodecError::Encode(format!(
@@ -451,7 +467,7 @@ impl Encoder {
             ))
         };
         let id = match self.opts.placement {
-            IdPlacement::Prefix => schema
+            IdPlacement::Prefix | IdPlacement::HeaderId => schema
                 .info
                 .id
                 .map(SchemaId::Id)
@@ -466,7 +482,7 @@ impl Encoder {
         };
         let mut framing = wire::header_value(id);
         let body = match (&*schema.compiled, &schema.message) {
-            (Compiled::Avro(a), _) => a.encode(value).map_err(fail)?,
+            (Compiled::Avro(a), _) => a.encode_with_style(value, style).map_err(fail)?,
             (Compiled::Protobuf(_), Some((m, idx))) => {
                 // Confluent SchemaId.guidToBytes includes the indexes in the header.
                 wire::write_message_indexes(idx, &mut framing);
@@ -480,7 +496,10 @@ impl Encoder {
                 serde_json::to_vec(value).map_err(|e| fail(e.to_string()))?
             }
         };
-        if self.opts.placement == IdPlacement::Header {
+        if matches!(
+            self.opts.placement,
+            IdPlacement::Header | IdPlacement::HeaderId
+        ) {
             let name = if schema.is_key {
                 wire::KEY_SCHEMA_ID_HEADER
             } else {

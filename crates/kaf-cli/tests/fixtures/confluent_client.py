@@ -126,7 +126,7 @@ def matrix(brokers, registry, base):
 
     for framing in (prefix_schema_id_serializer, guid_prefix, header_schema_id_serializer):
         conf = {"schema.id.serializer": framing}
-        for fmt in ("avro", "json", "protobuf"):
+        for fmt in ("avro", "bytes", "json", "protobuf"):
             topic = base + "-" + fmt
             headers = []
             parts = []
@@ -134,6 +134,9 @@ def matrix(brokers, registry, base):
                 ctx = SerializationContext(topic, field, headers)
                 if fmt == "avro":
                     data = AvroSerializer(sr, name_schema, conf=conf)({"name": name}, ctx)
+                elif fmt == "bytes":
+                    # Even without a prefix, exceed the Python Avro reader's 5-byte cutoff.
+                    data = AvroSerializer(sr, '"bytes"', conf=conf)(name.encode() + b"\xff", ctx)
                 elif fmt == "json":
                     data = JSONSerializer(JSON_SCHEMA, sr, conf=conf)({"name": name}, ctx)
                 else:
@@ -151,20 +154,31 @@ def consume(brokers, registry, topic, fmt, both=False):
     """Reads TOPIC (partition 0) with Confluent's deserializers; JSON lines out."""
     from google.protobuf.json_format import MessageToDict
 
+    if fmt == "proto":
+        fmt = "protobuf"
+
     sr = SchemaRegistryClient({"url": registry})
     c = Consumer({"bootstrap.servers": brokers, "group.id": "kaf-cross-" + topic,
                   "enable.auto.commit": False, "auto.offset.reset": "earliest",
                   "enable.partition.eof": True})
-    if fmt == "avro":
+    if fmt in ("avro", "bytes"):
         de = AvroDeserializer(sr)
     elif fmt == "json":
         de = JSONDeserializer(None, schema_registry_client=sr)
-    elif fmt in ("proto", "protobuf"):
+    elif fmt == "protobuf":
         cls = proto_classes()
         de = ProtobufDeserializer(cls["Refund" if both else "Payment"])
     else:
         raise SystemExit("unknown format " + fmt)
     key_de = ProtobufDeserializer(cls["Payment"]) if both and fmt == "protobuf" else de
+
+    def as_json(value):
+        if fmt == "protobuf":
+            return MessageToDict(value)
+        if fmt == "bytes":
+            return value.decode("latin-1")
+        return value
+
     # The producer has finished. Wait for the broker's end-of-partition:
     # two empty polls during metadata discovery are not EOF.
     try:
@@ -179,11 +193,10 @@ def consume(brokers, registry, topic, fmt, both=False):
                     return
                 raise SystemExit(str(m.error()))
             v = de(m.value(), SerializationContext(topic, MessageField.VALUE, m.headers()))
-            if fmt in ("proto", "protobuf"):
-                v = MessageToDict(v)
+            v = as_json(v)
             if both:
                 key = key_de(m.key(), SerializationContext(topic, MessageField.KEY, m.headers()))
-                v = {"key": MessageToDict(key) if fmt == "protobuf" else key, "value": v}
+                v = {"key": as_json(key), "value": v}
             print(json.dumps(v, default=str))
         raise SystemExit(f"{topic}: timed out waiting for partition EOF")
     finally:

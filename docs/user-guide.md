@@ -27,7 +27,7 @@ $ kaf consume orders -o jsonl
 
 `consume` stops at the end of the log unless you pass `-f`. On a terminal it prints metadata
 (`orders/0@0 · … · key customer-42`) and a highlighted value; in a pipe it prints the value, one per
-line. `-o jsonl` keeps key, headers and timestamp.
+line. `-o jsonl` includes the key, headers and timestamp.
 
 <!-- check -->
 ```console
@@ -75,9 +75,19 @@ $ kaf topics -o json | jq -r '.[] | select(.name == "orders") | .partitions'
 3
 ```
 
-`--input jsonl` keeps key, headers, timestamp and partition of each record; `--ignore-partition`
-re-partitions into a topic with a different layout. Commands that delete or overwrite ask
-for confirmation on a terminal and refuse to run without `-y` when stdin is not a terminal.
+`--input jsonl` uses the recorded timestamp and partition. To repartition into a topic with a
+different layout, add `--ignore-partition`. Decoded keys and values are re-encoded. This can
+change the key bytes used for compaction and partitioning. For example, replaying an early
+kaf 2 Protobuf record moves message indexes from the key into its schema header.
+
+To copy the original key, value and header bytes without decoding:
+
+```sh
+kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl
+```
+
+Commands that delete or overwrite ask for confirmation on a terminal and refuse to run
+without `-y` when stdin is not a terminal.
 
 ### Consumer groups
 

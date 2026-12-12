@@ -181,6 +181,12 @@ async fn encoder_header_and_guid_placements() {
         assert_eq!(s.info.subject.as_deref(), Some("orders-value"));
         let out = e.encode(&s, &json!({"id": 42})).unwrap();
         assert_eq!(out.bytes, check, "{placement:?}");
+        let expected = (placement == IdPlacement::Header).then(|| {
+            let mut id = vec![1];
+            id.extend_from_slice(Uuid::parse_str(GUID).unwrap().as_bytes());
+            ("__value_schema_id", id)
+        });
+        assert_eq!(out.header, expected);
         let headers: Vec<_> = out.header.into_iter().map(|(k, v)| (k, Some(v))).collect();
         let got = decoder
             .decode("orders", &headers, &out.bytes, false)
@@ -260,6 +266,124 @@ async fn protobuf_header_indexes_select_nested_message_even_with_empty_payload()
     let bad = [(wire::KEY_SCHEMA_ID_HEADER, Some(header))];
     let err = decoder.decode("t", &bad, &[8, 42], true).await.unwrap_err();
     assert!(err.to_string().contains("unexpected bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn local_protobuf_keeps_header_guid_without_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("local.proto"),
+        r#"syntax = "proto3"; package shop; message Order { int32 n = 1; }"#,
+    )
+    .unwrap();
+    let local = kaf_codec::LocalProtos::load(&[dir.path().to_path_buf()], &[]).unwrap();
+    let decoder = Decoder::new(
+        None,
+        DecoderOptions {
+            local_protos: Some(Arc::new(local)),
+            value_proto_type: Some("shop.Order".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut header = vec![1];
+    header.extend_from_slice(Uuid::parse_str(GUID).unwrap().as_bytes());
+    header.push(0);
+    let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(header))];
+    let got = decoder
+        .decode("t", &headers, &[8, 42], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, json!({"n":42}));
+    let info = got.schema.unwrap();
+    assert_eq!(info.source, SchemaSource::Local);
+    assert_eq!(info.message_type.as_deref(), Some("shop.Order"));
+    assert_eq!(info.guid.as_deref(), Some(GUID));
+}
+
+#[tokio::test]
+async fn encrypted_protobuf_selects_the_message_from_the_header() {
+    let body = json!({
+        "schemaType":"PROTOBUF",
+        "schema": r#"syntax = "proto3"; message First {} message Second {}"#,
+        "ruleSet": {"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]}
+    });
+    let m = serve(vec![route(
+        "GET",
+        &format!("/schemas/guids/{GUID}"),
+        200,
+        &body.to_string(),
+    )])
+    .await;
+    let decoder = Decoder::new(Some(client(&m.url)), DecoderOptions::default()).unwrap();
+    let mut header = vec![1];
+    header.extend_from_slice(Uuid::parse_str(GUID).unwrap().as_bytes());
+    header.extend([2, 2]); // [1]
+    let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(header))];
+    let got = decoder
+        .decode("t", &headers, &[0xde, 0xad], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.value, "<encrypted>");
+    let info = got.schema.unwrap();
+    assert_eq!(info.message_type.as_deref(), Some("Second"));
+    assert_eq!(info.encrypted, ["$"]);
+}
+
+#[tokio::test]
+async fn non_protobuf_headers_reject_message_indexes() {
+    for (mode, body, payload) in [
+        (DecodeAs::Avro, schema_body(), &[0x54][..]),
+        (
+            DecodeAs::JsonSchema,
+            json!({"schemaType":"JSON", "schema":"{}"}).to_string(),
+            b"{}",
+        ),
+    ] {
+        let m = serve(vec![route(
+            "GET",
+            &format!("/schemas/guids/{GUID}"),
+            200,
+            &body,
+        )])
+        .await;
+        let reg = client(&m.url);
+        let strict = Decoder::new(
+            Some(reg.clone()),
+            DecoderOptions {
+                value: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let auto = Decoder::new(Some(reg), DecoderOptions::default()).unwrap();
+        let mut header = vec![1];
+        header.extend_from_slice(Uuid::parse_str(GUID).unwrap().as_bytes());
+        header.push(0);
+        let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(header))];
+        let err = strict
+            .decode("t", &headers, payload, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-Protobuf schema header"),
+            "{err}"
+        );
+        assert!(
+            auto.decode("t", &headers, payload, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let warnings = auto.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("non-Protobuf schema header")
+                && warnings[0].contains("showing raw bytes")
+        );
+    }
 }
 
 #[tokio::test]

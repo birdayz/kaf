@@ -137,7 +137,7 @@ impl Env {
 fn confluent_registry_codec_matrix() {
     let Some(e) = env() else { return };
     let base = kaf_testkit::unique("schema-xc");
-    let formats = ["avro", "json", "protobuf"];
+    let formats = ["avro", "bytes", "json", "protobuf"];
     for fmt in formats {
         let t = e.cleanup.topic(format!("{base}-{fmt}"));
         e.ok(&["topic", "create", &t, "-p", "1", "-y"], b"");
@@ -149,6 +149,8 @@ fn confluent_registry_codec_matrix() {
         e.ok(&["topic", "create", &copy, "-p", "1", "-y"], b"");
         let expected = if fmt == "protobuf" {
             json!({"key":{"id":"key-123","cents":"250"},"value":{"paymentId":"val-456"}})
+        } else if fmt == "bytes" {
+            json!({"key":"key-123ÿ","value":"val-456ÿ"})
         } else {
             json!({"key":{"name":"key-123"},"value":{"name":"val-456"}})
         };
@@ -162,7 +164,8 @@ fn confluent_registry_codec_matrix() {
             for side in ["key", "value"] {
                 assert_eq!(row[side], expected[side], "{fmt} {source}: {row}");
                 let info = &row[format!("{side}_schema")];
-                assert_eq!(info["format"], fmt, "{row}");
+                let format = if fmt == "bytes" { "avro" } else { fmt };
+                assert_eq!(info["format"], format, "{row}");
                 assert_eq!(info["source"], source, "{row}");
                 if source == "prefix-v0" {
                     assert!(info["id"].as_i64().is_some_and(|id| id > 0));
@@ -199,12 +202,36 @@ fn confluent_registry_codec_matrix() {
         let original = wire(&topic);
         assert_eq!(original.len(), 3);
         assert_eq!(wire(&copy), original, "{fmt} wire bytes");
+        if fmt == "json" {
+            // No headers or schema metadata in the input: kaf must generate
+            // both GUID headers, not just pass through the original record.
+            e.ok(
+                &[
+                    "produce",
+                    &copy,
+                    "--input",
+                    "jsonl",
+                    "--validate",
+                    "--key-schema",
+                    &format!("{topic}-key"),
+                    "--value-schema",
+                    &format!("{topic}-value"),
+                    "--schema-id-in",
+                    "header",
+                ],
+                expected.to_string().as_bytes(),
+            );
+            let records = wire(&copy);
+            assert_eq!(records.len(), 4);
+            assert_eq!(records[3], original[2], "fresh JSON Schema headers");
+        }
         let result = e.confluent(&["consume", &copy, fmt, "--both"]);
         let actual: Vec<Value> = result
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(actual, vec![expected; 3], "{fmt}");
+        let count = if fmt == "json" { 4 } else { 3 };
+        assert_eq!(actual, vec![expected; count], "{fmt}");
     }
 }
 

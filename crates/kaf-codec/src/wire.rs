@@ -2,9 +2,9 @@
 //!
 //! A record's schema can be identified by a header (`__value_schema_id` /
 //! `__key_schema_id`), a V1 payload prefix (`0x01` + 16-byte GUID) or the classic
-//! V0 prefix (`0x00` + big-endian int32 ID). Protobuf payloads additionally carry
-//! message indexes after the ID. Everything here is pure byte handling: no I/O,
-//! no panics on arbitrary input.
+//! V0 prefix (`0x00` + big-endian int32 ID). Protobuf indexes follow the ID in
+//! the prefix or header. Only legacy bare headers leave indexes in the payload.
+//! Everything here is pure byte handling: no I/O, no panics on arbitrary input.
 
 use serde::Serialize;
 use uuid::Uuid;

@@ -35,7 +35,7 @@ Notes:
   header-based IDs the payload has **no magic byte** at all.
 - Protobuf **message indexes** follow the ID (zigzag varint count + indexes; a single
   `0` byte means "first message"). With a prefix, the indexes precede the message in
-  the payload. With a header, they follow the GUID **inside the header**; the payload
+  the payload. With a header, they follow the ID **inside the header**; the payload
   contains only the message. This matches the [Confluent wire format](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html#wire-format-schema-guid-in-header)
   and allows consumers that do not use Schema Registry to parse the payload.
 - GUIDs are a Confluent feature (Platform 8 / Cloud). Redpanda's registry has no GUID
@@ -110,8 +110,9 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
 - Input is JSON (one per line or `--input-mode full`), converted to Avro/Protobuf/JSON.
 - Subject naming strategies: `topic` (default, `<topic>-value`), `record`,
   `topic-record` (`--subject-strategy`), configurable per cluster.
-- ID placement: `prefix` (default; V0 int ID, works with every consumer), `prefix-guid`,
-  `header`. Header mode requires a registry that returns GUIDs.
+- ID placement: `prefix` (default; classic V0 int ID), `prefix-guid` or `header`.
+  The latter two require GUIDs. JSONL replay also preserves existing numeric
+  schema headers, even on registries that return both an ID and a GUID.
 - Auto-registration is **off** by default (`--register` to opt in), matching what
   production registries usually require.
 - Partitioning hashes the **serialized** key bytes (incl. the 5-byte prefix), exactly
@@ -207,9 +208,12 @@ crate covers GUIDs, headers and contexts (`schema_registry_converter` 6.1 target
 classic prefix), so we write our own on top of `apache-avro`, `prost-reflect` and
 `protox`.
 
-Tests: wire-format unit tests incl. Confluent's own test vectors; integration against
-Confluent `cp-schema-registry` (latest) and Redpanda containers; cross-client tests
-decoding records produced by Confluent's Java/Go serializers in all ID modes.
+Tests: wire-format vectors and live tests on Redpanda and a pinned Confluent
+`cp-schema-registry` 8.4.1 image. Pinning keeps the GUID API and advertised
+formats reproducible. The [CI matrix](../ci.md) uses Confluent's Python client
+instead of separate Java/Go fixtures: one client can write and read all three
+formats with numeric prefixes, GUID prefixes and GUID headers. It checks keys,
+values and the wire bytes after JSONL replay.
 
 ## Implementation notes (2026-12-08)
 
@@ -220,12 +224,17 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   `time-*` as `HH:MM:SS.fff`, decimals as exact strings, `duration` as
   `{months, days, millis}`. `--avro-json` switches to the Avro JSON encoding.
   `bytes`/`fixed` are strings of code points 0–255 in both styles (Avro spec), so
-  every decoded value can be produced again. Encoding accepts both styles; record
-  fields missing from the input take the schema default, or null for nullable
+  JSONL can carry binary data. With `--avro-json`, `key_schema.avro_json` or
+  `value_schema.avro_json` is true. This distinguishes physical decimal bytes
+  (e.g. `"1"` = 0x31, or 0.49 at scale 2) from decimal text (`"1"` = 1.00).
+  Fields missing from the input take the schema default, or null for nullable
   unions; unknown fields are errors. Like Confluent's Java Avro serializer, kaf
   writes a top-level `bytes` schema (including bytes-backed logical types) without
   the Avro length prefix. Nested bytes retain their length. There is no reliable
   way to distinguish a length written by another serializer from raw data.
+  Confluent's Python Avro deserializer 2.16.2 rejects inputs of five bytes or
+  fewer before checking the ID. This includes empty bytes with a V0 prefix
+  and Avro payloads of up to five bytes with header IDs.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
   compatibility with early kaf 2 builds, an ID-only Protobuf header (no index
@@ -264,7 +273,8 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
   (incl. `message_type` for Protobuf); `produce --input jsonl` re-encodes keys and
-  values with that schema (same ID and placement). Flags win. Use `consume --exact`
+  values with that schema (same ID and placement). Explicit schema selectors
+  and `--schema-id-in` override the recorded settings. Use `consume --exact`
   for byte-for-byte copies: re-encoding can change the representation, e.g. JSON
   whitespace or the placement of legacy Protobuf indexes.
 
