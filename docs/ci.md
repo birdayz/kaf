@@ -56,8 +56,27 @@ smoke test and a separate **required** desktop scale test before `kaf-test-sweep
 suite uses 32 partitions for the same assertions; the scale variant runs alone on the disposable broker.
 To reproduce on a dedicated broker: `KAF_TEST_BROKERS=localhost:9092 cargo test --locked -p kaf-app-gpui -- --ignored --exact it::huge_group_with_thousands_of_partitions`.
 
-The job also runs the Confluent codec matrix against a stock Confluent Schema Registry 8.4.1
-container. The test checks `GET /schemas/types`, then uses Confluent's Python serializers and
+### Schema Registry contracts
+
+The [Confluent contract](../crates/kaf-codec/tests/confluent_contract.rs) uses a
+[recording from Schema Registry 8.4.1](../crates/kaf-codec/tests/fixtures/confluent-8.4.1.json).
+Offline, kaf registers and looks up all three formats over loopback HTTP. The fake matches
+requests in order, including query strings, media types and JSON bodies. It returns the
+recorded errors, canonical schemas, references and ID, GUID and version responses.
+Separate fault-injection tests cover denials and inconsistent or incomplete metadata.
+
+CI sends the same requests to the pinned Confluent container in a fresh context. It checks
+status, media type and full response bodies. Only the context name, timestamps, GUIDs that
+depend on the context and the order of the schema type list can vary. When upgrading the
+container, compare the recording with real responses before updating expectations.
+
+```sh
+cargo test --locked -p kaf-codec --test confluent_contract
+KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
+  cargo test --locked -p kaf-codec --test confluent_contract -- --include-ignored --nocapture
+```
+
+The cross-client test checks `GET /schemas/types`, then uses Confluent's Python serializers and
 kaf to exchange Avro, Protobuf and JSON Schema keys and values in both directions. It compares
 the actual bytes and headers after JSONL replay for numeric prefixes, GUID prefixes and GUID
 headers. To run it against a disposable Confluent registry with GUID support:

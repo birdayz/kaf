@@ -1,5 +1,4 @@
-//! A minimal HTTP/1.1 server for registry tests that need Confluent-only
-//! behavior (GUIDs) or failure injection, without a Confluent container.
+//! Loopback HTTP/1.1 registry for recorded contracts and fault injection.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -7,8 +6,6 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// A canned response: status, body. Routes are matched by "METHOD /path"
-/// prefix; queued responses for a route are used once each, the last one stays.
 /// Status, body and extra headers of one response.
 pub type Response = (u16, String, Vec<(String, String)>);
 
@@ -29,10 +26,37 @@ pub struct Mock {
     pub recorded: Recorded,
 }
 
+/// Fault injection: match the method and path, ignoring query and body.
+/// Queued responses are used once each; the last response stays.
 pub async fn serve(routes: Vec<Route>) -> Mock {
+    let routes = Mutex::new(routes);
+    serve_with(move |method, target, _, _| {
+        let path = target.split('?').next().unwrap_or_default();
+        let mut routes = routes.lock().unwrap();
+        match routes
+            .iter_mut()
+            .find(|r| r.method == method && r.path == path)
+        {
+            Some(r) if r.responses.len() > 1 => r.responses.pop_front().unwrap(),
+            Some(r) => r.responses.front().cloned().unwrap(),
+            None => (
+                404,
+                r#"{"error_code":404,"message":"HTTP 404 Not Found"}"#.to_string(),
+                vec![],
+            ),
+        }
+    })
+    .await
+}
+
+/// Contract tests can match all four parts: method, target (including
+/// query), raw request head, and body. Each call handles one HTTP request.
+pub async fn serve_with(
+    respond: impl Fn(&str, &str, &str, &str) -> Response + Send + Sync + 'static,
+) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let routes = Arc::new(Mutex::new(routes));
+    let respond = Arc::new(respond);
     let recorded = Recorded::default();
     let rec = recorded.clone();
     tokio::spawn(async move {
@@ -40,7 +64,7 @@ pub async fn serve(routes: Vec<Route>) -> Mock {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let routes = routes.clone();
+            let respond = respond.clone();
             let rec = rec.clone();
             tokio::spawn(async move {
                 loop {
@@ -79,22 +103,7 @@ pub async fn serve(routes: Vec<Route>) -> Mock {
                     let method = parts.next().unwrap_or_default().to_string();
                     let target = parts.next().unwrap_or_default().to_string();
                     rec.requests.lock().unwrap().push(format!("{head}{body}"));
-                    let path = target.split('?').next().unwrap_or_default().to_string();
-                    let (status, resp, headers) = {
-                        let mut routes = routes.lock().unwrap();
-                        match routes
-                            .iter_mut()
-                            .find(|r| r.method == method && path == r.path)
-                        {
-                            Some(r) if r.responses.len() > 1 => r.responses.pop_front().unwrap(),
-                            Some(r) => r.responses.front().cloned().unwrap(),
-                            None => (
-                                404,
-                                r#"{"error_code":404,"message":"HTTP 404 Not Found"}"#.to_string(),
-                                vec![],
-                            ),
-                        }
-                    };
+                    let (status, resp, headers) = respond(&method, &target, &head, &body);
                     let mut out = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: {}\r\n",
                         resp.len()
