@@ -62,6 +62,14 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
     })
 }
 
+/// Outcome of [`Seg::refresh`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    Unchanged,
+    Remapped,
+    Failed,
+}
+
 /// A segment known to exist; its maps are opened on first use and reopened
 /// when the files have grown.
 ///
@@ -107,16 +115,27 @@ impl Seg {
 
     /// The maps, refreshed if a file has grown since they were opened (a
     /// segment resumed by an append keeps its `Seg` across snapshots).
+    /// `None` when they cannot be (re)opened: the caller must not treat the
+    /// segment as read.
     pub(crate) fn fresh_maps(&self) -> Option<Arc<Maps>> {
-        self.remap_if_grown();
-        self.maps()
+        match self.refresh() {
+            Refresh::Failed => None,
+            Refresh::Unchanged | Refresh::Remapped => self.maps(),
+        }
+    }
+
+    pub(crate) fn remap_if_grown(&self) -> bool {
+        self.refresh() == Refresh::Remapped
     }
 
     /// Reopens the maps if the data or an index file is longer than what is
     /// mapped (files only grow). Never switches to a replaced segment.
-    pub(crate) fn remap_if_grown(&self) -> bool {
+    /// `Failed` means files grew (or the segment was replaced) and the new
+    /// state cannot be read, so the current map must not be taken for the
+    /// whole segment.
+    pub(crate) fn refresh(&self) -> Refresh {
         let Some(cur) = self.maps() else {
-            return false;
+            return Refresh::Failed;
         };
         let grown = [
             ("seg", cur.data.len()),
@@ -130,19 +149,19 @@ impl Seg {
                 .is_ok_and(|m| m.len() > mapped as u64)
         });
         if !grown {
-            return false;
+            return Refresh::Unchanged;
         }
         let Ok(new) = Maps::open(&self.dir, self.base) else {
-            return false;
+            return Refresh::Failed;
         };
         if new.id != self.id {
-            return false;
+            return Refresh::Failed;
         }
         if let Ok(mut g) = self.maps.write() {
             *g = Some(Arc::new(new));
-            return true;
+            return Refresh::Remapped;
         }
-        false
+        Refresh::Failed
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -272,6 +291,16 @@ pub struct AppendStats {
     pub records: u64,
     /// Bytes written to segments and indexes.
     pub bytes: u64,
+}
+
+/// Result of [`PartitionCache::try_find_key`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyMatches {
+    /// Offsets of records with the key, ascending.
+    pub offsets: Vec<i64>,
+    /// Covered offsets that could not be read (ascending, merged): the
+    /// matches among them are unknown.
+    pub unavailable: Vec<Range<i64>>,
 }
 
 /// How much of a requested range a read found, see
@@ -445,36 +474,51 @@ impl PartitionCache {
     }
 
     /// Offsets in `r` of records whose key equals `key` (via the key index),
-    /// ascending.
+    /// ascending. Offsets that could not be read are left out; use
+    /// [`try_find_key`](Self::try_find_key) to learn about them.
     pub fn find_key(&self, key: &[u8], r: Range<i64>) -> Vec<i64> {
+        self.try_find_key(key, r).offsets
+    }
+
+    /// Like [`find_key`](Self::find_key), but also reports the covered
+    /// offsets whose records could not be read (unreadable segment, torn or
+    /// corrupt frame): the matches among them are unknown, so callers fetch
+    /// them from the broker instead of treating them as non-matches.
+    pub fn try_find_key(&self, key: &[u8], r: Range<i64>) -> KeyMatches {
         let snap = self.snapshot();
         let hash = key_hash(key);
-        let mut out = Vec::new();
+        let mut out = KeyMatches::default();
         for piece in snap.extents.covered(&r) {
             for plan in snap.plan(&piece) {
                 // The segment may have grown since its maps were cached (review F1).
                 let Some(maps) = plan.seg.fresh_maps() else {
+                    note_unavailable(&mut out.unavailable, plan.lo..plan.hi);
                     continue;
                 };
                 let is_key = |f: &FrameView<'_>| f.key() == Some(key);
                 match maps.key_candidates(hash) {
                     Some(cands) => {
                         for off in cands.into_iter().filter(|o| (plan.lo..plan.hi).contains(o)) {
-                            if let Some((_, f)) = maps.find(off)
-                                && is_key(&f)
-                                && f.verify()
-                            {
-                                out.push(off);
+                            match maps.find(off) {
+                                Some((_, f)) if !is_key(&f) => {}
+                                Some((_, f)) if f.verify() => out.offsets.push(off),
+                                // The index vouches for a record that is
+                                // missing or fails its checksum.
+                                _ => note_unavailable(&mut out.unavailable, off..off + 1),
                             }
                         }
                     }
                     None => {
                         let start = maps.seek_pos(plan.lo);
-                        out.extend(
-                            maps.frames(start, plan.hi)
-                                .filter(|(_, f)| f.offset() >= plan.lo && is_key(f))
-                                .map(|(_, f)| f.offset()),
-                        );
+                        let mut frames = maps.frames(start, plan.hi);
+                        for (_, f) in frames.by_ref() {
+                            if f.offset() >= plan.lo && is_key(&f) {
+                                out.offsets.push(f.offset());
+                            }
+                        }
+                        if let Some(u) = unread_tail(&maps, frames.pos(), plan.lo, plan.hi, false) {
+                            note_unavailable(&mut out.unavailable, u);
+                        }
                     }
                 }
                 plan.seg.touch();
@@ -510,12 +554,16 @@ impl PartitionCache {
                     return Err(plan.lo..plan.hi);
                 };
                 let start = maps.time_hint_pos(ts).max(maps.seek_pos(plan.lo));
-                if let Some((_, f)) = maps
-                    .frames(start, plan.hi)
-                    .find(|(_, f)| f.offset() >= plan.lo && f.timestamp() >= ts)
+                let mut frames = maps.frames(start, plan.hi);
+                if let Some((_, f)) =
+                    frames.find(|(_, f)| f.offset() >= plan.lo && f.timestamp() >= ts)
                 {
                     plan.seg.touch();
                     return Ok(Some(f.offset()));
+                }
+                // Not found: only an answer if the walk really reached the end.
+                if unread_tail(&maps, frames.pos(), plan.lo, plan.hi, false).is_some() {
+                    return Err(plan.lo..plan.hi);
                 }
             }
         }
@@ -767,20 +815,27 @@ fn note_unavailable(list: &mut Vec<Range<i64>>, r: Range<i64>) {
 /// that does not parse leaves unread, or `None` when `pos` is simply the end
 /// of the data (or a frame beyond `hi`, e.g. unreferenced bytes of a crashed
 /// append).
-fn unread_tail(maps: &Maps, pos: usize, lo: i64, hi: i64) -> Option<Range<i64>> {
+///
+/// With `failed` the map is known to be out of date (files grew but could not
+/// be remapped): the end of the map is then not the end of the data either.
+fn unread_tail(maps: &Maps, pos: usize, lo: i64, hi: i64, failed: bool) -> Option<Range<i64>> {
     let data = maps.data.as_slice();
+    let from = maps.next_offset_before(pos.min(data.len()), lo);
+    if failed {
+        return (from < hi).then_some(from..hi);
+    }
     if pos >= data.len() {
         return None;
     }
-    let from = maps.next_offset_before(pos, lo);
-    // The frame's offset is readable once its header is there.
+    // The frame's offset is readable once its header is there; without it
+    // this is the start of a frame a writer has not published yet.
     let peek = data
         .get(pos + 4..pos + 12)
-        .map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-    if peek.is_some_and(|o| o >= hi) {
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])))?;
+    if peek >= hi {
         return None;
     }
-    let from = peek.filter(|o| *o >= from).unwrap_or(from);
+    let from = if peek >= from { peek } else { from };
     (from < hi).then_some(from..hi)
 }
 
@@ -846,12 +901,14 @@ impl Iterator for RangeIter {
                 }
                 Some(_) => self.cur = None,
                 None => {
-                    if c.seg.remap_if_grown()
+                    let state = c.seg.refresh();
+                    if state == Refresh::Remapped
                         && let Some(m) = c.seg.maps()
                     {
                         c.maps = m;
                     } else {
-                        if let Some(r) = unread_tail(&c.maps, c.pos, c.lo, c.hi) {
+                        let failed = state != Refresh::Unchanged;
+                        if let Some(r) = unread_tail(&c.maps, c.pos, c.lo, c.hi, failed) {
                             note_unavailable(&mut self.unavailable, r);
                         }
                         self.cur = None;
@@ -922,13 +979,15 @@ impl Iterator for Matches {
                 // Nothing complete left: the segment grew (retry from this
                 // frame boundary), is done, or ends in a frame that never
                 // completes (its records are reported unavailable).
-                if c.plan.seg.remap_if_grown()
+                let state = c.plan.seg.refresh();
+                if state == Refresh::Remapped
                     && let Some(m) = c.plan.seg.maps()
                 {
                     c.maps = m;
                     continue;
                 }
-                if let Some(r) = unread_tail(&c.maps, c.pos, c.plan.lo, c.plan.hi) {
+                let failed = state != Refresh::Unchanged;
+                if let Some(r) = unread_tail(&c.maps, c.pos, c.plan.lo, c.plan.hi, failed) {
                     note_unavailable(&mut self.unavailable, r);
                 }
                 self.cur = None;

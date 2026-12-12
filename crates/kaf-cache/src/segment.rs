@@ -19,7 +19,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use crate::error::{IoContext, Result};
+use crate::error::{Error, IoContext, Result};
 use crate::frame::FrameView;
 use crate::mmap::Map;
 
@@ -116,16 +116,34 @@ fn open_data(dir: &Path, base: i64) -> Result<(Map, Option<FileId>)> {
 }
 
 impl Maps {
+    /// Opens the files of segment `base`. The indexes are opened **before**
+    /// the data: writers append data first, so the data map always covers
+    /// everything the index maps point at. An index entry that points past
+    /// the data (a truncated or emptied data file) is an error, never a
+    /// silently shorter segment.
     pub(crate) fn open(dir: &Path, base: i64) -> Result<Self> {
+        let oix = open_map(dir, base, "oix", false)?;
+        let tix = open_map(dir, base, "tix", false)?;
+        let kix = open_map(dir, base, "kix", false)?;
         let (data, id) = open_data(dir, base)?;
-        Ok(Self {
+        let m = Self {
             base,
             id,
             data,
-            oix: open_map(dir, base, "oix", false)?,
-            tix: open_map(dir, base, "tix", false)?,
-            kix: open_map(dir, base, "kix", false)?,
-        })
+            oix,
+            tix,
+            kix,
+        };
+        if let Some(n) = m.oix_len().checked_sub(1)
+            && m.oix_entry(n).1 >= m.data.len()
+        {
+            return Err(Error::Corrupt(format!(
+                "{}: the index points past the end of the data ({} bytes)",
+                dir.join(file_name(base, "seg")).display(),
+                m.data.len()
+            )));
+        }
+        Ok(m)
     }
 
     fn oix_len(&self) -> usize {
@@ -296,6 +314,14 @@ pub(crate) struct Frames<'a> {
     data: &'a [u8],
     pos: usize,
     limit: i64,
+}
+
+impl Frames<'_> {
+    /// Where iteration stopped: the end of the data, a frame at or past the
+    /// limit, or a frame that does not parse.
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
 }
 
 impl<'a> Iterator for Frames<'a> {

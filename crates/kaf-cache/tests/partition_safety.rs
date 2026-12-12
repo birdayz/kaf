@@ -289,3 +289,108 @@ fn torn_tail_that_never_completes_is_reported_unavailable() {
         assert_eq!(it.unavailable(), &[19..20]);
     }
 }
+
+/// `try_find_key` must report what it could not read instead of dropping it.
+#[test]
+fn try_find_key_reports_unreadable_records() {
+    for cut_back in [3, 12] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, part) = open(dir.path());
+        append_with(&part, 0..20, plain);
+        drop(part);
+        let reader = cache
+            .partition("c", "t", 0, Isolation::ReadUncommitted)
+            .unwrap();
+        truncate_seg(&reader, cut_back);
+        let k = reader.try_find_key(b"k5", 0..20);
+        assert_eq!((k.offsets, k.unavailable), (vec![5], vec![]));
+        let k = reader.try_find_key(b"k19", 0..20);
+        assert_eq!((k.offsets, k.unavailable), (vec![], vec![19..20]));
+        assert!(reader.find_key(b"k19", 0..20).is_empty());
+    }
+}
+
+/// A segment whose data file lost what the indexes point at is unavailable,
+/// not an empty segment.
+#[test]
+fn emptied_data_file_is_unavailable_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, part) = open(dir.path());
+    append_with(&part, 0..20, plain);
+    drop(part);
+    let reader = cache
+        .partition("c", "t", 0, Isolation::ReadUncommitted)
+        .unwrap();
+    truncate_seg(
+        &reader,
+        std::fs::metadata(seg_path(&reader, 0, "seg"))
+            .unwrap()
+            .len(),
+    );
+    let mut it = reader.range(0..20);
+    assert_eq!(it.by_ref().count(), 0);
+    assert_eq!(it.unavailable(), &[0..20]);
+    let m = Matcher::substring(b"NEEDLE", Field::Value);
+    let mut it = reader.scan(0..20, &m);
+    assert_eq!(it.by_ref().count(), 0);
+    assert_eq!(it.unavailable(), &[0..20]);
+    assert_eq!(reader.try_find_key(b"k1", 0..20).unavailable, vec![0..20]);
+    assert_eq!(reader.try_seek_time(0, 0..20), Err(0..20));
+}
+
+/// A map that ends early and cannot be refreshed must not pass for the whole
+/// segment.
+#[cfg(unix)]
+#[test]
+fn failed_remap_is_reported_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |p: &Path, mode: u32| {
+        let mut perm = std::fs::metadata(p).unwrap().permissions();
+        perm.set_mode(mode);
+        std::fs::set_permissions(p, perm).unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, part) = open(dir.path());
+    append_with(&part, 0..20, plain);
+    drop(part);
+    let reader = cache
+        .partition("c", "t", 0, Isolation::ReadUncommitted)
+        .unwrap();
+    let kix = seg_path(&reader, 0, "kix");
+    set_mode(&kix, 0o000);
+    let readable = std::fs::File::open(&kix).is_ok();
+    set_mode(&kix, 0o600);
+    if readable {
+        eprintln!("running as root: cannot make a file unreadable; skipping");
+        return;
+    }
+    // Cut at a frame boundary, so the first map looks like a whole segment.
+    let path = seg_path(&reader, 0, "seg");
+    let full = std::fs::read(&path).unwrap();
+    let mut boundary = 0;
+    for _ in 0..15 {
+        boundary += kaf_cache::FrameView::parse(&full, boundary)
+            .unwrap()
+            .frame_len();
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(boundary as u64)
+        .unwrap();
+    let mut it = reader.range(0..20);
+    let first: Vec<i64> = it.by_ref().take(15).map(|r| r.offset()).collect();
+    assert_eq!(first, (0..15).collect::<Vec<_>>());
+    // The writer finishes, but the remap cannot open the key index.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    f.write_all(&full[boundary..]).unwrap();
+    set_mode(&kix, 0o000);
+    let rest = it.by_ref().count();
+    set_mode(&kix, 0o600);
+    assert_eq!(rest, 0);
+    assert_eq!(it.unavailable(), &[15..20]);
+}
