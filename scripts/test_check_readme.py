@@ -78,12 +78,13 @@ class ScriptTest(unittest.TestCase):
     def test_mismatched_markers_fail(self):
         p = self.run_script(GOOD.replace("-->\n```console", "-->\n\n```console"))
         self.assertEqual(p.returncode, 1)
+        self.assertIn("R.md:", p.stderr)
         self.assertIn("markers", p.stderr)
 
     def test_no_example_fails(self):
         p = self.run_script("# nothing\n")
         self.assertEqual(p.returncode, 1)
-        self.assertIn("no example ran", p.stderr)
+        self.assertIn("R.md: no example ran", p.stderr)
 
     def test_commandless_block_fails(self):
         p = self.run_script(GOOD.replace("$ kaf nodes", "kaf nodes"))

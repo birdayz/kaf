@@ -106,7 +106,8 @@ that has live members.
 ### Schema Registry
 
 Set `schema-registry-url` on the cluster or pass `--schema-registry URL`. To run these examples
-locally, start Redpanda’s registry alongside the Kafka broker:
+locally, start Redpanda’s registry alongside the Kafka broker. Use a fresh shell with no
+existing registry override:
 
 ```sh
 docker compose --profile redpanda up -d --wait redpanda
@@ -130,6 +131,12 @@ payments-value   avro         1   …      0
 …
 $ kaf schema describe payments-value@latest
 {"type":"record","name":"Payment","namespace":"shop","fields":[{"name":"id","type":"long"},{"name":"order_id","type":"long"},{"name":"amount","type":"double"},{"name":"currency","type":"string"}]}
+```
+
+Remove the local override before checking other clusters or installing the MCP server:
+
+```sh
+unset KAF_SCHEMA_REGISTRY
 ```
 
 Consuming decodes Avro, Protobuf and JSON Schema by the schema ID in each record (4-byte IDs,
