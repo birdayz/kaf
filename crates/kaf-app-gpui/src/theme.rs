@@ -1,5 +1,6 @@
-//! Design tokens (RFC 0003 "Design system"). `kaf-design` does not exist yet, so
-//! the semantic roles are defined here; both themes are designed, not inverted.
+//! Design tokens (RFC 0003 "Design system"). The semantic roles are a deliberate
+//! copy of the `kaf-design` tokens until the app consumes that crate directly, so a
+//! change to a color must be made in both places. Both themes are designed, not inverted.
 
 use gpui::{Hsla, Rgba, rgb, rgba};
 

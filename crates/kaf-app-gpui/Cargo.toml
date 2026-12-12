@@ -28,7 +28,7 @@ similar.workspace = true
 [dev-dependencies]
 # Headless TestAppContext for view-logic tests (no window, no GPU).
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
-kaf-testkit = { path = "../kaf-testkit" }
+kaf-testkit.workspace = true
 krafka.workspace = true
 tempfile.workspace = true
 

@@ -599,10 +599,8 @@ async fn group_with_partitions(count: i32) {
     assert_eq!(d.offsets.len(), count as usize);
     assert!(d.offsets.iter().all(|o| o.committed.is_some()));
     assert_eq!(d.total_lag(), i64::from(count), "all records are unread");
-    assert!(
-        detail_time < Duration::from_secs(30),
-        "detail took {detail_time:?}"
-    );
+    // The elapsed time is reported above, not asserted: the same body runs with 3,000
+    // partitions on shared hardware, where a slow broker must not fail a correct result.
     let t = Instant::now();
     let list = e.groups().await;
     eprintln!(
