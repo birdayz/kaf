@@ -70,7 +70,7 @@ def sha256(path):
 
 
 @contextmanager
-def preserve_user_path():
+def preserve_user_path(*, expandable):
     import winreg
 
     def read_path(key):
@@ -84,7 +84,12 @@ def preserve_user_path():
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment', 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
         original = read_path(key)
         try:
+            if expandable:
+                winreg.SetValueEx(key, 'Path', 0, winreg.REG_EXPAND_SZ, r';%USERPROFILE%\bin;;%LOCALAPPDATA%\Tools;')
+            before = read_path(key)
             yield
+            if read_path(key) != before:
+                raise AssertionError('Uninstall changed the raw user PATH or its registry type')
         finally:
             current = read_path(key)
             if current != original:
@@ -147,7 +152,7 @@ def main():
                 session_dir = work / shell.removesuffix('.exe')
                 session_dir.mkdir()
                 print(f'Testing {archive.name} with {shell}', flush=True)
-                with preserve_user_path():
+                with preserve_user_path(expandable=major == '7'):
                     subprocess.run(
                         [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', POWERSHELL],
                         cwd=session_dir, check=True, timeout=180, env=dict(
