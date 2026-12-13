@@ -7,7 +7,7 @@ use clap::ValueEnum;
 use crate::output::Format;
 
 /// `kaf group commit G -o OFFSET`: kaf 0.2 used `-o` as the short form of
-/// `--offset` there, while kaf 2 reserves `-o` globally for `--output`.
+/// `--offset` there, while kaf 1.0 reserves `-o` globally for `--output`.
 /// A value that is not an output format (`5`, `latest`, `-1h`, ...) can only
 /// be an offset, so `-o V` / `-oV` become `--offset V`; `-o json` stays the
 /// output format.

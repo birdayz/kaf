@@ -36,12 +36,12 @@ pub fn section(changelog: &str, version: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
-    const LOG: &str = "# Changelog\n\n## [Unreleased]\n\n- next\n\n## [2.0.0] - 2027-01-01\n\n### Added\n- a\n\n## [1.0.0]\n- old\n";
+    const LOG: &str = "# Changelog\n\n## [Unreleased]\n\n- next\n\n## [1.0.0] - 2027-01-01\n\n### Added\n- a\n\n## [0.2.14]\n- old\n";
 
     #[test]
     fn extracts_one_section() {
-        assert_eq!(section(LOG, "2.0.0").unwrap(), "### Added\n- a\n");
-        assert_eq!(section(LOG, "1.0.0").unwrap(), "- old\n");
+        assert_eq!(section(LOG, "1.0.0").unwrap(), "### Added\n- a\n");
+        assert_eq!(section(LOG, "0.2.14").unwrap(), "- old\n");
         assert_eq!(section(LOG, "Unreleased").unwrap(), "- next\n");
     }
 

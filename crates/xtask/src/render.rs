@@ -139,7 +139,7 @@ fn write(dir: &Path, name: &str, text: String) -> anyhow::Result<()> {
 /// `@SHA256_<KEY>@` placeholders; any leftover placeholder is an error.
 pub fn fill(template: &str, tag: &str, hashes: &[(&str, &str)]) -> anyhow::Result<String> {
     let Some(version) = tag.strip_prefix('v') else {
-        bail!("tag {tag:?} must look like v2.0.0");
+        bail!("tag {tag:?} must look like v1.0.0");
     };
     let mut text = template
         .replace("@TAG@", tag)
@@ -207,25 +207,25 @@ mod tests {
 
     #[test]
     fn templates_fill_completely() {
-        let hashes = all_hashes("v2.0.0");
+        let hashes = all_hashes("v1.0.0");
         for tpl in [HOMEBREW, CASK, AUR_BIN, AUR_DESKTOP] {
-            let out = fill(tpl, "v2.0.0", &hashes).unwrap();
-            assert!(out.contains("2.0.0"));
+            let out = fill(tpl, "v1.0.0", &hashes).unwrap();
+            assert!(out.contains("1.0.0"));
             assert!(!out.contains("@TAG@") && !out.contains("@VERSION@"));
         }
-        let brew = fill(HOMEBREW, "v2.0.0", &hashes).unwrap();
-        assert!(brew.contains("kaf_v2.0.0_darwin_universal.tar.gz"));
-        assert!(brew.contains("kaf_v2.0.0_linux_arm64.tar.gz"));
-        let cask = fill(CASK, "v2.0.0", &hashes).unwrap();
-        assert!(cask.contains("kaf-desktop_v2.0.0_darwin_universal.dmg"));
-        let aur = fill(AUR_DESKTOP, "v2.0.0", &hashes).unwrap();
+        let brew = fill(HOMEBREW, "v1.0.0", &hashes).unwrap();
+        assert!(brew.contains("kaf_v1.0.0_darwin_universal.tar.gz"));
+        assert!(brew.contains("kaf_v1.0.0_linux_arm64.tar.gz"));
+        let cask = fill(CASK, "v1.0.0", &hashes).unwrap();
+        assert!(cask.contains("kaf-desktop_v1.0.0_darwin_universal.dmg"));
+        let aur = fill(AUR_DESKTOP, "v1.0.0", &hashes).unwrap();
         assert!(aur.contains("kaf-desktop_${_tag}_linux_amd64.AppImage"));
     }
 
     #[test]
     fn prerelease_versions_are_valid_for_pkgbuild() {
-        let out = fill(AUR_BIN, "v2.0.0-rc.1", &all_hashes("v2.0.0-rc.1")).unwrap();
-        assert!(out.contains("pkgver=2.0.0_rc.1"), "{out}");
+        let out = fill(AUR_BIN, "v1.0.0-rc.1", &all_hashes("v1.0.0-rc.1")).unwrap();
+        assert!(out.contains("pkgver=1.0.0_rc.1"), "{out}");
     }
 
     #[test]
@@ -237,20 +237,20 @@ mod tests {
     #[test]
     fn artifact_names_match_the_templates_and_installers() {
         // The names the AUR/Homebrew templates and packaging/install.sh download.
-        let names: Vec<String> = artifacts("v2.0.0")
+        let names: Vec<String> = artifacts("v1.0.0")
             .unwrap()
             .into_iter()
             .map(|a| a.name)
             .collect();
         for want in [
-            "kaf_v2.0.0_linux_amd64.tar.gz",
-            "kaf_v2.0.0_linux_arm64.tar.gz",
-            "kaf_v2.0.0_darwin_universal.tar.gz",
-            "kaf_v2.0.0_windows_amd64.zip",
-            "kaf-desktop_v2.0.0_linux_amd64.AppImage",
-            "kaf-desktop_v2.0.0_darwin_universal.dmg",
-            "kaf-desktop_v2.0.0.desktop",
-            "kaf-desktop_v2.0.0.png",
+            "kaf_v1.0.0_linux_amd64.tar.gz",
+            "kaf_v1.0.0_linux_arm64.tar.gz",
+            "kaf_v1.0.0_darwin_universal.tar.gz",
+            "kaf_v1.0.0_windows_amd64.zip",
+            "kaf-desktop_v1.0.0_linux_amd64.AppImage",
+            "kaf-desktop_v1.0.0_darwin_universal.dmg",
+            "kaf-desktop_v1.0.0.desktop",
+            "kaf-desktop_v1.0.0.png",
         ] {
             assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
         }
@@ -268,7 +268,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join("dist");
         fs::create_dir_all(&dist).unwrap();
-        for a in artifacts("v2.0.0")
+        for a in artifacts("v1.0.0")
             .unwrap()
             .into_iter()
             .filter(|a| a.required)
@@ -276,7 +276,7 @@ mod tests {
             fs::write(dist.join(&a.name), a.name.as_bytes()).unwrap();
         }
         let mut o = Options {
-            tag: "v2.0.0".into(),
+            tag: "v1.0.0".into(),
             dist: dist.clone(),
             out: dir.path().join("out"),
             repo: repo_root(),
@@ -291,8 +291,8 @@ mod tests {
 
         // With the desktop artifacts: five more lines (2 + entry + icon), both package files.
         for n in [
-            "kaf-desktop_v2.0.0_linux_amd64.AppImage",
-            "kaf-desktop_v2.0.0_darwin_universal.dmg",
+            "kaf-desktop_v1.0.0_linux_amd64.AppImage",
+            "kaf-desktop_v1.0.0_darwin_universal.dmg",
         ] {
             fs::write(dist.join(n), n.as_bytes()).unwrap();
         }
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(sums.lines().count(), 8, "{sums}");
         assert!(o.out.join("kaf-desktop-bin.PKGBUILD").exists());
         assert!(o.out.join("kaf-desktop.rb").exists());
-        assert!(dist.join("kaf-desktop_v2.0.0.png").exists());
+        assert!(dist.join("kaf-desktop_v1.0.0.png").exists());
     }
 
     #[test]

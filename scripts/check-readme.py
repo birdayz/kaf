@@ -12,7 +12,7 @@ Everything else in the block is the expected output. The comparison ignores diff
 white space; a line with "…" matches any text at that place, a line that is only "…" matches
 any number of lines. Names the examples share with real clusters (orders, payments, ...) are
 rewritten to unique names (docs-readme-<nanos>-orders) that kaf-testkit can sweep. Resources are deleted
-at the end. Each run uses an empty HOME, so no user config is read or written.
+at the end. Each run uses a temporary HOME and working directory, outside the checkout.
 
 Usage: KAF_TEST_BROKERS=localhost:9092 [KAF_TEST_SCHEMA_REGISTRY=http://localhost:8081] \
        [KAF=target/debug/kaf] scripts/check-readme.py [FILE.md]
@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SUBJECTS = ["orders-value", "payments-value", "refunds-value", "customers-value"]
-SHARED = ["demo-orders", "big-orders", "orders", "payments", "refunds", "customers", "billing", *SUBJECTS]
+SHARED = ["demo-orders", "big-orders", "orders-copy", "orders", "payments", "refunds", "customers", "billing", *SUBJECTS]
 
 
 def main() -> int:
@@ -53,7 +53,7 @@ def main() -> int:
 
     # Each document starts with a fresh cluster namespace and empty config.
     files = [Path(sys.argv[1])] if len(sys.argv) > 1 else [ROOT / "README.md", ROOT / "docs/user-guide.md"]
-    return max(check(path, kaf, brokers, registry) for path in files)
+    return max(check(path, str(Path(kaf).resolve()), brokers, registry) for path in files)
 
 
 def check(readme: Path, kaf: str, brokers: str, registry) -> int:
@@ -84,6 +84,11 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
 
     require_sr = bool(os.environ.get("CI"))
     try:
+        # Use the same files the guide downloads, from this revision rather than the network.
+        if registry:
+            for schema in (ROOT / "examples/schemas").glob("*"):
+                if schema.is_file():
+                    shutil.copyfile(schema, Path(home) / schema.name)
         for flag, lang, body in blocks:
             flag = flag.strip()
             if flag == "sr" and not registry:
@@ -98,7 +103,7 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
                 cfg = Path(home) / "check.yaml"
                 cfg.write_text(body)
                 p = subprocess.run([kaf, "--config", str(cfg), "config", "view"], env=env,
-                                   capture_output=True, text=True, cwd=ROOT)
+                                   capture_output=True, text=True, cwd=home)
                 if p.returncode != 0:
                     failures += 1
                     print(f"FAIL yaml block:\n{body}\n{p.stderr}")
@@ -134,7 +139,7 @@ def run_console(body, flag, env, rename) -> int:
     bad = 0
     for cmd, expected in cmds:
         p = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True,
-                           cwd=ROOT, stdin=subprocess.DEVNULL)
+                           cwd=env["HOME"], stdin=subprocess.DEVNULL)
         actual = (p.stdout + p.stderr).splitlines()
         if p.returncode != 0:
             bad += 1

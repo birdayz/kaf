@@ -179,19 +179,19 @@ mod tests {
     fn check_guide_links(mut readme: impl std::io::Read) {
         let mut text = String::new();
         readme.read_to_string(&mut text).unwrap();
-        let guide = "https://github.com/birdayz/kaf/blob/v2.0.0/docs/user-guide.md";
+        let guide = "https://github.com/birdayz/kaf/blob/v1.0.0/docs/user-guide.md";
         assert!(text.contains(&format!("href=\"{guide}\"")));
         assert!(text.contains(&format!("]({guide}#add-a-cluster)")));
-        assert!(text.contains("/blob/v2.0.0/docs/gui-spikes/gpui.md#run-it"));
-        assert!(text.contains("/raw/v2.0.0/docs/gui-spikes/img/gpui-messages-chips-dark.png"));
-        assert!(text.contains("/raw/v2.0.0/assets/brand/wordmark-on-dark.svg"));
+        assert!(text.contains("/blob/v1.0.0/docs/gui-spikes/gpui.md#run-it"));
+        assert!(text.contains("/raw/v1.0.0/docs/gui-spikes/img/gpui-messages-chips-dark.png"));
+        assert!(text.contains("/raw/v1.0.0/assets/brand/wordmark-on-dark.svg"));
         for path in [
             "assets/brand/wordmark-on-light.svg",
             "docs/img/kaf-demo.gif",
             "docs/img/tui-messages.png",
         ] {
             assert!(text.contains(&format!(
-                "src=\"https://github.com/birdayz/kaf/raw/v2.0.0/{path}\""
+                "src=\"https://github.com/birdayz/kaf/raw/v1.0.0/{path}\""
             )));
         }
         assert!(!text.contains("](docs/"));
@@ -208,7 +208,7 @@ mod tests {
         fs::write(dir.join("LICENSE"), "license").unwrap();
         fs::write(dir.join("README.md"), include_str!("../../../README.md")).unwrap();
         Package {
-            tag: "v2.0.0".into(),
+            tag: "v1.0.0".into(),
             target: "x86_64-unknown-linux-musl".into(),
             bin: dir.join("kaf"),
             assets: dir.join("assets"),
@@ -221,22 +221,22 @@ mod tests {
     #[test]
     fn names_match_what_krew_expects() {
         assert_eq!(
-            archive_name("v2.0.0", "x86_64-unknown-linux-musl").unwrap(),
-            "kaf_v2.0.0_linux_amd64.tar.gz"
+            archive_name("v1.0.0", "x86_64-unknown-linux-musl").unwrap(),
+            "kaf_v1.0.0_linux_amd64.tar.gz"
         );
         assert_eq!(
-            archive_name("v2.0.0", "aarch64-unknown-linux-musl").unwrap(),
-            "kaf_v2.0.0_linux_arm64.tar.gz"
+            archive_name("v1.0.0", "aarch64-unknown-linux-musl").unwrap(),
+            "kaf_v1.0.0_linux_arm64.tar.gz"
         );
         assert_eq!(
-            archive_name("v2.0.0", "x86_64-pc-windows-msvc").unwrap(),
-            "kaf_v2.0.0_windows_amd64.zip"
+            archive_name("v1.0.0", "x86_64-pc-windows-msvc").unwrap(),
+            "kaf_v1.0.0_windows_amd64.zip"
         );
         assert_eq!(
-            archive_name("v2.0.0", "universal-apple-darwin").unwrap(),
-            "kaf_v2.0.0_darwin_universal.tar.gz"
+            archive_name("v1.0.0", "universal-apple-darwin").unwrap(),
+            "kaf_v1.0.0_darwin_universal.tar.gz"
         );
-        assert!(archive_name("v2.0.0", "riscv64gc-unknown-linux-gnu").is_err());
+        assert!(archive_name("v1.0.0", "riscv64gc-unknown-linux-gnu").is_err());
     }
 
     #[test]
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(
             sum,
             format!(
-                "{}  kaf_v2.0.0_linux_amd64.tar.gz\n",
+                "{}  kaf_v1.0.0_linux_amd64.tar.gz\n",
                 sha256_file(&path).unwrap()
             )
         );

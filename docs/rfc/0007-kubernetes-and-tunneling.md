@@ -21,7 +21,7 @@ works**, with no kubectl, no port-forward commands and nothing deployed in the c
 ## Decision history
 
 - 2026-12-08: An earlier draft proposed a ConnectRPC API (`kaf.v1`), a `kaf serve`
-  server and in-cluster ephemeral pods. **Rejected** for 2.0:
+  server and in-cluster ephemeral pods. **Rejected** for 1.0:
   - kaf's appeal is one local binary; a server adds a schema, three implementations
     per operation (local, remote, adapter), server auth, access tiers and deployment.
   - The main extra use case (shared server with central credentials and a web UI) is
@@ -160,7 +160,7 @@ Decisions made while implementing, deviating from or refining the text above:
 - **SSH** runs one `ssh -W` process per connection (`-T -a -x`,
   `ExitOnForwardFailure=yes`, destination after `--`); `ControlMaster auto` in
   `~/.ssh/config` shares one SSH session. ssh's stderr becomes the error message.
-  `KAF_SSH` overrides the binary. This resolves open question 1 for 2.0.
+  `KAF_SSH` overrides the binary. This resolves open question 1 for 1.0.
 - **`k8s-secret:` references** are read with the via's kube context (current context
   otherwise); see "In-memory PEM" below for TLS settings.
 - **Crates.** The port-forward dialer lives in `kaf-k8s` and implements
@@ -241,6 +241,6 @@ crates/
 
 1. Built-in SSH client (`russh`) vs. shelling out to the system `ssh` (`-W`/`-D`),
    which reuses users' existing SSH config, agents and jump hosts for free.
-   Decided 2026-12-08: system `ssh -W` for 2.0; built-in later if needed.
+   Decided 2026-12-08: system `ssh -W` for 1.0; built-in later if needed.
 2. Should discovered Kubernetes clusters appear automatically (no `config add`), like
    k9s contexts, under `k8s/<context>/<ns>/<name>`?

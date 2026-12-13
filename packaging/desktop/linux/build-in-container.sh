@@ -4,7 +4,7 @@
 # Used by .github/workflows/release.yml; also runnable locally:
 #
 #   docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 \
-#     env TAG=v2.0.0 packaging/desktop/linux/build-in-container.sh
+#     env TAG=v1.0.0 packaging/desktop/linux/build-in-container.sh
 #
 # Environment: TAG (default v0.0.0-dev), OUT (default dist), CARGO_TARGET_DIR (default target).
 set -euo pipefail

@@ -37,7 +37,7 @@ def content(source, text):
         text = re.sub(r"^## \[([^\]]+)\] - UNRELEASED", r"## \1 - UNRELEASED", text, flags=re.M)
     elif source == "docs/user-guide.md":
         # The site has its own navigation and the same screenshots as the README.
-        text = re.sub(r"^\[(Install kaf(?: 2)?|Topics)\]\([^)]*\) · \[.*$", "", text, flags=re.M)
+        text = re.sub(r"^\[(Install kaf|Topics)\]\([^)]*\) · \[.*$", "", text, flags=re.M)
         text = text.replace("## Terminal UI\n", "## Terminal UI\n\n![Message browser](img/tui-messages.png)\n")
     elif source == "docs/gui-spikes/gpui.md":
         # Publish the guide and gallery, not the test and historical performance notes.

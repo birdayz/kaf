@@ -4,9 +4,9 @@
 - Created: 2026-12-08
 - Depends on: RFC 0007
 
-> **Deferred.** RFC 0007 dropped the RPC layer and `kaf serve` for 2.0, which removes the
+> **Deferred.** RFC 0007 dropped the RPC layer and `kaf serve` for 1.0, which removes the
 > gateway use case. A `kaf raw <api>` debugging command built directly on the
-> `kafka-protocol` crate (JSON in/out) remains a candidate for 2.x. The design below is
+> `kafka-protocol` crate (JSON in/out) remains a candidate for 1.x. The design below is
 > kept for when an RPC/gateway layer is reconsidered.
 
 ## Summary

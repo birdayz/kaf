@@ -56,7 +56,7 @@ impl Templates {
             .render_str(source, context! { i => i, line => line })
             .map_err(|e| {
                 let hint = if looks_like_go_template(source) {
-                    "\nhint: this is a kaf 0.2 (Go) template. kaf 2 uses MiniJinja: write `{{ i }}` \
+                    "\nhint: this is a kaf 0.2 (Go) template. kaf 1.0 uses MiniJinja: write `{{ i }}` \
                      for `{{ .i }}`, `uuid()` for `uuidv4`, `now()` for `now`"
                 } else {
                     ""

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packs the desktop binary into an AppImage: kaf-desktop_<tag>_linux_amd64.AppImage.
 #
-#   BIN=target/release/kaf-app-gpui TAG=v2.0.0 OUT=dist packaging/desktop/linux/build-appimage.sh
+#   BIN=target/release/kaf-app-gpui TAG=v1.0.0 OUT=dist packaging/desktop/linux/build-appimage.sh
 #
 # Run it on the oldest glibc you want to support (release.yml: Ubuntu 22.04 via
 # build-in-container.sh). The AppImage bundles the libraries the binary needs except the ones
@@ -10,7 +10,7 @@
 # (dlopen) are bundled explicitly (EXTRA_LIBS). The icon is the brand icon (assets/brand).
 set -euo pipefail
 
-: "${BIN:?BIN is the desktop binary}" "${TAG:?TAG is the release tag, e.g. v2.0.0}" "${OUT:=dist}"
+: "${BIN:?BIN is the desktop binary}" "${TAG:?TAG is the release tag, e.g. v1.0.0}" "${OUT:=dist}"
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 out_name="kaf-desktop_${TAG}_linux_amd64.AppImage"

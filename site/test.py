@@ -14,9 +14,9 @@ from build import OUT as OUTPUT, ROOT, render
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
 INSTALL = 'curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/v0.2.14/godownloader.sh | sh -s -- -b "$HOME/.local/bin" v0.2.14'
 DEV_INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
-DESKTOP_BUILD = """cargo build --locked --release -p kaf -p kaf-app-gpui
-./target/release/kaf desktop --synthetic --cluster staging --open orders"""
-V2 = re.compile(r"^2\.0\.0(?:\s|$)")
+DESKTOP_INSTALL = DEV_INSTALL + " kaf-app-gpui"
+DESKTOP_DEMO = "kaf desktop --synthetic --cluster staging --open orders"
+V1 = re.compile(r"^1\.0\.0(?:\s|$)")
 QUICK_START = """kaf topic create demo-orders
 echo '{"id":42,"total":19.95}' | kaf produce demo-orders -k customer-7
 kaf consume demo-orders -o value
@@ -29,41 +29,44 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def check_generator():
+    # The README's desktop example appears on GitHub, not on start.html.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert DESKTOP_DEMO in readme.split("## Desktop app\n")[1].splitlines()
     index = []
     html = render("CHANGELOG.md", """# Changelog
 ## [Unreleased]
 ### Changed
-## [2.0.0] - UNRELEASED
-## [2.0.0-rc.1] - 2027-01-15
+## [1.0.0] - UNRELEASED
+## [1.0.0-rc.1] - 2027-01-15
 ### Changed
 ## [0.2.14] - 2026-01-15
 
 [Unreleased]: https://example.org/future
-[2.0.0]: https://example.org/planned
-[2.0.0-rc.1]: https://example.org/tag
+[1.0.0]: https://example.org/planned
+[1.0.0-rc.1]: https://example.org/tag
 [0.2.14]: https://example.org/stable
 """, index)
     assert 'href="https://example.org/tag"' in html and "example.org/future" not in html
     assert 'href="https://example.org/stable"' in html and "example.org/planned" not in html
-    assert [i["title"] for i in index if V2.match(i["title"])] == ["2.0.0 - UNRELEASED"]
-    assert index[4]["title"] == "2.0.0-rc.1 - 2027-01-15"
-    assert index[4]["url"] == "changelog.html#200-rc1---2027-01-15"
+    assert [i["title"] for i in index if V1.match(i["title"])] == ["1.0.0 - UNRELEASED"]
+    assert index[4]["title"] == "1.0.0-rc.1 - 2027-01-15"
+    assert index[4]["url"] == "changelog.html#100-rc1---2027-01-15"
     assert [i["url"] for i in index if i["title"] == "Changed"] == [
         "changelog.html#changed", "changelog.html#changed-1"
     ]
     guide = render("docs/user-guide.md", """# User guide
 
-[Install kaf 2](../README.md#install) · [Configuration](#configuration)
+[Install kaf](../README.md#install) · [Configuration](#configuration)
 [Topics](#topics-and-records) · [Pipelines](#pipelines)
 
-[Install kaf 2](../README.md#quick-start) before connecting to a broker.
+[Install kaf](../README.md#quick-start) before connecting to a broker.
 
 [Topics](#records) are partitioned logs. See [Pipelines](#pipelines) or [install](../README.md#install).
 
 ## Records
 ## Pipelines
 """, [])
-    assert '<a href="start.html#quick-start">Install kaf 2</a> before connecting to a broker.' in guide
+    assert '<a href="start.html#quick-start">Install kaf</a> before connecting to a broker.' in guide
     assert '<a href="#records">Topics</a> are partitioned logs.' in guide
     assert 'id="records"' in guide and 'id="pipelines"' in guide
     assert guide.count('href="#pipelines"') == guide.count('href="start.html#install"') == 1
@@ -113,7 +116,9 @@ def check_articles(page, url):
     expect(page.locator("article h1")).to_have_text("Desktop app")
     expect(desktop).to_have_attribute("aria-current", "location")
     expect(page.locator("article")).to_contain_text("kaf desktop --help")
-    copy(page, page.locator(".snippet:has(.language-sh)").first, DESKTOP_BUILD)
+    shell = page.locator(".snippet:has(.language-sh)")
+    copy(page, shell.nth(0), DESKTOP_INSTALL)
+    copy(page, shell.nth(1), DESKTOP_DEMO)
     for image in ("gpui-messages-chips-dark.png", "gpui-producer-dark.png", "gpui-group-detail-light.png"):
         expect(page.locator(f'article a[href="{image}"] img[src="{image}"]')).to_be_visible()
     expect(page.locator("#current-limits")).to_be_visible()
@@ -127,14 +132,14 @@ def check_articles(page, url):
     expect(page.locator("td").filter(has_text="--acks leader")).to_contain_text("--acks none (both disable idempotence)")
     page.goto(url + "changelog.html")
     expect(page.locator("#unreleased")).to_be_visible()
-    expect(page.locator("h2").filter(has_text=V2)).to_be_visible()
+    expect(page.locator("h2").filter(has_text=V1)).to_be_visible()
     expect(page.locator("article li").filter(has_text="kaf ui --demo").first).to_be_visible()
     expect(page.locator('h2:has-text("Unreleased") a')).to_have_count(0)
     page.goto(url + "start.html")
     expect(page.locator("article")).to_contain_text(INSTALL)
     expect(page.locator("article h3").nth(0)).to_have_text("Install script")
     expect(page.locator("article h3").nth(1)).to_have_text("Package managers")
-    expect(page.locator("article h3").nth(2)).to_have_text("Developers: kaf 2 alpha")
+    expect(page.locator("article h3").nth(2)).to_have_text("Developers: kaf 1.0 alpha")
     assert page.locator("article table code").all_text_contents() == [
         "yay -S kaf-bin", "brew install kaf", "scoop install kaf"
     ]
@@ -177,6 +182,7 @@ def check_home(page, url):
     shell = page.locator(".snippet:has(.language-sh)")
     copy(page, shell.nth(0), INSTALL)
     copy(page, shell.nth(1), DEV_INSTALL)
+    copy(page, shell.nth(2), "docker run --rm -p 127.0.0.1:9092:9092 apache/kafka:4.1.1")
 
 
 def check_theme(page, theme):

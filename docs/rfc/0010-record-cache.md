@@ -212,7 +212,7 @@ How this is implemented (and verified by `tests/scale`, numbers in
 
 1. Default budget (2 GiB) and default-on scope.
 2. Cache decoded (Schema Registry) values on disk too, or memory only (proposed)?
-3. Offline browsing mode (no broker) for cached data: 2.x?
+3. Offline browsing mode (no broker) for cached data: 1.x?
 
 ## Implementation notes
 

@@ -70,7 +70,7 @@ tar -czf /tmp/kaf.tar.gz -C target/release kaf -C ../.. LICENSE
 sha256sum /tmp/kaf.tar.gz
 
 # A manifest for this archive: the template with the placeholders filled in.
-sed -e 's/{{ .TagName }}/v2.0.0-local/' packaging/krew/kaf.yaml >/tmp/kaf-krew.yaml
+sed -e 's/{{ .TagName }}/v1.0.0-local/' packaging/krew/kaf.yaml >/tmp/kaf-krew.yaml
 # (replace the {{addURIAndSha ...}} lines by `uri: file:///tmp/kaf.tar.gz` and `sha256: <sum>`,
 #  and keep only your platform)
 kubectl krew install --manifest=/tmp/kaf-krew.yaml --archive=/tmp/kaf.tar.gz

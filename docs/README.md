@@ -19,7 +19,7 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 
 | RFC | Title | Status |
 |-----|-------|--------|
-| [0001](rfc/0001-rust-rewrite.md) | kaf 2: Rust rewrite — goals, architecture, Kafka client, plan | Accepted (partially implemented) |
+| [0001](rfc/0001-rust-rewrite.md) | kaf 1.0: Rust rewrite — goals, architecture, Kafka client, plan | Accepted (partially implemented) |
 | [0002](rfc/0002-cli-and-config.md) | CLI surface, configuration and cloud onboarding | Accepted (partially implemented) |
 | [0003](rfc/0003-tui-and-gui.md) | TUI, desktop app and design system | Accepted (partially implemented) |
 | [0004](rfc/0004-mcp-server.md) | Integrated MCP server | Accepted (implemented, stdio only) |
@@ -32,9 +32,9 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 
 Guides:
 
-- [Desktop app](gui-spikes/gpui.md): build and run `kaf desktop`, browse records, inspect lag and compare schemas.
+- [Desktop app](gui-spikes/gpui.md): install and run `kaf desktop`, browse records, inspect lag and compare schemas.
 - [Migrating from kaf 0.2](migrating-from-0.2.md): every intentional behavior change, with the reason.
-- [kaf 0.2 to kaf 2 compatibility](compat-0.2.md): every 0.2 command, alias and flag with its
+- [kaf 0.2 to kaf 1.0 compatibility](compat-0.2.md): every 0.2 command, alias and flag with its
   status. Generated and verified by `crates/kaf-cli/tests/compat_0_2.rs`.
 - [Broker compatibility](broker-compat.md): what works on which Kafka and Redpanda version.
 - [Performance and footprint](performance.md): numbers, release profile, benchmarks.

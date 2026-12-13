@@ -46,6 +46,8 @@ class ScriptTest(unittest.TestCase):
             root = Path(d)
             (root / "scripts").mkdir()
             (root / "docs").mkdir()
+            (root / "examples/schemas").mkdir(parents=True)
+            (root / "examples/schemas/refund.proto").write_text("example")
             script = root / "scripts/check-readme.py"
             shutil.copyfile(HERE / script.name, script)
             log = root / "calls"
@@ -62,6 +64,7 @@ class ScriptTest(unittest.TestCase):
                         (root / doc).write_text("<!-- check -->\n```console\n$ kaf topic create demo-orders\n"
                                                 + output + "```\n"
                                                 "<!-- check sr -->\n```console\n"
+                                                '$ test ! -e scripts && test "$(cat refund.proto)" = example\n'
                                                 "$ kaf produce refunds --value-schema-file refund.proto --register\n"
                                                 "$ kaf produce customers --value-schema-file customer.json --register\n```\n")
                     p = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True)
