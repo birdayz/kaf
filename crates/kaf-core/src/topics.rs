@@ -135,7 +135,7 @@ pub fn delete_changes(names: Vec<String>) -> Vec<ConfigChange> {
         .collect()
 }
 
-fn is_config_name(s: &str) -> bool {
+pub(crate) fn is_config_name(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

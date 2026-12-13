@@ -149,7 +149,7 @@ fn emit<T: Serialize>(ctx: &Ctx, value: &T) -> std::io::Result<()> {
 }
 
 /// Adds a hint to client errors that have an obvious next step.
-fn hint(e: ClientError) -> anyhow::Error {
+pub(crate) fn hint(e: ClientError) -> anyhow::Error {
     let hint = match &e {
         ClientError::TopicNotFound(_) => Some("run `kaf topics` to list topics"),
         ClientError::Broker { code, .. } => match code {

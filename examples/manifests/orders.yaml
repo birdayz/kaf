@@ -1,0 +1,29 @@
+# Declarative example for `kaf apply -f examples/manifests/orders.yaml`
+# (RFC 0011). JSON works too, and `-f -` reads stdin, so
+# `kaf topic describe orders -o yaml | kaf apply -f -` round-trips.
+apiVersion: kaf/v1
+kind: Topic
+metadata:
+  name: orders
+spec:
+  partitions: 3
+  replicationFactor: 1
+  configs:
+    retention.ms: "604800000"
+    cleanup.policy: compact
+---
+kind: Acl
+spec:
+  resourceType: topic
+  resourceName: orders
+  principal: User:alice
+  operation: read
+---
+kind: ConsumerGroup
+metadata:
+  name: billing
+spec:
+  offsets:
+    - topic: orders
+      partition: 0
+      offset: 0

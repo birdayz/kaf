@@ -6,6 +6,14 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
+### Added
+
+- **Manifests and ACLs** (issue #6, RFC 0011): `kaf apply -f FILE` and `kaf delete -f FILE`
+  reconcile topics, ACL bindings and consumer groups declared in YAML/JSON (multi-document,
+  `-` for stdin, `--dry-run`); `-o yaml` output of `topics`, `topic describe`, `groups`,
+  `group describe` and the new `acls` feeds straight back into `apply`. New `kaf acls` and
+  `kaf acl create|delete` manage ACL bindings.
+
 ### Changed
 
 - README rewritten; its examples are run against a broker by `scripts/check-readme.py`. The kaf 0.2

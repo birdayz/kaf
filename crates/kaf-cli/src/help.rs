@@ -178,6 +178,38 @@ Examples:
   kaf doctor -c prod -o json",
     ),
     (
+        "apply",
+        "\
+Examples:
+  # Create or update what a manifest declares (YAML or JSON, - for stdin)
+  kaf apply -f topic.yaml
+  kaf apply -f topic.yaml --dry-run
+  kaf topic describe orders -o yaml | kaf apply -f -",
+    ),
+    (
+        "delete",
+        "\
+Examples:
+  # Delete the objects a manifest names, after a preview and confirmation
+  kaf delete -f topic.yaml --dry-run
+  kaf delete -f topic.yaml -y",
+    ),
+    (
+        "acls",
+        "\
+Examples:
+  kaf acls
+  kaf acls --topic orders --principal User:alice
+  kaf acls -o yaml | kaf apply -f -",
+    ),
+    (
+        "acl create",
+        "\
+Examples:
+  kaf acl create --topic orders --principal User:alice --operation read
+  kaf acl create --group billing --principal User:svc --operation describe --host 10.0.0.1",
+    ),
+    (
         "config add-cluster",
         "\
 Examples:

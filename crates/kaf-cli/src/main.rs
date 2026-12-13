@@ -155,6 +155,15 @@ enum Command {
     Topic(cmd::topic::TopicCmd),
     /// Diagnose connectivity to the cluster step by step
     Doctor(cmd::doctor::DoctorArgs),
+    /// List ACL bindings
+    Acls(cmd::acl::ListArgs),
+    /// Manage ACL bindings
+    #[command(subcommand)]
+    Acl(cmd::acl::AclCmd),
+    /// Create or update topics, ACLs and consumer groups from a YAML/JSON manifest file
+    Apply(cmd::apply::ApplyArgs),
+    /// Delete the objects named in a YAML/JSON manifest file
+    Delete(cmd::apply::DeleteArgs),
     /// List consumer groups
     Groups(cmd::group::ListArgs),
     /// Inspect and manage consumer groups
@@ -464,6 +473,10 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             Command::Topics(a) => cmd::topic::list(&ctx, a).await,
             Command::Topic(c) => cmd::topic::run(&ctx, c).await,
             Command::Doctor(a) => cmd::doctor::run(&ctx, a).await,
+            Command::Acls(a) => cmd::acl::list(&ctx, a).await,
+            Command::Acl(c) => cmd::acl::run(&ctx, c).await,
+            Command::Apply(a) => cmd::apply::apply(&ctx, a).await,
+            Command::Delete(a) => cmd::apply::delete(&ctx, a).await,
             Command::Groups(a) => cmd::group::list(&ctx, a).await,
             Command::Group(c) => cmd::group::run(&ctx, c).await,
             Command::Cache(c) => cmd::cache::run(&ctx, c).await,

@@ -4,6 +4,7 @@
 //! RFC 0001) is an implementation detail: its types never appear in this crate's
 //! public API, so it can be replaced without touching the rest of kaf.
 
+mod acls;
 mod auth;
 #[cfg(feature = "aws")]
 mod aws;
@@ -23,6 +24,10 @@ use std::time::Duration;
 
 use krafka::admin::AdminClient;
 
+pub use acls::{
+    AclBinding, AclCreateOutcome, AclDeleteOutcome, AclFilter, AclOperation, AclPatternType,
+    AclPermissionType, AclResourceType,
+};
 pub use cache_support::{EpochEnd, TopicIdentity};
 pub use error::{Error, Result};
 pub use groups::{
