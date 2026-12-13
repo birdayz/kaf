@@ -4,8 +4,8 @@
 - Created: 2026-12-08
 - Branch: `rust-rewrite`
 
-> **Implementation status (2026-12).** Implemented: the workspace and crate split (`kaf-client`, `kaf-core`, `kaf-codec`, `kaf-cli`, `kaf-tui`, `kaf-mcp`, `kaf-k8s`, `kaf-tunnel`, `kaf-cache`, `kaf-design`, `kaf-doctor`) behind krafka (vendored, see `vendor/krafka/PATCHES.md`), the single `kaf` binary with TUI and MCP, `kaf doctor`, exit codes, and the release workflow.
-> Not (fully) done: `--timeout` and `cluster info` from RFC 0002; MSK cluster lookup; M3 (onboarding verified on real cloud accounts) is not claimed. The desktop app (M6, `kaf-app-gpui`) is an alpha preview exercised on Linux/Wayland only (RFC 0003). The open questions below are mostly still open or decided inline.
+> **Implementation status (2026-12).** Implemented: the workspace and crate split (`kaf-client`, `kaf-core`, `kaf-codec`, `kaf-cli`, `kaf-tui`, `kaf-mcp`, `kaf-k8s`, `kaf-tunnel`, `kaf-cache`, `kaf-design`, `kaf-app-gpui`, `kaf-doctor`) behind krafka (vendored, see `vendor/krafka/PATCHES.md`), the `kaf` binary with TUI and MCP, the GPUI desktop app launched by `kaf desktop`, `kaf doctor`, exit codes, and the release workflow.
+> Not (fully) done: `--timeout` and `cluster info` from RFC 0002; MSK cluster lookup; M3 (onboarding verified on real cloud accounts) is not claimed. Interactive testing of the desktop app has covered Linux/Wayland only (RFC 0003). The open questions below are mostly still open or decided inline.
 
 ## Summary
 
@@ -15,7 +15,7 @@ Rewrite kaf from scratch in Rust as one product with four front ends sharing one
 |-----------|-------------|---------|
 | CLI | `kaf <verb> ...` | Today's kaf, same muscle memory, scriptable output |
 | TUI | `kaf ui` | k9s-style interactive explorer in the terminal |
-| App | `kaf-app-gpui` (native desktop app) | High-fidelity visual explorer; framework chosen per RFC 0003 |
+| Desktop app | `kaf desktop` | Native GPUI browser for messages, consumer groups and schemas (RFC 0003) |
 | MCP | `kaf mcp` | Lets AI agents inspect (and, if allowed, operate) clusters |
 
 First-class, near-zero-effort setup for Confluent Cloud, Redpanda Cloud and Amazon MSK
@@ -66,7 +66,7 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 5. **Human output by default, machine output on request.** Every listing/describe
    command supports `-o table|json|yaml` (plus `json-each-row` for records).
 6. **Fast.** Startup under 20 ms; `kaf topics` on a local broker under 100 ms.
-   Single static binary, no runtime dependencies, no JVM, no C toolchain to build.
+   Single static CLI binary, no runtime dependencies, no JVM, no C toolchain to build.
    Measurements, the release profile and how to reproduce them: [performance](../performance.md).
 7. **Safe by default.** Destructive operations confirm on a TTY, support
    `--dry-run` where meaningful, and never print secrets.
@@ -112,7 +112,7 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 
 ```
                 ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
- front ends     │ kaf-cli  │ │ kaf-tui  │ │ kaf-app  │ │ kaf-mcp  │
+ front ends     │ kaf-cli  │ │ kaf-tui  │ │ desktop  │ │ kaf-mcp  │
                 └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘
                      └────────────┴─────┬──────┴────────────┘
                                 ┌───────▼────────┐
@@ -140,15 +140,16 @@ crates/
   kaf-cli/                 `kaf` binary: clap, renderers, prompts, completion
   kaf-tui/                 ratatui app, linked into `kaf ui`
   kaf-mcp/                 MCP server, linked into `kaf mcp`
-  kaf-design/              design tokens used by the TUI (RFC 0003); the desktop preview has its own palette
-  kaf-app-gpui/            native desktop app (RFC 0003)
+  kaf-design/              design tokens used by the TUI (RFC 0003); the desktop app has its own palette
+  kaf-app-gpui/            GPUI desktop app, packaged as `kaf-desktop` (RFC 0003)
 crates/xtask/              release archives, package files, man pages and completions (see docs/releasing.md)
 docs/                      RFCs (this directory)
 ```
 
 The `kaf` binary contains CLI, TUI and MCP (cargo features `tui`, `mcp`, `aws`,
-all default-on). The GUI ships as a separate binary/app bundle so the CLI stays small
-and has no graphics dependencies.
+all default-on). `kaf desktop` launches `kaf-desktop` as a separate process so the
+CLI stays small and has no graphics dependencies. In a workspace build it can run
+the adjacent `kaf-app-gpui` binary instead. Both executables link the same core.
 
 ### Core API shape
 
@@ -285,7 +286,8 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
   SASL PLAIN, SCRAM-256/512, OAUTHBEARER (with a mock IdP).
 - CLI golden tests (`assert_cmd` + `insta` snapshots) for every command and output
   format; json-each-row compatibility tests against kaf 0.2 output fixtures.
-- TUI snapshot tests via ratatui's `TestBackend`; MCP tests via an `rmcp` client.
+- TUI snapshot tests via ratatui's `TestBackend`; desktop view tests via GPUI's
+  `TestAppContext`; MCP tests via an `rmcp` client.
 - Nightly cloud smoke tests (Confluent Cloud, Redpanda Cloud, MSK Serverless) with CI
   secrets; skipped locally.
 - `cargo clippy -D warnings`, `cargo deny` (licenses, advisories), MSRV pinned.
@@ -304,7 +306,8 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
   binary go into the archives; see "Why not cargo-dist" in the releasing guide).
   **Deviation:** `cargo install kaf` from crates.io is not possible while the workspace
   crates are internal (open question 5); `cargo install --git` and `cargo binstall`
-  work. The GUI ships as `.dmg`, `.msi`, AppImage/Flatpak (not part of this pipeline yet).
+  work. The desktop release targets are a Linux x86_64 AppImage and a universal
+  macOS disk image containing `Kaf.app`. No Windows desktop package is built.
 - The Go code stays on the branch until CLI parity (M2), then `cmd/`, `pkg/`,
   `go.mod` and `godownloader.sh` are deleted. The last Go release is tagged
   `v0.2.x` and remains installable.
@@ -322,17 +325,17 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
 | M3 | Cloud onboarding | `kaf config add` flows for Confluent, Redpanda, MSK verified on real accounts |
 | M4 | MCP | `kaf mcp` with read tools, write tiers, install helpers |
 | M5 | TUI | `kaf ui` screens per RFC 0003 |
-| M6 | GUI | spikes → decision → MVP (topics, messages, groups) |
+| M6 | Desktop app | `kaf desktop` launches the GPUI app with topics, messages, groups and schemas (RFC 0003) |
 | M7 | 2.0 release | packaging, docs, migration notes |
 
-M4 and M5 can run in parallel once M2's core API is stable. The GUI spikes (M6) can
-start any time after M1 since they need only list/consume operations.
+M4, M5 and M6 can run in parallel once M2's core API is stable.
 
 ## Open questions
 
 1. Accept krafka behind a facade (pending the M1 spike), with `kafka-protocol` as the
    fallback. rdkafka is out (decided 2026-12-08).
-2. Single `kaf` binary with TUI+MCP built in (proposed), or separate binaries?
+2. **Decided 2026-12-12:** one `kaf` binary with TUI and MCP built in, plus a
+   separate `kaf-desktop` executable launched by `kaf desktop`.
 3. Keep `~/.kaf/config` only, or also honor `$XDG_CONFIG_HOME/kaf/config.yaml`?
 4. Minimum supported broker: **Kafka 2.4+ (decided 2026-12-08, measured)**. The proposed
    2.1 baseline (KIP-896, the Java clients' floor) is not reachable with krafka, which

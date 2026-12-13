@@ -185,6 +185,7 @@ jobs:
           grep -Fxq 'test registry_worker::read_only_blocks_writes_but_lookups_and_writable_framed_key_partitioning_work ... ok' tui.log
           grep -Fxq 'test registry_worker::confirmed_registration_invalidates_a_subject_list_already_in_flight ... ok' tui.log
           grep -Fxq 'test registry_worker::provider_bodies_never_enter_browser_or_producer_failures ... ok' tui.log
+          grep -Fxq 'test registry_worker::partial_import_reports_the_parent_failure_and_refreshes_the_dependency ... ok' tui.log
           cargo test --locked --workspace --bin kaf-app-gpui -- \
             --include-ignored --show-output --color never --exact it::gpui_confluent_codec_matrix \
             it::registry_formats_references_and_deleted_versions it::records_carry_schema_chips \

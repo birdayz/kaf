@@ -223,6 +223,30 @@ async fn registration_and_framed_key_partitioning() {
     };
     assert!(result.unwrap().subjects.contains(&name));
 
+    // Opening the subject and then its pinned writer must each echo the active request.
+    for (req, version) in [(12, None), (17, Some(writer.version))] {
+        worker
+            .tx
+            .send(Cmd::SubjectDetail(0, req, name.clone(), false, version))
+            .unwrap();
+        let Msg::SubjectDetail {
+            cluster,
+            req: echoed,
+            name: subject,
+            result,
+        } = next_msg(&mut worker.rx).await
+        else {
+            panic!("expected subject detail for request {req}")
+        };
+        assert_eq!((cluster, echoed), (0, req));
+        assert_eq!(subject, name);
+        let detail = result.unwrap();
+        assert_eq!(detail.versions.len(), 1);
+        let row = &detail.versions[0];
+        assert_eq!((row.version, row.id), (writer.version, writer.id));
+        assert_eq!(row.schema, writer.schema);
+    }
+
     let mut expected = BTreeMap::new();
     for partition in [1, 3, 5] {
         let (key, frame) = key_for_partition(writer.id, partition);

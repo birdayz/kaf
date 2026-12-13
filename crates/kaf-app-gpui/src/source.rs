@@ -1245,13 +1245,8 @@ async fn decode_sides<'a>(
             };
         }
         if let Some(d) = decoded
-            && let Some(mut chip) = d.schema
+            && let Some(chip) = d.schema
         {
-            if let Some(subject) = &chip.subject {
-                chip.subject = Some(
-                    kaf_core::codec::Subject::parse(subject, chip.context.as_deref()).qualified(),
-                );
-            }
             return Side {
                 bytes: Some(Cow::Owned(
                     Box::<str>::from(d.json).into_string().into_bytes(),
@@ -1532,7 +1527,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn value_protection_masks_the_first_guid_key_before_storage() {
+    async fn either_side_can_protect_the_other_before_first_record_storage() {
         use kaf_core::codec::{RegistryClient, RegistryConfig};
         use kaf_testkit::registry::{route, serve};
         let guid = "01010101-0101-0101-0101-010101010101";
@@ -1549,24 +1544,21 @@ mod tests {
             route("GET", "/schemas/ids/7", 200, &local.to_string()),
         ])
         .await;
-        let client = RegistryClient::new(RegistryConfig::new(&m.url)).unwrap();
-        let decoder = schema_decoder(Some(Arc::new(client)));
-        let headers = [Header::new(
-            wire::KEY_SCHEMA_ID_HEADER,
-            Some(Bytes::from_static(&[1; 17])),
-        )];
-        let sides = decode_sides(
-            decoder.as_ref(),
-            "t",
-            &headers,
-            Some(br#"{"ssn":"private"}"#),
-            Some(b"\0\0\0\0\x07private"),
-        )
-        .await;
-        for side in sides {
-            assert_eq!(side.bytes.as_deref(), Some(br#""<encrypted>""#.as_slice()));
-            assert_eq!(side.chip.unwrap().encrypted, ["$"]);
-            assert!(!side.unresolved);
+        let raw = br#"{"ssn":"private"}"#.as_slice();
+        let framed = b"\0\0\0\0\x07private".as_slice();
+        for (header, key, value) in [
+            (wire::KEY_SCHEMA_ID_HEADER, raw, framed),
+            (wire::VALUE_SCHEMA_ID_HEADER, framed, raw),
+        ] {
+            let client = RegistryClient::new(RegistryConfig::new(&m.url)).unwrap();
+            let decoder = schema_decoder(Some(Arc::new(client)));
+            let headers = [Header::new(header, Some(Bytes::from_static(&[1; 17])))];
+            let sides = decode_sides(decoder.as_ref(), "t", &headers, Some(key), Some(value)).await;
+            for side in sides {
+                assert_eq!(side.bytes.as_deref(), Some(br#""<encrypted>""#.as_slice()));
+                assert_eq!(side.chip.unwrap().encrypted, ["$"]);
+                assert!(!side.unresolved);
+            }
         }
     }
 

@@ -779,10 +779,13 @@ impl KafApp {
                     Err(e) => self.topics_error = Some(e),
                 }
                 self.refilter_topics(cx);
-                if let Some(name) = self.auto_open.take() {
-                    let ix = self.topics.iter().position(|t| t.name == name).unwrap_or(0);
-                    if ix < self.topics.len() {
+                if let Some(name) = self.auto_open.take()
+                    && self.topics_error.is_none()
+                {
+                    if let Some(ix) = self.topics.iter().position(|t| t.name == name) {
                         self.open_topic(ix, cx);
+                    } else {
+                        self.show_toast(&format!("Topic {name:?} not found"), cx);
                     }
                 }
             }
@@ -1095,6 +1098,7 @@ impl KafApp {
         self.close_topic();
         self.view = View::Topics;
         self.cluster = i;
+        self.auto_open = None;
         self.topics.clear();
         self.topic_view.clear();
         self.topics_error = None;
@@ -2193,14 +2197,9 @@ impl KafApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .size(px(22.))
-                                    .rounded(px(6.))
-                                    .bg(t.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(Icon::Layers, 13., t.accent_text)),
+                                gpui::img(crate::assets::logo(t.mode))
+                                    .size(px(28.))
+                                    .flex_none(),
                             )
                             .child(
                                 div()

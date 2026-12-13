@@ -3,8 +3,10 @@
 
 use std::process::Command;
 
-use kaf_core::codec::{RegistryClient, RegistryConfig};
+use kaf_core::codec::registry::RegistryError;
+use kaf_core::codec::{CodecError, RegistryClient, RegistryConfig, SchemaType, Subject};
 use kaf_core::schema_admin::ActionKind;
+use kaf_core::schema_file;
 use kaf_testkit::registry::{route, serve};
 use serde_json::{Value, json};
 
@@ -51,8 +53,8 @@ async fn explicit_default_owner_compiles_bare_numeric_references_in_default_cont
 #[tokio::test]
 #[ignore = "requires Confluent Schema Registry with contexts; run in CI"]
 async fn confluent_references_bind_the_named_and_default_writers() {
-    use kaf_core::codec::registry::{NewSchema, SchemaType};
-    use kaf_core::codec::{Subject, Version};
+    use kaf_core::codec::Version;
+    use kaf_core::codec::registry::NewSchema;
     let Some(url) = std::env::var("KAF_TEST_SCHEMA_REGISTRY")
         .ok()
         .filter(|v| !v.is_empty())
@@ -125,6 +127,326 @@ async fn confluent_references_bind_the_named_and_default_writers() {
     );
 }
 
+const LIMIT: usize = 8 * 1024 * 1024;
+
+fn with_metadata(subject: &str, name: &str, bytes: usize) -> String {
+    let mut doc: Value = serde_json::from_str(&dependency(subject, 1, name)).unwrap();
+    doc["metadata"] = json!({"properties":{"note":"x".repeat(bytes)}});
+    doc.to_string()
+}
+
+#[tokio::test]
+async fn prepare_charges_all_bindings_before_fetch_and_shares_one_budget_for_latest() {
+    let owner = Subject::new("invoice");
+    let server = serve(vec![
+        route(
+            "GET",
+            "/subjects/local/versions/latest",
+            200,
+            &with_metadata("local", "Local", LIMIT / 2),
+        ),
+        route(
+            "GET",
+            "/subjects/global/versions/latest",
+            200,
+            &with_metadata("global", "Global", LIMIT / 2),
+        ),
+    ])
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let err = schema_file::prepare(
+        &reg,
+        &owner,
+        SchemaType::Avro,
+        WRITER.into(),
+        ["Local=local@latest"; 1025],
+        "invoice.avsc",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            schema_file::Error::Compile(CodecError::Registry(RegistryError::ReferenceLimit))
+        ),
+        "{err}"
+    );
+    assert!(server.recorded.requests.lock().unwrap().is_empty());
+
+    let err = schema_file::prepare(
+        &reg,
+        &owner,
+        SchemaType::Avro,
+        WRITER.into(),
+        ["Local=local", "Global=global@latest", "Extra=sentinel"],
+        "invoice.avsc",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            schema_file::Error::Latest {
+                source: RegistryError::ReferenceLimit,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    let requests = server.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("GET /subjects/local/versions/latest "));
+    assert!(requests[1].starts_with("GET /subjects/global/versions/latest "));
+}
+
+#[tokio::test]
+async fn prepare_pins_mixed_bindings_to_one_avro_dependency_in_either_order() {
+    let body = dependency("dep", 1, "Local");
+    let server = serve(vec![
+        route("GET", "/subjects/dep/versions/latest", 200, &body),
+        route("GET", "/subjects/dep/versions/1", 200, &body),
+    ])
+    .await;
+    for (bindings, gets) in [
+        (["Local=dep@1", "Local=dep@latest", "Local=dep"], 2),
+        (["Local=dep", "Local=dep@latest", "Local=dep@1"], 1),
+    ] {
+        let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        let schema = schema_file::prepare(
+            &reg,
+            &Subject::new("invoice"),
+            SchemaType::Avro,
+            "\"Local\"".into(),
+            bindings,
+            "invoice.avsc",
+        )
+        .await
+        .unwrap();
+        assert_eq!(schema.references.len(), 3);
+        assert!(schema.references.iter().all(|r| r.version == 1));
+        let requests = std::mem::take(&mut *server.recorded.requests.lock().unwrap());
+        assert_eq!(requests.len(), gets);
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .starts_with("GET /subjects/dep/versions/latest ")
+        );
+    }
+}
+
+#[tokio::test]
+async fn prepare_rejects_full_size_latest_before_caching_the_numbered_version() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    for (binding, chunked) in [("Local=dep", false), ("Local=dep@latest", true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for version in ["latest", "1"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let request = lines.next_line().await.unwrap().unwrap();
+                assert!(
+                    request.starts_with(&format!("GET /subjects/dep/versions/{version} ")),
+                    "{request}"
+                );
+                while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+                let body = if version == "latest" {
+                    with_metadata("dep", "Wrong", LIMIT)
+                } else {
+                    dependency("dep", 1, "Local")
+                };
+                let head =
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n";
+                if chunked && version == "latest" {
+                    let (a, b) = body.split_at(LIMIT / 2);
+                    let response = format!(
+                        "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                        a.len(),
+                        b.len()
+                    );
+                    // The client may close the socket at the byte limit.
+                    let _ = socket.write_all(response.as_bytes()).await;
+                } else {
+                    let response = format!("{head}Content-Length: {}\r\n\r\n", body.len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    let sent = socket.write_all(body.as_bytes()).await;
+                    if version == "1" {
+                        sent.unwrap();
+                    }
+                }
+            }
+        });
+        let reg = RegistryClient::new(RegistryConfig::new(&url)).unwrap();
+        let owner = Subject::new("invoice");
+        let err = schema_file::prepare(
+            &reg,
+            &owner,
+            SchemaType::Avro,
+            "\"Local\"".into(),
+            [binding],
+            "invoice.avsc",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                schema_file::Error::Latest {
+                    source: RegistryError::ReferenceLimit,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // Latest always bypasses the read cache. Retry the numbered version
+        // on this same client to prove that the rejected response wasn't stored.
+        schema_file::prepare(
+            &reg,
+            &owner,
+            SchemaType::Avro,
+            "\"Local\"".into(),
+            ["Local=dep@1"],
+            "invoice.avsc",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn fixture(url: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("invoice.avsc");
+    std::fs::write(&file, WRITER).unwrap();
+    let config = dir.path().join("config");
+    std::fs::write(
+        &config,
+        format!(
+            "current-cluster: test
+clusters:
+  - name: test
+    brokers: [localhost:9092]
+    schema-registry-url: {}
+    schema-registry: {{context: .profile}}
+",
+            url
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn cli(
+    dir: &tempfile::TempDir,
+    owner: &str,
+    verb: &str,
+    bindings: &[&str],
+) -> std::process::Output {
+    let selector = if verb == "check" {
+        format!("{owner}@2")
+    } else {
+        owner.to_owned()
+    };
+    Command::new(env!("CARGO_BIN_EXE_kaf"))
+        .env("KAF_CONFIG", dir.path().join("config"))
+        .env("HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env_remove("KAF_CLUSTER")
+        .env_remove("KAF_SCHEMA_REGISTRY")
+        .args(["schema", verb, &selector])
+        .args(bindings.iter().flat_map(|&binding| ["--ref", binding]))
+        .arg("-f")
+        .arg(dir.path().join("invoice.avsc"))
+        .output()
+        .unwrap()
+}
+
+async fn interactive(
+    dir: &tempfile::TempDir,
+    url: &str,
+    owner: &str,
+    kind: ActionKind,
+    bindings: &[&str],
+) -> Result<String, String> {
+    let mut cfg = RegistryConfig::new(url);
+    cfg.context = ".profile".into();
+    let reg = RegistryClient::new(cfg).unwrap();
+    let checking = kind == ActionKind::Check;
+    let mut action = kind.form(Some(owner), Some(".profile"));
+    action.values[1] = dir.path().join("invoice.avsc").to_str().unwrap().into();
+    action.values[3] = bindings.join(", ");
+    action.values[5] = if checking { "2" } else { owner }.into();
+    action.execute(&reg, checking).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_binding_errors_stop_both_callers_before_any_post() {
+    let owner = ":.billing:invoice";
+    let path = "/subjects/:.billing:dep/versions/latest";
+    for (status, code, exit, hint, action_hint) in [
+        (404, 40401, 3, "kaf schemas", "context, subject and version"),
+        (403, 40301, 4, "lack permission", "permissions"),
+    ] {
+        let body = json!({"error_code":code, "message":"echoed-secret"}).to_string();
+        let server = serve(vec![route("GET", path, status, &body)]).await;
+        let dir = fixture(&server.url);
+        let check_requests = || {
+            let requests = std::mem::take(&mut *server.recorded.requests.lock().unwrap());
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert!(
+                requests[0].starts_with(&format!("GET {path} ")),
+                "{requests:?}"
+            );
+        };
+        for (kind, verb) in [
+            (ActionKind::Register, "register"),
+            (ActionKind::Check, "check"),
+        ] {
+            if status == 404 {
+                // Even a valid preceding binding must not trigger I/O before syntax validation.
+                let invalid = ["Local=dep@latest", "=dep@latest"];
+                let output = cli(&dir, owner, verb, &invalid);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(1), "{stderr}");
+                assert!(
+                    stderr.contains("invalid --ref: expected NAME=SUBJECT"),
+                    "{stderr}"
+                );
+                let err = interactive(&dir, &server.url, owner, kind, &invalid)
+                    .await
+                    .unwrap_err();
+                assert!(err.contains("expected NAME=SUBJECT"), "{err}");
+                assert!(server.recorded.requests.lock().unwrap().is_empty());
+            }
+            let bindings = ["Local=dep@latest"];
+            let output = cli(&dir, owner, verb, &bindings);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(exit), "{stderr}");
+            assert!(output.stdout.is_empty());
+            assert!(
+                stderr.contains(hint) && stderr.contains(&code.to_string()),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("echoed-secret"));
+            check_requests();
+            let err = interactive(&dir, &server.url, owner, kind, &bindings)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(action_hint) && err.contains(&format!("HTTP {status}, error {code}")),
+                "{err}"
+            );
+            assert!(!err.contains("echoed-secret"));
+            check_requests();
+        }
+    }
+}
+
 async fn exercise(owner: &str, bindings: [&str; 2], gets: [&str; 2], default_dep: &str) {
     let name = owner.strip_prefix(":.:").unwrap_or(owner);
     let lookup = format!("/subjects/{name}");
@@ -161,24 +483,7 @@ async fn exercise(owner: &str, bindings: [&str; 2], gets: [&str; 2], default_dep
         route("POST", &check, 200, r#"{"is_compatible":true}"#),
     ])
     .await;
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("invoice.avsc");
-    std::fs::write(&file, WRITER).unwrap();
-    let config = dir.path().join("config");
-    std::fs::write(
-        &config,
-        format!(
-            "current-cluster: test
-clusters:
-  - name: test
-    brokers: [localhost:9092]
-    schema-registry-url: {}
-    schema-registry: {{context: .profile}}
-",
-            server.url
-        ),
-    )
-    .unwrap();
+    let dir = fixture(&server.url);
     let expected = json!([
         {"name":"Local","subject":":.billing:dep","version":7},
         {"name":"Global","subject":default_dep,"version":3}
@@ -188,44 +493,14 @@ clusters:
         (ActionKind::Check, "check"),
     ] {
         let checking = kind == ActionKind::Check;
-        let selector = if checking {
-            format!("{owner}@2")
-        } else {
-            owner.to_owned()
-        };
-        let output = Command::new(env!("CARGO_BIN_EXE_kaf"))
-            .env("KAF_CONFIG", &config)
-            .env("HOME", dir.path())
-            .env("XDG_CACHE_HOME", dir.path())
-            .env_remove("KAF_CLUSTER")
-            .env_remove("KAF_SCHEMA_REGISTRY")
-            .args([
-                "schema",
-                verb,
-                &selector,
-                "--ref",
-                bindings[0],
-                "--ref",
-                bindings[1],
-                "-f",
-            ])
-            .arg(&file)
-            .output()
-            .unwrap();
+        let output = cli(&dir, owner, verb, &bindings);
         let refused = !checking && explicit_default;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), !refused, "{verb}: {stderr}");
         if refused {
             assert!(stderr.contains("42201"), "{stderr}");
         }
-        let mut cfg = RegistryConfig::new(&server.url);
-        cfg.context = ".profile".into();
-        let reg = RegistryClient::new(cfg).unwrap();
-        let mut action = kind.form(Some(owner), Some(".profile"));
-        action.values[1] = file.to_str().unwrap().into();
-        action.values[3] = bindings.join(", ");
-        action.values[5] = if checking { "2" } else { owner }.into();
-        let result = action.execute(&reg, checking).await;
+        let result = interactive(&dir, &server.url, owner, kind, &bindings).await;
         if refused {
             assert!(result.unwrap_err().contains("42201"));
         } else {

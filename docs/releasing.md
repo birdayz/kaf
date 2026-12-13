@@ -1,8 +1,9 @@
 # Releasing kaf
 
-How a release is built, signed and distributed (RFC 0001, "Distribution and migration"). Nothing
-here publishes by itself: a tag push builds and **drafts** a GitHub release; publishing the draft
-triggers the package channels. For the checks that run on every change see [ci.md](ci.md).
+This describes the release process for kaf 2 (RFC 0001, "Distribution and migration").
+**kaf 2 is unreleased.** The current stable release, 0.2.14, is CLI-only. A tag push builds
+and **drafts** a GitHub release; publishing the draft triggers the package channels.
+For the checks that run on every change see [ci.md](ci.md).
 
 ## Artifacts
 
@@ -25,8 +26,10 @@ Homebrew, the AUR packages, `cargo binstall` and the install scripts expect; `xt
 the templates and `packaging/install.sh` agree with it. Change them in all places or none.
 The archived README links to the user guide on GitHub at the release tag.
 
-The desktop jobs and package files run because the workspace has a `kaf-app*` crate
-(`crates/kaf-app-gpui`); they are skipped when it has none.
+Every kaf 2 release requires both desktop packages, but the CLI archive stays independent
+of the app and its graphics libraries. The kaf 2 installer, `kaf-installer.sh`, defaults to the CLI.
+Use `--desktop` to install both, or `--desktop --no-cli` for just the app. With both installed,
+`kaf desktop` launches the app; `kaf desktop --synthetic` opens sample data.
 Windows on ARM and a Windows desktop app are not built.
 
 ### The CLI binaries
@@ -40,23 +43,27 @@ release binary.
 
 ### The desktop app
 
-- **AppImage** (`packaging/desktop/linux/`): compiled in an `ubuntu:22.04` container (glibc 2.35, so
-  it runs on every distribution released since 2022), then packed with a pinned `appimagetool`. It bundles
-  the window-system libraries the binary loads (xcb, xkbcommon, wayland-client) and leaves libc, the
-  GPU stack (Vulkan loader, EGL/GL, DRM), fontconfig/freetype and the gcc/C++ runtimes to the host.
-  `check-appimage.sh` verifies layout, desktop entry, icons (the brand icons from `assets/brand`), the
-  glibc floor of every shipped binary and that every bundled library resolves. It never starts the
-  app (no display or GPU in CI).
+Both packages build the GPUI app (Cargo package and binary `kaf-app-gpui`) and install the
+executable as `kaf-desktop`.
+
+- **AppImage** (`packaging/desktop/linux/`): compiled in an `ubuntu:22.04` container (glibc 2.35),
+  then packed with a pinned `appimagetool`. It bundles the window-system libraries the binary loads
+  (xcb, xkbcommon, wayland-client) and leaves libc, the GPU stack (Vulkan loader, EGL/GL, DRM),
+  fontconfig/freetype and the gcc/C++ runtimes to the host.
+  `check-appimage.sh` verifies the layout, checks the icons against `assets/brand` and requires
+  `Exec`, `Icon` and `StartupWMClass` to match the app ID, `kaf-desktop`. It checks the glibc floor
+  of every shipped binary and that every bundled library resolves. It never starts the app
+  (no display or GPU in CI).
 - **Kaf.app / dmg** (`packaging/desktop/macos/`): universal binary, `Info.plist`, `kaf.icns` made from
-  `assets/brand/icon-*.png` with `iconutil`, and a dmg with an Applications link. **Unsigned** unless
-  the secrets below are set; users then run `xattr -dr com.apple.quarantine /Applications/Kaf.app`
-  once (the cask and `install.sh` print this).
+  `assets/brand/icon-*.png` with `iconutil`, and a dmg with an Applications link. The installer copies
+  `Kaf.app` to `~/Applications`; the Homebrew cask defaults to `/Applications`.
 
 #### Signing the macOS app
 
-Needs an Apple Developer ID. Add these repository secrets; `release.yml` (job `desktop-macos`) imports
-the certificate into a temporary keychain, signs the binary and the app with the hardened runtime,
-signs the dmg, and notarizes and staples it when the notarization credentials are present:
+Signing requires an Apple Developer ID and the following repository secrets. On a tag push,
+`desktop-macos` imports the certificate into a temporary keychain, signs the binary and the app
+with the hardened runtime, signs the dmg, and notarizes and staples it when the notarization
+credentials are present:
 
 | Secret | Content |
 |---|---|
@@ -65,15 +72,15 @@ signs the dmg, and notarizes and staples it when the notarization credentials ar
 | `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
 | `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | notarytool: Apple ID, team ID, app-specific password |
 
-Without `APPLE_SIGNING_IDENTITY` the build is unsigned and the log says so. Then drop the quarantine
-caveat from `packaging/homebrew/kaf-desktop.rb.in`. The AppImage is not signed (AppImage signatures
-need a GPG key and almost nobody checks them); its checksum is covered by the signature of `SHA256SUMS`.
+Without `APPLE_SIGNING_IDENTITY` the build is unsigned and the log says so. Once releases are notarized,
+remove the quarantine warning from the cask and installer. The AppImage has no embedded signature;
+its checksum is covered by the signature of `SHA256SUMS`.
 
 ## Verifying a download
 
-`SHA256SUMS` lists every artifact. On a tag build it is signed keyless with Sigstore (the workflow's
-OIDC identity, no key to leak) and every artifact in it gets a GitHub build-provenance attestation
-(SLSA):
+`SHA256SUMS` lists the CLI archives, AppImage, dmg, desktop entry and icon. On a tag push,
+Sigstore signs the file using the workflow's OIDC identity. Every listed artifact gets a GitHub
+build-provenance attestation (SLSA):
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -92,21 +99,22 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
 1. Set `workspace.package.version` in `Cargo.toml` to `X.Y.Z`; move the `[Unreleased]` notes of
    `CHANGELOG.md` under `## [X.Y.Z] - DATE`. Commit. (CI's `packaging` and `ci` workflows must be green.)
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. `.github/workflows/release.yml`: `plan` checks that tag, crate version and changelog agree and whether a
-   desktop crate exists; `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts;
+3. `.github/workflows/release.yml`: `plan` checks that the tag, CLI and desktop versions and changelog agree;
+   `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts;
    `release` renders `SHA256SUMS` and the package files (`xtask render`), signs, attests and drafts the
    release with the changelog section plus the verification snippet as notes. Versions with a `-`
    (`2.0.0-rc.1`) are marked pre-release.
-4. Look at the draft (download an archive, `kaf --version`, `man ./man/kaf.1`; the AppImage:
-   `./kaf-desktop_*.AppImage --appimage-extract` and inspect; the dmg on a Mac), then publish it.
+4. Check the draft: download an archive, run `kaf --version` and `man ./man/kaf.1`, inspect the AppImage
+   (`./kaf-desktop_*.AppImage --appimage-extract`) and open the dmg on a Mac. Test `kaf desktop --synthetic`
+   with the corresponding app installed and check the logo in the window and launcher, then publish the draft.
 5. `.github/workflows/publish.yml` runs on publish: container image to `ghcr.io/birdayz/kaf` (multi-arch,
    SBOM and provenance, signed; tags `X.Y.Z`, `X.Y`, `X`), Homebrew formula and cask pushed to
    `birdayz/homebrew-tap`, `kaf-bin`, `kaf-desktop-bin` and `kaf-git` to the AUR (the deploy action runs
    `makepkg --printsrcinfo`, so `.SRCINFO` is generated from the pushed PKGBUILD) and the Krew manifest to
    a krew-index pull request. Pre-releases only get the image.
 
-Running `release.yml` by hand (Actions → Release → Run workflow) is a dry run: it builds and renders,
-uploads everything as a workflow artifact, and signs and publishes nothing.
+Running `release.yml` by hand (Actions → Release → Run workflow) is a dry run, even on a tag:
+it builds and renders, uploads everything as a workflow artifact, and signs and publishes nothing.
 
 Secrets, once: `HOMEBREW_TAP_TOKEN` (push access to `birdayz/homebrew-tap`), `AUR_SSH_PRIVATE_KEY` (the AUR
 account that maintains the three packages) and, optionally, the Apple secrets above. The Krew bot, the image
@@ -145,8 +153,7 @@ the AUR only accepts pushes to packages that exist and that your account maintai
    done
    ```
 
-   (`kaf-desktop-bin` only exists for releases that have the desktop app.) Then check
-   `https://aur.archlinux.org/packages/<pkg>` and `yay -S <pkg>` in a clean container.
+   Then check `https://aur.archlinux.org/packages/<pkg>` and `yay -S <pkg>` in a clean container.
 5. From the next release on `publish.yml` does exactly this: the deploy action commits the PKGBUILD and the
    `.SRCINFO` that `makepkg --printsrcinfo` generates from it. If a push is rejected, the AUR repository
    has a commit CI does not know (someone edited it): pull it, resolve, push once by hand.
@@ -201,7 +208,8 @@ cargo build --release --locked --target x86_64-unknown-linux-musl -p kaf
 cargo run -p xtask -- package --tag v2.0.0 --target x86_64-unknown-linux-musl \
     --bin target/x86_64-unknown-linux-musl/release/kaf --out dist
 
-# SHA256SUMS and the package files once all four archives are in dist/
+# For a full release, put the four CLI archives, AppImage and dmg in dist/.
+# Local renders can omit desktop artifacts and their corresponding package files.
 cargo run -p xtask -- render --tag v2.0.0 --dist dist --out dist
 # ...or only to check the templates (zero checksums for what is missing):
 cargo run -p xtask -- render --tag v0.0.0-test --dist /tmp/d --out /tmp/r --placeholder

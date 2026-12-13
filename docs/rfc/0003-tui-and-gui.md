@@ -1,18 +1,18 @@
-# RFC 0003: TUI, native app and design system
+# RFC 0003: TUI, desktop app and design system
 
-- Status: Accepted (desktop preview)
+- Status: Accepted (partially implemented)
 - Created: 2026-12-08
 - Depends on: RFC 0001
 
 ## Summary
 
 The interactive front ends are where kaf 2 wins or loses. `kaf ui` (full-screen
-terminal UI) and the native desktop app must feel **best in class**: fast, smooth,
+terminal UI) and `kaf desktop` (native desktop app) must feel **best in class**: fast, smooth,
 beautiful, and coherent with each other. This RFC defines:
 
 1. a **design system** shared by TUI and app (tokens, layout, motion, copy);
 2. the TUI and its rendering/fidelity requirements;
-3. the native app, its scope, and how the GUI framework is chosen;
+3. the GPUI desktop app, its launch contract and scope;
 4. the shared *browse model* in `kaf-core` both front ends render.
 
 The quality bar is the best tools in their category: Zed, Linear, Raycast and
@@ -38,9 +38,9 @@ These are release blockers, measured in CI or in a review checklist:
 ## Design system (`docs/design/`)
 
 The TUI's source of truth is the set of Rust constants in the `kaf-design` crate
-(`crates/kaf-design/src/tokens.rs`). The desktop preview keeps its
+(`crates/kaf-design/src/tokens.rs`). The desktop app keeps its
 own palette in `kaf-app-gpui/src/theme.rs`, with the same semantic roles but different values;
-it does not depend on `kaf-design`. The preview checks the contrast of text, syntax, pills
+it does not depend on `kaf-design`. The app checks the contrast of text, syntax, pills
 and buttons in its own theme tests, including selection and hover backgrounds. The two
 palettes are changed independently until the app consumes `kaf-design` (then the app palette
 goes away). Changes to tokens are reviewed like API changes.
@@ -71,6 +71,8 @@ goes away). Changes to tokens are reviewed like API changes.
   OFL; type scale of 5 sizes; tabular numerals in tables.
 - **Spacing & shape.** 4 px grid; radii 6/10; one elevation step for popovers.
   TUI: rounded borders, 1-cell padding, focused pane emphasized by border color only.
+- **Brand.** Use the kaf artwork in `assets/brand` in the desktop app and its
+  packages. Choose the wordmark or mark for the surface it sits on.
 - **Iconography.** Lucide in the app. TUI: Unicode by default, Nerd Font glyphs
   opt-in (`ui.icons: nerd`), ASCII fallback.
 - **Motion.** 120–200 ms ease-out for panels and toasts, springs for drag/resize,
@@ -79,9 +81,9 @@ goes away). Changes to tokens are reviewed like API changes.
 - **Copy.** Sentence case, no jargon where a plain word exists, numbers with units,
   destructive actions name the object ("Delete topic orders").
 
-Before any framework code: high-fidelity mocks of the 5 key screens (clusters,
-topics, topic detail, message browser, consumer group) in dark and light, in
-`docs/design/`. Spikes and implementation are judged against these mocks.
+Review clusters, topics, topic detail, the message browser and consumer groups in
+both dark and light themes. See the [desktop screenshots](../gui-spikes/gpui.md#screenshots)
+and the TUI screen renderer below.
 
 ## Shared browse model (`kaf-core::browse`)
 
@@ -239,30 +241,38 @@ from the plan above:
   `cargo run -p kaf-tui --example screens -- out.html` renders every screen in both
   themes at 80×24 and 160×48 for review.
 
-## Native app
+## Desktop app (`kaf desktop`)
 
 ### Decision (2026-12-12)
 
-Use **GPUI** for one native Rust app (`kaf-app-gpui`), not separate platform shells.
-The GPUI prototype demonstrated the desired
-custom layout, a virtual list that handles a million rows, and headless tests of
-real view behavior. It links the shared Rust core directly. We did not build the
-SwiftUI spike: the choice is a single code base rather than a macOS-only app.
-Pin the framework snapshot because the API is still moving. See the
-[measurements, screenshots and risks](../gui-spikes/gpui.md).
+Use **GPUI** for a single native Rust app across platforms. It supports the custom
+layout, virtual lists with a million rows and headless tests of the real views.
+Pin the framework snapshot because the API is still moving.
 
-The **preview** is not a claim that the release criteria above are met. Only
-Linux/Wayland has had interactive testing. At 5k records/s, median frame CPU time
-was 18.5–23 ms. Screen readers, IME, and native behavior on other platforms still
-need validation. Onboarding remains a CLI operation. The [native producer](../gui-spikes/gpui.md#run-it)
+`kaf desktop` launches the separately packaged `kaf-desktop` executable. Its
+application ID is `kaf-desktop`. Keep the Cargo package and build output named
+`kaf-app-gpui` for compatibility: the launcher can use that binary next to `kaf`
+in a workspace build. Keep GPUI out of the CLI dependency tree. Forward desktop
+arguments, including `--help` and `--synthetic`, to the app (RFC 0002).
+
+### Implementation notes
+
+The [desktop guide](../gui-spikes/gpui.md) covers topics and messages, consumer
+lag and offset resets, schema versions and registry actions. The [producer](../gui-spikes/gpui.md#messages-and-schemas)
 can send a new record or copy a decoded record with its schemas and framing.
-The preview uses local theme tokens and a bounded arena-backed message store, not the TUI ring:
-moving whole batches into the view avoids a per-record copy on the UI thread.
-Real streams stop with a visible notice at the record or byte limit; this is not
-a virtual view of the entire topic. These deviations and the remaining MVP scope
-below are follow-ups, not changes to the quality targets.
+Add clusters with `kaf config add` in the CLI.
 
-### Scope (MVP)
+The desktop app uses local theme tokens and a bounded arena-backed message store.
+Moving whole batches into the view avoids a per-record copy on the UI thread.
+Real streams stop with a visible notice at the record or byte limit; this is not
+a virtual view of the entire topic.
+
+The quality targets above still apply. Only Linux/Wayland has had interactive
+testing. Screen readers, IME and native behavior on other platforms still need
+validation. The [historical measurements](../gui-spikes/gpui.md#measurements)
+exceeded the frame budget at 5k records/s.
+
+### Target scope
 
 1. Cluster sidebar with onboarding (same providers as RFC 0002) and status.
 2. Topics: list and detail (partitions, configs, consumers with lag, schemas).
@@ -303,7 +313,7 @@ Visual fidelity is now the top criterion.
 
 ## Open questions
 
-1. **Decided 2026-12-12:** one GPUI code base; see the native app decision above.
+1. **Decided 2026-12-12:** one GPUI code base; see the desktop app decision above.
 2. Mocks: who designs them? Proposal: we draft them with the design tokens and
    iterate on screenshots; a designer reviews.
 3. Should `kaf` with no arguments on a TTY open the TUI? (Proposed: no; print help.)

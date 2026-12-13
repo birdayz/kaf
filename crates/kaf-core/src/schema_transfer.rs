@@ -297,6 +297,21 @@ fn read_export(dir: &Path) -> Result<Vec<Exported>, TransferError> {
     Ok(out)
 }
 
+// A subject is used as a URL segment, then parsed by the destination registry.
+// Moving a name such as `:.src::.other:orders` to the default context must not
+// turn its local name into a new context selector. Check before dropping any
+// explicit default qualifier, and again after relocation.
+fn checked_subject(subject: Subject) -> Result<Subject, TransferError> {
+    if matches!(subject.name.as_str(), "" | "." | "..")
+        || Subject::parse(&subject.qualified(), None) != subject
+    {
+        return Err(Invalid(
+            "ambiguous subject or reference in backup; check the context and subject name".into(),
+        ));
+    }
+    Ok(subject)
+}
+
 /// Orders versions so that every reference inside the set comes first, and
 /// versions of a subject ascend.
 fn import_order(items: Vec<Exported>) -> Result<Vec<Exported>, TransferError> {
@@ -304,10 +319,11 @@ fn import_order(items: Vec<Exported>) -> Result<Vec<Exported>, TransferError> {
     for mut e in items.into_iter().filter(|e| !e.deleted) {
         // Resolve relative subjects in the source context before ordering
         // or moving them. A default-context subject may have the same name.
-        let owner = Subject::parse(&e.subject, None);
+        let owner = checked_subject(Subject::parse(&e.subject, None))?;
         for reference in &mut e.references {
             reference.subject =
-                Subject::parse(&reference.subject, Some(&owner.context)).qualified();
+                checked_subject(Subject::parse(&reference.subject, Some(&owner.context)))?
+                    .qualified();
         }
         e.subject = owner.qualified();
         if let Some(other) = pending.insert((e.subject.clone(), e.version), e) {
@@ -373,13 +389,18 @@ pub async fn import(
     let ordered = tokio::task::spawn_blocking(move || import_order(read_export(&dir)?))
         .await
         .map_err(|_| TransferError::Worker)??;
-    let target = |s: &str| -> Subject {
-        let parsed = Subject::parse(s, None);
-        match context {
-            Some(c) => Subject::in_context(parsed.name, c),
-            None => parsed,
+    // Validate the entire plan, including external dependencies, before the
+    // first HTTP request. A later invalid row must not leave a partial import.
+    let mut targets = HashMap::new();
+    for e in &ordered {
+        for name in std::iter::once(&e.subject).chain(e.references.iter().map(|r| &r.subject)) {
+            let mut target = Subject::parse(name, None);
+            if let Some(context) = context {
+                target = Subject::in_context(target.name, context);
+            }
+            targets.insert(name, checked_subject(target)?);
         }
-    };
+    }
     // An ID-only registration succeeds even if the lookup fails, unless a
     // dependent needs that exact destination version. Keys retain the source
     // context even when a target context was specified.
@@ -392,7 +413,7 @@ pub async fn import(
     let mut results = Vec::new();
     for e in &ordered {
         let key = (e.subject.as_str(), e.version);
-        let subject = target(&e.subject);
+        let subject = &targets[&e.subject];
         let mut references = Vec::new();
         let mut planned_dependency = false;
         for r in &e.references {
@@ -406,7 +427,7 @@ pub async fn import(
                     break;
                 }
             };
-            references.push(reference(&subject, &r.name, &target(&r.subject), version));
+            references.push(reference(subject, &r.name, &targets[&r.subject], version));
         }
         let schema = NewSchema {
             schema_type: e.schema_type,
@@ -418,7 +439,7 @@ pub async fn import(
         let existing = if planned_dependency {
             None
         } else {
-            match reg.lookup(&subject, &schema, false).await {
+            match reg.lookup(subject, &schema, false).await {
                 Ok(v) => Some(v),
                 Err(err) if err.is_not_found() => None,
                 Err(err) => {
@@ -433,16 +454,13 @@ pub async fn import(
             (Some(v), _) => ("exists", Some(v.version), Some(v.id)),
             (None, true) => ("would-register", None, None),
             (None, false) => {
-                let r = reg
-                    .register(&subject, &schema, false)
-                    .await
-                    .map_err(|err| {
-                        registry(
-                            format!("cannot register {}@{} as {subject}", e.subject, e.version),
-                            err,
-                        )
-                    })?;
-                let v = match reg.registration_version(&subject, &schema, false, &r).await {
+                let r = reg.register(subject, &schema, false).await.map_err(|err| {
+                    registry(
+                        format!("cannot register {}@{} as {subject}", e.subject, e.version),
+                        err,
+                    )
+                })?;
+                let v = match reg.registration_version(subject, &schema, false, &r).await {
                     Ok(v) => Some(v),
                     Err(err) if required.contains(&key) => {
                         return Err(registry(
@@ -517,6 +535,37 @@ mod tests {
         assert!(pos("c@1") < pos("a@2"));
         assert!(pos("a@2") < pos("b@1"));
         assert!(import_order(vec![ex("x", 1, &[("y", 1)]), ex("y", 1, &[("x", 1)])]).is_err());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_destinations_abort_the_entire_plan_before_lookup() {
+        let server = serve(vec![]).await;
+        let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        for (row, context) in [
+            (ex(":.src::.other:orders", 1, &[]), Some(".")),
+            (
+                ex(":.src:orders", 1, &[(":.src::.other:dep", 1)]),
+                Some("."),
+            ),
+            (ex(":.::.other:orders", 1, &[]), None),
+            (ex(":.src:orders", 1, &[(":.::.other:dep", 1)]), None),
+            (ex(":.src:orders", 1, &[]), Some(".dst:unexpected")),
+            (ex(":.src:..", 1, &[]), Some(".")),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let first = ex(":.a:valid", 1, &[]);
+            write_export(tmp.path(), vec![first, row]).unwrap();
+            for dry_run in [true, false] {
+                let err = import(&client, context, tmp.path(), dry_run)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("ambiguous subject or reference"),
+                    "{err}"
+                );
+                assert!(server.recorded.requests.lock().unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

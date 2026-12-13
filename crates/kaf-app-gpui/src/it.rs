@@ -729,6 +729,169 @@ const JSON_SCHEMA: &str =
     r#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}"#;
 const PROTO_MONEY: &str = "syntax = \"proto3\";\npackage gpui;\nmessage Money {\n  string currency = 1;\n  int64 units = 2;\n}\n";
 
+/// A context root is a pseudo-subject, not a global setting or a settings
+/// endpoint below /contexts. Assert the exact inheritance query as well.
+#[tokio::test]
+async fn registry_list_settings_follow_the_selected_context() {
+    use serde_json::json;
+    let mock = kaf_testkit::registry::serve_with(|method, target, _, body| {
+        assert_eq!(method, "GET");
+        assert!(body.is_empty());
+        let data = match target {
+            "/contexts" => json!([".", ".billing", ".legacy", ".private"]),
+            "/subjects" => json!(["local", ":.billing:orders"]),
+            "/contexts/.billing/subjects" => json!(["orders"]),
+            "/contexts/.legacy/subjects" | "/contexts/.private/subjects" => json!([]),
+            "/config" | "/config?defaultToGlobal=true" => json!({"compatibilityLevel":"BACKWARD"}),
+            "/mode" | "/mode?defaultToGlobal=true" => json!({"mode":"READWRITE"}),
+            "/config/:.billing:?defaultToGlobal=true" => json!({"compatibilityLevel":"FULL"}),
+            "/mode/:.billing:?defaultToGlobal=true" => json!({"mode":"READONLY"}),
+            "/config/:.legacy:?defaultToGlobal=true" | "/mode/:.legacy:?defaultToGlobal=true" => {
+                let code = if target.starts_with("/mode") {
+                    40409
+                } else {
+                    40408
+                };
+                return (
+                    404,
+                    json!({"error_code":code, "message":"not configured"}).to_string(),
+                    vec![],
+                );
+            }
+            "/config/:.private:?defaultToGlobal=true" | "/mode/:.private:?defaultToGlobal=true" => {
+                return (
+                    403,
+                    json!({"error_code":40301, "message":"forbidden"}).to_string(),
+                    vec![],
+                );
+            }
+            _ => panic!("unexpected request {target}"),
+        };
+        (200, data.to_string(), vec![])
+    })
+    .await;
+    let (ctx, mut rx, _) = registry_ctx(&mock.url);
+    for (context, names, compatibility, mode) in [
+        (
+            Some(".billing"),
+            vec![":.billing:orders"],
+            Some("FULL"),
+            Some("READONLY"),
+        ),
+        (
+            None,
+            vec![":.billing:orders", "local"],
+            Some("BACKWARD"),
+            Some("READWRITE"),
+        ),
+        (
+            Some("."),
+            vec!["local"],
+            Some("BACKWARD"),
+            Some("READWRITE"),
+        ),
+        (Some(".legacy"), vec![], Some("BACKWARD"), Some("READWRITE")),
+        (Some(".private"), vec![], None, None),
+    ] {
+        let snap = subjects(&ctx, &mut rx, context).await.unwrap();
+        assert_eq!(snap.subjects, names);
+        assert_eq!(snap.compatibility.as_deref(), compatibility, "{context:?}");
+        assert_eq!(snap.mode.as_deref(), mode, "{context:?}");
+    }
+}
+
+#[tokio::test]
+async fn registry_deleted_history_handles_an_entirely_soft_deleted_subject() {
+    use serde_json::json;
+    let mock = kaf_testkit::registry::serve_with(|method, target, _, _| {
+        assert_eq!(method, "GET");
+        let (status, data) = match target {
+            "/subjects/:.billing:orders/versions"
+            | "/subjects/:.billing:orders/versions/latest/referencedby" => (
+                404,
+                json!({"error_code":40401, "message":"Subject not found"}),
+            ),
+            "/subjects/:.billing:orders/versions?deleted=true" => (200, json!([1])),
+            "/subjects/:.billing:orders/versions/1?deleted=true" => (
+                200,
+                json!({
+                    "subject":":.billing:orders", "version":1, "id":7,
+                    "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806", "schemaType":"JSON",
+                    "schema":r#"{"type":"object"}"#, "ts":1797104255136_i64, "deleted":true
+                }),
+            ),
+            "/config/:.billing:orders" => {
+                (404, json!({"error_code":40408, "message":"not configured"}))
+            }
+            "/config/:.billing:orders?defaultToGlobal=true" => {
+                (200, json!({"compatibilityLevel":"FULL"}))
+            }
+            "/mode/:.billing:orders?defaultToGlobal=true" => (200, json!({"mode":"READONLY"})),
+            _ => panic!("unexpected request {target}"),
+        };
+        (status, data.to_string(), vec![])
+    })
+    .await;
+    let (ctx, mut rx, _) = registry_ctx(&mock.url);
+    let d = subject_detail(&ctx, &mut rx, ":.billing:orders", true)
+        .await
+        .unwrap();
+    assert_eq!(d.version_count, 1);
+    assert!(d.versions[0].deleted);
+    assert_eq!(d.versions[0].id, 7);
+    assert_eq!(d.compatibility.as_deref(), Some("FULL"));
+    assert!(!d.compatibility_own);
+    assert_eq!(d.mode.as_deref(), Some("READONLY"));
+}
+
+#[tokio::test]
+async fn registry_deleted_history_propagates_listing_failures() {
+    use serde_json::json;
+    for (show_deleted, active, inclusive, kind) in [
+        (false, (404, 40401), None, FailureKind::Error),
+        (true, (404, 40402), None, FailureKind::Error),
+        (true, (403, 40301), None, FailureKind::Auth),
+        (true, (503, 50001), None, FailureKind::Server),
+        (true, (404, 40401), Some((401, 40101)), FailureKind::Auth),
+        (true, (404, 40401), Some((404, 40401)), FailureKind::Error),
+    ] {
+        let mock = kaf_testkit::registry::serve_with(move |_, target, _, _| {
+            let (status, code) = match target {
+                "/subjects/orders/versions" => active,
+                "/subjects/orders/versions?deleted=true" => inclusive.unwrap(),
+                _ => panic!("unexpected request {target}"),
+            };
+            (
+                status,
+                json!({"error_code":code,"message":"private-token"}).to_string(),
+                vec![],
+            )
+        })
+        .await;
+        let mut cfg = RegistryConfig::new(&mock.url);
+        cfg.retries = 0;
+        let (ctx, mut rx) = ctx_for(
+            None,
+            Some(Ok(Arc::new(RegistryClient::new(cfg).unwrap()))),
+            false,
+        );
+        let error = subject_detail(&ctx, &mut rx, "orders", show_deleted)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert!(
+            error
+                .message
+                .contains(&inclusive.unwrap_or(active).1.to_string())
+        );
+        assert!(!error.message.contains("private-token"));
+        assert_eq!(
+            mock.recorded.requests.lock().unwrap().len(),
+            if inclusive.is_some() { 2 } else { 1 }
+        );
+    }
+}
+
 /// Avro, JSON Schema and Protobuf with references, soft-deleted versions, compat and mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registry_formats_references_and_deleted_versions() {
@@ -876,6 +1039,23 @@ async fn registry_formats_references_and_deleted_versions() {
         .expect("json detail");
     assert_eq!(d.compatibility.as_deref(), Some("NONE"));
     assert!(d.compatibility_own);
+    // Confluent now returns 40401 on the active list, but the subject and
+    // all three writers remain available to a Show deleted refresh.
+    r.delete_subject(&Subject::new(avro.clone()), false)
+        .await
+        .expect("soft-delete all");
+    let history = subject_detail(&ctx, &mut rx, &avro, true)
+        .await
+        .expect("fully deleted history");
+    assert_eq!(
+        history
+            .versions
+            .iter()
+            .map(|v| (v.version, v.deleted))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, true), (3, true)]
+    );
+    assert_eq!(history.previous(2).unwrap().version, 2);
     // Unknown subject: an actionable failure, not a panic.
     let err = subject_detail(&ctx, &mut rx, "gpui-it-sr-does-not-exist", false)
         .await
@@ -962,6 +1142,10 @@ async fn registry_down_is_reported_with_hints() {
         .await
         .expect_err("nothing listens on port 1");
     assert_eq!(f.kind, FailureKind::Unreachable);
+    let history = subject_detail(&ctx, &mut rx, "orders", true)
+        .await
+        .unwrap_err();
+    assert_eq!(history.kind, FailureKind::Unreachable);
     assert!(f.message.contains("cannot reach"), "{}", f.message);
     assert!(
         f.hints.iter().any(|h| h.contains("reachable")),

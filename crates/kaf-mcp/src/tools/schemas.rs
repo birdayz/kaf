@@ -84,6 +84,23 @@ fn subject(reg: &RegistryClient, s: &str) -> Result<Subject, ToolError> {
     Ok(Subject::parse(s, Some(reg.context())))
 }
 
+/// How a subject is shown at the MCP boundary. When the cluster's configured
+/// context is not the default one, bare names mean "in the configured context"
+/// on input, so default-context subjects are written `:.:name` to round-trip.
+fn shown(s: &Subject, configured: &str) -> String {
+    use kaf_core::codec::subject::{DEFAULT_CONTEXT, normalize_context};
+    if s.is_default_context() && normalize_context(configured) != DEFAULT_CONTEXT {
+        format!(":.:{}", s.name)
+    } else {
+        s.qualified()
+    }
+}
+
+/// [`shown`] for a name the registry returned from `context`.
+fn shown_name(name: &str, context: &str, configured: &str) -> String {
+    shown(&Subject::parse(name, Some(context)), configured)
+}
+
 fn version(v: Option<&str>) -> Result<Version, ToolError> {
     v.map_or(Ok(Version::Latest), |v| {
         v.parse()
@@ -195,8 +212,8 @@ pub async fn list_schemas(
     let err = |e| ToolError::from_registry(e, &c.name);
     let scope = list_scope(args.context.as_deref(), reg.context());
     let mut names = reg.subjects(scope.as_deref(), false).await.map_err(err)?;
+    // The registry client already returns distinct names.
     names.sort();
-    names.dedup();
     if let Some(f) = args.filter.as_deref().filter(|f| !f.is_empty()) {
         names.retain(|n| util::matches_filter(f, n));
     }
@@ -221,10 +238,10 @@ pub async fn list_schemas(
         .collect::<Vec<_>>()
         .await;
     let mut subjects = Vec::with_capacity(found.len());
-    for (name, r) in page.items.into_iter().zip(found) {
+    for (subj, r) in parsed.iter().zip(found) {
         match r {
             Ok(v) => subjects.push(SubjectEntry {
-                subject: name,
+                subject: shown(subj, reg.context()),
                 latest_version: v.version,
                 schema_type: v.schema_type.as_str().to_string(),
                 id: v.id,
@@ -337,7 +354,7 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
             .map(|v| {
                 v.into_iter()
                     .map(|r| SubjectVersionRef {
-                        subject: r.subject,
+                        subject: shown_name(&r.subject, &context, reg.context()),
                         version: r.version,
                     })
                     .collect()
@@ -366,7 +383,7 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
     let info = info.map_err(err)?;
     Ok(GetSchemaOutput {
         cluster: c.name.clone(),
-        subject: Some(info.subject.clone()),
+        subject: Some(shown_name(&info.subject, &subject.context, reg.context())),
         version: Some(info.version),
         id: Some(info.id),
         guid: info.guid.clone(),
@@ -467,7 +484,7 @@ pub async fn check_compatibility(
     })?;
     Ok(CheckCompatibilityOutput {
         cluster: c.name.clone(),
-        subject: subject.qualified(),
+        subject: shown(&subject, reg.context()),
         against: ver.to_string(),
         compatible: check.is_compatible,
         messages: check.messages,
@@ -553,7 +570,7 @@ pub async fn register_schema(
     let schema = new_schema(args.schema_type, args.schema, args.references);
     let mut out = RegisterSchemaOutput {
         cluster: c.name.clone(),
-        subject: subject.qualified(),
+        subject: shown(&subject, reg.context()),
         id: None,
         version: None,
         guid: None,
@@ -684,21 +701,27 @@ pub async fn delete_schema(
             Version::Latest => *active.iter().next_back().ok_or_else(|| {
                 ToolError::new(
                     ErrorKind::NotFound,
-                    format!("subject {} has no active versions", subject.qualified()),
+                    format!(
+                        "subject {} has no active versions",
+                        shown(&subject, reg.context())
+                    ),
                 )
             })?,
         };
         if !all.contains(&v) {
             return Err(ToolError::new(
                 ErrorKind::NotFound,
-                format!("subject {} has no version {v}", subject.qualified()),
+                format!(
+                    "subject {} has no version {v}",
+                    shown(&subject, reg.context())
+                ),
             )
             .hint("call get_schema to see the versions"));
         }
         if !args.permanent && !active.contains(&v) {
             return Err(ToolError::invalid(format!(
                 "{}@{v} is already soft-deleted",
-                subject.qualified()
+                shown(&subject, reg.context())
             ))
             .hint("pass permanent=true to remove it for good"));
         }
@@ -708,7 +731,7 @@ pub async fn delete_schema(
     } else if active.is_empty() {
         return Err(ToolError::invalid(format!(
             "subject {} is already soft-deleted",
-            subject.qualified()
+            shown(&subject, reg.context())
         ))
         .hint("pass permanent=true to remove it for good"));
     } else {
@@ -735,7 +758,7 @@ pub async fn delete_schema(
     }
     Ok(DeleteSchemaOutput {
         cluster: c.name.clone(),
-        subject: subject.qualified(),
+        subject: shown(&subject, reg.context()),
         versions: targets,
         permanent: args.permanent,
         dry_run: args.dry_run,
@@ -754,6 +777,20 @@ mod tests {
         assert_eq!(list_scope(None, "billing").as_deref(), Some(".billing"));
         assert_eq!(list_scope(Some("ops"), ".billing").as_deref(), Some(".ops"));
         assert_eq!(list_scope(Some(" "), ".").as_deref(), None);
+    }
+
+    #[test]
+    fn default_subjects_are_explicit_under_a_named_context() {
+        let d = Subject::new("orders");
+        assert_eq!(shown(&d, "."), "orders");
+        assert_eq!(shown(&d, ".billing"), ":.:orders");
+        assert_eq!(
+            shown(&Subject::in_context("orders", "billing"), ".billing"),
+            ":.billing:orders"
+        );
+        assert_eq!(shown_name("orders", ".", "billing"), ":.:orders");
+        let back = Subject::parse(":.:orders", Some(".billing"));
+        assert!(back.is_default_context() && back.name == "orders");
     }
 
     #[test]

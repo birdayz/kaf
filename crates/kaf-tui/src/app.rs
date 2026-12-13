@@ -3348,6 +3348,57 @@ mod tests {
     }
 
     #[test]
+    fn failed_import_clears_cached_lists_and_details_but_keeps_the_error_and_draft() {
+        let mut a = writable_app();
+        let demo = Demo::new();
+        a.run(Action::OpenSubject("orders-value".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Schemas(None, Ok(demo.schemas())),
+        });
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject("orders-value".into(), None, demo.subject("orders-value")),
+        });
+        assert!(!a.items(ListId::Schemas).is_empty());
+        assert!(!a.items(ListId::Versions).is_empty());
+        a.run(Action::SchemaAction(ActionKind::Import));
+        typed(&mut a, "backup");
+        key(&mut a, KeyCode::BackTab);
+        typed(&mut a, "import");
+        let effects = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::Mutate(id, Mutation::Schema(action)))] = &effects[..] else {
+            panic!()
+        };
+        assert_eq!(action.values, ["backup", ".", "import"]);
+        let error = "cannot register parent: HTTP 409";
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                id: *id,
+                verb: "import".into(),
+                result: Err(Failure::error(error, vec![])),
+            },
+        });
+        assert!(a.schemas.data.is_none() && a.subject_data().is_none());
+        assert!(!a.cache.contains_key(&ListId::Schemas));
+        assert!(!a.cache.contains_key(&ListId::Versions));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject("orders-value".into(), None, demo.subject("orders-value")),
+        });
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert!(!f.busy);
+        assert_eq!(f.error.as_ref().unwrap().0, error);
+        assert_eq!(
+            f.validate().unwrap(),
+            crate::form::Submit::Mutate(Mutation::Schema(action.clone()))
+        );
+    }
+
+    #[test]
     fn schema_chips_pin_each_writer_and_fall_back_to_guid_lookups() {
         let mut a = app();
         a.run(Action::Messages("orders".into()));

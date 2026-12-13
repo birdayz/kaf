@@ -63,8 +63,10 @@ fn produce(topic: &str, id: i32, key: &str) -> Mutation {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_blocks_writes_but_lookups_and_writable_framed_key_partitioning_work() {
-    let (Some(b), Ok(url)) = (brokers(), std::env::var("KAF_TEST_REGISTRY_URL")) else {
-        eprintln!("KAF_TEST_BROKERS or KAF_TEST_REGISTRY_URL not set; skipping worker test");
+    let url = std::env::var("KAF_TEST_SCHEMA_REGISTRY")
+        .or_else(|_| std::env::var("KAF_TEST_REGISTRY_URL"));
+    let (Some(b), Ok(url)) = (brokers(), url) else {
+        eprintln!("KAF_TEST_BROKERS or registry URL not set; skipping worker test");
         return;
     };
     let guard = Cleanup::new(&b).with_registry(&url);
@@ -120,8 +122,8 @@ async fn read_only_blocks_writes_but_lookups_and_writable_framed_key_partitionin
     assert_eq!(window(&mut reads, &topic).await.total, 0);
     drop(reader);
 
-    // Audit P3: pick two different partitions that neither the editable JSON
-    // nor the default Java hash would select. The assigned ID varies by run.
+    // Audit P3: distinguish the complete frame from both editable JSON and
+    // the unframed Avro datum, as well as the default Java hash.
     let mut expected = Vec::new();
     for n in 1u8..64 {
         let key = format!(r#"{{"n":{n}}}"#);
@@ -131,6 +133,7 @@ async fn read_only_blocks_writes_but_lookups_and_writable_framed_key_partitionin
         let partition = Partitioner::Librdkafka.partition(&frame, PARTITIONS);
         if [
             Partitioner::Librdkafka.partition(key.as_bytes(), PARTITIONS),
+            Partitioner::Librdkafka.partition(&frame[5..], PARTITIONS),
             Partitioner::Java.partition(key.as_bytes(), PARTITIONS),
             Partitioner::Java.partition(&frame, PARTITIONS),
         ]
@@ -161,9 +164,51 @@ async fn read_only_blocks_writes_but_lookups_and_writable_framed_key_partitionin
     }
 }
 
+const PAYMENT: &str = include_str!("../../../../examples/schemas/payment.avsc");
+const ORDER: &str =
+    r#"{"type":"record","name":"Order","fields":[{"name":"payment","type":"shop.Payment"}]}"#;
+
+struct Backup(std::path::PathBuf);
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn payment_backup(subject: &str) -> Backup {
+    // The dependency at source v3 becomes v1 on registration. The second
+    // registration must use that version, not the source version.
+    let path = std::env::temp_dir().join(unique("tui-sr"));
+    std::fs::create_dir(&path).unwrap();
+    let backup = Backup(path);
+    let parent = format!("{subject}-order");
+    let reference = json!({"name":"shop.Payment", "subject":subject, "version":3});
+    for (name, version, id, schema, refs) in [
+        (subject, 3, 10, PAYMENT, json!([])),
+        (parent.as_str(), 1, 11, ORDER, json!([reference])),
+    ] {
+        let dir = backup.0.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let data = json!({"subject":name, "version":version, "id":id, "schema_type":"avro", "schema":schema, "references":refs});
+        std::fs::write(dir.join(format!("v{version}.json")), data.to_string()).unwrap();
+    }
+    backup
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_registration_invalidates_a_subject_list_already_in_flight() {
     let Some(b) = brokers() else { return };
+    write_with_delayed_list(&b, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_import_reports_the_parent_failure_and_refreshes_the_dependency() {
+    let Some(b) = brokers() else { return };
+    write_with_delayed_list(&b, true).await;
+}
+
+async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
     let subject = unique("tui-sr");
     let name = subject.clone();
     let started = Arc::new(Notify::new());
@@ -172,40 +217,44 @@ async fn confirmed_registration_invalidates_a_subject_list_already_in_flight() {
     let gate = Mutex::new(gate);
     let registered = AtomicBool::new(false);
     let server = serve_with(move |method, target, _, body| {
-        let schema = include_str!("../../../../examples/schemas/payment.avsc");
-        // Hold HTTP responses, not the worker. The POST must complete
-        // while both old reads (including the unfocused one) are outstanding.
-        let hold_snapshot = || {
-            old_read.notify_one();
-            tokio::task::block_in_place(|| {
-                gate.lock().unwrap().recv_timeout(Duration::from_secs(8))
-            })
-            .unwrap();
-        };
         let response = match (method, target) {
             ("GET", "/contexts") => json!(["."]),
             ("GET", "/config?defaultToGlobal=true") => json!({"compatibilityLevel":"BACKWARD"}),
             ("GET", "/mode?defaultToGlobal=true") => json!({"mode":"READWRITE"}),
             ("GET", "/subjects") if registered.load(Ordering::Acquire) => json!([name]),
             ("GET", "/subjects") => {
-                hold_snapshot();
+                // The worker must complete the mutation before this old
+                // snapshot can be delivered. The state test covers both
+                // completion orders when a second read is also in flight.
+                old_read.notify_one();
+                tokio::task::block_in_place(|| {
+                    gate.lock().unwrap().recv_timeout(Duration::from_secs(8))
+                })
+                .unwrap();
                 json!([])
-            }
-            ("GET", path) if path == format!("/subjects/{name}/versions") => {
-                hold_snapshot();
-                return (
-                    404,
-                    json!({"error_code":40401,"message":"Subject not found"}).to_string(),
-                    vec![],
-                );
             }
             ("POST", path)
                 if path == format!("/subjects/{name}/versions")
                     && serde_json::from_str::<Value>(body).ok()
-                        == Some(json!({"schema":schema})) =>
+                        == Some(json!({"schema":PAYMENT})) =>
             {
                 registered.store(true, Ordering::Release);
-                json!({"id":7,"version":1,"schemaType":"AVRO","schema":schema})
+                json!({"id":7,"version":1,"schemaType":"AVRO","schema":PAYMENT})
+            }
+            ("POST", path)
+                if path == format!("/subjects/{name}-order/versions")
+                    && registered.load(Ordering::Acquire)
+                    && serde_json::from_str::<Value>(body).ok()
+                        == Some(json!({
+                            "schema":ORDER,
+                            "references":[{"name":"shop.Payment", "subject":name, "version":1}]
+                        })) =>
+            {
+                return (
+                    409,
+                    json!({"error_code":409,"message":"Incompatible schema"}).to_string(),
+                    vec![],
+                );
             }
             ("DELETE", _) => json!([1]),
             _ => {
@@ -221,22 +270,32 @@ async fn confirmed_registration_invalidates_a_subject_list_already_in_flight() {
     .await;
     let guard = Cleanup::registry_only(&server.url);
     guard.subject(subject.clone());
-    let (session, mut rx) = worker(&b, &server.url, false);
-    for focus in [Focus::Subject(subject.clone(), None), Focus::Schemas(None)] {
-        session.send(Request::Focus(focus));
-        tokio::time::timeout(Duration::from_secs(15), started.notified())
-            .await
-            .unwrap();
+    let backup = partial_import.then(|| payment_backup(&subject));
+    let (session, mut rx) = worker(brokers, &server.url, false);
+    session.send(Request::Focus(Focus::Schemas(None)));
+    tokio::time::timeout(Duration::from_secs(15), started.notified())
+        .await
+        .unwrap();
+    if let Some(backup) = backup {
+        let parent = guard.subject(format!("{subject}-order"));
+        let mut action = ActionKind::Import.form(None, None);
+        action.values[0] = backup.0.to_str().unwrap().into();
+        action.values[2] = "import".into();
+        session.send(Request::Mutate(1, Mutation::Schema(action)));
+        let error = mutated(&mut rx, "partial import").await.unwrap_err();
+        assert!(
+            error.message.contains(&parent) && error.message.contains("409"),
+            "{error:?}"
+        );
+    } else {
+        session.send(Request::Mutate(1, register(&subject)));
+        let reply = mutated(&mut rx, "registration").await.unwrap();
+        assert!(reply.contains(&format!("{subject} v1 · ID 7")), "{reply}");
     }
-    session.send(Request::Mutate(1, register(&subject)));
-    let reply = mutated(&mut rx, "registration").await.unwrap();
-    assert!(reply.contains(&format!("{subject} v1 · ID 7")), "{reply}");
-    release.send(()).unwrap(); // old subject detail
-    release.send(()).unwrap(); // old list
+    release.send(()).unwrap();
     // The usual polling interval is ten seconds. Require an immediate
     // follow-up, and inspect the *first* list instead of skipping stale ones.
     let next = wait_for(&mut rx, "refetched subjects", |u| match u {
-        Update::Subject(..) => panic!("a pre-registration subject response escaped"),
         Update::Schemas(None, r) => Some(r.unwrap()),
         _ => None,
     });

@@ -180,6 +180,37 @@ struct Done {
     refresh: bool,
 }
 
+#[derive(Default)]
+struct Fetches {
+    inflight: HashSet<Resource>,
+    last: HashMap<Resource, Instant>,
+}
+
+impl Fetches {
+    fn invalidate_registry(&mut self) {
+        // Include pending lists and details no longer in focus. Neither may
+        // refill the UI cache cleared by the write.
+        for r in &self.inflight {
+            if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..))) {
+                self.last.remove(r);
+            }
+        }
+    }
+
+    fn finish(&mut self, done: Done) -> Option<Done> {
+        if let Some(r) = &done.resource {
+            self.inflight.remove(r);
+            if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..)))
+                && !self.last.contains_key(r)
+            {
+                // This fetch predates the last registry change or focus switch.
+                return None;
+            }
+        }
+        Some(done)
+    }
+}
+
 /// The `cache:` section of the config the UI was started with (so `--config`
 /// is honored); set once before the first session.
 static CACHE_CONFIG: std::sync::OnceLock<kaf_core::config::CacheConfig> =
@@ -226,8 +257,7 @@ async fn run(
 
     let mut state = Derived::default();
     let (done_tx, mut done_rx) = unbounded_channel::<Done>();
-    let mut inflight: HashSet<Resource> = HashSet::new();
-    let mut last: HashMap<Resource, Instant> = HashMap::new();
+    let mut fetches = Fetches::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut force = true;
@@ -266,14 +296,7 @@ async fn run(
             tailing = want_tail.clone();
         }
         if force {
-            // A registry write invalidates every pending snapshot, including
-            // a list or subject left in flight after switching views. Don't
-            // let an old answer refill the UI cache cleared by the write.
-            for r in &inflight {
-                if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..))) {
-                    last.remove(r);
-                }
-            }
+            fetches.invalidate_registry();
         }
         let mut wanted = vec![Resource::Topics, Resource::Nodes, Resource::Groups];
         if focus != Focus::None && want_tail.is_none() {
@@ -282,12 +305,11 @@ async fn run(
         let now = Instant::now();
         for r in wanted {
             let due = force
-                || last.get(&r).is_none_or(|t| {
+                || fetches.last.get(&r).is_none_or(|t| {
                     now.duration_since(*t) >= interval(&backend, &r) * slowdown(&state, &r)
                 });
-            if due && !inflight.contains(&r) {
-                inflight.insert(r.clone());
-                last.insert(r.clone(), now);
+            if due && fetches.inflight.insert(r.clone()) {
+                fetches.last.insert(r.clone(), now);
                 let (b, tx) = (backend.clone(), done_tx.clone());
                 if r == Resource::Topics {
                     fetched_marks = marks.lock().map(|m| m.clone()).unwrap_or_default();
@@ -309,17 +331,10 @@ async fn run(
         tokio::select! {
             _ = tick.tick() => {}
             Some(done) = done_rx.recv() => {
-                if let Some(r) = &done.resource {
-                    inflight.remove(r);
-                    if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..)))
-                        && !last.contains_key(r)
-                    {
-                        // This fetch predates the last registry change or focus switch.
-                        continue;
-                    }
+                if let Some(done) = fetches.finish(done) {
+                    force |= done.refresh;
+                    send(state.enrich(&backend, done.update));
                 }
-                force |= done.refresh;
-                send(state.enrich(&backend, done.update));
             }
             req = rx.recv() => match req {
                 None => return,
@@ -332,7 +347,7 @@ async fn run(
                         && state.topics_total > live::MAX_WATERMARK_TOPICS
                         && !names.is_subset(&fetched_marks)
                     {
-                        last.remove(&Resource::Topics);
+                        fetches.last.remove(&Resource::Topics);
                     }
                     if let Ok(mut m) = marks.lock() {
                         *m = names;
@@ -340,7 +355,7 @@ async fn run(
                 }
                 Some(Request::Focus(f)) => {
                     if f != focus {
-                        last.remove(&Resource::Detail(f.clone()));
+                        fetches.last.remove(&Resource::Detail(f.clone()));
                         if let (Backend::Demo(d), Focus::Messages(t)) = (&backend, &f) {
                             d.reset_cursor(t);
                         }
@@ -377,9 +392,14 @@ async fn run(
                     let (b, tx) = (backend.clone(), done_tx.clone());
                     tokio::spawn(async move {
                         let verb = m.verb();
-                        let changed = !matches!(&m, Mutation::Schema(a) if !a.kind.writes_registry());
+                        let registry_write = match &m {
+                            Mutation::Schema(a) => Some(a.kind.writes_registry()),
+                            _ => None,
+                        };
                         let result = mutate(&b, m).await;
-                        let refresh = changed && result.is_ok();
+                        // An import may have registered dependencies before
+                        // failing. Refresh after any registry write attempt.
+                        let refresh = registry_write.unwrap_or(result.is_ok());
                         let _ = tx.send(Done {
                             resource: None,
                             update: Update::Mutated { id, verb, result },
@@ -737,6 +757,43 @@ fn short_io_error(e: &std::io::Error) -> String {
                 "unknown host".into()
             } else {
                 s
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_refresh_discards_both_old_replies_in_either_completion_order() {
+        let list = Resource::Detail(Focus::Schemas(None));
+        let detail = Resource::Detail(Focus::Subject("orders-value".into(), None));
+        let demo = Demo::new();
+        let reply = |r: &Resource| Done {
+            resource: Some(r.clone()),
+            update: fetch_demo(&demo, r),
+            refresh: false,
+        };
+        for order in [[&detail, &list], [&list, &detail]] {
+            let mut fetches = Fetches::default();
+            for r in order {
+                fetches.inflight.insert(r.clone());
+                fetches.last.insert(r.clone(), Instant::now());
+            }
+            fetches.invalidate_registry();
+            for r in order {
+                assert!(fetches.finish(reply(r)).is_none(), "stale {r:?}");
+                assert!(!fetches.inflight.contains(r));
+                assert!(!fetches.last.contains_key(r));
+                if r == &list {
+                    // A fresh list may already be visible when the previous
+                    // subject view's reply arrives. It isn't a barrier for it.
+                    fetches.inflight.insert(r.clone());
+                    fetches.last.insert(r.clone(), Instant::now());
+                    assert!(fetches.finish(reply(r)).is_some());
+                }
             }
         }
     }

@@ -732,13 +732,39 @@ async fn decode_frame(dec: &Decoder, header: &[u8]) -> kaf_codec::Decoded {
         .unwrap()
 }
 
+const CITY: &str = r#"{"type":"object","properties":{"city":{"type":"string","confluent:tags":["PII"]},"ssn":{"type":"string"}}}"#;
+const SSN: &str = r#"{"type":"object","properties":{"city":{"type":"string"},"ssn":{"type":"string","confluent:tags":["PII"]}}}"#;
+
+fn assert_cached_mask(dec: &Decoder, header: &[u8], whole: bool, case: &str) {
+    let decoded = dec
+        .decode_prepared("t", &[("__value_schema_id", Some(header))], PAYLOAD, false)
+        .unwrap()
+        .unwrap();
+    let info = decoded.schema.unwrap();
+    if whole {
+        assert_eq!(decoded.value, "<encrypted>", "{case}");
+        assert_eq!(info.encrypted, ["$"]);
+        assert_eq!(info.id, (header == ID_HEADER).then_some(7));
+        assert_eq!(info.guid.as_deref(), (header == GUID_HEADER).then_some(G));
+        assert_eq!((info.subject, info.version), (None, None));
+    } else {
+        assert_eq!(
+            decoded.value,
+            json!({"city":"<encrypted>","ssn":"example"}),
+            "{case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cached_selective_mask_upgrades_after_a_conflicting_selector() {
-    let schema = r#"{"type":"object","properties":{"city":{"type":"string","confluent:tags":["PII"]},"ssn":{"type":"string"}}}"#;
-    for conflict in ["rules", "metadata", "none"] {
+    for conflict in ["rules", "metadata", "schema", "references", "guid", "none"] {
         for with_guid in [false, true] {
+            if conflict == "guid" && !with_guid {
+                continue;
+            }
             let mut writer =
-                json!({"schemaType":"JSON","schema":schema,"ruleSet":rules(),"metadata":{}});
+                json!({"schemaType":"JSON","schema":CITY,"ruleSet":rules(),"metadata":{}});
             let mut headers = vec![ID_HEADER];
             if with_guid {
                 writer["guid"] = json!(G);
@@ -748,11 +774,31 @@ async fn cached_selective_mask_upgrades_after_a_conflicting_selector() {
             subject["subject"] = json!("s");
             subject["id"] = json!(7);
             subject["version"] = json!(1);
-            if conflict == "rules" {
-                subject["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
-            } else if conflict == "metadata" {
-                subject["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
-            }
+            let reason = match conflict {
+                "rules" => {
+                    subject["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+                    "conflicting encryption rules"
+                }
+                "metadata" => {
+                    subject["metadata"] = json!({"tags":{"$.ssn":["PII"]}});
+                    "conflicting protection metadata"
+                }
+                "schema" => {
+                    subject["schema"] = json!(SSN);
+                    "conflicting protected schemas or references"
+                }
+                "references" => {
+                    subject["references"] = json!([{"name":"x","subject":"d","version":2}]);
+                    "conflicting protected schemas or references"
+                }
+                "guid" => {
+                    // The writer, rules and metadata all agree. Only the
+                    // verifier sees the advertised GUID contradict the local ID.
+                    subject["guid"] = json!("02020202-0202-0202-0202-020202020202");
+                    "mismatched schema GUIDs"
+                }
+                _ => "",
+            };
             let m = serve(vec![
                 route(
                     "GET",
@@ -781,20 +827,180 @@ async fn cached_selective_mask_upgrades_after_a_conflicting_selector() {
             if conflict == "none" {
                 result.unwrap();
             } else {
-                assert!(result.unwrap_err().to_string().contains("conflicting"));
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(reason), "{error}");
             }
             for header in headers {
-                let decoded = dec
-                    .decode_prepared("t", &[("__value_schema_id", Some(header))], PAYLOAD, false)
-                    .unwrap()
-                    .unwrap();
-                if conflict == "none" {
-                    assert_eq!(decoded.value, selective);
-                } else {
-                    assert_eq!(decoded.value, "<encrypted>", "{conflict}");
-                    assert_eq!(decoded.schema.unwrap().encrypted, ["$"]);
-                }
+                assert_cached_mask(&dec, header, conflict != "none", conflict);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_writer_reads_and_submissions_recheck_the_mask_without_an_encoder() {
+    let writer = json!({"schemaType":"JSON","schema":CITY,"ruleSet":rules(),"guid":G});
+    for (operation, change) in [
+        ("version", "inline tags"),
+        ("version", "references"),
+        ("version", "format"),
+        ("version", "late metadata"),
+        ("version", "none"),
+        ("register", "input tags"),
+        ("register", "inline tags"),
+        ("register", "references"),
+        ("register", "id only"),
+        ("lookup", "input tags"),
+        ("lookup", "inline tags"),
+        ("lookup", "none"),
+    ] {
+        let mut reply = writer.clone();
+        reply["id"] = json!(7);
+        reply["version"] = json!(1);
+        reply["subject"] = json!("s");
+        let mut file = NewSchema::new(SchemaType::Json, CITY);
+        file.rule_set = Some(rules());
+        match change {
+            // A provider can strip or relocate tags during normalization.
+            "input tags" => file.schema = SSN.to_owned(),
+            "inline tags" => reply["schema"] = json!(SSN),
+            "references" => reply["references"] = json!([{"name":"x","subject":"dep","version":1}]),
+            "format" => reply["schemaType"] = json!("AVRO"),
+            "late metadata" => reply["metadata"] = json!({"tags":{"$.ssn":["PII"]}}),
+            "id only" => reply = json!({"id":7}),
+            _ => {}
+        }
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &writer.to_string(),
+            ),
+            route(
+                "GET",
+                "/subjects/s/versions/latest",
+                200,
+                &reply.to_string(),
+            ),
+            route("POST", "/subjects/s/versions", 200, &reply.to_string()),
+            route("POST", "/subjects/s", 200, &reply.to_string()),
+        ])
+        .await;
+        let client = reg(&m.url);
+        let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+        for header in [ID_HEADER, GUID_HEADER] {
+            let initial = decode_frame(&dec, header).await;
+            assert_eq!(initial.value, json!({"city":"<encrypted>","ssn":"example"}));
+            assert_eq!(initial.schema.unwrap().guid.as_deref(), Some(G));
+        }
+        let subject = Subject::new("s");
+        match operation {
+            "version" => {
+                client
+                    .version(&subject, kaf_codec::Version::Latest, false)
+                    .await
+                    .unwrap();
+            }
+            "register" => {
+                client.register(&subject, &file, true).await.unwrap();
+            }
+            _ => {
+                client.lookup(&subject, &file, true).await.unwrap();
+            }
+        }
+        for header in [ID_HEADER, GUID_HEADER] {
+            assert_cached_mask(&dec, header, !matches!(change, "none" | "id only"), change);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_guid_mask_requires_the_same_reference_bindings_even_on_ruleless_inspection() {
+    let schema =
+        json!({"properties":{"city":{"confluent:tags":["PII"]},"ssn":{"$ref":"dep.json"}}});
+    let global = json!({"schemaType":"JSON","schema":schema.to_string(),"ruleSet":rules(),"guid":G,
+        "references":[{"name":"dep.json","subject":"dep","version":1}]});
+    let dep = json!({"schemaType":"JSON","schema":"{}","subject":"dep","version":1,"id":8});
+    for change in ["name", "subject", "version", "owner", "none"] {
+        let owner = Subject::in_context("s", if change == "owner" { ".other" } else { "." });
+        let mut reply = json!({"subject":owner.qualified(),"version":1,"id":7,"guid":G,
+            "schemaType":"JSON","schema":schema.to_string(),"references":global["references"]});
+        match change {
+            "name" => reply["references"][0]["name"] = json!("other.json"),
+            "subject" => reply["references"][0]["subject"] = json!("other"),
+            "version" => reply["references"][0]["version"] = json!(2),
+            _ => {}
+        }
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &global.to_string(),
+            ),
+            route("GET", "/subjects/dep/versions/1", 200, &dep.to_string()),
+            route(
+                "GET",
+                &format!("/subjects/{owner}/versions/latest"),
+                200,
+                &reply.to_string(),
+            ),
+        ])
+        .await;
+        let client = reg(&m.url);
+        let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+        decode_frame(&dec, GUID_HEADER).await;
+        assert_cached_mask(&dec, GUID_HEADER, false, "before inspection");
+        client
+            .version(&owner, kaf_codec::Version::Latest, false)
+            .await
+            .unwrap();
+        assert_cached_mask(&dec, GUID_HEADER, change != "none", change);
+    }
+}
+
+#[tokio::test]
+async fn a_guid_only_writer_honors_metadata_without_rules_in_either_order() {
+    let global = json!({"schemaType":"JSON","schema":CITY,"ruleSet":rules(),"guid":G});
+    let version = json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":CITY,
+        "metadata":{"tags":{"$.ssn":["PII"]}}});
+    for warm in [false, true] {
+        for contradicted in [false, true] {
+            let other = json!({"schemaType":"JSON","schema":CITY,"guid":"02020202-0202-0202-0202-020202020202"});
+            let m = serve(vec![
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{G}"),
+                    200,
+                    &global.to_string(),
+                ),
+                route(
+                    "GET",
+                    "/subjects/s/versions/latest",
+                    200,
+                    &version.to_string(),
+                ),
+                route("GET", "/schemas/ids/7", 200, &other.to_string()),
+            ])
+            .await;
+            let client = reg(&m.url);
+            let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+            if warm {
+                decode_frame(&dec, GUID_HEADER).await;
+                assert_cached_mask(&dec, GUID_HEADER, false, "before version");
+            }
+            client
+                .version(&Subject::new("s"), kaf_codec::Version::Latest, false)
+                .await
+                .unwrap();
+            if contradicted {
+                client.schema_by_id(".", 7).await.unwrap();
+            }
+            let after = decode_frame(&dec, GUID_HEADER).await;
+            assert_eq!(after.schema.unwrap().id, None);
+            assert_cached_mask(&dec, GUID_HEADER, !contradicted, "metadata-only version");
         }
     }
 }

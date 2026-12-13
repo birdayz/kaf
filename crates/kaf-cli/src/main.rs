@@ -179,6 +179,8 @@ enum Command {
     /// Interactive terminal UI
     #[cfg(feature = "tui")]
     Ui(cmd::ui::UiArgs),
+    /// Open the desktop app (installed separately)
+    Desktop(cmd::desktop::DesktopArgs),
     /// Inspect and manage the local record cache
     #[command(subcommand)]
     Cache(cmd::cache::CacheCmd),
@@ -324,19 +326,24 @@ fn main() -> ExitCode {
     // `COMPLETE=SHELL kaf -- ...`: shell completion request; answers and exits.
     cmd::completion::handle_env(command);
     let plugin = plugin::invoked_as_plugin();
-    let cli = if plugin {
+    let matches = if plugin {
         // `kubectl kaf ...`: kubectl's spelling of the kube flags, and usage
         // that shows how the user typed it.
         let cmd = command().bin_name("kubectl kaf");
         let args = compat::rewrite_args(plugin::rewrite_args(&cmd, std::env::args_os()));
-        let matches = cmd.get_matches_from(args);
-        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+        cmd.get_matches_from(args)
     } else {
-        let matches = command().get_matches_from(compat::rewrite_args(std::env::args_os()));
-        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+        command().get_matches_from(compat::rewrite_args(std::env::args_os()))
     };
-    init_logging(cli.verbose);
-    match run(cli, plugin) {
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // The app handles its own config, logging and runtime, including for --synthetic.
+    let result = if let Command::Desktop(args) = cli.command {
+        cmd::desktop::run(args, &matches, plugin).map(|code| std::process::exit(code))
+    } else {
+        init_logging(cli.verbose);
+        run(cli, plugin)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if e.downcast_ref::<std::io::Error>()
@@ -474,7 +481,9 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
             Command::Mcp(a) => cmd::mcp::run(&ctx, a).await,
             Command::Schemas(a) => cmd::schema::list(&ctx, a).await,
             Command::Schema(a) => cmd::schema::run(&ctx, a).await,
-            Command::Completion { .. } | Command::Generate(_) => unreachable!(),
+            Command::Desktop(_) | Command::Completion { .. } | Command::Generate(_) => {
+                unreachable!()
+            }
             #[cfg(feature = "tui")]
             Command::Ui(_) => unreachable!(),
         }

@@ -8,7 +8,7 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
-| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app*/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
+| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
 | `pages.yml` | pull requests, site changes on `master`, manual | build the documentation, test in Chrome and check links; only `master` deploys to [GitHub Pages](https://nerden.de/kaf/) |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
@@ -108,6 +108,7 @@ encryption rule even though stock Confluent drops it.
 
 ```sh
 export KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081
+export KAF_TEST_REGISTRY_URL="$KAF_TEST_SCHEMA_REGISTRY"
 cargo test --locked -p kaf-core --lib --test schema_admin -- --ignored confluent_
 cargo test --locked -p kaf-tui --test live -- --include-ignored tui_confluent_codec_matrix registry_worker::
 cargo test --locked -p kaf-app-gpui -- --include-ignored it::gpui_confluent_codec_matrix it::worker::
@@ -165,9 +166,9 @@ keeps the debug build small enough for the hosted runners. macOS needs no extra 
 at run time, feature `runtime_shaders`).
 
 `packaging.yml` job `desktop-linux` builds the AppImage in `ubuntu:22.04` and runs `check-appimage.sh` on it;
-it fails if there is no `kaf-app*` crate, and it also runs when `Cargo.toml`, `Cargo.lock` or
-`crates/kaf-app*` change. It uses no cargo cache. The AppImage is checked statically and never started:
-that needs a display and a GPU.
+it requires the `kaf-app-gpui` build and also runs when `Cargo.toml`, `Cargo.lock` or
+`crates/kaf-app-gpui` change. It uses no cargo cache. The static check verifies the packaged binary,
+`kaf-desktop` window class and kaf icons without opening a window.
 
 ## Windows
 

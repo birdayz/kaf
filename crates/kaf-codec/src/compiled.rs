@@ -97,9 +97,8 @@ impl Compiled {
     ) -> Result<(), CodecError> {
         let id = schema.id.take();
         let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
-        if !matches(schema) {
-            return Err(CodecError::Usage("the registry returned an invalid or mismatched schema GUID; check the registry URL".into()));
-        }
+        // schema_by_guid already validated and filled the global GUID.
+        debug_assert!(matches(schema));
         let Some(id) = id else {
             return Ok(());
         };
@@ -124,7 +123,6 @@ impl Compiled {
         // disagrees. Public output still requires successful reconciliation.
         *context = ctx;
         schema.id = Some(id);
-        schema.guid = Some(guid.to_string());
         reg.protect_input(context, Some(id), Some(guid), false);
         let result = Self::reconcile(schema, &[&destination]);
         if result.is_err() {

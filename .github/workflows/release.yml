@@ -3,7 +3,7 @@
 #   git tag v2.0.0 && git push origin v2.0.0
 #
 # A tag push builds everything, then creates a *draft* release with the archives, the
-# desktop app (AppImage, dmg; when the desktop crate exists), SHA256SUMS with its Sigstore
+# desktop app (AppImage and dmg), SHA256SUMS with its Sigstore
 # signature and build provenance, the install scripts and the rendered package files
 # (Homebrew formula and cask, AUR PKGBUILDs). Publishing the draft triggers publish.yml
 # (container image, Homebrew tap, AUR, Krew). Running this workflow by hand
@@ -28,6 +28,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
 
 jobs:
   plan:
@@ -37,7 +38,6 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
-      desktop: ${{ steps.v.outputs.desktop }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -63,12 +63,11 @@ jobs:
             tag="v$version"
           fi
           cargo run --locked -q -p xtask -- changelog --version "$version" > /dev/null
-          # The desktop app: a workspace crate named kaf-app*. Without one the desktop jobs are skipped.
-          desktop=$(jq -r '[.packages[] | select(.name | test("^kaf-app")) | .name][0] // ""' metadata.json)
+          jq -e --arg version "$version" 'any(.packages[]; .name == "kaf-app-gpui" and .version == $version)' metadata.json > /dev/null \
+            || { echo "::error::expected kaf-app-gpui at version $version"; exit 1; }
           {
             echo "tag=$tag"
             echo "version=$version"
-            echo "desktop=$desktop"
             case "$version" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac
           } >> "$GITHUB_OUTPUT"
 
@@ -170,10 +169,9 @@ jobs:
           if-no-files-found: error
 
   # The desktop app for Linux: built in Ubuntu 22.04 (glibc 2.35) and packed as an AppImage
-  # that bundles its libraries (packaging/desktop/linux/). Skipped while no kaf-app* crate exists.
+  # that bundles its libraries (packaging/desktop/linux/).
   desktop-linux:
     needs: plan
-    if: needs.plan.outputs.desktop != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -183,9 +181,8 @@ jobs:
       - name: Build the AppImage in ubuntu:22.04
         env:
           TAG: ${{ needs.plan.outputs.tag }}
-          APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e TAG -e APP_PACKAGE -e OUT=dist \
+          docker run --rm -v "$PWD:/src" -w /src -e TAG -e OUT=dist \
             ubuntu:22.04 packaging/desktop/linux/build-in-container.sh
           sudo chown -R "$(id -u):$(id -g)" dist
       - name: Check the AppImage (glibc floor, bundled libraries, desktop entry)
@@ -202,7 +199,6 @@ jobs:
   # (docs/releasing.md, "Signing the macOS app").
   desktop-macos:
     needs: plan
-    if: needs.plan.outputs.desktop != ''
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -214,16 +210,15 @@ jobs:
           toolchain: stable
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - name: Build both architectures and make one universal binary
-        env:
-          APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
         run: |
-          cargo build --release --locked --target x86_64-apple-darwin -p "$APP_PACKAGE"
-          cargo build --release --locked --target aarch64-apple-darwin -p "$APP_PACKAGE"
+          cargo build --release --locked --target x86_64-apple-darwin -p kaf-app-gpui --bin kaf-app-gpui
+          cargo build --release --locked --target aarch64-apple-darwin -p kaf-app-gpui --bin kaf-app-gpui
           mkdir -p target/universal-apple-darwin/release
-          lipo -create -output "target/universal-apple-darwin/release/$APP_PACKAGE" \
-            "target/x86_64-apple-darwin/release/$APP_PACKAGE" "target/aarch64-apple-darwin/release/$APP_PACKAGE"
-          lipo -info "target/universal-apple-darwin/release/$APP_PACKAGE"
+          lipo -create -output target/universal-apple-darwin/release/kaf-app-gpui \
+            target/x86_64-apple-darwin/release/kaf-app-gpui target/aarch64-apple-darwin/release/kaf-app-gpui
+          lipo -info target/universal-apple-darwin/release/kaf-app-gpui
       - name: Import the signing certificate (only when the secret is set)
+        if: env.PUBLISH == 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -242,14 +237,14 @@ jobs:
       - name: Kaf.app and dmg
         env:
           TAG: ${{ needs.plan.outputs.tag }}
-          APP_PACKAGE: ${{ needs.plan.outputs.desktop }}
+          BIN: target/universal-apple-darwin/release/kaf-app-gpui
           OUT: dist
           REQUIRE_ICNS: "1"
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: BIN="target/universal-apple-darwin/release/$APP_PACKAGE" packaging/desktop/macos/build-app.sh
+          APPLE_SIGNING_IDENTITY: ${{ env.PUBLISH == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ env.PUBLISH == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ env.PUBLISH == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ env.PUBLISH == 'true' && secrets.APPLE_APP_PASSWORD || '' }}
+        run: packaging/desktop/macos/build-app.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-macos
@@ -258,8 +253,6 @@ jobs:
 
   release:
     needs: [plan, build, desktop-linux, desktop-macos]
-    # The desktop jobs may be skipped; the CLI build may not.
-    if: ${{ !cancelled() && needs.build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.desktop-linux.result) && contains(fromJSON('["success", "skipped"]'), needs.desktop-macos.result) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -270,7 +263,6 @@ jobs:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
       PRERELEASE: ${{ needs.plan.outputs.prerelease }}
-      PUBLISH: ${{ github.ref_type == 'tag' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -285,6 +277,10 @@ jobs:
           merge-multiple: true
       - name: SHA256SUMS, Homebrew formula and cask, PKGBUILDs, release notes
         run: |
+          # xtask also supports local CLI-only renders. Releases need both desktop packages.
+          for file in "kaf-desktop_${TAG}_linux_amd64.AppImage" "kaf-desktop_${TAG}_darwin_universal.dmg"; do
+            [ -s "dist/$file" ] || { echo "::error::missing desktop artifact $file"; exit 1; }
+          done
           cargo run --locked -q -p xtask -- render --tag "$TAG" --dist dist --out dist --repo .
           {
             cargo run --locked -q -p xtask -- changelog --version "$VERSION"
@@ -323,11 +319,8 @@ jobs:
         run: |
           flags=""
           [ "$PRERELEASE" = true ] && flags="--prerelease"
-          files=()
-          for f in dist/kaf_* dist/kaf-desktop_* dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/kaf.rb dist/kaf-desktop.rb \
-            dist/kaf-bin.PKGBUILD dist/kaf-desktop-bin.PKGBUILD dist/kaf-installer.sh dist/kaf-installer.ps1; do
-            [ -f "$f" ] && files+=("$f")
-          done
           # shellcheck disable=SC2086
           gh release create "$TAG" --draft --verify-tag $flags \
-            --title "kaf $VERSION" --notes-file dist/notes.md "${files[@]}"
+            --title "kaf $VERSION" --notes-file dist/notes.md \
+            dist/kaf_* dist/kaf-desktop_* dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/kaf.rb dist/kaf-desktop.rb \
+            dist/kaf-bin.PKGBUILD dist/kaf-desktop-bin.PKGBUILD dist/kaf-installer.sh dist/kaf-installer.ps1

@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # Builds the desktop app and its AppImage inside an Ubuntu 22.04 container, so that the
-# binary needs at most glibc 2.35 (every distribution released since 2022 runs it).
+# binary needs at most glibc 2.35.
 # Used by .github/workflows/release.yml; also runnable locally:
 #
 #   docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 \
 #     env TAG=v2.0.0 packaging/desktop/linux/build-in-container.sh
 #
-# Environment: TAG (default v0.0.0-dev), OUT (default dist), APP_PACKAGE (the cargo
-# package of the desktop app, default kaf-app-gpui), CARGO_TARGET_DIR (default target).
+# Environment: TAG (default v0.0.0-dev), OUT (default dist), CARGO_TARGET_DIR (default target).
 set -euo pipefail
 
-: "${TAG:=v0.0.0-dev}" "${OUT:=dist}" "${APP_PACKAGE:=kaf-app-gpui}"
+: "${TAG:=v0.0.0-dev}" "${OUT:=dist}"
 export DEBIAN_FRONTEND=noninteractive
 
 # Build dependencies of the window system integration (X11 and Wayland, loaded at run time
@@ -29,7 +28,7 @@ fi
 rustc --version
 ldd --version | sed -n 1p
 
-cargo build --release --locked -p "$APP_PACKAGE"
-bin="${CARGO_TARGET_DIR:-target}/release/$APP_PACKAGE"
+cargo build --release --locked -p kaf-app-gpui --bin kaf-app-gpui
+bin="${CARGO_TARGET_DIR:-target}/release/kaf-app-gpui"
 
 TAG="$TAG" OUT="$OUT" BIN="$bin" "$(dirname "$0")/build-appimage.sh"

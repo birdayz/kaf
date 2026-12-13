@@ -15,6 +15,7 @@ use std::time::Duration;
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub use types::*;
@@ -38,6 +39,24 @@ const ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/vnd.sc
 const MAX_REFERENCE_DEPTH: usize = 32;
 const MAX_REFERENCES: usize = 1024;
 const MAX_REFERENCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A failure resolving local bindings. Keep the requested subject for a
+/// failed top-level latest lookup so callers can offer a context-specific hint.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct ReferenceError {
+    pub latest: Option<Subject>,
+    pub source: RegistryError,
+}
+
+impl From<RegistryError> for ReferenceError {
+    fn from(source: RegistryError) -> Self {
+        Self {
+            latest: None,
+            source,
+        }
+    }
+}
 
 /// Count edges before expanding the DFS stack, and charge each document
 /// before copying it. One subject version can have many import names.
@@ -304,6 +323,12 @@ pub struct ResolvedReference {
     pub info: Arc<SubjectVersionInfo>,
 }
 
+// Let the selector reconcile protection across endpoints before reporting an
+// invalid GUID, but never let that response poison a later writer lookup.
+fn cacheable_guid(guid: Option<&str>) -> bool {
+    guid.is_none_or(|value| Uuid::parse_str(value).is_ok())
+}
+
 struct CachedVersion {
     info: Arc<SubjectVersionInfo>,
     response_bytes: usize,
@@ -342,35 +367,76 @@ struct Protection {
     enabled: bool,
     conflict: bool,
     format: Option<SchemaType>,
+    writer: Option<[u8; 32]>,
+    reference_context: Option<Arc<str>>,
     rules: Option<Arc<Value>>,
     metadata: Option<Arc<Value>>,
 }
 
 impl Protection {
-    fn observed(format: SchemaType, rules: Option<&Value>, metadata: Option<&Value>) -> Self {
+    fn observed(
+        context: Option<&str>,
+        format: SchemaType,
+        schema: &str,
+        references: &[Reference],
+        rules: Option<&Value>,
+        metadata: Option<&Value>,
+    ) -> Self {
+        // Inline tags can change without changes to rules or metadata. Compare
+        // the exact text and bindings, not a normalized writer that may strip
+        // annotations. Length-prefix strings and retain only a bounded digest.
+        let mut writer = Sha256::new();
+        writer.update(format.registry_name());
+        writer.update(schema.len().to_be_bytes());
+        writer.update(schema);
+        let mut reference_context = None;
+        for r in references {
+            for field in [&r.name, &r.subject] {
+                writer.update(field.len().to_be_bytes());
+                writer.update(field);
+            }
+            writer.update(r.version.to_be_bytes());
+            // A global GET has no local owner. Check unqualified bindings
+            // against the context actually used to build the mask instead.
+            if reference_context.is_none() && Subject::split_qualified(&r.subject).is_none() {
+                reference_context = context.map(Arc::from);
+            }
+        }
         let enabled = Contract::enabled(rules);
         Self {
             enabled,
             format: Some(format),
+            writer: Some(writer.finalize().into()),
+            reference_context,
             rules: rules.filter(|_| enabled).cloned().map(Arc::new),
             metadata: metadata.cloned().map(Arc::new),
             ..Default::default()
         }
     }
 
+    fn submitted(context: &str, schema: &NewSchema) -> Self {
+        Self::observed(
+            Some(context),
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
+            schema.rule_set.as_ref(),
+            schema.metadata.as_ref(),
+        )
+    }
+
     fn merge(&mut self, other: &Self) {
         self.enabled |= other.enabled;
         self.conflict |= other.conflict;
         self.format = self.format.or(other.format);
-        for (old, new) in [
-            (&mut self.rules, &other.rules),
-            (&mut self.metadata, &other.metadata),
-        ] {
-            if let Some(new) = new {
-                self.conflict |= old.as_ref().is_some_and(|prior| prior != new);
-                old.get_or_insert_with(|| new.clone());
-            }
+        fn differs<T: Clone + Eq>(prior: &mut Option<T>, next: &Option<T>) -> bool {
+            next.as_ref()
+                .is_some_and(|value| prior.get_or_insert_with(|| value.clone()) != value)
         }
+        self.conflict |= differs(&mut self.writer, &other.writer);
+        self.conflict |= differs(&mut self.reference_context, &other.reference_context);
+        self.conflict |= differs(&mut self.rules, &other.rules);
+        self.conflict |= differs(&mut self.metadata, &other.metadata);
     }
 }
 
@@ -410,7 +476,7 @@ impl ProtectedInputs {
                 evidence.merge(old);
             }
         }
-        if evidence.enabled || evidence.metadata.is_some() || evidence.conflict {
+        if evidence.enabled || evidence.writer.is_some() || evidence.conflict {
             if let Some(key) = id {
                 self.ids.insert(key, evidence.clone());
             }
@@ -607,9 +673,10 @@ impl RegistryClient {
     fn observe_local(&self, context: &str, id: i32, guid: Option<&str>, evidence: Protection) {
         let mut known = lock(&self.protected_inputs);
         let key = (context.to_owned(), id);
-        let active = known.record(Some(key.clone()), None, evidence);
-        if active
-            && !known.aliases.contains_key(&key)
+        known.record(Some(key.clone()), None, evidence);
+        // An ID-only registration or metadata-only version can supply the
+        // rest of the evidence later. Keep the claim even before any rule.
+        if !known.aliases.contains_key(&key)
             && let Some(g) = guid.and_then(|s| Uuid::parse_str(s).ok())
         {
             known.claims.entry(g).or_default().insert(key);
@@ -669,7 +736,12 @@ impl RegistryClient {
         };
         if !evidence.enabled
             || selective_has_metadata.is_some_and(|has_metadata| {
-                !evidence.conflict && (has_metadata || evidence.metadata.is_none())
+                !evidence.conflict
+                    && (has_metadata || evidence.metadata.is_none())
+                    && evidence
+                        .reference_context
+                        .as_deref()
+                        .is_none_or(|owner| owner == ctx)
             })
         {
             return None;
@@ -698,7 +770,10 @@ impl RegistryClient {
             info.id,
             info.guid.as_deref(),
             Protection::observed(
+                Some(&subject.context),
                 info.schema_type,
+                &info.schema,
+                &info.references,
                 info.rule_set.as_ref(),
                 info.metadata.as_ref(),
             ),
@@ -782,7 +857,7 @@ impl RegistryClient {
             .await?;
         self.check_version(subject, version, &info)?;
         let info = Arc::new(info);
-        if !info.deleted {
+        if !info.deleted && cacheable_guid(info.guid.as_deref()) {
             lock(&versions).insert(
                 info.version,
                 CachedVersion {
@@ -837,7 +912,10 @@ impl RegistryClient {
             id,
             schema.guid.as_deref().filter(|_| !wrong_id),
             Protection::observed(
+                Some(&ctx),
                 schema.schema_type,
+                &schema.schema,
+                &schema.references,
                 schema.rule_set.as_ref(),
                 schema.metadata.as_ref(),
             ),
@@ -849,7 +927,9 @@ impl RegistryClient {
             ));
         }
         let schema = Arc::new(schema);
-        lock(&self.by_id).insert((ctx, id), schema.clone());
+        if cacheable_guid(schema.guid.as_deref()) {
+            lock(&self.by_id).insert((ctx, id), schema.clone());
+        }
         Ok(schema)
     }
 
@@ -903,7 +983,10 @@ impl RegistryClient {
             None,
             Some(guid),
             Protection::observed(
+                None,
                 schema.schema_type,
+                &schema.schema,
+                &schema.references,
                 schema.rule_set.as_ref(),
                 schema.metadata.as_ref(),
             ),
@@ -982,15 +1065,17 @@ impl RegistryClient {
         }
         registered.version = registered.version.filter(|v| *v > 0);
         let mut evidence = Protection::observed(
+            Some(&subject.context),
             registered.schema_type.unwrap_or(schema.schema_type),
+            registered.schema.as_deref().unwrap_or(&schema.schema),
+            registered
+                .references
+                .as_deref()
+                .unwrap_or(&schema.references),
             registered.rule_set.as_ref(),
             registered.metadata.as_ref(),
         );
-        evidence.merge(&Protection::observed(
-            schema.schema_type,
-            schema.rule_set.as_ref(),
-            schema.metadata.as_ref(),
-        ));
+        evidence.merge(&Protection::submitted(&subject.context, schema));
         self.observe_local(
             &subject.context,
             registered.id,
@@ -1041,11 +1126,7 @@ impl RegistryClient {
             &subject.context,
             found.id,
             found.guid.as_deref(),
-            Protection::observed(
-                schema.schema_type,
-                schema.rule_set.as_ref(),
-                schema.metadata.as_ref(),
-            ),
+            Protection::submitted(&subject.context, schema),
         );
         Ok(found)
     }
@@ -1233,6 +1314,36 @@ impl RegistryClient {
         references: &[Reference],
         context: &str,
     ) -> Result<Vec<ResolvedReference>, RegistryError> {
+        self.walk_references(references, context, &mut HashMap::new())
+            .await
+            .map_err(|e| e.source)
+    }
+
+    /// Resolve file dependencies and replace latest selectors (-1) with the
+    /// exact versions used for compilation. Never fetch latest outside the
+    /// aggregate dependency budget, even to determine a version number.
+    pub async fn resolve_file_references(
+        &self,
+        references: &mut [Reference],
+        context: &str,
+    ) -> Result<Vec<ResolvedReference>, ReferenceError> {
+        let mut latest = HashMap::new();
+        let docs = self
+            .walk_references(references, context, &mut latest)
+            .await?;
+        let ctx = normalize_context(context);
+        for r in references.iter_mut().filter(|r| r.version <= 0) {
+            r.version = latest[&Subject::parse(&r.subject, Some(&ctx))];
+        }
+        Ok(docs)
+    }
+
+    async fn walk_references(
+        &self,
+        references: &[Reference],
+        context: &str,
+        latest: &mut HashMap<Subject, i32>,
+    ) -> Result<Vec<ResolvedReference>, ReferenceError> {
         let mut out = Vec::new();
         let mut seen = HashMap::<_, Arc<SubjectVersionInfo>>::new();
         let mut bindings = HashSet::new();
@@ -1247,10 +1358,15 @@ impl RegistryClient {
                 .collect();
         while let Some((r, ctx, depth, fetched)) = stack.pop() {
             if depth > MAX_REFERENCE_DEPTH {
-                return Err(RegistryError::ReferenceDepth(r.subject));
+                return Err(RegistryError::ReferenceDepth(r.subject).into());
             }
             let subject = Subject::parse(&r.subject, Some(&ctx));
-            let key = (subject.qualified(), r.version);
+            let version = if r.version <= 0 {
+                latest.get(&subject).copied().unwrap_or(-1)
+            } else {
+                r.version
+            };
+            let key = (subject.qualified(), version);
             match fetched.or_else(|| seen.get(&key).cloned()) {
                 Some(info) => {
                     let alias = (info.schema_type == SchemaType::Json).then(|| r.name.clone());
@@ -1268,14 +1384,27 @@ impl RegistryClient {
                     }
                 }
                 None => {
-                    let version = if r.version <= 0 {
+                    let version = if version <= 0 {
                         Version::Latest
                     } else {
-                        Version::Number(r.version)
+                        Version::Number(version)
                     };
                     let info = self
                         .fetch_version(&subject, version, false, Some(&mut budget))
-                        .await?;
+                        .await
+                        .map_err(|source| ReferenceError {
+                            latest: (depth == 0 && version == Version::Latest)
+                                .then(|| subject.clone()),
+                            source,
+                        })?;
+                    if version == Version::Latest {
+                        latest.insert(subject.clone(), info.version);
+                        // A numbered binding may already have expanded this version.
+                        if let Some(previous) = seen.get(&(subject.qualified(), info.version)) {
+                            stack.push((r, ctx, depth, Some(previous.clone())));
+                            continue;
+                        }
+                    }
                     budget.edges(&info.references, &subject.context)?;
                     let children: Vec<Reference> = info.references.clone();
                     let sub_ctx = subject.context.clone();

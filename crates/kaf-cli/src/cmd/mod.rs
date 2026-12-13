@@ -4,6 +4,7 @@ pub mod codec_args;
 pub mod completion;
 pub mod config;
 pub mod consume;
+pub mod desktop;
 pub mod doctor;
 pub mod generate;
 pub mod group;

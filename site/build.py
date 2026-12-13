@@ -19,8 +19,8 @@ PACKAGE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["work
 REPO = PACKAGE["repository"]
 PAGES = {
     "README.md": ("start.html", "Getting started"),
+    "docs/gui-spikes/gpui.md": ("desktop.html", "Desktop app"),
     "docs/user-guide.md": ("guide.html", "User guide"),
-    "docs/gui-spikes/gpui.md": ("desktop.html", "Desktop preview"),
     "docs/migrating-from-0.2.md": ("migration.html", "Migrating from 0.2"),
     "docs/broker-compat.md": ("brokers.html", "Broker compatibility"),
     "CHANGELOG.md": ("changelog.html", "Changelog"),
@@ -40,9 +40,8 @@ def content(source, text):
         text = re.sub(r"^\[(Install kaf(?: 2)?|Topics)\]\([^)]*\) · \[.*$", "", text, flags=re.M)
         text = text.replace("## Terminal UI\n", "## Terminal UI\n\n![Message browser](img/tui-messages.png)\n")
     elif source == "docs/gui-spikes/gpui.md":
-        # Leave the historical prototype report on GitHub.
-        text = ("# Desktop preview\n\n![Message browser](img/gpui-messages-chips-dark.png)\n\n"
-                + text[text.index("## Run it"):text.index("## Tests")])
+        # Publish the guide and gallery, not the test and historical performance notes.
+        text = text[:text.index("## Tests")]
     return re.sub(r"^<!-- check.*?-->\n", "", text, flags=re.M)
 
 
@@ -120,7 +119,7 @@ def build():
     section = readme.split("### Install script\n", 1)[1].split("### Package managers\n", 1)[0]
     install = re.search(r"^```sh\n(.+)\n```$", section, re.M)[1]
     (OUT / "index.html").write_text(env.get_template("home.html").render(
-        title="Apache Kafka in your terminal", filename="index.html", install=install), encoding="utf-8")
+        title="Apache Kafka in your terminal and on your desktop", filename="index.html", install=install), encoding="utf-8")
     print(f"Built {len(PAGES) + 1} pages and indexed {len(index)} sections in {OUT}")
 
 

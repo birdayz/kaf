@@ -76,7 +76,7 @@ footer span { margin-right: auto; font-family: var(--mono); }
 .primary { background: var(--accent); color: var(--button-text); border-radius: 6px; padding: 10px 18px; font-weight: 600; }
 .primary:hover { color: var(--button-text); filter: brightness(1.09); }
 .primary span { margin-left: 6px; font-size: 20px; line-height: 1; }
-.preview {
+.interfaces {
   min-width: 0; overflow: hidden; border: 1px solid #343a46; border-radius: 10px;
   background: #161920; color: #dce1ea; color-scheme: dark; font-size: 15px;
 }
@@ -85,7 +85,7 @@ footer span { margin-right: auto; font-family: var(--mono); }
 .switcher [aria-pressed=true] { color: #8faaff; box-shadow: inset 0 -2px #7c9cff; }
 .switcher button:hover { color: white; }
 .switcher svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.preview > div:not(.switcher) { height: 25em; }
+.interfaces > div:not(.switcher) { height: 25em; }
 #cli { display: grid; align-items: center; padding: 0 28px; }
 #cli pre { font-size: 1em; line-height: 1.65; }
 #cli b { font-weight: 400; color: #fff; }
@@ -94,11 +94,11 @@ footer span { margin-right: auto; font-family: var(--mono); }
 #cli i { font-style: normal; color: #f5a97f; }
 #cli em { font-style: normal; color: #8faaff; }
 #cli strong { font-weight: 400; color: #9fd48a; }
-.preview a:first-child { display: block; height: calc(100% - 48px); background: #0f1115; cursor: zoom-in; }
-.preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
-.preview a:last-child { display: flex; justify-content: space-between; align-items: center; height: 48px; padding-inline: 18px; }
-.preview a span { color: #8faaff; }
-.preview a:hover span { text-decoration: underline; }
+.interfaces a:first-child { display: block; height: calc(100% - 48px); background: #0f1115; cursor: zoom-in; }
+.interfaces img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.interfaces a:last-child { display: flex; justify-content: space-between; align-items: center; height: 48px; padding-inline: 18px; }
+.interfaces a span { color: #8faaff; }
+.interfaces a:hover span { text-decoration: underline; }
 .install { display: flex; align-items: center; justify-content: space-between; gap: 32px; border-block: 1px solid var(--border); padding: 30px 0; }
 .install h2 { font-size: 21px; display: flex; align-items: center; gap: 14px; }
 .install h2 a { font: 13px var(--mono); letter-spacing: normal; color: var(--accent); }
@@ -163,7 +163,7 @@ dialog input { flex: 1; min-width: 0; outline: none !important; }
 
 @media (max-width: 1060px) {
   .hero { gap: 4%; }
-  .preview { font-size: 13px; }
+  .interfaces { font-size: 13px; }
   #cli { padding-inline: 18px; }
   .intro p { font-size: 16px; }
   .install { gap: 20px; }
@@ -173,7 +173,7 @@ dialog input { flex: 1; min-width: 0; outline: none !important; }
   .hero { grid-template-columns: 1fr; gap: 36px; }
   .intro h1 { font-size: 50px; }
   .intro p { max-width: 60ch; margin: 18px 0 22px; }
-  .preview { font-size: 15px; }
+  .interfaces { font-size: 15px; }
   .install { display: block; }
   .install > :last-child { max-width: none; margin-top: 18px; }
   .docs-index .directory { grid-template-columns: repeat(2, 1fr); }
@@ -190,11 +190,11 @@ dialog input { flex: 1; min-width: 0; outline: none !important; }
   .github span, #find span, kbd { display: none; }
   #find { background: none; width: auto; border: 0; color: inherit; padding: 8px; }
   #find svg { width: 18px; }
-  .preview { font-size: clamp(11px, 3vw, 14px); }
+  .interfaces { font-size: clamp(11px, 3vw, 14px); }
   .switcher { padding: 0 14px; gap: 20px; }
   .switcher button { font-size: 13px; padding: 12px 0; gap: 5px; }
-  .preview > div:not(.switcher) { height: 26em; }
-  .preview a:last-child { padding: 0 12px; font-size: 12px; }
+  .interfaces > div:not(.switcher) { height: 26em; }
+  .interfaces a:last-child { padding: 0 12px; font-size: 12px; }
   #cli { padding-inline: 12px; }
   #cli pre { font-size: min(3.4vw, 14px); }
   article pre, .install pre { font-size: 13px; padding: 14px 46px 14px 14px; }

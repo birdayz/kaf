@@ -57,28 +57,22 @@ pub async fn prepare<'a>(
         let binding = SubjectVersion::parse(value, Some(&owner.context)).map_err(Error::Invalid)?;
         let version = match binding.version {
             Version::Number(v) => v,
-            Version::Latest => {
-                reg.version(&binding.subject, Version::Latest, false)
-                    .await
-                    .map_err(|source| Error::Latest {
-                        subject: binding.subject.clone(),
-                        source,
-                    })?
-                    .version
-            }
+            Version::Latest => -1,
         };
         schema
             .references
             .push(reference(owner, name, &binding.subject, version));
     }
-    Compiled::from_registry(
-        reg,
-        kind,
-        &schema.schema,
-        &schema.references,
-        &owner.context,
-        file,
-    )
-    .await?;
+    let refs = reg
+        .resolve_file_references(&mut schema.references, &owner.context)
+        .await
+        .map_err(|e| match e.latest {
+            Some(subject) => Error::Latest {
+                subject,
+                source: e.source,
+            },
+            None => Error::Compile(e.source.into()),
+        })?;
+    Compiled::compile(kind, &schema.schema, &refs, file)?;
     Ok(schema)
 }

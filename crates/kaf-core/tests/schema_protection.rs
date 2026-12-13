@@ -1267,7 +1267,7 @@ async fn json_null_and_canonical_protobuf_wrappers_require_payload_masks() {
 }
 
 #[tokio::test]
-async fn first_record_masks_guid_key_when_value_identifies_protected_writer() {
+async fn first_record_masks_both_sides_when_either_identifies_the_protected_writer() {
     use kaf_core::record::{
         Record, TimestampType,
         format::{DecodedRecord, to_jsonl},
@@ -1285,29 +1285,29 @@ async fn first_record_masks_guid_key_when_value_identifies_protected_writer() {
         route("GET", "/schemas/ids/7", 200, &numeric.to_string()),
     ])
     .await;
-    let record = Record {
-        topic: "t".into(),
-        partition: 0,
-        offset: 0,
-        timestamp: 0,
-        timestamp_type: TimestampType::Create,
-        key: Some(Bytes::from_static(br#"{"ssn":"private"}"#)),
-        value: Some(Bytes::from_static(br#"{"city":"private"}"#)),
-        headers: vec![
-            Header::new(
-                wire::KEY_SCHEMA_ID_HEADER,
-                Some(Bytes::from_static(GUID_HEADER)),
-            ),
-            Header::new(HEADER, Some(Bytes::from_static(ID))),
-        ],
-    };
-    let decoded = DecodedRecord::decode(record, &decoder(&m.url, DecodeAs::Auto)).await;
-    let line = to_jsonl(&decoded, false);
-    assert!(!line.contains("private"), "{line}");
-    let row: Value = serde_json::from_str(&line).unwrap();
-    for side in ["key", "value"] {
-        assert_eq!(row[side], "<encrypted>");
-        assert_eq!(row[format!("{side}_schema")]["encrypted"], json!(["$"]));
+    // A fresh decoder per direction: neither side can rely on an earlier record.
+    for (key, value) in [(GUID_HEADER, ID), (ID, GUID_HEADER)] {
+        let record = Record {
+            topic: "t".into(),
+            partition: 0,
+            offset: 0,
+            timestamp: 0,
+            timestamp_type: TimestampType::Create,
+            key: Some(Bytes::from_static(br#"{"ssn":"private"}"#)),
+            value: Some(Bytes::from_static(br#"{"city":"private"}"#)),
+            headers: vec![
+                Header::new(wire::KEY_SCHEMA_ID_HEADER, Some(Bytes::from_static(key))),
+                Header::new(HEADER, Some(Bytes::from_static(value))),
+            ],
+        };
+        let decoded = DecodedRecord::decode(record, &decoder(&m.url, DecodeAs::Auto)).await;
+        let line = to_jsonl(&decoded, false);
+        assert!(!line.contains("private"), "{line}");
+        let row: Value = serde_json::from_str(&line).unwrap();
+        for side in ["key", "value"] {
+            assert_eq!(row[side], "<encrypted>");
+            assert_eq!(row[format!("{side}_schema")]["encrypted"], json!(["$"]));
+        }
     }
 }
 
@@ -1320,9 +1320,27 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
         "rule_set":{"domainRules":[{"name":"enc","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD","kind":"TRANSFORM"}]}});
     std::fs::write(dir.join("v1.json"), file.to_string()).unwrap();
     let writer = json!({"schemaType":"JSON","schema":PII,"guid":G});
-    let version =
-        json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":PII});
-    for existing in [false, true] {
+    for (existing, inspection) in [
+        (true, "none"),
+        (false, "none"),
+        (true, "before"),
+        (false, "before"),
+        (true, "after"),
+        (false, "after"),
+    ] {
+        // In the split replies only a direct numeric read supplies the GUID.
+        // The global GET never includes an ID, and import never sees a rule
+        // outside the submitted file, even when version recovery fails.
+        let mut version =
+            json!({"subject":"s","version":1,"id":7,"schemaType":"JSON","schema":PII});
+        if inspection == "none" {
+            version["guid"] = json!(G);
+        }
+        let registered = if inspection == "none" {
+            version.clone()
+        } else {
+            json!({"id":7})
+        };
         let lookup = if existing {
             route("POST", "/subjects/s", 200, &version.to_string())
         } else {
@@ -1335,7 +1353,7 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
         };
         let m = serve(vec![
             lookup,
-            route("POST", "/subjects/s/versions", 200, &version.to_string()),
+            route("POST", "/subjects/s/versions", 200, &registered.to_string()),
             route(
                 "GET",
                 &format!("/schemas/guids/{G}"),
@@ -1346,6 +1364,23 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
         ])
         .await;
         let registry = client(&m.url);
+        let dec = decoder_with(registry.clone(), DecodeAs::Auto);
+        if inspection == "before" {
+            registry.schema_by_id(".", 7).await.unwrap();
+        } else if inspection == "after" {
+            let warm = dec
+                .0
+                .decode(
+                    "t",
+                    &[(HEADER, Some(GUID_HEADER))],
+                    br#"{"ssn":"private-123456789"}"#,
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(warm.value["ssn"], "private-123456789");
+        }
         let rows = kaf_core::schema_transfer::import(&registry, None, backup.path(), false)
             .await
             .unwrap();
@@ -1354,7 +1389,13 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
             if existing { "exists" } else { "registered" }
         );
         assert_eq!(rows[0].id, Some(7));
-        let dec = decoder_with(registry, DecodeAs::Auto);
+        assert_eq!(
+            rows[0].version,
+            (existing || inspection == "none").then_some(1)
+        );
+        if inspection == "after" {
+            registry.schema_by_id(".", 7).await.unwrap();
+        }
         for header in [GUID_HEADER, ID] {
             let d = dec
                 .0
@@ -1373,7 +1414,11 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
             assert_eq!(info.id, (header == ID).then_some(7));
         }
         let requests = m.recorded.requests.lock().unwrap();
-        assert!(requests[0].contains("ENCRYPT_PAYLOAD"));
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.starts_with("POST /subjects/s ") && r.contains("ENCRYPT_PAYLOAD"))
+        );
         assert_eq!(
             requests
                 .iter()

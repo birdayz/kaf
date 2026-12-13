@@ -367,6 +367,20 @@ fn nested_contains_filters_charge_each_pattern_before_regex_compilation() {
 }
 
 #[test]
+fn public_parse_checks_repeated_pattern_budget_before_regex_compilation() {
+    // An unmatched closing parenthesis fails on the first regex compilation.
+    let mut doc = json!({"pattern":format!("){}", "x".repeat(8191))});
+    for _ in 0..9 {
+        doc = json!({"contains":doc,"unevaluatedItems":false});
+    }
+    let err = JsonSchemaCodec::parse(&doc.to_string(), &[]).unwrap_err();
+    assert!(err.contains("regex"), "{err}");
+
+    // One more doubling puts the same 8 KiB pattern over budget with node overhead.
+    compile_only_limit(&json!({"contains":doc,"unevaluatedItems":false}));
+}
+
+#[test]
 fn filter_reference_counts_and_copies_have_independent_cutoffs() {
     let sibling = json!({"$ref":"#/$defs/leaf", "unevaluatedProperties":false});
     for (bytes, n) in [(512 * 1024, 7), (0, 512)] {

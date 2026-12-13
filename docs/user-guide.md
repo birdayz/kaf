@@ -1,6 +1,6 @@
 # kaf user guide
 
-[Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [MCP server](#mcp-server)
+[Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [Desktop app](#desktop-app) · [MCP server](#mcp-server)
 
 This guide covers the [kaf 2 alpha](../README.md#developers-kaf-2-alpha).
 The [install script and package managers](../README.md#install) provide the stable 0.2 CLI.
@@ -189,6 +189,9 @@ writes the GUID in the record header with no magic byte in the value. Headers ar
 automatically on consume. Numeric IDs can repeat across contexts. Set `context: .billing` in the
 cluster's `schema-registry:` block to look up IDs there first and resolve unqualified subjects.
 
+Compatibility checks and registration previews can include the previous schema in the
+registry’s explanation. Review the output before sharing it.
+
 For `schema register` and `schema check`, an unqualified reference uses the context of the
 schema being registered or checked. For example, `--ref shop.Address=address@latest` on
 `:.billing:orders-value` selects the latest version of `:.billing:address`. To use another
@@ -297,7 +300,7 @@ clusters:
     TLS:
       cafile: /etc/ssl/kafka-ca.pem
     schema-registry-url: https://registry.example.com
-    read-only: true                    # kaf ui and kaf mcp refuse writes on this cluster
+    read-only: true                    # kaf ui, kaf desktop and kaf mcp refuse writes on this cluster
 ```
 
 More flavors (SASL_PLAINTEXT, OAuth, MSK IAM, client certificates, Schema Registry basic auth):
@@ -365,11 +368,25 @@ On a copy, blank schema settings keep the original writers and framing. Masked r
 unresolved schema frames cannot be copied. For an exact byte copy, use the CLI with
 `consume --exact -o jsonl`. A `read-only` cluster blocks producing and registry changes.
 
-The [desktop preview](gui-spikes/gpui.md#run-it) has the same schema options. In either
+The [desktop app](gui-spikes/gpui.md#messages-and-schemas) has the same schema options. In either
 interface, use **Schemas → Actions** to look up an ID or GUID, check or register a schema
 file with references, change compatibility or mode, delete versions, export or import.
 Choosing a context in the browser does not change the cluster profile. Check the qualified
 subject and destination context before confirming a write.
+
+## Desktop app
+
+[Build the desktop app](gui-spikes/gpui.md#run-it) alongside the kaf 2 CLI. Run `kaf desktop`
+for your current cluster, or `kaf desktop --synthetic` to explore sample data without a broker.
+To investigate lag on the `prod` cluster from the [configuration example](#configuration):
+
+```sh
+kaf desktop --cluster prod --view groups
+```
+
+Select a group and press Enter. Select a partition and press Enter again to inspect records
+near its committed offset. Esc returns to the group. See the [desktop guide](gui-spikes/gpui.md)
+for keyboard shortcuts, the record editor and offset resets.
 
 ## MCP server
 

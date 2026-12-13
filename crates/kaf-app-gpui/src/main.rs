@@ -1,6 +1,6 @@
 //! Native kaf desktop app (GPUI, RFC 0003).
 //!
-//! Usage: kaf-app-gpui [--config PATH | KAF_CONFIG=PATH] [--synthetic] [--topics N] [--records N] [--rate N]
+//! Usage: kaf-desktop [--config PATH | KAF_CONFIG=PATH] [--synthetic] [--topics N] [--records N] [--rate N]
 //!                     [--groups N] [--subjects N] [--registry-fault down|401|503|garbage|missing]
 //!                     [--dark|--light] [--bench startup|scroll|tail]
 //!                     [--via URL | KAF_VIA]  (see --help)
@@ -94,13 +94,12 @@ enum BenchArg {
     Tail,
 }
 
-/// kaf desktop app (gpui).
+/// Browse Kafka clusters, inspect records, produce messages and manage schemas.
 ///
-/// Config comes from --config or KAF_CONFIG (default: the kaf config file); the
-/// route to the clusters from --via or KAF_VIA. Options are mostly startup hooks
-/// for screenshots, tests and benchmarks.
+/// Opens the current cluster from the kaf config. Use --synthetic to try the
+/// desktop app without connecting to a broker.
 #[derive(clap::Parser)]
-#[command(name = "kaf-app-gpui", version)]
+#[command(name = "kaf-desktop", bin_name = "kaf-desktop", version)]
 struct Cli {
     /// Print the licenses for bundled fonts and icons
     #[arg(long)]
@@ -141,8 +140,8 @@ struct Cli {
     /// Run a benchmark
     #[arg(long, value_name = "NAME", value_enum)]
     bench: Option<BenchArg>,
-    /// Open this cluster
-    #[arg(long, value_name = "NAME", value_parser = non_empty)]
+    /// Open this cluster (env: KAF_CLUSTER)
+    #[arg(short = 'c', long, value_name = "NAME", value_parser = non_empty)]
     cluster: Option<String>,
     /// Start in this view: topics|groups|schemas
     #[arg(long, value_name = "VIEW", value_parser = ["topics", "groups", "schemas"])]
@@ -180,12 +179,41 @@ struct Launch {
     initial: Initial,
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
-fn launch(cli: Cli, env_config: Option<String>, env_via: Option<String>) -> Result<Launch, String> {
-    let via = cli.via.or(env_via);
+fn launch(cli: Cli, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Launch, String> {
+    // A dock or desktop entry can start the app without going through the CLI launcher.
+    if !cli.synthetic {
+        for name in [
+            "KAF_BROKERS",
+            "KAF_SCHEMA_REGISTRY",
+            "KAF_KUBE_CONTEXT",
+            "KAF_KUBE_NAMESPACE",
+        ] {
+            if env(name).is_some_and(|v| !v.is_empty()) {
+                return Err(format!(
+                    "unset {name} and use a saved cluster with --cluster NAME"
+                ));
+            }
+        }
+        if env("KAF_KUBECTL_PLUGIN").is_some_and(|v| v == "1") {
+            return Err(
+                "the desktop app cannot discover Kubernetes clusters; use a saved cluster".into(),
+            );
+        }
+    }
+    // Never silently switch to the default cluster or route for invalid environment data.
+    let setting = |arg: Option<String>, name: &str| {
+        if arg.is_some() {
+            return Ok(arg);
+        }
+        env(name)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.into_string()
+                    .map_err(|_| format!("{name} must be valid UTF-8"))
+            })
+            .transpose()
+    };
+    let via = setting(cli.via, "KAF_VIA")?;
     // An unparsable --via must stop the app: it would otherwise be ignored per cluster.
     if let Some(v) = &via {
         v.parse::<kaf_core::via::Via>()
@@ -217,10 +245,10 @@ fn launch(cli: Cli, env_config: Option<String>, env_via: Option<String>) -> Resu
             Some(BenchArg::Scroll) => Bench::Scroll,
             Some(BenchArg::Tail) => Bench::Tail,
         },
-        config: cli.config.or(env_config).map(Into::into),
+        config: setting(cli.config, "KAF_CONFIG")?.map(Into::into),
         via,
         initial: Initial {
-            cluster: cli.cluster,
+            cluster: setting(cli.cluster, "KAF_CLUSTER")?,
             view: cli.view,
             topic: cli.open,
             group: cli.group,
@@ -258,10 +286,10 @@ fn main() -> ExitCode {
         config,
         via,
         mut initial,
-    } = match launch(cli, env_nonempty("KAF_CONFIG"), env_nonempty("KAF_VIA")) {
+    } = match launch(cli, |key| std::env::var_os(key)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("kaf-app-gpui: {e}");
+            eprintln!("kaf-desktop: {e}");
             return ExitCode::from(2);
         }
     };
@@ -277,7 +305,7 @@ fn main() -> ExitCode {
     ) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("kaf-app-gpui: {e}");
+            eprintln!("kaf-desktop: {e}");
             return ExitCode::from(2);
         }
     };
@@ -295,7 +323,8 @@ fn main() -> ExitCode {
                     title: Some("kaf".into()),
                     ..Default::default()
                 }),
-                app_id: Some("kaf-app-gpui".into()),
+                app_id: Some("kaf-desktop".into()),
+                icon: Some(assets::window_icon()),
                 window_min_size: Some(size(px(900.), px(560.))),
                 ..Default::default()
             },
@@ -320,7 +349,7 @@ fn main() -> ExitCode {
             },
         );
         if let Err(e) = window {
-            eprintln!("kaf-app-gpui: cannot open window: {e:#}");
+            eprintln!("kaf-desktop: cannot open window: {e:#}");
             cx.quit();
         }
         cx.activate(true);
@@ -334,9 +363,52 @@ mod tests {
     use clap::Parser;
 
     fn parse(args: &[&str]) -> Result<Launch, String> {
-        let cli = Cli::try_parse_from(std::iter::once("kaf-app-gpui").chain(args.iter().copied()))
+        let cli = Cli::try_parse_from(std::iter::once("kaf-desktop").chain(args.iter().copied()))
             .map_err(|e| e.to_string())?;
-        launch(cli, None, None)
+        launch(cli, |_| None)
+    }
+
+    #[test]
+    fn desktop_help_and_cluster_overrides() {
+        let help = Cli::try_parse_from(["kaf-app-gpui", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("Usage: kaf-desktop"));
+        assert!(!help.contains("kaf-app-gpui"));
+        for (args, expected) in [(vec![], "staging"), (vec!["-c", "dev"], "dev")] {
+            let cli = Cli::try_parse_from(std::iter::once("kaf-desktop").chain(args)).unwrap();
+            let l = launch(cli, |k| (k == "KAF_CLUSTER").then(|| "staging".into())).unwrap();
+            assert_eq!(l.initial.cluster.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn direct_launch_rejects_unsupported_connection_overrides() {
+        for name in [
+            "KAF_BROKERS",
+            "KAF_SCHEMA_REGISTRY",
+            "KAF_KUBE_CONTEXT",
+            "KAF_KUBE_NAMESPACE",
+            "KAF_KUBECTL_PLUGIN",
+        ] {
+            let cli = Cli::try_parse_from(["kaf-desktop"]).unwrap();
+            let result = launch(cli, |k| (k == name).then(|| "1".into()));
+            assert!(result.is_err(), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_environment_does_not_fall_back_to_defaults() {
+        use std::os::unix::ffi::OsStringExt;
+        for name in ["KAF_CONFIG", "KAF_CLUSTER", "KAF_VIA"] {
+            let cli = Cli::try_parse_from(["kaf-desktop"]).unwrap();
+            let result = launch(cli, |k| {
+                (k == name).then(|| std::ffi::OsString::from_vec(vec![0xff]))
+            });
+            assert_eq!(result.err(), Some(format!("{name} must be valid UTF-8")));
+        }
     }
 
     #[test]

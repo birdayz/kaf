@@ -9,8 +9,8 @@ use super::*;
 use crate::source::Backend;
 use crate::store::{Batch, Chip};
 
-struct Rig {
-    view: Entity<KafApp>,
+pub(super) struct Rig {
+    pub(super) view: Entity<KafApp>,
     cmds: mpsc::UnboundedReceiver<Cmd>,
 }
 
@@ -25,7 +25,10 @@ fn entry(name: &str, read_only: bool) -> ClusterEntry {
     }
 }
 
-fn setup<'a>(cx: &'a mut TestAppContext, cluster: &str) -> (Rig, &'a mut gpui::VisualTestContext) {
+pub(super) fn setup<'a>(
+    cx: &'a mut TestAppContext,
+    cluster: &str,
+) -> (Rig, &'a mut gpui::VisualTestContext) {
     cx.update(|cx| {
         cx.set_global(Theme::dark());
         crate::input::bind_keys(cx);
@@ -67,7 +70,7 @@ impl Rig {
         out
     }
 
-    fn drain_raw(&mut self) -> Vec<Cmd> {
+    pub(super) fn drain_raw(&mut self) -> Vec<Cmd> {
         let mut out = Vec::new();
         while let Ok(c) = self.cmds.try_recv() {
             out.push(c);
@@ -1047,95 +1050,190 @@ async fn schema_history_fetches_the_writer_and_real_predecessors_outside_the_win
 
 #[gpui::test]
 fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAppContext) {
-    use kaf_core::schema_admin::ActionKind;
-    let (mut rig, cx) = setup(cx, "dev");
+    use kaf_core::codec::{RegistryClient, RegistryConfig};
+    use kaf_core::schema_admin::ActionKind::{Delete, Purge};
+    use serde_json::json;
+
+    const SUBJECT: &str = "s-000-value";
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Like Confluent, the version DELETE returns a number (not the array
+    // returned by subject deletion). Only v2 changes, never its live siblings.
+    let state = std::sync::Mutex::new(None);
+    let mock = rt.block_on(kaf_testkit::registry::serve_with(move |method, target, _, body| {
+        let mut state = state.lock().unwrap();
+        assert!(body.is_empty());
+        let data = match (method, target) {
+            ("DELETE", "/subjects/s-000-value/versions/2") if state.is_none() => {
+                *state = Some(Delete);
+                json!(2)
+            }
+            ("DELETE", "/subjects/s-000-value/versions/2?permanent=true") if *state == Some(Delete) => {
+                *state = Some(Purge);
+                json!(2)
+            }
+            ("GET", "/subjects/s-000-value/versions") if state.is_some() => json!([1, 3]),
+            ("GET", "/subjects/s-000-value/versions?deleted=true") if *state == Some(Purge) => json!([1, 3]),
+            ("GET", "/subjects/s-000-value/versions" | "/subjects/s-000-value/versions?deleted=true") => json!([1, 2, 3]),
+            ("GET", "/subjects/s-000-value/versions/latest/referencedby") => json!([]),
+            ("GET", "/config/s-000-value") => json!({"compatibilityLevel":"BACKWARD"}),
+            ("GET", "/mode/s-000-value?defaultToGlobal=true") => json!({"mode":"READWRITE"}),
+            ("GET", path) => {
+                let suffix = path.strip_prefix("/subjects/s-000-value/versions/").unwrap();
+                let n = suffix.trim_end_matches("?deleted=true").parse::<i32>().unwrap();
+                let deleted = n == 2 && *state == Some(Delete);
+                assert!(matches!(n, 1..=3) && !(n == 2 && *state == Some(Purge)));
+                assert_eq!(suffix.ends_with("?deleted=true"), deleted);
+                json!({"subject":SUBJECT,"version":n,"id":100+n,"deleted":deleted,
+                    "schemaType":"JSON","schema":json!({"type":"object","title":format!("v{n}")}).to_string()})
+            }
+            _ => panic!("unexpected {method} {target}"),
+        };
+        (200, data.to_string(), vec![])
+    }));
+    let registry = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+    let (mut worker, mut replies) = crate::it::ctx_for(None, Some(Ok(registry.into())), false);
+    worker.cluster = 1;
+    let mut run = |cmd| {
+        match cmd {
+            Cmd::SubjectDetail(1, req, name, deleted, pin) => {
+                rt.block_on(crate::admin::subject_detail(
+                    worker.clone(),
+                    req,
+                    name,
+                    deleted,
+                    pin,
+                ));
+            }
+            Cmd::SchemaAction(1, req, action) => {
+                rt.block_on(crate::admin::schema_action(worker.clone(), req, action));
+            }
+            _ => panic!("unexpected worker command: {cmd:?}"),
+        }
+        replies.try_recv().unwrap()
+    };
     let list = |req, n| Msg::Subjects {
         cluster: 1,
         req,
         context: None,
         result: Ok(subjects(n)),
     };
-    let detail = |req, n| {
-        let mut d = schema_versions();
-        d.versions.truncate(n);
-        Msg::SubjectDetail {
-            cluster: 1,
-            req,
-            name: "s-000-value".into(),
-            result: Ok(d),
-        }
-    };
-    let (enrichment, before_list, before_detail) = rig.view.update_in(cx, |app, w, cx| {
+    let (mut rig, cx) = setup(cx, "dev");
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
         app.synthetic = false;
-        app.open_subject("s-000-value", None, w, cx);
-        let enrichment = app.schemas.req;
-        app.handle(list(enrichment, 2), cx);
-        app.handle(detail(app.subject.as_ref().unwrap().req, 3), cx);
-        app.request_subjects();
-        app.request_subject();
-        (
-            enrichment,
-            app.schemas.req,
-            app.subject.as_ref().unwrap().req,
-        )
+        app.open_subject(SUBJECT, None, w, cx);
+    });
+    let [Cmd::ListSubjects(1, initial, None), read]: [Cmd; 2] = rig.drain_raw().try_into().unwrap()
+    else {
+        panic!("expected initial reads")
+    };
+    let first = run(read);
+    rig.view.update_in(cx, |app, _, cx| {
+        app.handle(list(initial, 1), cx);
+        app.handle(first, cx);
     });
     cx.run_until_parked();
     rig.drain();
-    cx.simulate_keystrokes("a down down down down down");
-    cx.simulate_keystrokes("tab tab");
-    cx.simulate_input("s-000-value");
-    cx.dispatch_action(Submit);
-    let [Cmd::SchemaAction(1, write, action)]: [Cmd; 1] = rig.drain_raw().try_into().unwrap()
-    else {
-        panic!("missing delete");
-    };
-    assert_eq!(action.kind, ActionKind::Delete);
-    rig.view.update_in(cx, |app, _, cx| {
-        app.handle(
-            Msg::SchemaResult {
-                cluster: 1,
-                req: write,
-                result: Ok("deleted".into()),
-            },
-            cx,
+    for (kind, keys) in [
+        (Delete, "a down down down down down"),
+        (Purge, "a up up up up"),
+    ] {
+        let show_deleted = kind == Purge;
+        if show_deleted {
+            rig.view.update_in(cx, |app, _, _| {
+                app.subject.as_mut().unwrap().show_deleted = true;
+                app.request_subject();
+            });
+            let [read]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+            let history = run(read);
+            rig.view.update_in(cx, |app, _, cx| app.handle(history, cx));
+        }
+        cx.simulate_keystrokes("down"); // v3 -> v2, not the latest
+        let enrichment = rig.view.update_in(cx, |app, _, _| {
+            let v = app.subject.as_ref().unwrap().version().unwrap();
+            assert_eq!((v.version, v.deleted), (2, show_deleted));
+            let enrichment = app.schemas.req;
+            app.request_subjects();
+            app.request_subject();
+            enrichment
+        });
+        let [Cmd::ListSubjects(1, before_list, None), read]: [Cmd; 2] =
+            rig.drain_raw().try_into().unwrap()
+        else {
+            panic!("missing pre-write refresh")
+        };
+        let late = run(read); // delay delivery until both post-write reads have arrived
+        cx.simulate_keystrokes(keys);
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input(SUBJECT);
+        cx.dispatch_action(Submit);
+        let [write]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        let Cmd::SchemaAction(1, _, action) = &write else {
+            panic!("missing {kind:?}")
+        };
+        assert_eq!(action.kind, kind);
+        assert_eq!(action.values, [SUBJECT, "2", SUBJECT]);
+        let reply = run(write);
+        let Msg::SchemaResult { result, .. } = &reply else {
+            panic!("missing action result")
+        };
+        assert!(result.is_ok(), "{result:?}");
+        rig.view.update_in(cx, |app, _, cx| app.handle(reply, cx));
+        let [Cmd::ListSubjects(1, after_list, None), refresh]: [Cmd; 2] =
+            rig.drain_raw().try_into().unwrap()
+        else {
+            panic!("expected both post-write refreshes")
+        };
+        assert!(after_list > before_list);
+        assert!(
+            matches!(&refresh, Cmd::SubjectDetail(1, req, name, deleted, Some(2))
+            if *req > after_list && name == SUBJECT && *deleted == show_deleted)
         );
-    });
-    let [
-        Cmd::ListSubjects(1, after_list, None),
-        Cmd::SubjectDetail(1, after_detail, _, false, Some(3)),
-    ]: [Cmd; 2] = rig.drain_raw().try_into().unwrap()
-    else {
-        panic!("expected both post-delete refreshes");
-    };
-    assert!(after_list > before_list && after_detail > before_detail);
-    rig.view.update_in(cx, |app, _, cx| {
-        app.handle(
-            Msg::SubjectInfos {
-                cluster: 1,
-                generation: enrichment,
-                infos: vec![(
-                    "s-001-value".into(),
-                    SubjectInfo {
-                        format: "avro".into(),
-                        latest: 3,
-                        id: 33,
-                        references: 0,
-                    },
-                )],
-            },
-            cx,
+        let fresh = run(refresh);
+        rig.view.update_in(cx, |app, _, cx| {
+            app.handle(
+                Msg::SubjectInfos {
+                    cluster: 1,
+                    generation: enrichment,
+                    infos: vec![(
+                        SUBJECT.into(),
+                        SubjectInfo {
+                            format: "json".into(),
+                            latest: 3,
+                            id: 103,
+                            references: 0,
+                        },
+                    )],
+                },
+                cx,
+            );
+            assert!(app.schemas.infos.is_empty());
+            app.handle(fresh, cx);
+            app.handle(list(after_list, 1), cx);
+            app.handle(list(before_list, 2), cx);
+            app.handle(late, cx);
+            assert_eq!(app.schemas.view.len(), 1);
+            let s = app.subject.as_ref().unwrap();
+            assert!(!s.loading && s.error.is_none());
+            let versions = &s.detail.as_ref().unwrap().versions;
+            assert_eq!(
+                versions
+                    .iter()
+                    .map(|v| (v.version, v.deleted))
+                    .collect::<Vec<_>>(),
+                [(1, false), (3, false)]
+            );
+            assert_eq!(s.version().unwrap().version, 3);
+        });
+        assert!(
+            matches!(rig.drain_raw().as_slice(), [Cmd::EnrichSubjects(1, names, g)] if names == &[SUBJECT] && *g == after_list)
         );
-        assert!(app.schemas.infos.is_empty());
-        app.handle(detail(after_detail, 2), cx);
-        app.handle(list(after_list, 1), cx);
-        app.handle(list(before_list, 2), cx);
-        app.handle(detail(before_detail, 3), cx);
-        assert_eq!(app.schemas.view.len(), 1);
-        assert_eq!(app.subject.as_ref().unwrap().version().unwrap().version, 2);
-    });
-    assert!(
-        matches!(rig.drain_raw().as_slice(), [Cmd::EnrichSubjects(1, names, g)] if names.len() == 1 && *g == after_list)
-    );
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape escape");
+    }
 }
 
 #[gpui::test]
@@ -2093,6 +2191,119 @@ fn missing_writer_version_is_not_replaced_by_latest() {
     state.apply(schema_versions());
     assert!(state.version().is_none());
     assert!(state.error.unwrap().message.contains("v4"));
+}
+
+#[gpui::test]
+fn schema_chip_escape_retries_failed_list_and_discards_pending_detail(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    rig.view.update_in(cx, |app, _, cx| {
+        app.open_topic_at("orders", 1, None, cx);
+        let session = app.session;
+        let mut batch = Batch::with_capacity(1, 64);
+        batch.push(0, 0, 0, None, Some(b"{}"), None).value_chip = Some(
+            Chip {
+                format: "avro".into(),
+                id: Some(103),
+                subject: Some("orders-value".into()),
+                version: Some(3),
+                ..Default::default()
+            }
+            .into(),
+        );
+        app.handle(Msg::Records { session, batch }, cx);
+        app.handle(Msg::Loaded { session }, cx);
+    });
+    cx.run_until_parked();
+    rig.drain();
+    cx.simulate_keystrokes("s");
+    let [
+        Cmd::Close,
+        Cmd::ListSubjects(1, list, None),
+        Cmd::SubjectDetail(1, detail, name, false, Some(3)),
+    ]: [Cmd; 3] = rig.drain_raw().try_into().unwrap()
+    else {
+        panic!("expected a list and a pinned writer read")
+    };
+    assert_eq!(name, "orders-value");
+    rig.view.update_in(cx, |app, _, cx| {
+        app.handle(
+            Msg::Subjects {
+                cluster: 1,
+                req: list,
+                context: None,
+                result: Err(Failure::error("Registry unavailable", vec![])),
+            },
+            cx,
+        );
+        assert!(app.view == View::Subject && app.subject.as_ref().unwrap().loading);
+        assert!(!app.schemas.loading && app.schemas.error.is_some());
+    });
+    cx.simulate_keystrokes("escape");
+    let [Cmd::ListSubjects(1, retry, None)]: [Cmd; 1] = rig.drain_raw().try_into().unwrap() else {
+        panic!("Escape should retry the missing list")
+    };
+    assert!(retry > detail && retry > list);
+    rig.view.update_in(cx, |app, _, cx| {
+        assert!(app.view == View::Schemas && app.subject.is_none());
+        assert!(app.schemas.loading);
+        let mut writer = schema_versions();
+        writer.versions.retain(|v| !v.deleted);
+        writer.version_count = writer.versions.len();
+        app.handle(
+            Msg::SubjectDetail {
+                cluster: 1,
+                req: detail,
+                name: name.clone(),
+                result: Ok(writer),
+            },
+            cx,
+        );
+        assert!(app.view == View::Schemas && app.subject.is_none());
+        assert!(app.schemas.loading && app.schemas.req == retry);
+        app.handle(
+            Msg::Subjects {
+                cluster: 1,
+                req: retry,
+                context: None,
+                result: Ok(SubjectsSnapshot {
+                    subjects: vec![name],
+                    ..subjects(0)
+                }),
+            },
+            cx,
+        );
+        assert!(!app.schemas.loading && app.schemas.error.is_none());
+        assert_eq!(app.schemas.name_at(0), Some("orders-value"));
+    });
+    assert!(
+        matches!(rig.drain_raw().as_slice(), [Cmd::EnrichSubjects(1, names, g)]
+        if names == &["orders-value"] && *g == retry)
+    );
+}
+
+#[gpui::test]
+fn missing_startup_topic_never_opens_the_first_topic(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    rig.view.update_in(cx, |app, _, cx| {
+        app.auto_open = Some("missing".into());
+        app.handle(
+            Msg::Topics {
+                cluster: app.cluster,
+                result: Ok(vec![TopicRow {
+                    name: "orders".into(),
+                    partitions: 1,
+                    replicas: 1,
+                    records: None,
+                    rate: None,
+                    spark: [0; 12],
+                }]),
+                elapsed: Duration::ZERO,
+            },
+            cx,
+        );
+        assert!(app.msgs.is_none() && app.view == View::Topics);
+        assert!(app.toast.as_ref().unwrap().0.contains("missing"));
+    });
 }
 
 #[gpui::test]

@@ -12,7 +12,7 @@ on:
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
-      - "crates/kaf-app*/**"
+      - "crates/kaf-app-gpui/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "assets/brand/**"
@@ -26,7 +26,7 @@ on:
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
-      - "crates/kaf-app*/**"
+      - "crates/kaf-app-gpui/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "assets/brand/**"
@@ -73,7 +73,9 @@ jobs:
           ruby -c rendered/kaf.rb
           ruby -c rendered/kaf-desktop.rb
           scripts/ci/apt-install.sh desktop-file-utils
-          desktop-file-validate packaging/desktop/kaf-desktop.desktop
+          desktop-file-validate dist/kaf-desktop_v0.0.0-ci.desktop
+          cmp packaging/desktop/kaf-desktop.desktop dist/kaf-desktop_v0.0.0-ci.desktop
+          cmp assets/brand/icon-256.png dist/kaf-desktop_v0.0.0-ci.png
       - name: The Krew manifest has what the index requires
         run: python3 scripts/ci/check-krew.py packaging/krew/kaf.yaml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -276,8 +278,7 @@ jobs:
           docker buildx build --target prebuilt --platform linux/amd64 --load -t kaf:prebuilt .
           docker run --rm kaf:prebuilt --version
 
-  # The desktop app: the AppImage is built the way release.yml builds it, in ubuntu:22.04.
-  # The desktop crate (kaf-app*) must exist: the job fails without it instead of skipping.
+  # Build the GPUI app in ubuntu:22.04, just like release.yml.
   desktop-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -285,17 +286,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: The desktop crate
-        id: crate
-        run: |
-          app=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '[.packages[] | select(.name | test("^kaf-app")) | .name][0] // ""')
-          echo "app=$app" >> "$GITHUB_OUTPUT"
-          [ -n "$app" ] || { echo "::error::no kaf-app* crate in the workspace: nothing to package"; exit 1; }
       - name: Build and check the AppImage
-        env:
-          APP_PACKAGE: ${{ steps.crate.outputs.app }}
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e TAG=v0.0.0-ci -e APP_PACKAGE -e OUT=dist \
+          docker run --rm -v "$PWD:/src" -w /src -e TAG=v0.0.0-ci -e OUT=dist \
             ubuntu:22.04 packaging/desktop/linux/build-in-container.sh
           sudo chown -R "$(id -u):$(id -g)" dist
           packaging/desktop/linux/check-appimage.sh dist/kaf-desktop_v0.0.0-ci_linux_amd64.AppImage

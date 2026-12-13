@@ -155,7 +155,14 @@ Implementation notes (records, amended with the implementation):
 | `completion bash\|zsh\|fish\|powershell` | same | Δ | also `elvish`. Prints a small registration script (clap_complete dynamic completion: the shell calls `COMPLETE=SHELL kaf -- ...` on TAB), so subcommands, flags and the names of clusters (from the config, no network), topics and groups (1.5 s deadline, cached 30 s, failures cached 10 s, silent) complete. kaf 0.2's static scripts are gone (audit X4) |
 | | `schema ...`, `schemas` | + | Schema Registry management (RFC 0005) |
 | | `ui` | + | TUI (RFC 0003) |
+| | `desktop` | + | Launch the GPUI desktop app (RFC 0003); `--synthetic` uses generated data and `--help` shows app options |
 | | `mcp` | + | MCP server (RFC 0004) |
+
+`kaf desktop` passes `--config`, `-c`/`--cluster` and `--via` to the app. Place
+desktop-specific options after `desktop`. Use a saved cluster profile for broker and
+Schema Registry addresses: the launcher rejects `--brokers`, `--schema-registry`,
+`--kube-context`, `--kube-namespace`, their environment variables and `kubectl kaf`
+plugin mode rather than silently ignoring a connection setting.
 
 ## Configuration file
 

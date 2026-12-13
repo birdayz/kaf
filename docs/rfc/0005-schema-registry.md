@@ -74,9 +74,13 @@ rules, migration rules, CEL conditions/transforms, field-level encryption).
   and rule summaries. They redact sensitive properties and omit rule expressions,
   parameters, actions and documentation. Export files retain full contracts so
   import can register them without replacing secrets with display placeholders.
-- Registry diagnostics retain HTTP status and registry error codes. They omit
-  server messages, response excerpts and invalid JSON values because providers
-  can echo the full contract, including sensitive properties, on failure.
+- Registry request errors and decoder warnings retain HTTP status and registry
+  error codes. They omit server messages, response excerpts and invalid JSON
+  values because providers can echo sensitive properties on failure.
+- A successful compatibility check can report that the schema is incompatible.
+  Checks and registration previews include the registry’s verbose compatibility
+  messages verbatim. These can contain the previous schema. Treat the results
+  as private, including structured output and tool responses.
 - kaf does **not** execute rules in 2.0. When a record's schema has encryption rules,
   encrypted fields are shown as `<encrypted>` with a note, instead of garbage.
   Executing CEL/migration rules and CSFLE decryption (KMS access) are 2.x candidates.

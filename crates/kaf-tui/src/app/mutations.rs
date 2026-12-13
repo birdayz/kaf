@@ -302,6 +302,17 @@ impl App {
             Some(Overlay::Plan(p)) => p.busy && p.req == Some(id),
             _ => false,
         };
+        // A failed import can leave already-registered dependencies. Drop
+        // stale snapshots even if the submitting form was dismissed.
+        if matches!(&pending, Some(Mutation::Schema(action)) if action.kind.writes_registry()) {
+            self.schemas = super::Loadable::new(self.now);
+            self.registry.contexts.clear();
+            if let Some((_, detail)) = &mut self.subject {
+                *detail = super::Loadable::new(self.now);
+            }
+            self.cache.remove(&ListId::Schemas);
+            self.cache.remove(&ListId::Versions);
+        }
         let mut effects = Vec::new();
         match result {
             Ok(msg) => {
@@ -316,14 +327,6 @@ impl App {
                     } else {
                         // A lookup can include a full contract. Never paste it into a toast.
                         self.toast(ToastKind::Info, format!("{title}: finished"));
-                    }
-                    if action.kind.writes_registry() {
-                        self.schemas = super::Loadable::new(self.now);
-                        if let Some((_, detail)) = &mut self.subject {
-                            *detail = super::Loadable::new(self.now);
-                        }
-                        self.cache.remove(&ListId::Schemas);
-                        self.cache.remove(&ListId::Versions);
                     }
                     return effects;
                 }

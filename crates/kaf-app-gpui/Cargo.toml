@@ -16,6 +16,7 @@ path = "src/main.rs"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 clap.workspace = true
+image.workspace = true
 kaf-core.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

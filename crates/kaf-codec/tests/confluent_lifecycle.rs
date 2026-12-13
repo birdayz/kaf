@@ -33,7 +33,28 @@ fn api_error<T: std::fmt::Debug>(result: Result<T, RegistryError>, code: i64) ->
     let RegistryError::Api { message, .. } = error else {
         panic!("expected a registry error, got {error}");
     };
-    assert!(!message.is_empty());
+    // The local explanation should identify the target and the corrective
+    // action even though the provider’s original text is not safe to print.
+    let hint = match code {
+        40401 => "subject not found",
+        40402 => "version not found",
+        40403 => "schema not found",
+        40404 => "subject already soft-deleted",
+        40405 => "soft-delete the subject before deleting it permanently",
+        40406 => "version already soft-deleted",
+        40407 => "soft-delete the version before deleting it permanently",
+        40408 => "no compatibility setting",
+        40409 => "no mode setting",
+        40901 => "kaf schema check",
+        42201 => "schema type and references",
+        42202 => "invalid version",
+        42203 => "invalid compatibility level",
+        42204 => "invalid registry mode",
+        42205 => "not permitted in the current registry mode",
+        42206 => "other schemas still reference this schema",
+        _ => panic!("missing lifecycle hint for {code}"),
+    };
+    assert!(message.contains(hint), "error {code}: {message}");
     message
 }
 

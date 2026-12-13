@@ -875,6 +875,60 @@ async fn schema_tools_redact_contracts_and_do_not_guess_a_registered_version() {
     );
 }
 
+/// F13: with a named configured context, bare names mean that context on
+/// input, so default-context subjects must come out as `:.:name` (list, get,
+/// delete dry run, used_by) and feeding them back must hit the default context.
+#[tokio::test]
+async fn default_context_subjects_round_trip_under_a_named_context() {
+    use kaf_testkit::registry::{route, serve};
+    let info = json!({"subject":"orders","id":7,"version":1,"schema":"\"string\""}).to_string();
+    let m = serve(vec![
+        route("GET", "/subjects", 200, r#"["orders",":.billing:orders"]"#),
+        route("GET", "/subjects/orders/versions/latest", 200, &info),
+        route("GET", "/subjects/orders/versions", 200, "[1]"),
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7",
+            404,
+            r#"{"error_code":40403,"message":"Schema not found"}"#,
+        ),
+        route("GET", "/schemas/ids/7", 200, &info),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"orders","version":1}]"#,
+        ),
+    ])
+    .await;
+    let cfg = format!(
+        "current-cluster: dev\nclusters:\n  - name: dev\n    brokers: ['127.0.0.1:1']\n    schema-registry-url: '{}'\n    schema-registry:\n      context: .billing\n",
+        m.url
+    );
+    let c = connect(&cfg, Selection::default(), Tier::Admin).await;
+    let listed = ok(&call(&c, "list_schemas", json!({"context": "."})).await);
+    let name = listed["subjects"][0]["subject"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(name, ":.:orders", "{listed}");
+    let got = ok(&call(&c, "get_schema", json!({"subject": name})).await);
+    assert_eq!(got["subject"], ":.:orders");
+    let by_id = ok(&call(&c, "get_schema", json!({"id": 7})).await);
+    assert_eq!(by_id["used_by"][0]["subject"], ":.:orders", "{by_id}");
+    let del = ok(&call(
+        &c,
+        "delete_schema",
+        json!({"subject": name, "dry_run": true}),
+    )
+    .await);
+    assert_eq!(del["subject"], ":.:orders");
+    assert_eq!(del["deleted"], false);
+    let reqs = m.recorded.requests.lock().unwrap().join("\n");
+    assert!(!reqs.contains("billing:orders"), "{reqs}");
+    assert!(!reqs.contains("DELETE"), "{reqs}");
+}
+
 #[tokio::test]
 async fn schema_tools_and_decoding_against_registry() {
     let (Some(brokers), Some(registry)) = (

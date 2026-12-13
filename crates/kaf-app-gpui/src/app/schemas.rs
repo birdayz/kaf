@@ -365,7 +365,11 @@ impl SubjectState {
                     "{} v{want} was not found. It may have been deleted.",
                     self.name
                 ),
-                vec!["Go back to Schemas and open the subject to browse its versions.".into()],
+                vec![if self.show_deleted {
+                    "Go back to Schemas and open the subject to browse its versions.".into()
+                } else {
+                    "Try Show deleted to include soft-deleted versions.".into()
+                }],
             ));
             return;
         }
@@ -405,10 +409,12 @@ impl SubjectState {
         self.schema_lines = line_cells(&cur.format, &cur_text, ChangeTag::Equal);
         self.contract_lines = line_cells("json", &cur.contract, ChangeTag::Equal);
         let Some(other) = base else {
-            self.diff_note = Some(if !self.compare_latest {
+            self.diff_note = Some(if self.compare_latest {
+                "This is the latest version.".into()
+            } else if cur.version == 1 {
                 "This is the first version; there is nothing to compare with.".into()
             } else {
-                "This is the latest version.".into()
+                "No earlier version is visible to compare with.".into()
             });
             return;
         };
@@ -1507,12 +1513,40 @@ impl KafApp {
         let Some(st) = self.subject.as_ref() else {
             return div().into_any_element();
         };
+        // A missing active writer (including a fully soft-deleted subject)
+        // must not hide the control that can retrieve its history.
+        let deleted_button = button(
+            t,
+            "show-deleted",
+            "Show deleted",
+            None,
+            if st.show_deleted {
+                BtnKind::Primary
+            } else {
+                BtnKind::Default
+            },
+            true,
+        )
+        .debug_selector(|| "show-deleted".into())
+        .role(Role::Button)
+        .aria_label("Show deleted")
+        .aria_selected(st.show_deleted)
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if let Some(s) = this.subject.as_mut() {
+                s.show_deleted = !s.show_deleted;
+                this.request_subject();
+                cx.notify();
+            }
+        }));
         let Some(d) = st.detail.as_ref() else {
             let body = match &st.error {
                 Some(f) => failure_view(t, f),
                 None => skeleton(t, 10).into_any_element(),
             };
             return div()
+                .id("subject-detail")
+                .key_context("Browse")
+                .track_focus(&self.browse_focus)
                 .flex_1()
                 .min_h_0()
                 .flex()
@@ -1521,9 +1555,18 @@ impl KafApp {
                     div()
                         .px_6()
                         .pt_4()
-                        .text_size(px(size::XL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(st.name.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(size::XL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(st.name.clone()),
+                        )
+                        .child(deleted_button),
                 )
                 .child(body)
                 .into_any_element();
@@ -1594,29 +1637,7 @@ impl KafApp {
                     .items_center()
                     .gap_2()
                     .child(self.registry_button(t, cx))
-                    .child(
-                        button(
-                            t,
-                            "show-deleted",
-                            "Show deleted",
-                            None,
-                            if st.show_deleted {
-                                BtnKind::Primary
-                            } else {
-                                BtnKind::Default
-                            },
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                if let Some(s) = this.subject.as_mut() {
-                                    s.show_deleted = !s.show_deleted;
-                                }
-                                this.request_subject();
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .child(deleted_button)
                     .child(
                         button(
                             t,
@@ -2259,4 +2280,75 @@ fn render_code_line(
                 .child(json_text(t, c.text.clone(), &c.spans, extra)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detail(version: i32, deleted: bool) -> SubjectDetail {
+        SubjectDetail {
+            versions: vec![SchemaVersion {
+                version,
+                deleted,
+                format: "json".into(),
+                schema: "{}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn previous_does_not_call_an_oldest_survivor_the_first_version() {
+        let mut st = SubjectState::new("orders".into(), None);
+        st.apply(detail(2, false));
+        assert!(
+            st.diff_note
+                .as_deref()
+                .unwrap()
+                .contains("No earlier version is visible")
+        );
+        st.apply(detail(1, false));
+        assert!(st.diff_note.as_deref().unwrap().contains("first version"));
+        st.compare_latest = true;
+        st.recompute();
+        assert!(st.diff_note.as_deref().unwrap().contains("latest version"));
+    }
+
+    // GPUI records debug selectors only in debug builds.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn show_deleted_retries_a_missing_pinned_writer(cx: &mut gpui::TestAppContext) {
+        let (mut rig, cx) = crate::app::tests::setup(cx, "dev");
+        for active in [
+            Ok(detail(2, false)),
+            Err(Failure::error("subject not found", vec![])),
+        ] {
+            rig.view.update_in(cx, |app, w, cx| {
+                app.open_subject("orders", Some(1), w, cx);
+                let req = app.subject.as_ref().unwrap().req;
+                app.on_subject_detail(1, req, "orders".into(), active);
+                assert!(app.subject.as_ref().unwrap().version().is_none());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            rig.drain_raw();
+            let bounds = cx.debug_bounds("show-deleted").expect("history control");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            let [Cmd::SubjectDetail(1, req, name, true, Some(1))]: [Cmd; 1] =
+                rig.drain_raw().try_into().unwrap()
+            else {
+                panic!("expected a deleted-inclusive retry for the same pin");
+            };
+            assert_eq!(name, "orders");
+            rig.view.update_in(cx, |app, _, _| {
+                app.on_subject_detail(1, req, name, Ok(detail(1, true)));
+                let st = app.subject.as_ref().unwrap();
+                assert!(st.error.is_none() && st.show_deleted);
+                assert!(st.version().unwrap().deleted);
+                assert_eq!(st.version().unwrap().version, 1);
+            });
+        }
+    }
 }

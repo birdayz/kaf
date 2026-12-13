@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">A CLI and terminal UI for Apache Kafka and Redpanda. No JVM required.</p>
+<p align="center">A CLI, terminal UI and desktop app for Apache Kafka and Redpanda. No JVM required.</p>
 
 <p align="center">
   <a href="https://github.com/birdayz/kaf/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/birdayz/kaf/actions/workflows/ci.yml/badge.svg"></a>
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://nerden.de/kaf/">Documentation</a> · <a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="docs/user-guide.md">User guide</a> · <a href="docs/migrating-from-0.2.md">Migrating from 0.2</a>
+  <a href="https://nerden.de/kaf/">Documentation</a> · <a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="docs/user-guide.md">User guide</a> · <a href="#desktop-app">Desktop app</a> · <a href="docs/migrating-from-0.2.md">Migrating from 0.2</a>
 </p>
 
 <p align="center">
@@ -43,14 +43,16 @@ Add `~/.local/bin` to your `PATH` if needed, then run `kaf --version`.
 
 ### Developers: kaf 2 alpha
 
-The examples below use **kaf 2**, including the terminal UI and Schema Registry commands.
-The stable packages do not include these features. To build the alpha with [Rust](https://rustup.rs/) 1.95 or newer:
+The examples below use **kaf 2**, which is not yet released. The stable CLI does not include
+the terminal UI, desktop app or Schema Registry commands. To build the CLI and terminal UI
+with [Rust](https://rustup.rs/) 1.95 or newer:
 
 ```sh
 cargo install --git https://github.com/birdayz/kaf --locked kaf
 ```
 
 Run `kaf --version` to check which binary is on your `PATH`, then try `kaf ui --demo` without a broker.
+For `kaf desktop`, [build the CLI and desktop app together](docs/gui-spikes/gpui.md#run-it).
 
 ## Quick start
 
@@ -90,13 +92,16 @@ Run `kaf ui`, select a topic and press `m` to browse messages. Press `/` to sear
   <img alt="kaf ui: message browser of an Avro topic with the schema chip and the folded record pane" src="docs/img/tui-messages.png" width="760">
 </p>
 
-## Desktop preview
+## Desktop app
 
-Browse messages, compare schemas and preview offset resets in the [native desktop app](docs/gui-spikes/gpui.md).
-To try it with sample data, install the [build dependencies](docs/ci.md#desktop-app-gpui) and run this from a checkout:
+Run `kaf desktop` to browse the same clusters as the CLI. Open a topic to inspect messages,
+compare schema versions or edit a copy of a record. In **Consumer groups**, open a group
+and select a partition to inspect records near its committed offset.
+
+[Build the desktop app](docs/gui-spikes/gpui.md#run-it), then try it from the checkout without a broker:
 
 ```sh
-cargo run --release -p kaf-app-gpui -- --synthetic
+./target/release/kaf desktop --synthetic --cluster staging --open orders
 ```
 
 ![kaf desktop message browser with schema chips and record detail](docs/gui-spikes/img/gpui-messages-chips-dark.png)

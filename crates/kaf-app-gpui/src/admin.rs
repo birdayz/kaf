@@ -790,6 +790,17 @@ fn registry_failure(e: &RegistryError, r: &RegistryClient) -> Failure {
                 "Check the registry's logs, or its Kafka storage topic.".to_string(),
             ],
         ),
+        RegistryError::Api {
+            status: 404,
+            code: Some(40401),
+            ..
+        } => (
+            FailureKind::Error,
+            vec![
+                "Check the subject and context. Use Show deleted to include soft-deleted versions."
+                    .into(),
+            ],
+        ),
         RegistryError::Api { status: 404, .. } => (
             FailureKind::Error,
             vec![format!(
@@ -923,11 +934,27 @@ async fn list_subjects_inner(
     let fail = |e: RegistryError| registry_failure(&e, &r);
     let mut subjects = r.subjects(context, false).await.map_err(fail)?;
     subjects.sort();
+    // Settings for a named context live on its root (:.ctx:). All and the
+    // default context use the global endpoints. Some registries return 404
+    // for an unset root despite defaultToGlobal; never fall back on denial.
+    let root = context
+        .map(Subject::context_root)
+        .filter(|s| !s.is_default_context());
+    let compatibility = match r.compatibility_level(root.as_ref(), true).await {
+        Err(e) if root.is_some() && e.is_not_found() => {
+            r.compatibility_level(None, false).await.ok()
+        }
+        result => result.ok(),
+    };
+    let mode = match r.mode(root.as_ref(), true).await {
+        Err(e) if root.is_some() && e.is_not_found() => r.mode(None, false).await.ok(),
+        result => result.ok(),
+    };
     Ok(SubjectsSnapshot {
         url: r.url(),
         subjects,
-        compatibility: r.compatibility_level(None, true).await.ok(),
-        mode: r.mode(None, true).await.ok(),
+        compatibility,
+        mode,
         contexts: r.contexts().await.unwrap_or_default(),
         elapsed: Duration::ZERO,
     })
@@ -1036,7 +1063,12 @@ async fn subject_detail_inner(
     let r = registry_of(ctx)?;
     let fail = |e: RegistryError| registry_failure(&e, &r);
     let subject = Subject::parse(name, None);
-    let mut live = r.versions(&subject, false).await.map_err(fail)?;
+    let mut live = match r.versions(&subject, false).await {
+        // After the last soft delete Confluent reports subject-not-found on
+        // the active route. The deleted-inclusive read below is authoritative.
+        Err(e) if show_deleted && e.is_not_found() && e.error_code() == Some(40401) => Vec::new(),
+        result => result.map_err(fail)?,
+    };
     live.sort_unstable();
     let mut all = live.clone();
     if show_deleted {

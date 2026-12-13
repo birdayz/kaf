@@ -28,13 +28,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -f "$app/kaf-desktop.desktop" ] || fail "no desktop entry"
 grep -q '^Exec=kaf-desktop$' "$app/kaf-desktop.desktop" || fail "Exec must be kaf-desktop"
 grep -q '^Icon=kaf-desktop$' "$app/kaf-desktop.desktop" || fail "Icon must be kaf-desktop"
+grep -q '^StartupWMClass=kaf-desktop$' "$app/kaf-desktop.desktop" || fail "StartupWMClass must be kaf-desktop"
 if command -v desktop-file-validate > /dev/null; then desktop-file-validate "$app/kaf-desktop.desktop"; fi
 for size in 16 32 64 128 256 512; do
-  [ -s "$app/usr/share/icons/hicolor/${size}x${size}/apps/kaf-desktop.png" ] || fail "no ${size}px icon"
+  cmp -s "$app/usr/share/icons/hicolor/${size}x${size}/apps/kaf-desktop.png" "$here/../../../assets/brand/icon-$size.png" \
+    || fail "missing or incorrect ${size}px brand icon"
 done
-[ -e "$app/.DirIcon" ] || fail "no .DirIcon"
-cmp -s "$app/kaf-desktop.png" "$here/../../../assets/brand/icon-256.png" 2> /dev/null \
-  || echo "note: icon differs from assets/brand/icon-256.png (or the check runs outside the repository)" >&2
+cmp -s "$app/kaf-desktop.png" "$here/../../../assets/brand/icon-256.png" || fail "expected the 256px brand icon"
+cmp -s "$app/.DirIcon" "$app/kaf-desktop.png" || fail ".DirIcon must match kaf-desktop.png"
 [ -s "$app/usr/share/doc/kaf-desktop/LICENSE" ] || fail "no LICENSE"
 
 # glibc floor of everything we ship.
