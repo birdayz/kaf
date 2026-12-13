@@ -526,15 +526,15 @@ impl Registration {
                 // Fence cold plans and pending reads too. A fresh GET, never
                 // this unverified response, must establish the active writer.
                 versions.invalidate(n, VersionChange::ConflictingGets);
-            } else if self.request.attached.strong_count() != 0
+            } else if self.request.current(versions, n)
                 && let Some(identity) = versions.entries.get_mut(&n)
             {
-                // Only the generation this request was issued for can take its
-                // GUID. After a whole-subject delete the slot is a fresh
-                // refill, whose owner entry must not be replaced by a token
-                // of the dead generation.
-                identity.learn_guid(guid);
-                identity.observe_guid(&self.request.attached, context, &self.protected_inputs);
+                // Only a disclosed GUID can renew a claim. A detached reply
+                // cannot update a replacement slot or a recreated subject.
+                if guid.is_some() {
+                    identity.learn_guid(guid);
+                    identity.observe_guid(&self.request.attached, context, &self.protected_inputs);
+                }
                 versions.published(n);
             }
         }

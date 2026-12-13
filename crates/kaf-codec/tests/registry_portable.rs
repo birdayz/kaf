@@ -472,31 +472,56 @@ async fn numeric_world(
     late: &'static str,
     hold_parent: impl Fn() -> bool + Send + Sync + 'static,
 ) -> (Mock, Encoder) {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    numeric_server(Some(late), move |method, path| {
+        if matches!((method, path), ("POST", PARENT_REGISTER | PARENT_LOOKUP)) {
+            hold_parent();
+        }
+        None
+    })
+    .await
+}
 
+fn numeric_document(text: &str) -> Value {
+    json!({"schemaType":"JSON","schema":text,"references":stored(text)["references"]})
+}
+
+// The first ID read is denied. With no default disclosure the endpoint
+// stays denied unless the test explicitly supplies a reply.
+async fn numeric_server(
+    late: Option<&'static str>,
+    reply: impl Fn(&str, &str) -> Option<Value> + Send + Sync + 'static,
+) -> (Mock, Encoder) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let deny = AtomicBool::new(true);
     let parent =
         json!({"schemaType":"JSON", "schema":PARENT, "references":parent_file().references});
     let server = serve_with(move |method, path, _, _| {
+        let denied = || {
+            (
+                403,
+                r#"{"error_code":40301,"message":"denied"}"#.into(),
+                vec![],
+            )
+        };
+        if method == "GET" && path == MID_ID && deny.swap(false, Ordering::Relaxed) {
+            return denied();
+        }
+        if let Some(doc) = reply(method, path) {
+            return (200, doc.to_string(), vec![]);
+        }
         let reply = match (method, path) {
+            ("GET", MID_ID) => match late {
+                Some(text) => numeric_document(text),
+                None => return denied(),
+            },
             ("POST", REGISTER) => json!({"id":11}),
             ("GET", NUMBERED) => stored(RELATIVE),
-            ("GET", MID_ID) if deny.swap(false, Ordering::Relaxed) => {
-                return (
-                    403,
-                    r#"{"error_code":40301,"message":"denied"}"#.into(),
-                    vec![],
-                );
-            }
-            ("GET", MID_ID) => json!({"schemaType":"JSON","schema":late,
-                "references":stored(RELATIVE)["references"]}),
             ("GET", "/subjects/:.dst:integer/versions/1") => json!({"subject":":.dst:integer",
                 "version":1,"id":2,"schemaType":"JSON","schema":r#"{"type":"integer"}"#}),
             ("GET", "/subjects/:.dst:string/versions/1") => json!({"subject":":.dst:string",
                 "version":1,"id":3,"schemaType":"JSON","schema":r#"{"type":"string"}"#}),
             ("GET", "/schemas/ids/12") => parent.clone(),
             ("POST", PARENT_REGISTER | PARENT_LOOKUP) => {
-                hold_parent();
                 let mut reply = parent.clone();
                 reply["id"] = json!(12);
                 reply["version"] = json!(1);
@@ -641,6 +666,131 @@ async fn numeric_disclosure_checks_the_import_before_and_during_parent_posts() {
             enc.encode(&root, &json!("ok")).unwrap();
         }
     }
+}
+
+async fn check_numeric_parents(enc: &Encoder, held: &kaf_codec::EncodeSchema, conflict: bool) {
+    let encoded = enc.encode(held, &json!(42));
+    let fresh = enc.resolve("t", &SchemaSelector::Id(12), false, None).await;
+    if conflict {
+        numeric_conflict(encoded.unwrap_err());
+        numeric_conflict(fresh.unwrap_err());
+    } else {
+        assert_eq!(
+            enc.encode(&fresh.unwrap(), &json!(42)).unwrap(),
+            encoded.unwrap()
+        );
+    }
+}
+
+/// The two ID replies are both valid at the root. The GUID can enrich
+/// the cached reply, but cannot erase either spelling for import purposes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_disclosure_overlapping_id_reads_keep_both_spellings() {
+    for (first, late) in [
+        (RELATIVE, ROOTED),
+        (ROOTED, RELATIVE),
+        (RELATIVE, FORMATTED),
+    ] {
+        for enrich in [true, false] {
+            let (gate, hold) = response_gate();
+            let (server, enc) = numeric_server(None, move |method, path| {
+                if (method, path) != ("GET", MID_ID) {
+                    return None;
+                }
+                let delayed = hold();
+                let mut doc = numeric_document(if delayed { late } else { first });
+                if delayed == enrich {
+                    doc["guid"] = json!(GUID);
+                }
+                Some(doc)
+            })
+            .await;
+            let root = register_file(&enc, Subject::in_context("mid", "dst"), &mid()).await;
+            let parent = enc
+                .resolve("t", &SchemaSelector::Id(12), false, None)
+                .await
+                .unwrap();
+            enc.encode(&parent, &json!(42)).unwrap();
+            let reg = enc.registry();
+            let (delayed, ()) = tokio::join!(reg.schema_by_id(".dst", 11), async {
+                gate.started().await;
+                let reply = reg.schema_by_id(".dst", 11).await.unwrap();
+                assert_eq!(reply.schema, first);
+                assert_eq!(reply.guid.as_deref(), (!enrich).then_some(GUID));
+                check_numeric_parents(&enc, &parent, first == ROOTED).await;
+                gate.release();
+            });
+            assert_eq!(delayed.unwrap().schema, late);
+            let cached = reg.schema_by_id(".dst", 11).await.unwrap();
+            assert_eq!(cached.guid.as_deref(), Some(GUID));
+            assert_eq!(cached.schema, if enrich { late } else { first });
+            check_numeric_parents(&enc, &parent, first == ROOTED || late == ROOTED).await;
+            enc.encode(&root, &json!("ok")).unwrap();
+            assert_eq!(server.recorded.count("GET", MID_ID), 3);
+        }
+    }
+}
+
+// The only nonportable spelling comes from another subject. ID reads
+// stay denied, and a later agreeing selector cannot erase the disclosure.
+async fn denied_id_selectors(file_first: bool) {
+    const ALIAS: &str = "/subjects/:.dst:alias/versions/5";
+    for late in [ROOTED, FORMATTED] {
+        let (server, enc) = numeric_server(None, move |method, path| {
+            ((method, path) == ("GET", ALIAS)).then(|| {
+                let mut doc = stored(late);
+                doc["subject"] = json!(":.dst:alias");
+                doc
+            })
+        })
+        .await;
+        let selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+        let root = if file_first {
+            register_file(&enc, Subject::in_context("mid", "dst"), &mid()).await
+        } else {
+            enc.resolve("t", &selector, false, None).await.unwrap()
+        };
+        let parent = enc
+            .resolve("t", &SchemaSelector::Id(12), false, None)
+            .await
+            .unwrap();
+        enc.encode(&parent, &json!(42)).unwrap();
+        let alias = SchemaSelector::parse(":.dst:alias@5", None).unwrap();
+        let second = enc.resolve("t", &alias, false, None).await.unwrap();
+        check_numeric_parents(&enc, &parent, late == ROOTED).await;
+        let again = enc.resolve("t", &selector, false, None).await.unwrap();
+        check_numeric_parents(&enc, &parent, late == ROOTED).await;
+        // The latest selector agrees with the file. A fresh registration
+        // must still observe the earlier nonportable spelling before POST.
+        let registered = enc
+            .registry()
+            .register(&Subject::new("parent"), &parent_file(), false)
+            .await;
+        if late == ROOTED {
+            numeric_conflict(registered.unwrap_err());
+        } else {
+            assert_eq!(registered.unwrap().id, 12);
+        }
+        assert_eq!(
+            server.recorded.count("POST", PARENT_REGISTER),
+            usize::from(late != ROOTED)
+        );
+        for writer in [root, second, again] {
+            enc.encode(&writer, &json!("ok")).unwrap();
+        }
+        assert_eq!(server.recorded.count("GET", ALIAS), 1);
+        assert_eq!(server.recorded.count("GET", MID_ID), 3);
+    }
+}
+
+#[tokio::test]
+async fn numeric_disclosure_first_selector_after_file_certification() {
+    denied_id_selectors(true).await;
+}
+
+#[tokio::test]
+async fn numeric_disclosure_second_selector_for_the_same_denied_id() {
+    denied_id_selectors(false).await;
 }
 
 const GUID: &str = "6e505ab6-b6f3-6e9d-c1ad-4114614a3806";
@@ -996,5 +1146,56 @@ async fn an_abandoned_registration_that_returns_a_rooted_spelling_expires_the_pa
             server.recorded.count("GET", id_path),
             1 + usize::from(expired)
         );
+    }
+}
+
+#[tokio::test]
+async fn a_portable_numbered_receipt_checks_the_new_id_document_not_the_file_digest() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let subject = Subject::in_context("mid", "dst");
+    let file = mid();
+    for (late, portable) in [
+        (ROOTED, true),
+        (ROOTED, false),
+        (FORMATTED, true),
+        (RELATIVE, true),
+    ] {
+        let registered = AtomicBool::new(false);
+        let (server, enc) = numeric_server(Some(late), move |method, path| {
+            // File registration gets just the ID. The next POST reports version 5.
+            (method == "POST" && path == REGISTER && registered.swap(true, Ordering::Relaxed))
+                .then(|| stored(RELATIVE))
+        })
+        .await;
+        let reg = enc.registry();
+        // The ID endpoint is denied, so the first fingerprint is the file's.
+        let standalone = register_file(&enc, subject.clone(), &file).await;
+        let frame = enc.encode(&standalone, &json!("ok")).unwrap();
+        let mut plan = reg.writer_checks();
+        if portable {
+            plan.require_portable(&subject);
+        }
+        let receipt = plan.register(&subject, &file, false).await.unwrap();
+        assert_eq!((receipt.id, receipt.version), (11, Some(5)));
+        assert_eq!(server.recorded.count("GET", MID_ID), 1);
+        assert_eq!(reg.schema_by_id(".dst", 11).await.unwrap().schema, late);
+        let result = plan
+            .registration_version(&subject, &file, false, &receipt)
+            .await;
+        if portable && late == ROOTED {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, RegistryError::WriterReference(source)
+                if matches!(&**source, RegistryError::WriterConflict(name) if name == "schema ID 11")),
+                "{err:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), 5);
+        }
+        assert_eq!(enc.encode(&standalone, &json!("ok")).unwrap(), frame);
+        assert_eq!(server.recorded.count("POST", REGISTER), 2);
+        assert_eq!(server.recorded.count("GET", MID_ID), 2);
+        assert_eq!(server.recorded.count("POST", "/subjects/:.dst:mid"), 0);
     }
 }

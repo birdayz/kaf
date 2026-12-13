@@ -760,7 +760,7 @@ impl VersionStore {
                     // A verified GET stays an owner of its GUID. A rejected
                     // submission that nothing verified is no owner at all.
                     if identity.cached.is_none() {
-                        identity.claim = Arc::new(());
+                        identity.withdraw_guid();
                     }
                 }
             }
@@ -956,6 +956,15 @@ struct VersionPin {
 }
 
 impl VersionPin {
+    // Withdrawal and confirmation apply only to the claim we observed. A
+    // later explicit disclosure can establish a new claim on the same slot.
+    fn owner<'a>(&self, versions: &'a mut VersionStore) -> Option<&'a mut VersionIdentity> {
+        let identity = versions.entries.get_mut(&self.number?)?;
+        self.claim
+            .ptr_eq(&Arc::downgrade(&identity.claim))
+            .then_some(identity)
+    }
+
     fn check(&self) -> Result<(), RegistryError> {
         if self.attached.strong_count() == 0 || self.slot.strong_count() == 0 {
             return Err(self.conflict());
@@ -1047,20 +1056,20 @@ struct NumericPin {
     import: Option<Arc<NumericImport>>,
 }
 
-// A standalone certification, a selector and a later ID GET can spell the
-// same writer differently. Never memoize a comparison across those sources.
+// Accepted spellings already agree as standalone writers. Only JSON can
+// distinguish that from import equivalence. Keep a single immutable witness
+// and record if any spelling in this revision requires the standalone base.
 #[derive(Default, Debug)]
 struct NumericDocuments {
-    certified: OnceLock<TypedWriter>,
-    selector: OnceLock<TypedWriter>,
-    id: OnceLock<NumericWriter>,
+    first: OnceLock<NumericWriter>,
+    standalone_only: AtomicBool,
 }
 
 #[derive(Debug)]
 struct NumericImport {
     context: Arc<str>,
     expected: TypedWriter,
-    matches: [OnceLock<bool>; 3],
+    matches: OnceLock<bool>,
 }
 
 impl NumericPin {
@@ -1077,19 +1086,14 @@ impl NumericPin {
         if self.lease.strong_count() == 0 {
             return Err(conflict());
         }
-        if let Some(import) = &self.import {
-            let docs = &self.documents;
-            let sources = [
-                docs.certified.get().map(TypedWriter::binding),
-                docs.selector.get().map(TypedWriter::binding),
-                docs.id.get().map(NumericWriter::binding),
-            ];
-            for (source, cached) in sources.into_iter().zip(&import.matches) {
-                if let Some(binding) = source
-                    && !*cached.get_or_init(|| import.expected.matches(&import.context, binding))
-                {
-                    return Err(conflict());
-                }
+        if let Some(import) = &self.import
+            && let Some(first) = self.documents.first.get()
+        {
+            let agrees = import
+                .matches
+                .get_or_init(|| import.expected.matches(&import.context, first.binding()));
+            if !agrees || self.documents.standalone_only.load(Ordering::Acquire) {
+                return Err(conflict());
             }
         }
         Ok(())
@@ -1117,8 +1121,8 @@ impl VersionGuids {
         let before = owners.len();
         owners.retain(|owner| !owner.claim.ptr_eq(claim));
         if owners.len() != before {
-            // Withdrawal leaves the version and its document alive. A cached
-            // comparison cannot detect this change from weak tokens alone.
+            // Invalidate cached agreement as soon as the owner leaves the
+            // list, before the version slot rotates its claim token.
             self.revision.fetch_add(1, Ordering::Release);
         }
     }
@@ -1267,6 +1271,10 @@ impl ObservedGuid {
         let Some(owner) = &cache.witness else {
             return Ok(known);
         };
+        #[cfg(test)]
+        if let Some(publish) = tests::DURING_OWNER_CHECK.take() {
+            publish();
+        }
         if known.is_some_and(|guid| guid != owner.guid) {
             return Err(RegistryError::WriterConflict("schema GUID".into()));
         }
@@ -1290,16 +1298,6 @@ impl GuidEvidence {
     /// The agreed GUID and whether it rests only on live owner claims
     /// (provisional: it can disappear again when those owners retire).
     fn resolve(&self) -> Result<(Option<Uuid>, bool), RegistryError> {
-        self.resolve_with(|known| match &self.observed {
-            Some(watch) => watch.value(known),
-            None => Ok(known),
-        })
-    }
-
-    fn resolve_with(
-        &self,
-        agree: impl FnOnce(Option<Uuid>) -> Result<Option<Uuid>, RegistryError>,
-    ) -> Result<(Option<Uuid>, bool), RegistryError> {
         let mut guid = self.known;
         for value in self
             .version
@@ -1314,7 +1312,10 @@ impl GuidEvidence {
         }
         // A cell filled during the owner comparison was not checked against
         // these owners. It cannot certify a GUID until the next observation.
-        let resolved = agree(guid)?;
+        let resolved = match &self.observed {
+            Some(watch) => watch.value(guid)?,
+            None => guid,
+        };
         Ok((resolved, guid.is_none() && resolved.is_some()))
     }
 }
@@ -1659,8 +1660,8 @@ impl CodecProof {
                 provisional.push((index, guid));
                 continue;
             }
-            // No hashing, allocation or locking in the steady state. A GUID
-            // is immutable within this generation, so bind it only once.
+            // Bind an authoritative GUID once per generation. Live owner
+            // claims still need to agree with it on every use.
             if identity.bound.get().is_none() {
                 let mut aliases = lock(&self.aliases);
                 let previous = *aliases.guids.entry(guid).or_insert(identity.local);
@@ -1901,7 +1902,6 @@ struct VersionObservation {
 struct GuidWatch {
     lease: Arc<()>,
     value: Arc<OnceLock<Uuid>>,
-    documents: Arc<NumericDocuments>,
 }
 
 impl VersionIdentity {
@@ -1961,6 +1961,22 @@ impl VersionIdentity {
             if let Some(missing) = self.missing_guid.take() {
                 let _ = missing.set(guid);
             }
+        }
+    }
+
+    // Keep the writer and its protection, but never let a GUID-less refresh
+    // or a numbered cache hit assert the disproved GUID again. The command
+    // and dependency leases have independent lifetimes.
+    fn withdraw_guid(&mut self) {
+        self.claim = Arc::new(());
+        self.guid = None;
+        if let Some(cached) = &mut self.cached
+            && cached.info.guid.is_some()
+        {
+            Arc::make_mut(&mut cached.info).guid = None;
+        }
+        if let Some(post) = &mut self.post {
+            Arc::make_mut(post).guid = None;
         }
     }
 
@@ -2463,6 +2479,7 @@ struct NumericAuthority {
     version_guids: Option<Arc<VersionGuids>>,
     // The first GET or verified selector, even if the ID endpoint is denied.
     writer: Option<Fingerprint>,
+    documents: Option<Arc<NumericDocuments>>,
     typed: Option<TypedWriter>,
     // Borrow the certified spelling for registration comparisons when the
     // numeric endpoint was denied. Never keep a discarded document alive.
@@ -2479,20 +2496,28 @@ impl NumericAuthority {
         watch
     }
 
-    // Seed a new import watch and enrich existing ones by the same path.
-    fn publish_documents(&self, id: Option<&Arc<Schema>>) {
-        let Some(watch) = &self.watched_guid else {
-            return;
-        };
-        if let Some(typed) = &self.typed {
-            watch.documents.certified.get_or_init(|| typed.clone());
+    // Called under the publication lock for every accepted GET or
+    // certification, not just the reply selected for the by-ID cache.
+    fn publish_writer(&mut self, writer: Fingerprint, document: NumericWriter) {
+        let initial = self.writer.get_or_insert(writer);
+        let docs = self.documents.get_or_insert_default();
+        if let Some(first) = docs.first.get() {
+            let (kind, prior, _) = first.binding();
+            if *initial != writer
+                && JsonScope::from_spelling(kind, prior, document.binding().1)
+                    == JsonScope::StandaloneOnly
+            {
+                docs.standalone_only.store(true, Ordering::Release);
+            }
+        } else {
+            let _ = docs.first.set(document);
         }
-        if let Some(schema) = id {
-            watch
-                .documents
-                .id
-                .get_or_init(|| NumericWriter::Id(schema.clone()));
-        }
+    }
+
+    fn standalone_only(&self) -> bool {
+        self.documents
+            .as_ref()
+            .is_some_and(|docs| docs.standalone_only.load(Ordering::Acquire))
     }
 
     fn publish_guid(&self, guid: Uuid) {
@@ -2931,14 +2956,18 @@ impl RegistryClient {
         dispute_numeric: bool,
         rejected_owner: Option<&VersionProof>,
     ) {
+        // As in confirm_writer, lock the slot before its numeric owner list.
+        let root = rejected_owner.and_then(|proof| proof.root.as_ref());
+        let slots = root.and_then(|pin| pin.versions.upgrade());
+        let mut versions = slots.as_deref().map(lock);
         let mut known = lock(&self.protected_inputs);
         let key = read.key();
         // A late failure cannot evict a corrected retry. A selector whose
         // writer or GUID was disproved must not veto an independent ID read;
         // withdraw only that slot's claim, not its protection or its peers.
         if known.revision(&key) == read.revision {
-            if let Some(pin) = rejected_owner.and_then(|proof| proof.root.as_ref()) {
-                known.withdraw_version_claim(&key, pin);
+            if let Some(owner) = root.and_then(|pin| pin.owner(versions.as_deref_mut()?)) {
+                known.withdraw_version_claim(&key, owner);
             }
             if dispute_numeric && known.by_id.contains_key(&key) {
                 known.invalidate_numeric(&key);
@@ -3002,14 +3031,18 @@ impl ProtectedInputs {
 
     /// Withdraws one numbered slot's GUID claim for an ID, keeping every other
     /// owner of that ID and all protection.
-    fn withdraw_version_claim(&self, key: &LocalId, pin: &VersionPin) {
+    fn withdraw_version_claim(&self, key: &LocalId, owner: &mut VersionIdentity) {
+        if owner.guid.is_none() {
+            return;
+        }
         if let Some(versions) = self
             .numeric
             .get(key)
             .and_then(|state| state.version_guids.as_ref())
         {
-            versions.withdraw(&pin.claim);
+            versions.withdraw(&Arc::downgrade(&owner.claim));
         }
+        owner.withdraw_guid();
     }
 
     // Unknown normalization requires fresh evidence, but unlike an actual
@@ -3021,6 +3054,7 @@ impl ProtectedInputs {
         state.verified = None;
         state.watched_guid = None;
         state.writer = None;
+        state.documents = None;
         state.typed = None;
         state.selector = Weak::new();
         state
@@ -3032,7 +3066,6 @@ impl ProtectedInputs {
         evidence: &mut GuidEvidence,
     ) -> Result<NumericPin, RegistryError> {
         let id = key.1;
-        let document = self.by_id.get(&key);
         let cached = self.cached_guid(&key);
         let state = self.numeric.entry(key).or_default();
         // A root registration may still refresh its own numeric writer.
@@ -3042,14 +3075,12 @@ impl ProtectedInputs {
         }
         let watch = state.watch(cached);
         evidence.numeric = Some(watch.value.clone());
-        let pin = NumericPin {
+        Ok(NumericPin {
             id,
             lease: Arc::downgrade(&watch.lease),
-            documents: watch.documents.clone(),
+            documents: state.documents.get_or_insert_default().clone(),
             import: None,
-        };
-        state.publish_documents(document);
-        Ok(pin)
+        })
     }
 
     fn watch_owners(
@@ -3468,7 +3499,7 @@ impl RegistryClient {
             format: Some(schema.schema_type),
             ..Default::default()
         };
-        let identity = root.and_then(|pin| versions.as_mut()?.entries.get_mut(&pin.number?));
+        let identity = root.and_then(|pin| pin.owner(versions.as_deref_mut()?));
         // Never certify a replacement slot, even if its ID and GUID match.
         let conflict = proof
             .and_then(|p| p.check_locked(&mut known).err())
@@ -3512,8 +3543,8 @@ impl RegistryClient {
             // The global authority disproved this version's claim: it must not
             // keep vetoing independent reads of the ID. Protection and the
             // other owners stay.
-            if let Some(pin) = root {
-                known.withdraw_version_claim(&key, pin);
+            if let Some(owner) = identity {
+                known.withdraw_version_claim(&key, owner);
             }
             return Err(self.guid_conflict(g));
         }
@@ -3524,8 +3555,7 @@ impl RegistryClient {
                 .typed
                 .get_or_insert_with(|| proof.root().typed.clone());
         }
-        state.writer.get_or_insert(writer);
-        state.publish_documents(None);
+        state.publish_writer(writer, NumericWriter::Certified(typed.clone()));
         if denied
             && let Some(cached) = identity.as_ref().and_then(|v| v.cached.as_ref())
             && cached.info.schema_type == schema.schema_type
@@ -3533,12 +3563,6 @@ impl RegistryClient {
             && cached.info.references == schema.references
         {
             state.selector = Arc::downgrade(&cached.info);
-            // Keep the spelling, not a strong reference to the version slot.
-            state
-                .watch(None)
-                .documents
-                .selector
-                .get_or_init(|| typed.clone());
         }
         if let Some(g) = guid {
             state.verified = Some(g);
@@ -3981,9 +4005,8 @@ impl RegistryClient {
     // Browsers do not compile a codec or fetch the global writer. They must
     // still check both fresh and cached responses against any known authority.
     // Codec callers reconcile *all* replies, including protection, separately.
-    // Return true only if a spelling difference still requires the imports.
-    // Resolve outside the lock and repeat the entire check on the original
-    // revision: both the authority and the set of live owners can change.
+    // Resolve a required typed comparison outside the lock and repeat the
+    // whole check: the authority and live owners can change during an import.
     fn inspection_needs_typed(
         &self,
         read: &NumericRead,
@@ -4069,12 +4092,8 @@ impl RegistryClient {
             if !self.inspection_needs_typed(read, schema, writer)? {
                 return Ok(());
             }
-            let (imports, versions) =
-                Box::pin(self.resolve_tracked(&schema.references, &read.context)).await?;
-            *typed = Some(Box::new(crate::compiled::AliasProof {
-                writer: TypedWriter::new(schema.binding(), imports.into(), true),
-                versions,
-            }));
+            let resolve = crate::compiled::AliasProof::resolve(self, &read.context, schema);
+            *typed = Some(Box::pin(resolve).await?);
         }
     }
 
@@ -4149,18 +4168,21 @@ impl RegistryClient {
         if known.numeric_conflict(&key, guid, writer, &schema, None) {
             return Err(self.numeric_conflict(id));
         }
-        let previous = known.by_id.get(&key);
         // An omitted GUID cannot retract one already published by a peer.
-        if previous.is_none_or(|s| s.guid.is_none() && guid.is_some()) {
+        // Even a reply that cannot replace the cache supplies a spelling.
+        let replace = known
+            .by_id
+            .get(&key)
+            .is_none_or(|s| s.guid.is_none() && guid.is_some());
+        let state = known.numeric.entry(key.clone()).or_default();
+        state.publish_writer(writer, NumericWriter::Id(schema.clone()));
+        if replace {
             #[cfg(test)]
             before_insert();
-            let state = known.numeric.entry(key.clone()).or_default();
             state.disputed = false;
             if let Some(g) = guid {
                 state.publish_guid(g);
             }
-            state.writer.get_or_insert(writer);
-            state.publish_documents(Some(&schema));
             known.by_id.insert(key, schema.clone());
         }
         Ok(schema)
@@ -4294,7 +4316,7 @@ impl RegistryClient {
         Ok(Arc::new(schema))
     }
 
-    fn guid_conflict(&self, guid: Uuid) -> RegistryError {
+    pub(crate) fn guid_conflict(&self, guid: Uuid) -> RegistryError {
         self.invalid(
             &["schemas".into(), "guids".into(), guid.to_string()],
             "conflicting writers for the same schema GUID; check the registry and context",
@@ -4638,8 +4660,17 @@ impl RegistryClient {
         references: &[Reference],
         context: &str,
     ) -> Result<(Vec<ResolvedReference>, VersionProof), RegistryError> {
+        self.resolve_tracking(references, context, None).await
+    }
+
+    async fn resolve_tracking(
+        &self,
+        references: &[Reference],
+        context: &str,
+        recovery: Option<&Mutex<writer::RecoveryProgress>>,
+    ) -> Result<(Vec<ResolvedReference>, VersionProof), RegistryError> {
         check_pins(references).map_err(|message| RegistryError::Config(message.into()))?;
-        self.tracked_walk_references(references, context, &mut HashMap::new(), None)
+        self.tracked_walk_references(references, context, &mut HashMap::new(), None, recovery)
             .await
             .map_err(|e| e.source)
     }
@@ -4666,7 +4697,7 @@ impl RegistryClient {
     ) -> Result<(Vec<ResolvedReference>, VersionProof), ReferenceError> {
         let mut latest = HashMap::new();
         let (docs, proof) = self
-            .tracked_walk_references(references, context, &mut latest, None)
+            .tracked_walk_references(references, context, &mut latest, None, None)
             .await?;
         for r in references.iter_mut().filter(|r| r.version <= 0) {
             r.version = latest[&Subject::parse(&r.subject, Some(context))];
@@ -4793,6 +4824,7 @@ impl RegistryClient {
         context: &str,
         latest: &mut HashMap<Subject, i32>,
         preflight: Option<&WriterChecks<'_>>,
+        recovery: Option<&Mutex<writer::RecoveryProgress>>,
     ) -> Result<(Vec<ResolvedReference>, VersionProof), ReferenceError> {
         let mut proof = VersionProof::default();
         let mut out = Vec::new();
@@ -4935,6 +4967,9 @@ impl RegistryClient {
                         proof.check()?;
                     } else {
                         walk.expand(&info.references, &subject.context, depth + 1)?;
+                        if let Some(progress) = recovery {
+                            lock(progress).observe(self, &subject, &info)?;
+                        }
                     }
                 }
             }
@@ -5453,26 +5488,95 @@ fn percent_encode(s: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_concurrent_numeric_disclosure_cannot_certify_an_owner_only_guid() {
-        let owner = Uuid::from_u128(1);
-        let numeric = Uuid::from_u128(2);
-        let cell = Arc::new(OnceLock::new());
-        let evidence = GuidEvidence {
-            numeric: Some(cell.clone()),
-            ..Default::default()
-        };
-        let snapshot = evidence
-            .resolve_with(|known| {
-                assert_eq!(known, None);
-                // The numeric GET publishes while matching an active owner.
-                cell.set(numeric).unwrap();
-                Ok(Some(owner))
-            })
+    thread_local! {
+        // One synchronous check on this test's thread, after matching a live owner.
+        pub(super) static DURING_OWNER_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_numeric_disclosure_cannot_certify_an_owner_only_guid() {
+        use crate::{DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, SchemaSelector};
+        use kaf_testkit::registry::{route, serve};
+        use serde_json::json;
+
+        for during_encode in [true, false] {
+            let owner = Uuid::from_u128(1);
+            let numeric = Uuid::from_u128(2);
+            let server = serve(vec![
+                route("GET", "/schemas/ids/7", 200, r#"{"schema":"\"int\""}"#),
+                route(
+                    "GET",
+                    "/subjects/v/versions/1",
+                    200,
+                    &json!({"subject":"v", "version":1, "id":7, "guid":owner.to_string(),
+                        "schema":r#""int""#})
+                    .to_string(),
+                ),
+                route("DELETE", "/subjects/v/versions/1", 200, "1"),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{numeric}"),
+                    200,
+                    r#"{"schema":"\"string\""}"#,
+                ),
+            ])
+            .await;
+            let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+            // Two cold reads of ID 7. The second completes during codec reuse.
+            let pending = reg.numeric_read(".", 7).unwrap();
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let writer = enc
+                .resolve("t", &SchemaSelector::Id(7), false, None)
+                .await
+                .unwrap();
+            let encode = || enc.encode(&writer, &json!(5));
+            let frame = encode().unwrap().bytes;
+            let dec = Decoder::new(
+                Some(reg.clone()),
+                DecoderOptions {
+                    value: DecodeAs::Avro,
+                    resolve_subjects: false,
+                    ..Default::default()
+                },
+            )
             .unwrap();
-        assert_eq!(snapshot, (Some(owner), true));
-        // Once the owner is gone, only the actual disclosure can be bound.
-        assert_eq!(evidence.resolve().unwrap(), (Some(numeric), false));
+            dec.prepare::<&str, &[u8]>(&[], &frame, false).await;
+            let decode = || dec.decode_prepared::<&str, &[u8]>("t", &[], &frame, false);
+            assert_eq!(decode().unwrap().unwrap().value, json!(5));
+            let subject = Subject::new("v");
+            reg.version(&subject, Version::Number(1), false)
+                .await
+                .unwrap();
+            let client = reg.clone();
+            DURING_OWNER_CHECK.set(Some(Box::new(move || {
+                let late = serde_json::from_value(
+                    json!({"schema":r#""int""#, "guid":numeric.to_string()}),
+                )
+                .unwrap();
+                client.publish_numeric(&pending, late, || {}).unwrap();
+            })));
+            if during_encode {
+                assert_eq!(encode().unwrap().bytes, frame);
+            } else {
+                assert_eq!(decode().unwrap().unwrap().value, json!(5));
+            }
+            assert!(DURING_OWNER_CHECK.take().is_none());
+            // Both GUIDs are now visible. Withdrawal restores the same proofs.
+            assert!(encode().unwrap_err().to_string().contains("schema GUID"));
+            assert!(decode().unwrap_err().to_string().contains("schema GUID"));
+            reg.delete_version(&subject, Version::Number(1), false)
+                .await
+                .unwrap();
+            assert_eq!(encode().unwrap().bytes, frame);
+            assert_eq!(decode().unwrap().unwrap().value, json!(5));
+
+            // A stuck binding to the provisional GUID would keep checking its
+            // global writer instead of this contradictory numeric GUID reply.
+            reg.schema_by_guid(numeric).await.unwrap();
+            assert!(encode().unwrap_err().to_string().contains("schema GUID"));
+            assert!(decode().unwrap_err().to_string().contains("schema GUID"));
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+        }
     }
 
     #[test]

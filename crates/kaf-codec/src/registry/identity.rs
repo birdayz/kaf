@@ -102,6 +102,10 @@ impl TypedWriter {
         }
     }
 
+    pub(super) fn standalone(&self) -> bool {
+        self.standalone
+    }
+
     pub(super) fn imports(&self) -> &[ResolvedReference] {
         &self.imports
     }
@@ -122,7 +126,7 @@ impl TypedWriter {
         self.matches_across(context, context, other)
     }
 
-    pub(super) fn matches_across(
+    pub(crate) fn matches_across(
         &self,
         context: &str,
         owner: &str,
@@ -212,6 +216,10 @@ impl fmt::Debug for GuidAuthority {
 
 impl GuidAuthority {
     pub(super) fn bindings_match(&self, context: &str, schema: &Schema) -> bool {
+        self.bindings_match_writer(context, schema.binding())
+    }
+
+    pub(super) fn bindings_match_writer(&self, context: &str, writer: Binding<'_>) -> bool {
         let (owner, (kind, _, references)) = if let Some((owner, _, typed)) = self.verified.get() {
             (owner.as_str(), typed.binding())
         } else if let Some(reply) = self.response.get() {
@@ -219,7 +227,7 @@ impl GuidAuthority {
         } else {
             return true;
         };
-        kind == schema.schema_type && same_imports(context, &schema.references, owner, references)
+        kind == writer.0 && same_imports(context, writer.2, owner, references)
     }
 
     // Global replies have no owner. Interpret relative references in the
@@ -290,6 +298,16 @@ impl GuidAuthority {
     }
 }
 
+impl RegistryClient {
+    // A GET alone has no context. Once verified, the global document's
+    // relative bindings stay in the context of that first certification.
+    pub(crate) fn verified_guid_owner(&self, guid: Uuid) -> Option<String> {
+        let known = lock(&self.protected_inputs);
+        let (owner, ..) = known.global.get(&guid)?.verified.get()?;
+        Some(owner.clone())
+    }
+}
+
 impl Schema {
     pub(crate) fn binding(&self) -> Binding<'_> {
         (self.schema_type, &self.schema, &self.references)
@@ -300,10 +318,17 @@ impl Schema {
     }
 
     pub(crate) fn same_writer_across(&self, owner: &str, other: &Self, other_owner: &str) -> bool {
-        if self.schema_type != other.schema_type || self.schema != other.schema {
-            return false;
-        }
-        same_imports(owner, &self.references, other_owner, &other.references)
+        self.schema == other.schema && self.same_bindings_across(owner, other, other_owner)
+    }
+
+    pub(crate) fn same_bindings_across(
+        &self,
+        owner: &str,
+        other: &Self,
+        other_owner: &str,
+    ) -> bool {
+        self.schema_type == other.schema_type
+            && same_imports(owner, &self.references, other_owner, &other.references)
     }
 }
 

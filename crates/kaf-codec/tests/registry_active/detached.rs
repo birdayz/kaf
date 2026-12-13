@@ -67,6 +67,50 @@ async fn cancel_for(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_explicit_detached_guid_can_restore_a_withdrawn_claim() {
+    for disclosed in [false, true] {
+        let (server, gate) = gated(move |method, path| match (method, path) {
+            ("GET", NUMBERED) => {
+                let mut writer = order();
+                writer["guid"] = json!(A);
+                ok(writer)
+            }
+            ("GET", "/schemas/ids/7") => ok(json!({"schemaType":"JSON", "schema":"{}", "guid":B})),
+            ("POST", REGISTER) => {
+                let mut receipt = json!({"id":7, "version":3});
+                if disclosed {
+                    receipt["guid"] = json!(A);
+                }
+                ok(receipt)
+            }
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let selector = SchemaSelector::parse("orders@3", None).unwrap();
+        let err = enc
+            .resolve("orders", &selector, false, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+
+        cancel_and_complete(&reg, gate, &NewSchema::new(SchemaType::Json, "{}")).await;
+        let result = reg.schema_by_id(".", 7).await;
+        if disclosed {
+            assert!(
+                matches!(&result, Err(RegistryError::WriterConflict(name)) if name == "schema GUID"),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap().guid.as_deref(), Some(B));
+        }
+        assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_receipt_revokes_only_the_contradicted_writer() {
     const ID: &str = "/schemas/ids/7";
     let references = |subject| json!([{"name":"leaf.json", "subject":subject, "version":1}]);

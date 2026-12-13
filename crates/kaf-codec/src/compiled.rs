@@ -17,6 +17,27 @@ pub(crate) struct AliasProof {
     pub(crate) versions: VersionProof,
 }
 
+impl AliasProof {
+    pub(crate) async fn resolve(
+        reg: &RegistryClient,
+        context: &str,
+        schema: &Schema,
+    ) -> Result<Box<Self>, RegistryError> {
+        // JSON compares the documents and their bindings, not the contents
+        // of the referenced schemas. A denied child must not hide a verdict.
+        let (imports, versions) =
+            if schema.schema_type == SchemaType::Json || schema.references.is_empty() {
+                Default::default()
+            } else {
+                reg.resolve_tracked(&schema.references, context).await?
+            };
+        Ok(Box::new(Self {
+            writer: TypedWriter::new(schema.binding(), imports.into(), true),
+            versions,
+        }))
+    }
+}
+
 enum AliasMatch {
     Exact,
     Equivalent(Box<AliasProof>),
@@ -147,7 +168,18 @@ impl Compiled {
         context.clone_from(&read.context);
         schema.id = Some(id);
         reg.protect_input(context, Some(id), Some(guid), false);
-        let aliases = [&*destination];
+        let aliases = [(context.as_str(), &*destination)];
+        // A direct GUID selector still uses the selected context. If that
+        // would rebind a verified reference, refuse the selector without
+        // disputing a numeric writer that may qualify it correctly.
+        if !schema.references.is_empty()
+            && let Some(owner) = reg.verified_guid_owner(guid)
+            && owner != *context
+            && !schema.same_bindings_across(context, schema, &owner)
+        {
+            Self::reconcile(schema, &aliases, false)?;
+            return Err(reg.guid_conflict(guid).into());
+        }
         let same = Self::aliases_agree(reg, context, schema, &aliases, None).await;
         let disputed = matches!(same, Ok(AliasMatch::Different));
         let result = Self::reconcile(schema, &aliases, disputed);
@@ -236,7 +268,15 @@ impl Compiled {
             },
             None => None,
         };
-        let aliases: Vec<_> = local.into_iter().chain(global.as_deref()).collect();
+        let verified = guid
+            .filter(|_| global.as_ref().is_some_and(|s| !s.references.is_empty()))
+            .and_then(|g| reg.verified_guid_owner(g));
+        let global_context = verified.as_deref().unwrap_or(context);
+        let aliases: Vec<_> = local
+            .map(|s| (context.as_str(), s))
+            .into_iter()
+            .chain(global.as_deref().map(|s| (global_context, s)))
+            .collect();
         // GUID agreement is independent of writer and metadata agreement.
         // A metadata conflict still protects aliases, a mismatched GUID cannot
         // establish a new link. Reconcile rules even on an identity error.
@@ -255,6 +295,13 @@ impl Compiled {
                 observed_numeric && conflict,
                 owner.filter(|_| conflict),
             );
+            if disputed
+                && global_context != context
+                && let Some((guid, global)) = guid.zip(global.as_deref())
+                && !schema.same_bindings_across(context, global, global_context)
+            {
+                return Err(reg.guid_conflict(guid).into());
+            }
         } else if protected {
             // File selectors still have to compare the submitted writer. Keep
             // protection now, but defer the identity commit until then.
@@ -273,36 +320,34 @@ impl Compiled {
         reg: &RegistryClient,
         context: &str,
         schema: &Schema,
-        aliases: &[&Schema],
+        aliases: &[(&str, &Schema)],
         documents: Option<&[ResolvedReference]>,
     ) -> Result<AliasMatch, CodecError> {
         if aliases
             .iter()
-            .all(|other| schema.same_writer_in(context, other))
+            .any(|(owner, other)| !schema.same_bindings_across(context, other, owner))
+        {
+            return Ok(AliasMatch::Different);
+        }
+        if aliases
+            .iter()
+            .all(|(_, other)| schema.schema == other.schema)
         {
             return Ok(AliasMatch::Exact);
         }
-        if aliases.iter().any(|other| {
-            schema.schema_type != other.schema_type
-                || !crate::registry::same_bindings(context, &schema.references, &other.references)
-        }) {
-            return Ok(AliasMatch::Different);
-        }
-        let (imports, proof) = match documents {
-            Some(known) => (known.into(), None),
-            None => {
-                let (refs, proof) = reg.resolve_tracked(&schema.references, context).await?;
-                (refs.into(), Some(proof))
-            }
+        let proof = match documents {
+            Some(known) => Box::new(AliasProof {
+                writer: TypedWriter::new(schema.binding(), known.into(), true),
+                versions: VersionProof::default(),
+            }),
+            None => AliasProof::resolve(reg, context, schema).await?,
         };
-        let writer = TypedWriter::new(schema.binding(), imports, true);
         let same = aliases
             .iter()
-            .all(|other| writer.matches(context, other.binding()));
-        let versions = proof.unwrap_or_default();
-        versions.check()?;
+            .all(|(owner, other)| proof.writer.matches_across(context, owner, other.binding()));
+        proof.versions.check()?;
         Ok(if same {
-            AliasMatch::Equivalent(Box::new(AliasProof { writer, versions }))
+            AliasMatch::Equivalent(proof)
         } else {
             AliasMatch::Different
         })
@@ -312,10 +357,10 @@ impl Compiled {
     /// Keep a learned rule even on a conflict: the decoder must fail closed.
     fn reconcile(
         schema: &mut Schema,
-        aliases: &[&Schema],
+        aliases: &[(&str, &Schema)],
         disputed: bool,
     ) -> Result<(), CodecError> {
-        for alias in aliases {
+        for (_, alias) in aliases {
             if Contract::enabled(alias.rule_set.as_ref()) {
                 if Contract::enabled(schema.rule_set.as_ref()) && schema.rule_set != alias.rule_set
                 {
@@ -325,7 +370,7 @@ impl Compiled {
             }
         }
         let protected = Contract::enabled(schema.rule_set.as_ref());
-        for alias in aliases {
+        for (_, alias) in aliases {
             if let Some(meta) = &alias.metadata {
                 if protected && schema.metadata.as_ref().is_some_and(|m| m != meta) {
                     return Err(CodecError::Usage("registry responses returned conflicting protection metadata; check the registry context".into()));
@@ -348,9 +393,9 @@ impl Compiled {
 
     fn agreed_guid(
         mut guid: Option<uuid::Uuid>,
-        aliases: &[&Schema],
+        aliases: &[(&str, &Schema)],
     ) -> Result<Option<uuid::Uuid>, CodecError> {
-        for alias in aliases {
+        for (_, alias) in aliases {
             if let Some(other) = Self::guid(alias)? {
                 if guid.is_some_and(|g| g != other) {
                     return Err(CodecError::Usage(

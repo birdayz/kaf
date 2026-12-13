@@ -301,23 +301,35 @@ async fn an_id_learned_while_a_reply_is_verified_is_checked_before_publication()
     // (the ID's own writer, the caller's field type, operation succeeds,
     // the numeric writer stays valid)
     let cases = [
-        (order("int"), "int", true, true),
-        (r#""string""#.to_string(), "int", false, false),
-        (order("int"), "string", false, true),
+        (order("int"), Some("int"), true, true),
+        (r#""string""#.to_string(), Some("int"), false, false),
+        (order("int"), Some("string"), false, true),
+        (cached_order(), Some("string"), false, true),
+        // Both comparisons fail. Even agreement between the caller and
+        // the ID cannot excuse a contradiction between registry writers.
+        (r#""string""#.to_string(), Some("string"), false, false),
+        (order("string"), Some("string"), false, false),
+        // A submission with no references fails before compilation. The
+        // Price GET now belongs to the comparison with the numbered GET.
+        (order("int"), None, false, true),
+        (order("string"), None, false, false),
     ];
     for register in [false, true] {
         for (numeric, field, accepted, survives) in &cases {
-            let why = format!("register={register} numeric={numeric} caller n:{field}");
-            let file = {
+            let why = format!("register={register} numeric={numeric} caller n:{field:?}");
+            let file = if let Some(field) = field {
                 let mut schema = submission(field);
                 schema.schema = order(field).replace("shop.Price", "Price");
                 schema
+            } else {
+                NewSchema::new(SchemaType::Avro, r#""long""#)
             };
             let (gate, hold) = response_gate();
             let doc = json!({"schema":numeric.clone(), "references":price_ref()});
             let reply = full("orders", 7, order("int"));
             let server = serve_with(move |method, path, _, _| match (method, path) {
                 ("GET", ID) => ok(doc.clone()),
+                ("GET", "/subjects/orders/versions/1") => ok(full("orders", 7, cached_order())),
                 ("GET", PRICE) => {
                     hold();
                     ok(price_doc())
@@ -333,6 +345,11 @@ async fn an_id_learned_while_a_reply_is_verified_is_checked_before_publication()
             let reg = client(&server.url);
             let enc = Encoder::new(reg.clone(), EncoderOptions::default());
             let subject = Subject::new("orders");
+            if field.is_none() {
+                reg.version(&subject, Version::Number(1), false)
+                    .await
+                    .unwrap();
+            }
             let verified = async {
                 if register {
                     reg.register(&subject, &file, false).await.map(|r| r.id)
@@ -340,20 +357,23 @@ async fn an_id_learned_while_a_reply_is_verified_is_checked_before_publication()
                     reg.lookup(&subject, &file, false).await.map(|r| r.id)
                 }
             };
+            let row = if numeric.starts_with('"') {
+                json!("text")
+            } else if numeric == &order("string") {
+                json!({"price":{"c":"x"}, "n":"five"})
+            } else {
+                json!({"price":{"c":"x"}, "n":5})
+            };
             let (result, held) = tokio::join!(verified, async {
                 gate.started().await;
                 let held = enc
                     .resolve("orders", &SchemaSelector::Id(7), false, None)
-                    .await;
+                    .await
+                    .unwrap_or_else(|e| panic!("{why}: {e:?}"));
+                enc.encode(&held, &row).unwrap();
                 gate.release();
                 held
             });
-            let held = held.unwrap_or_else(|e| panic!("{why}: {e:?}"));
-            let row = if numeric.starts_with('"') {
-                json!("text")
-            } else {
-                json!({"price":{"c":"x"}, "n":5})
-            };
             if *accepted {
                 assert_eq!(
                     result.unwrap_or_else(|e| panic!("{why}: {e:?}")),
@@ -370,9 +390,32 @@ async fn an_id_learned_while_a_reply_is_verified_is_checked_before_publication()
             // A contradiction retires the held writer; the next read of the
             // ID goes to the registry. Otherwise both stay as they were.
             assert_eq!(enc.encode(&held, &row).is_ok(), *survives, "{why}");
+            if !survives {
+                let error = held.validate_writer().unwrap_err();
+                assert!(
+                    matches!(error.registry(), Some(RegistryError::InvalidResponse { url, message })
+                        if url.ends_with(ID) && message.contains("conflicting writers")),
+                    "{why}: {error:?}"
+                );
+                // An eviction alone would let this lookup report the ID.
+                let retry = reg.lookup(&subject, &submission("int"), false).await;
+                assert!(
+                    matches!(&retry, Err(RegistryError::WriterReference(source))
+                        if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == "schema ID 7")),
+                    "{why}: {retry:?}"
+                );
+            }
             reg.schema_by_id(".", 7).await.unwrap();
+            let fresh = enc
+                .resolve("orders", &SchemaSelector::Id(7), false, None)
+                .await
+                .unwrap();
+            enc.encode(&fresh, &row).unwrap();
+            assert_eq!(held.validate_writer().is_ok(), *survives, "{why}");
             let reads = server.recorded.count("GET", ID);
             assert_eq!(reads, if *survives { 1 } else { 2 }, "{why}");
+            // One held child GET and one from the racing encoder.
+            assert_eq!(server.recorded.count("GET", PRICE), 2, "{why}");
         }
     }
 }

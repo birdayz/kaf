@@ -370,6 +370,172 @@ async fn a_guidless_numeric_root_observes_late_global_conflicts() {
     }
 }
 
+/// The same GUID was verified in .a. A numeric writer in .b can use the
+/// same binding explicitly, including with a normalized Avro name. A local
+/// reference in .b is not the same binding, even with identical schema text.
+#[tokio::test]
+async fn codecs_compare_the_global_alias_in_its_verified_context() {
+    let order = |ty, subject| {
+        let schema = json!({"type":"record","name":"Order","namespace":"shop",
+            "fields":[{"name":"price","type":ty}]});
+        json!({"guid":GUID_A,"schema":schema.to_string(),"references":[
+            {"name":"shop.Amount","subject":subject,"version":1}
+        ]})
+    };
+    let amount = |subject| {
+        let schema = json!({"type":"record","name":"shop.Amount",
+            "fields":[{"name":"n","type":"int"}]});
+        json!({"subject":subject,"version":1,"id":2,"schema":schema.to_string()})
+    };
+    let global = format!("/schemas/guids/{GUID_A}");
+    let local = "/contexts/.b/schemas/ids/7";
+    let dep = "/subjects/:.a:amount/versions/1";
+    let wrong = "/subjects/:.b:amount/versions/1";
+    for (ty, subject) in [
+        ("shop.Amount", ":.a:amount"),
+        ("Amount", ":.a:amount"),
+        ("shop.Amount", "amount"),
+        ("Amount", "amount"),
+    ] {
+        let mut verified = order("shop.Amount", "amount");
+        verified["id"] = json!(7);
+        let mut version = order(ty, subject);
+        version["id"] = json!(7);
+        version["subject"] = json!(":.b:orders");
+        version["version"] = json!(1);
+        let server = serve(vec![
+            get(&global, verified.clone()),
+            get("/contexts/.a/schemas/ids/7", verified),
+            get(local, order(ty, subject)),
+            get("/subjects/:.b:orders/versions/1", version),
+            get(dep, amount(":.a:amount")),
+            get(wrong, amount(":.b:amount")),
+        ])
+        .await;
+        let mut config = kaf_codec::RegistryConfig::new(&server.url);
+        config.context = ".b".into();
+        let reg = Arc::new(RegistryClient::new(config).unwrap());
+        let guid = GUID_A.parse().unwrap();
+        assert_eq!(reg.inspect_guid(guid, ".a").await.unwrap().id(), Some(7));
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let dec = Decoder::new(
+            Some(reg),
+            DecoderOptions {
+                value: DecodeAs::Avro,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let frame = [0, 0, 0, 0, 7, 84];
+        let input = json!({"price":{"n":42}});
+        let writer = enc.resolve("t", &SchemaSelector::Id(7), false, None).await;
+        let decoded = dec.decode::<&str, &[u8]>("t", &[], &frame, false).await;
+        if subject == "amount" {
+            for err in [writer.unwrap_err(), decoded.unwrap_err()] {
+                assert!(
+                    err.to_string()
+                        .contains("conflicting writers for the same schema GUID"),
+                    "{err}"
+                );
+            }
+            assert_eq!(server.recorded.count("GET", local), 2);
+            assert_eq!(server.recorded.count("GET", dep), 0);
+        } else {
+            let held = writer.unwrap();
+            assert_eq!(enc.encode(&held, &input).unwrap().bytes, frame);
+            assert_eq!(decoded.unwrap().unwrap().value, input);
+            let pin = SchemaSelector::parse(":.b:orders@1", None).unwrap();
+            let pinned = enc.resolve("t", &pin, false, None).await.unwrap();
+            assert_eq!(enc.encode(&pinned, &input).unwrap().bytes, frame);
+            // A GUID selector would resolve relative imports in .b. Refusing
+            // that selection must not dispute the explicitly bound numeric ID.
+            let direct = SchemaSelector::Guid(guid);
+            assert_conflict(&enc.resolve("t", &direct, false, None).await.unwrap_err());
+            assert_eq!(enc.encode(&held, &input).unwrap().bytes, frame);
+            let cached = dec.decode_prepared::<&str, &[u8]>("t", &[], &frame, false);
+            assert_eq!(cached.unwrap().unwrap().value, input);
+            assert_eq!(server.recorded.count("GET", local), 1);
+            assert_eq!(server.recorded.count("GET", dep), 1);
+        }
+        assert_eq!(server.recorded.count("GET", wrong), 0);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+    }
+}
+
+/// The unqualified global reply initially disagrees with the import's
+/// explicit default-context binding. Certification resolves that ambiguity,
+/// but cannot make a rooted JSON reference portable to dir/mid.json.
+#[tokio::test]
+async fn a_verified_context_can_clear_an_imports_tentative_global_conflict() {
+    let mid = |path, prefix| {
+        json!({"schemaType":"JSON","guid":GUID_A,"schema":json!({"$ref":path}).to_string(),
+        "references":[
+            {"name":"/dir/leaf.json","subject":format!("{prefix}integer"),"version":1},
+            {"name":"/leaf.json","subject":format!("{prefix}string"),"version":1}
+        ]})
+    };
+    let global = format!("/schemas/guids/{GUID_A}");
+    for leaf in ["leaf.json", "/leaf.json"] {
+        let mut imported = mid("leaf.json", ":.:");
+        imported["subject"] = json!(":.other:mid");
+        imported["version"] = json!(1);
+        imported["id"] = json!(3);
+        let server = serve(vec![
+            get(&global, mid(leaf, "")),
+            get("/schemas/ids/2", mid("leaf.json", "")),
+            get(
+                "/schemas/ids/5",
+                json!({"schemaType":"JSON","schema":r#"{"$ref":"dir/mid.json"}"#,
+                    "references":[{"name":"dir/mid.json","subject":":.other:mid","version":1}]}),
+            ),
+            get("/subjects/:.other:mid/versions/1", imported),
+            get(
+                "/subjects/integer/versions/1",
+                json!({"subject":"integer","version":1,"id":4,"schemaType":"JSON",
+                    "schema":r#"{"type":"integer"}"#}),
+            ),
+            get(
+                "/subjects/string/versions/1",
+                json!({"subject":"string","version":1,"id":6,"schemaType":"JSON",
+                    "schema":r#"{"type":"string"}"#}),
+            ),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                validate: true,
+                ..Default::default()
+            },
+        );
+        let held = enc
+            .resolve("t", &SchemaSelector::Id(5), false, None)
+            .await
+            .unwrap();
+        let before = enc.encode(&held, &json!(42)).unwrap();
+        reg.schema_by_guid(GUID_A.parse().unwrap()).await.unwrap();
+        assert_conflict(&enc.encode(&held, &json!(42)).unwrap_err());
+        enc.resolve("t", &SchemaSelector::Id(2), false, None)
+            .await
+            .unwrap();
+        let after = enc.encode(&held, &json!(42));
+        if leaf == "leaf.json" {
+            assert_eq!(after.unwrap(), before);
+        } else {
+            assert_conflict(&after.unwrap_err());
+        }
+        assert_eq!(server.recorded.count("GET", &global), 1);
+        assert_eq!(
+            server
+                .recorded
+                .count("GET", "/subjects/:.other:mid/versions/1"),
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_verified_context_supersedes_an_imports_tentative_global_match() {
     // The global response alone has no owner. Its relative reference agrees

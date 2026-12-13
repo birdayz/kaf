@@ -5,14 +5,19 @@
 //! retired version as the control. Every control uses valid writers.
 use super::*;
 use kaf_codec::{Encoder, EncoderOptions, RegistryError};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An ID-only encoder (no GUID on the wire) and decoder.
 fn id_codecs(reg: &Arc<RegistryClient>) -> (Encoder, Decoder) {
+    id_codecs_as(reg, DecodeAs::Avro)
+}
+
+fn id_codecs_as(reg: &Arc<RegistryClient>, value: DecodeAs) -> (Encoder, Decoder) {
     let enc = Encoder::new(reg.clone(), EncoderOptions::default());
     let dec = Decoder::new(
         Some(reg.clone()),
         DecoderOptions {
-            value: DecodeAs::Avro,
+            value,
             resolve_subjects: false,
             ..Default::default()
         },
@@ -23,7 +28,7 @@ fn id_codecs(reg: &Arc<RegistryClient>) -> (Encoder, Decoder) {
 
 /// Keep both prepared proofs through each transition. Resolving again on the
 /// same encoder would create a new proof and miss a stale owner binding.
-struct HeldId {
+pub(super) struct HeldId {
     enc: Encoder,
     writer: EncodeSchema,
     dec: Decoder,
@@ -35,7 +40,16 @@ const NO_HEADERS: &[(&str, Option<&[u8]>)] = &[];
 
 impl HeldId {
     async fn prepare(reg: &Arc<RegistryClient>, id: i32, value: Value) -> Self {
-        let (enc, dec) = id_codecs(reg);
+        Self::prepare_as(reg, id, value, DecodeAs::Avro).await
+    }
+
+    pub(super) async fn prepare_as(
+        reg: &Arc<RegistryClient>,
+        id: i32,
+        value: Value,
+        mode: DecodeAs,
+    ) -> Self {
+        let (enc, dec) = id_codecs_as(reg, mode);
         let writer = enc
             .resolve("t", &SchemaSelector::Id(id), false, None)
             .await
@@ -52,12 +66,12 @@ impl HeldId {
         }
     }
 
-    async fn check(&self, conflict: bool) {
+    pub(super) async fn check(&self, conflict: bool) {
         let held = self.enc.encode(&self.writer, &self.value);
         let read = self
             .dec
             .decode_prepared("t", NO_HEADERS, &self.frame, false);
-        let (enc, dec) = id_codecs(self.enc.registry());
+        let (enc, dec) = id_codecs_as(self.enc.registry(), self.dec.options().value);
         let selector = SchemaSelector::Id(self.writer.info.id.unwrap());
         let fresh = enc
             .resolve("t", &selector, false, None)
@@ -351,8 +365,10 @@ struct Leaf {
     numeric: Guid,
     owners: Vec<(&'static str, Guid)>,
     protected: Option<&'static str>,
+    // Same subject, version and writer, without GUID or contract metadata.
+    partial: Arc<AtomicBool>,
     post_id: Arc<Mutex<i32>>,
-    armed: Arc<std::sync::atomic::AtomicBool>,
+    armed: Arc<AtomicBool>,
     hold: Hold,
 }
 
@@ -361,8 +377,9 @@ fn leaf(numeric: Option<&'static str>, owners: &[&'static str]) -> Leaf {
         numeric: guid(numeric),
         owners: owners.iter().map(|n| (*n, guid(None))).collect(),
         protected: None,
+        partial: Arc::default(),
         post_id: Arc::new(Mutex::new(LEAF_ID)),
-        armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        armed: Arc::default(),
         hold: no_hold(),
     }
 }
@@ -372,10 +389,16 @@ impl Leaf {
         &self.owners.iter().find(|(n, _)| *n == name).unwrap().1
     }
 
+    async fn partial_get(&self, reg: &RegistryClient, subject: &Subject, version: Version) {
+        self.partial.store(true, Ordering::SeqCst);
+        let reply = reg.version(subject, version, false).await.unwrap();
+        assert!(reply.guid.is_none() && reply.rule_set.is_none());
+    }
+
     async fn serve(&self) -> Mock {
-        use std::sync::atomic::Ordering;
         let (numeric, owners) = (self.numeric.clone(), self.owners.clone());
         let (protected, post_id) = (self.protected, self.post_id.clone());
+        let partial = self.partial.clone();
         let (armed, hold) = (self.armed.clone(), self.hold.clone());
         serve_with(move |method, path, _, _| {
             let ok = |v: Value| (200, v.to_string(), vec![]);
@@ -385,6 +408,9 @@ impl Leaf {
             let owner = subject.and_then(|s| owners.iter().find(|(n, _)| *n == s));
             let doc = |name: &str, id: i32, guid: Option<&str>| {
                 let mut doc = json!({"subject":name,"version":1,"id":id,"schema":"\"int\""});
+                if partial.load(Ordering::SeqCst) {
+                    return doc;
+                }
                 if protected == Some(name) {
                     doc["ruleSet"] = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD",
                         "name":"enc","kind":"TRANSFORM","mode":"WRITEREAD"}]});
@@ -411,6 +437,9 @@ impl Leaf {
                 }
                 ("POST", p, Some((name, g))) if p == format!("/subjects/{name}") => {
                     ok(doc(name, *post_id.lock().unwrap(), read(g)))
+                }
+                ("POST", p, Some((name, _))) if p == format!("/subjects/{name}/versions") => {
+                    ok(json!({"id":LEAF_ID,"version":1}))
                 }
                 ("DELETE", p, Some(_)) if p.ends_with("/versions/1") => (200, "1".into(), vec![]),
                 ("DELETE", _, Some(_)) => (200, "[1]".into(), vec![]),
@@ -506,7 +535,6 @@ async fn another_owner_of_an_imported_id_cannot_collide_with_the_parent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_subject_is_ignored_while_another_request_still_holds_it() {
     use kaf_testkit::registry::response_gate;
-    use std::sync::atomic::Ordering;
 
     let (gate, hold) = response_gate();
     let mut world = leaf(Some(GUID_A), &["u"]);
@@ -723,6 +751,12 @@ async fn a_rejected_lookup_keeps_the_cached_owner_guid() {
                 let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
                 assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
             } else {
+                if rejected {
+                    // A partial GET must not erase the still-live numbered claim.
+                    world.partial_get(&reg, &s, Version::Latest).await;
+                    assert_conflict(&leaf_encode(&enc).await.unwrap_err());
+                    assert_conflict(&leaf_decode(&dec).await.unwrap_err());
+                }
                 reg.delete_version(&s, Version::Number(1), false)
                     .await
                     .unwrap();
@@ -737,6 +771,94 @@ async fn a_rejected_lookup_keeps_the_cached_owner_guid() {
             usize::from(cached)
         );
         if disprove {
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+        }
+        if rejected && !cached {
+            // No GET backed this POST-only claim. The first GET must not revive it.
+            let held = HeldId::prepare(&reg, LEAF_ID, json!(5)).await;
+            world.partial_get(&reg, &s, Version::Latest).await;
+            held.check(false).await;
+        }
+    }
+}
+
+/// Only a new claim can revive an owner's veto. A GUID-less GET or POST
+/// for the same version does not implicitly repeat the disproved GUID.
+#[tokio::test]
+async fn a_guidless_refresh_does_not_restore_a_withdrawn_claim() {
+    enum Refresh {
+        Get(Version),
+        Lookup,
+        Register,
+    }
+    use Refresh::*;
+
+    for numeric in [None, Some(GUID_B)] {
+        // Prime via latest only for the numbered refresh so that the
+        // numbered response cannot come from cache.
+        for (initial, refresh) in [
+            ("v@1", Get(Version::Latest)),
+            ("v", Get(Version::Number(1))),
+            ("v@1", Lookup),
+            ("v@1", Register),
+        ] {
+            let world = leaf(numeric, &["v"]);
+            *world.owner("v").lock().unwrap() = Some(GUID_A);
+            let server = world.serve().await;
+            let reg = client(&server);
+            let (enc, _) = id_codecs(&reg);
+            if numeric.is_none() {
+                // ID 2 certifies A as a string, not v's int.
+                enc.resolve("t", &SchemaSelector::Id(2), false, None)
+                    .await
+                    .unwrap();
+            }
+            let selector = SchemaSelector::parse(initial, None).unwrap();
+            let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+            let reason = if numeric.is_some() {
+                "mismatched schema GUIDs"
+            } else {
+                "conflicting writers for the same schema GUID"
+            };
+            assert!(err.to_string().contains(reason), "{err}");
+            let held = HeldId::prepare(&reg, LEAF_ID, json!(5)).await;
+            let before = reg.schema_by_id(".", LEAF_ID).await.unwrap();
+
+            let subject = Subject::new("v");
+            let schema = NewSchema::new(SchemaType::Avro, "\"int\"");
+            match refresh {
+                Get(version) => world.partial_get(&reg, &subject, version).await,
+                Lookup => {
+                    world.partial.store(true, Ordering::SeqCst);
+                    let reply = reg.lookup(&subject, &schema, false).await.unwrap();
+                    assert_eq!((reply.version, reply.guid), (1, None));
+                }
+                Register => {
+                    let reply = reg.register(&subject, &schema, false).await.unwrap();
+                    assert_eq!((reply.version, reply.guid), (Some(1), None));
+                }
+            }
+            held.check(false).await;
+            let after = reg.schema_by_id(".", LEAF_ID).await.unwrap();
+            assert!(Arc::ptr_eq(&before, &after));
+            let numbered = SchemaSelector::parse("v@1", None).unwrap();
+            let writer = enc.resolve("t", &numbered, false, None).await.unwrap();
+            assert_eq!(writer.info.guid.as_deref(), numeric);
+            assert_eq!(enc.encode(&writer, &json!(5)).unwrap().bytes, held.frame);
+            assert_eq!(server.recorded.count("GET", "/subjects/v/versions/1"), 1);
+
+            // A corrected local GUID works. An explicit new claim for A
+            // still conflicts with ID 2's global authority until retirement.
+            *world.owner("v").lock().unwrap() = numeric.or(Some(GUID_A));
+            world.partial.store(false, Ordering::SeqCst);
+            reg.version(&subject, Version::Latest, false).await.unwrap();
+            if numeric.is_none() {
+                held.check(true).await;
+                reg.delete_version(&subject, Version::Number(1), false)
+                    .await
+                    .unwrap();
+            }
+            held.check(false).await;
             assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
         }
     }
@@ -829,5 +951,15 @@ async fn a_disproved_claim_is_withdrawn_alone() {
             json!(5)
         };
         assert_eq!(leaf_decode(&dec).await.unwrap(), expected);
+        if protected {
+            // v was the only source of both the disproved GUID and the rule.
+            // A refresh omitting both must keep the rule, not the veto.
+            world
+                .partial_get(&reg, &Subject::new("v"), Version::Latest)
+                .await;
+            fresh.encode(&writer, &json!(5)).unwrap();
+            let (_, fresh_dec) = id_codecs(&reg);
+            assert_eq!(leaf_decode(&fresh_dec).await.unwrap(), expected);
+        }
     }
 }
