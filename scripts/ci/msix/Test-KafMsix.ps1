@@ -56,6 +56,7 @@ function Assert-Manifest([string] $Path) {
         "$app/@Id" = 'Kaf'
         "$app/@Executable" = 'kaf-desktop.exe'
         "$app/@EntryPoint" = 'Windows.FullTrustApplication'
+        "$app/@desktop4:SupportsMultipleInstances" = 'true'
         "$app/uap:VisualElements/@Square44x44Logo" = 'Assets\Square44x44Logo.png'
         "$app/uap:VisualElements/@Square150x150Logo" = 'Assets\Square150x150Logo.png'
         "$extension/@Executable" = 'kaf.exe'
