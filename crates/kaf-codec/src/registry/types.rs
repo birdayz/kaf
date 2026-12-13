@@ -256,6 +256,10 @@ impl<'a> WriterEvidence<'a> {
 }
 
 impl Registered {
+    pub(super) fn identifies(&self, qualified: &str) -> bool {
+        self.id > 0 && self.subject.as_deref().is_none_or(|s| s == qualified)
+    }
+
     pub(super) fn writer_evidence(&self) -> WriterEvidence<'_> {
         WriterEvidence {
             kind: self.schema_type,

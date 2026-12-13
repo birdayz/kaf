@@ -6,12 +6,43 @@ use super::*;
 pub(super) type DeleteGates = Arc<Mutex<HashMap<String, DeleteGate>>>;
 type Generations = Arc<Mutex<HashMap<String, SubjectGeneration>>>;
 
+/// Whether a failed DELETE may have changed the registry. A refusal can
+/// itself report a missing target; see the registry code on the source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeleteDisposition {
+    /// The failing attempt was not sent (including queue or OAuth expiry).
+    NotSent,
+    /// The registry definitively rejected the request.
+    Refused,
+    /// The registry may have applied the deletion. Inspect before retrying.
+    Uncertain,
+}
+
+/// The original registry error and the disposition of the failed attempt.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct DeleteError {
+    pub disposition: DeleteDisposition,
+    pub source: RegistryError,
+}
+
+impl DeleteError {
+    fn not_sent(source: RegistryError) -> Self {
+        Self {
+            disposition: DeleteDisposition::NotSent,
+            source,
+        }
+    }
+}
+
 // DELETEs for the same subject must stay ordered even when one detaches
 // its generation. Readers and registrations never take this gate.
 #[derive(Default)]
 pub(super) struct DeleteGate {
     mutex: Arc<tokio::sync::Mutex<()>>,
     users: usize,
+    #[cfg(test)]
+    partial_body: Arc<tokio::sync::Notify>,
 }
 
 pub(super) struct DeleteGuard {
@@ -20,37 +51,71 @@ pub(super) struct DeleteGuard {
     subjects_revision: Arc<AtomicU64>,
     name: String,
     permit: Option<tokio::sync::OwnedMutexGuard<()>>,
-    number: Option<i32>,
-    uncertain: AtomicBool,
+    target: Option<Version>,
+    disposition: Mutex<DeleteDisposition>,
     started: Instant,
 }
 
 impl DeleteGuard {
-    fn finish(&self, number: Option<i32>, error: Option<&RegistryError>) {
-        // A missing/already deleted target is itself evidence of removal.
-        match error {
-            Some(RegistryError::Api {
-                status: 404,
-                code: Some(40401 | 40404),
-                ..
-            }) => self.invalidate(None),
-            Some(RegistryError::Api {
-                status: 404,
-                code: Some(40402 | 40406),
-                ..
-            }) => self.invalidate(number),
-            _ if self.uncertain.load(Ordering::Relaxed) => self.invalidate(number),
-            _ => {}
+    fn error(&self, source: RegistryError) -> DeleteError {
+        DeleteError {
+            disposition: *lock(&self.disposition),
+            source,
         }
     }
 
-    fn invalidate(&self, number: Option<i32>) {
+    fn requested(&self) -> Option<i32> {
+        match self.target {
+            Some(Version::Number(number)) => Some(number),
+            _ => None,
+        }
+    }
+
+    fn cancelled(&self) {
+        // A 404 is already a refusal, but its body can still prove that
+        // some version (or the entire subject) disappeared.
+        if *lock(&self.disposition) == DeleteDisposition::Uncertain {
+            self.invalidate(self.requested(), None);
+        }
+    }
+
+    fn complete(&self, reply: &MutationReply) {
+        if refused(reply) {
+            match reply {
+                Err(_) => *lock(&self.disposition) = DeleteDisposition::NotSent,
+                Ok((resp, Some(Ok(bytes)))) if resp.status() == StatusCode::NOT_FOUND => {
+                    match api_error_code(bytes) {
+                        Some(40401 | 40404) => self.invalidate(None, None),
+                        Some(40402 | 40406) => self.invalidate(self.requested(), None),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        // A valid latest receipt identifies the affected version. If a
+        // numbered receipt disagrees, neither number is safe to reuse.
+        let reported = match reply {
+            Ok((resp, Some(Ok(body)))) if self.target.is_some() && resp.status().is_success() => {
+                serde_json::from_slice::<i32>(body).ok().filter(|n| *n > 0)
+            }
+            _ => None,
+        };
+        self.invalidate(self.requested(), reported);
+    }
+
+    fn invalidate(&self, requested: Option<i32>, reported: Option<i32>) {
         // Cancellation can detach the original generation before the server
         // applies the DELETE. Revoke any intervening refill at completion.
         let mut versions = lock(&self.versions);
-        if let Some(number) = number {
+        if let Some(number) = requested.or(reported) {
             if let Some(active) = versions.get(&self.name) {
-                lock(&active.versions).invalidate(number, VersionChange::Deleted);
+                let mut slots = lock(&active.versions);
+                slots.invalidate(number, VersionChange::Deleted);
+                if let Some(other) = reported.filter(|n| *n != number) {
+                    slots.invalidate(other, VersionChange::Deleted);
+                }
             }
         } else {
             versions.remove(&self.name);
@@ -85,6 +150,12 @@ impl Operation<'_> {
         }
     }
 
+    pub(super) fn retrying(&self) {
+        if let Self::Delete(guard) = self {
+            *lock(&guard.disposition) = DeleteDisposition::NotSent;
+        }
+    }
+
     pub(super) async fn dispatch(
         &self,
         client: &RegistryClient,
@@ -97,10 +168,14 @@ impl Operation<'_> {
             Self::Writer(post) => {
                 post.plan.check(post.binding, post.number)?;
                 let subject = post.binding.subject;
-                post.registration.then(|| Mutation::Register {
-                    versions: client.versions.clone(),
-                    name: subject.qualified(),
-                    revision: client.subjects_revision_handle(&subject.context),
+                post.registration.map(|schema| {
+                    Mutation::Register(Arc::new(Registration {
+                        versions: client.versions.clone(),
+                        revision: client.subjects_revision_handle(&subject.context),
+                        protected_inputs: client.protected_inputs.clone(),
+                        subject: subject.clone(),
+                        submitted: schema.clone(),
+                    }))
                 })
             }
         };
@@ -115,35 +190,74 @@ impl Operation<'_> {
 #[derive(Clone)]
 enum Mutation {
     Delete(Arc<DeleteGuard>),
-    Register {
-        versions: Generations,
-        name: String,
-        revision: Arc<AtomicU64>,
-    },
+    Register(Arc<Registration>),
+}
+
+// Keep the submission with the issued request: the caller may drop its
+// plan before we learn the ID, and the reply can omit the entire writer.
+struct Registration {
+    versions: Generations,
+    revision: Arc<AtomicU64>,
+    protected_inputs: Arc<Mutex<ProtectedInputs>>,
+    subject: Subject,
+    submitted: NewSchema,
+}
+
+impl Registration {
+    fn complete(&self, reply: &MutationReply) {
+        let registered = match reply {
+            Ok((resp, Some(Ok(bytes)))) if resp.status().is_success() => {
+                serde_json::from_slice(bytes).ok()
+            }
+            _ => None,
+        };
+        self.finish(registered);
+    }
+
+    fn finish(&self, registered: Option<Registered>) {
+        let name = self.subject.qualified();
+        let context = &self.subject.context;
+        if let Some(r) = registered.filter(|r| r.identifies(&name)) {
+            let (kind, text, references) = r.writer_binding(&self.submitted);
+            let mut evidence = Protection::observed(
+                Some(context),
+                kind,
+                text,
+                references,
+                r.rule_set.as_ref(),
+                r.metadata.as_ref(),
+            );
+            evidence.merge(&Protection::submitted(context, &self.submitted));
+            lock(&self.protected_inputs).observe_local(
+                context,
+                r.id,
+                r.guid.as_deref(),
+                r.version.filter(|v| *v > 0).map(|n| (name.clone(), n)),
+                evidence,
+            );
+        } else if context != DEFAULT_CONTEXT {
+            lock(&self.protected_inputs).uncertain_registration(context, &self.submitted);
+        }
+        // A concurrent whole-subject deletion may have detached the
+        // generation captured during registration preflight.
+        if let Some(active) = lock(&self.versions).get(&name) {
+            lock(&active.versions).registration_changed();
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl Mutation {
     fn invalidate(&self) {
         match self {
-            Self::Delete(guard) => guard.invalidate(guard.number),
-            Self::Register {
-                versions,
-                name,
-                revision,
-            } => {
-                // A concurrent whole-subject deletion may have detached
-                // the generation captured during registration preflight.
-                if let Some(active) = lock(versions).get(name) {
-                    lock(&active.versions).registrations += 1;
-                }
-                revision.fetch_add(1, Ordering::Release);
-            }
+            Self::Delete(guard) => guard.cancelled(),
+            Self::Register(registration) => registration.finish(None),
         }
     }
 }
 
-// Buffer the mutation response inside the dispatched attempt. A 4xx refusal
-// disarms it as soon as the headers arrive, before OAuth refresh or backoff.
+// A 404 DELETE body can contain evidence of removal. Observe it inside
+// the attempt, even if the caller cancelled after the headers arrived.
 type MutationReply = reqwest::Result<(reqwest::Response, Option<reqwest::Result<Vec<u8>>>)>;
 
 struct InFlight {
@@ -163,42 +277,62 @@ fn refused(reply: &MutationReply) -> bool {
     }
 }
 
-async fn read_body(resp: &mut reqwest::Response) -> reqwest::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        bytes.extend_from_slice(&chunk);
+impl Mutation {
+    async fn read_body(&self, resp: &mut reqwest::Response) -> reqwest::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            #[cfg(test)]
+            if let Self::Delete(guard) = self {
+                lock(&guard.gates)[&guard.name].partial_body.notify_one();
+            }
+        }
+        Ok(bytes)
     }
-    Ok(bytes)
+
+    async fn exchange(&self, req: reqwest::RequestBuilder) -> MutationReply {
+        if let Self::Delete(guard) = self {
+            *lock(&guard.disposition) = DeleteDisposition::Uncertain;
+        }
+        let mut resp = req.send().await?;
+        let status = resp.status();
+        let buffer = match self {
+            Self::Delete(guard) if refusal(status) => {
+                *lock(&guard.disposition) = DeleteDisposition::Refused;
+                status == StatusCode::NOT_FOUND
+            }
+            // Preserve header-driven registration retries on server errors.
+            Self::Register(_) => !refusal(status) && !status.is_server_error(),
+            Self::Delete(_) => true,
+        };
+        let body = if buffer {
+            Some(self.read_body(&mut resp).await)
+        } else {
+            None
+        };
+        Ok((resp, body))
+    }
+
+    async fn observe(self, req: reqwest::RequestBuilder) -> MutationReply {
+        let reply = self.exchange(req).await;
+        match &self {
+            Self::Delete(guard) => guard.complete(&reply),
+            Self::Register(registration) if !refused(&reply) => registration.complete(&reply),
+            _ => {}
+        }
+        reply
+    }
 }
 
 impl InFlight {
     async fn dispatch(mutation: Mutation, req: reqwest::RequestBuilder) -> MutationReply {
-        let registration = matches!(mutation, Mutation::Register { .. });
         let mut attempt = Self {
+            pending: Some(Box::pin(mutation.clone().observe(req))),
             mutation,
             runtime: tokio::runtime::Handle::current(),
-            pending: Some(Box::pin(async move {
-                let mut resp = req.send().await?;
-                // Preserve header-driven registration retries on 5xx. Those
-                // attempts still invalidate before the caller backs off.
-                let body = if refusal(resp.status())
-                    || (registration && resp.status().is_server_error())
-                {
-                    None
-                } else {
-                    Some(read_body(&mut resp).await)
-                };
-                Ok((resp, body))
-            })),
         };
         let reply = attempt.pending.as_mut().expect("pending request").await;
         attempt.pending.take();
-        if !refused(&reply) {
-            match &attempt.mutation {
-                Mutation::Delete(guard) => guard.uncertain.store(true, Ordering::Relaxed),
-                Mutation::Register { .. } => attempt.mutation.invalidate(),
-            }
-        }
         reply
     }
 }
@@ -206,16 +340,10 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
-            // Invalidate now, then again at completion in case the registry
-            // applies the change after a reader refills the cache. Continue
-            // only the already-polled request, never its retries or OAuth.
+            // Revoke now, then reconcile any refill using the exact same
+            // completion routine as the caller. Never resume the retry loop.
             self.mutation.invalidate();
-            let mutation = self.mutation.clone();
-            self.runtime.spawn(async move {
-                if !refused(&pending.await) {
-                    mutation.invalidate();
-                }
-            });
+            self.runtime.spawn(pending);
         }
     }
 }
@@ -224,7 +352,7 @@ impl RegistryClient {
     async fn begin_delete(
         &self,
         subject: &Subject,
-        number: Option<i32>,
+        target: Option<Version>,
     ) -> Result<Arc<DeleteGuard>, RegistryError> {
         let started = Instant::now();
         subject.validate().map_err(RegistryError::Config)?;
@@ -241,8 +369,8 @@ impl RegistryClient {
             subjects_revision: self.subjects_revision_handle(&subject.context),
             name,
             permit: None,
-            number,
-            uncertain: AtomicBool::new(false),
+            target,
+            disposition: Mutex::new(DeleteDisposition::NotSent),
             started,
         };
         guard.permit = Some(self.within_deadline(started, mutex.lock_owned()).await?);
@@ -256,9 +384,23 @@ impl RegistryClient {
         subject: &Subject,
         permanent: bool,
     ) -> Result<Vec<i32>, RegistryError> {
-        let guard = self.begin_delete(subject, None).await?;
-        let r = self
-            .send_bounded(
+        self.delete_subject_detailed(subject, permanent)
+            .await
+            .map_err(|e| e.source)
+    }
+
+    /// Like [Self::delete_subject], preserving whether a failed attempt may have applied.
+    pub async fn delete_subject_detailed(
+        &self,
+        subject: &Subject,
+        permanent: bool,
+    ) -> Result<Vec<i32>, DeleteError> {
+        let guard = self
+            .begin_delete(subject, None)
+            .await
+            .map_err(DeleteError::not_sent)?;
+        let (deleted, _) = self
+            .send_bounded::<Vec<i32>>(
                 Method::DELETE,
                 &["subjects", &guard.name],
                 &flag("permanent", permanent),
@@ -267,9 +409,14 @@ impl RegistryClient {
                 Operation::Delete(&guard),
             )
             .await
-            .map(|(reply, _)| reply);
-        guard.finish(None, r.as_ref().err());
-        r
+            .map_err(|e| guard.error(e))?;
+        if deleted.iter().any(|n| *n <= 0) {
+            return Err(guard.error(RegistryError::InvalidResponse {
+                url: format!("{}/subjects/{}", self.url(), guard.name),
+                message: "expected positive deleted versions; check the subject's versions before retrying".into(),
+            }));
+        }
+        Ok(deleted)
     }
 
     /// Deletes one version of a subject. Returns the deleted version number.
@@ -279,18 +426,29 @@ impl RegistryClient {
         version: Version,
         permanent: bool,
     ) -> Result<i32, RegistryError> {
+        self.delete_version_detailed(subject, version, permanent)
+            .await
+            .map_err(|e| e.source)
+    }
+
+    /// Like [Self::delete_version], preserving whether a failed attempt may have applied.
+    pub async fn delete_version_detailed(
+        &self,
+        subject: &Subject,
+        version: Version,
+        permanent: bool,
+    ) -> Result<i32, DeleteError> {
         if matches!(version, Version::Number(n) if n <= 0) {
-            return Err(RegistryError::Config(
+            return Err(DeleteError::not_sent(RegistryError::Config(
                 "expected a positive version number or latest".into(),
-            ));
+            )));
         }
-        let requested = match version {
-            Version::Number(n) => Some(n),
-            Version::Latest => None,
-        };
-        let guard = self.begin_delete(subject, requested).await?;
-        let r = self
-            .send_bounded(
+        let guard = self
+            .begin_delete(subject, Some(version))
+            .await
+            .map_err(DeleteError::not_sent)?;
+        let (deleted, _) = self
+            .send_bounded::<i32>(
                 Method::DELETE,
                 &["subjects", &guard.name, "versions", &version.as_path()],
                 &flag("permanent", permanent),
@@ -299,24 +457,20 @@ impl RegistryClient {
                 Operation::Delete(&guard),
             )
             .await
-            .map(|(reply, _)| reply);
-        let number = requested.or_else(|| r.as_ref().ok().copied().filter(|n| *n > 0));
-        guard.finish(number, r.as_ref().err());
-        let deleted = r?;
-        if deleted <= 0 || Some(deleted) != number {
-            // Neither the requested nor the reported version is safe to reuse.
-            if deleted > 0 {
-                guard.invalidate(Some(deleted));
-            }
-            return Err(RegistryError::InvalidResponse {
+            .map_err(|e| guard.error(e))?;
+        if deleted <= 0 || guard.requested().is_some_and(|n| deleted != n) {
+            return Err(guard.error(RegistryError::InvalidResponse {
                 url: format!("{}/subjects/{}/versions/{version}", self.url(), guard.name),
                 message: "unexpected deleted version; check the subject's versions before retrying"
                     .into(),
-            });
+            }));
         }
         Ok(deleted)
     }
 }
+
+#[cfg(test)]
+mod outcomes;
 
 #[cfg(test)]
 mod tests {
@@ -332,7 +486,7 @@ mod tests {
         let subject = Subject::new("orders");
         let binding = client.version_binding(&subject).unwrap();
         let first = client.begin_delete(&subject, None).await.unwrap();
-        let mut next = std::pin::pin!(client.begin_delete(&subject, Some(1)));
+        let mut next = std::pin::pin!(client.begin_delete(&subject, Some(Version::Number(1))));
         assert!(futures::poll!(&mut next).is_pending());
         let mutex = lock(&client.delete_gates)["orders"].mutex.clone();
         assert_eq!(lock(&client.delete_gates)["orders"].users, 2);
@@ -343,14 +497,16 @@ mod tests {
         let second = next.await.unwrap();
         let (whole, one) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(
-                client.delete_subject(&subject, false),
-                client.delete_version(&subject, Version::Number(1), false),
+                client.delete_subject_detailed(&subject, false),
+                client.delete_version_detailed(&subject, Version::Number(1), false),
             )
         })
         .await
         .expect("queue must share the operation deadline");
-        assert!(matches!(whole, Err(RegistryError::Transport { .. })));
-        assert!(matches!(one, Err(RegistryError::Transport { .. })));
+        for err in [whole.unwrap_err(), one.unwrap_err()] {
+            assert_eq!(err.disposition, DeleteDisposition::NotSent);
+            assert!(matches!(err.source, RegistryError::Transport { .. }));
+        }
         assert_eq!(lock(&client.delete_gates)["orders"].users, 1);
         drop(second);
         assert!(lock(&client.delete_gates).is_empty());
@@ -363,40 +519,121 @@ mod tests {
     async fn a_cancelled_delete_keeps_its_turn_until_the_response_body_finishes() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = RegistryConfig::new(&format!("http://{}", listener.local_addr().unwrap()));
-        let client = Arc::new(RegistryClient::new(config).unwrap());
-        let subject = Subject::new("orders");
-        let original = client.version_binding(&subject).unwrap();
-        let caller = client.clone();
-        let mut task =
-            tokio::spawn(
-                async move { caller.delete_subject(&Subject::new("orders"), false).await },
+        // Number of pins that should expire when the final byte arrives.
+        for (status, body, expired) in [
+            (200, "[1]", 2),
+            (404, r#"{"error_code":40401}"#, 2),
+            (404, r#"{"error_code":40404}"#, 2),
+            (404, r#"{"error_code":40402}"#, 1),
+            (404, r#"{"error_code":40407}"#, 0),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = RegistryConfig::new(&format!("http://{}", listener.local_addr().unwrap()));
+            let client = Arc::new(RegistryClient::new(config).unwrap());
+            let subject = Subject::new("orders");
+            let original = client.version_binding(&subject).unwrap();
+            let caller = client.clone();
+            let mut task = tokio::spawn(async move {
+                let subject = Subject::new("orders");
+                if status == 200 {
+                    caller.delete_subject(&subject, false).await.map(|_| ())
+                } else {
+                    caller
+                        .delete_version(&subject, Version::Number(1), true)
+                        .await
+                        .map(|_| ())
+                }
+            });
+            let mut socket = tokio::select! {
+                incoming = listener.accept() => BufReader::new(incoming.unwrap().0).lines(),
+                result = &mut task => panic!("expected DELETE, got {result:?}"),
+            };
+            while !socket.next_line().await.unwrap().unwrap().is_empty() {}
+            let observed = lock(&client.delete_gates)["orders"].partial_body.clone();
+            let (start, end) = body.split_at(body.len() - 1);
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{start}",
+                body.len()
             );
-        let mut socket = tokio::select! {
-            incoming = listener.accept() => BufReader::new(incoming.unwrap().0).lines(),
-            result = &mut task => panic!("expected DELETE, got {result:?}"),
-        };
-        while !socket.next_line().await.unwrap().unwrap().is_empty() {}
-        socket
-            .get_mut()
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n[1")
-            .await
-            .unwrap();
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(original.check(Some(1)).is_err());
-        let refilled = client.version_binding(&subject).unwrap();
-        let mut next = std::pin::pin!(client.begin_delete(&subject, Some(1)));
-        assert!(futures::poll!(&mut next).is_pending());
-        assert_eq!(lock(&client.delete_gates)["orders"].users, 2);
-        socket.get_mut().write_all(b"]").await.unwrap();
-        let _turn = tokio::time::timeout(Duration::from_secs(2), next)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(refilled.check(Some(1)).is_err());
-        assert_eq!(client.subjects_revision("."), 2);
+            socket.get_mut().write_all(head.as_bytes()).await.unwrap();
+            // Wait for consumption inside the client, not just a socket write.
+            tokio::time::timeout(Duration::from_secs(2), observed.notified())
+                .await
+                .expect("client never read the partial DELETE body");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            // A 404 refusal cannot have applied this deletion. Its code may
+            // still prove an earlier deletion after the caller has left.
+            assert_eq!(original.check(Some(1)).is_err(), status == 200, "{body}");
+            let refilled = client.version_binding(&subject).unwrap();
+            let mut next = std::pin::pin!(client.begin_delete(&subject, Some(Version::Number(1))));
+            assert!(futures::poll!(&mut next).is_pending());
+            assert_eq!(lock(&client.delete_gates)["orders"].users, 2);
+            refilled.check(Some(1)).unwrap();
+            socket.get_mut().write_all(end.as_bytes()).await.unwrap();
+            let _turn = tokio::time::timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refilled.check(Some(1)).is_err(), expired >= 1, "{body}");
+            assert_eq!(refilled.check(Some(2)).is_err(), expired >= 2, "{body}");
+            assert_eq!(
+                client.subjects_revision("."),
+                u64::from(status == 200) + u64::from(expired > 0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subject_delete_validates_receipts_and_preserves_error_dispositions() {
+        use DeleteDisposition::{Refused, Uncertain};
+        use kaf_testkit::registry::{drop_reply, serve_with, truncated_reply};
+
+        let reply = |status, body: &str| (status, body.to_owned(), vec![]);
+        for (response, expected, code) in [
+            (reply(200, "[]"), Ok(vec![]), None),
+            (reply(200, "[1, 3]"), Ok(vec![1, 3]), None),
+            (reply(200, "[1, 0]"), Err(Uncertain), None),
+            (reply(200, "[-1]"), Err(Uncertain), None),
+            (reply(200, "{}"), Err(Uncertain), None),
+            (reply(200, "not json"), Err(Uncertain), None),
+            (reply(307, "{}"), Err(Uncertain), None),
+            (reply(408, "{}"), Err(Uncertain), None),
+            (reply(503, "{}"), Err(Uncertain), None),
+            (
+                reply(403, r#"{"error_code":40301}"#),
+                Err(Refused),
+                Some(40301),
+            ),
+            (
+                reply(422, r#"{"error_code":42206}"#),
+                Err(Refused),
+                Some(42206),
+            ),
+            (truncated_reply(403, "{"), Err(Refused), None),
+            (truncated_reply(404, "{"), Err(Refused), None),
+            (drop_reply(), Err(Uncertain), None),
+        ] {
+            let status = response.0;
+            let lost = response == drop_reply();
+            let server = serve_with(move |_, _, _, _| response.clone()).await;
+            let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+            let subject = Subject::new("orders");
+            let binding = client.version_binding(&subject).unwrap();
+            let result = client.delete_subject_detailed(&subject, false).await;
+            if let Err(err) = &result {
+                if lost {
+                    assert!(matches!(err.source, RegistryError::Transport { .. }));
+                } else if status == 200 {
+                    assert!(matches!(err.source, RegistryError::InvalidResponse { .. }));
+                } else {
+                    assert_eq!(err.source.status(), Some(status));
+                    assert_eq!(err.source.error_code(), code);
+                }
+            }
+            assert_eq!(result.map_err(|e| e.disposition), expected, "HTTP {status}");
+            assert_eq!(binding.check(Some(1)).is_ok(), expected == Err(Refused));
+        }
     }
 
     #[tokio::test]
@@ -418,11 +655,13 @@ mod tests {
         let _fetching = client.token.lock().await;
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            client.delete_subject(&subject, false),
+            client.delete_subject_detailed(&subject, false),
         )
         .await
-        .expect("OAuth must share the operation deadline");
-        assert!(matches!(result, Err(RegistryError::Transport { .. })));
+        .expect("OAuth must share the operation deadline")
+        .unwrap_err();
+        assert_eq!(result.disposition, DeleteDisposition::NotSent);
+        assert!(matches!(result.source, RegistryError::Transport { .. }));
         assert!(server.recorded.requests.lock().unwrap().is_empty());
         assert_eq!(client.subjects_revision("."), 0);
         binding.check(Some(1)).unwrap();

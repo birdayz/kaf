@@ -153,6 +153,9 @@ pub struct RecordEncoder {
     value: Option<Fixed>,
     /// Schemas of input records, by (selector text, placement, message type).
     from_input: Mutex<HashMap<InputKey, Arc<EncodeSchema>>>,
+    /// Test seam: runs after every side is staged, before the writers are rechecked.
+    #[cfg(test)]
+    stage_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl RecordEncoder {
@@ -225,6 +228,8 @@ impl RecordEncoder {
             key,
             value,
             from_input: Mutex::default(),
+            #[cfg(test)]
+            stage_hook: Mutex::default(),
         })
     }
 
@@ -253,19 +258,19 @@ impl RecordEncoder {
         value_schema: Option<&SchemaInfo>,
         headers: Option<&[Header]>,
     ) -> Result<(), CodecError> {
-        // Phase 1 resolves every writer the record needs (the only awaits). Phase 2
-        // encodes both sides without suspending, so each side is checked against
-        // the registry's current state right before anything is mutated: a writer
-        // revoked while the other side's lookup was pending is rejected there.
+        // Phase 1 resolves every writer the record needs (the only awaits, so
+        // cancelling here changes nothing). Phase 2 encodes both sides into
+        // staging. Phase 3 asks the registry again whether each writer still
+        // stands, so one revoked while the other side was being encoded
+        // (another task may share the client) is rejected before any mutation.
         let mut plans: [Option<Plan<'_>>; 2] = [None, None];
         for (slot, (is_key, info)) in plans
             .iter_mut()
             .zip([(true, key_schema), (false, value_schema)])
         {
-            let bytes = if is_key { &record.key } else { &record.value };
-            if bytes.is_none() {
+            let Some(bytes) = (if is_key { &record.key } else { &record.value }) else {
                 continue;
-            }
+            };
             let fixed = if is_key { &self.key } else { &self.value };
             let what = if is_key { "key" } else { "value" };
             if let Some(info) = info.filter(|i| !i.encrypted.is_empty()) {
@@ -294,31 +299,29 @@ impl RecordEncoder {
                         .input_schema(topic, info, &record.headers, is_key)
                         .await?
                     {
-                        Some(schema) => Source::Input(schema),
+                        Some(schema) => Source::Input(schema, info),
                         None => continue,
                     }
                 }
                 (None, None) => continue,
             };
             *slot = Some(Plan {
-                is_key,
                 what,
+                bytes,
                 info,
                 source,
             });
         }
         let mut staged = [None, None];
-        for (slot, plan) in staged.iter_mut().zip(plans) {
+        for (slot, plan) in staged.iter_mut().zip(&plans) {
             let Some(Plan {
-                is_key,
                 what,
+                bytes: b,
                 info,
                 source,
+                ..
             }) = plan
             else {
-                continue;
-            };
-            let Some(b) = (if is_key { &record.key } else { &record.value }) else {
                 continue;
             };
             // The same schema ID can occur in both styles in a single stream.
@@ -336,25 +339,36 @@ impl RecordEncoder {
                     )
                 }
                 Source::Fixed(Fixed::Registry(schema)) => self.encode_registry(schema, b, style)?,
-                Source::Input(InputSchema::Registry(schema)) => {
-                    if let Some(info) = info {
-                        check_schema_identity(&schema, info, what)?;
-                    }
-                    self.encode_registry(&schema, b, style)?
+                Source::Input(InputSchema::Registry(schema), info) => {
+                    check_schema_identity(schema, info, what)?;
+                    self.encode_registry(schema, b, style)?
                 }
-                Source::Input(InputSchema::Local(desc)) => {
+                Source::Input(InputSchema::Local(desc), _) => {
                     let json = parse_json(b, what)?;
                     (
-                        protobuf::encode(&desc, &json).map_err(|e| enc_err(what, &e))?,
+                        protobuf::encode(desc, &json).map_err(|e| enc_err(what, &e))?,
                         None,
                     )
                 }
-                Source::Input(InputSchema::Msgpack) => {
+                Source::Input(InputSchema::Msgpack, _) => {
                     (kaf_codec::msgpack::encode(&parse_json(b, what)?), None)
                 }
             };
             *slot = Some((encoded, header));
         }
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.stage_hook).as_ref() {
+            hook();
+        }
+        if let Some(enc) = &self.encoder {
+            for plan in plans.iter().flatten() {
+                if let Some(schema) = plan.source.registry() {
+                    enc.validate_writer(schema)?;
+                }
+            }
+        }
+        // Everything staged is valid: from here nothing can fail.
+        drop(plans);
         if let Some(replacements) = headers {
             record.headers = replacements.to_vec();
         }
@@ -501,13 +515,25 @@ enum InputSchema {
 /// Where one side's writer comes from, resolved before any encoding.
 enum Source<'a> {
     Fixed(&'a Fixed),
-    Input(InputSchema),
+    /// A writer resolved from the row's own schema info.
+    Input(InputSchema, &'a SchemaInfo),
+}
+
+impl Source<'_> {
+    /// The registry writer to revalidate before committing, if any.
+    fn registry(&self) -> Option<&EncodeSchema> {
+        match self {
+            Self::Fixed(Fixed::Registry(s)) => Some(s),
+            Self::Input(InputSchema::Registry(s), _) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// One side of a record to encode, with its resolved writer.
 struct Plan<'a> {
-    is_key: bool,
     what: &'static str,
+    bytes: &'a [u8],
     info: Option<&'a SchemaInfo>,
     source: Source<'a>,
 }
@@ -579,6 +605,77 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use kaf_codec::{DecodeAs, DecoderOptions};
+
+    /// A key writer revoked after both sides are staged (here: while the value
+    /// is encoded, as another task sharing the client could) must not be
+    /// committed; unrelated deletions and no deletion still succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_revoked_after_staging_is_rejected_before_any_edit() {
+        use kaf_codec::{RegistryClient, RegistryConfig, Subject, SubjectVersion, Version};
+        let count = r#"syntax = "proto3"; message Count { int32 n = 1; }"#;
+        for (delete, ok) in [("orders-key", false), ("other", true), ("", true)] {
+            let key = serde_json::json!({"subject":"orders-key","version":1,"id":8,"guid":"02020202-0202-0202-0202-020202020202","schemaType":"PROTOBUF","schema":count}).to_string();
+            let val = serde_json::json!({"schemaType":"PROTOBUF","schema":count,"id":7,"guid":"01010101-0101-0101-0101-010101010101"}).to_string();
+            let m = kaf_testkit::registry::serve_with(move |method, target, _, _| {
+                match (method, target) {
+                    ("GET", "/subjects/orders-key/versions/1") => (200, key.clone(), vec![]),
+                    ("GET", "/schemas/ids/7") => (200, val.clone(), vec![]),
+                    ("DELETE", t) if t.starts_with("/subjects/") => (200, "1".into(), vec![]),
+                    _ => (404, r#"{"error_code":40401,"message":"x"}"#.into(), vec![]),
+                }
+            })
+            .await;
+            let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&m.url)).unwrap());
+            let enc = RecordEncoder::new(
+                Some(reg.clone()),
+                "t",
+                EncodeSettings {
+                    key_schema: Some(SchemaSelector::Subject(SubjectVersion {
+                        subject: Subject::new("orders-key"),
+                        version: Version::Number(1),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let doomed = delete.to_string();
+            *lock(&enc.stage_hook) = Some(Box::new(move || {
+                if doomed.is_empty() {
+                    return;
+                }
+                let (reg, doomed) = (reg.clone(), doomed.clone());
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        reg.delete_version(&Subject::new(&doomed), Version::Number(1), false)
+                            .await
+                            .unwrap();
+                    })
+                });
+            }));
+            let info = SchemaInfo {
+                format: "protobuf".into(),
+                source: Some("header".into()),
+                id: Some(7),
+                ..Default::default()
+            };
+            let mut r = ProduceRecord {
+                key: Some(Bytes::from_static(br#"{"n":42}"#)),
+                value: Some(Bytes::from_static(br#"{"n":1}"#)),
+                ..Default::default()
+            };
+            let original = r.clone();
+            let result = enc.encode("t", &mut r, None, Some(&info)).await;
+            if ok {
+                result.unwrap_or_else(|e| panic!("{delete:?}: {e}"));
+                assert_ne!(r, original, "{delete:?}: encoded");
+            } else {
+                let e = result.unwrap_err();
+                assert!(e.to_string().contains("key"), "{e}");
+                assert_eq!(r, original, "no partial edit");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn msgpack_decoder_and_input_round_trip() {

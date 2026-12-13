@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use futures::stream::{self, StreamExt};
 use kaf_core::codec::SchemaType;
-use kaf_core::codec::registry::{NewSchema, Reference, RegistryClient, RegistryError};
+use kaf_core::codec::registry::{
+    DeleteDisposition, DeleteError, NewSchema, Reference, RegistryClient, RegistryError,
+};
 use kaf_core::codec::{Subject, Version};
 use kaf_core::schema_registry::{display_metadata, display_rules};
 use schemars::JsonSchema;
@@ -340,10 +342,10 @@ pub struct GetSchemaOutput {
     pub metadata: Option<Value>,
     /// Data contract rules, if any (shown, never executed).
     pub rule_set: Option<Value>,
-    /// With subject: all active versions of the subject.
-    pub versions: Vec<i32>,
-    /// With id: the subject versions using this schema.
-    pub used_by: Vec<SubjectVersionRef>,
+    /// With subject: all active versions. Null if unavailable or looked up by ID.
+    pub versions: Option<Vec<i32>>,
+    /// With ID: the subject versions using this schema. Null if unavailable or looked up by subject.
+    pub used_by: Option<Vec<SubjectVersionRef>>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -358,14 +360,36 @@ impl Output for GetSchemaOutput {
             (Some(s), Some(v)) => format!("{s} version {v}"),
             _ => format!("schema {}", self.id.unwrap_or_default()),
         };
+        let unavailable = match self.subject {
+            Some(_) if self.versions.is_none() => "; version list unavailable",
+            None if self.used_by.is_none() => "; subject list unavailable",
+            _ => "",
+        };
         format!(
-            "{what} ({}, id {}, {} bytes, {} reference{})",
+            "{what} ({}, id {}, {} bytes, {} reference{}){unavailable}",
             self.schema_type,
             self.id.unwrap_or_default(),
             self.schema.len(),
             self.references.len(),
             plural(self.references.len())
         )
+    }
+}
+
+// Reading a schema need not grant permission to list its versions or
+// owners. Preserve that distinction without accepting malformed data.
+fn schema_list<T>(
+    list: Result<Vec<T>, RegistryError>,
+    cluster: &str,
+) -> Result<Option<Vec<T>>, ToolError> {
+    match list {
+        Ok(items) => Ok(Some(items)),
+        Err(
+            RegistryError::Api { .. }
+            | RegistryError::Transport { .. }
+            | RegistryError::OAuth { .. },
+        ) => Ok(None),
+        Err(error) => Err(ToolError::from_registry(error, cluster)),
     }
 }
 
@@ -409,17 +433,14 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
             .map_err(err)?;
         let context = details.context;
         let s = details.schema;
-        let used_by = details
-            .subjects
-            .map(|v| {
-                v.into_iter()
-                    .map(|r| SubjectVersionRef {
-                        subject: shown_name(&r.subject, &context, reg.context()),
-                        version: r.version,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let used_by = schema_list(details.subjects, &c.name)?.map(|v| {
+            v.into_iter()
+                .map(|r| SubjectVersionRef {
+                    subject: shown_name(&r.subject, &context, reg.context()),
+                    version: r.version,
+                })
+                .collect()
+        });
         return Ok(GetSchemaOutput {
             cluster: c.name.clone(),
             subject: None,
@@ -436,7 +457,7 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
                 .collect(),
             metadata: s.metadata.as_ref().map(display_metadata),
             rule_set: s.rule_set.as_ref().map(display_rules),
-            versions: Vec::new(),
+            versions: None,
             used_by,
         });
     }
@@ -462,8 +483,8 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
             .collect(),
         metadata: info.metadata.as_ref().map(display_metadata),
         rule_set: info.rule_set.as_ref().map(display_rules),
-        versions: versions.unwrap_or_default(),
-        used_by: Vec::new(),
+        versions: schema_list(versions, &c.name)?,
+        used_by: None,
     })
 }
 
@@ -539,10 +560,17 @@ pub async fn check_compatibility(
     let err = |e| ToolError::from_registry(e, &c.name);
     let subject = subject(&reg, &args.subject)?;
     let schema = new_schema(&subject, args.schema_type, args.schema, args.references)?;
-    let (check, level) = tokio::join!(
-        reg.check_compatibility(&subject, ver, &schema, args.normalize),
-        kaf_core::schema_admin::SettingKind::Compat.effective(&reg, Some(&subject))
-    );
+    // The level is informational and may be unreadable (no permission, an
+    // older registry): that never fails the check. It is read first so the
+    // compatibility verdict is the last registry call. A verdict computed
+    // before waiting on the level could be about a latest version that
+    // another call through this session has since replaced.
+    let level = kaf_core::schema_admin::SettingKind::Compat
+        .effective(&reg, Some(&subject))
+        .await;
+    let check = reg
+        .check_compatibility(&subject, ver, &schema, args.normalize)
+        .await;
     let check = check.map_err(|e| {
         let new_subject = e.is_subject_not_found() && ver == Version::Latest;
         let t = err(e);
@@ -754,20 +782,50 @@ impl Output for DeleteSchemaOutput {
 /// 5xx): repeating "latest" would select, and delete, another version.
 pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; inspect the subject with get_schema and delete an explicit version number, never repeat \"latest\" or the same call blindly";
 
-/// An error of a DELETE that was sent. Only an outcome that may have been
-/// applied gets the warning; a definite refusal (4xx) did not change anything.
-fn delete_error(e: RegistryError, cluster: &str) -> ToolError {
-    let uncertain = match &e {
-        RegistryError::Transport { .. } | RegistryError::InvalidResponse { .. } => true,
-        RegistryError::Api { status, .. } => *status >= 500 || *status == 408,
-        _ => false,
+/// An error of a DELETE, by what the registry client knows of the attempt:
+/// `NotSent` and `Refused` changed nothing; only `Uncertain` may have been
+/// applied. `soft` lists versions an earlier step of this call already
+/// soft-deleted, which repeating "latest" would no longer select.
+fn delete_error(e: DeleteError, cluster: &str, soft: &[i32], subject: &str) -> ToolError {
+    let msg = format!("cluster {cluster}: {}", e.source);
+    let mut out = match (&e.disposition, &e.source) {
+        (DeleteDisposition::Uncertain, _) => {
+            ToolError::new(ErrorKind::Registry, msg).hint(DELETE_UNCERTAIN_HINT)
+        }
+        // Refused because other schemas reference this one.
+        (
+            _,
+            RegistryError::Api {
+                status: 422,
+                code: Some(42206),
+                ..
+            },
+        ) => ToolError::new(ErrorKind::Registry, msg).hint(
+            "check GET /subjects/{subject}/versions/{version}/referencedby and update the referencing schemas before deleting this version",
+        ),
+        // Any other 422 says nothing about syntax or references of a delete.
+        (_, RegistryError::Api { status: 422, .. }) => ToolError::new(ErrorKind::Registry, msg),
+        _ => ToolError::from_registry(e.source, cluster),
     };
-    if uncertain {
-        ToolError::new(ErrorKind::Registry, format!("cluster {cluster}: {e}"))
-            .hint(DELETE_UNCERTAIN_HINT)
-    } else {
-        ToolError::from_registry(e, cluster)
+    if !soft.is_empty() {
+        let list: Vec<String> = soft.iter().map(i32::to_string).collect();
+        let list = list.join(", ");
+        out.message = format!(
+            "{}; the soft delete of {subject} versions {list} had already succeeded",
+            out.message
+        );
+        // The uncertain-delete advice already says to use explicit versions.
+        if out.hint.as_deref() != Some(DELETE_UNCERTAIN_HINT) {
+            let next = format!(
+                "versions {list} are soft-deleted already: inspect the subject with get_schema and use explicit version numbers, never repeat \"latest\""
+            );
+            out.hint = Some(match out.hint.take() {
+                Some(h) => format!("{h}; {next}"),
+                None => next,
+            });
+        }
     }
+    out
 }
 
 pub async fn delete_schema(
@@ -784,7 +842,7 @@ pub async fn delete_schema(
         Err(e) => return Err(err(e)),
     };
     let explicit = args.version.is_some();
-    let targets: Vec<i32> = if explicit {
+    let mut targets: Vec<i32> = if explicit {
         let v = match version(args.version.as_deref())? {
             Version::Number(n) => n,
             Version::Latest => *active.iter().next_back().ok_or_else(|| {
@@ -828,26 +886,35 @@ pub async fn delete_schema(
     };
     if !args.dry_run {
         // The registry only deletes permanently what is soft-deleted already.
-        let uncertain = |e| delete_error(e, &c.name);
+        let label = shown(&subject, reg.context());
+        let fail = |e, soft: &[i32]| delete_error(e, &c.name, soft, &label);
+        // What the registry reports as soft-deleted by an earlier step.
+        let mut soft: Vec<i32> = Vec::new();
         if explicit {
             let v = Version::Number(targets[0]);
             if args.permanent && active.contains(&targets[0]) {
-                reg.delete_version(&subject, v, false)
+                let n = reg
+                    .delete_version_detailed(&subject, v, false)
                     .await
-                    .map_err(uncertain)?;
+                    .map_err(|e| fail(e, &[]))?;
+                soft.push(n);
             }
-            reg.delete_version(&subject, v, args.permanent)
+            let n = reg
+                .delete_version_detailed(&subject, v, args.permanent)
                 .await
-                .map_err(uncertain)?;
+                .map_err(|e| fail(e, &soft))?;
+            targets = vec![n];
         } else {
             if args.permanent && !active.is_empty() {
-                reg.delete_subject(&subject, false)
+                soft = reg
+                    .delete_subject_detailed(&subject, false)
                     .await
-                    .map_err(uncertain)?;
+                    .map_err(|e| fail(e, &[]))?;
             }
-            reg.delete_subject(&subject, args.permanent)
+            targets = reg
+                .delete_subject_detailed(&subject, args.permanent)
                 .await
-                .map_err(uncertain)?;
+                .map_err(|e| fail(e, &soft))?;
         }
     }
     Ok(DeleteSchemaOutput {

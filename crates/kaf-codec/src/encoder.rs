@@ -348,7 +348,7 @@ impl Encoder {
             .map(|s| s.context.clone())
             .or_else(|| self.opts.context.clone())
             .unwrap_or_else(|| crate::subject::DEFAULT_CONTEXT.into());
-        let (compiled, dependencies) = Compiled::from_registry_tracked(
+        let (compiled, dependencies, documents) = Compiled::from_registry_resolved(
             &self.registry,
             schema.schema_type,
             &schema.schema,
@@ -378,6 +378,9 @@ impl Encoder {
         };
         let mut checks = self.registry.writer_checks();
         checks.proof.extend(dependencies);
+        // The dependencies' IDs and GUIDs bind the owner like any prepared
+        // file's: a reply may not borrow one, with or without an ID read.
+        checks.seed(&documents)?;
         let mut fallback_aliases = None;
         let (read, version, effective, unreadable) = if register {
             let r = checks
@@ -623,6 +626,18 @@ impl Encoder {
         self.encode_with_style(schema, &value, style)
     }
 
+    /// Checks that the registry still stands behind this writer: its version
+    /// proof, and the numeric/GUID identity it was read under. Encoding does it
+    /// on success; callers that stage several encodes call it again right before
+    /// committing any of them.
+    pub fn validate_writer(&self, schema: &EncodeSchema) -> Result<(), CodecError> {
+        schema.proof.check()?;
+        if let Some(read) = &schema.read {
+            schema.registry.check_numeric(read)?;
+        }
+        Ok(())
+    }
+
     /// Use the Avro representation recorded on this side of a JSONL row.
     pub fn encode_with_style(
         &self,
@@ -663,10 +678,7 @@ impl Encoder {
         };
         // Replay can hold this codec long after the original lookup. Validate
         // only on success so input errors retain their protected diagnostics.
-        schema.proof.check()?;
-        if let Some(read) = &schema.read {
-            schema.registry.check_numeric(read)?;
-        }
+        self.validate_writer(schema)?;
         if matches!(
             schema.placement,
             IdPlacement::Header | IdPlacement::HeaderId

@@ -325,10 +325,33 @@ impl Compiled {
         context: &str,
         what: &str,
     ) -> Result<(Self, crate::registry::VersionProof), CodecError> {
+        Self::from_registry_resolved(registry, schema_type, text, references, context, what)
+            .await
+            .map(|(compiled, proof, _)| (compiled, proof))
+    }
+
+    /// Like [`from_registry_tracked`](Self::from_registry_tracked), also returning
+    /// the resolved dependency documents, so a writer plan can be seeded with
+    /// their IDs and GUIDs.
+    pub(crate) async fn from_registry_resolved(
+        registry: &RegistryClient,
+        schema_type: SchemaType,
+        text: &str,
+        references: &[crate::registry::Reference],
+        context: &str,
+        what: &str,
+    ) -> Result<
+        (
+            Self,
+            crate::registry::VersionProof,
+            Vec<crate::registry::ResolvedReference>,
+        ),
+        CodecError,
+    > {
         let (refs, proof) = registry.resolve_tracked(references, context).await?;
         let compiled = Self::compile(schema_type, text, &refs, what)?;
         proof.check()?;
-        Ok((compiled, proof))
+        Ok((compiled, proof, refs))
     }
 
     pub fn schema_type(&self) -> SchemaType {

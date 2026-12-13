@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use kaf_testkit::registry::response_gate;
 
+#[path = "registry_active/registration.rs"]
+mod registration;
+
 const A: &str = "01010101-0101-0101-0101-010101010101";
 const B: &str = "02020202-0202-0202-0202-020202020202";
 const LOOKUP: &str = "/subjects/orders";
@@ -168,11 +171,20 @@ async fn id_only_recovery_rejects_redirects_for_the_registered_writer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     #[derive(Debug, Clone, Copy)]
     enum Change {
         Delete(Version),
         DeleteSubject,
         Register(&'static str),
+        ReadHead(Option<i32>),
+        List(&'static [i32], bool),
+        ReadNumber,
+        FirstNumber,
+        MissingNumber(i32),
+        Lookup,
+        Owners(i32),
     }
     use Change::*;
     use Version::{Latest, Number};
@@ -190,27 +202,95 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
         (PIN, DeleteSubject, true),
         (PIN, Delete(Number(2)), false),
         (PIN, Register("orders"), false),
+        // An external writer can change the active head without a local POST.
+        // Warm latest=3, then observe the change while the check is pending.
+        (Latest, ReadHead(Some(4)), true),
+        (Latest, ReadHead(Some(3)), false),
+        (Latest, ReadHead(None), true),
+        (Latest, List(&[4, 1, 3], false), true),
+        (Latest, List(&[2, 1], false), true),
+        (Latest, List(&[], false), true),
+        (Latest, List(&[3, 1, 2], false), false),
+        (Latest, List(&[1, 2, 3, 4], true), false),
+        (Latest, ReadNumber, true),
+        (Latest, FirstNumber, true),
+        (Latest, MissingNumber(3), true),
+        (Latest, MissingNumber(2), false),
+        (Latest, Lookup, true),
+        (Latest, Owners(4), true),
+        (Latest, Owners(2), false),
+        (PIN, ReadHead(Some(4)), false),
+        (PIN, List(&[4, 1, 3], false), false),
     ] {
         let check = format!("/compatibility/subjects/orders/versions/{version}?verbose=true");
-        for retry in [false, true] {
+        let warm = !matches!(
+            change,
+            Delete(_) | DeleteSubject | Register(_) | FirstNumber
+        );
+        let statuses = if matches!((version, change), (Latest, Register(_) | FirstNumber)) {
+            // A late 40401 must not report "no versions" after the first registration.
+            &[200, 429, 404][..]
+        } else {
+            &[200, 429]
+        };
+        for &status in statuses {
             let (gate, hold) = response_gate();
             let target = check.clone();
+            let first = AtomicBool::new(warm);
             let server = serve_with(move |method, path, _, _| {
-                let value = match (method, path) {
-                    ("POST", p) if p == target => {
-                        if hold() && retry {
-                            return (429, "{}".into(), vec![("Retry-After".into(), "0".into())]);
+                let missing = || {
+                    (
+                        404,
+                        r#"{"error_code":40401,"message":"Subject not found"}"#.into(),
+                        vec![],
+                    )
+                };
+                let new_head = || {
+                    json!({"subject":"orders", "version":4, "id":8,
+                    "schemaType":"JSON", "schema":r#"{"type":"string"}"#})
+                };
+                let value = match (method, path, change) {
+                    ("POST", p, _) if p == target => {
+                        if hold() {
+                            match status {
+                                429 => {
+                                    return (
+                                        429,
+                                        "{}".into(),
+                                        vec![("Retry-After".into(), "0".into())],
+                                    );
+                                }
+                                404 => return missing(),
+                                _ => {}
+                            }
                         }
                         json!({"is_compatible":true})
                     }
-                    ("DELETE", NUMBERED | LATEST) => json!(3),
-                    ("DELETE", "/subjects/orders/versions/2") => json!(2),
-                    ("DELETE", LOOKUP) => json!([1, 2, 3]),
-                    (
-                        "POST",
-                        REGISTER | "/subjects/:.other:orders/versions" | "/subjects/other/versions",
-                    ) => {
-                        json!({"id":8,"version":4})
+                    ("GET", LATEST, _) if first.swap(false, Ordering::SeqCst) => order(),
+                    ("GET", LATEST, ReadHead(Some(3))) => order(),
+                    ("GET", LATEST, ReadHead(None)) => return missing(),
+                    ("GET", REGISTER, List(numbers, false))
+                    | ("GET", "/subjects/orders/versions?deleted=true", List(numbers, true)) => {
+                        json!(numbers)
+                    }
+                    ("GET", LATEST, ReadHead(Some(4)))
+                    | ("GET", "/subjects/orders/versions/4", ReadNumber | FirstNumber)
+                    | ("POST", LOOKUP, Lookup) => new_head(),
+                    ("GET", p, MissingNumber(n)) if p == format!("{REGISTER}/{n}") => {
+                        return (
+                            404,
+                            r#"{"error_code":40402,"message":"Version not found"}"#.into(),
+                            vec![],
+                        );
+                    }
+                    ("GET", "/schemas/ids/8/versions", Owners(n)) => {
+                        json!([{"subject":"orders", "version":n}])
+                    }
+                    ("DELETE", NUMBERED | LATEST, Delete(_)) => json!(3),
+                    ("DELETE", "/subjects/orders/versions/2", Delete(_)) => json!(2),
+                    ("DELETE", LOOKUP, DeleteSubject) => json!([1, 2, 3]),
+                    ("POST", p, Register(name)) if p == format!("/subjects/{name}/versions") => {
+                        json!({"id":8,"version":if status == 404 {1} else {4}})
                     }
                     _ => return (400, "{}".into(), vec![]),
                 };
@@ -218,6 +298,12 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
             })
             .await;
             let reg = client(&server.url);
+            if warm {
+                assert_eq!(
+                    reg.version(&subject, Latest, false).await.unwrap().version,
+                    3
+                );
+            }
             let (result, ()) = tokio::join!(
                 reg.check_compatibility(&subject, version, &schema, false),
                 async {
@@ -229,6 +315,31 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
                         DeleteSubject => {
                             reg.delete_subject(&subject, false).await.unwrap();
                         }
+                        ReadHead(expected) => {
+                            let head = reg.version(&subject, Latest, false).await;
+                            if let Some(n) = expected {
+                                assert_eq!(head.unwrap().version, n);
+                            } else {
+                                assert!(head.unwrap_err().is_subject_not_found());
+                            }
+                        }
+                        List(numbers, deleted) => {
+                            assert_eq!(reg.versions(&subject, deleted).await.unwrap(), numbers);
+                        }
+                        ReadNumber | FirstNumber => {
+                            reg.version(&subject, Number(4), false).await.unwrap();
+                        }
+                        MissingNumber(n) => {
+                            let error = reg.version(&subject, Number(n), false).await.unwrap_err();
+                            assert_eq!(error.error_code(), Some(40402));
+                        }
+                        Lookup => {
+                            let new = NewSchema::new(SchemaType::Json, r#"{"type":"string"}"#);
+                            reg.lookup(&subject, &new, false).await.unwrap();
+                        }
+                        Owners(n) => {
+                            assert_eq!(reg.subjects_for_id(".", 8).await.unwrap()[0].version, n);
+                        }
                         Register(name) => {
                             let new = NewSchema::new(SchemaType::Json, r#"{"type":"string"}"#);
                             reg.register(&Subject::parse(name, None), &new, false)
@@ -239,20 +350,22 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
                     gate.release();
                 }
             );
-            let case = format!("orders@{version}, {change:?}, retry={retry}");
+            let case = format!("orders@{version}, {change:?}, status={status}");
             if conflict {
                 assert!(
                     matches!(result, Err(RegistryError::WriterConflict(_))),
                     "{case}: {result:?}"
                 );
+            } else if status == 404 {
+                assert!(result.unwrap_err().is_subject_not_found(), "{case}");
             } else {
                 assert!(result.unwrap().is_compatible, "{case}");
             }
-            let expected = 1 + usize::from(retry && !conflict);
+            let expected = 1 + usize::from(status == 429 && !conflict);
             assert_eq!(server.recorded.count("POST", &check), expected, "{case}");
             assert_eq!(
                 server.recorded.requests.lock().unwrap().len(),
-                expected + 1,
+                expected + 1 + usize::from(warm),
                 "{case}"
             );
         }

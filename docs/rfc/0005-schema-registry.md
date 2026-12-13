@@ -171,7 +171,8 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   registration retain those pins through the response. A retry must verify
   them again before sending. A compatibility check against `latest` must
   not reuse a result after the same client observes a possible change to
-  the subject's latest version. These checks do not poll the registry for
+  the subject's latest version, including through a read of `latest` or
+  the active version list. These checks do not poll the registry for
   external changes. Use the registry URL directly: the client does not
   follow HTTP redirects.
 
@@ -427,7 +428,8 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   caching the writer. Honor encryption evidence even on failed lookups, including
   for already cached writers. Do not publish disputed aliases. Subject lists
   and sample counts belong to the numeric revision that identified the
-  writer. Every owner must have a positive version. A registration or deletion
+  writer. Version lists, including soft-deleted history and the owners of
+  an ID, must contain only positive versions. A registration or deletion
   can change the list without changing the schema ID. Since even a successful
   deletion need not identify the ID, discard cached and pending owner lists
   in the affected context. Keep lists in other contexts.

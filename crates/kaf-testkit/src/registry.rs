@@ -43,6 +43,28 @@ fn method_and_target(request: &str) -> (&str, &str) {
     )
 }
 
+const FAULT: &str = "x-kaf-fault";
+
+fn fault(kind: &str, status: u16, body: &str) -> Response {
+    (status, body.into(), vec![(FAULT.into(), kind.into())])
+}
+
+/// The request was received; the connection closes without any reply.
+pub fn drop_reply() -> Response {
+    fault("drop", 200, "")
+}
+
+/// The request was received; the connection stays open and silent.
+pub fn stall_reply() -> Response {
+    fault("stall", 200, "")
+}
+
+/// Complete headers with this status, then the connection closes before the
+/// advertised body has arrived.
+pub fn truncated_reply(status: u16, body: &str) -> Response {
+    fault("truncate", status, body)
+}
+
 pub struct Mock {
     pub url: String,
     pub recorded: Recorded,
@@ -123,6 +145,24 @@ pub async fn serve_with(
                     let (method, target) = method_and_target(&head);
                     rec.requests.lock().unwrap().push(format!("{head}{body}"));
                     let (status, resp, headers) = respond(method, target, &head, &body);
+                    let injected = headers
+                        .iter()
+                        .find(|(k, _)| k == FAULT)
+                        .map(|(_, v)| v.clone());
+                    match injected.as_deref() {
+                        Some("drop") => return,
+                        Some("stall") => std::future::pending::<()>().await,
+                        Some("truncate") => {
+                            let out = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: {}\r\n\r\n{}",
+                                resp.len() + 64,
+                                resp
+                            );
+                            let _ = sock.write_all(out.as_bytes()).await;
+                            return;
+                        }
+                        _ => {}
+                    }
                     let mut out = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: {}\r\n",
                         resp.len()

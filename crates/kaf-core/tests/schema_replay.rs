@@ -162,8 +162,8 @@ async fn failed_and_cancelled_header_replacement_leave_both_sides_retryable() {
     ];
     let original = r.clone();
     let trace = [Header::new("trace", Some(Bytes::from_static(b"new")))];
-    // Key ID 8 was resolved on construction. The first pending lookup
-    // is value ID 7, after the key has already been encoded.
+    // Key ID 8 was resolved on construction. The first pending lookup is
+    // value ID 7; cancelling it happens before either side is encoded.
     tokio::select! {
         biased;
         result = enc.encode_with_headers("t", &mut r,Some(&info),Some(&info),Some(&trace)) => panic!("expected a pending lookup: {result:?}"),

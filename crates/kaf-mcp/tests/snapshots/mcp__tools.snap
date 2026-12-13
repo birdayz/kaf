@@ -2057,16 +2057,22 @@ expression: tools
           "description": "Data contract rules, if any (shown, never executed)."
         },
         "versions": {
-          "description": "With subject: all active versions of the subject.",
-          "type": "array",
+          "description": "With subject: all active versions. Null if unavailable or looked up by ID.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "integer",
             "format": "int32"
           }
         },
         "used_by": {
-          "description": "With id: the subject versions using this schema.",
-          "type": "array",
+          "description": "With ID: the subject versions using this schema. Null if unavailable or looked up by subject.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/$defs/SubjectVersionRef"
           }

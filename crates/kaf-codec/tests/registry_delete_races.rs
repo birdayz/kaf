@@ -118,8 +118,8 @@ async fn fixture_with(
     Fixture::warm(&url, recorded, gone, Some(server), configure).await
 }
 
-/// A raw HTTP/1.1 registry that applies a DELETE and closes the connection
-/// without answering.
+/// A raw HTTP/1.1 registry that applies every DELETE and closes the
+/// connection without answering.
 async fn dropping_fixture() -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -377,9 +377,9 @@ async fn cancelling_a_queued_delete_never_invalidates_or_reaches_the_registry() 
     );
 }
 
-/// A queued delete starts only after the one ahead of it finished and
-/// captures the generation that exists then. A writer published under that
-/// generation while the delete is in flight is revoked only if it succeeds.
+/// A queued delete starts only after the one ahead of it finished. A writer
+/// published for the recreated subject while it is in flight is revoked only
+/// if it succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_delete_acts_on_the_generation_published_while_it_was_waiting() {
     for refused in [true, false] {
@@ -604,4 +604,94 @@ async fn cancelling_a_delete_before_dispatch_keeps_every_pin() {
         assert_eq!(fx.recorded.count("DELETE", target.path()), 1);
         fx.assert_intact(&format!("429 backoff, {target:?}")).await;
     }
+}
+
+/// Waits for the turn of every delete still running for the subject,
+/// including abandoned ones that finish in the background.
+async fn take_turn(fx: &Fixture) {
+    let _ = fx
+        .reg
+        .delete_version(&Subject::new("price"), Version::Number(9), false)
+        .await;
+}
+
+/// An abandoned numbered DELETE reconciles with the same evidence as a caller
+/// that stayed: a missing subject or a different deleted number removes more
+/// than the requested version, a missing version removes only that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_numbered_delete_uses_the_outcome_it_eventually_receives() {
+    let missing = |code: u32| {
+        (
+            404,
+            json!({"error_code":code,"message":"not found"}).to_string(),
+            vec![],
+        )
+    };
+    let cases: [(&str, Response, Target); 4] = [
+        ("subject missing", missing(40401), Target::Subject),
+        ("another number deleted", ok(json!(2)), Target::Subject),
+        ("version missing", missing(40402), Target::Number),
+        ("requested number deleted", ok(json!(1)), Target::Number),
+    ];
+    for (case, reply, revoked) in cases {
+        let (gate, hold) = response_gate();
+        let wipes = case != "version missing";
+        let fx = fixture(move |path, gone| {
+            if path != ONE {
+                return denied(); // the turn-taking delete
+            }
+            hold();
+            if wipes {
+                gone.store(true, Ordering::SeqCst);
+            }
+            reply.clone()
+        })
+        .await;
+        let reg = fx.reg.clone();
+        let task = tokio::spawn(async move { delete(&reg, Target::Number).await });
+        gate.started().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.release();
+        take_turn(&fx).await;
+        fx.assert_revoked(revoked, case).await;
+    }
+}
+
+/// A retryable status that arrives only after the caller left is not
+/// answered with another write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limit_after_cancellation_is_not_retried() {
+    let (gate, hold) = response_gate();
+    let notices = Arc::new(AtomicUsize::new(0));
+    let counter = notices.clone();
+    let fx = fixture_with(
+        move |config, _| {
+            config.retries = 2;
+            config.on_retry = Some(RetryNotice(Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })));
+        },
+        move |method, path, _, _| {
+            (method == "DELETE" && path == ONE).then(|| {
+                hold();
+                (
+                    429,
+                    r#"{"error_code":42901,"message":"slow down"}"#.into(),
+                    vec![("Retry-After".into(), "1".into())],
+                )
+            })
+        },
+    )
+    .await;
+    let reg = fx.reg.clone();
+    let task = tokio::spawn(async move { delete(&reg, Target::Number).await });
+    gate.started().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    gate.release();
+    take_turn(&fx).await;
+    assert_eq!(fx.recorded.count("DELETE", ONE), 1);
+    assert_eq!(notices.load(Ordering::SeqCst), 0, "retried after cancel");
+    fx.assert_revoked(Target::Number, "rate limited").await;
 }

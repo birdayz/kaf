@@ -160,12 +160,18 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   prefix, GUID and header IDs): the result has `value_schema`/`key_schema`
   (format, id, subject, version, context), and decoder problems (unknown schema IDs,
   registry errors) are returned as `warnings` while the value stays raw. The
-  registry is one cached client per cluster. `delete_schema` mirrors `kaf schema
-  delete`: soft by default, `permanent` soft-deletes first when needed, and a
-  dry run lists the versions affected. `delete_schema` is not idempotent:
-  repeating `latest` may remove another version. If a delete times out,
-  loses its reply or returns a server error, check the subject with
-  `get_schema` and specify the exact version if deletion is still necessary.
+  registry is one cached client per cluster. `get_schema` returns `versions`
+  for a subject or `used_by` for an ID. A list is `null` if not requested or
+  unavailable, and `[]` only if the registry reported no results in scope.
+  A malformed list, including any nonpositive version, is a tool error.
+  `check_compatibility` reads the optional level before asking for a verdict.
+- **Schema deletion.** `delete_schema` mirrors `kaf schema delete`: soft by
+  default, `permanent` soft-deletes first when needed, and a dry run lists
+  the versions affected. If the purge fails, report what was already
+  soft-deleted. A definite refusal differs from a lost reply. After an
+  uncertain outcome, check the subject with `get_schema` and specify the
+  exact version if deletion is still necessary. Repeating `latest` may
+  remove another version.
   `register_schema` is idempotent (an identical schema returns its existing ID).
   The registry rejects incompatible schemas and the error points at
   `check_compatibility`.

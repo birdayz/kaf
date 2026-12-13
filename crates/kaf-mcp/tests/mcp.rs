@@ -24,8 +24,12 @@ clusters:
 
 type Client = RunningService<RoleClient, ()>;
 
+#[path = "mcp/schema_compatibility.rs"]
+mod schema_compatibility;
 #[path = "mcp/schema_dependency_retry.rs"]
 mod schema_dependency_retry;
+#[path = "mcp/schema_lists.rs"]
+mod schema_lists;
 
 async fn connect_server(server: KafServer) -> Client {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
@@ -1307,194 +1311,223 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
     }
 }
 
-/// A registry that answers GETs and closes the connection on DELETE: the
-/// delete may have been applied but its reply is lost.
-async fn registry_losing_delete_replies(
-    versions: &'static str,
-    stall: bool,
-) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log = seen.clone();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let log = log.clone();
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 2048];
-                loop {
-                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match sock.read(&mut tmp).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
-                    }
-                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
-                    buf.drain(..end);
-                    let line = head.lines().next().unwrap_or_default().to_string();
-                    log.lock().unwrap().push(line.clone());
-                    if line.starts_with("DELETE ") {
-                        if stall {
-                            // Applied, but the connection stays silent.
-                            std::future::pending::<()>().await;
-                        }
-                        return; // applied, but the reply never arrives
-                    }
-                    let reply = format!(
-                        "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{versions}",
-                        versions.len()
-                    );
-                    if sock.write_all(reply.as_bytes()).await.is_err() {
-                        return;
-                    }
-                }
-            });
+/// Versions 1 and 2 are active; `delete` answers every DELETE (given its
+/// target, including the query).
+async fn delete_registry(
+    delete: impl Fn(&str) -> kaf_testkit::registry::Response + Send + Sync + 'static,
+) -> kaf_testkit::registry::Mock {
+    kaf_testkit::registry::serve_with(move |method, target, _, _| {
+        let path = target.split('?').next().unwrap_or_default();
+        match (method, path) {
+            ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
+            ("DELETE", _) => delete(target),
+            _ => (500, "unexpected".into(), vec![]),
         }
-    });
-    (url, seen)
+    })
+    .await
 }
 
 fn delete_latest() -> Value {
     json!({"subject": ":.:orders", "version": "latest", "dry_run": false})
 }
 
-const DELETE_ADVICE: [&str; 2] = ["get_schema", "explicit version number"];
-
-fn assert_uncertain_delete(r: &CallToolResult, why: &str) {
-    assert_eq!(r.is_error, Some(true), "{why}: {}", text(r));
-    for part in DELETE_ADVICE {
-        assert!(text(r).contains(part), "{why}: {}", text(r));
+fn purge(version: Option<&str>) -> Value {
+    let mut args = json!({"subject": ":.:orders", "permanent": true, "dry_run": false});
+    if let Some(v) = version {
+        args["version"] = json!(v);
     }
-    assert!(!text(r).contains("diagnose"), "{why}: {}", text(r));
+    args
 }
 
-/// A DELETE whose outcome is unknown (lost reply, 5xx, unusable success)
-/// carries the explicit-version warning; list failures and definite refusals
-/// do not.
-#[tokio::test]
-async fn uncertain_delete_outcomes_warn_about_repeating_latest() {
-    use kaf_testkit::registry::serve_with;
-    let (url, seen) = registry_losing_delete_replies("[1,2]", false).await;
-    let c = connect(&billing_cfg(&url), Selection::default(), Tier::Admin).await;
-    let r = call(&c, "delete_schema", delete_latest()).await;
-    assert_uncertain_delete(&r, "lost reply");
-    let deletes: Vec<String> = seen
-        .lock()
-        .unwrap()
-        .iter()
+fn deletes(m: &kaf_testkit::registry::Mock) -> Vec<String> {
+    first_lines(m)
+        .into_iter()
         .filter(|l| l.starts_with("DELETE "))
-        .cloned()
-        .collect();
-    assert_eq!(deletes.len(), 1, "{deletes:?}");
-    assert!(
-        deletes[0].starts_with("DELETE /subjects/orders/versions/2 "),
-        "{deletes:?}"
-    );
+        .map(|l| l.trim_end_matches(" HTTP/1.1").to_string())
+        .collect()
+}
 
-    for (status, body, uncertain) in [
-        (503, r#"{"error_code":50301,"message":"unavailable"}"#, true),
-        (500, "<html>proxy</html>", true),
-        (200, "not json", true),
-        (403, r#"{"error_code":40301,"message":"denied"}"#, false),
-        (404, r#"{"error_code":40402,"message":"gone"}"#, false),
-    ] {
-        let m = serve_with(move |method, target, _, _| {
-            let path = target.split('?').next().unwrap_or_default();
-            match (method, path) {
-                ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
-                ("DELETE", "/subjects/orders/versions/2") => (status, body.into(), vec![]),
-                _ => (500, "unexpected".into(), vec![]),
-            }
-        })
-        .await;
+fn failed(r: &CallToolResult, why: &str) -> String {
+    assert_eq!(r.is_error, Some(true), "{why}: {}", text(r));
+    text(r)
+}
+
+const ERR_503: &str = r#"{"error_code":50301,"message":"unavailable"}"#;
+const ERR_403: &str = r#"{"error_code":40301,"message":"denied"}"#;
+const ERR_408: &str = r#"{"error_code":40801,"message":"request timeout"}"#;
+const ERR_REFERENCED: &str = r#"{"error_code":42206,"message":"schema is referenced"}"#;
+
+/// An unusable or unanswered DELETE may have been applied; a refusal was not.
+/// Only the former warns about repeating "latest".
+#[tokio::test]
+async fn delete_outcomes_are_classified_by_what_the_registry_knew() {
+    use kaf_testkit::registry::{drop_reply, truncated_reply};
+    type Fault = Box<dyn Fn(&str) -> kaf_testkit::registry::Response + Send + Sync>;
+    let uncertain: Vec<(&str, Fault)> = vec![
+        ("lost reply", Box::new(|_| drop_reply())),
+        ("503", Box::new(|_| (503, ERR_503.into(), vec![]))),
+        (
+            "proxy 500",
+            Box::new(|_| (500, "<html>proxy</html>".into(), vec![])),
+        ),
+        ("408", Box::new(|_| (408, ERR_408.into(), vec![]))),
+        (
+            "malformed success",
+            Box::new(|_| (200, "not json".into(), vec![])),
+        ),
+        (
+            "truncated success",
+            Box::new(|_| truncated_reply(200, "[2")),
+        ),
+    ];
+    for (why, fault) in uncertain {
+        let m = delete_registry(fault).await;
         let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
-        let why = format!("{status} {body}");
-        let r = call(&c, "delete_schema", delete_latest()).await;
-        if uncertain {
-            assert_uncertain_delete(&r, &why);
-        } else {
-            assert_eq!(r.is_error, Some(true), "{why}: {}", text(&r));
-            assert!(
-                !text(&r).contains("may already have been applied"),
-                "{why}: {}",
-                text(&r)
+        let t = failed(&call(&c, "delete_schema", delete_latest()).await, why);
+        assert!(
+            t.contains("get_schema") && t.contains("explicit version number"),
+            "{why}: {t}"
+        );
+        assert!(
+            !t.contains("diagnose") && !t.contains("retry"),
+            "{why}: {t}"
+        );
+        assert_eq!(deletes(&m), ["DELETE /subjects/orders/versions/2"], "{why}");
+    }
+    let refused: Vec<(&str, Fault)> = vec![
+        ("403", Box::new(|_| (403, ERR_403.into(), vec![]))),
+        ("truncated 403", Box::new(|_| truncated_reply(403, ERR_403))),
+        (
+            "404",
+            Box::new(|_| {
+                (
+                    404,
+                    r#"{"error_code":40402,"message":"gone"}"#.into(),
+                    vec![],
+                )
+            }),
+        ),
+    ];
+    for (why, fault) in refused {
+        let m = delete_registry(fault).await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+        let t = failed(&call(&c, "delete_schema", delete_latest()).await, why);
+        assert!(!t.contains("may already have been applied"), "{why}: {t}");
+        assert!(t.contains("HTTP 40"), "{why}: {t}");
+        assert_eq!(deletes(&m).len(), 1, "{why}");
+    }
+    // A failed preflight read sends no DELETE and makes no claim about one.
+    let m = kaf_testkit::registry::serve_with(|_, _, _, _| (500, "{}".into(), vec![])).await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let t = failed(
+        &call(&c, "delete_schema", delete_latest()).await,
+        "preflight",
+    );
+    assert!(!t.contains("may already have been applied"), "{t}");
+    assert!(deletes(&m).is_empty());
+}
+
+/// Deleting a schema that others still reference is refused with 422/42206:
+/// advice is about the references, not about schema syntax.
+#[tokio::test]
+async fn referenced_schema_deletions_point_at_the_references() {
+    for args in [
+        delete_latest(),
+        json!({"subject": ":.:orders", "dry_run": false}),
+    ] {
+        let m = delete_registry(|_| (422, ERR_REFERENCED.into(), vec![])).await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+        let t = failed(&call(&c, "delete_schema", args.clone()).await, "referenced");
+        assert!(
+            t.contains("referencedby") && t.contains("update the referencing schemas"),
+            "{t}"
+        );
+        assert!(!t.contains("used_by") && !t.contains("get_schema"), "{t}");
+        assert!(!t.contains("syntax") && !t.contains("schema_type"), "{t}");
+        assert!(!t.contains("may already have been applied"), "{t}");
+        assert_eq!(deletes(&m).len(), 1);
+    }
+}
+
+/// Another 422 of a delete suggests neither schema syntax nor references.
+#[tokio::test]
+async fn other_unprocessable_delete_refusals_carry_no_schema_advice() {
+    let m = delete_registry(|_| {
+        (
+            422,
+            r#"{"error_code":42201,"message":"bad"}"#.into(),
+            vec![],
+        )
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let t = failed(&call(&c, "delete_schema", delete_latest()).await, "42201");
+    for word in ["syntax", "schema_type", "referencedby", "hint:"] {
+        assert!(!t.contains(word), "{word}: {t}");
+    }
+}
+
+/// A permanent delete soft-deletes first. Any failure of the later step
+/// reports what already happened and never suggests repeating "latest",
+/// which would now select an older version.
+#[tokio::test]
+async fn permanent_delete_failures_report_the_completed_soft_step() {
+    use kaf_testkit::registry::drop_reply;
+    type Fault = fn() -> kaf_testkit::registry::Response;
+    let late = |fault: Fault| {
+        move |target: &str| {
+            if target.contains("permanent=true") {
+                fault()
+            } else if target.ends_with("/versions/2") {
+                (200, "2".into(), vec![])
+            } else {
+                (200, "[1,2]".into(), vec![])
+            }
+        }
+    };
+    let faults: [(&str, Fault); 3] = [
+        ("403", || (403, ERR_403.into(), vec![])),
+        ("408", || (408, ERR_408.into(), vec![])),
+        ("lost reply", drop_reply),
+    ];
+    for (why, fault) in faults {
+        for (args, soft, soft_target) in [
+            (purge(Some("latest")), "2", "/subjects/orders/versions/2"),
+            (purge(None), "1, 2", "/subjects/orders"),
+        ] {
+            let m = delete_registry(late(fault)).await;
+            let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+            let t = failed(&call(&c, "delete_schema", args).await, why);
+            let progress =
+                format!("soft delete of :.:orders versions {soft} had already succeeded");
+            assert!(t.contains(&progress), "{why}: {t}");
+            assert!(t.contains("explicit version number"), "{why}: {t}");
+            assert!(t.contains("never repeat \"latest\""), "{why}: {t}");
+            assert_eq!(
+                deletes(&m),
+                [
+                    format!("DELETE {soft_target}"),
+                    format!("DELETE {soft_target}?permanent=true")
+                ],
+                "{why}"
             );
         }
-        assert_eq!(
-            m.recorded.count("DELETE", "/subjects/orders/versions/2"),
-            1,
-            "{why}"
-        );
     }
-
-    // The soft step of a permanent delete is a DELETE too.
-    let m = serve_with(|method, target, _, _| {
-        let path = target.split('?').next().unwrap_or_default();
-        match (method, path) {
-            ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
-            ("DELETE", "/subjects/orders") => (503, "{}".into(), vec![]),
-            _ => (500, "unexpected".into(), vec![]),
-        }
-    })
-    .await;
-    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
-    let r = call(
-        &c,
-        "delete_schema",
-        json!({"subject": ":.:orders", "permanent": true, "dry_run": false}),
-    )
-    .await;
-    assert_uncertain_delete(&r, "permanent soft step");
-    assert_eq!(m.recorded.count("DELETE", "/subjects/orders"), 1);
-
-    // After the soft step of a permanent delete of "latest" succeeded, version 2
-    // is no longer active: repeating "latest" would purge version 1.
-    let m = serve_with(|method, target, _, _| {
-        let path = target.split('?').next().unwrap_or_default();
-        match (method, path) {
-            ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
-            ("DELETE", "/subjects/orders/versions/2") if target.contains("permanent=true") => {
-                (503, "{}".into(), vec![])
-            }
-            ("DELETE", "/subjects/orders/versions/2") => (200, "2".into(), vec![]),
-            _ => (500, "unexpected".into(), vec![]),
-        }
-    })
-    .await;
-    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
-    let r = call(
-        &c,
-        "delete_schema",
-        json!({"subject": ":.:orders", "version": "latest", "permanent": true, "dry_run": false}),
-    )
-    .await;
-    assert_uncertain_delete(&r, "permanent step after soft step");
-    assert!(!text(&r).contains("retry"), "{}", text(&r));
-    assert_eq!(m.recorded.count("DELETE", "/subjects/orders/versions/2"), 1);
-    assert_eq!(
-        m.recorded
-            .count("DELETE", "/subjects/orders/versions/2?permanent=true"),
-        1
-    );
-
-    // A failed preflight read sends no DELETE and makes no claim about one.
-    let m = serve_with(|_, _, _, _| (500, "{}".into(), vec![])).await;
-    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
-    let r = call(&c, "delete_schema", delete_latest()).await;
-    assert_eq!(r.is_error, Some(true), "{}", text(&r));
-    assert!(
-        !text(&r).contains("may already have been applied"),
-        "{}",
-        text(&r)
-    );
-    assert!(
-        first_lines(&m).iter().all(|l| l.starts_with("GET ")),
-        "{:?}",
-        first_lines(&m)
-    );
+    // A failed soft step reports no progress and sends no permanent DELETE.
+    for (args, soft_target) in [
+        (purge(Some("latest")), "/subjects/orders/versions/2"),
+        (purge(None), "/subjects/orders"),
+    ] {
+        let m = delete_registry(|_| (408, ERR_408.into(), vec![])).await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+        let t = failed(&call(&c, "delete_schema", args).await, "soft step");
+        assert!(
+            t.contains("get_schema") && t.contains("explicit version number"),
+            "{t}"
+        );
+        assert!(!t.contains("had already succeeded"), "{t}");
+        assert_eq!(deletes(&m), [format!("DELETE {soft_target}")]);
+    }
 }
 
 /// The registry applies the DELETE but never answers: its own request timeout
@@ -1502,24 +1535,21 @@ async fn uncertain_delete_outcomes_warn_about_repeating_latest() {
 /// still gets the explicit-version warning. Takes about ten real seconds.
 #[tokio::test]
 async fn stalled_delete_reply_warns_before_the_tool_deadline() {
-    let (url, seen) = registry_losing_delete_replies("[1,2]", true).await;
-    let c = connect(&billing_cfg(&url), Selection::default(), Tier::Admin).await;
+    let m = delete_registry(|_| kaf_testkit::registry::stall_reply()).await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
     let started = std::time::Instant::now();
-    let r = call(&c, "delete_schema", delete_latest()).await;
+    let t = failed(&call(&c, "delete_schema", delete_latest()).await, "stall");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(25),
         "{:?}",
         started.elapsed()
     );
-    assert_uncertain_delete(&r, "stalled reply");
-    assert!(!text(&r).contains("did not finish within"), "{}", text(&r));
-    let deletes = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|l| l.starts_with("DELETE "))
-        .count();
-    assert_eq!(deletes, 1);
+    assert!(
+        t.contains("get_schema") && t.contains("explicit version number"),
+        "{t}"
+    );
+    assert!(!t.contains("did not finish within"), "{t}");
+    assert_eq!(deletes(&m).len(), 1);
 }
 
 /// The same MCP session can inspect an ID while a deletion is in flight.

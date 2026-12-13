@@ -481,11 +481,11 @@ impl Decoder {
         self.decode_prepared(topic, headers, bytes, is_key)
     }
 
-    /// Fetches and compiles (and caches) what [`decode_prepared`] needs for this
-    /// key/value: the schema of its registry frame and its subject. Failures are
-    /// cached too and reported by `decode_prepared`.
-    ///
-    /// [`decode_prepared`]: Self::decode_prepared
+    /// Caches the frame's writer or its preparation error for
+    /// [`decode_prepared`](Self::decode_prepared). Subject resolution is optional:
+    /// lookup failures leave the subject and version unset without failing the
+    /// record. Invalid owner lists are retried on the next preparation. Other
+    /// misses are cached until the writer or the context's owners change.
     pub async fn prepare<K, V>(&self, headers: &[(K, Option<V>)], bytes: &[u8], is_key: bool)
     where
         K: AsRef<str>,

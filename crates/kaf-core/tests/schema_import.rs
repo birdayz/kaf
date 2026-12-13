@@ -456,6 +456,19 @@ async fn import_checks_each_locally_known_dependency_type_before_io() {
 }
 
 #[tokio::test]
+async fn import_rejects_a_cycle_created_only_by_version_order_before_io() {
+    // The references alone are acyclic. Ascending version order blocks
+    // parent@2, so even the independent, ready dep must not be imported.
+    let refs = json!([{"name":"urn:parent","subject":"parent","version":2}]);
+    let tmp = graph(&[
+        ("dep", 1, "JSON", "{}", json!([])),
+        ("parent", 1, "JSON", r#"{"$ref":"urn:parent"}"#, refs),
+        ("parent", 2, "JSON", r#"{"type":"string"}"#, json!([])),
+    ]);
+    reject_graph(tmp, "circular references: :.src:parent@1, :.src:parent@2").await;
+}
+
+#[tokio::test]
 async fn import_bounds_known_closures_before_preview_or_registration() {
     // The parent adds one edge to an otherwise legal set of duplicate
     // bindings. Count edges before coalescing, including on skipped lookups.

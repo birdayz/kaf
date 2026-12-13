@@ -493,16 +493,34 @@ enum Op {
     Version(&'static str, i32),
 }
 
+// What the same client learns about the cold dependency while the POST is held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Learn {
+    Nothing,
+    /// A GET of dep@1, which reveals its child.
+    Read,
+    /// A POST registering dep@1 with its child.
+    Registered,
+    /// A GET of dep@1 whose format differs from the parent's.
+    OtherFormat,
+    /// A GET of another version of dep, which the parent does not use.
+    OtherVersion,
+    /// A GET of an unrelated subject.
+    OtherSubject,
+}
+
 // Import one Avro or JSON row whose reference is not part of the backup. Its
-// first POST answers 429, held until the same client has run `op`. Without a
-// detached dependency the retry succeeds; with one, nothing is sent again.
+// first POST answers 429, held until the same client has learned `learn` and
+// run `op`. Without a detached dependency the retry succeeds; with one,
+// nothing is sent again.
 async fn held_retry(
     kind: SchemaType,
     register: bool,
     warm: Option<bool>,
+    learn: Learn,
     op: Op,
 ) -> Result<Vec<Imported>, TransferError> {
-    let grand = warm == Some(true);
+    let grand = warm == Some(true) || matches!(learn, Learn::Read | Learn::Registered);
     let leaf = writer(kind, "grand", None);
     let mut dep = writer(kind, "dep", grand.then_some("grand"));
     for r in &mut dep.references {
@@ -522,7 +540,7 @@ async fn held_retry(
             &format!("{DEP}/versions/1"),
             found(DEP, 1, 5, &body(&dep)),
         ));
-        if grand {
+        if warm == Some(true) {
             calls.push(get(
                 &format!("{GRAND}/versions/1"),
                 found(GRAND, 1, 4, &body(&leaf)),
@@ -536,10 +554,40 @@ async fn held_retry(
         calls.push(busy(P));
     }
     let pending = calls.len() - 1;
-    let detached = match op {
-        Op::Subject(s) => s == DEP || s == GRAND,
-        Op::Version(s, n) => n == 1 && (s == DEP || s == GRAND),
-    };
+    let other = writer(SchemaType::Protobuf, "dep", None);
+    let other_text = writer(kind, "dep", None);
+    match learn {
+        Learn::Nothing => {}
+        Learn::Read => calls.push(get(
+            &format!("{DEP}/versions/1"),
+            found(DEP, 1, 5, &body(&dep)),
+        )),
+        Learn::Registered => calls.push(post(
+            &format!("{DEP}/versions"),
+            &body(&dep),
+            json!({"id":5,"version":1}),
+        )),
+        Learn::OtherFormat => calls.push(get(
+            &format!("{DEP}/versions/1"),
+            found(DEP, 1, 5, &body(&other)),
+        )),
+        Learn::OtherVersion => calls.push(get(
+            &format!("{DEP}/versions/2"),
+            found(DEP, 2, 6, &body(&other_text)),
+        )),
+        Learn::OtherSubject => calls.push(get(
+            ":.dst:other/versions/1",
+            found(":.dst:other", 1, 7, &body(&other_text)),
+        )),
+    }
+    let child_known = warm == Some(true) || matches!(learn, Learn::Read | Learn::Registered);
+    // The first read or registration of dep@1 while the POST is held expands
+    // a graph the pending attempt never checked: refused whatever happens next.
+    let detached = matches!(learn, Learn::Read | Learn::Registered | Learn::OtherFormat)
+        || match op {
+            Op::Subject(s) => s == DEP || (s == GRAND && child_known),
+            Op::Version(s, n) => n == 1 && (s == DEP || (s == GRAND && child_known)),
+        };
     calls.push(match op {
         Op::Subject(s) => delete(s, json!([1])),
         Op::Version(s, n) => delete(&format!("{s}/versions/{n}"), json!(n)),
@@ -570,6 +618,35 @@ async fn held_retry(
     let tmp = backup(&[(P, &parent)]);
     let (result, ()) = tokio::join!(import(&reg, None, tmp.path(), false), async {
         gate.started().await;
+        let dep_subject = Subject::parse(DEP, None);
+        match learn {
+            Learn::Nothing => {}
+            Learn::Read | Learn::OtherFormat => {
+                reg.version(&dep_subject, Version::Number(1), false)
+                    .await
+                    .unwrap();
+            }
+            Learn::OtherVersion => {
+                reg.version(&dep_subject, Version::Number(2), false)
+                    .await
+                    .unwrap();
+            }
+            Learn::OtherSubject => {
+                reg.version(
+                    &Subject::parse(":.dst:other", None),
+                    Version::Number(1),
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            Learn::Registered => {
+                let mut schema = writer(kind, "dep", Some("grand"));
+                schema.references[0].subject = GRAND.into();
+                let r = reg.register(&dep_subject, &schema, false).await.unwrap();
+                assert_eq!((r.id, r.version), (5, Some(1)));
+            }
+        }
         match op {
             Op::Subject(s) => {
                 reg.delete_subject(&Subject::parse(s, None), false)
@@ -623,7 +700,7 @@ async fn a_held_429_retry_stops_when_the_same_client_deletes_an_external_depende
                 }
                 for (op, stale) in cases {
                     let why = format!("{kind:?} register={register} warm={warm:?} {op:?}");
-                    let result = held_retry(kind, register, warm, op).await;
+                    let result = held_retry(kind, register, warm, Learn::Nothing, op).await;
                     match stale {
                         Some(subject) => detached_dependency(&result.unwrap_err(), subject),
                         None => {
@@ -633,6 +710,104 @@ async fn a_held_429_retry_stops_when_the_same_client_deletes_an_external_depende
                             assert_eq!(imported[0].version, Some(1), "{why}");
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_dependency_that_becomes_known_during_a_held_429_is_refused_before_the_retry() {
+    for kind in [SchemaType::Avro, SchemaType::Json] {
+        for register in [false, true] {
+            // The first read or registration of dep@1 reveals a child (or a
+            // format) the pending attempt never checked: refused at dep@1,
+            // whether or not anything is deleted afterwards.
+            for learn in [Learn::Read, Learn::Registered, Learn::OtherFormat] {
+                for op in [
+                    Op::Subject(GRAND),
+                    Op::Version(GRAND, 1),
+                    Op::Version(GRAND, 2),
+                    Op::Subject(":.other:grand"),
+                ] {
+                    let why = format!("{kind:?} register={register} {learn:?} {op:?}");
+                    let result = held_retry(kind, register, None, learn, op).await;
+                    let err = result.expect_err(&why);
+                    if learn == Learn::OtherFormat {
+                        assert!(format!("{err:?}").contains("dep"), "{why}: {err:?}");
+                    } else {
+                        detached_dependency(&err, DEP);
+                    }
+                }
+            }
+            // Controls: publications the parent does not depend on, even
+            // while a child of something else is deleted, change nothing.
+            for learn in [Learn::OtherVersion, Learn::OtherSubject] {
+                for op in [Op::Version(GRAND, 1), Op::Subject(":.other:grand")] {
+                    let why = format!("{kind:?} register={register} {learn:?} {op:?}");
+                    let imported = held_retry(kind, register, None, learn, op)
+                        .await
+                        .unwrap_or_else(|e| panic!("{why}: {e:?}"));
+                    assert_eq!(imported[0].id, Some(9), "{why}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_owner_cannot_reuse_the_id_or_guid_of_a_dependency_the_client_has_read() {
+    for kind in [SchemaType::Avro, SchemaType::Json] {
+        let dep = writer(kind, "dep", None);
+        let mut parent = writer(kind, "p", Some("dep"));
+        parent.references[0].subject = DEP.into();
+        let parent = body(&parent);
+        let mut read = found(DEP, 1, 5, &body(&dep));
+        read["guid"] = json!(GUID);
+        // (reply id, reply guid, accepted)
+        for (id, guid, accepted) in [
+            (9, None, true),
+            (9, Some(OTHER_GUID), true),
+            (5, None, false),
+            (9, Some(GUID), false),
+            (9, Some(SAME_GUID), false),
+        ] {
+            for register in [false, true] {
+                let why = format!("{kind:?} id={id} guid={guid:?} register={register}");
+                let mut reply = found(P, 1, id, &parent);
+                if let Some(guid) = guid {
+                    reply["guid"] = json!(guid);
+                }
+                let mut calls = vec![get(&format!("{DEP}/versions/1"), read.clone())];
+                if register {
+                    let mut registered = json!({"id":id,"version":1});
+                    if let Some(guid) = guid {
+                        registered["guid"] = json!(guid);
+                    }
+                    calls.push(miss(P, &parent));
+                    calls.push(post(&format!("{P}/versions"), &parent, registered));
+                } else {
+                    calls.push(post(P, &parent, reply));
+                }
+                let server = scripted(&calls, |_| {}).await;
+                let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+                reg.version(&Subject::parse(DEP, None), Version::Number(1), false)
+                    .await
+                    .unwrap();
+                let tmp = backup(&[(P, &parent)]);
+                let result = import(&reg, None, tmp.path(), false).await;
+                assert_requests(&server, &calls);
+                if accepted {
+                    let imported = result.unwrap_or_else(|e| panic!("{why}: {e:?}"));
+                    assert_eq!((imported[0].id, imported[0].version), (Some(id), Some(1)));
+                } else {
+                    let err = result.expect_err(&why);
+                    assert!(
+                        matches!(&err, TransferError::Registry {
+                            source: RegistryError::WriterConflict(pin), ..
+                        } if pin == &format!("{P}@1")),
+                        "{why}: {err:?}"
+                    );
                 }
             }
         }

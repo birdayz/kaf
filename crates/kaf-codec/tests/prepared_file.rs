@@ -342,3 +342,119 @@ async fn a_redirect_cannot_replay_a_stale_writer_or_retarget_a_delete() {
         0
     );
 }
+
+fn denied() -> (u16, String, Vec<(String, String)>) {
+    (
+        403,
+        r#"{"error_code":40301,"message":"denied"}"#.into(),
+        vec![],
+    )
+}
+
+/// A file encoder is held to the same dependency identities as a prepared
+/// file, also when the registry refuses ID and GUID reads that could expose
+/// the collision.
+#[tokio::test]
+async fn a_file_encoder_cannot_reuse_a_dependency_id_or_guid() {
+    use kaf_codec::{Encoder, EncoderOptions};
+    use kaf_testkit::registry::serve_with;
+
+    for register in [true, false] {
+        for (id, guid, accepted) in [(5, GUID_B, true), (3, GUID_B, false), (5, GUID_A, false)] {
+            let reply = if register {
+                json!({"id":id,"guid":guid,"version":1}).to_string()
+            } else {
+                json!({"subject":"s","version":1,"id":id,"guid":guid,"schema":ROOT,
+                       "references":[{"name":"D","subject":"dep","version":1}]})
+                .to_string()
+            };
+            let server = serve_with(move |method, path, _, _| match (method, path) {
+                ("GET", "/subjects/dep/versions/1") => (200, dep_with(3, GUID_A), vec![]),
+                ("POST", "/subjects/s/versions") if register => (200, reply.clone(), vec![]),
+                ("POST", "/subjects/s") if !register => (200, reply.clone(), vec![]),
+                // No ID or GUID read can contradict the owner.
+                ("GET", p) if p.starts_with("/schemas/") => denied(),
+                _ => (
+                    404,
+                    r#"{"error_code":40401,"message":"none"}"#.into(),
+                    vec![],
+                ),
+            })
+            .await;
+            let reg = client(&server);
+            let enc = Encoder::new(reg, EncoderOptions::default());
+            let result = enc
+                .from_file(
+                    "t",
+                    &file(1),
+                    Some(Subject::new("s")),
+                    register,
+                    false,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "register={register} id={id} guid={guid}: {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+/// The dependency's GUID first becomes known while the owner's registration
+/// is in flight (another reader's latest GET). A reply borrowing it is refused;
+/// an unrelated GUID is still fine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dependency_guid_learned_during_the_post_cannot_be_borrowed() {
+    use kaf_testkit::registry::{response_gate, serve_with};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (guid, accepted) in [(GUID_B, true), (GUID_A, false)] {
+        let (gate, hold) = response_gate();
+        let learned = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = learned.clone();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", LATEST) if seen.load(Ordering::SeqCst) => (200, dep_with(3, GUID_A), vec![]),
+            ("GET", LATEST | "/subjects/dep/versions/1") => (
+                200,
+                json!({"subject":"dep","version":1,"id":3,"schema":DEP}).to_string(),
+                vec![],
+            ),
+            ("POST", "/subjects/s/versions") => {
+                hold();
+                (
+                    200,
+                    json!({"id":5,"guid":guid,"version":1}).to_string(),
+                    vec![],
+                )
+            }
+            _ => (
+                404,
+                r#"{"error_code":40401,"message":"none"}"#.into(),
+                vec![],
+            ),
+        })
+        .await;
+        let reg = client(&server);
+        let file = prepared(&reg).await;
+        let writer = reg.clone();
+        let request = tokio::spawn(async move {
+            writer
+                .register_prepared(&Subject::new("s"), &file, false)
+                .await
+        });
+        gate.started().await;
+        learned.store(true, Ordering::SeqCst);
+        reg.version(&Subject::new("dep"), Version::Latest, false)
+            .await
+            .unwrap();
+        gate.release();
+        let result = request.await.unwrap();
+        assert_eq!(result.is_ok(), accepted, "{guid}: {result:?}");
+        if let Err(e) = result {
+            assert!(e.is_writer_error(), "{e}");
+        }
+    }
+}

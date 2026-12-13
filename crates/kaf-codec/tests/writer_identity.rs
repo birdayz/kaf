@@ -2209,10 +2209,15 @@ async fn corrected_guid_uses_its_own_numeric_subject_revision() {
         dispute_numeric_writer(&client).await;
         // A new revision must not wait on the old OnceCell, even if its
         // response has not yet arrived. A cached denial is revision-local too.
-        for _ in 0..2 {
+        decoder.prepare(&fresh, &[0], false).await;
+        for attempt in 0..2 {
+            if attempt == 1 {
+                // The old numeric entry is still cached. Re-preparing it must
+                // not evict the corrected GUID's owner cell, even briefly.
+                decoder.prepare(&old, &[0], false).await;
+            }
             let corrected = decoder
-                .decode("t", &fresh, &[0], false)
-                .await
+                .decode_prepared("t", &fresh, &[0], false)
                 .unwrap()
                 .unwrap();
             assert_eq!(corrected.value, "");

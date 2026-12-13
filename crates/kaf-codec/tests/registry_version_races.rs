@@ -8,7 +8,7 @@ use kaf_codec::{
     AvroJson, CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
     RegistryClient, RegistryError, SchemaSelector, SchemaType, Subject, Version,
 };
-use kaf_testkit::registry::{Mock, Response, route, serve, serve_with};
+use kaf_testkit::registry::{Mock, Response, Route, route, serve, serve_with};
 use serde_json::{Value, json};
 
 use kaf_testkit::registry::response_gate;
@@ -638,6 +638,48 @@ async fn a_failed_lookup_revokes_a_get_only_if_the_registry_itself_disagrees() {
     }
 }
 
+fn registration_body(server: &Mock) -> Value {
+    assert_eq!(server.recorded.count("POST", REGISTER), 1);
+    let requests = server.recorded.requests.lock().unwrap();
+    let prefix = format!("POST {REGISTER} ");
+    let request = requests.iter().find(|r| r.starts_with(&prefix)).unwrap();
+    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+async fn rejected_registration(
+    version: &Value,
+    reply: &Value,
+    mut routes: Vec<Route>,
+    file: &NewSchema,
+    value: &Value,
+    revoke: bool,
+) -> Mock {
+    routes.extend([
+        route("GET", NUMBERED, 200, &version.to_string()),
+        route("GET", ID, 403, r#"{"error_code":40301,"message":"denied"}"#),
+        route("POST", REGISTER, 200, &reply.to_string()),
+    ]);
+    let server = serve(routes).await;
+    let reg = client(&server);
+    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+    let held = select(&enc, "orders@1", file).await.unwrap();
+    let frame = enc.encode(&held, value).unwrap();
+    let err = reg
+        .register(&Subject::new("orders"), file, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RegistryError::WriterConflict(ref v) if v == "orders@1"),
+        "{err}"
+    );
+    if revoke {
+        assert_stale(enc.encode(&held, value), NUMBERED, &reply.to_string());
+    } else {
+        assert_eq!(enc.encode(&held, value).unwrap(), frame, "{reply}");
+    }
+    server
+}
+
 #[tokio::test]
 async fn a_registration_disputes_only_fields_reported_by_the_registry() {
     const PROTO: &str = r#"syntax = "proto3"; message Order { int32 n = 1; }"#;
@@ -687,34 +729,131 @@ async fn a_registration_disputes_only_fields_reported_by_the_registry() {
                 true,
             ),
         ] {
-            let server = serve(vec![
-                route("GET", NUMBERED, 200, &version.to_string()),
-                route("GET", ID, 403, r#"{"error_code":40301,"message":"denied"}"#),
-                route("POST", REGISTER, 200, &reply.to_string()),
-            ])
-            .await;
-            let reg = client(&server);
-            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-            let held = select(&enc, "orders@1", &file).await.unwrap();
-            let frame = enc.encode(&held, &value).unwrap();
-            let err = reg
-                .register(&Subject::new("orders"), &file, false)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, RegistryError::WriterConflict(ref v) if v == "orders@1"),
-                "{err}"
-            );
-            assert_eq!(server.recorded.count("POST", REGISTER), 1);
-            let requests = server.recorded.requests.lock().unwrap();
-            let (_, body) = requests.last().unwrap().split_once("\r\n\r\n").unwrap();
-            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), submitted);
-            if revoke {
-                assert_stale(enc.encode(&held, &value), NUMBERED, &reply.to_string());
-            } else {
-                assert_eq!(enc.encode(&held, &value).unwrap(), frame, "{reply}");
-            }
+            let server =
+                rejected_registration(&version, &reply, vec![], &file, &value, revoke).await;
+            assert_eq!(registration_body(&server), submitted);
         }
+    }
+}
+
+#[tokio::test]
+async fn partial_registration_compares_real_writers_with_the_held_imports() {
+    const PROTO: &str =
+        r#"syntax="proto3"; import "address.proto"; message Order { Address ship = 1; }"#;
+    const SECOND: &str = "/subjects/address/versions/2";
+    let row = json!({"ship":{"city":"LA"}});
+    for conflict in [false, true] {
+        // Both replies spell the writer differently. Only renaming the field
+        // changes it. Neither reply supplies its own reference list.
+        let reply = |text: &str| {
+            let text = if conflict {
+                text.replace("ship", "bill")
+            } else {
+                text.into()
+            };
+            json!({"id":7,"version":1,"schema":text})
+        };
+        // The submitted Avro writer has no imports. Both provider documents
+        // need shop.Address from the held writer to compile at all.
+        let server = rejected_registration(
+            &normalized(),
+            &reply(&submission().schema),
+            vec![route("GET", ADDRESS, 200, &address().to_string())],
+            &NewSchema::new(SchemaType::Avro, STRING),
+            &row,
+            conflict,
+        )
+        .await;
+        assert_eq!(registration_body(&server), json!({"schema":STRING}));
+        assert_eq!(reads(&server, ADDRESS), 1);
+
+        // The submitted Protobuf import has the same filename but points to
+        // another version, which defines Location rather than Address.
+        let mut version = order(PROTO);
+        version["schemaType"] = json!("PROTOBUF");
+        version["references"] = json!([dependency("address.proto", "address")]);
+        let mut file = NewSchema::new(SchemaType::Protobuf, PROTO.replace("Address", "Location"));
+        file.references.push(Reference {
+            version: 2,
+            ..dependency("address.proto", "address")
+        });
+        let proto = |path, version, id, name| {
+            let schema = format!(r#"syntax="proto3"; message {name} {{ string city = 1; }}"#);
+            let body = json!({"subject":"address","version":version,"id":id,"schemaType":"PROTOBUF","schema":schema});
+            route("GET", path, 200, &body.to_string())
+        };
+        let server = rejected_registration(
+            &version,
+            &reply(&PROTO.replace("= 1", "=1")),
+            vec![
+                proto(ADDRESS, 1, 8, "Address"),
+                proto(SECOND, 2, 9, "Location"),
+            ],
+            &file,
+            &row,
+            conflict,
+        )
+        .await;
+        assert_eq!(
+            registration_body(&server),
+            json!({"schemaType":"PROTOBUF","schema":file.schema,
+            "references":[{"name":"address.proto","subject":"address","version":2}]})
+        );
+        assert_eq!(reads(&server, ADDRESS), 1);
+        assert_eq!(reads(&server, SECOND), 1);
+    }
+}
+
+#[tokio::test]
+async fn full_registration_keeps_provider_contracts_and_local_proof_out_of_summaries() {
+    let mut file = submission();
+    file.schema = file.schema.replace("Order", "PrivateOrder");
+    file.metadata = Some(json!({"properties":{"owner":"private-owner"},"sensitive":["owner"]}));
+    file.rule_set = Some(
+        json!({"domainRules":[{"name":"privateRule","kind":"CONDITION",
+        "mode":"WRITE","type":"CEL","expr":"message.ship.city.size() > 0"}]}),
+    );
+    let full = json!({"subject":"orders","id":7,"version":1,"guid":A,"schemaType":"AVRO",
+        "schema":NORMALIZED.replace("Order", "PrivateOrder"), "references":file.references,
+        "metadata":file.metadata,"ruleSet":file.rule_set});
+    let server = serve(vec![
+        route("GET", ADDRESS, 200, &address().to_string()),
+        route("POST", REGISTER, 200, &full.to_string()),
+    ])
+    .await;
+    let reg = client(&server);
+    let orders = Subject::new("orders");
+    let registered = reg.register(&orders, &file, false).await.unwrap();
+    // Verifying the provider's normalized spelling requires the referenced writer.
+    assert_eq!(reads(&server, ADDRESS), 1);
+    assert_eq!(
+        registration_body(&server),
+        json!({"schema":file.schema,"references":file.references,
+        "metadata":file.metadata,"ruleSet":file.rule_set})
+    );
+    assert_eq!(
+        reg.registration_version(&orders, &file, false, &registered)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        serde_json::to_value(&registered).unwrap(),
+        json!({"id":7,"version":1,"guid":A})
+    );
+    let debug = format!("{registered:?} {registered:#?}");
+    for private in [
+        "PrivateOrder",
+        "shop.Address",
+        "private-owner",
+        "privateRule",
+        "publication",
+        "RegistrationProof",
+    ] {
+        assert!(
+            !debug.contains(private),
+            "registration Debug exposed {private}"
+        );
     }
 }
 

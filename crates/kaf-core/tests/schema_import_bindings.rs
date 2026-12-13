@@ -235,6 +235,54 @@ async fn run_rows(
 }
 
 #[tokio::test]
+async fn import_checks_a_warm_external_dependency_type_before_the_parent_lookup() {
+    use kaf_codec::{Subject, Version};
+
+    const DEP: &str = ":.dst:dep";
+    const PARENT: &str = ":.dst:parent";
+    let formats = [SchemaType::Avro, SchemaType::Json];
+    for kind in formats {
+        // Only the parent is present in the backup. The destination client
+        // knows the external pin from a GET made before the import plan.
+        let mut parent = writer(kind, "parent", Some("dep"));
+        let tmp = backup(&[("parent", &body(&parent))]);
+        parent.references[0].subject = DEP.into();
+        for actual in formats {
+            let dep = body(&writer(actual, "dep", None));
+            for (dry_run, expected) in [(true, "would-register"), (false, "registered")] {
+                let mut calls = vec![get(":.dst:dep/versions/1", found(DEP, 1, 7, &dep))];
+                if actual == kind {
+                    calls.push(miss(PARENT, &body(&parent)));
+                    if !dry_run {
+                        calls.push(matching_post(PARENT, &parent, 8, true));
+                    }
+                }
+                let server = scripted(&calls, |_| {}).await;
+                let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+                reg.version(&Subject::parse(DEP, None), Version::Number(1), false)
+                    .await
+                    .unwrap();
+                let result = import(&reg, Some("dst"), tmp.path(), dry_run).await;
+                assert_requests(&server, &calls);
+                if actual == kind {
+                    let rows = result.unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].status, expected);
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(
+                        matches!(&err, TransferError::Registry {
+                            source: RegistryError::WriterConflict(pin), ..
+                        } if pin == ":.dst:dep@1"),
+                        "{kind} parent, {actual} dependency: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn plan_rejects_reused_local_ids_in_lookups_and_registrations() {
     let a = avro(r#""int""#);
     let b = avro(r#""string""#);

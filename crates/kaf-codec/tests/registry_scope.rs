@@ -183,6 +183,7 @@ async fn a_numeric_id_can_cross_contexts_only_on_an_explicit_schema_miss() {
 const NAMED: &str = "/contexts/.billing/schemas/ids/7";
 const DEFAULT: &str = "/schemas/ids/7";
 const OWNERS: &str = "/schemas/ids/7/versions";
+const REGISTER: &str = "/subjects/:.billing:new/versions";
 const MISSING: &str = r#"{"error_code":40403,"message":"Schema 7 not found"}"#;
 
 fn billing(url: &str) -> Arc<RegistryClient> {
@@ -192,14 +193,19 @@ fn billing(url: &str) -> Arc<RegistryClient> {
 }
 
 #[tokio::test]
-async fn registering_the_preferred_id_retires_only_writers_selected_by_fallback() {
+async fn a_registration_or_version_at_the_preferred_id_retires_only_fallbacks() {
     // The bytes decode under either writer, so a successful but stale decode
     // could silently give the field a different meaning.
     let record = |name| {
         json!({"type":"record","name":"R","fields":[{"name":name,"type":"int"}]}).to_string()
     };
     let guid = "01010101-0101-0101-0101-010101010101";
-    for protect in ["neither", "default", "preferred"] {
+    for (protect, browse) in [
+        ("neither", false),
+        ("default", false),
+        ("preferred", false),
+        ("preferred", true),
+    ] {
         let registered = AtomicBool::new(false);
         let mut old = json!({"schema":record("old"),"guid":guid});
         let mut new = NewSchema::new(SchemaType::Avro, record("new"));
@@ -234,7 +240,15 @@ async fn registering_the_preferred_id_retires_only_writers_selected_by_fallback(
                 ("GET", "/contexts/.billing/schemas/ids/8" | "/contexts/.other/schemas/ids/7") => {
                     json!({"schema":r#""int""#})
                 }
-                ("POST", "/subjects/:.billing:new/versions") => {
+                ("GET", "/subjects/:.billing:new/versions/latest") => {
+                    registered.store(true, Ordering::Release);
+                    let mut found = named.clone();
+                    found["subject"] = json!(":.billing:new");
+                    found["version"] = json!(1);
+                    found["id"] = json!(7);
+                    found
+                }
+                ("POST", REGISTER) => {
                     assert_eq!(
                         serde_json::from_str::<serde_json::Value>(body).unwrap(),
                         named
@@ -288,11 +302,16 @@ async fn registering_the_preferred_id_retires_only_writers_selected_by_fallback(
         }
         assert_eq!(before.schema.unwrap().subject.as_deref(), Some("prior"));
         assert_eq!(enc.encode(&prior, &json!({"old":1})).unwrap().bytes, bytes);
-        client
-            .register(&Subject::in_context("new", ".billing"), &new, false)
-            .await
-            .unwrap();
-        // The ID-only POST suffices, even before a named numeric GET.
+        // Either observation alone suffices, before a named numeric GET.
+        let subject = Subject::in_context("new", ".billing");
+        if browse {
+            client
+                .version(&subject, kaf_codec::Version::Latest, false)
+                .await
+                .unwrap();
+        } else {
+            client.register(&subject, &new, false).await.unwrap();
+        }
         for inspection in [pending, alias] {
             let error = inspection.details().await.err().unwrap();
             assert!(error.to_string().contains("preferred context"), "{error}");
@@ -333,6 +352,117 @@ async fn registering_the_preferred_id_retires_only_writers_selected_by_fallback(
         );
         assert_eq!(enc.encode(&exact, &json!({"old":1})).unwrap().bytes, bytes);
         assert_eq!(mock.recorded.count("GET", DEFAULT), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_registration_observes_the_late_id_and_both_sources_of_protection() {
+    for submitted in [true, false] {
+        let rules = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        let mut schema = NewSchema::new(SchemaType::Avro, r#""long""#);
+        let mut registered = json!({"id":7});
+        if submitted {
+            schema.rule_set = Some(rules);
+        } else {
+            registered["ruleSet"] = rules;
+        }
+        let (gate, hold) = response_gate();
+        let mock = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", NAMED) => (404, MISSING.into(), vec![]),
+            ("GET", DEFAULT) => (200, r#"{"schema":"\"int\""}"#.into(), vec![]),
+            ("GET", OWNERS) => (200, "[]".into(), vec![]),
+            ("POST", REGISTER) => {
+                hold();
+                (200, registered.to_string(), vec![])
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let client = billing(&mock.url);
+        let enc = Encoder::new(client.clone(), EncoderOptions::default());
+        let resolve = || enc.resolve("t", &SchemaSelector::Id(7), false, None);
+        let old = resolve().await.unwrap();
+        let decoder = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+        let bytes = b"\x00\x00\x00\x00\x07\x02";
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        decoder.prepare(headers, bytes, false).await;
+        let decode = || decoder.decode_prepared("t", headers, bytes, false);
+        assert_eq!(decode().unwrap().unwrap().value, json!(1));
+        let subject = Subject::in_context("new", ".billing");
+        tokio::select! {
+            _ = client.register(&subject, &schema, false) => panic!("expected a pending POST"),
+            () = gate.started() => (),
+        }
+        assert!(enc.encode(&old, &json!(1)).is_err());
+        let bad = |writer| {
+            enc.encode(writer, &json!("private"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(bad(&old).contains("protected input"), submitted);
+        if submitted {
+            assert_eq!(decode().unwrap().unwrap().value, kaf_codec::ENCRYPTED);
+        } else {
+            assert!(decode().unwrap().is_none()); // Auto declines the stale writer.
+        }
+
+        // The registry can still report a miss between cancellation and
+        // applying the write. Completion must retire this new read too.
+        let refilled = resolve().await.unwrap();
+        assert!(!bad(&refilled).contains("protected input"));
+        assert_eq!(enc.encode(&refilled, &json!(1)).unwrap().bytes, bytes);
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while enc.encode(&refilled, &json!(1)).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late reply did not retire the refilled fallback");
+        assert!(bad(&refilled).contains("protected input"));
+        assert_eq!(decode().unwrap().unwrap().value, kaf_codec::ENCRYPTED);
+        assert_eq!(mock.recorded.count("POST", REGISTER), 1);
+    }
+}
+
+#[tokio::test]
+async fn only_an_indeterminate_registration_retires_unrelated_ids_in_its_context() {
+    for (status, reply, uncertain) in [
+        (403, r#"{"error_code":40301,"message":"Denied"}"#, false),
+        (200, r#"{"id":8}"#, false),
+        (503, r#"{"error_code":50301,"message":"Unavailable"}"#, true),
+        (200, r#"{"id":8,"subject":"wrong"}"#, true),
+        (200, "{}", true),
+    ] {
+        let mock = serve(vec![
+            route("GET", NAMED, 404, MISSING),
+            route("GET", "/contexts/.other/schemas/ids/7", 404, MISSING),
+            route("GET", DEFAULT, 200, r#"{"schema":"\"int\""}"#),
+            route("GET", OWNERS, 200, "[]"),
+            route("POST", REGISTER, status, reply),
+        ])
+        .await;
+        let mut config = RegistryConfig::new(&mock.url);
+        config.retries = 0;
+        let client = RegistryClient::new(config).unwrap();
+        let held = client
+            .inspect_id_with_fallback(".billing", 7)
+            .await
+            .unwrap();
+        let other = client.inspect_id_with_fallback(".other", 7).await.unwrap();
+        let explicit = client.inspect_id(".", 7).await.unwrap();
+        let subject = Subject::in_context("new", ".billing");
+        let schema = NewSchema::new(SchemaType::Avro, r#""long""#);
+        let result = client.register(&subject, &schema, false).await;
+        assert_eq!(result.is_ok(), status == 200 && !uncertain);
+        assert_eq!(
+            held.details().await.is_err(),
+            uncertain,
+            "{status}: {reply}"
+        );
+        other.details().await.unwrap().subjects.unwrap();
+        explicit.details().await.unwrap().subjects.unwrap();
+        assert_eq!(mock.recorded.count("POST", REGISTER), 1);
     }
 }
 
