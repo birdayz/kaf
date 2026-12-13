@@ -1,8 +1,13 @@
 //! Run the same subject-list contract against a loopback registry and the
 //! configured provider. Fault injection below is separate from the contract.
-use kaf_codec::Subject;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use kaf_codec::registry::{NewSchema, RegistryClient, RegistryConfig, SchemaType};
-use kaf_testkit::registry::{route, serve, serve_with};
+use kaf_codec::{
+    DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, SchemaSelector, Subject,
+};
+use kaf_testkit::registry::{response_gate, route, serve, serve_with};
 use kaf_testkit::{Cleanup, unique};
 use serde_json::json;
 
@@ -172,6 +177,218 @@ async fn a_numeric_id_can_cross_contexts_only_on_an_explicit_schema_miss() {
         if missing {
             assert!(calls[1].starts_with("GET /schemas/ids/7 "));
         }
+    }
+}
+
+const NAMED: &str = "/contexts/.billing/schemas/ids/7";
+const DEFAULT: &str = "/schemas/ids/7";
+const OWNERS: &str = "/schemas/ids/7/versions";
+const MISSING: &str = r#"{"error_code":40403,"message":"Schema 7 not found"}"#;
+
+fn billing(url: &str) -> Arc<RegistryClient> {
+    let mut config = RegistryConfig::new(url);
+    config.context = ".billing".into();
+    Arc::new(RegistryClient::new(config).unwrap())
+}
+
+#[tokio::test]
+async fn registering_the_preferred_id_retires_only_writers_selected_by_fallback() {
+    // The bytes decode under either writer, so a successful but stale decode
+    // could silently give the field a different meaning.
+    let record = |name| {
+        json!({"type":"record","name":"R","fields":[{"name":name,"type":"int"}]}).to_string()
+    };
+    let guid = "01010101-0101-0101-0101-010101010101";
+    for protect in ["neither", "default", "preferred"] {
+        let registered = AtomicBool::new(false);
+        let mut old = json!({"schema":record("old"),"guid":guid});
+        let mut new = NewSchema::new(SchemaType::Avro, record("new"));
+        let rules = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        match protect {
+            "default" => old["ruleSet"] = rules,
+            "preferred" => new.rule_set = Some(rules),
+            _ => {}
+        }
+        let mut global = old.clone();
+        global["id"] = json!(7);
+        let mut version = global.clone();
+        version["subject"] = json!("prior");
+        version["version"] = json!(1);
+        let mut named = json!({"schema":new.schema});
+        if let Some(rules) = &new.rule_set {
+            named["ruleSet"] = rules.clone();
+        }
+        let mock = serve_with(move |method, path, _, body| {
+            let reply = match (method, path) {
+                ("GET", NAMED) if !registered.load(Ordering::Acquire) => {
+                    return (404, MISSING.into(), vec![]);
+                }
+                ("GET", NAMED) => named.clone(),
+                ("GET", DEFAULT) => old.clone(),
+                ("GET", p) if p == format!("/schemas/guids/{guid}") => global.clone(),
+                ("GET", OWNERS) => json!([{"subject":"prior","version":1}]),
+                ("GET", "/contexts/.billing/schemas/ids/7/versions") => {
+                    json!([{"subject":"new","version":1}])
+                }
+                ("GET", "/subjects/prior/versions/1") => version.clone(),
+                ("GET", "/contexts/.billing/schemas/ids/8" | "/contexts/.other/schemas/ids/7") => {
+                    json!({"schema":r#""int""#})
+                }
+                ("POST", "/subjects/:.billing:new/versions") => {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                        named
+                    );
+                    registered.store(true, Ordering::Release);
+                    json!({"id":7})
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let client = billing(&mock.url);
+        let decoder = || {
+            Decoder::new(
+                Some(client.clone()),
+                DecoderOptions {
+                    value: DecodeAs::Avro,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let cached = decoder();
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        let bytes = b"\x00\x00\x00\x00\x07\x02";
+        cached.prepare(headers, bytes, false).await;
+        let decode = || cached.decode_prepared("t", headers, bytes, false);
+        let enc = Encoder::new(client.clone(), EncoderOptions::default());
+        let prior = enc
+            .resolve("t", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap();
+        let explicit = SchemaSelector::parse(":.:prior@1", Some(".billing")).unwrap();
+        let exact = enc.resolve("t", &explicit, false, None).await.unwrap();
+        let pending = client
+            .inspect_id_with_fallback(".billing", 7)
+            .await
+            .unwrap();
+        let alias = client
+            .inspect_guid(guid.parse().unwrap(), ".billing")
+            .await
+            .unwrap();
+        assert_eq!(alias.context(), ".");
+        let default = client.inspect_id(".", 7).await.unwrap();
+        client.schema_by_id(".other", 7).await.unwrap();
+        client.schema_by_id(".billing", 8).await.unwrap();
+        let before = decode().unwrap().unwrap();
+        if protect != "default" {
+            assert_eq!(before.value, json!({"old":1}));
+        }
+        assert_eq!(before.schema.unwrap().subject.as_deref(), Some("prior"));
+        assert_eq!(enc.encode(&prior, &json!({"old":1})).unwrap().bytes, bytes);
+        client
+            .register(&Subject::in_context("new", ".billing"), &new, false)
+            .await
+            .unwrap();
+        // The ID-only POST suffices, even before a named numeric GET.
+        for inspection in [pending, alias] {
+            let error = inspection.details().await.err().unwrap();
+            assert!(error.to_string().contains("preferred context"), "{error}");
+        }
+        assert_eq!(mock.recorded.count("GET", OWNERS), 1);
+        let error = enc.encode(&prior, &json!({"old":1})).unwrap_err();
+        assert!(error.to_string().contains("preferred context"), "{error}");
+        if protect == "neither" {
+            assert!(
+                decode()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("preferred context")
+            );
+        } else {
+            let masked = decode().unwrap().unwrap();
+            assert_eq!(masked.value, kaf_codec::ENCRYPTED);
+            let info = masked.schema.unwrap();
+            assert_eq!(info.encrypted, ["$"]);
+            assert_eq!((info.subject, info.version, info.guid), (None, None, None));
+            let bad = enc.encode(&prior, &json!({"old":"private"})).unwrap_err();
+            assert!(bad.to_string().contains("protected input"), "{bad}");
+        }
+        let fresh = decoder()
+            .decode("t", headers, bytes, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let info = fresh.schema.unwrap();
+        assert_eq!(info.context.as_deref(), Some(".billing"));
+        assert_eq!(info.subject.as_deref(), Some(":.billing:new"));
+        if protect != "preferred" {
+            assert_eq!(fresh.value, json!({"new":1}));
+        }
+        assert_eq!(
+            default.details().await.unwrap().subjects.unwrap()[0].subject,
+            "prior"
+        );
+        assert_eq!(enc.encode(&exact, &json!({"old":1})).unwrap().bytes, bytes);
+        assert_eq!(mock.recorded.count("GET", DEFAULT), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_preferred_get_retires_pending_misses_default_gets_and_owner_lists() {
+    for delayed in [NAMED, DEFAULT, OWNERS] {
+        let first = AtomicBool::new(true);
+        let (gate, hold) = response_gate();
+        let mock = serve_with(move |method, path, _, _| {
+            let response = match (method, path) {
+                ("GET", NAMED) if first.swap(false, Ordering::Relaxed) => {
+                    (404, MISSING.into(), vec![])
+                }
+                ("GET", NAMED) => (200, r#"{"schema":"\"int\""}"#.into(), vec![]),
+                ("GET", DEFAULT) => (200, r#"{"schema":"\"string\""}"#.into(), vec![]),
+                ("GET", OWNERS) => (200, r#"[{"subject":"prior","version":1}]"#.into(), vec![]),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            if path == delayed {
+                hold();
+            }
+            response
+        })
+        .await;
+        let client = billing(&mock.url);
+        let (lookup, ()) = tokio::join!(
+            async {
+                client
+                    .inspect_id_with_fallback(".billing", 7)
+                    .await?
+                    .details()
+                    .await
+            },
+            async {
+                gate.started().await;
+                client.schema_by_id(".billing", 7).await.unwrap();
+                gate.release();
+            }
+        );
+        let error = lookup.err().unwrap();
+        assert!(
+            error.to_string().contains("preferred context"),
+            "{delayed}: {error}"
+        );
+        assert_eq!(
+            mock.recorded.count("GET", OWNERS),
+            usize::from(delayed == OWNERS)
+        );
+        assert_eq!(
+            client.schema_by_id_any_context(7).await.unwrap().0,
+            ".billing"
+        );
+        assert_eq!(
+            client.schema_by_id(".", 7).await.unwrap().schema,
+            r#""string""#
+        );
     }
 }
 

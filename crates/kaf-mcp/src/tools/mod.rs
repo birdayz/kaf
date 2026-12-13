@@ -8,7 +8,7 @@
 mod cluster;
 mod groups;
 mod records;
-mod schemas;
+pub(crate) mod schemas;
 mod topics;
 
 use std::future::Future;

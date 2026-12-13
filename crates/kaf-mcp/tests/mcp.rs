@@ -24,6 +24,9 @@ clusters:
 
 type Client = RunningService<RoleClient, ()>;
 
+#[path = "mcp/schema_dependency_retry.rs"]
+mod schema_dependency_retry;
+
 async fn connect_server(server: KafServer) -> Client {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
@@ -1304,6 +1307,221 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
     }
 }
 
+/// A registry that answers GETs and closes the connection on DELETE: the
+/// delete may have been applied but its reply is lost.
+async fn registry_losing_delete_replies(
+    versions: &'static str,
+    stall: bool,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    buf.drain(..end);
+                    let line = head.lines().next().unwrap_or_default().to_string();
+                    log.lock().unwrap().push(line.clone());
+                    if line.starts_with("DELETE ") {
+                        if stall {
+                            // Applied, but the connection stays silent.
+                            std::future::pending::<()>().await;
+                        }
+                        return; // applied, but the reply never arrives
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{versions}",
+                        versions.len()
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn delete_latest() -> Value {
+    json!({"subject": ":.:orders", "version": "latest", "dry_run": false})
+}
+
+const DELETE_ADVICE: [&str; 2] = ["get_schema", "explicit version number"];
+
+fn assert_uncertain_delete(r: &CallToolResult, why: &str) {
+    assert_eq!(r.is_error, Some(true), "{why}: {}", text(r));
+    for part in DELETE_ADVICE {
+        assert!(text(r).contains(part), "{why}: {}", text(r));
+    }
+    assert!(!text(r).contains("diagnose"), "{why}: {}", text(r));
+}
+
+/// A DELETE whose outcome is unknown (lost reply, 5xx, unusable success)
+/// carries the explicit-version warning; list failures and definite refusals
+/// do not.
+#[tokio::test]
+async fn uncertain_delete_outcomes_warn_about_repeating_latest() {
+    use kaf_testkit::registry::serve_with;
+    let (url, seen) = registry_losing_delete_replies("[1,2]", false).await;
+    let c = connect(&billing_cfg(&url), Selection::default(), Tier::Admin).await;
+    let r = call(&c, "delete_schema", delete_latest()).await;
+    assert_uncertain_delete(&r, "lost reply");
+    let deletes: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("DELETE "))
+        .cloned()
+        .collect();
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert!(
+        deletes[0].starts_with("DELETE /subjects/orders/versions/2 "),
+        "{deletes:?}"
+    );
+
+    for (status, body, uncertain) in [
+        (503, r#"{"error_code":50301,"message":"unavailable"}"#, true),
+        (500, "<html>proxy</html>", true),
+        (200, "not json", true),
+        (403, r#"{"error_code":40301,"message":"denied"}"#, false),
+        (404, r#"{"error_code":40402,"message":"gone"}"#, false),
+    ] {
+        let m = serve_with(move |method, target, _, _| {
+            let path = target.split('?').next().unwrap_or_default();
+            match (method, path) {
+                ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
+                ("DELETE", "/subjects/orders/versions/2") => (status, body.into(), vec![]),
+                _ => (500, "unexpected".into(), vec![]),
+            }
+        })
+        .await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+        let why = format!("{status} {body}");
+        let r = call(&c, "delete_schema", delete_latest()).await;
+        if uncertain {
+            assert_uncertain_delete(&r, &why);
+        } else {
+            assert_eq!(r.is_error, Some(true), "{why}: {}", text(&r));
+            assert!(
+                !text(&r).contains("may already have been applied"),
+                "{why}: {}",
+                text(&r)
+            );
+        }
+        assert_eq!(
+            m.recorded.count("DELETE", "/subjects/orders/versions/2"),
+            1,
+            "{why}"
+        );
+    }
+
+    // The soft step of a permanent delete is a DELETE too.
+    let m = serve_with(|method, target, _, _| {
+        let path = target.split('?').next().unwrap_or_default();
+        match (method, path) {
+            ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
+            ("DELETE", "/subjects/orders") => (503, "{}".into(), vec![]),
+            _ => (500, "unexpected".into(), vec![]),
+        }
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let r = call(
+        &c,
+        "delete_schema",
+        json!({"subject": ":.:orders", "permanent": true, "dry_run": false}),
+    )
+    .await;
+    assert_uncertain_delete(&r, "permanent soft step");
+    assert_eq!(m.recorded.count("DELETE", "/subjects/orders"), 1);
+
+    // After the soft step of a permanent delete of "latest" succeeded, version 2
+    // is no longer active: repeating "latest" would purge version 1.
+    let m = serve_with(|method, target, _, _| {
+        let path = target.split('?').next().unwrap_or_default();
+        match (method, path) {
+            ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
+            ("DELETE", "/subjects/orders/versions/2") if target.contains("permanent=true") => {
+                (503, "{}".into(), vec![])
+            }
+            ("DELETE", "/subjects/orders/versions/2") => (200, "2".into(), vec![]),
+            _ => (500, "unexpected".into(), vec![]),
+        }
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let r = call(
+        &c,
+        "delete_schema",
+        json!({"subject": ":.:orders", "version": "latest", "permanent": true, "dry_run": false}),
+    )
+    .await;
+    assert_uncertain_delete(&r, "permanent step after soft step");
+    assert!(!text(&r).contains("retry"), "{}", text(&r));
+    assert_eq!(m.recorded.count("DELETE", "/subjects/orders/versions/2"), 1);
+    assert_eq!(
+        m.recorded
+            .count("DELETE", "/subjects/orders/versions/2?permanent=true"),
+        1
+    );
+
+    // A failed preflight read sends no DELETE and makes no claim about one.
+    let m = serve_with(|_, _, _, _| (500, "{}".into(), vec![])).await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let r = call(&c, "delete_schema", delete_latest()).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    assert!(
+        !text(&r).contains("may already have been applied"),
+        "{}",
+        text(&r)
+    );
+    assert!(
+        first_lines(&m).iter().all(|l| l.starts_with("GET ")),
+        "{:?}",
+        first_lines(&m)
+    );
+}
+
+/// The registry applies the DELETE but never answers: its own request timeout
+/// (10 s, shorter than the 30 s tool deadline) ends the call, and the caller
+/// still gets the explicit-version warning. Takes about ten real seconds.
+#[tokio::test]
+async fn stalled_delete_reply_warns_before_the_tool_deadline() {
+    let (url, seen) = registry_losing_delete_replies("[1,2]", true).await;
+    let c = connect(&billing_cfg(&url), Selection::default(), Tier::Admin).await;
+    let started = std::time::Instant::now();
+    let r = call(&c, "delete_schema", delete_latest()).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_uncertain_delete(&r, "stalled reply");
+    assert!(!text(&r).contains("did not finish within"), "{}", text(&r));
+    let deletes = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("DELETE "))
+        .count();
+    assert_eq!(deletes, 1);
+}
+
 /// The same MCP session can inspect an ID while a deletion is in flight.
 /// Cancellation must invalidate the numbered cache and the pending list,
 /// even if the registry has applied the delete but never sent a response.
@@ -1351,7 +1569,7 @@ async fn cancelled_schema_deletion_drops_stale_inspection_results() {
     let v2 = json!({"subject":"orders", "version":"2"});
     let warm = call(&c, "get_schema", v2.clone()).await;
     assert_ne!(warm.is_error, Some(true), "{}", text(&warm));
-    let (stale, ()) = tokio::join!(call(&c, "get_schema", json!({"id":7})), async {
+    let (stale, missing) = tokio::join!(call(&c, "get_schema", json!({"id":7})), async {
         list.started().await;
         let args = json!({"subject":"orders","version":"latest","dry_run":false});
         let params = CallToolRequestParams::new("delete_schema")
@@ -1365,31 +1583,27 @@ async fn cancelled_schema_deletion_drops_stale_inspection_results() {
             .unwrap();
         delete.started().await;
         request.cancel(None).await.unwrap();
-        // A second DELETE cannot be dispatched until the first is dropped.
-        // Its definite refusal cannot itself explain either invalidation.
-        let denied = call(
-            &c,
-            "delete_schema",
-            json!({"subject":"orders","version":"1","dry_run":false}),
-        )
-        .await;
-        assert_eq!(denied.is_error, Some(true), "{}", text(&denied));
-        assert_eq!(
-            server
-                .recorded
-                .count("DELETE", "/subjects/:.billing:orders/versions/1"),
-            1
-        );
-        delete.release();
+        // Cancellation is a notification, not a synchronous server ack. Wait
+        // for its invalidation while the original response is still gated.
+        let missing = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let result = call(&c, "get_schema", v2.clone()).await;
+                if result.is_error == Some(true) {
+                    break result;
+                }
+            }
+        })
+        .await
+        .expect("the cancellation did not revoke the numbered writer");
         list.release();
+        missing
     });
     assert_eq!(stale.is_error, Some(true));
     assert!(
-        text(&stale).contains("subjects changed"),
+        text(&stale).contains("subjects may have changed"),
         "{}",
         text(&stale)
     );
-    let missing = call(&c, "get_schema", v2).await;
     assert_eq!(missing.is_error, Some(true));
     assert!(
         text(&missing).contains("no such version"),
@@ -1398,6 +1612,23 @@ async fn cancelled_schema_deletion_drops_stale_inspection_results() {
     );
     assert_eq!(server.recorded.count("GET", V2), 2);
     assert_eq!(server.recorded.count("DELETE", V2), 1);
+    delete.release();
+    // The queued request observes the final invalidation. Its refusal does
+    // not change ownership, and neither stale read could have waited on it.
+    let denied = call(
+        &c,
+        "delete_schema",
+        json!({"subject":"orders","version":"1","dry_run":false}),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true), "{}", text(&denied));
+    assert!(text(&denied).contains("403"), "{}", text(&denied));
+    assert_eq!(
+        server
+            .recorded
+            .count("DELETE", "/subjects/:.billing:orders/versions/1"),
+        1
+    );
     let fresh = call(&c, "get_schema", json!({"id":7})).await;
     assert_ne!(fresh.is_error, Some(true), "{}", text(&fresh));
     assert_eq!(server.recorded.count("GET", LIST), 2);
@@ -1460,8 +1691,12 @@ async fn get_schema_hints_match_the_route_and_registry_code() {
                 Some(advice) => assert!(t.contains(&format!("hint: {advice}")), "{why}"),
                 None => {
                     assert!(!t.contains("hint:"), "{why}");
+                    // Neither the full advice nor the bare diagnosis may appear.
                     for advice in [ID, SUBJECT, VERSION, "list_schemas"] {
                         assert!(!t.contains(advice), "{why}");
+                    }
+                    for diagnosis in ["no such schema ID", "no such subject", "no such version"] {
+                        assert!(!t.contains(diagnosis), "{why}");
                     }
                 }
             }

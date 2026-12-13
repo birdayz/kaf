@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kaf_codec::registry::Reference;
+use kaf_codec::registry::{OAuthConfig, RegistryAuth, RetryNotice};
 use kaf_codec::{
     CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
     RegistryClient, RegistryConfig, SchemaSelector, Subject, Version,
@@ -94,15 +95,27 @@ fn read_reply(gone: &AtomicBool, path: &str) -> Response {
 async fn fixture(
     on_delete: impl Fn(&str, &AtomicBool) -> Response + Send + Sync + 'static,
 ) -> Fixture {
+    fixture_with(
+        |_, _| {},
+        move |method, path, _, gone| (method == "DELETE").then(|| on_delete(path, gone)),
+    )
+    .await
+}
+
+/// Like `fixture`, with client configuration (given the server URL) and a
+/// handler that may override any request; `None` serves the default registry.
+async fn fixture_with(
+    configure: impl FnOnce(&mut RegistryConfig, &str),
+    handler: impl Fn(&str, &str, &str, &AtomicBool) -> Option<Response> + Send + Sync + 'static,
+) -> Fixture {
     let gone = Arc::new(AtomicBool::new(false));
     let flag = gone.clone();
-    let server = serve_with(move |method, path, _, _| match method {
-        "DELETE" => on_delete(path, &flag),
-        _ => read_reply(&flag, path),
+    let server = serve_with(move |method, path, head, _| {
+        handler(method, path, head, &flag).unwrap_or_else(|| read_reply(&flag, path))
     })
     .await;
     let (url, recorded) = (server.url.clone(), server.recorded.clone());
-    Fixture::warm(&url, recorded, gone, Some(server)).await
+    Fixture::warm(&url, recorded, gone, Some(server), configure).await
 }
 
 /// A raw HTTP/1.1 registry that applies a DELETE and closes the connection
@@ -146,7 +159,7 @@ async fn dropping_fixture() -> Fixture {
             });
         }
     });
-    Fixture::warm(&url, recorded, gone, None).await
+    Fixture::warm(&url, recorded, gone, None, |_, _| {}).await
 }
 
 impl Fixture {
@@ -155,8 +168,11 @@ impl Fixture {
         recorded: Recorded,
         gone: Arc<AtomicBool>,
         server: Option<Mock>,
+        configure: impl FnOnce(&mut RegistryConfig, &str),
     ) -> Self {
-        let reg = Arc::new(RegistryClient::new(RegistryConfig::new(url)).unwrap());
+        let mut config = RegistryConfig::new(url);
+        configure(&mut config, url);
+        let reg = Arc::new(RegistryClient::new(config).unwrap());
         let enc = Encoder::new(reg.clone(), EncoderOptions::default());
         let selector = SchemaSelector::parse("id:7", None).unwrap();
         let held = enc.resolve("orders", &selector, false, None).await.unwrap();
@@ -298,8 +314,8 @@ async fn deletes_of_one_subject_never_overlap_but_other_subjects_stay_independen
     let first = fx.reg.clone();
     let a = tokio::spawn(async move { delete(&first, Target::Subject).await });
     gate.started().await;
-    let mut b = pin!(delete(&fx.reg, Target::Subject));
-    assert!(futures::poll!(b.as_mut()).is_pending());
+    let second = fx.reg.clone();
+    let b = tokio::spawn(async move { delete(&second, Target::Subject).await });
     // An unrelated subject is not queued behind the held delete.
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -308,10 +324,15 @@ async fn deletes_of_one_subject_never_overlap_but_other_subjects_stay_independen
     .await
     .expect("unrelated subject was blocked")
     .unwrap();
+    // The competing delete is running on its own task. Give it every chance
+    // to dispatch while the first stays held.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(fx.recorded.count("DELETE", SUBJECT), 1);
     gate.release();
     let (a, b) = tokio::join!(a, b);
-    assert!(a.unwrap() && b);
+    assert!(a.unwrap() && b.unwrap());
     assert_eq!(peak.load(Ordering::SeqCst), 1, "deletes overlapped");
     assert_eq!(fx.recorded.count("DELETE", SUBJECT), 2);
     fx.assert_revoked(Target::Subject, "after both deletes")
@@ -414,5 +435,173 @@ async fn a_queued_delete_acts_on_the_generation_published_while_it_was_waiting()
                 "success revokes the replacement"
             );
         }
+    }
+}
+
+/// Cancelled while the registry has the DELETE but has not applied it: the
+/// pins are revoked at once, the client cannot refill them from the not yet
+/// deleted version for good, and the applied deletion is reconciled later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_delete_applied_after_rewarming_is_reconciled() {
+    for target in [Target::Number, Target::Subject] {
+        let (gate, hold) = response_gate();
+        let fx = fixture(move |_, gone| {
+            hold(); // the registry applies the deletion only after release
+            gone.store(true, Ordering::SeqCst);
+            ok(json!(1))
+        })
+        .await;
+        let reg = fx.reg.clone();
+        let task = tokio::spawn(async move { delete(&reg, target).await });
+        gate.started().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let err = fx.enc.encode(&fx.held, &Fixture::row()).unwrap_err();
+        assert!(err.to_string().contains("conflicting writers"), "{err}");
+
+        // Everything is still readable and cacheable before the registry applies it.
+        let price = Subject::new("price");
+        reg_read(&fx, &price).await.unwrap();
+        let selector = SchemaSelector::parse("id:7", None).unwrap();
+        let fresh = fx
+            .enc
+            .resolve("orders", &selector, false, None)
+            .await
+            .unwrap();
+        assert_eq!(fx.enc.encode(&fresh, &Fixture::row()).unwrap().bytes, FRAME);
+        gate.release();
+
+        // The abandoned request finishes in the background: bounded wait for
+        // the final invalidation, then every refilled entry must be gone.
+        let mut revoked = false;
+        for _ in 0..500 {
+            if fx.enc.encode(&fresh, &Fixture::row()).is_err() {
+                revoked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            revoked,
+            "{target:?}: the refilled writer survived the deletion"
+        );
+        let reads = fx.recorded.count("GET", ONE);
+        assert!(
+            reg_read(&fx, &price).await.is_err(),
+            "{target:?}: stale hit"
+        );
+        assert_eq!(
+            fx.recorded.count("GET", ONE),
+            reads + 1,
+            "{target:?}: must miss"
+        );
+    }
+}
+
+async fn reg_read(fx: &Fixture, price: &Subject) -> Result<(), kaf_codec::RegistryError> {
+    fx.reg
+        .version(price, Version::Number(1), false)
+        .await
+        .map(|_| ())
+}
+
+impl Fixture {
+    /// Nothing was deleted: held codecs and cached siblings stay valid.
+    async fn assert_intact(&self, case: &str) {
+        assert_eq!(
+            self.enc.encode(&self.held, &Self::row()).unwrap().bytes,
+            FRAME,
+            "{case}"
+        );
+        assert!(
+            self.dec
+                .decode_prepared("t", &NO_HEADERS, FRAME, false)
+                .unwrap()
+                .is_some(),
+            "{case}"
+        );
+        let price = Subject::new("price");
+        self.reg
+            .version(&price, Version::Number(2), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            self.recorded.count("GET", TWO),
+            1,
+            "{case}: sibling re-read"
+        );
+    }
+}
+
+fn oauth(config: &mut RegistryConfig, url: &str) {
+    config.auth = RegistryAuth::OAuth(OAuthConfig {
+        token_url: format!("{url}/token"),
+        client_id: "cid".into(),
+        client_secret: "secret".into(),
+        scope: None,
+        logical_cluster: None,
+        identity_pool: None,
+    });
+}
+
+/// A delete that is still waiting to be sent -- for a fresh OAuth token or
+/// for the retry after an explicit refusal -- could not have deleted anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_delete_before_dispatch_keeps_every_pin() {
+    for target in [Target::Number, Target::Latest, Target::Subject] {
+        // Waiting for the token that replaces one the registry rejected.
+        let (gate, hold) = response_gate();
+        let fetched = AtomicUsize::new(0);
+        let fx = fixture_with(oauth, move |method, path, head, _| match (method, path) {
+            ("POST", "/token") => {
+                let first = fetched.fetch_add(1, Ordering::SeqCst) == 0;
+                if !first {
+                    hold();
+                }
+                Some(ok(
+                    json!({"access_token":if first {"old"} else {"fresh"},"expires_in":3600}),
+                ))
+            }
+            ("DELETE", _) if head.contains("Bearer old") => Some((401, "{}".into(), vec![])),
+            _ => None,
+        })
+        .await;
+        let reg = fx.reg.clone();
+        let task = tokio::spawn(async move { delete(&reg, target).await });
+        gate.started().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.release();
+        assert_eq!(fx.recorded.count("DELETE", target.path()), 1);
+        fx.assert_intact(&format!("oauth wait, {target:?}")).await;
+
+        // Backing off after the registry answered 429 to the DELETE.
+        let backoff = Arc::new(tokio::sync::Notify::new());
+        let signal = backoff.clone();
+        let fx = fixture_with(
+            move |config, _| {
+                config.retries = 2;
+                config.on_retry = Some(RetryNotice(Arc::new(move |_| signal.notify_one())));
+            },
+            |method, _, _, _| {
+                (method == "DELETE").then(|| {
+                    (
+                        429,
+                        r#"{"error_code":42901,"message":"slow down"}"#.into(),
+                        vec![("Retry-After".into(), "10".into())],
+                    )
+                })
+            },
+        )
+        .await;
+        let reg = fx.reg.clone();
+        let task = tokio::spawn(async move { delete(&reg, target).await });
+        tokio::time::timeout(Duration::from_secs(10), backoff.notified())
+            .await
+            .expect("the DELETE was not retried");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(fx.recorded.count("DELETE", target.path()), 1);
+        fx.assert_intact(&format!("429 backoff, {target:?}")).await;
     }
 }

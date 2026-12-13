@@ -100,7 +100,8 @@ pub struct DecoderOptions {
     pub key_proto_type: Option<String>,
     /// `--proto-type`.
     pub value_proto_type: Option<String>,
-    /// Cache subject and version per verified ID until the writer or its owners change.
+    /// Cache each ID's owners until its writer changes or a registration or
+    /// deletion in the same context may have changed the subject list.
     pub resolve_subjects: bool,
 }
 
@@ -168,26 +169,41 @@ pub struct Decoded {
 /// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
 type SubjectLookup = Arc<OnceCell<Option<Vec<SubjectVersionRef>>>>;
 
-// Registering or deleting an owner need not invalidate the writer itself.
-// A pending lookup can finish only in the generation where it started.
+// Replace a stale cell rather than retaining every revision. A late reply
+// can only fill its own cell, not a new one allocated for the same ID.
 #[derive(Default)]
 struct SubjectCache {
-    revision: u64,
-    cells: HashMap<(String, i32, u64), SubjectLookup>,
+    cells: HashMap<(String, i32), SubjectCell>,
+}
+
+#[derive(Default)]
+struct SubjectCell {
+    writer: u64,
+    owners: u64,
+    lookup: SubjectLookup,
 }
 
 impl SubjectCache {
-    fn lookup(&mut self, reg: &RegistryClient, read: &NumericRead) -> SubjectLookup {
-        let revision = reg.subjects_revision();
-        if self.revision != revision {
-            self.cells.clear();
-            self.revision = revision;
+    fn lookup(&mut self, reg: &RegistryClient, read: &NumericRead) -> Option<SubjectLookup> {
+        // A late preparation for an older writer must not displace a newer cell.
+        reg.check_numeric(read).ok()?;
+        let (context, id, writer) = read.subject_key();
+        let owners = reg.subjects_revision(&context);
+        let cell = self.cells.entry((context, id)).or_default();
+        if (cell.writer, cell.owners) != (writer, owners) {
+            *cell = SubjectCell {
+                writer,
+                owners,
+                lookup: SubjectLookup::default(),
+            };
         }
-        self.cells.entry(read.subject_key()).or_default().clone()
+        Some(cell.lookup.clone())
     }
 
     fn cached(&self, read: &NumericRead) -> Option<(u64, SubjectLookup)> {
-        Some((self.revision, self.cells.get(&read.subject_key())?.clone()))
+        let (context, id, writer) = read.subject_key();
+        let cell = self.cells.get(&(context, id))?;
+        (cell.writer == writer).then(|| (cell.owners, cell.lookup.clone()))
     }
 }
 
@@ -288,6 +304,7 @@ impl Aliases {
             reg.protected_format(
                 context,
                 id,
+                entry.and_then(Entry::numeric),
                 current.map(|e| (e.has_metadata, &e.dependencies)),
             )?
         };
@@ -979,13 +996,19 @@ impl Decoder {
             entry.subject_read(),
             &self.registry,
         ) {
-            let cell = lock(&self.subjects).lookup(reg, read);
+            let Some(cell) = lock(&self.subjects).lookup(reg, read) else {
+                return;
+            };
             // A stale dependency proof is not a failed subject request. Let
             // another frame with current pins initialize the same revision.
             let _ = cell
                 .get_or_try_init(|| async {
                     entry.check(reg)?;
-                    Ok::<_, RegistryError>(reg.subjects_for_id(&read.context, read.id).await.ok())
+                    match reg.subjects_for_id(&read.context, read.id).await {
+                        // Don't make a malformed list a permanent cache miss.
+                        Err(e @ RegistryError::InvalidResponse { .. }) => Err(e),
+                        result => Ok(result.ok()),
+                    }
                 })
                 .await;
         }
@@ -1028,7 +1051,7 @@ impl Decoder {
                 .max_by_key(|v| v.version)
                 .or_else(|| refs.first());
             if let Some(p) = pick
-                && reg.subjects_revision() == revision
+                && reg.subjects_revision(&entry.context) == revision
             {
                 r.subject = Some(p.subject.clone());
                 r.version = Some(p.version);

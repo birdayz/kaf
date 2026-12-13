@@ -49,14 +49,11 @@ fn file(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Transfer
     }
 }
 
-// A registry may echo a full contract in an error or malformed response. Keep
-// the typed HTTP status and API code for front ends, but not the response text.
+// Keep the local API hint from kaf-codec (derived from status and error code,
+// never the registry body). A malformed response can echo a full contract.
 fn registry(action: String, mut source: RegistryError) -> TransferError {
-    match &mut source {
-        RegistryError::Api { message, .. } | RegistryError::InvalidResponse { message, .. } => {
-            *message = "check the registry logs for details".into();
-        }
-        _ => {}
+    if let RegistryError::InvalidResponse { message, .. } = &mut source {
+        *message = "check the registry logs for details".into();
     }
     TransferError::Registry { action, source }
 }
@@ -323,16 +320,15 @@ fn import_order(items: Vec<Exported>) -> Result<Vec<Exported>, TransferError> {
                 e.version
             )));
         }
-        for reference in &mut e.references {
+        for reference in &e.references {
             if reference.version <= 0 {
                 return Err(Invalid(format!(
                     "invalid reference version {} in backup for {owner}@{}; pin each dependency to a positive version",
                     reference.version, e.version
                 )));
             }
-            reference.subject = Subject::parse_checked(&reference.subject, Some(&owner.context))
-                .map_err(invalid_subject)?
-                .qualified();
+            Subject::parse_checked(&reference.subject, Some(&owner.context))
+                .map_err(invalid_subject)?;
         }
         e.subject = owner.qualified();
         if let Some(other) = pending.insert((e.subject.clone(), e.version), e) {
@@ -342,35 +338,86 @@ fn import_order(items: Vec<Exported>) -> Result<Vec<Exported>, TransferError> {
             )));
         }
     }
-    let mut done: Vec<Exported> = Vec::new();
-    while !pending.is_empty() {
-        let ready: Vec<(String, i32)> = pending
-            .iter()
-            .filter(|((s, v), e)| {
-                let earlier = pending.keys().any(|(s2, v2)| s2 == s && v2 < v);
-                let refs_pending = e
-                    .references
-                    .iter()
-                    .any(|r| pending.contains_key(&(r.subject.clone(), r.version)));
-                !earlier && !refs_pending
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        if ready.is_empty() {
-            return Err(Invalid(format!(
-                "exported schemas have circular references: {}",
+    // Validate original spellings: a bare dependency inherits its owner's
+    // context, whereas an explicit :.: prefix must keep the default context.
+    for row in pending.values() {
+        let owner = Subject::parse(&row.subject, None);
+        kaf_codec::registry::validate_local_references(
+            &owner,
+            row.schema_type,
+            &row.references,
+            |child, version| {
                 pending
-                    .keys()
-                    .map(|(s, v)| format!("{s}@{v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        for k in ready {
-            if let Some(e) = pending.remove(&k) {
-                done.push(e);
+                    .get(&(child.qualified(), version))
+                    .map(|dep| (dep.schema_type, dep.references.as_slice()))
+            },
+        )
+        .map_err(|err| {
+            let reason = match err {
+                RegistryError::Config(msg) => msg,
+                other => other.to_string(),
+            };
+            Invalid(format!(
+                "invalid backup for {owner}@{}: {reason}",
+                row.version
+            ))
+        })?;
+    }
+    // Indices follow lexicographic ready-batch order. Build reverse edges
+    // once instead of rescanning every pending row for each batch.
+    let mut index = HashMap::new();
+    let mut rows = Vec::with_capacity(pending.len());
+    for (pin, row) in pending {
+        index.insert(pin, rows.len());
+        rows.push(row);
+    }
+    let mut parents = vec![Vec::new(); rows.len()];
+    let mut waiting = vec![0usize; rows.len()];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let owner = Subject::parse(&row.subject, None);
+        for r in &mut row.references {
+            r.subject = Subject::parse(&r.subject, Some(&owner.context)).qualified();
+            if let Some(&child) = index.get(&(r.subject.clone(), r.version)) {
+                parents[child].push(i);
+                waiting[i] += 1;
             }
         }
+    }
+
+    // Earlier versions constrain order but do not share an import namespace.
+    for (i, pair) in rows.windows(2).enumerate() {
+        if pair[0].subject == pair[1].subject {
+            parents[i].push(i + 1);
+            waiting[i + 1] += 1;
+        }
+    }
+    let mut ready: Vec<_> = (0..rows.len()).filter(|&i| waiting[i] == 0).collect();
+    let mut pending: Vec<_> = rows.into_iter().map(Some).collect();
+    let mut done = Vec::with_capacity(pending.len());
+    let mut next = Vec::new();
+    while !ready.is_empty() {
+        ready.sort_unstable();
+        for child in ready.drain(..) {
+            done.push(pending[child].take().expect("ready once"));
+            for &parent in &parents[child] {
+                waiting[parent] -= 1;
+                if waiting[parent] == 0 {
+                    next.push(parent);
+                }
+            }
+        }
+        std::mem::swap(&mut ready, &mut next);
+    }
+    if done.len() != pending.len() {
+        return Err(Invalid(format!(
+            "exported schemas have circular references: {}",
+            pending
+                .into_iter()
+                .flatten()
+                .map(|e| format!("{}@{}", e.subject, e.version))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
     }
     Ok(done)
 }
@@ -564,10 +611,7 @@ mod tests {
             .iter()
             .map(|e| format!("{}@{}", e.subject, e.version))
             .collect();
-        let pos = |n: &str| names.iter().position(|x| x == n).unwrap();
-        assert!(pos("a@1") < pos("a@2"));
-        assert!(pos("c@1") < pos("a@2"));
-        assert!(pos("a@2") < pos("b@1"));
+        assert_eq!(names, ["a@1", "c@1", "a@2", "b@1"]);
         assert!(import_order(vec![ex("x", 1, &[("y", 1)]), ex("y", 1, &[("x", 1)])]).is_err());
     }
 
@@ -711,6 +755,11 @@ mod tests {
                 false,
             ),
             (404, "no such route", false),
+            (
+                422,
+                r#"{"error_code":42201,"message":"Invalid schema {subject=dep, metadata=private-token}, details: Invalid JSON"}"#,
+                false,
+            ),
             (403, r#"{"error_code":40401,"message":"Denied"}"#, false),
         ] {
             let mock = serve(vec![
@@ -739,6 +788,13 @@ mod tests {
                 } else {
                     let err = result.unwrap_err();
                     assert!(err.to_string().contains("cannot look up dep@1"), "{err}");
+                    if status == 422 {
+                        assert!(
+                            err.to_string().contains("schema type and references"),
+                            "{err}"
+                        );
+                        assert!(!format!("{err:?}").contains("private-token"));
+                    }
                 }
                 let requests = std::mem::take(&mut *mock.recorded.requests.lock().unwrap());
                 assert_eq!(

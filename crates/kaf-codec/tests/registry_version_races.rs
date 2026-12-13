@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kaf_codec::registry::{NewSchema, Reference};
 use kaf_codec::{
     AvroJson, CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
-    IdPlacement, RegistryClient, RegistryConfig, RegistryError, SchemaSelector, SchemaType,
-    Subject, Version,
+    RegistryClient, RegistryError, SchemaSelector, SchemaType, Subject, Version,
 };
 use kaf_testkit::registry::{Mock, Response, route, serve, serve_with};
 use serde_json::{Value, json};
 
 use kaf_testkit::registry::response_gate;
+
+#[path = "common/registry.rs"]
+mod registry;
+use registry::client;
 
 const A: &str = "01010101-0101-0101-0101-010101010101";
 const B: &str = "02020202-0202-0202-0202-020202020202";
@@ -26,20 +29,8 @@ const PIN: Version = Version::Number(1);
 const INT: &str = r#""int""#;
 const STRING: &str = r#""string""#;
 
-fn client(server: &Mock) -> Arc<RegistryClient> {
-    Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap())
-}
-
 fn reads(server: &Mock, path: &str) -> usize {
-    let prefix = format!("GET {path} ");
-    server
-        .recorded
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|s| s.starts_with(&prefix))
-        .count()
+    server.recorded.count("GET", path)
 }
 
 fn ok(reply: Value) -> Response {
@@ -163,17 +154,11 @@ async fn replaced_dependencies_invalidate_pending_encoders() {
         }).await;
         let reg = client(&server);
         let by_guid = source == guid;
-        let enc = Encoder::new(
-            reg.clone(),
-            EncoderOptions {
-                placement: if by_guid {
-                    IdPlacement::Header
-                } else {
-                    IdPlacement::Prefix
-                },
-                ..Default::default()
-            },
-        );
+        let enc = if by_guid {
+            registry::encoder(&reg)
+        } else {
+            Encoder::new(reg.clone(), EncoderOptions::default())
+        };
         let (late, ()) = tokio::join!(select(&enc, source, &file), async {
             gate.started().await;
             assert_eq!(reads(&server, PRICE), 1);
@@ -654,6 +639,86 @@ async fn a_failed_lookup_revokes_a_get_only_if_the_registry_itself_disagrees() {
 }
 
 #[tokio::test]
+async fn a_registration_disputes_only_fields_reported_by_the_registry() {
+    const PROTO: &str = r#"syntax = "proto3"; message Order { int32 n = 1; }"#;
+    const BOTH: &str = r#"{"type":"string"}"#;
+    for (known, file, value) in [
+        (
+            NewSchema::new(SchemaType::Avro, INT),
+            NewSchema::new(SchemaType::Avro, STRING),
+            json!(5),
+        ),
+        (
+            NewSchema::new(SchemaType::Protobuf, PROTO),
+            NewSchema::new(SchemaType::Protobuf, PROTO.replace("int32", "string")),
+            json!({"n":5}),
+        ),
+        (
+            NewSchema::new(SchemaType::Avro, BOTH),
+            NewSchema::new(SchemaType::Json, BOTH),
+            json!("ok"),
+        ),
+        // A bad submitted type must not hide an independently contradicted text.
+        (
+            NewSchema::new(SchemaType::Avro, INT),
+            NewSchema::new(SchemaType::Json, BOTH),
+            json!(5),
+        ),
+    ] {
+        let mut version = order(&known.schema);
+        version["schemaType"] = known.schema_type.registry_name().into();
+        let kind = file.schema_type.registry_name();
+        let mut submitted = json!({"schema":file.schema});
+        if file.schema_type != SchemaType::Avro {
+            submitted["schemaType"] = kind.into();
+        }
+        for (reply, revoke) in [
+            (json!({"id":7,"version":1}), false),
+            (
+                json!({"id":7,"version":1,"schema":file.schema}),
+                known.schema != file.schema,
+            ),
+            (
+                json!({"id":7,"version":1,"schemaType":kind}),
+                known.schema_type != file.schema_type,
+            ),
+            (
+                json!({"id":7,"version":1,"schemaType":kind,"schema":file.schema}),
+                true,
+            ),
+        ] {
+            let server = serve(vec![
+                route("GET", NUMBERED, 200, &version.to_string()),
+                route("GET", ID, 403, r#"{"error_code":40301,"message":"denied"}"#),
+                route("POST", REGISTER, 200, &reply.to_string()),
+            ])
+            .await;
+            let reg = client(&server);
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let held = select(&enc, "orders@1", &file).await.unwrap();
+            let frame = enc.encode(&held, &value).unwrap();
+            let err = reg
+                .register(&Subject::new("orders"), &file, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RegistryError::WriterConflict(ref v) if v == "orders@1"),
+                "{err}"
+            );
+            assert_eq!(server.recorded.count("POST", REGISTER), 1);
+            let requests = server.recorded.requests.lock().unwrap();
+            let (_, body) = requests.last().unwrap().split_once("\r\n\r\n").unwrap();
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), submitted);
+            if revoke {
+                assert_stale(enc.encode(&held, &value), NUMBERED, &reply.to_string());
+            } else {
+                assert_eq!(enc.encode(&held, &value).unwrap(), frame, "{reply}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn deferred_import_comparison_revokes_only_a_contradicted_submission() {
     for conflict in [false, true] {
         let mut reply = normalized();
@@ -918,7 +983,11 @@ async fn refused_or_successful_deletes_of_another_version_keep_verified_dependen
         let price = Subject::new("price");
 
         let two = reg.delete_version(&price, Version::Number(2), false).await;
-        assert_eq!(two.is_err(), refused);
+        if refused {
+            assert_eq!(two.unwrap_err().status(), Some(403));
+        } else {
+            assert_eq!(two.unwrap(), 2);
+        }
         assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME, "{refused}");
         assert!(
             dec.decode_prepared("t", &NO_HEADERS, FRAME, false)
@@ -926,12 +995,7 @@ async fn refused_or_successful_deletes_of_another_version_keep_verified_dependen
                 .is_some()
         );
         assert_eq!(reads(&server, PRICE_PATH), 1);
-        let attempts = |path: &str| {
-            let prefix = format!("DELETE {path} ");
-            let requests = server.recorded.requests.lock().unwrap();
-            requests.iter().filter(|r| r.starts_with(&prefix)).count()
-        };
-        assert_eq!(attempts(PRICE_TWO), 1);
+        assert_eq!(server.recorded.count("DELETE", PRICE_TWO), 1);
 
         // Deleting the pinned version itself must invalidate both retained codecs.
         assert_eq!(reg.delete_version(&price, PIN, false).await.unwrap(), 1);

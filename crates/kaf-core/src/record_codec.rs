@@ -253,13 +253,19 @@ impl RecordEncoder {
         value_schema: Option<&SchemaInfo>,
         headers: Option<&[Header]>,
     ) -> Result<(), CodecError> {
-        let mut staged = [None, None];
-        for (slot, (is_key, info)) in staged
+        // Phase 1 resolves every writer the record needs (the only awaits). Phase 2
+        // encodes both sides without suspending, so each side is checked against
+        // the registry's current state right before anything is mutated: a writer
+        // revoked while the other side's lookup was pending is rejected there.
+        let mut plans: [Option<Plan<'_>>; 2] = [None, None];
+        for (slot, (is_key, info)) in plans
             .iter_mut()
             .zip([(true, key_schema), (false, value_schema)])
         {
             let bytes = if is_key { &record.key } else { &record.value };
-            let Some(b) = bytes else { continue };
+            if bytes.is_none() {
+                continue;
+            }
             let fixed = if is_key { &self.key } else { &self.value };
             let what = if is_key { "key" } else { "value" };
             if let Some(info) = info.filter(|i| !i.encrypted.is_empty()) {
@@ -281,42 +287,71 @@ impl RecordEncoder {
                     "the {what} was decoded with a local Protobuf type but has registry framing; copy the original bytes with consume --exact -o jsonl or select the registered schema with --{what}-schema and its message type"
                 )));
             }
+            let source = match (fixed, info) {
+                (Some(f), _) => Source::Fixed(f),
+                (None, Some(info)) => {
+                    match self
+                        .input_schema(topic, info, &record.headers, is_key)
+                        .await?
+                    {
+                        Some(schema) => Source::Input(schema),
+                        None => continue,
+                    }
+                }
+                (None, None) => continue,
+            };
+            *slot = Some(Plan {
+                is_key,
+                what,
+                info,
+                source,
+            });
+        }
+        let mut staged = [None, None];
+        for (slot, plan) in staged.iter_mut().zip(plans) {
+            let Some(Plan {
+                is_key,
+                what,
+                info,
+                source,
+            }) = plan
+            else {
+                continue;
+            };
+            let Some(b) = (if is_key { &record.key } else { &record.value }) else {
+                continue;
+            };
             // The same schema ID can occur in both styles in a single stream.
             let style = if info.is_some_and(|i| i.avro_json) {
                 AvroJson::Avro
             } else {
                 AvroJson::Plain
             };
-            let (encoded, header) = match (fixed, info) {
-                (Some(Fixed::Local(desc)), _) => {
+            let (encoded, header) = match source {
+                Source::Fixed(Fixed::Local(desc)) => {
                     let json = parse_json(b, what)?;
                     (
                         protobuf::encode(desc, &json).map_err(|e| enc_err(what, &e))?,
                         None,
                     )
                 }
-                (Some(Fixed::Registry(schema)), _) => self.encode_registry(schema, b, style)?,
-                (None, Some(info)) => match self
-                    .input_schema(topic, info, &record.headers, is_key)
-                    .await?
-                {
-                    Some(InputSchema::Registry(schema)) => {
+                Source::Fixed(Fixed::Registry(schema)) => self.encode_registry(schema, b, style)?,
+                Source::Input(InputSchema::Registry(schema)) => {
+                    if let Some(info) = info {
                         check_schema_identity(&schema, info, what)?;
-                        self.encode_registry(&schema, b, style)?
                     }
-                    Some(InputSchema::Local(desc)) => {
-                        let json = parse_json(b, what)?;
-                        (
-                            protobuf::encode(&desc, &json).map_err(|e| enc_err(what, &e))?,
-                            None,
-                        )
-                    }
-                    Some(InputSchema::Msgpack) => {
-                        (kaf_codec::msgpack::encode(&parse_json(b, what)?), None)
-                    }
-                    None => continue,
-                },
-                (None, None) => continue,
+                    self.encode_registry(&schema, b, style)?
+                }
+                Source::Input(InputSchema::Local(desc)) => {
+                    let json = parse_json(b, what)?;
+                    (
+                        protobuf::encode(&desc, &json).map_err(|e| enc_err(what, &e))?,
+                        None,
+                    )
+                }
+                Source::Input(InputSchema::Msgpack) => {
+                    (kaf_codec::msgpack::encode(&parse_json(b, what)?), None)
+                }
             };
             *slot = Some((encoded, header));
         }
@@ -461,6 +496,20 @@ enum InputSchema {
     Registry(Arc<EncodeSchema>),
     Local(MessageDescriptor),
     Msgpack,
+}
+
+/// Where one side's writer comes from, resolved before any encoding.
+enum Source<'a> {
+    Fixed(&'a Fixed),
+    Input(InputSchema),
+}
+
+/// One side of a record to encode, with its resolved writer.
+struct Plan<'a> {
+    is_key: bool,
+    what: &'static str,
+    info: Option<&'a SchemaInfo>,
+    source: Source<'a>,
 }
 
 /// Numeric IDs are only unique in their registry context. Check the original

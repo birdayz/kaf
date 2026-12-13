@@ -677,11 +677,161 @@ async fn uncertain_registrations_expire_pending_subject_lists_but_refusals_do_no
         } else {
             assert!(
                 matches!(details, Err(RegistryError::InvalidResponse { ref message, .. })
-                if message.contains("subjects changed")),
+                if message.contains("subjects may have changed")),
                 "status {status}, cancel {cancel}"
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_retires_old_owners_before_retrying_only_if_it_may_have_applied() {
+    use kaf_codec::registry::NewSchema;
+    use kaf_codec::{SchemaType, Subject};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const REGISTER: &str = "/subjects/orders/versions";
+    const LIST: &str = "/schemas/ids/7/versions";
+    for first_status in [503, 429] {
+        let (list, hold_list) = response_gate();
+        let (retry, hold_retry) = response_gate();
+        let attempted = AtomicBool::new(false);
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", "/schemas/ids/7") => (200, json!({"schema":AVRO}).to_string(), vec![]),
+            ("GET", LIST) => {
+                let owners = if hold_list() || first_status == 429 {
+                    json!([])
+                } else {
+                    json!([{"subject":"orders","version":1}])
+                };
+                (200, owners.to_string(), vec![])
+            }
+            ("POST", REGISTER) if !attempted.swap(true, Ordering::SeqCst) => (
+                first_status,
+                "{}".into(),
+                vec![("Retry-After".into(), "0".into())],
+            ),
+            ("POST", REGISTER) => {
+                hold_retry();
+                (403, r#"{"error_code":40301}"#.into(), vec![])
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let reader = reg.clone();
+        let pending =
+            tokio::spawn(async move { reader.inspect_id(".", 7).await.unwrap().details().await });
+        list.started().await;
+        let writer = reg.clone();
+        let task = tokio::spawn(async move {
+            writer
+                .register(
+                    &Subject::new("orders"),
+                    &NewSchema::new(SchemaType::Avro, AVRO),
+                    false,
+                )
+                .await
+        });
+        retry.started().await;
+        list.release();
+        let details = pending.await.unwrap();
+        if first_status == 503 {
+            assert!(
+                matches!(details, Err(RegistryError::InvalidResponse { ref message, .. })
+                if message.contains("subjects may have changed"))
+            );
+            let fresh = reg
+                .inspect_id(".", 7)
+                .await
+                .unwrap()
+                .details()
+                .await
+                .unwrap();
+            let owners = fresh.subjects.unwrap();
+            assert_eq!(owners.len(), 1);
+            assert_eq!(
+                (owners[0].subject.as_str(), owners[0].version),
+                ("orders", 1)
+            );
+        } else {
+            assert!(details.unwrap().subjects.unwrap().is_empty());
+        }
+        retry.release();
+        assert_eq!(task.await.unwrap().unwrap_err().status(), Some(403));
+        assert_eq!(server.recorded.count("POST", REGISTER), 2);
+        assert_eq!(
+            server.recorded.count("GET", LIST),
+            if first_status == 503 { 2 } else { 1 }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_registration_cannot_leave_owners_cached_before_it_was_applied() {
+    use kaf_codec::registry::NewSchema;
+    use kaf_codec::{SchemaType, Subject};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const LIST: &str = "/schemas/ids/7/versions";
+    let (post, hold_post) = response_gate();
+    let applied = AtomicBool::new(false);
+    let server = serve_with(move |method, path, _, _| {
+        let reply = match (method, path) {
+            ("GET", "/schemas/ids/7") => json!({"schema":"\"int\""}),
+            ("GET", LIST) if !applied.load(Ordering::SeqCst) => {
+                json!([{"subject":"old","version":1}])
+            }
+            ("GET", LIST) => {
+                json!([{"subject":"old","version":1},{"subject":"orders-value","version":2}])
+            }
+            ("POST", "/subjects/orders-value/versions") => {
+                hold_post();
+                applied.store(true, Ordering::SeqCst);
+                json!({"id":7,"version":2})
+            }
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, reply.to_string(), vec![])
+    })
+    .await;
+    let reg = client(&server.url);
+    let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+    let bytes = [0, 0, 0, 0, 7, 2];
+    let owner = || {
+        decoder
+            .decode_prepared::<&str, &[u8]>("orders", &[], &bytes, false)
+            .unwrap()
+            .unwrap()
+            .schema
+            .unwrap()
+            .subject
+    };
+    let subject = Subject::new("orders-value");
+    let schema = NewSchema::new(SchemaType::Avro, r#""int""#);
+    tokio::select! {
+        _ = reg.register(&subject, &schema, false) => panic!("registration did not wait for release"),
+        () = post.started() => (),
+    }
+    decoder.prepare::<&str, &[u8]>(&[], &bytes, false).await;
+    assert_eq!(owner().as_deref(), Some("old"));
+    post.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("late registration left a stale list cached");
+    decoder.prepare::<&str, &[u8]>(&[], &bytes, false).await;
+    assert_eq!(owner().as_deref(), Some("orders-value"));
+    assert_eq!(
+        server
+            .recorded
+            .count("POST", "/subjects/orders-value/versions"),
+        1
+    );
+    assert_eq!(server.recorded.count("GET", LIST), 2);
 }
 
 #[tokio::test]

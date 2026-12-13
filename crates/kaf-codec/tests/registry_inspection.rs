@@ -7,12 +7,11 @@ use kaf_codec::{
     Decoder, DecoderOptions, ENCRYPTED, RegistryClient, RegistryError, SchemaSelector, SchemaType,
     Subject, Version, wire,
 };
-use kaf_testkit::registry::{route, serve};
+use kaf_testkit::registry::{response_gate, route, serve, serve_with};
 use serde_json::{Value, json};
 
 #[path = "common/registry.rs"]
 mod registry;
-use kaf_testkit::registry::response_gate;
 use registry::{client, encoder};
 
 const G: &str = "01010101-0101-0101-0101-010101010101";
@@ -195,7 +194,6 @@ async fn browsing_a_local_writer_does_not_assign_a_global_imports_owner() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
-    use kaf_testkit::registry::serve_with;
     use std::sync::atomic::{AtomicBool, Ordering};
     const LIST: &str = "/schemas/ids/7/versions";
     for deletion in [false, true] {
@@ -247,7 +245,7 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
             gate.release();
         });
         let expected = if deletion {
-            "subjects changed"
+            "subjects may have changed"
         } else {
             "conflicting writers"
         };
@@ -269,6 +267,120 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
             server.recorded.count("GET", LOCAL),
             if deletion { 1 } else { 2 }
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_context_cannot_retire_a_pending_or_cached_owner_list() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ID: &str = "/contexts/.billing/schemas/ids/7";
+    const LIST: &str = "/contexts/.billing/schemas/ids/7/versions";
+    let (gate, hold) = response_gate();
+    let warm = AtomicBool::new(false);
+    let server = serve_with(move |method, path, _, _| {
+        let response = match (method, path) {
+            ("GET", ID) => json!({"schema":"\"int\""}),
+            ("GET", LIST) => {
+                if warm.swap(true, Ordering::SeqCst) {
+                    hold();
+                }
+                json!([{"subject":"orders-value","version":2}])
+            }
+            ("POST", "/subjects/:.other:orders-value/versions") => json!({"id":7,"version":1}),
+            ("DELETE", "/subjects/:.other:orders-value") => json!([1]),
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, response.to_string(), vec![])
+    })
+    .await;
+    let mut cfg = kaf_codec::RegistryConfig::new(&server.url);
+    cfg.context = ".billing".into();
+    let reg = Arc::new(RegistryClient::new(cfg).unwrap());
+    let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+    let read = async || {
+        let row = decoder
+            .decode::<&str, &[u8]>("orders", &[], &[0, 0, 0, 0, 7, 2], false)
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = row.schema.unwrap();
+        assert_eq!(owner.subject.as_deref(), Some(":.billing:orders-value"));
+        assert_eq!(owner.version, Some(2));
+    };
+    read().await;
+    let pending = reg.inspect_id(".billing", 7).await.unwrap();
+    let (details, ()) = tokio::join!(pending.details(), async {
+        gate.started().await;
+        let other = Subject::in_context("orders-value", ".other");
+        reg.register(
+            &other,
+            &NewSchema::new(SchemaType::Avro, r#""string""#),
+            false,
+        )
+        .await
+        .unwrap();
+        read().await;
+        reg.delete_subject(&other, false).await.unwrap();
+        read().await;
+        gate.release();
+    });
+    let owners = details.unwrap().subjects.unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(
+        (owners[0].subject.as_str(), owners[0].version),
+        (":.billing:orders-value", 2)
+    );
+    assert_eq!(server.recorded.count("GET", LIST), 2);
+    assert_eq!(server.recorded.count("GET", ID), 1);
+}
+
+#[tokio::test]
+async fn nonpositive_owner_versions_are_never_published_or_cached() {
+    const LIST: &str = "/schemas/ids/7/versions";
+    for number in [0, -1] {
+        let body = json!([{"subject":"orders-value","version":number}]).to_string();
+        let mut list = route("GET", LIST, 200, &body);
+        list.responses.push_back((200, body, vec![]));
+        list.responses.push_back((
+            200,
+            r#"[{"subject":"orders-value","version":3}]"#.into(),
+            vec![],
+        ));
+        let server = serve(vec![
+            route("GET", LOCAL, 200, r#"{"schema":"\"int\""}"#),
+            list,
+        ])
+        .await;
+        let reg = client(&server);
+        let details = reg
+            .inspect_id(".", 7)
+            .await
+            .unwrap()
+            .details()
+            .await
+            .unwrap();
+        let err = details.subjects.unwrap_err();
+        assert!(
+            err.to_string().contains("positive subject version"),
+            "{err}"
+        );
+        let decoder = Decoder::new(Some(reg), DecoderOptions::default()).unwrap();
+        for (subject, version) in [(None, None), (Some("orders-value"), Some(3))] {
+            let row = decoder
+                .decode::<&str, &[u8]>("orders", &[], &[0, 0, 0, 0, 7, 2], false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.value, 1);
+            let owner = row.schema.unwrap();
+            assert_eq!(
+                (owner.subject.as_deref(), owner.version),
+                (subject, version)
+            );
+        }
+        assert_eq!(server.recorded.count("GET", LIST), 3);
+        assert_eq!(server.recorded.count("GET", LOCAL), 1);
     }
 }
 

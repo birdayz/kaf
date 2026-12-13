@@ -85,7 +85,13 @@ fn registration_server(dep_replies: &[&str]) -> Vec<kaf_testkit::registry::Route
     vec![
         latest,
         route("GET", "/subjects/dep/versions/1", 200, &dep(dep_replies[0])),
-        route("POST", "/subjects/s/versions", 200, r#"{"id":7}"#),
+        route(
+            "POST",
+            "/subjects/s/versions",
+            200,
+            r#"{"id":7,"version":1}"#,
+        ),
+        route("DELETE", "/subjects/s/versions/1", 200, "1"),
         route(
             "POST",
             "/subjects/s",
@@ -166,8 +172,8 @@ async fn a_prepared_file_is_bound_to_its_client_and_context() {
     let (server, reg, file) = serve_and_prepare().await;
     let other = client(&server);
     let subject = Subject::new("s");
-    let mut registered = reg.register_prepared(&subject, &file, false).await.unwrap();
-    registered.version = Some(1);
+    let registered = reg.register_prepared(&subject, &file, false).await.unwrap();
+    assert_eq!(registered.version, Some(1));
     assert_eq!(posts(&server), 1);
     let before = requests(&server);
     for (who, target) in [
@@ -210,8 +216,8 @@ async fn a_late_invalidation_fails_even_an_offline_version_report() {
     let reg = client(&server);
     let file = prepared(&reg).await;
     let subject = Subject::new("s");
-    let mut reported = reg.register_prepared(&subject, &file, false).await.unwrap();
-    reported.version = Some(1);
+    let reported = reg.register_prepared(&subject, &file, false).await.unwrap();
+    assert_eq!(reported.version, Some(1));
     assert_eq!(
         reg.registration_version_prepared(&subject, &file, false, &reported)
             .await
@@ -228,4 +234,111 @@ async fn a_late_invalidation_fails_even_an_offline_version_report() {
         .unwrap_err();
     assert!(err.is_writer_error(), "{err}");
     assert_eq!(requests(&server), before);
+}
+
+/// The owner's own publication is part of the registration: deleting the
+/// version it reported makes the number stale, with no request needed.
+#[tokio::test]
+async fn deleting_the_registered_owner_invalidates_the_offline_report() {
+    let (server, reg, file) = serve_and_prepare().await;
+    let subject = Subject::new("s");
+    let registered = reg.register_prepared(&subject, &file, false).await.unwrap();
+    assert_eq!(registered.version, Some(1));
+    assert_eq!(
+        reg.registration_version_prepared(&subject, &file, false, &registered)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    reg.delete_version(&subject, Version::Number(1), false)
+        .await
+        .unwrap();
+    let before = requests(&server);
+    let err = reg
+        .registration_version_prepared(&subject, &file, false, &registered)
+        .await
+        .unwrap_err();
+    assert!(err.is_writer_error(), "{err}");
+    assert_eq!(requests(&server), before);
+}
+
+const GUID_A: &str = "01010101-0101-0101-0101-010101010101";
+const GUID_B: &str = "02020202-0202-0202-0202-020202020202";
+
+fn dep_with(id: i32, guid: &str) -> String {
+    json!({"subject":"dep","version":1,"id":id,"guid":guid,"schema":DEP}).to_string()
+}
+
+/// An owner reply may not borrow the identity of the dependency the file was
+/// compiled against, even though everything else about it is valid.
+#[tokio::test]
+async fn an_owner_reply_cannot_reuse_a_dependency_id_or_guid() {
+    for (reply, accepted) in [
+        (json!({"id":5,"guid":GUID_B,"version":1}), true),
+        (json!({"id":3,"guid":GUID_B,"version":1}), false),
+        (json!({"id":5,"guid":GUID_A,"version":1}), false),
+    ] {
+        let server = serve(vec![
+            route("GET", LATEST, 200, &dep_with(3, GUID_A)),
+            route("GET", "/subjects/dep/versions/1", 200, &dep_with(3, GUID_A)),
+            route("POST", "/subjects/s/versions", 200, &reply.to_string()),
+        ])
+        .await;
+        let reg = client(&server);
+        let file = prepared(&reg).await;
+        let result = reg
+            .register_prepared(&Subject::new("s"), &file, false)
+            .await;
+        assert_eq!(result.is_ok(), accepted, "{reply}: {result:?}");
+        if !accepted {
+            let err = result.unwrap_err();
+            assert!(err.is_writer_error(), "{err}");
+        }
+    }
+}
+
+/// A redirect is another request. It must not bypass either the writer
+/// proof check or the lock for the actual DELETE target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_cannot_replay_a_stale_writer_or_retarget_a_delete() {
+    use kaf_testkit::registry::{response_gate, serve_with};
+
+    let (gate, hold) = response_gate();
+    let location = || vec![("Location".into(), "/subjects/other/versions".into())];
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", LATEST | "/subjects/dep/versions/1") => (200, dep(DEP), vec![]),
+        ("POST", "/subjects/s/versions") => {
+            hold();
+            (307, "{}".into(), location())
+        }
+        ("DELETE", "/subjects/dep/versions/1") => (200, "1".into(), vec![]),
+        ("DELETE", "/subjects/s") => (308, "{}".into(), location()),
+        _ => (200, r#"{"id":7}"#.into(), vec![]),
+    })
+    .await;
+    let reg = client(&server);
+    let file = prepared(&reg).await;
+    let writer = reg.clone();
+    let request = tokio::spawn(async move {
+        writer
+            .register_prepared(&Subject::new("s"), &file, false)
+            .await
+    });
+    gate.started().await;
+    reg.delete_version(&Subject::new("dep"), Version::Number(1), false)
+        .await
+        .unwrap();
+    gate.release();
+    assert!(request.await.unwrap().unwrap_err().is_writer_error());
+    assert_eq!(server.recorded.count("POST", "/subjects/s/versions"), 1);
+    assert_eq!(server.recorded.count("POST", "/subjects/other/versions"), 0);
+    let err = reg
+        .delete_subject(&Subject::new("s"), false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(308));
+    assert_eq!(
+        server.recorded.count("DELETE", "/subjects/other/versions"),
+        0
+    );
 }

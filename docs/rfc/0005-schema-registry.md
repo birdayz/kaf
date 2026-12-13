@@ -169,15 +169,21 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   their dependencies, including transitive imports, before reuse after a
   conflict or deletion observed by this client. File-based checks and
   registration retain those pins through the response. A retry must verify
-  them again before sending. These checks do not poll the registry for
-  external changes.
+  them again before sending. A compatibility check against `latest` must
+  not reuse a result after the same client observes a possible change to
+  the subject's latest version. These checks do not poll the registry for
+  external changes. Use the registry URL directly: the client does not
+  follow HTTP redirects.
 
-  A client serializes deletions of the same subject. A definite refusal
-  preserves the writer. A missing target, a successful deletion or an
-  uncertain outcome (including cancellation in flight) invalidates the
-  affected pins. Do not retry DELETE after a timeout waiting for the server
-  or an HTTP 5xx: the first request may have removed the selected version,
-  and `latest` may now name another one.
+  A client serializes deletions of the same subject. Time in the queue
+  counts toward the request deadline. Cancelling before dispatch or
+  receiving a definite refusal preserves the writer. A missing target,
+  a successful deletion or an uncertain outcome invalidates the affected
+  pins. If a caller cancels an in-flight deletion or registration, finish
+  observing that attempt without retrying it. Discard any affected entries
+  cached before it completed. After a lost reply, timeout or HTTP 5xx,
+  check which versions remain before deleting an explicit version. Do not
+  repeat a DELETE of `latest`: it may now name another version.
 
   When the registry normalizes schema file text, kaf checks the parsed
   writer before adopting its ID or GUID. For example,
@@ -421,8 +427,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   caching the writer. Honor encryption evidence even on failed lookups, including
   for already cached writers. Do not publish disputed aliases. Subject lists
   and sample counts belong to the numeric revision that identified the
-  writer. A registration or deletion can change the list of subjects without
-  changing the schema ID. Discard stale lists, including pending replies.
+  writer. Every owner must have a positive version. A registration or deletion
+  can change the list without changing the schema ID. Since even a successful
+  deletion need not identify the ID, discard cached and pending owner lists
+  in the affected context. Keep lists in other contexts.
   If registration returns only an ID, a follow-up lookup must agree on
   both subject and ID before its version can be used.
 - **Missing schemas.** Only HTTP 404 with code 40401 (subject missing) or
@@ -430,6 +438,8 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   registration. For a compatibility check against `latest`, only HTTP 404
   with 40401 means the subject has no versions. For a numeric ID, try the
   default context only after HTTP 404 with 40403 in the selected context.
+  Stop using that fallback if the client subsequently finds the ID in
+  the selected context. An explicit default-context lookup is independent.
   Treat an override as absent on read or reset only for HTTP 404 with 40408
   (compatibility) or 40409 (mode). Propagate other failures.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
@@ -439,9 +449,13 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   with at most 0700 and 0600 permissions respectively. **`import`**
   registers versions references-first and rewrites reference versions to the
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
-  Both preview and import reject nonpositive versions of active schemas or
-  their references before contacting the destination. Relative reference
-  subjects resolve in the source context before remapping.
+  Before contacting the destination, both preview and import reject
+  nonpositive active versions or reference pins, mismatched dependency
+  types in the backup and ambiguous Protobuf imports. Relative reference
+  subjects resolve in the source context before remapping. Do not silently
+  rewrite JSON reference paths to accommodate another provider. Confluent
+  8.4.1 rejects a `$ref` of `/address.json` bound as `address.json` with
+  error 42201, even if the source registry accepted it.
   On `--dry-run`, a dependent of a planned registration is also shown as
   `would-register`. Looking it up with the source version would either fail
   or check the wrong schema. A real import stops if it cannot determine a

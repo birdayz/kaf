@@ -166,6 +166,204 @@ async fn id_only_recovery_rejects_redirects_for_the_registered_writer() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retry() {
+    #[derive(Debug, Clone, Copy)]
+    enum Change {
+        Delete(Version),
+        DeleteSubject,
+        Register(&'static str),
+    }
+    use Change::*;
+    use Version::{Latest, Number};
+
+    let subject = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    for (version, change, conflict) in [
+        (Latest, Delete(PIN), true),
+        (Latest, Delete(Latest), true),
+        (Latest, DeleteSubject, true),
+        (Latest, Register("orders"), true),
+        (Latest, Register(":.other:orders"), false),
+        (Latest, Register("other"), false),
+        (PIN, Delete(PIN), true),
+        (PIN, DeleteSubject, true),
+        (PIN, Delete(Number(2)), false),
+        (PIN, Register("orders"), false),
+    ] {
+        let check = format!("/compatibility/subjects/orders/versions/{version}?verbose=true");
+        for retry in [false, true] {
+            let (gate, hold) = response_gate();
+            let target = check.clone();
+            let server = serve_with(move |method, path, _, _| {
+                let value = match (method, path) {
+                    ("POST", p) if p == target => {
+                        if hold() && retry {
+                            return (429, "{}".into(), vec![("Retry-After".into(), "0".into())]);
+                        }
+                        json!({"is_compatible":true})
+                    }
+                    ("DELETE", NUMBERED | LATEST) => json!(3),
+                    ("DELETE", "/subjects/orders/versions/2") => json!(2),
+                    ("DELETE", LOOKUP) => json!([1, 2, 3]),
+                    (
+                        "POST",
+                        REGISTER | "/subjects/:.other:orders/versions" | "/subjects/other/versions",
+                    ) => {
+                        json!({"id":8,"version":4})
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, value.to_string(), vec![])
+            })
+            .await;
+            let reg = client(&server.url);
+            let (result, ()) = tokio::join!(
+                reg.check_compatibility(&subject, version, &schema, false),
+                async {
+                    gate.started().await;
+                    match change {
+                        Delete(v) => {
+                            reg.delete_version(&subject, v, false).await.unwrap();
+                        }
+                        DeleteSubject => {
+                            reg.delete_subject(&subject, false).await.unwrap();
+                        }
+                        Register(name) => {
+                            let new = NewSchema::new(SchemaType::Json, r#"{"type":"string"}"#);
+                            reg.register(&Subject::parse(name, None), &new, false)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    gate.release();
+                }
+            );
+            let case = format!("orders@{version}, {change:?}, retry={retry}");
+            if conflict {
+                assert!(
+                    matches!(result, Err(RegistryError::WriterConflict(_))),
+                    "{case}: {result:?}"
+                );
+            } else {
+                assert!(result.unwrap().is_compatible, "{case}");
+            }
+            let expected = 1 + usize::from(retry && !conflict);
+            assert_eq!(server.recorded.count("POST", &check), expected, "{case}");
+            assert_eq!(
+                server.recorded.requests.lock().unwrap().len(),
+                expected + 1,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reporting_a_version_requires_the_original_registration_and_owner() {
+    let orders = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    for version in [None, Some(3)] {
+        let summary = version.map_or_else(|| json!({"id":7}), |v| json!({"id":7,"version":v}));
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, &summary.to_string()),
+            route(
+                "POST",
+                LOOKUP,
+                404,
+                r#"{"error_code":40403,"message":"not found"}"#,
+            ),
+            route("DELETE", NUMBERED, 200, "3"),
+            route("DELETE", "/subjects/orders/versions/2", 200, "2"),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let registration = reg.register(&orders, &schema, false).await.unwrap();
+        assert_eq!(serde_json::to_value(&registration).unwrap(), summary);
+        let serialized = serde_json::from_value(summary).unwrap();
+        let mut changed = registration.clone();
+        changed.version = Some(6);
+        for untrusted in [&serialized, &changed] {
+            assert!(matches!(
+                reg.registration_version(&orders, &schema, false, untrusted)
+                    .await,
+                Err(RegistryError::WriterConflict(_))
+            ));
+        }
+        if version.is_some() {
+            reg.delete_version(&orders, Version::Number(2), false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            reg.registration_version(&orders, &schema, false, &registration)
+                .await
+                .unwrap(),
+            version
+        );
+        reg.delete_version(&orders, PIN, false).await.unwrap();
+        // Deleting between POST and reporting invalidates even an ID-only
+        // response. No new binding may turn a recovery miss into success.
+        assert!(matches!(
+            reg.registration_version(&orders, &schema, false, &registration)
+                .await,
+            Err(RegistryError::WriterConflict(_))
+        ));
+        assert_eq!(
+            mock.recorded.count("POST", LOOKUP),
+            usize::from(version.is_none())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn id_only_file_encoders_retain_the_owner_during_alias_reads_and_encoding() {
+    let orders = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    for deleted in [orders.clone(), Subject::new("other")] {
+        let (gate, hold) = response_gate();
+        let mock = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("POST", REGISTER) => json!({"id":7}),
+                ("GET", "/schemas/ids/7") => {
+                    hold();
+                    json!({"schemaType":"JSON", "schema":"{}"})
+                }
+                ("DELETE", NUMBERED | "/subjects/other/versions/3") => json!(3),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&mock.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let (pending, ()) = tokio::join!(
+            enc.from_file("t", &schema, Some(orders.clone()), true, false, None),
+            async {
+                gate.started().await;
+                reg.delete_version(&deleted, PIN, false).await.unwrap();
+                gate.release();
+            }
+        );
+        let error = if deleted == orders {
+            pending.unwrap_err()
+        } else {
+            let writer = pending.unwrap();
+            enc.encode(&writer, &json!({})).unwrap();
+            reg.delete_version(&orders, PIN, false).await.unwrap();
+            enc.encode(&writer, &json!({})).unwrap_err()
+        };
+        assert!(
+            matches!(error.registry(), Some(RegistryError::InvalidResponse { url, .. })
+            if url.ends_with(REGISTER)),
+            "{error}"
+        );
+        assert_eq!(mock.recorded.count("POST", REGISTER), 1);
+        assert_eq!(mock.recorded.count("GET", "/schemas/ids/7"), 1);
+        assert_eq!(mock.recorded.count("POST", LOOKUP), 0);
+    }
+}
+
 #[tokio::test]
 async fn only_inclusive_reads_can_use_a_deleted_version_and_active_retries_fetch_again() {
     let mut deleted = order();

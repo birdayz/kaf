@@ -8,6 +8,7 @@
 
 mod identity;
 mod inspection;
+mod mutation;
 mod types;
 mod writer;
 
@@ -16,7 +17,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 
 use identity::{Fingerprint, GuidAuthority};
 pub use inspection::{SchemaDetails, SchemaInspection};
+use mutation::Operation;
 pub use types::*;
 pub use writer::WriterChecks;
 pub(crate) use writer::same_bindings;
@@ -101,6 +103,96 @@ impl ReferenceBudget {
         }
         Ok(())
     }
+}
+
+// Edge, owner context, depth, and a document for postorder processing.
+type ReferenceStep = (Reference, String, usize, Option<Arc<SubjectVersionInfo>>);
+
+// Both the local preflight and the provider walk visit edges in DFS order.
+// Fetch/compile each binding only once, but check the *longest* path through
+// a shared subgraph even when its first visit was via a shortcut.
+#[derive(Default)]
+struct ReferenceWalk {
+    budget: ReferenceBudget,
+    stack: Vec<ReferenceStep>,
+    path: Vec<(VersionKey, usize)>,
+    heights: HashMap<VersionKey, usize>,
+}
+
+impl ReferenceWalk {
+    fn expand(
+        &mut self,
+        refs: &[Reference],
+        context: &str,
+        depth: usize,
+    ) -> Result<(), RegistryError> {
+        self.budget.edges(refs, context)?;
+        self.stack.extend(
+            refs.iter()
+                .rev()
+                .map(|r| (r.clone(), context.to_owned(), depth, None)),
+        );
+        Ok(())
+    }
+
+    // Called on entry, never on a postorder step. Close finished subtrees
+    // before visiting the next sibling; height is zero for a leaf.
+    fn enter(&mut self, key: &VersionKey, depth: usize) -> Result<bool, RegistryError> {
+        while self.path.len() > depth {
+            let (finished, height) = self.path.pop().unwrap();
+            self.heights.insert(finished, height);
+            if let Some((_, parent)) = self.path.last_mut() {
+                *parent = (*parent).max(height + 1);
+            }
+        }
+        let known = self.heights.get(key).copied();
+        let height = known.unwrap_or(0);
+        if depth + height > MAX_REFERENCE_DEPTH
+            || self.path.iter().any(|(ancestor, _)| ancestor == key)
+        {
+            return Err(RegistryError::ReferenceDepth(key.0.clone()));
+        }
+        self.path.push((key.clone(), height));
+        Ok(known.is_none())
+    }
+}
+
+/// Validate a local writer's known dependency tree before a migration. The
+/// resolver returns source bindings, not relocated ones. Missing versions are
+/// external leaves: their pins still participate in Protobuf name checks.
+pub fn validate_local_references<'a>(
+    owner: &Subject,
+    kind: SchemaType,
+    references: &[Reference],
+    find: impl Fn(&Subject, i32) -> Option<(SchemaType, &'a [Reference])>,
+) -> Result<(), RegistryError> {
+    owner.validate().map_err(RegistryError::Config)?;
+    let mut walk = ReferenceWalk::default();
+    let mut imports = ProtobufImports::default();
+    walk.expand(references, &owner.context, 0)?;
+    check_pins(references).map_err(|msg| RegistryError::Config(msg.into()))?;
+    while let Some((r, context, depth, _)) = walk.stack.pop() {
+        let child = Subject::parse(&r.subject, Some(&context));
+        if kind == SchemaType::Protobuf {
+            imports
+                .bind(&r.name, &child, r.version)
+                .map_err(RegistryError::Config)?;
+        }
+        if !walk.enter(&(child.qualified(), r.version), depth)? {
+            continue;
+        }
+        if let Some((actual, children)) = find(&child, r.version) {
+            if actual != kind {
+                return Err(RegistryError::Config(format!(
+                    "wrong dependency type for {child}@{}: expected {kind}, got {actual}",
+                    r.version
+                )));
+            }
+            walk.expand(children, &child.context, depth + 1)?;
+            check_pins(children).map_err(|msg| RegistryError::Config(msg.into()))?;
+        }
+    }
+    Ok(())
 }
 
 /// How to authenticate against the registry.
@@ -446,6 +538,12 @@ type SubjectVersions = Arc<SubjectSlots>;
 #[derive(Default)]
 struct VersionStore {
     entries: HashMap<i32, VersionIdentity>,
+    // A referenced number can be deleted before its first GET or POST.
+    unobserved: HashMap<i32, Arc<()>>,
+    // An ID-only registration cannot narrow its owner to a single number.
+    unversioned: Option<Arc<()>>,
+    // Registrations can change latest without invalidating existing numbers.
+    registrations: u64,
     revision: u64,
     changes: HashMap<i32, (u64, VersionChange)>,
 }
@@ -465,7 +563,9 @@ impl VersionStore {
 
     fn invalidate(&mut self, number: i32, change: VersionChange) {
         self.revision += 1;
+        self.unversioned = None;
         self.changes.insert(number, (self.revision, change));
+        self.unobserved.remove(&number);
         match change {
             // Preserve the original submission for a corrected first GET,
             // or the verified GET a rejected POST tried to contradict.
@@ -508,39 +608,6 @@ struct SubjectGeneration {
     attached: Arc<()>,
 }
 
-// DELETEs for the same subject must stay ordered even when one detaches
-// its generation. Readers and registrations never take this gate.
-#[derive(Default)]
-struct DeleteGate {
-    mutex: Arc<tokio::sync::Mutex<()>>,
-    users: usize,
-}
-
-struct DeleteGuard<'a> {
-    client: &'a RegistryClient,
-    name: String,
-    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
-    pending: Option<VersionBinding<'a>>,
-    number: Option<i32>,
-}
-
-impl Drop for DeleteGuard<'_> {
-    fn drop(&mut self) {
-        // Cancellation after dispatch is indistinguishable from a lost
-        // response. A caller still waiting for its turn has no binding.
-        if let Some(binding) = self.pending.take() {
-            self.client.invalidate_deleted(&binding, self.number, None);
-        }
-        drop(self.permit.take());
-        let mut gates = lock(&self.client.delete_gates);
-        let gate = gates.get_mut(&self.name).expect("registered delete");
-        gate.users -= 1;
-        if gate.users == 0 {
-            gates.remove(&self.name);
-        }
-    }
-}
-
 // Only the registry owns the strong tokens. Outstanding reads keep their old
 // map alive, but cannot keep a deleted generation or an evicted slot valid.
 #[derive(Clone, Debug)]
@@ -548,7 +615,7 @@ struct VersionPin {
     attached: Weak<()>,
     slot: Weak<()>,
     versions: Weak<SubjectSlots>,
-    number: i32,
+    number: Option<i32>,
     url: String,
 }
 
@@ -571,14 +638,19 @@ impl VersionPin {
 const VERSION_CONFLICT: &str =
     "conflicting writers for the same subject version; check the registry and context";
 
-/// A schema file whose references are pinned to the versions it was compiled
-/// with, plus the proof of those reads. Read-only: the schema cannot change
-/// after compilation, so the proof always describes what is sent. Make it
-/// with [`RegistryClient::prepare_file`].
+/// A schema whose references are pinned to exact versions, plus the proof and
+/// writers of those dependency reads. Read-only after preparation, so the
+/// proof always describes what is sent. Make it with
+/// [`RegistryClient::prepare_file`], which does not compile or validate the
+/// root schema itself; a workflow that needs that (like the file commands in
+/// `kaf-core`) compiles it against the documents `prepare_file` returns.
 #[derive(Clone)]
 pub struct PreparedSchema {
     schema: NewSchema,
     proof: VersionProof,
+    // The resolved dependency closure: its IDs and GUIDs must also hold for
+    // the owner's replies, not just stay live.
+    dependencies: Vec<ResolvedReference>,
     // Only the client that made this can use it, and only for subjects in
     // the context its references were resolved against.
     client: Weak<()>,
@@ -776,52 +848,38 @@ struct WriterPost<'a> {
     registration: bool,
 }
 
-// A dispatched registration may have added a subject even on cancellation,
-// timeout, an unusable reply, or a later disagreement about the writer.
-struct RegistrationAttempt<'a>(Option<&'a RegistryClient>);
-
-impl RegistrationAttempt<'_> {
-    // Only a failed connection or a definite refusal rules out a mutation.
-    fn finish(mut self, response: &reqwest::Result<reqwest::Response>) {
-        let refused = match response {
-            Err(e) => e.is_connect(),
-            Ok(r) => matches!(r.status().as_u16(), 400..=407 | 409..=499),
-        };
-        if refused {
-            self.0 = None;
-        }
-    }
-}
-
-impl Drop for RegistrationAttempt<'_> {
-    fn drop(&mut self) {
-        if let Some(client) = self.0 {
-            client.bump_subjects_revision();
-        }
-    }
-}
-
 /// Hold the same subject generation across the version, ID and GUID reads.
 pub(crate) struct VersionBinding<'a> {
     pub(crate) subject: &'a Subject,
     request: VersionRequest,
+    // Only a compatibility check against latest follows the moving head.
+    latest: Option<u64>,
     url: String,
 }
 
 impl VersionBinding<'_> {
     fn check(&self, version: Option<i32>) -> Result<(), RegistryError> {
+        let versions = lock(&self.request.versions);
         if self.request.attached.strong_count() == 0 {
             return Err(RegistryError::WriterConflict(self.subject.qualified()));
         }
-        if let Some(number) = version
-            && !self.request.current(&lock(&self.request.versions), number)
-        {
-            return Err(RegistryError::WriterConflict(format!(
-                "{}@{number}",
-                self.subject
-            )));
+        match version {
+            Some(n) if !self.request.current(&versions, n) => Err(RegistryError::WriterConflict(
+                format!("{}@{n}", self.subject),
+            )),
+            // Until the server identifies the version, any removal or dispute
+            // could affect it. A new registration can also change latest.
+            None if versions.revision != self.request.revision
+                || self.latest.is_some_and(|r| r != versions.registrations) =>
+            {
+                let mut target = self.subject.qualified();
+                if self.latest.is_some() {
+                    target.push_str("@latest");
+                }
+                Err(RegistryError::WriterConflict(target))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn dispute(&self, version: i32) {
@@ -839,14 +897,23 @@ impl VersionBinding<'_> {
         }
     }
 
-    fn pin(&self, number: i32, slot: Weak<()>) -> VersionPin {
+    fn pin(&self, number: impl Into<Option<i32>>, slot: Weak<()>) -> VersionPin {
+        let number = number.into();
         VersionPin {
             attached: self.request.attached.clone(),
             slot,
             versions: Arc::downgrade(&self.request.versions),
             number,
-            url: format!("{}/{}", self.url, number),
+            url: number.map_or_else(|| self.url.clone(), |n| format!("{}/{n}", self.url)),
         }
+    }
+
+    fn unversioned_pin(&self) -> VersionPin {
+        let mut versions = lock(&self.request.versions);
+        self.pin(
+            None,
+            Arc::downgrade(versions.unversioned.get_or_insert_default()),
+        )
     }
 
     fn dependency_pin(&self, version: i32) -> Result<VersionPin, RegistryError> {
@@ -858,6 +925,54 @@ impl VersionBinding<'_> {
             .ok_or_else(|| RegistryError::WriterConflict(format!("{}@{version}", self.subject)))?;
         identity.check_usage(true, self.subject, version)?;
         Ok(self.pin(version, identity.token(true)))
+    }
+
+    // Capture client history outside the current plan without a provider
+    // read. Take the dependency token and its edges from the same slot.
+    fn follow_dependency(
+        &self,
+        version: i32,
+        kind: SchemaType,
+        proof: &mut VersionProof,
+        walk: &mut ReferenceWalk,
+        depth: usize,
+    ) -> Result<(), RegistryError> {
+        let mut versions = lock(&self.request.versions);
+        let conflict = || RegistryError::WriterConflict(format!("{}@{version}", self.subject));
+        if !self.request.current(&versions, version) {
+            return Err(conflict());
+        }
+        let Some(identity) = versions.entries.get(&version) else {
+            // No writer to compare yet. Fence this number, not unrelated
+            // versions. Don't accumulate abandoned pins on failed lookups.
+            let pending = &mut versions.unobserved;
+            if pending.len() == pending.capacity() {
+                pending.retain(|_, slot| Arc::weak_count(slot) != 0);
+            }
+            let slot = Arc::downgrade(pending.entry(version).or_default());
+            proof.dependencies.push(self.pin(version, slot));
+            return Ok(());
+        };
+        identity.check_usage(true, self.subject, version)?;
+        proof
+            .dependencies
+            .push(self.pin(version, identity.token(true)));
+        // Validate and copy the edges outside the version-store lock.
+        let mut expand = |actual, children: &[Reference]| {
+            if actual != kind {
+                return Err(conflict());
+            }
+            walk.expand(children, &self.subject.context, depth)
+        };
+        if let Some(cached) = &identity.cached {
+            let info = cached.info.clone();
+            drop(versions);
+            expand(info.schema_type, &info.references)
+        } else {
+            let post = identity.post.clone().expect("a verified GET or POST");
+            drop(versions);
+            expand(post.schema_type, &post.references)
+        }
     }
 
     fn observed(&self, version: i32) -> Option<VersionObservation> {
@@ -910,11 +1025,16 @@ impl VersionBinding<'_> {
         let guid = observed.guid;
         let slot = Arc::new(());
         proof.root = Some(self.pin(version, Arc::downgrade(&slot)));
+        let dependency = versions
+            .unobserved
+            .remove(&version)
+            .filter(|_| observed.scope != JsonScope::StandaloneOnly)
+            .unwrap_or_default();
         versions.entries.insert(
             version,
             VersionIdentity {
                 slot,
-                dependency: Arc::new(()),
+                dependency,
                 id: observed.id,
                 scope: observed.scope,
                 guid,
@@ -958,10 +1078,11 @@ pub struct RegistryClient {
     // Encoder selectors (including cached replay schemas) share a client.
     // Never forget protection found on a later key/value lookup.
     protected_inputs: Mutex<ProtectedInputs>,
-    // Subject membership can change without changing an ID’s writer.
-    subjects_revision: AtomicU64,
-    versions: Mutex<HashMap<String, SubjectGeneration>>,
-    delete_gates: Mutex<HashMap<String, DeleteGate>>,
+    // A write can change owners without changing a writer. An ID or even the
+    // deleted version may be unknown, but the affected context is always known.
+    subjects_revision: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    versions: Arc<Mutex<HashMap<String, SubjectGeneration>>>,
+    delete_gates: mutation::DeleteGates,
 }
 
 type LocalId = (String, i32);
@@ -973,6 +1094,9 @@ pub(crate) struct NumericRead {
     pub(crate) context: String,
     pub(crate) id: i32,
     revision: u64,
+    // Only fallbacks depend on absence in another context. An explicit
+    // default-context lookup of the same ID has no such dependency.
+    preferred: Option<(LocalId, u64)>,
 }
 
 impl NumericRead {
@@ -983,11 +1107,20 @@ impl NumericRead {
     pub(crate) fn subject_key(&self) -> (String, i32, u64) {
         (self.context.clone(), self.id, self.revision)
     }
+
+    fn superseded(&self, known: &ProtectedInputs) -> bool {
+        self.preferred
+            .as_ref()
+            .is_some_and(|(key, prior)| known.observations(key) != *prior)
+    }
 }
 
 #[derive(Default)]
 struct NumericAuthority {
     revision: u64,
+    // Any positive ID, version or registration reply retires prior misses,
+    // even when it confirms the same writer or omits the GUID.
+    observations: u64,
     // Separate from the masking links retained even for failed selectors.
     verified: Option<Uuid>,
     // The first GET or verified selector, even if the ID endpoint is denied.
@@ -1157,6 +1290,10 @@ impl ProtectedInputs {
         evidence: Protection,
     ) {
         let key = (context.to_owned(), id);
+        if context != DEFAULT_CONTEXT {
+            let state = self.numeric.entry(key.clone()).or_default();
+            state.observations = state.observations.wrapping_add(1);
+        }
         let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
         if let Some(version) = version {
             self.observe_pin(version, &key, guid, &evidence);
@@ -1256,6 +1393,10 @@ impl RegistryClient {
         }
 
         let mut builder = reqwest::Client::builder()
+            // A redirect or protocol retry must not replay a write outside
+            // our per-attempt proof check, deadline and target's delete gate.
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(config.timeout)
             .connect_timeout(config.timeout.min(Duration::from_secs(10)))
             .user_agent(concat!("kaf/", env!("CARGO_PKG_VERSION")));
@@ -1328,18 +1469,23 @@ impl RegistryClient {
             context,
             identity: Arc::new(()),
             protected_inputs: Mutex::default(),
-            subjects_revision: AtomicU64::default(),
-            versions: Mutex::default(),
-            delete_gates: Mutex::default(),
+            subjects_revision: Mutex::default(),
+            versions: Arc::default(),
+            delete_gates: Arc::default(),
         })
     }
 
-    pub(crate) fn subjects_revision(&self) -> u64 {
-        self.subjects_revision.load(Ordering::Acquire)
+    pub(crate) fn subjects_revision(&self, context: &str) -> u64 {
+        lock(&self.subjects_revision)
+            .get(context)
+            .map_or(0, |revision| revision.load(Ordering::Acquire))
     }
 
-    fn bump_subjects_revision(&self) {
-        self.subjects_revision.fetch_add(1, Ordering::Release);
+    fn subjects_revision_handle(&self, context: &str) -> Arc<AtomicU64> {
+        lock(&self.subjects_revision)
+            .entry(context.to_owned())
+            .or_default()
+            .clone()
     }
 
     fn notify(&self, msg: &str) {
@@ -1416,6 +1562,10 @@ impl RegistryClient {
 impl ProtectedInputs {
     fn revision(&self, key: &LocalId) -> u64 {
         self.numeric.get(key).map_or(0, |state| state.revision)
+    }
+
+    fn observations(&self, key: &LocalId) -> u64 {
+        self.numeric.get(key).map_or(0, |state| state.observations)
     }
 
     fn invalidate_numeric(&mut self, key: &LocalId) {
@@ -1545,6 +1695,7 @@ impl RegistryClient {
         &self,
         context: Option<&str>,
         id: SchemaId,
+        read: Option<&NumericRead>,
         selective: Option<(bool, &MaskDependencies)>,
     ) -> Option<(String, SchemaType)> {
         let known = lock(&self.protected_inputs);
@@ -1553,13 +1704,21 @@ impl RegistryClient {
             SchemaId::Id(n) => {
                 let mut key = (ctx.to_owned(), n);
                 let mut evidence = known.local_protection(&key);
-                if !evidence.enabled
-                    && context.is_none()
-                    && known.fallback.contains(&n)
-                    && !known.by_id.contains_key(&key)
-                {
-                    key.0 = DEFAULT_CONTEXT.into();
-                    evidence = known.local_protection(&key);
+                // An old fallback can be masked by either the original
+                // writer or the newly observed preferred ID. Do not copy
+                // protection into an unrelated context's identity.
+                if !evidence.enabled && known.fallback.contains(&n) {
+                    let alternate = match context {
+                        None => Some(DEFAULT_CONTEXT),
+                        Some(DEFAULT_CONTEXT) if read.is_none_or(|r| r.superseded(&known)) => {
+                            Some(self.context())
+                        }
+                        _ => None,
+                    };
+                    if let Some(other) = alternate {
+                        key.0 = other.to_owned();
+                        evidence = known.local_protection(&key);
+                    }
                 }
                 (key.0, evidence)
             }
@@ -1708,17 +1867,27 @@ impl RegistryClient {
         &self,
         subject: &'a Subject,
     ) -> Result<VersionBinding<'a>, RegistryError> {
+        self.version_binding_for(subject, false)
+    }
+
+    fn version_binding_for<'a>(
+        &self,
+        subject: &'a Subject,
+        latest: bool,
+    ) -> Result<VersionBinding<'a>, RegistryError> {
         subject.validate().map_err(RegistryError::Config)?;
         let name = subject.qualified();
         let url = format!("{}/subjects/{name}/versions", self.url());
         let mut versions = lock(&self.versions);
         let generation = versions.entry(name).or_default();
+        let snapshot = lock(&generation.versions);
         Ok(VersionBinding {
             subject,
+            latest: latest.then_some(snapshot.registrations),
             request: VersionRequest {
                 versions: generation.versions.clone(),
                 attached: Arc::downgrade(&generation.attached),
-                revision: lock(&generation.versions).revision,
+                revision: snapshot.revision,
             },
             url,
         })
@@ -1745,17 +1914,23 @@ impl RegistryClient {
             })?;
         let writer = Fingerprint::of(&read.context, schema)?;
         // Always acquire the version lock before the numeric/protection lock.
-        let root = proof.and_then(|p| p.root.as_ref());
+        // An ID-only root still participates in proof.check(), but it cannot
+        // establish an alias for any particular numbered slot.
+        let root = proof
+            .and_then(|p| p.root.as_ref())
+            .filter(|pin| pin.number.is_some());
         let slots = root.and_then(|pin| pin.versions.upgrade());
         let mut versions = slots.as_deref().map(lock);
         let mut known = lock(&self.protected_inputs);
+        // A superseded fallback is not a dispute about the default writer.
+        self.check_preference(&known, read)?;
         let key = read.key();
         let evidence = Protection {
             enabled: Contract::enabled(schema.rule_set.as_ref()),
             format: Some(schema.schema_type),
             ..Default::default()
         };
-        let identity = root.and_then(|pin| versions.as_mut()?.entries.get_mut(&pin.number));
+        let identity = root.and_then(|pin| versions.as_mut()?.entries.get_mut(&pin.number?));
         // Never certify a replacement slot, even if its ID and GUID match.
         let conflict = proof.and_then(|p| p.check().err()).or_else(|| {
             root.filter(|_| identity.as_ref().is_none_or(|v| !v.agrees(read.id, guid)))
@@ -1887,7 +2062,7 @@ impl RegistryClient {
                 &flag("deleted", deleted),
                 None,
                 budget,
-                None,
+                Operation::Plain,
             )
             .await?;
         self.check_version(subject, version, &info, None)?;
@@ -2048,7 +2223,7 @@ impl RegistryClient {
             let number = info.version;
             let identity = VersionIdentity {
                 slot: Arc::new(()),
-                dependency: Arc::new(()),
+                dependency: versions.unobserved.remove(&number).unwrap_or_default(),
                 id: info.id,
                 scope: JsonScope::Any,
                 guid,
@@ -2090,8 +2265,30 @@ impl RegistryClient {
         )
     }
 
+    fn check_preference(
+        &self,
+        known: &ProtectedInputs,
+        read: &NumericRead,
+    ) -> Result<(), RegistryError> {
+        if read.superseded(known) {
+            return Err(self.invalid(
+                &["schemas".into(), "ids".into(), read.id.to_string()],
+                "schema ID appeared in the preferred context; resolve it again before using the default writer",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fallback_protected(&self, read: &NumericRead) -> bool {
+        read.preferred.as_ref().is_some_and(|(key, _)| {
+            let known = lock(&self.protected_inputs);
+            read.superseded(&known) && known.local_protection(key).enabled
+        })
+    }
+
     pub(crate) fn check_numeric(&self, read: &NumericRead) -> Result<(), RegistryError> {
         let known = lock(&self.protected_inputs);
+        self.check_preference(&known, read)?;
         if known.revision(&read.key()) != read.revision {
             return Err(self.numeric_conflict(read.id));
         }
@@ -2114,6 +2311,7 @@ impl RegistryClient {
             context,
             id,
             revision,
+            preferred: None,
         })
     }
 
@@ -2127,6 +2325,7 @@ impl RegistryClient {
     // Codec callers reconcile *all* replies, including protection, separately.
     fn inspect_numeric(&self, read: &NumericRead) -> Result<(), RegistryError> {
         let mut known = lock(&self.protected_inputs);
+        self.check_preference(&known, read)?;
         let key = read.key();
         if known.revision(&key) != read.revision {
             return Err(self.numeric_conflict(read.id));
@@ -2156,6 +2355,7 @@ impl RegistryClient {
     ) -> Result<Arc<Schema>, RegistryError> {
         {
             let known = lock(&self.protected_inputs);
+            self.check_preference(&known, read)?;
             let key = read.key();
             if known.revision(&key) != read.revision {
                 return Err(self.numeric_conflict(read.id));
@@ -2196,18 +2396,14 @@ impl RegistryClient {
         // Publish the numeric GUID and bump the protection generation under
         // one lock, so a concurrent mask check cannot cache the previous link.
         let mut known = lock(&self.protected_inputs);
-        known.observe_local(
-            &ctx,
-            id,
-            schema.guid.as_deref().filter(|_| !wrong_id),
-            None,
-            evidence,
-        );
         let invalid =
             |reason| self.invalid(&["schemas".into(), "ids".into(), id.to_string()], reason);
         if wrong_id {
+            known.record(Some((ctx, id)), None, evidence);
             return Err(invalid("mismatched schema ID; check the registry context"));
         }
+        known.observe_local(&ctx, id, schema.guid.as_deref(), None, evidence);
+        self.check_preference(&known, read)?;
         let schema = Arc::new(schema);
         let Ok(guid) = schema.guid.as_deref().map(Uuid::parse_str).transpose() else {
             return Err(invalid("invalid schema GUID; check the registry context"));
@@ -2264,13 +2460,21 @@ impl RegistryClient {
         id: i32,
     ) -> Result<(NumericRead, Arc<Schema>), RegistryError> {
         let read = self.numeric_read(context, id)?;
+        // Snapshot before the named GET: a delayed 404 cannot supersede a
+        // concurrent registration or a successful GET in that context.
+        let preferred = (read.context != DEFAULT_CONTEXT).then(|| {
+            let key = read.key();
+            let prior = lock(&self.protected_inputs).observations(&key);
+            (key, prior)
+        });
         match self.read_numeric(&read).await {
             Ok(s) => Ok((read, s)),
             Err(e) if e.is_schema_not_found() && read.context != DEFAULT_CONTEXT => {
                 if read.context == self.context {
                     lock(&self.protected_inputs).fallback.insert(id);
                 }
-                let fallback = self.numeric_read(DEFAULT_CONTEXT, id)?;
+                let mut fallback = self.numeric_read(DEFAULT_CONTEXT, id)?;
+                fallback.preferred = preferred;
                 let s = self.read_numeric(&fallback).await?;
                 Ok((fallback, s))
             }
@@ -2399,6 +2603,12 @@ impl RegistryClient {
         let id_s = id.to_string();
         let path = context_path(&ctx, &["schemas", "ids", &id_s, "versions"]);
         let mut refs: Vec<SubjectVersionRef> = self.get(&path, &[]).await?;
+        if refs.iter().any(|r| r.version <= 0) {
+            return Err(self.invalid(
+                &path.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                "expected a positive subject version for the schema ID; check the registry response",
+            ));
+        }
         let mut seen = HashSet::new();
         refs.retain_mut(|r| {
             let Some(name) = scoped_subject(&r.subject, Some(&ctx)) else {
@@ -2427,7 +2637,7 @@ impl RegistryClient {
                 &flag("normalize", normalize),
                 Some(&schema.body()),
                 None,
-                Some(post),
+                Operation::Writer(post),
             )
             .await?;
         if registered.id <= 0
@@ -2484,7 +2694,7 @@ impl RegistryClient {
                 &flag("normalize", normalize),
                 Some(&schema.body()),
                 None,
-                Some(post),
+                Operation::Writer(post),
             )
             .await?;
         // Retain protection before rejecting deleted history. These POSTs
@@ -2632,136 +2842,6 @@ impl RegistryClient {
         })
     }
 
-    // ---- deletion ----
-
-    async fn begin_delete<'a>(
-        &'a self,
-        subject: &'a Subject,
-        number: Option<i32>,
-    ) -> Result<DeleteGuard<'a>, RegistryError> {
-        subject.validate().map_err(RegistryError::Config)?;
-        let name = subject.qualified();
-        let mutex = {
-            let mut gates = lock(&self.delete_gates);
-            let gate = gates.entry(name.clone()).or_default();
-            gate.users += 1;
-            gate.mutex.clone()
-        };
-        let mut guard = DeleteGuard {
-            client: self,
-            name,
-            permit: None,
-            pending: None,
-            number,
-        };
-        guard.permit = Some(mutex.lock_owned().await);
-        // An earlier DELETE may have replaced the generation while we waited.
-        guard.pending = Some(self.version_binding(subject)?);
-        Ok(guard)
-    }
-
-    fn invalidate_deleted(
-        &self,
-        binding: &VersionBinding<'_>,
-        number: Option<i32>,
-        error: Option<&RegistryError>,
-    ) {
-        // A definite rejection did not mutate the registry. A timeout,
-        // transport failure or unusable success reply may hide a deletion.
-        // A missing/already deleted target is itself evidence of removal.
-        let number = match error {
-            Some(RegistryError::Api {
-                status: 404,
-                code: Some(40401 | 40404),
-                ..
-            }) => None,
-            Some(RegistryError::Api {
-                status: 404,
-                code: Some(40402 | 40406),
-                ..
-            }) => number,
-            Some(RegistryError::Config(_) | RegistryError::OAuth { .. }) => return,
-            Some(RegistryError::Api {
-                status: 400..=407 | 409..=499,
-                ..
-            }) => return,
-            _ => number,
-        };
-        if let Some(number) = number {
-            lock(&binding.request.versions).invalidate(number, VersionChange::Deleted);
-        } else {
-            let mut versions = lock(&self.versions);
-            if binding.request.attached.strong_count() != 0 {
-                versions.remove(&binding.subject.qualified());
-            }
-        }
-        self.bump_subjects_revision();
-    }
-
-    /// Deletes all versions of a subject. Permanent deletion requires a prior soft
-    /// delete (registry rule). Returns the deleted versions.
-    pub async fn delete_subject(
-        &self,
-        subject: &Subject,
-        permanent: bool,
-    ) -> Result<Vec<i32>, RegistryError> {
-        let mut guard = self.begin_delete(subject, None).await?;
-        let r = self
-            .send(
-                Method::DELETE,
-                &["subjects", &guard.name],
-                &flag("permanent", permanent),
-                None,
-            )
-            .await;
-        let binding = guard.pending.take().expect("issued delete");
-        self.invalidate_deleted(&binding, None, r.as_ref().err());
-        r
-    }
-
-    /// Deletes one version of a subject. Returns the deleted version number.
-    pub async fn delete_version(
-        &self,
-        subject: &Subject,
-        version: Version,
-        permanent: bool,
-    ) -> Result<i32, RegistryError> {
-        if matches!(version, Version::Number(n) if n <= 0) {
-            return Err(RegistryError::Config(
-                "expected a positive version number or latest".into(),
-            ));
-        }
-        let requested = match version {
-            Version::Number(n) => Some(n),
-            Version::Latest => None,
-        };
-        let mut guard = self.begin_delete(subject, requested).await?;
-        let r = self
-            .send(
-                Method::DELETE,
-                &["subjects", &guard.name, "versions", &version.as_path()],
-                &flag("permanent", permanent),
-                None,
-            )
-            .await;
-        let binding = guard.pending.take().expect("issued delete");
-        let number = requested.or_else(|| r.as_ref().ok().copied().filter(|n| *n > 0));
-        self.invalidate_deleted(&binding, number, r.as_ref().err());
-        let deleted = r?;
-        if deleted <= 0 || Some(deleted) != number {
-            // Neither the requested nor the reported version is safe to reuse.
-            if deleted > 0 {
-                self.invalidate_deleted(&binding, Some(deleted), None);
-            }
-            return Err(RegistryError::InvalidResponse {
-                url: format!("{}/{}", binding.url, version),
-                message: "unexpected deleted version; check the subject's versions before retrying"
-                    .into(),
-            });
-        }
-        Ok(deleted)
-    }
-
     // ---- misc ----
 
     /// Schema contexts (`.` is the default context).
@@ -2847,6 +2927,7 @@ impl RegistryClient {
         let prepared = PreparedSchema {
             schema,
             proof,
+            dependencies: docs.clone(),
             client: Arc::downgrade(&self.identity),
             context,
         };
@@ -2880,6 +2961,9 @@ impl RegistryClient {
         }
         let mut checks = self.writer_checks();
         checks.proof = prepared.proof.clone();
+        // Remember the dependencies' identities as a file import does, so an
+        // owner reply that reuses a dependency's ID or GUID is refused.
+        checks.seed(&prepared.dependencies)?;
         Ok(checks)
     }
 
@@ -2915,6 +2999,7 @@ impl RegistryClient {
         normalize: bool,
         registered: &Registered,
     ) -> Result<Option<i32>, RegistryError> {
+        // The registration's own publication is checked by the plan.
         match self
             .checks_for(subject, prepared)?
             .registration_version(subject, &prepared.schema, normalize, registered)
@@ -2954,17 +3039,10 @@ impl RegistryClient {
         let mut seen = HashMap::<_, (Arc<SubjectVersionInfo>, bool)>::new();
         let mut pending = PendingVersions::new();
         let mut bindings = HashSet::new();
-        let mut budget = ReferenceBudget::default();
+        let mut walk = ReferenceWalk::default();
         let context = parse_context(context).map_err(RegistryError::Config)?;
-        budget.edges(references, &context)?;
-        // Iterative DFS with an explicit stack: (reference, depth, children_done).
-        let mut stack: Vec<(Reference, String, usize, Option<Arc<SubjectVersionInfo>>)> =
-            references
-                .iter()
-                .rev()
-                .map(|r| (r.clone(), context.clone(), 0, None))
-                .collect();
-        while let Some((r, ctx, depth, fetched)) = stack.pop() {
+        walk.expand(references, &context, 0)?;
+        while let Some((r, ctx, depth, fetched)) = walk.stack.pop() {
             if depth > MAX_REFERENCE_DEPTH {
                 return Err(RegistryError::ReferenceDepth(r.subject).into());
             }
@@ -2975,6 +3053,9 @@ impl RegistryClient {
                 r.version
             };
             let key = (subject.qualified(), version);
+            if fetched.is_none() && version > 0 {
+                walk.enter(&key, depth)?;
+            }
             // During import preflight, traverse pins already verified in this
             // plan without reading back an entire known subtree. A pending
             // normalization check still needs real documents for compilation.
@@ -2986,10 +3067,7 @@ impl RegistryClient {
                     .bind(&r.name, &subject, version)
                     .map_err(RegistryError::Config)?;
                 if bindings.insert((key, None)) {
-                    budget.edges(children, &subject.context)?;
-                    for child in children.iter().rev() {
-                        stack.push((child.clone(), subject.context.clone(), depth + 1, None));
-                    }
+                    walk.expand(children, &subject.context, depth + 1)?;
                 }
                 continue;
             }
@@ -3013,7 +3091,7 @@ impl RegistryClient {
                     if bindings.insert((key.clone(), alias)) {
                         // First use was charged as a complete HTTP response.
                         if seen.contains_key(&key) {
-                            budget.charge(0, info.schema.len())?;
+                            walk.budget.charge(0, info.schema.len())?;
                         }
                         seen.entry(key)
                             .or_insert_with(|| (info.clone(), r.version > 0));
@@ -3057,7 +3135,7 @@ impl RegistryClient {
                         .fetch_version(
                             &self.version_binding(&subject)?,
                             version,
-                            VersionRead::Dependency(&mut budget, &mut pending, &mut proof),
+                            VersionRead::Dependency(&mut walk.budget, &mut pending, &mut proof),
                         )
                         .await
                         .map_err(|source| ReferenceError {
@@ -3065,28 +3143,24 @@ impl RegistryClient {
                                 .then(|| subject.clone()),
                             source,
                         })?;
+                    let resolved = (subject.qualified(), info.version);
                     if version == Version::Latest {
+                        // Latest and numbered selectors share one subtree.
+                        walk.enter(&resolved, depth)?;
                         latest.insert(subject.clone(), info.version);
                     }
-                    if let Some((previous, numbered)) =
-                        seen.get_mut(&(subject.qualified(), info.version))
-                    {
+                    if let Some((previous, numbered)) = seen.get_mut(&resolved) {
                         // Check the walk's own snapshot too: a concurrent deletion
                         // may have detached the original cache generation.
                         if !Self::same_version_writer(previous, &info) {
                             return Err(self.version_conflict(&info.subject, info.version).into());
                         }
                         *numbered |= r.version > 0;
-                        stack.push((r, ctx, depth, Some(previous.clone())));
+                        walk.stack.push((r, ctx, depth, Some(previous.clone())));
                         continue;
                     }
-                    budget.edges(&info.references, &subject.context)?;
-                    let children: Vec<Reference> = info.references.clone();
-                    let sub_ctx = subject.context.clone();
-                    stack.push((r, ctx, depth, Some(info)));
-                    for c in children.into_iter().rev() {
-                        stack.push((c, sub_ctx.clone(), depth + 1, None));
-                    }
+                    walk.stack.push((r, ctx, depth, Some(info.clone())));
+                    walk.expand(&info.references, &subject.context, depth + 1)?;
                 }
             }
         }
@@ -3118,9 +3192,35 @@ impl RegistryClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T, RegistryError> {
-        self.send_bounded(method, path, query, body, None, None)
+        self.send_bounded(method, path, query, body, None, Operation::Plain)
             .await
             .map(|(value, _)| value)
+    }
+
+    fn expired(&self) -> RegistryError {
+        RegistryError::Transport {
+            url: self.url(),
+            message: format!("no answer within {}s", self.deadline.as_secs_f64()),
+        }
+    }
+
+    fn remaining(&self, started: Instant) -> Result<Duration, RegistryError> {
+        let remaining = self.deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            Err(self.expired())
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    async fn within_deadline<F: Future>(
+        &self,
+        started: Instant,
+        wait: F,
+    ) -> Result<F::Output, RegistryError> {
+        tokio::time::timeout(self.remaining(started)?, wait)
+            .await
+            .map_err(|_| self.expired())
     }
 
     async fn send_bounded<T: DeserializeOwned>(
@@ -3130,19 +3230,13 @@ impl RegistryClient {
         query: &[(&str, String)],
         body: Option<&Value>,
         budget: Option<&mut ReferenceBudget>,
-        writer: Option<WriterPost<'_>>,
+        operation: Operation<'_>,
     ) -> Result<(T, usize), RegistryError> {
         let mut attempt: u32 = 0;
         let mut token_refreshed = false;
-        let started = std::time::Instant::now();
+        let started = operation.started();
         loop {
-            let remaining = self.deadline.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(RegistryError::Transport {
-                    url: redact(&self.bases[0]),
-                    message: format!("no answer within {}s", self.deadline.as_secs()),
-                });
-            }
+            self.remaining(started)?;
             let base = &self.bases[attempt as usize % self.bases.len()];
             let mut url = base.clone();
             if let Ok(mut segs) = url.path_segments_mut() {
@@ -3156,7 +3250,6 @@ impl RegistryClient {
             let mut req = self
                 .http
                 .request(method.clone(), url)
-                .timeout(self.timeout.min(remaining))
                 .header(reqwest::header::ACCEPT, ACCEPT);
             req = match &self.auth {
                 RegistryAuth::None => req,
@@ -3178,7 +3271,8 @@ impl RegistryClient {
                     r
                 }
                 RegistryAuth::OAuth(o) => {
-                    let mut r = req.bearer_auth(self.oauth_token(o).await?);
+                    let token = self.within_deadline(started, self.oauth_token(o)).await??;
+                    let mut r = req.bearer_auth(token);
                     if let Some(lc) = &o.logical_cluster {
                         r = r.header("target-sr-cluster", lc);
                     }
@@ -3198,15 +3292,7 @@ impl RegistryClient {
             // /versions/latest could remove a second, different writer.
             // Fail over only before connecting or after an explicit refusal.
             let can_retry = attempt < self.retries;
-            let registration = RegistrationAttempt(if let Some(post) = &writer {
-                post.plan.check(post.binding, post.number)?;
-                post.registration.then_some(self)
-            } else {
-                None
-            });
-            let response = req.send().await;
-            // Invalidate before any backoff, even on a retry.
-            registration.finish(&response);
+            let response = operation.dispatch(self, req, started).await?;
             match response {
                 Err(e) => {
                     let wait = backoff_wait(attempt, None);
@@ -3235,7 +3321,7 @@ impl RegistryClient {
                         message: request_chain(e),
                     });
                 }
-                Ok(resp) => {
+                Ok((resp, buffered)) => {
                     let status = resp.status();
                     let retry_after = resp
                         .headers()
@@ -3248,7 +3334,7 @@ impl RegistryClient {
                     {
                         // The token may have been revoked or expired early.
                         token_refreshed = true;
-                        *self.token.lock().await = None;
+                        *self.within_deadline(started, self.token.lock()).await? = None;
                         continue;
                     }
                     let wait = backoff_wait(attempt, retry_after);
@@ -3283,12 +3369,16 @@ impl RegistryClient {
                     {
                         return Err(RegistryError::ReferenceLimit);
                     }
-                    let mut budget = budget;
-                    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-                        if let Some(b) = &mut budget {
-                            b.charge(0, chunk.len())?;
+                    if let Some(body) = buffered {
+                        bytes = body.map_err(transport)?;
+                    } else {
+                        let mut budget = budget;
+                        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+                            if let Some(b) = &mut budget {
+                                b.charge(0, chunk.len())?;
+                            }
+                            bytes.extend_from_slice(&chunk);
                         }
-                        bytes.extend_from_slice(&chunk);
                     }
                     if status.is_success() {
                         return serde_json::from_slice(&bytes)

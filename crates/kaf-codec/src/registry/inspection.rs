@@ -98,10 +98,10 @@ impl SchemaInspection<'_> {
     pub async fn details(self) -> Result<SchemaDetails, RegistryError> {
         let subjects = if let Some(read) = &self.read {
             self.registry.inspect_numeric(read)?;
-            let revision = self.registry.subjects_revision();
+            let revision = self.registry.subjects_revision(&read.context);
             let result = self.registry.subjects_for_id(&read.context, read.id).await;
             self.registry.inspect_numeric(read)?;
-            if revision != self.registry.subjects_revision() {
+            if revision != self.registry.subjects_revision(&read.context) {
                 return Err(self.registry.invalid(
                     &[
                         "schemas".into(),
@@ -109,7 +109,7 @@ impl SchemaInspection<'_> {
                         read.id.to_string(),
                         "versions".into(),
                     ],
-                    "schema subjects changed during lookup; refresh the list",
+                    "schema subjects may have changed during lookup; refresh the list",
                 ));
             }
             result

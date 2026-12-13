@@ -194,10 +194,13 @@ impl NewSchema {
     }
 }
 
-/// Result of registering a schema.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Result of registering a schema. Keep the original result for version
+/// recovery: serialized summaries do not carry the local writer proof.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub struct Registered {
+    #[serde(skip)]
+    pub(super) publication: Option<std::sync::Arc<super::writer::RegistrationProof>>,
     pub id: i32,
     #[serde(skip_serializing)]
     pub(crate) subject: Option<String>,
@@ -222,19 +225,51 @@ pub struct Registered {
     pub(crate) rule_set: Option<Value>,
 }
 
+impl fmt::Debug for Registered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registered")
+            .field("id", &self.id)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Only fields actually reported by the provider can dispute a held writer.
+/// In particular, an explicit empty reference list is not an omission.
+pub(super) struct WriterEvidence<'a> {
+    pub(super) kind: Option<SchemaType>,
+    pub(super) text: Option<&'a str>,
+    pub(super) references: Option<&'a [Reference]>,
+}
+
+impl<'a> WriterEvidence<'a> {
+    pub(super) fn binding(
+        &self,
+        submitted: &'a NewSchema,
+    ) -> (SchemaType, &'a str, &'a [Reference]) {
+        (
+            self.kind.unwrap_or(submitted.schema_type),
+            self.text.unwrap_or(&submitted.schema),
+            self.references.unwrap_or(&submitted.references),
+        )
+    }
+}
+
 impl Registered {
-    /// Writer returned by registration, filling only omitted fields from the
-    /// request. An explicit empty reference list is evidence, not an omission.
-    /// This does not verify that the returned writer matches the request.
+    pub(super) fn writer_evidence(&self) -> WriterEvidence<'_> {
+        WriterEvidence {
+            kind: self.schema_type,
+            text: self.schema.as_deref(),
+            references: self.references.as_deref(),
+        }
+    }
+
+    /// Fill omitted fields for input protection, not as evidence of a match.
     pub(super) fn writer_binding<'a>(
         &'a self,
         submitted: &'a NewSchema,
     ) -> (SchemaType, &'a str, &'a [Reference]) {
-        (
-            self.schema_type.unwrap_or(submitted.schema_type),
-            self.schema.as_deref().unwrap_or(&submitted.schema),
-            self.references.as_deref().unwrap_or(&submitted.references),
-        )
+        self.writer_evidence().binding(submitted)
     }
 }
 

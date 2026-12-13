@@ -894,3 +894,89 @@ async fn strict_display_keeps_malformed_encrypted_frames_masked() {
         );
     }
 }
+
+/// The key writer is proven when it is encoded. If it is deleted while the
+/// value writer lookup is still pending, the record must not be committed with
+/// the stale key: the whole encode fails and leaves the record untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_deleted_while_the_value_lookup_is_pending_is_not_committed() {
+    use kaf_core::codec::{Subject, SubjectVersion, Version};
+    use kaf_testkit::registry::{response_gate, serve_with};
+    // (subject to delete while the value GET is held, expected success)
+    for (delete, ok) in [
+        (Some("orders-key"), false),
+        (Some("other"), true),
+        (None, true),
+    ] {
+        let key = json!({"subject":"orders-key","version":1,"id":8,"guid":OTHER,"schemaType":"PROTOBUF","schema":COUNT}).to_string();
+        let val = json!({"schemaType":"PROTOBUF","schema":COUNT,"id":7,"guid":GUID}).to_string();
+        let (gate, hold) = response_gate();
+        let m = serve_with(move |method, target, _, _| match (method, target) {
+            ("GET", "/subjects/orders-key/versions/1") => (200, key.clone(), vec![]),
+            ("GET", "/schemas/ids/7") => {
+                hold();
+                (200, val.clone(), vec![])
+            }
+            ("DELETE", t) if t.starts_with("/subjects/") => (200, "1".into(), vec![]),
+            _ => (
+                404,
+                json!({"error_code":40401,"message":"x"}).to_string(),
+                vec![],
+            ),
+        })
+        .await;
+        let reg = client(&m.url, ".");
+        let enc = Arc::new(
+            RecordEncoder::new(
+                Some(reg.clone()),
+                "t",
+                EncodeSettings {
+                    key_schema: Some(SchemaSelector::Subject(SubjectVersion {
+                        subject: Subject::new("orders-key"),
+                        version: Version::Number(1),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let info = SchemaInfo {
+            format: "protobuf".into(),
+            source: Some("header".into()),
+            id: Some(7),
+            ..Default::default()
+        };
+        let mut r = value(br#"{"n":1}"#);
+        r.key = Some(Bytes::from_static(br#"{"n":42}"#));
+        let original = r.clone();
+        let task = {
+            let enc = enc.clone();
+            tokio::spawn(async move {
+                let result = enc.encode("t", &mut r, None, Some(&info)).await;
+                (result, r)
+            })
+        };
+        gate.started().await;
+        if let Some(subject) = delete {
+            reg.delete_version(&Subject::new(subject), Version::Number(1), false)
+                .await
+                .unwrap();
+        }
+        gate.release();
+        let (result, r) = task.await.unwrap();
+        if ok {
+            result.unwrap_or_else(|e| panic!("{delete:?}: {e}"));
+            assert_eq!(
+                r.key.as_deref(),
+                Some(&[0, 0, 0, 0, 8, 0, 8, 42][..]),
+                "{delete:?}"
+            );
+            assert_ne!(r.value, original.value, "{delete:?}: value was encoded");
+        } else {
+            let e = result.unwrap_err();
+            assert!(e.to_string().contains("key"), "{e}");
+            assert_eq!(r, original, "no partial edit");
+        }
+    }
+}

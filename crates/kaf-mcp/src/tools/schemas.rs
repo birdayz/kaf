@@ -750,6 +750,26 @@ impl Output for DeleteSchemaOutput {
     }
 }
 
+/// Recovery advice when a DELETE may have been applied (deadline, lost reply,
+/// 5xx): repeating "latest" would select, and delete, another version.
+pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; inspect the subject with get_schema and delete an explicit version number, never repeat \"latest\" or the same call blindly";
+
+/// An error of a DELETE that was sent. Only an outcome that may have been
+/// applied gets the warning; a definite refusal (4xx) did not change anything.
+fn delete_error(e: RegistryError, cluster: &str) -> ToolError {
+    let uncertain = match &e {
+        RegistryError::Transport { .. } | RegistryError::InvalidResponse { .. } => true,
+        RegistryError::Api { status, .. } => *status >= 500 || *status == 408,
+        _ => false,
+    };
+    if uncertain {
+        ToolError::new(ErrorKind::Registry, format!("cluster {cluster}: {e}"))
+            .hint(DELETE_UNCERTAIN_HINT)
+    } else {
+        ToolError::from_registry(e, cluster)
+    }
+}
+
 pub async fn delete_schema(
     ctx: &Ctx,
     args: DeleteSchemaArgs,
@@ -808,21 +828,26 @@ pub async fn delete_schema(
     };
     if !args.dry_run {
         // The registry only deletes permanently what is soft-deleted already.
+        let uncertain = |e| delete_error(e, &c.name);
         if explicit {
             let v = Version::Number(targets[0]);
             if args.permanent && active.contains(&targets[0]) {
-                reg.delete_version(&subject, v, false).await.map_err(err)?;
+                reg.delete_version(&subject, v, false)
+                    .await
+                    .map_err(uncertain)?;
             }
             reg.delete_version(&subject, v, args.permanent)
                 .await
-                .map_err(err)?;
+                .map_err(uncertain)?;
         } else {
             if args.permanent && !active.is_empty() {
-                reg.delete_subject(&subject, false).await.map_err(err)?;
+                reg.delete_subject(&subject, false)
+                    .await
+                    .map_err(uncertain)?;
             }
             reg.delete_subject(&subject, args.permanent)
                 .await
-                .map_err(err)?;
+                .map_err(uncertain)?;
         }
     }
     Ok(DeleteSchemaOutput {

@@ -45,6 +45,14 @@ async fn registry(text: &str) -> (Mock, RegistryClient) {
 }
 
 async fn registry_with_lookup(text: &str, lookup: &str) -> (Mock, RegistryClient) {
+    registry_with_posts(text, lookup, json!({"id":11,"version":5})).await
+}
+
+async fn registry_with_posts(
+    text: &str,
+    lookup: &str,
+    registration: Value,
+) -> (Mock, RegistryClient) {
     let leaf = |kind, id| {
         let subject = format!(":.dst:{kind}");
         route(
@@ -59,7 +67,7 @@ async fn registry_with_lookup(text: &str, lookup: &str) -> (Mock, RegistryClient
     let reply = stored(text).to_string();
     let mock =
         serve(vec![
-        route("POST", REGISTER, 200, r#"{"id":11,"version":5}"#),
+        route("POST", REGISTER, 200, &registration.to_string()),
         route("POST", "/subjects/:.dst:mid", 200, &stored(lookup).to_string()),
         route("GET", NUMBERED, 200, &reply),
         route("GET", LATEST, 200, &reply),
@@ -192,8 +200,48 @@ async fn discovering_a_standalone_rewrite_expires_prepared_parents_but_not_the_r
 #[tokio::test]
 async fn only_contradictory_json_replies_revoke_the_standalone_writer() {
     let changed = r#"{"type":"integer"}"#;
-    for lookup in [Some(FORMATTED), Some(changed), None] {
-        let (_, client) = registry_with_lookup(RELATIVE, lookup.unwrap_or(RELATIVE)).await;
+    let mut rewritten = mid();
+    rewritten.schema = changed.into();
+    let mut repinned = mid();
+    repinned.references[0].version = 2;
+    let summary = json!({"id":11,"version":5});
+    for (file, lookup, reply, revoke) in [
+        (&rewritten, Some(FORMATTED), summary.clone(), false),
+        (&rewritten, Some(changed), summary.clone(), true),
+        (&rewritten, None, summary.clone(), false),
+        (
+            &rewritten,
+            None,
+            json!({"id":11,"version":5,"schema":changed}),
+            true,
+        ),
+        (&repinned, None, summary, false),
+        (
+            &repinned,
+            None,
+            json!({"id":11,"version":5,"schema":RELATIVE}),
+            false,
+        ),
+        (
+            &repinned,
+            None,
+            json!({"id":11,"version":5,"references":null}),
+            false,
+        ),
+        (
+            &repinned,
+            None,
+            json!({"id":11,"version":5,"references":[]}),
+            true,
+        ),
+        (
+            &repinned,
+            None,
+            json!({"id":11,"version":5,"references":repinned.references}),
+            true,
+        ),
+    ] {
+        let (mock, client) = registry_with_posts(RELATIVE, lookup.unwrap_or(RELATIVE), reply).await;
         let reg = Arc::new(client);
         let enc = Encoder::new(
             reg.clone(),
@@ -205,17 +253,21 @@ async fn only_contradictory_json_replies_revoke_the_standalone_writer() {
         let selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
         let held = enc.resolve("t", &selector, false, None).await.unwrap();
         let frame = enc.encode(&held, &json!("ok")).unwrap();
-        let mut file = mid();
-        file.schema = changed.into();
         let subject = Subject::in_context("mid", "dst");
         if lookup.is_some() {
-            conflict(reg.lookup(&subject, &file, false).await.unwrap_err());
+            conflict(reg.lookup(&subject, file, false).await.unwrap_err());
         } else {
-            // Registration returns only {id,version}, not the submitted writer.
-            conflict(reg.register(&subject, &file, false).await.unwrap_err());
+            conflict(reg.register(&subject, file, false).await.unwrap_err());
+            assert_eq!(mock.recorded.count("POST", REGISTER), 1);
+            let requests = mock.recorded.requests.lock().unwrap();
+            let (_, body) = requests.last().unwrap().split_once("\r\n\r\n").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"schemaType":"JSON","schema":file.schema,"references":file.references})
+            );
         }
         let result = enc.encode(&held, &json!("ok"));
-        if lookup == Some(changed) {
+        if revoke {
             let err = result.unwrap_err();
             assert!(
                 matches!(err.registry(), Some(RegistryError::InvalidResponse { url, message })

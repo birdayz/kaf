@@ -9,6 +9,9 @@ use kaf_testkit::registry::{route, serve};
 use kaf_testkit::{Cleanup, unique};
 use serde_json::{Value, json};
 
+#[path = "schema_admin/prepared.rs"]
+mod prepared;
+
 fn action(kind: ActionKind, values: &[&str]) -> SchemaAction {
     let mut form = kind.form(None, None);
     assert_eq!(form.values.len(), values.len(), "{}", kind.title());
@@ -132,6 +135,45 @@ async fn writes_use_the_selected_scope_and_errors_do_not_echo_contracts() {
     assert!(requests[0].ends_with(r#"{"compatibility":"FULL"}"#));
     assert!(requests[1].starts_with("PUT /mode?force=true "));
     assert!(requests[1].ends_with(r#"{"mode":"IMPORT"}"#));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_lookup_rejects_an_owner_list_that_outlives_a_deletion() {
+    use kaf_testkit::registry::{response_gate, serve_with};
+
+    const LIST: &str = "/contexts/.billing/schemas/ids/7/versions";
+    let (gate, hold) = response_gate();
+    let server = serve_with(move |method, path, _, _| {
+        let reply = match (method, path) {
+            ("GET", "/contexts/.billing/schemas/ids/7") => json!({"schema":"\"int\""}),
+            ("GET", LIST) if hold() => json!([{"subject":"old","version":1}]),
+            ("GET", LIST) => json!([{"subject":"new","version":2}]),
+            ("DELETE", "/subjects/:.billing:old") => json!([1]),
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, reply.to_string(), vec![])
+    })
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let lookup = action(Lookup, &["id:7", ".billing"]);
+    let (stale, ()) = tokio::join!(lookup.execute(&reg, true), async {
+        gate.started().await;
+        action(Delete, &[":.billing:old", "all", ":.billing:old"])
+            .execute(&reg, false)
+            .await
+            .unwrap();
+        gate.release();
+    });
+    let err = stale.unwrap_err();
+    assert!(err.contains("Repeat the lookup"), "{err}");
+    assert!(!err.contains("old@1"));
+    let fresh = lookup.execute(&reg, true).await.unwrap();
+    assert!(
+        fresh.lines().any(|line| line == ":.billing:new@2"),
+        "{fresh}"
+    );
+    assert!(!fresh.contains("old@1"));
+    assert_eq!(server.recorded.count("GET", LIST), 2);
 }
 
 #[tokio::test]

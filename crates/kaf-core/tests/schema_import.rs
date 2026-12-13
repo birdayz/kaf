@@ -362,6 +362,229 @@ async fn binding_order_is_incidental_but_import_names_are_not() {
     }
 }
 
+// Relative subjects are resolved in the source context before relocation.
+fn graph(rows: &[(&str, i32, &str, &str, Value)]) -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    for (i, (name, version, kind, schema, refs)) in rows.iter().enumerate() {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let row = json!({"subject":format!(":.src:{name}"),"version":version,"id":10+i,
+            "schema_type":kind,"schema":schema,"references":refs,
+            "metadata":{"properties":{"note":"private-contract"}}});
+        fs::write(dir.join(format!("v{version}.json")), row.to_string()).unwrap();
+    }
+    tmp
+}
+
+const LEAF: &str = r#"syntax="proto3"; message Shared { string id = 1; }"#;
+const USES_LEAF: &str =
+    r#"syntax="proto3"; import "shared.proto"; message Item { Shared to = 1; }"#;
+
+fn shared(subject: &str, version: i32) -> Value {
+    json!({"name":"shared.proto","subject":subject,"version":version})
+}
+
+async fn reject_graph(tmp: TempDir, reason: &str) {
+    for dry_run in [true, false] {
+        // If preview reached the dependency it would plan a registration
+        // and skip the parent. Apply could already write the dependency.
+        let mock = serve(vec![
+            route("POST", LOOKUP, 404, r#"{"error_code":40403}"#),
+            route("POST", REGISTER, 200, r#"{"id":7,"version":5}"#),
+        ])
+        .await;
+        let result = import(&client(&mock), Some("dst"), tmp.path(), dry_run).await;
+        assert!(
+            mock.recorded.requests.lock().unwrap().is_empty(),
+            "{reason}, dry_run={dry_run}"
+        );
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, TransferError::Invalid(ref msg) if msg.contains(reason)),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("private-"));
+    }
+}
+
+#[tokio::test]
+async fn import_rejects_conflicting_filenames_in_one_protobuf_tree_before_io() {
+    let root = r#"syntax="proto3"; import "left.proto"; import "right.proto"; message Root {}"#;
+    let branches = json!([{"name":"left.proto","subject":"left","version":1},
+                          {"name":"right.proto","subject":"right","version":1}]);
+    let dep = ("dep", 1, "PROTOBUF", LEAF, json!([]));
+    for other in [
+        shared("external", 1),
+        shared("dep", 2),
+        shared(":.other:dep", 1),
+        shared(":.:dep", 1),
+    ] {
+        let direct = graph(&[
+            dep.clone(),
+            (
+                "parent",
+                1,
+                "PROTOBUF",
+                USES_LEAF,
+                json!([shared("dep", 1), other]),
+            ),
+        ]);
+        reject_graph(direct, "ambiguous Protobuf import").await;
+        let transitive = graph(&[
+            dep.clone(),
+            ("left", 1, "PROTOBUF", USES_LEAF, json!([shared("dep", 1)])),
+            ("right", 1, "PROTOBUF", USES_LEAF, json!([other])),
+            ("parent", 1, "PROTOBUF", root, branches.clone()),
+        ]);
+        reject_graph(transitive, "ambiguous Protobuf import").await;
+    }
+}
+
+#[tokio::test]
+async fn import_checks_each_locally_known_dependency_type_before_io() {
+    for (kind, schema, child, text) in [
+        ("PROTOBUF", USES_LEAF, "AVRO", r#""int""#),
+        ("AVRO", r#""Shared""#, "JSON", "{}"),
+        ("JSON", r#"{"$ref":"shared.proto"}"#, "PROTOBUF", LEAF),
+    ] {
+        let tmp = graph(&[
+            ("dep", 1, child, text, json!([])),
+            ("parent", 1, kind, schema, json!([shared("dep", 1)])),
+        ]);
+        reject_graph(tmp, "dependency type").await;
+    }
+}
+
+#[tokio::test]
+async fn import_bounds_known_closures_before_preview_or_registration() {
+    // The parent adds one edge to an otherwise legal set of duplicate
+    // bindings. Count edges before coalescing, including on skipped lookups.
+    for (kind, leaf, middle, parent) in [
+        (
+            "AVRO",
+            r#"{"type":"record","name":"Shared","fields":[]}"#,
+            r#"{"type":"record","name":"Middle","fields":[{"name":"item","type":"Shared"}]}"#,
+            r#""Middle""#,
+        ),
+        (
+            "JSON",
+            "{}",
+            r#"{"$ref":"shared.proto"}"#,
+            r#"{"$ref":"middle.proto"}"#,
+        ),
+        (
+            "PROTOBUF",
+            LEAF,
+            USES_LEAF,
+            r#"syntax="proto3"; import "middle.proto"; message Parent { Item item = 1; }"#,
+        ),
+    ] {
+        let mut inner = shared("dep", 1);
+        let mut outer = json!({"name":"middle.proto","subject":"middle","version":1});
+        if kind == "AVRO" {
+            inner["name"] = json!("Shared");
+            outer["name"] = json!("Middle");
+        }
+        for count in [1023, 1024] {
+            let refs = Value::Array(vec![inner.clone(); count]);
+            let tmp = graph(&[
+                ("dep", 1, kind, leaf, json!([])),
+                ("middle", 1, kind, middle, refs),
+                ("parent", 1, kind, parent, json!([outer])),
+            ]);
+            if count == 1024 {
+                reject_graph(tmp, "1024 references").await;
+            } else {
+                let mock = serve(vec![route("POST", LOOKUP, 404, r#"{"error_code":40403}"#)]).await;
+                let rows = import(&client(&mock), Some("dst"), tmp.path(), true)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 3);
+                assert!(rows.iter().all(|r| r.status == "would-register"));
+                assert_eq!(mock.recorded.requests.lock().unwrap().len(), 1);
+            }
+        }
+    }
+    // Visit the shared subtree by a shortcut first. Only the longer path
+    // exceeds the depth limit, even though its child has already been seen.
+    let mut names = vec!["dep".to_owned()];
+    names.extend((1..=34).map(|i| format!("layer{i}")));
+    let edge =
+        |index: usize| json!({"name":format!("{index}.json"),"subject":names[index],"version":1});
+    let mut chain = vec![("dep", 1, "JSON", "{}", json!([]))];
+    for (i, name) in names.iter().enumerate().skip(1) {
+        let refs = if i == 34 {
+            json!([edge(32), edge(33)])
+        } else {
+            json!([edge(i - 1)])
+        };
+        chain.push((name, 1, "JSON", "{}", refs));
+    }
+    reject_graph(graph(&chain), "nested deeper").await;
+}
+
+#[tokio::test]
+async fn import_allows_repeated_pins_and_independent_protobuf_roots() {
+    // The ordering edge between versions of parent isn't an import. Its
+    // second version can bind the same filename to an external writer.
+    let duplicate = json!([shared("dep", 1), shared(":.src:dep", 1)]);
+    let other = json!([shared("external", 2)]);
+    let tmp = graph(&[
+        ("dep", 1, "PROTOBUF", LEAF, json!([])),
+        ("parent", 1, "PROTOBUF", USES_LEAF, duplicate),
+        ("parent", 2, "PROTOBUF", USES_LEAF, other),
+    ]);
+    const EXTERNAL: &str = "/subjects/:.dst:external/versions/2";
+    const SAVE: &str = "/subjects/:.dst:parent/versions";
+    for dry_run in [true, false] {
+        let mut save = route("POST", SAVE, 200, r#"{"id":8,"version":1}"#);
+        save.responses
+            .push_back((200, r#"{"id":9,"version":2}"#.into(), vec![]));
+        let external = json!({"subject":":.dst:external","version":2,"id":6,
+            "schemaType":"PROTOBUF","schema":LEAF.replace("string id", "int32 id")});
+        let mock = serve(vec![
+            route("POST", LOOKUP, 404, r#"{"error_code":40403}"#),
+            route("POST", REGISTER, 200, r#"{"id":7,"version":5}"#),
+            route("POST", PARENT, 404, r#"{"error_code":40403}"#),
+            route("GET", EXTERNAL, 200, &external.to_string()),
+            save,
+        ])
+        .await;
+        let rows = import(&client(&mock), Some("dst"), tmp.path(), dry_run)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        let expected = if dry_run {
+            "would-register"
+        } else {
+            "registered"
+        };
+        assert!(rows.iter().all(|r| r.status == expected));
+        let paths = if dry_run {
+            &[LOOKUP, EXTERNAL, PARENT][..]
+        } else {
+            &[LOOKUP, REGISTER, PARENT, SAVE, EXTERNAL, PARENT, SAVE][..]
+        };
+        let requests = mock.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), paths.len());
+        for (request, path) in requests.iter().zip(paths) {
+            let method = if *path == EXTERNAL { "GET" } else { "POST" };
+            assert!(request.starts_with(&format!("{method} {path} ")));
+        }
+        if !dry_run {
+            let body = |i: usize| {
+                serde_json::from_str::<Value>(requests[i].split_once("\r\n\r\n").unwrap().1)
+                    .unwrap()
+            };
+            assert_eq!(
+                body(3)["references"],
+                json!([shared(":.dst:dep", 5), shared(":.dst:dep", 5)])
+            );
+            assert_eq!(body(6)["references"], json!([shared(":.dst:external", 2)]));
+        }
+    }
+}
+
 // A provider can rewrite both Avro names and Protobuf layout. In either
 // format the normalized root has to compile against the same dependency tree.
 #[tokio::test]

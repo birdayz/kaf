@@ -779,6 +779,108 @@ async fn for_topic_rejects_ids_whose_numeric_and_guid_writers_disagree() {
     );
 }
 
+/// A dispute followed by a legitimate replacement for the same side and ID:
+/// the numeric sample is rejected by the first GUID, the registry then serves
+/// a corrected writer for ID 7 that a later GUID agrees with. Records counted
+/// under the rejected writer must not be attributed to the replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn for_topic_does_not_attribute_a_disputed_sample_to_its_replacement() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(mut e) = env() else { return };
+    let topic = e.topic("inspect-replace");
+    // The first GUID sorts before the second: it disputes, the second agrees.
+    let (g1, g2) = (
+        "01010101-0101-0101-0101-010101010101",
+        "02020202-0202-0202-0202-020202020202",
+    );
+    let writer_a = r#"syntax = "proto3"; message Count { int32 n = 1; }"#;
+    let writer_b = r#"syntax = "proto3"; message Count { int32 n = 1; int32 m = 2; }"#;
+    // Keys sort before values. Two numeric keys precede the dispute and
+    // a third, GUID-framed key belongs to the replacement. Its GUID on the
+    // value side is a separate, entirely valid group in this same invocation.
+    let guid = |byte: u8| b64_encode(&[&[1][..], &[byte; 16], &[0, 8, 42]].concat());
+    let numeric =
+        json!({"key":b64_encode(&[0,0,0,0,7,0,8,42]),"key_encoding":"base64","value":null});
+    let rows_in = [
+        numeric.clone(),
+        numeric,
+        json!({"key":guid(1),"key_encoding":"base64","value":null}),
+        json!({"key":guid(2),"key_encoding":"base64","value":guid(2),"value_encoding":"base64"}),
+    ]
+    .map(|r| r.to_string())
+    .join("\n");
+    e.ok(&["produce", &topic, "--input", "jsonl"], rows_in.as_bytes());
+
+    let body = |schema: &str, guid: &str| {
+        json!({"schemaType":"PROTOBUF","schema":schema,"guid":guid}).to_string()
+    };
+    let global = |schema: &str, guid: &str| {
+        json!({"schemaType":"PROTOBUF","schema":schema,"guid":guid,"id":7}).to_string()
+    };
+    let mut ids = route(
+        "GET",
+        "/contexts/.billing/schemas/ids/7",
+        200,
+        &body(writer_a, g1),
+    );
+    // Queued: the first read is the writer the first GUID disputes, every later
+    // read is the corrected one.
+    ids.responses.push_back((200, body(writer_b, g2), vec![]));
+    let m = serve(vec![
+        ids,
+        route(
+            "GET",
+            &format!("/schemas/guids/{g1}"),
+            200,
+            &global(writer_b, g1),
+        ),
+        route(
+            "GET",
+            &format!("/schemas/guids/{g2}"),
+            200,
+            &global(writer_b, g2),
+        ),
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":":.billing:Count","version":3}]"#,
+        ),
+        route("GET", "/contexts/.billing/subjects", 200, "[]"),
+    ])
+    .await;
+    e.registry = m.url;
+    let (out, err, ok) = e.kaf(
+        &[
+            "schema",
+            "for-topic",
+            &topic,
+            "--context",
+            "billing",
+            "-o",
+            "json",
+        ],
+        b"",
+    );
+    assert!(ok, "{err}");
+    let count = |target: &str| m.recorded.count("GET", target);
+    for guid in [g1, g2] {
+        assert_eq!(count(&format!("/schemas/guids/{guid}")), 1, "{err}");
+    }
+    assert_eq!(count("/contexts/.billing/schemas/ids/7"), 2, "{err}");
+    assert!(err.contains("cannot resolve schema id 7"), "{err}");
+    let rows: Vec<Value> = serde_json::from_str(&out).unwrap();
+    // The value proves the replacement was verified. The disputed key
+    // group cannot claim its count or even ask for its subject list.
+    assert_eq!(rows.len(), 1, "{out}\n{err}");
+    assert_eq!(rows[0]["role"], "value");
+    assert_eq!(rows[0]["subject"], ":.billing:Count");
+    assert_eq!(rows[0]["version"], 3);
+    assert_eq!(rows[0]["id"], 7);
+    assert_eq!(rows[0]["records"], 1);
+    assert_eq!(count("/contexts/.billing/schemas/ids/7/versions"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn numeric_samples_respect_context_and_count_mixed_placements_once() {
     use kaf_testkit::registry::{route, serve};

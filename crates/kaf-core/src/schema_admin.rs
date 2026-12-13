@@ -523,7 +523,11 @@ async fn lookup(reg: &RegistryClient, selector: &str, ctx: &str) -> Result<Strin
         SchemaSelector::Guid(g) => reg.inspect_guid(g, ctx).await.map_err(codec_error)?,
         _ => return Err("Enter id:NUMBER or guid:UUID.".into()),
     };
-    let details = inspection.details().await.map_err(error)?;
+    // The writer and owner list must be inspected together. A local conflict
+    // is not a registry URL problem, and retrying this read is safe.
+    let details = inspection.details().await.map_err(
+        |_| "The schema or its subjects may have changed. Repeat the lookup to refresh them.",
+    )?;
     let ctx = details.context;
     let schema = details.schema;
     let mut out = format!("{} · context {ctx}", schema.schema_type);

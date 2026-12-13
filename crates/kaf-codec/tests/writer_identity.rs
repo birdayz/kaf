@@ -2281,8 +2281,10 @@ async fn ownership_changes_retire_ready_and_pending_subject_lists_not_the_codec(
                     if operation == "uncertain" {
                         return (503, "{}".into(), vec![]);
                     }
-                    if operation == "cancelled" {
-                        hold_delete();
+                    if operation == "cancelled" && !hold_delete() {
+                        // A refused second request is a barrier for the first
+                        // completion, not a second owner change.
+                        return (403, r#"{"error_code":40301}"#.into(), vec![]);
                     }
                     json!([1])
                 }
@@ -2342,7 +2344,16 @@ async fn ownership_changes_retire_ready_and_pending_subject_lists_not_the_codec(
                         () = deletion.started() => (),
                         result = client.delete_subject(&subject, false) => panic!("{result:?}"),
                     }
+                    assert_eq!(owner(), (None, None));
+                    // A read while the first DELETE is still in flight cannot
+                    // outlive its eventual completion, even if it happens to
+                    // see the updated list in this execution.
+                    prepare().await;
+                    assert_eq!(owner(), expected(false));
                     deletion.release();
+                    let err = client.delete_subject(&subject, false).await.unwrap_err();
+                    assert_eq!(err.status(), Some(403));
+                    assert_eq!(server.recorded.count("DELETE", "/subjects/t-value"), 2);
                 }
                 "uncertain" => {
                     let err = client.delete_subject(&subject, false).await.unwrap_err();
@@ -2368,7 +2379,10 @@ async fn ownership_changes_retire_ready_and_pending_subject_lists_not_the_codec(
         );
         prepare().await;
         assert_eq!(owner(), expected(register));
-        assert_eq!(subject_lookups(&server), 2);
+        assert_eq!(
+            subject_lookups(&server),
+            if operation == "cancelled" { 3 } else { 2 }
+        );
         assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
     }
 }

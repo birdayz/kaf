@@ -338,7 +338,7 @@ pub async fn serve_stdio(server: KafServer) -> Result<(), ServeError> {
 /// when the future was dropped, so non-idempotent ones must be checked first.
 fn timeout_hint(name: &str, read_only: bool, idempotent: bool) -> &'static str {
     if name == "delete_schema" {
-        "the delete may already have been applied; inspect the subject with get_schema and delete an explicit version number, never repeat \"latest\" or the same call blindly"
+        crate::tools::schemas::DELETE_UNCERTAIN_HINT
     } else if read_only || idempotent {
         "the cluster may be slow or unreachable; narrow the request, retry once, or call diagnose"
     } else {
@@ -356,6 +356,7 @@ mod timeout_hint_tests {
         assert!(timeout_hint("x", false, true).contains("retry once"));
         assert!(timeout_hint("produce", false, false).contains("already have been applied"));
         let h = timeout_hint("delete_schema", false, false);
+        assert_eq!(h, crate::tools::schemas::DELETE_UNCERTAIN_HINT);
         assert!(!h.contains("retry once"), "{h}");
         assert!(
             h.contains("get_schema") && h.contains("explicit version"),

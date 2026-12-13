@@ -235,8 +235,16 @@ kaf schema import ./billing-backup --context staging
 ```
 
 Import registers dependencies first and updates reference versions. It does not preserve
-numeric IDs. See [RFC 0005](rfc/0005-schema-registry.md) for compatibility checks,
-diffs and registry settings.
+numeric IDs. A dry run cannot check a schema against dependencies that have not yet
+been registered.
+
+When moving JSON Schemas from Redpanda to Confluent, compare each `$ref` with its
+reference name. Redpanda can store `/address.json` for `address.json` without changing
+the name. Confluent rejects that mismatch with error `42201`. Use the same path in both
+places and check the base URI first: a leading slash can change the target.
+
+See [RFC 0005](rfc/0005-schema-registry.md) for compatibility checks, diffs and
+registry settings.
 
 ## Add a cluster
 

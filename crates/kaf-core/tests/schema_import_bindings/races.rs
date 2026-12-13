@@ -352,6 +352,39 @@ async fn final_post_cannot_report_a_detached_or_disputed_destination() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn id_only_registration_and_recovery_cannot_hide_a_concurrent_destination_deletion() {
+    let a = avro(INT);
+    let rows = [("a", &a)];
+    let registration = || vec![miss(A, &a), post(":.dst:a/versions", &a, json!({"id":7}))];
+    let recovery = || {
+        let mut calls = registration();
+        calls.push(miss(A, &a));
+        calls
+    };
+    for (calls, expected) in [
+        (registration(), "cannot register a@1 as :.dst:a"),
+        (recovery(), "cannot verify registered writer for :.dst:a"),
+    ] {
+        // If the deletion happened during the registration itself, not even
+        // the optional lookup may use the detached owner.
+        let err = gated_import(&rows, calls, Change::DeleteVersion)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, TransferError::Registry {
+            action, source: RegistryError::WriterConflict(pin)
+        } if action == expected && pin == A),
+            "{err:?}"
+        );
+    }
+    let imported = gated_import(&rows, recovery(), Change::OtherContext)
+        .await
+        .unwrap();
+    assert_eq!(imported[0].status, "registered");
+    assert_eq!((imported[0].id, imported[0].version), (Some(7), None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parent_posts_recheck_the_first_of_two_remapped_children_even_on_lookup_miss() {
     let a = avro(LEAF);
     let b = avro(r#"{"type":"record","name":"shop.B","fields":[]}"#);
@@ -447,4 +480,161 @@ async fn parent_posts_recheck_the_first_of_two_remapped_children_even_on_lookup_
     let imported = import(&reg, Some(".dst"), tmp.path(), false).await.unwrap();
     assert_requests(&server, &calls);
     assert_eq!((imported[2].id, imported[2].version), (Some(9), Some(7)));
+}
+
+// ---- An external dependency deleted while a rate-limited POST is held ----
+
+const DEP: &str = ":.dst:dep";
+const GRAND: &str = ":.dst:grand";
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Subject(&'static str),
+    Version(&'static str, i32),
+}
+
+// Import one Avro or JSON row whose reference is not part of the backup. Its
+// first POST answers 429, held until the same client has run `op`. Without a
+// detached dependency the retry succeeds; with one, nothing is sent again.
+async fn held_retry(
+    kind: SchemaType,
+    register: bool,
+    warm: Option<bool>,
+    op: Op,
+) -> Result<Vec<Imported>, TransferError> {
+    let grand = warm == Some(true);
+    let leaf = writer(kind, "grand", None);
+    let mut dep = writer(kind, "dep", grand.then_some("grand"));
+    for r in &mut dep.references {
+        r.subject = GRAND.into();
+    }
+    let mut parent = writer(kind, "p", Some("dep"));
+    parent.references[0].subject = DEP.into();
+    let parent = body(&parent);
+    let busy = |target: &str| Call {
+        status: 429,
+        ..post(target, &parent, json!({"message":"busy"}))
+    };
+    let mut calls = Vec::new();
+    if warm.is_some() {
+        // The client has read the dependency (and its child) before.
+        calls.push(get(
+            &format!("{DEP}/versions/1"),
+            found(DEP, 1, 5, &body(&dep)),
+        ));
+        if grand {
+            calls.push(get(
+                &format!("{GRAND}/versions/1"),
+                found(GRAND, 1, 4, &body(&leaf)),
+            ));
+        }
+    }
+    if register {
+        calls.push(miss(P, &parent));
+        calls.push(busy(&format!("{P}/versions")));
+    } else {
+        calls.push(busy(P));
+    }
+    let pending = calls.len() - 1;
+    let detached = match op {
+        Op::Subject(s) => s == DEP || s == GRAND,
+        Op::Version(s, n) => n == 1 && (s == DEP || s == GRAND),
+    };
+    calls.push(match op {
+        Op::Subject(s) => delete(s, json!([1])),
+        Op::Version(s, n) => delete(&format!("{s}/versions/{n}"), json!(n)),
+    });
+    if !detached {
+        calls.push(if register {
+            post(
+                &format!("{P}/versions"),
+                &parent,
+                json!({"id":9,"version":1}),
+            )
+        } else {
+            post(P, &parent, found(P, 1, 9, &parent))
+        });
+    }
+    let (server, gate) = gated_server(&calls, pending).await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    if warm.is_some() {
+        reg.version(&Subject::parse(DEP, None), Version::Number(1), false)
+            .await
+            .unwrap();
+        if grand {
+            reg.version(&Subject::parse(GRAND, None), Version::Number(1), false)
+                .await
+                .unwrap();
+        }
+    }
+    let tmp = backup(&[(P, &parent)]);
+    let (result, ()) = tokio::join!(import(&reg, None, tmp.path(), false), async {
+        gate.started().await;
+        match op {
+            Op::Subject(s) => {
+                reg.delete_subject(&Subject::parse(s, None), false)
+                    .await
+                    .unwrap();
+            }
+            Op::Version(s, n) => {
+                reg.delete_version(&Subject::parse(s, None), Version::Number(n), false)
+                    .await
+                    .unwrap();
+            }
+        }
+        gate.release();
+    });
+    assert_requests(&server, &calls);
+    result
+}
+
+fn detached_dependency(err: &TransferError, subject: &str) {
+    let TransferError::Registry { source, .. } = err else {
+        panic!("{err:?}")
+    };
+    assert!(
+        matches!(source, RegistryError::WriterReference(inner)
+            if matches!(inner.as_ref(), RegistryError::InvalidResponse { url, .. }
+                if url.ends_with(&format!("/subjects/{subject}/versions/1")))),
+        "expected a detached {subject}@1, got {source:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_429_retry_stops_when_the_same_client_deletes_an_external_dependency() {
+    // (observed before, with a known child): cold clients never read the
+    // dependency, warm ones did, the last also read its child.
+    for kind in [SchemaType::Avro, SchemaType::Json] {
+        for register in [false, true] {
+            for warm in [None, Some(false), Some(true)] {
+                let mut cases = vec![
+                    (Op::Subject(DEP), Some(DEP)),
+                    (Op::Version(DEP, 1), Some(DEP)),
+                    // Positive controls: another version, another context.
+                    (Op::Version(DEP, 2), None),
+                    (Op::Subject(":.other:dep"), None),
+                ];
+                if warm == Some(true) {
+                    cases.extend([
+                        (Op::Subject(GRAND), Some(GRAND)),
+                        (Op::Version(GRAND, 1), Some(GRAND)),
+                        (Op::Version(GRAND, 2), None),
+                    ]);
+                }
+                for (op, stale) in cases {
+                    let why = format!("{kind:?} register={register} warm={warm:?} {op:?}");
+                    let result = held_retry(kind, register, warm, op).await;
+                    match stale {
+                        Some(subject) => detached_dependency(&result.unwrap_err(), subject),
+                        None => {
+                            let imported = result.unwrap_or_else(|e| panic!("{why}: {e:?}"));
+                            assert_eq!(imported.len(), 1, "{why}");
+                            assert_eq!(imported[0].id, Some(9), "{why}");
+                            assert_eq!(imported[0].version, Some(1), "{why}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

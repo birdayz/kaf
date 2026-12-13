@@ -163,11 +163,12 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   registry is one cached client per cluster. `delete_schema` mirrors `kaf schema
   delete`: soft by default, `permanent` soft-deletes first when needed, and a
   dry run lists the versions affected. `delete_schema` is not idempotent:
-  repeating `latest` may remove another version. After a timeout, check the
-  subject with `get_schema` and specify the exact version if deletion is
-  still necessary. `register_schema` is idempotent (an
-  identical schema returns its existing ID); incompatible schemas are rejected
-  by the registry and the error points at `check_compatibility`.
+  repeating `latest` may remove another version. If a delete times out,
+  loses its reply or returns a server error, check the subject with
+  `get_schema` and specify the exact version if deletion is still necessary.
+  `register_schema` is idempotent (an identical schema returns its existing ID).
+  The registry rejects incompatible schemas and the error points at
+  `check_compatibility`.
 - **`--via`** (global flag, RFC 0007) applies to every cluster in scope and
   replaces their `via`; clusters with `via:` in the config are tunneled too.
   Tunnels start on first use (one per distinct `via`, shared by clusters using it)

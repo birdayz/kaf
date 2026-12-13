@@ -192,6 +192,13 @@ impl EncodeSchema {
     fn input_error(&self, reg: &RegistryClient, detail: String) -> CodecError {
         let what = if self.is_key { "key" } else { "value" };
         let protected = |registry: &RegistryClient| {
+            if self
+                .read
+                .as_ref()
+                .is_some_and(|read| registry.fallback_protected(read))
+            {
+                return true;
+            }
             registry.protect_input(
                 self.info.context.as_deref().unwrap_or_default(),
                 self.info.id,
