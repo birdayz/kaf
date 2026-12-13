@@ -916,6 +916,77 @@ async fn deferred_import_comparison_revokes_only_a_contradicted_submission() {
     }
 }
 
+/// A conflicting version GET paused at its child read holds the numeric
+/// generation it started from. When another registration disputes the ID and a
+/// read refills it meanwhile, the stale GET fails without evicting the refill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_conflicting_get_cannot_evict_a_refilled_numeric_id() {
+    const OTHER: &str = "/subjects/other/versions";
+    let (gate, hold) = response_gate();
+    let armed = Arc::new(AtomicBool::new(false));
+    let (armed_in, ids, gets) = (
+        armed.clone(),
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+    );
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("POST", REGISTER) => ok(json!({"id":7,"version":1})),
+        ("GET", ID) if ids.fetch_add(1, Ordering::SeqCst) == 0 => {
+            ok(json!({"schema":NORMALIZED, "references":submission().references}))
+        }
+        ("GET", ID) => ok(json!({"schema":r#""long""#})),
+        ("GET", ADDRESS) => {
+            if armed_in.load(Ordering::SeqCst) {
+                hold();
+            }
+            ok(address())
+        }
+        ("GET", NUMBERED | LATEST) => {
+            // The first read agrees with the writer; the next one contradicts it.
+            let mut reply = normalized();
+            if gets.fetch_add(1, Ordering::SeqCst) > 0 {
+                reply["schema"] = json!(NORMALIZED.replace("ship", "bill"));
+            }
+            ok(reply)
+        }
+        ("POST", OTHER) => {
+            ok(json!({"subject":"other","version":1,"id":7,"schema":r#""long""#,"references":[]}))
+        }
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = client(&server);
+    let subject = Subject::new("orders");
+    assert!(
+        reg.schema_by_id(".", 7)
+            .await
+            .unwrap()
+            .schema
+            .contains("Address")
+    );
+    // Published by a plain GET: its import has not been fetched yet.
+    reg.version(&subject, PIN, false).await.unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let (stale, ()) = tokio::join!(reg.version(&subject, Version::Latest, false), async {
+        gate.started().await;
+        let dispute = reg
+            .register(
+                &Subject::new("other"),
+                &NewSchema::new(SchemaType::Avro, r#""long""#),
+                false,
+            )
+            .await;
+        assert!(dispute.is_err(), "{dispute:?}");
+        assert_eq!(reg.schema_by_id(".", 7).await.unwrap().schema, r#""long""#);
+        gate.release();
+    });
+    let err = stale.unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err:?}");
+    // The refilled writer survived the late conflict: served from memory.
+    assert_eq!(reg.schema_by_id(".", 7).await.unwrap().schema, r#""long""#);
+    assert_eq!(reads(&server, ID), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dispute_does_not_fence_another_version_of_the_subject() {
     let (gate, hold) = response_gate();

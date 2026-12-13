@@ -27,9 +27,17 @@ async fn gated(
 }
 
 async fn cancel_and_complete(reg: &Arc<RegistryClient>, gate: ResponseGate, schema: &NewSchema) {
-    let subject = Subject::new("orders");
+    cancel_for(reg, gate, &Subject::new("orders"), schema).await;
+}
+
+async fn cancel_for(
+    reg: &Arc<RegistryClient>,
+    gate: ResponseGate,
+    subject: &Subject,
+    schema: &NewSchema,
+) {
     tokio::select! {
-        result = reg.register(&subject, schema, false) => panic!("expected a held POST: {result:?}"),
+        result = reg.register(subject, schema, false) => panic!("expected a held POST: {result:?}"),
         () = gate.started() => (),
     }
     // Cache an unrelated owner *after* the immediate cancellation fence.
@@ -563,55 +571,77 @@ async fn an_unverifiable_late_spelling_expires_the_old_proof_without_a_dispute()
     }
 }
 
-/// A file registered with only an ID (and no readable ID endpoint) proves just
-/// a digest of its writer. Another subject disclosing a different writer for
-/// that ID is refused; the identical writer is accepted.
-#[tokio::test]
-async fn a_digest_only_file_proof_refuses_a_different_writer_for_its_id() {
-    for (disclosed, refused) in [("false", true), ("{}", false)] {
-        let server = serve_with(move |method, path, _, _| match (method, path) {
-            ("POST", REGISTER) => ok(json!({"id":7})),
-            ("POST", "/subjects/other/versions") => ok(json!({
-                "id":7, "version":1, "schemaType":"JSON", "schema":disclosed, "references":[],
-            })),
-            _ => (403, "{}".into(), vec![]),
-        })
-        .await;
-        let reg = client(&server.url);
-        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-        let file = NewSchema::new(SchemaType::Json, "{}");
-        let held = enc
-            .from_file(
-                "orders",
-                &file,
-                Some(Subject::new("orders")),
-                true,
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-        let row = json!({});
-        let frame = enc.encode(&held, &row).unwrap();
-        let receipt = reg
-            .register(
-                &Subject::new("other"),
-                &NewSchema::new(SchemaType::Json, disclosed),
-                false,
-            )
+/// A file registered with only an ID (and no readable ID endpoint) proves its
+/// writer only through the typed file it was registered from. A POST on a
+/// different subject can contradict that file even if it omits references or
+/// finishes after cancellation. That expires the encoder, but doesn't make
+/// the ID a permanent dispute. Equivalent spellings keep the encoder usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_only_proof_compares_later_disclosures_with_its_typed_writer() {
+    const OTHER: &str = "/subjects/other/versions";
+    // (disclosed schema, references disclosed, contradicts the file)
+    for (disclosed, references, contradicts) in [
+        ("{}", true, false),
+        ("{ }", true, false),
+        ("{ }", false, false),
+        ("false", true, true),
+        ("false", false, true),
+    ] {
+        for cancel in [false, true] {
+            let (gate, hold) = response_gate();
+            let server = serve_with(move |method, path, _, _| match (method, path) {
+                ("GET", "/schemas/ids/55") => ok(json!({"schema":"\"int\""})),
+                ("GET", "/schemas/ids/55/versions") => {
+                    ok(json!([{"subject":"marker-value","version":1}]))
+                }
+                ("POST", OTHER) => {
+                    if cancel {
+                        hold();
+                    }
+                    let mut receipt = json!({
+                        "id":7, "version":1, "schemaType":"JSON", "schema":disclosed,
+                    });
+                    if references {
+                        receipt["references"] = json!([]);
+                    }
+                    ok(receipt)
+                }
+                ("POST", REGISTER) => ok(json!({"id":7})),
+                _ => (403, "{}".into(), vec![]),
+            })
             .await;
-        let case = format!("disclosed {disclosed}");
-        if refused {
-            assert!(receipt.unwrap_err().is_writer_error(), "{case}");
-        } else {
-            assert_eq!(receipt.unwrap().id, 7, "{case}");
-            assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            let reg = client(&server.url);
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let file = NewSchema::new(SchemaType::Json, "{}");
+            let register = || {
+                enc.from_file(
+                    "orders",
+                    &file,
+                    Some(Subject::new("orders")),
+                    true,
+                    false,
+                    None,
+                )
+            };
+            let held = register().await.unwrap();
+            let row = json!({});
+            let frame = enc.encode(&held, &row).unwrap();
+            let case = format!("disclosed {disclosed}, references {references}, cancel {cancel}");
+            let other = Subject::new("other");
+            if cancel {
+                cancel_for(&reg, gate, &other, &file).await;
+            } else {
+                let receipt = reg.register(&other, &file, false).await;
+                assert_eq!(receipt.is_err(), contradicts, "{case}");
+                if contradicts {
+                    assert!(receipt.unwrap_err().is_writer_error(), "{case}");
+                }
+            }
+            assert_eq!(enc.encode(&held, &row).is_err(), contradicts, "{case}");
+            let fresh = register().await.unwrap();
+            assert_eq!(enc.encode(&fresh, &row).unwrap(), frame, "{case}");
+            assert_eq!(server.recorded.count("POST", REGISTER), 2, "{case}");
+            assert_eq!(server.recorded.count("POST", OTHER), 1, "{case}");
         }
-        assert_eq!(server.recorded.count("POST", REGISTER), 1, "{case}");
-        assert_eq!(
-            server.recorded.count("POST", "/subjects/other/versions"),
-            1,
-            "{case}"
-        );
     }
 }

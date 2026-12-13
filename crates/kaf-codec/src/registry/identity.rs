@@ -102,6 +102,10 @@ impl TypedWriter {
         }
     }
 
+    pub(super) fn imports(&self) -> &[ResolvedReference] {
+        &self.imports
+    }
+
     pub(super) fn binding(&self) -> Binding<'_> {
         match &self.source {
             Source::Root(kind, text, refs) => (*kind, text, refs),
@@ -198,6 +202,11 @@ impl fmt::Debug for GuidAuthority {
 }
 
 impl GuidAuthority {
+    /// The context whose references the verified spelling was compiled in.
+    pub(super) fn owner(&self) -> Option<&str> {
+        self.verified.get().map(|(owner, ..)| owner.as_str())
+    }
+
     // Global replies have no owner. Interpret relative references in the
     // context where the writer was verified, not the context of a later GET.
     pub(super) fn publish(&self, context: &str, schema: Arc<Schema>) -> Option<Arc<Schema>> {
@@ -233,19 +242,27 @@ impl GuidAuthority {
         typed: Option<&TypedWriter>,
     ) -> bool {
         if let Some((owner, previous, verified)) = self.verified.get() {
-            return *previous == writer
-                || *matches_reply[1].get_or_init(|| {
-                    typed.is_some_and(|known| {
-                        verified.as_ref().map_or_else(
-                            || {
-                                self.response.get().is_some_and(|reply| {
-                                    known.matches_across(context, owner, reply.binding())
-                                })
-                            },
-                            |other| known.matches_across(context, owner, other.binding()),
-                        )
-                    })
-                });
+            if *previous == writer {
+                // The digest vouches for the verified spelling only. A rooted
+                // spelling disclosed since is not portable to an import.
+                return typed.is_none_or(|t| t.standalone)
+                    || self.response.get().is_none_or(|reply| {
+                        Fingerprint::of(context, reply).ok() == Some(writer)
+                            || typed.is_some_and(|known| known.matches(context, reply.binding()))
+                    });
+            }
+            return *matches_reply[1].get_or_init(|| {
+                typed.is_some_and(|known| {
+                    verified.as_ref().map_or_else(
+                        || {
+                            self.response.get().is_some_and(|reply| {
+                                known.matches_across(context, owner, reply.binding())
+                            })
+                        },
+                        |other| known.matches_across(context, owner, other.binding()),
+                    )
+                })
+            });
         }
         self.response.get().is_none_or(|reply| {
             *matches_reply[0].get_or_init(|| {

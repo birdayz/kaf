@@ -245,6 +245,8 @@ struct Registration {
 pub(super) struct PendingNumeric {
     inputs: Arc<Mutex<ProtectedInputs>>,
     unresolved: Mutex<Option<(LocalId, u64)>>,
+    // The cached numbered document the reply could not be compared with yet.
+    slot: Mutex<Option<(SubjectVersions, i32, Weak<()>)>>,
 }
 
 impl PendingNumeric {
@@ -252,7 +254,15 @@ impl PendingNumeric {
         Self {
             inputs: client.protected_inputs.clone(),
             unresolved: Mutex::default(),
+            slot: Mutex::default(),
         }
+    }
+
+    // Remember one unchanged numbered slot (identified by its token). Only
+    // that very entry is evicted if the comparison is abandoned; a refill or
+    // another subject's slot is never touched.
+    pub(super) fn arm_slot(&self, versions: &SubjectVersions, number: i32, token: Weak<()>) {
+        lock(&self.slot).get_or_insert_with(|| (versions.clone(), number, token));
     }
 
     pub(super) fn arm(&self, key: &LocalId, revision: u64) {
@@ -267,11 +277,24 @@ impl PendingNumeric {
 
     pub(super) fn resolved(&self) {
         lock(&self.unresolved).take();
+        lock(&self.slot).take();
     }
 }
 
 impl Drop for PendingNumeric {
     fn drop(&mut self) {
+        // Take the version lock alone, before the numeric one.
+        let slot = lock(&self.slot).take();
+        if let Some((versions, number, token)) = slot {
+            let mut store = lock(&versions);
+            if store
+                .entries
+                .get(&number)
+                .is_some_and(|entry| Arc::downgrade(&entry.slot).ptr_eq(&token))
+            {
+                store.invalidate(number, VersionChange::ConflictingGets);
+            }
+        }
         let unresolved = lock(&self.unresolved).take();
         if let Some((key, revision)) = unresolved {
             let mut known = lock(&self.inputs);
@@ -378,7 +401,20 @@ impl Registration {
                     .record_missing_number(&mut lock(&self.request.versions), n)
                     == Some(false)
                 {
-                    self.revision.fetch_add(1, Ordering::Release);
+                    // Cancellation bumps the revision once in finish(None),
+                    // before InFlight hands the attempt to the runtime. Allow
+                    // that bump, but never retire lists refreshed by another
+                    // registration, even one that only returned an ID.
+                    let seen = self
+                        .request
+                        .owner_revision
+                        .wrapping_add(u64::from(self.cancelled.load(Ordering::Acquire)));
+                    let _ = self.revision.compare_exchange(
+                        seen,
+                        seen.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 }
                 return Ok(());
             }
@@ -412,17 +448,18 @@ impl Registration {
         let invalid_guid = guid.is_err();
         let guid = guid.unwrap_or_default();
         let reported = receipt.writer_evidence();
-        let prior = number
+        let slot = number
             .and_then(|n| active.as_ref()?.entries.get(&n))
-            .filter(|p| p.id == receipt.id)
-            .map(VersionIdentity::observed);
+            .filter(|p| p.id == receipt.id);
+        let slot_token = slot.map(|p| Arc::downgrade(&p.slot));
+        let prior = slot.map(VersionIdentity::observed);
         // A changed owner alone does not contradict the old numeric ID. A
         // different writer for this ID invalidates even an ID-only selector.
         let key = (context.clone(), receipt.id);
         let mut known = lock(&self.protected_inputs);
         let numeric = known.numeric.get(&key);
         let cached_guid = known.cached_guid(&key).or_else(|| numeric?.verified);
-        let document = known.numeric_writer(&key);
+        let document = known.comparison_writer(&key);
         let mut evidence = if let Some(writer) = &document {
             reported.compare(context, writer.binding())
         } else if let (Some(writer), Some(kind), Some(text), Some(refs)) = (
@@ -437,26 +474,37 @@ impl Registration {
         } else {
             Disclosure::Compatible
         };
+        let mut slot_unresolved = false;
         if let Some(p) = &prior {
-            evidence =
-                evidence.max(reported.compare(context, (p.schema_type, &p.schema, &p.references)));
+            let against_slot = reported.compare(context, (p.schema_type, &p.schema, &p.references));
+            slot_unresolved = against_slot == Disclosure::Unverified;
+            evidence = evidence.max(against_slot);
         }
-        if cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
+        let guid_conflict = cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
             || prior
                 .as_ref()
                 .and_then(|p| p.guid)
                 .zip(guid)
-                .is_some_and(|(a, b)| a != b)
-        {
+                .is_some_and(|(a, b)| a != b);
+        if guid_conflict {
             evidence = Disclosure::Conflict;
         }
         let detached = self.cancelled.load(Ordering::Acquire);
         if evidence == Disclosure::Conflict {
-            known.invalidate_numeric(&key);
+            if guid_conflict {
+                known.invalidate_numeric(&key);
+            } else {
+                // A contradiction with a mere file spelling is not a dispute.
+                let revision = known.revision(&key);
+                known.dispute_numeric(&key, revision);
+            }
         } else if detached && evidence != Disclosure::Compatible {
             known.expire_numeric(&key);
         } else if evidence == Disclosure::Unverified {
             self.pending.arm(&key, known.revision(&key));
+            if let (true, Some(n), Some(token)) = (slot_unresolved, number, slot_token) {
+                self.pending.arm_slot(&self.request.versions, n, token);
+            }
         }
         drop(known);
         if !detached {

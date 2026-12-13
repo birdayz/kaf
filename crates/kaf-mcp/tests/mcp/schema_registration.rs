@@ -100,6 +100,8 @@ async fn registry_with(
                 }
             }
             ("POST", ["subjects", "t"]) => miss(),
+            // `e` is already registered: its lookup is a hit on ID 12.
+            ("POST", ["subjects", "e"]) => found("e", 12, SCHEMA),
             ("POST", ["subjects", name, "versions"]) => match *name {
                 "s" => {
                     if let Some(hold) = &post_hold {
@@ -408,4 +410,52 @@ async fn an_id_disputed_before_the_registration_reply_is_an_error() {
         }
         assert_stale(&registered, "schema ID 12");
     }
+}
+
+/// Finding the schema already registered must not report an ID that another
+/// subject's contradictory registration has disputed, until the ID has been
+/// read afresh. Neither a dry run nor a real call registers anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_existing_schema_on_a_disputed_id_is_reported_only_after_a_fresh_read() {
+    let server = registry(Followup::Found).await;
+    let c = registry_session(&server).await;
+    let existing = |dry_run: bool| json!({"subject":"e","schema":SCHEMA,"dry_run":dry_run});
+    // Control: before any dispute the lookup hit is reported.
+    let o = ok(&call(&c, "register_schema", existing(false)).await);
+    assert_eq!(
+        (
+            o["already_registered"].clone(),
+            o["id"].clone(),
+            o["version"].clone()
+        ),
+        (json!(true), json!(12), json!(2)),
+        "{o}"
+    );
+    // The session knows ID 12 under GUID A; subject t then reports it under GUID B.
+    let read = call(&c, "get_schema", json!({"id":12})).await;
+    assert_ne!(read.is_error, Some(true), "{}", text(&read));
+    let args = json!({"subject":"t","schema":SCHEMA,"dry_run":false});
+    let disputing = call(&c, "register_schema", args).await;
+    assert_eq!(disputing.is_error, Some(true), "{}", text(&disputing));
+    for dry_run in [true, false] {
+        let reply = call(&c, "register_schema", existing(dry_run)).await;
+        assert_stale(&reply, "schema ID 12");
+    }
+    assert_eq!(server.recorded.count("POST", "/subjects/e/versions"), 0);
+    // A fresh read of the ID agrees with the registry again: the hit stands.
+    let read = call(&c, "get_schema", json!({"id":12})).await;
+    assert_ne!(read.is_error, Some(true), "{}", text(&read));
+    for dry_run in [true, false] {
+        let o = ok(&call(&c, "register_schema", existing(dry_run)).await);
+        assert_eq!(
+            (
+                o["already_registered"].clone(),
+                o["id"].clone(),
+                o["version"].clone()
+            ),
+            (json!(true), json!(12), json!(2)),
+            "{o}"
+        );
+    }
+    assert_eq!(server.recorded.count("POST", "/subjects/e/versions"), 0);
 }

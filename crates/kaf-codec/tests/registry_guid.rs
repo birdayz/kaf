@@ -621,3 +621,99 @@ async fn a_third_numeric_miss_cannot_repopulate_a_disputed_revision() {
     assert!(Arc::ptr_eq(&fresh, &hit));
     assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 4);
 }
+
+/// A later global GET may spell the certified writer differently: it publishes,
+/// is cached once, and leaves the numeric writer's encoding unchanged.
+#[tokio::test]
+async fn a_late_guid_get_may_spell_the_certified_writer_differently() {
+    let path = format!("/schemas/guids/{GUID}");
+    for (spelling, agrees) in [(r#"{"type":"int"}"#, true), (STRING, false)] {
+        let mut replies = route("GET", &path, 403, DENIED);
+        replies
+            .responses
+            .push_back((200, global(spelling).to_string(), vec![]));
+        let server = serve(vec![
+            replies,
+            route("GET", "/schemas/ids/7", 200, &local("a", None, INT)),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = encoder(&reg);
+        let key = enc
+            .resolve("t", &SchemaSelector::Id(7), true, None)
+            .await
+            .unwrap();
+        let guid = GUID.parse().unwrap();
+        if agrees {
+            let cached = reg.schema_by_guid(guid).await.unwrap();
+            assert!(Arc::ptr_eq(
+                &cached,
+                &reg.schema_by_guid(guid).await.unwrap()
+            ));
+            assert_eq!(server.recorded.count("GET", &path), 2);
+        } else {
+            assert_conflict(&reg.schema_by_guid(guid).await.unwrap_err());
+        }
+        // An equivalent late spelling leaves the numeric encoding unchanged.
+        if agrees {
+            assert_int(&enc, &key, Some(7), wire::KEY_SCHEMA_ID_HEADER);
+        }
+    }
+}
+
+/// The ID and GUID routes spell an imported Avro type differently (short and
+/// qualified, in one namespace). Resolved cold in either order, the selectors
+/// agree only after compiling both against the pinned import.
+#[tokio::test]
+async fn direct_id_and_guid_selectors_compare_imported_avro_names_typed() {
+    let order = |ty: &str, field: &str| {
+        let schema = json!({"type":"record","name":"Order","namespace":"shop",
+            "fields":[{"name":field,"type":ty}]});
+        let mut doc = global(&schema.to_string());
+        doc["references"] = json!([{"name":"shop.Amount","subject":"amount","version":1}]);
+        doc
+    };
+    let amount = json!({"subject":"amount","id":2,"version":1,"schemaType":"AVRO",
+        "schema":json!({"type":"record","name":"Amount","namespace":"shop",
+            "fields":[{"name":"n","type":"int"}]}).to_string()});
+    let guid_path = format!("/schemas/guids/{GUID}");
+    for changed in [false, true] {
+        for id_first in [true, false] {
+            let by_guid = order("shop.Amount", if changed { "cost" } else { "price" });
+            let by_id = order("Amount", "price");
+            let server = serve(vec![
+                route("GET", &guid_path, 200, &by_guid.to_string()),
+                route("GET", "/schemas/ids/7", 200, &by_id.to_string()),
+                route(
+                    "GET",
+                    "/subjects/amount/versions/1",
+                    200,
+                    &amount.to_string(),
+                ),
+            ])
+            .await;
+            let reg = client(&server);
+            let enc = encoder(&reg);
+            let guid = GUID.parse().unwrap();
+            let selectors = [SchemaSelector::Id(7), SchemaSelector::Guid(guid)];
+            let mut order_of = vec![0, 1];
+            if !id_first {
+                order_of.reverse();
+            }
+            let mut writers = Vec::new();
+            for i in order_of {
+                writers.push(enc.resolve("t", &selectors[i], false, None).await);
+            }
+            let case = format!("changed={changed} id_first={id_first}");
+            if changed {
+                assert!(writers.iter().any(Result::is_err), "{case}");
+                continue;
+            }
+            let row = json!({"price":{"n":42}});
+            for writer in writers {
+                let writer = writer.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(enc.encode(&writer, &row).unwrap().bytes, [0x54], "{case}");
+            }
+        }
+    }
+}

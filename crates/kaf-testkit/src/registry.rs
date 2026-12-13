@@ -1,7 +1,7 @@
 //! Loopback HTTP/1.1 registry for recorded contracts and fault injection.
 
 mod gate;
-pub use gate::{ResponseGate, response_gate};
+pub use gate::{ResponseGate, response_gate, with_manual_time};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -114,6 +114,24 @@ pub async fn serve_with_connection_limit(
     limit: usize,
     respond: impl Fn(&str, &str, &str, &str) -> Response + Send + Sync + 'static,
 ) -> Mock {
+    listen(limit, move |m, p, h, b| {
+        std::future::ready(respond(m, p, h, b))
+    })
+    .await
+}
+
+/// Like [`serve_with`], but a handler may await a test signal without
+/// blocking other requests on a single-threaded runtime.
+pub async fn serve_async<F: Future<Output = Response> + Send>(
+    respond: impl Fn(&str, &str, &str, &str) -> F + Send + Sync + 'static,
+) -> Mock {
+    listen(usize::MAX, respond).await
+}
+
+async fn listen<F: Future<Output = Response> + Send>(
+    limit: usize,
+    respond: impl Fn(&str, &str, &str, &str) -> F + Send + Sync + 'static,
+) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let respond = Arc::new(respond);
@@ -164,7 +182,7 @@ pub async fn serve_with_connection_limit(
                     let body = String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
                     let (method, target) = method_and_target(&head);
                     rec.requests.lock().unwrap().push(format!("{head}{body}"));
-                    let (status, resp, headers) = respond(method, target, &head, &body);
+                    let (status, resp, headers) = respond(method, target, &head, &body).await;
                     let injected = headers
                         .iter()
                         .find(|(k, _)| k == FAULT)

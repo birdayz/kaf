@@ -189,7 +189,8 @@ async fn browsing_a_local_writer_does_not_assign_a_global_imports_owner() {
     for (path, count) in [(GLOBAL, 1), (a, 2), (b, 1), (dep, 1)] {
         assert_eq!(server.recorded.count("GET", path), count, "{path}");
     }
-    assert_eq!(server.recorded.requests.lock().unwrap().len(), 5);
+    let requests = server.recorded.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5, "{requests:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -201,18 +202,8 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
 
 #[tokio::test(start_paused = true)]
 async fn inspection_rechecks_the_numeric_writer_when_the_owner_budget_expires() {
-    use tokio::time::Duration;
-
-    // A blocking task inhibits Tokio's auto-advance during real loopback I/O.
-    // The wall-clock timeout is only a deadlock guard, not the owner budget.
-    let (done, wait) = std::sync::mpsc::channel();
-    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(10)));
-    let check = check_inspection_revision(false, Some(Duration::from_secs(1)));
-    tokio::time::timeout(Duration::from_secs(2), check)
-        .await
-        .unwrap();
-    done.send(()).unwrap();
-    guard.await.unwrap().unwrap();
+    let budget = std::time::Duration::from_secs(1);
+    kaf_testkit::registry::with_manual_time(check_inspection_revision(false, Some(budget))).await;
 }
 
 async fn check_inspection_revision(deletion: bool, budget: Option<std::time::Duration>) {
@@ -825,4 +816,66 @@ async fn an_unpinned_post_reply_is_not_a_usable_registration_or_lookup() {
         Err(RegistryError::Config(_))
     ));
     assert_eq!(server.recorded.requests.lock().unwrap().len(), 3);
+}
+
+/// The GUID and ID endpoints may spell one writer differently. Inspecting
+/// either way, cold or after a codec used the ID, accepts the equivalent
+/// spelling and keeps the held encoder; a changed writer is refused.
+#[tokio::test]
+async fn inspection_accepts_an_equivalent_spelling_across_id_and_guid() {
+    let guid = G.parse().unwrap();
+    for (global_text, agrees) in [("{ }", true), ("false", false)] {
+        for step in ["guid", "warm_guid", "id_after_guid"] {
+            let global = json!({"guid":G,"id":7,"schemaType":"JSON","schema":global_text});
+            let local = json!({"guid":G,"schemaType":"JSON","schema":"{}"});
+            let server = serve(vec![
+                route("GET", GLOBAL, 200, &global.to_string()),
+                route("GET", LOCAL, 200, &local.to_string()),
+                route("GET", "/schemas/ids/7/versions", 200, "[]"),
+            ])
+            .await;
+            let reg = client(&server);
+            let enc = encoder(&reg);
+            let case = format!("{global_text} {step}");
+            let held = if step == "warm_guid" {
+                Some(
+                    enc.resolve("t", &SchemaSelector::Id(7), false, None)
+                        .await
+                        .map_err(|e| e.to_string()),
+                )
+            } else {
+                None
+            };
+            let inspected = match step {
+                "id_after_guid" => {
+                    let first = reg.schema_by_guid(guid).await;
+                    assert!(first.is_ok(), "{case}");
+                    reg.inspect_id(".", 7)
+                        .await
+                        .map(|i| i.id())
+                        .map_err(|e| e.to_string())
+                }
+                _ => reg
+                    .inspect_guid(guid, ".")
+                    .await
+                    .map(|i| i.id())
+                    .map_err(|e| e.to_string()),
+            };
+            if agrees {
+                assert_eq!(inspected, Ok(Some(7)), "{case}");
+                if let Some(held) = held {
+                    let writer = held.unwrap();
+                    assert!(enc.encode(&writer, &json!({"a":1})).is_ok(), "{case}");
+                }
+            } else if let Some(Ok(writer)) = held {
+                // A contradiction retires the numeric writer or the inspection.
+                assert!(
+                    inspected.is_err() || enc.encode(&writer, &json!({"a":1})).is_err(),
+                    "{case}"
+                );
+            } else {
+                assert!(inspected.is_err() || step == "id_after_guid", "{case}");
+            }
+        }
+    }
 }

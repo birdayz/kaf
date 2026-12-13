@@ -28,6 +28,8 @@ struct Node {
     guid: Guid,
     numeric: Guid,
     schema: &'static str,
+    /// How the numeric read spells the schema (the version document's text if unset).
+    numeric_text: Arc<Mutex<Option<&'static str>>>,
     refs: &'static [(&'static str, &'static str)],
     /// A JSON Schema writer (references by name, so equal text can be bound twice).
     json: bool,
@@ -47,6 +49,7 @@ fn node(
         guid: guid(guid_now),
         numeric: guid(None),
         schema,
+        numeric_text: Arc::new(Mutex::new(None)),
         refs,
         json: false,
     }
@@ -95,7 +98,8 @@ async fn serve_nodes(nodes: Vec<Node>) -> Mock {
                     return ok(with_guid(d, read(&n.guid)));
                 }
                 if path == ids {
-                    let mut d = json!({"schema":n.schema,"references":refs(n)});
+                    let text = n.numeric_text.lock().unwrap().unwrap_or(n.schema);
+                    let mut d = json!({"schema":text,"references":refs(n)});
                     if n.json {
                         d["schemaType"] = "JSON".into();
                     }
@@ -389,6 +393,136 @@ async fn two_subjects_with_one_writer_and_id_must_agree_on_the_guid() {
             if let Err(err) = result {
                 assert_conflict(&err);
             }
+        }
+    }
+}
+
+/// A numeric read that spells a closure member differently is the same
+/// writer when the schemas are equivalent and another when they differ. Held
+/// and fresh parents agree, whichever came first: the numeric read or the
+/// compiled parent.
+#[tokio::test]
+async fn a_respelled_numeric_member_is_one_writer_and_a_changed_one_is_not() {
+    const MID_RESPELLED: &str =
+        r#"{"fields":[{"type":"L","name":"l"}],"name":"M","type":"record"}"#;
+    const MID_CHANGED: &str = r#"{"type":"record","name":"M","fields":[{"name":"k","type":"L"}]}"#;
+    const LEAF_RESPELLED: &str =
+        r#"{"fields":[{"type":"int","name":"x"}],"name":"L","type":"record"}"#;
+    const LEAF_CHANGED: &str =
+        r#"{"type":"record","name":"L","fields":[{"name":"x","type":"string"}]}"#;
+    // (member, its id, numeric spelling, conflict)
+    let cases = [
+        ("mid", 2, MID_RESPELLED, false),
+        ("mid", 2, MID_CHANGED, true),
+        ("leaf", 3, LEAF_RESPELLED, false),
+        ("leaf", 3, LEAF_CHANGED, true),
+    ];
+    for (member, id, spelling, conflict) in cases {
+        for numeric_first in [true, false] {
+            let nodes = vec![root(1, None, CHAIN), mid(2, None), leaf(3, None)];
+            let target = nodes.iter().find(|n| n.subject == member).unwrap().clone();
+            *target.numeric_text.lock().unwrap() = Some(spelling);
+            let server = serve_nodes(nodes).await;
+            let reg = client(&server);
+            let e = enc(&reg, &root(1, None, CHAIN));
+            let case = format!("{member} {} numeric_first={numeric_first}", spelling.len());
+            let numeric = format!("id:{id}");
+            // The equivalent spelling is readable; a changed one may be refused.
+            let read = |r: Result<EncodeSchema, CodecError>| {
+                if !conflict {
+                    r.unwrap_or_else(|err| panic!("{member} numeric read: {err}"));
+                }
+            };
+            let held = if numeric_first {
+                read(resolve(&e, &numeric).await);
+                match resolve(&e, "root@1").await {
+                    Ok(held) => Some(held),
+                    Err(err) => {
+                        assert!(conflict, "{case}: {err}");
+                        assert_conflict(&err);
+                        None
+                    }
+                }
+            } else {
+                let held = resolve(&e, "root@1").await.unwrap();
+                assert_accepted(&e, &held, &chain_record(), &case);
+                read(resolve(&e, &numeric).await);
+                Some(held)
+            };
+            if let Some(held) = held {
+                let result = e.encode(&held, &chain_record());
+                assert_eq!(result.is_err(), conflict, "{case} held: {result:?}");
+                if let Err(err) = result {
+                    assert_conflict(&err);
+                }
+            }
+            // A parent compiled now sees the same thing.
+            let fresh = enc(&reg, &root(1, None, CHAIN));
+            match resolve(&fresh, "root@1").await {
+                Ok(held) => {
+                    assert!(!conflict, "{case} fresh accepted a changed member");
+                    assert_accepted(&fresh, &held, &chain_record(), &case);
+                }
+                Err(err) => {
+                    assert!(conflict, "{case} fresh: {err}");
+                    assert_conflict(&err);
+                }
+            }
+        }
+    }
+}
+
+/// Two subjects whose JSON documents are formatted differently but mean the
+/// same are one writer when they share an ID, and also when they share only a
+/// GUID; the encodings equal those of identical documents. A changed document
+/// is another writer and conflicts in both cases.
+#[tokio::test]
+async fn sibling_aliases_compare_documents_not_their_formatting() {
+    const TWO: &str =
+        r#"{"type":"object","properties":{"a":{"$ref":"a.json"},"b":{"$ref":"b.json"}}}"#;
+    const SIDE: &str = r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#;
+    const RESPELLED: &str = r#"{ "properties": { "x": { "type": "integer" } }, "type": "object" }"#;
+    const CHANGED: &str = r#"{"type":"object","properties":{"x":{"type":"string"}}}"#;
+    let record = json!({"a": {"x": 1}, "b": {"x": 2}});
+    let encode = async |b_text: &'static str,
+                        ids: (i32, i32),
+                        guids: (Option<&'static str>, Option<&'static str>)| {
+        let side = |subject, id, g, text| Node {
+            json: true,
+            ..node(subject, id, g, text, &[])
+        };
+        let mut rt = root(1, Some(GUID_B), TWO);
+        rt.json = true;
+        rt.refs = &[("a.json", "a"), ("b.json", "b")];
+        let server = serve_nodes(vec![
+            rt.clone(),
+            side("a", ids.0, guids.0, SIDE),
+            side("b", ids.1, guids.1, b_text),
+        ])
+        .await;
+        let reg = client(&server);
+        let e = enc(&reg, &rt);
+        match resolve(&e, "root@1").await {
+            Ok(held) => Ok(e.encode(&held, &record).map(|out| out.bytes)),
+            Err(err) => Err(err),
+        }
+    };
+    // (shared ID, no GUIDs) and (distinct IDs, shared GUID only)
+    let shapes = [
+        ((4, 4), (None, None)),
+        ((4, 5), (Some(GUID_A), Some(GUID_A))),
+    ];
+    for (ids, guids) in shapes {
+        let same = encode(SIDE, ids, guids).await.unwrap().unwrap();
+        let respelled = encode(RESPELLED, ids, guids)
+            .await
+            .unwrap_or_else(|e| panic!("{ids:?}: {e}"))
+            .unwrap_or_else(|e| panic!("{ids:?}: {e}"));
+        assert_eq!(respelled, same, "{ids:?} {guids:?}");
+        match encode(CHANGED, ids, guids).await {
+            Err(err) => assert_conflict(&err),
+            Ok(Err(err)) => assert_conflict(&err),
+            Ok(Ok(_)) => panic!("{ids:?} {guids:?}: a changed document was accepted"),
         }
     }
 }

@@ -10,6 +10,7 @@ pub struct SchemaInspection<'a> {
     context: String,
     read: Option<NumericRead>,
     schema: Arc<Schema>,
+    typed: Option<TypedWriter>,
 }
 
 /// A consistent snapshot. Lack of permission to list subjects need not hide
@@ -30,7 +31,7 @@ impl RegistryClient {
     ) -> Result<SchemaInspection<'_>, RegistryError> {
         let read = self.numeric_read(context, id)?;
         let schema = self.read_numeric(&read).await?;
-        self.inspection(read, schema)
+        self.inspection(read, schema).await
     }
 
     /// Use the default context only on a definite missing-ID response.
@@ -40,20 +41,31 @@ impl RegistryClient {
         id: i32,
     ) -> Result<SchemaInspection<'_>, RegistryError> {
         let (read, schema) = self.numeric_in_context(context, id).await?;
-        self.inspection(read, schema)
+        self.inspection(read, schema).await
     }
 
-    fn inspection(
+    async fn inspection(
         &self,
         read: NumericRead,
         schema: Arc<Schema>,
     ) -> Result<SchemaInspection<'_>, RegistryError> {
-        self.inspect_numeric(&read)?;
+        // A differently spelled global document is compared as a typed writer
+        // with its pinned imports, resolved only when the cached pair differs.
+        let typed = if self.numeric_needs_typed(&read, &schema) {
+            let (imports, proof) =
+                Box::pin(self.resolve_tracked(&schema.references, &read.context)).await?;
+            proof.check()?;
+            Some(TypedWriter::new(schema.binding(), imports.into(), true))
+        } else {
+            None
+        };
+        self.inspect_numeric(&read, typed.as_ref())?;
         Ok(SchemaInspection {
             registry: self,
             context: read.context.clone(),
             read: Some(read),
             schema,
+            typed,
         })
     }
 
@@ -69,13 +81,20 @@ impl RegistryClient {
             Compiled::verify_guid(self, guid, Arc::make_mut(&mut schema), false, &mut context)
                 .await?;
         if let Some(read) = &read {
-            self.confirm_writer(read, None, &schema)?;
+            // The ID and GUID documents may spell one writer differently: carry
+            // the GUID document's typed form (with its pinned imports) so the
+            // numeric comparison accepts equivalents.
+            let (imports, proof) = self.resolve_tracked(&schema.references, &context).await?;
+            proof.check()?;
+            let typed = TypedWriter::new(schema.binding(), imports.into(), true);
+            self.confirm_writer(read, None, Some(&typed), &schema)?;
         }
         Ok(SchemaInspection {
             registry: self,
             context,
             read,
             schema,
+            typed: None,
         })
     }
 }
@@ -109,7 +128,7 @@ impl SchemaInspection<'_> {
         budget: Option<std::time::Duration>,
     ) -> Result<SchemaDetails, RegistryError> {
         let subjects = if let Some(read) = &self.read {
-            self.registry.inspect_numeric(read)?;
+            self.registry.inspect_numeric(read, self.typed.as_ref())?;
             let revision = self.registry.subjects_revision(&read.context);
             let listing = self.registry.subjects_for_id(&read.context, read.id);
             let result = match budget {
@@ -123,7 +142,7 @@ impl SchemaInspection<'_> {
                         })
                     }),
             };
-            self.registry.inspect_numeric(read)?;
+            self.registry.inspect_numeric(read, self.typed.as_ref())?;
             if revision != self.registry.subjects_revision(&read.context) {
                 return Err(self.registry.invalid(
                     &[

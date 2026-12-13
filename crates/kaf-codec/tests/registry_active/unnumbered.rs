@@ -233,6 +233,14 @@ async fn id_only_recovery_survives_an_older_list_retiring_a_warm_sibling() {
             }
             list.release();
             assert!(old.await.unwrap().unwrap().is_empty());
+            // The old list retired the warm sibling in every schedule.
+            let before = server.recorded.count("GET", NUMBERED);
+            reg.version(&subject, PIN, false).await.unwrap();
+            assert_eq!(
+                server.recorded.count("GET", NUMBERED),
+                before + 1,
+                "{pause:?}"
+            );
             if pause.is_some() {
                 post.release();
             }
@@ -264,7 +272,7 @@ async fn id_only_recovery_survives_an_older_list_retiring_a_warm_sibling() {
             "{pause:?}: {result:?}"
         );
         assert_eq!(server.recorded.count("POST", LOOKUP), 1);
-        assert_eq!(server.recorded.requests.lock().unwrap().len(), 5);
+        assert_eq!(server.recorded.requests.lock().unwrap().len(), 6);
     }
 }
 
@@ -343,8 +351,15 @@ async fn an_older_list_retires_the_warm_slot_but_not_a_newer_numbered_registrati
 /// cannot come back through the recovery lookup. When that lookup times out
 /// the version is merely unknown, unless the observations (also across the
 /// POST and the lookup) exclude every candidate: disjoint lists.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn an_id_only_registration_keeps_its_excluded_versions_through_recovery() {
+    kaf_testkit::registry::with_manual_time(excluded_versions()).await;
+}
+
+async fn excluded_versions() {
+    use kaf_testkit::registry::{serve_async, stall_reply};
+    use tokio::{sync::Notify, time};
+
     #[derive(Clone, Copy, Debug)]
     enum Seen {
         Lists(&'static [&'static [i32]]),
@@ -379,34 +394,43 @@ async fn an_id_only_registration_keeps_its_excluded_versions_through_recovery() 
         (DISJOINT, Span, false),
         (Lists(&[&[2, 3], &[3]]), Span, true),
     ] {
-        let (post, hold_post) = response_gate();
-        let (look, hold_look) = response_gate();
+        let post = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let look = Arc::new(Notify::new());
+        let signals = (post.clone(), release.clone(), look.clone());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let server = serve_with(move |method, path, _, _| {
+        let server = serve_async(move |method, path, _, _| {
+            let mut wait = None;
+            let ok = |value: Value| (200, value.to_string(), vec![]);
             let reply = match (method, path) {
                 ("POST", REGISTER) => {
                     if when != Lookup {
-                        hold_post();
+                        signals.0.notify_one();
+                        wait = Some(signals.1.clone());
                     }
-                    json!({"id":7})
+                    ok(json!({"id":7}))
                 }
+                ("POST", LOOKUP) if when == Post => ok(order()),
                 ("POST", LOOKUP) => {
-                    if when != Post {
-                        hold_look();
-                    }
-                    order()
+                    signals.2.notify_one();
+                    stall_reply()
                 }
                 ("GET", REGISTER) => {
                     let Lists(lists) = seen else {
-                        return (400, "{}".into(), vec![]);
+                        panic!("unexpected list for {seen:?}")
                     };
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    json!(lists[i])
+                    ok(json!(lists[i]))
                 }
-                ("GET", NUMBERED) | ("GET", TWO) => return (404, MISSING.into(), vec![]),
-                _ => return (400, "{}".into(), vec![]),
+                ("GET", NUMBERED) | ("GET", TWO) => (404, MISSING.into(), vec![]),
+                _ => (400, "{}".into(), vec![]),
             };
-            (200, reply.to_string(), vec![])
+            async move {
+                if let Some(wait) = wait {
+                    wait.notified().await;
+                }
+                reply
+            }
         })
         .await;
         let reg = client(&server.url);
@@ -442,11 +466,11 @@ async fn an_id_only_registration_keeps_its_excluded_versions_through_recovery() 
             reg.register(&subject, &schema, false).await
         } else {
             let (registered, ()) = tokio::join!(reg.register(&subject, &schema, false), async {
-                post.started().await;
+                post.notified().await;
                 for n in 0..during_post {
                     observe(n).await;
                 }
-                post.release();
+                release.notify_one();
             });
             registered
         };
@@ -456,17 +480,19 @@ async fn an_id_only_registration_keeps_its_excluded_versions_through_recovery() 
                     .await
             }
             Ok(receipt) => {
-                let budget = std::time::Duration::from_secs(1);
+                let budget = time::Duration::from_secs(1);
+                let start = time::Instant::now();
                 let (found, ()) = tokio::join!(
                     reg.registration_version_within(&subject, &schema, false, &receipt, budget),
                     async {
-                        look.started().await;
+                        look.notified().await;
                         for n in during_post..count {
                             observe(n).await;
                         }
+                        assert_eq!(start.elapsed(), time::Duration::ZERO, "{case}");
+                        time::advance(budget + time::Duration::from_millis(1)).await;
                     }
                 );
-                look.release();
                 found
             }
             Err(e) => Err(e),
@@ -478,6 +504,86 @@ async fn an_id_only_registration_keeps_its_excluded_versions_through_recovery() 
             assert!(
                 matches!(outcome, Err(RegistryError::WriterConflict(_))),
                 "{case}: {outcome:?}"
+            );
+        }
+    }
+}
+
+/// A removed sibling revokes an ID-only receipt only if the receipt could
+/// still be that version. Version 3 appears and disappears (by list or by
+/// DELETE) after the active lists narrowed the receipt to another version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_excluded_sibling_does_not_revoke_an_id_only_receipt() {
+    #[derive(Clone, Copy, Debug)]
+    enum Removal {
+        List,
+        Delete,
+    }
+    use Removal::*;
+    // (first list, removal, the registered version is the one that stays)
+    for (first, removal, survives) in [
+        (&[2][..], List, true),
+        (&[2][..], Delete, true),
+        (&[3][..], List, false),
+        (&[3][..], Delete, false),
+    ] {
+        let (gate, hold) = response_gate();
+        let lists = std::sync::atomic::AtomicUsize::new(0);
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("POST", REGISTER) => {
+                    hold();
+                    json!({"id":7})
+                }
+                ("POST", LOOKUP) => {
+                    let mut doc = order();
+                    doc["version"] = json!(if survives { 2 } else { 3 });
+                    doc
+                }
+                ("GET", NUMBERED) => order(),
+                ("GET", REGISTER) => {
+                    if lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        json!(first)
+                    } else {
+                        json!([2])
+                    }
+                }
+                ("DELETE", NUMBERED) => json!(3),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server.url);
+        let subject = Subject::new("orders");
+        let schema = NewSchema::new(SchemaType::Json, "{}");
+        let (registered, ()) = tokio::join!(reg.register(&subject, &schema, false), async {
+            gate.started().await;
+            assert_eq!(reg.versions(&subject, false).await.unwrap(), first);
+            assert_eq!(reg.version(&subject, PIN, false).await.unwrap().id, 7);
+            match removal {
+                List => assert_eq!(reg.versions(&subject, false).await.unwrap(), [2]),
+                Delete => {
+                    reg.delete_version(&subject, PIN, false).await.unwrap();
+                }
+            }
+            gate.release();
+        });
+        let case = format!("{first:?} {removal:?}");
+        // Revoking may already fail the registration itself.
+        let found = match registered {
+            Ok(receipt) => {
+                reg.registration_version(&subject, &schema, false, &receipt)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if survives {
+            assert_eq!(found.expect(&case), Some(2), "{case}");
+        } else {
+            assert!(
+                matches!(found, Err(RegistryError::WriterConflict(_))),
+                "{case}: {found:?}"
             );
         }
     }

@@ -124,3 +124,67 @@ async fn terminal_replies_recheck_the_owner_after_guid_alias_normalization() {
         }
     }
 }
+
+/// The HTTP observer judged the reply against one generation of ID 7. If
+/// another registration disputes it and a read refills it before the live
+/// verification starts, that stale comparison fails without evicting the refill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refill_between_the_observer_and_verification_is_not_evicted() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const SHORT: &str = r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"price","type":"Price"}]}"#;
+    const LONG: &str = r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"price","type":"shop.Price"}]}"#;
+    let refs = json!([{"name":"shop.Price","subject":"price","version":1}]);
+    for refill in [false, true] {
+        let ids = AtomicUsize::new(0);
+        let refs = refs.clone();
+        let server = serve_with(move |method, path, _, _| {
+            let value = match (method, path) {
+                ("GET", "/schemas/ids/7") if ids.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    json!({"schema":SHORT,"references":refs})
+                }
+                ("GET", "/schemas/ids/7") => json!({"schema":r#""boolean""#}),
+                ("GET", "/subjects/price/versions/1") => json!({"subject":"price","version":1,"id":8,
+                    "schema":r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"string"}]}"#}),
+                ("POST", "/subjects/fresh/versions") => {
+                    json!({"subject":"fresh","version":1,"id":7,"schema":LONG,"references":refs})
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, value.to_string(), vec![])
+        })
+        .await;
+        let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        assert_eq!(reg.schema_by_id(".", 7).await.unwrap().schema, SHORT);
+        let mut plan = reg.writer_checks();
+        if refill {
+            plan.after_register = Some(|reg| {
+                Box::pin(async move {
+                    lock(&reg.protected_inputs).invalidate_numeric(&(".".into(), 7));
+                    assert_eq!(
+                        reg.schema_by_id(".", 7).await.unwrap().schema,
+                        r#""boolean""#
+                    );
+                })
+            });
+        }
+        let mut schema = NewSchema::new(SchemaType::Avro, LONG);
+        schema.references =
+            serde_json::from_value(json!([{"name":"shop.Price","subject":"price","version":1}]))
+                .unwrap();
+        let result = plan.register(&Subject::new("fresh"), &schema, false).await;
+        if refill {
+            assert!(
+                matches!(result, Err(RegistryError::WriterConflict(_))),
+                "{result:?}"
+            );
+            // Served from memory: the refill was not evicted.
+            assert_eq!(
+                reg.schema_by_id(".", 7).await.unwrap().schema,
+                r#""boolean""#
+            );
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+        } else {
+            assert_eq!(result.unwrap().id, 7);
+        }
+    }
+}

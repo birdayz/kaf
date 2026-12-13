@@ -285,37 +285,80 @@ const LEAF_ID: i32 = 7;
 
 type Hold = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Avro `int` as ID 7 whose numeric document has GUID A. Subject `u` (same
-/// ID and writer) shows `u_guid` once set. `armed` makes the next read of
-/// `u@latest` wait in `hold`.
-async fn serve_leaf(u_guid: &Guid, armed: &Arc<std::sync::atomic::AtomicBool>, hold: Hold) -> Mock {
-    use std::sync::atomic::Ordering;
-    let (u_guid, armed) = (u_guid.clone(), armed.clone());
-    serve_with(move |method, path, _, _| {
-        let ok = |v: Value| (200, v.to_string(), vec![]);
-        match (method, path) {
-            ("GET", "/schemas/ids/7") => ok(json!({"schema":"\"int\"","guid":GUID_A})),
-            ("GET", "/subjects/u/versions/latest" | "/subjects/u/versions/1")
-                if read(&u_guid).is_some() =>
-            {
-                if path.ends_with("latest") && armed.swap(false, Ordering::SeqCst) {
-                    hold();
+/// Avro `int` as ID 7. Its numeric document has the GUID `numeric`. Each
+/// owner subject (same ID and writer) shows its GUID once set; `post_id`
+/// makes a lookup POST answer with another ID. ID 2 is Avro `string` with
+/// GUID A, whose global GUID endpoint is denied. `armed` makes the next read
+/// of any `latest` wait in `hold`.
+struct Leaf {
+    numeric: Option<&'static str>,
+    owners: Vec<(&'static str, Guid)>,
+    post_id: Option<i32>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    hold: Hold,
+}
+
+fn leaf(numeric: Option<&'static str>, owners: &[&'static str]) -> Leaf {
+    Leaf {
+        numeric,
+        owners: owners.iter().map(|n| (*n, guid(None))).collect(),
+        post_id: None,
+        armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hold: no_hold(),
+    }
+}
+
+impl Leaf {
+    fn owner(&self, name: &str) -> &Guid {
+        &self.owners.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    async fn serve(&self) -> Mock {
+        use std::sync::atomic::Ordering;
+        let (numeric, owners, post_id) = (self.numeric, self.owners.clone(), self.post_id);
+        let (armed, hold) = (self.armed.clone(), self.hold.clone());
+        serve_with(move |method, path, _, _| {
+            let ok = |v: Value| (200, v.to_string(), vec![]);
+            let subject = path
+                .strip_prefix("/subjects/")
+                .map(|rest| rest.split('/').next().unwrap_or_default());
+            let owner = subject.and_then(|s| owners.iter().find(|(n, _)| *n == s));
+            let doc = |name: &str, id: i32, guid: Option<&str>| {
+                with_guid(
+                    json!({"subject":name,"version":1,"id":id,"schema":"\"int\""}),
+                    guid,
+                )
+            };
+            match (method, path, owner) {
+                ("GET", "/schemas/ids/7", _) => ok(with_guid(json!({"schema":"\"int\""}), numeric)),
+                ("GET", "/schemas/ids/2", _) => ok(json!({"schema":"\"string\"","guid":GUID_A})),
+                ("GET", p, _) if p.starts_with("/schemas/guids/") => (
+                    403,
+                    r#"{"error_code":40301,"message":"denied"}"#.into(),
+                    vec![],
+                ),
+                ("GET", p, Some((name, g)))
+                    if read(g).is_some() && (p.ends_with("/latest") || p.ends_with("/1")) =>
+                {
+                    if p.ends_with("latest") && armed.swap(false, Ordering::SeqCst) {
+                        hold();
+                    }
+                    ok(doc(name, LEAF_ID, read(g)))
                 }
-                ok(with_guid(
-                    json!({"subject":"u","version":1,"id":LEAF_ID,"schema":"\"int\""}),
-                    read(&u_guid),
-                ))
+                ("POST", _, Some((name, g))) if post_id.is_some() => {
+                    ok(doc(name, post_id.unwrap(), read(g)))
+                }
+                ("DELETE", p, Some(_)) if p.ends_with("/versions/1") => (200, "1".into(), vec![]),
+                ("DELETE", _, Some(_)) => (200, "[1]".into(), vec![]),
+                _ => (
+                    404,
+                    r#"{"error_code":40401,"message":"none"}"#.into(),
+                    vec![],
+                ),
             }
-            ("DELETE", "/subjects/u/versions/1") => (200, "1".into(), vec![]),
-            ("DELETE", "/subjects/u") => (200, "[1]".into(), vec![]),
-            _ => (
-                404,
-                r#"{"error_code":40401,"message":"none"}"#.into(),
-                vec![],
-            ),
-        }
-    })
-    .await
+        })
+        .await
+    }
 }
 
 async fn leaf_encode(enc: &Encoder) -> Result<Vec<u8>, CodecError> {
@@ -344,9 +387,9 @@ fn no_hold() -> Hold {
 #[tokio::test]
 async fn a_second_owner_of_a_leaf_id_must_agree_on_its_guid() {
     for (second, fails) in [(GUID_B, true), (GUID_A, false)] {
-        let u = guid(None);
-        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server = serve_leaf(&u, &armed, no_hold()).await;
+        let world = leaf(Some(GUID_A), &["u"]);
+        let u = world.owner("u").clone();
+        let server = world.serve().await;
         let reg = client(&server);
         let (held_enc, held_dec) = id_codecs(&reg);
         let first = leaf_encode(&held_enc).await.unwrap();
@@ -416,13 +459,14 @@ async fn another_owner_of_an_imported_id_cannot_collide_with_the_parent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_subject_is_ignored_while_another_request_still_holds_it() {
     use kaf_testkit::registry::response_gate;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     let (gate, hold) = response_gate();
-    let u = guid(Some(GUID_B));
-    let armed = Arc::new(AtomicBool::new(false));
-    let hold: Hold = Arc::new(hold);
-    let server = serve_leaf(&u, &armed, hold).await;
+    let mut world = leaf(Some(GUID_A), &["u"]);
+    world.hold = Arc::new(hold);
+    let (u, armed) = (world.owner("u").clone(), world.armed.clone());
+    *u.lock().unwrap() = Some(GUID_B);
+    let server = world.serve().await;
     let reg = client(&server);
     // A live version with a GUID that contradicts the numeric document.
     reg.version(&Subject::new("u"), Version::Number(1), false)
@@ -447,4 +491,159 @@ async fn a_deleted_subject_is_ignored_while_another_request_still_holds_it() {
     let _ = dec;
     gate.release();
     let _ = waiting.await.unwrap();
+}
+
+/// Provisional owners (no authoritative GUID anywhere) only count while live.
+/// Two contradicting owners of a leaf ID: retiring either, in either order,
+/// leaves the other alone and restores agreement for held and fresh codecs.
+#[tokio::test]
+async fn retiring_a_provisional_owner_restores_the_codecs() {
+    for retire_first in ["u", "v"] {
+        let world = leaf(None, &["u", "v"]);
+        let server = world.serve().await;
+        let reg = client(&server);
+        let (held_enc, held_dec) = id_codecs(&reg);
+        let first = leaf_encode(&held_enc).await.unwrap();
+        *world.owner("u").lock().unwrap() = Some(GUID_B);
+        reg.version(&Subject::new("u"), Version::Latest, false)
+            .await
+            .unwrap();
+        assert_eq!(leaf_encode(&held_enc).await.unwrap(), first);
+        *world.owner("v").lock().unwrap() = Some(GUID_C);
+        reg.version(&Subject::new("v"), Version::Latest, false)
+            .await
+            .unwrap();
+        assert_conflict(&leaf_encode(&held_enc).await.unwrap_err());
+        assert_conflict(&leaf_decode(&held_dec).await.unwrap_err());
+        let (fresh, _) = id_codecs(&reg);
+        assert_conflict(&leaf_encode(&fresh).await.unwrap_err());
+        reg.delete_version(&Subject::new(retire_first), Version::Number(1), false)
+            .await
+            .unwrap();
+        *world.owner(retire_first).lock().unwrap() = None;
+        assert_eq!(
+            leaf_encode(&held_enc).await.unwrap(),
+            first,
+            "held {retire_first}"
+        );
+        let (fresh_enc, fresh_dec) = id_codecs(&reg);
+        assert_eq!(
+            leaf_encode(&fresh_enc).await.unwrap(),
+            first,
+            "fresh {retire_first}"
+        );
+        assert_eq!(leaf_decode(&fresh_dec).await.unwrap(), json!(5));
+    }
+}
+
+/// The only source of an import's GUID is another subject; once that version
+/// is retired, a held parent that failed because of it works again.
+#[tokio::test]
+async fn retiring_the_only_source_of_an_imports_guid_restores_the_parent() {
+    let d = dep(None);
+    let o = owner(5, Some(GUID_B), None);
+    let server = serve_world(o, &d, "dep").await;
+    let reg = client(&server);
+    let enc = encoder(&reg, &o);
+    let selector = SchemaSelector::parse("s", None).unwrap();
+    let held = enc.resolve("t", &selector, false, None).await.unwrap();
+    let first = enc.encode(&held, &record()).unwrap().bytes;
+    *d.x_guid.lock().unwrap() = Some(GUID_B);
+    reg.version(&Subject::new("x"), Version::Latest, false)
+        .await
+        .unwrap();
+    assert_conflict(&enc.encode(&held, &record()).unwrap_err());
+    reg.delete_version(&Subject::new("x"), Version::Number(1), false)
+        .await
+        .unwrap();
+    *d.x_guid.lock().unwrap() = None;
+    assert_eq!(enc.encode(&held, &record()).unwrap().bytes, first, "held");
+    let fresh = enc.resolve("t", &selector, false, None).await.unwrap();
+    assert_eq!(enc.encode(&fresh, &record()).unwrap().bytes, first, "fresh");
+}
+
+/// A lookup whose reply names another ID is rejected, but the cached version
+/// keeps its owner GUID: a fresh ID codec whose numeric document says B still
+/// conflicts with A until the version itself is retired.
+#[tokio::test]
+async fn a_rejected_lookup_keeps_the_cached_owner_guid() {
+    for rejected in [false, true] {
+        let mut world = leaf(Some(GUID_B), &["s"]);
+        world.post_id = Some(if rejected { 8 } else { LEAF_ID });
+        *world.owner("s").lock().unwrap() = Some(GUID_A);
+        let server = world.serve().await;
+        let reg = client(&server);
+        let s = Subject::new("s");
+        reg.version(&s, Version::Number(1), false).await.unwrap();
+        let mut schema = NewSchema::new(SchemaType::Avro, "\"int\"");
+        schema.references.clear();
+        let looked = reg.lookup(&s, &schema, false).await;
+        assert_eq!(looked.is_err(), rejected, "{looked:?}");
+        let (enc, dec) = id_codecs(&reg);
+        let (e, d) = (leaf_encode(&enc).await, leaf_decode(&dec).await);
+        assert!(
+            e.is_err() && d.is_err(),
+            "rejected={rejected}: {e:?} / {d:?}"
+        );
+        assert_conflict(&e.unwrap_err());
+        assert_conflict(&d.unwrap_err());
+        reg.delete_version(&s, Version::Number(1), false)
+            .await
+            .unwrap();
+        *world.owner("s").lock().unwrap() = None;
+        let (enc, dec) = id_codecs(&reg);
+        assert!(
+            leaf_encode(&enc).await.is_ok(),
+            "retired, rejected={rejected}"
+        );
+        assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
+    }
+}
+
+/// A globally disproved version claim stops vetoing ID reads (with the GUID
+/// endpoint denied), and rejecting one claim keeps the peer's: with a second
+/// live owner the numeric document must still agree with it until that peer
+/// alone is retired.
+#[tokio::test]
+async fn a_disproved_claim_is_withdrawn_alone() {
+    for (peer, numeric) in [(false, None), (true, Some(GUID_C))] {
+        let owners: &[&'static str] = if peer { &["v", "u"] } else { &["v"] };
+        let world = leaf(numeric, owners);
+        // Owner v claims A for the int; ID 2 certifies A as a string.
+        *world.owner("v").lock().unwrap() = Some(GUID_A);
+        if peer {
+            *world.owner("u").lock().unwrap() = Some(GUID_B);
+        }
+        let server = world.serve().await;
+        let reg = client(&server);
+        let (enc, _) = id_codecs(&reg);
+        let string = SchemaSelector::parse("id:2", None).unwrap();
+        enc.resolve("t", &string, false, None).await.unwrap();
+        if peer {
+            reg.version(&Subject::new("u"), Version::Latest, false)
+                .await
+                .unwrap();
+        }
+        let rejected = enc
+            .resolve("t", &SchemaSelector::parse("v", None).unwrap(), false, None)
+            .await;
+        assert!(rejected.is_err(), "the global writer disproves v@1");
+        let (fresh, dec) = id_codecs(&reg);
+        let result = leaf_encode(&fresh).await;
+        if peer {
+            // u still claims B while the numeric document says C.
+            assert_conflict(&result.unwrap_err());
+            assert_conflict(&leaf_decode(&dec).await.unwrap_err());
+            reg.delete_version(&Subject::new("u"), Version::Number(1), false)
+                .await
+                .unwrap();
+            *world.owner("u").lock().unwrap() = None;
+            let (fresh, dec) = id_codecs(&reg);
+            assert!(leaf_encode(&fresh).await.is_ok(), "peer retired");
+            assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
+        }
+    }
 }

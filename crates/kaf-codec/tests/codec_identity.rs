@@ -180,7 +180,7 @@ async fn serve_world_late(owner: Owner, dep: &Dep, dep_subject: &'static str, la
                     read(&dep.x_guid),
                 ))
             }
-            ("DELETE", "/subjects/s/versions/1" | "/subjects/t/versions/1") => {
+            ("DELETE", "/subjects/s/versions/1" | "/subjects/t/versions/1" | "/subjects/x/versions/1") => {
                 (200, "1".into(), vec![])
             }
             ("DELETE", "/subjects/s") => (200, "[1]".into(), vec![]),

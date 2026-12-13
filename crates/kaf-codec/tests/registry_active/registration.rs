@@ -895,3 +895,238 @@ async fn registration_version_checks_evidence_missing_when_the_post_completed() 
         }
     }
 }
+
+fn avro_order(field_type: &str, field: &str) -> (NewSchema, Value) {
+    let text = json!({"type":"record", "name":"Order", "namespace":"shop",
+        "fields":[{"name":field, "type":field_type}]})
+    .to_string();
+    let mut schema = NewSchema::new(SchemaType::Avro, text);
+    schema.references.push(Reference {
+        name: "shop.Price".into(),
+        subject: "price".into(),
+        version: 1,
+    });
+    let writer =
+        json!({"schemaType":"AVRO", "schema":schema.schema, "references":schema.references});
+    (schema, writer)
+}
+
+fn targets(mock: &Mock) -> Vec<String> {
+    let requests = mock.recorded.requests.lock().unwrap();
+    requests
+        .iter()
+        .map(|r| r.split_once(" HTTP/").unwrap().0.to_string())
+        .collect()
+}
+
+/// The price child is never read while registering a cold Avro writer. A
+/// later numeric read may spell the same type with the short name; that is
+/// the same writer, and only a real change is a conflict. Missing compiler
+/// inputs are never a contradiction.
+#[tokio::test]
+async fn a_cold_avro_receipt_compares_a_later_numeric_spelling_with_its_imports() {
+    const ID: &str = "/schemas/ids/7";
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let price = json!({"subject":"price", "version":1, "id":5, "schemaType":"AVRO",
+        "schema":json!({"type":"record", "name":"Price", "namespace":"shop", "fields":[]}).to_string()});
+    // (POST reply, later numeric spelling, same writer)
+    let ids = json!({"id":7});
+    let mut exact = order_replies(&writer).0;
+    exact["subject"] = json!("orders");
+    let mut omitted = exact.clone();
+    omitted.as_object_mut().unwrap().remove("schema");
+    omitted.as_object_mut().unwrap().remove("references");
+    for (case, reply) in [
+        ("ID only", ids),
+        ("numbered exact", exact),
+        ("numbered omitted", omitted),
+    ] {
+        for (read, same) in [
+            (avro_order("Price", "price").0, true),
+            (avro_order("shop.Price", "price").0, true),
+            (avro_order("Price", "cost").0, false),
+        ] {
+            let numbered = reply.get("version").is_some();
+            let (reply, price, read_doc, found) = (
+                reply.clone(),
+                price.clone(),
+                json!({"schemaType":"AVRO", "schema":read.schema, "references":read.references}),
+                order_replies(&writer).1,
+            );
+            let mock = serve_with(move |method, path, _, _| {
+                let reply = match (method, path) {
+                    ("POST", REGISTER) => reply.clone(),
+                    ("POST", LOOKUP) => found.clone(),
+                    ("GET", ID) => read_doc.clone(),
+                    ("GET", PRICE) => price.clone(),
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, reply.to_string(), vec![])
+            })
+            .await;
+            let reg = client(&mock.url);
+            let receipt = reg.register(&orders, &schema, false).await.unwrap();
+            assert_eq!(receipt.version.is_some(), numbered, "{case}");
+            reg.schema_by_id(".", 7).await.unwrap();
+            let result = reg
+                .registration_version(&orders, &schema, false, &receipt)
+                .await;
+            let case = format!("{case}, same={same}, read={}", read.schema);
+            let seen = targets(&mock);
+            let count = |t: &str| seen.iter().filter(|s| s.as_str() == t).count();
+            assert_eq!(
+                count("POST /subjects/orders/versions"),
+                1,
+                "{case}: {seen:?}"
+            );
+            assert_eq!(count("GET /schemas/ids/7"), 1, "{case}: {seen:?}");
+            // At most one read of the child, never a second numeric read.
+            assert!(
+                count("GET /subjects/price/versions/1") <= 1,
+                "{case}: {seen:?}"
+            );
+            if same {
+                assert_eq!(result.expect(&case), Some(3), "{case}: {seen:?}");
+                assert_eq!(
+                    count("POST /subjects/orders"),
+                    usize::from(!numbered),
+                    "{case}"
+                );
+            } else {
+                let error = result.expect_err(&case);
+                assert!(error.is_writer_error(), "{case}: {error:?}");
+            }
+        }
+    }
+}
+
+/// Import plans reuse their WriterChecks, whereas a cloned receipt can be
+/// checked on a fresh plan. Both must retain the transitive version tokens.
+#[tokio::test]
+async fn a_cold_avro_receipt_pins_late_imports_across_plans() {
+    const ID: &str = "/schemas/ids/7";
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let reply = order_replies(&writer).0;
+    let writer = json!({"schema":schema.schema,"references":schema.references});
+    let alias = avro_order("Price", "price").1;
+    let price = json!({"subject":"price", "id":5, "version":1, "schemaType":"AVRO",
+        "references":[{"name":"shop.Currency", "subject":"currency", "version":1}],
+        "schema":json!({"type":"record", "name":"Price", "namespace":"shop",
+            "fields":[{"name":"currency", "type":"shop.Currency"}]}).to_string()});
+    let currency = json!({"subject":"currency", "id":4, "version":1, "schemaType":"AVRO",
+        "schema":json!({"type":"record", "name":"Currency", "namespace":"shop", "fields":[]}).to_string()});
+    let mock = serve(vec![
+        route("POST", REGISTER, 200, &reply.to_string()),
+        route("GET", ID, 200, &alias.to_string()),
+        route("GET", PRICE, 200, &price.to_string()),
+        route("GET", CURRENCY, 200, &currency.to_string()),
+        route("DELETE", CURRENCY, 200, "1"),
+    ])
+    .await;
+    let reg = client(&mock.url);
+    let mut plan = reg.writer_checks();
+    let receipt = plan.register(&orders, &schema, false).await.unwrap();
+    let copy = receipt.clone();
+    reg.schema_by_id(".", 7).await.unwrap();
+    let wrong = reg
+        .registration_version(&Subject::new("other"), &schema, false, &copy)
+        .await;
+    assert!(wrong.unwrap_err().is_writer_error());
+    let mut calls = vec![("POST", REGISTER), ("GET", ID)];
+    assert_requests(&mock, &calls, &writer);
+    assert_eq!(
+        plan.registration_version(&orders, &schema, false, &receipt)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        reg.registration_version(&orders, &schema, false, &copy)
+            .await
+            .unwrap(),
+        Some(3)
+    );
+    calls.extend([("GET", PRICE), ("GET", CURRENCY)]);
+    assert_requests(&mock, &calls, &writer);
+    reg.delete_version(&Subject::new("currency"), Version::Number(1), false)
+        .await
+        .unwrap();
+    let stale = reg
+        .registration_version(&orders, &schema, false, &copy)
+        .await;
+    assert_stale(stale.unwrap_err(), CURRENCY);
+    calls.push(("DELETE", CURRENCY));
+    assert_requests(&mock, &calls, &writer);
+}
+
+/// Recovery compares the schema it is given with the one that was
+/// registered: another text or other references under the same ID are not
+/// the registered writer, even when nothing numeric was read.
+#[tokio::test]
+async fn recovery_rejects_a_changed_submission_without_a_numeric_read() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = order_with_price();
+    let mut other_text = schema.clone();
+    other_text.schema = r#"{"type":"string"}"#.into();
+    other_text.references.clear();
+    let mut other_ref = schema.clone();
+    other_ref.references[0].version = 2;
+    let mut renamed = schema.clone();
+    renamed.references[0].name = "other.json".into();
+    let (full, _) = order_replies(&writer);
+    for (numbered, reply) in [(false, json!({"id":7})), (true, full)] {
+        let mock = serve_with(move |method, path, _, body| {
+            let reply = match (method, path) {
+                ("POST", REGISTER) if numbered => reply.clone(),
+                ("POST", REGISTER) => json!({"id":7}),
+                // A lookup echoes whatever it was asked about, under the same ID.
+                ("POST", LOOKUP) => {
+                    let mut echo: Value = serde_json::from_str(body).unwrap();
+                    echo["subject"] = json!("orders");
+                    echo["version"] = json!(4);
+                    echo["id"] = json!(7);
+                    echo
+                }
+                ("GET", PRICE) => json_price(1),
+                ("GET", OTHER_PRICE) => json_price(2),
+                ("GET", "/subjects/currency/versions/1") => {
+                    serde_json::from_str(&currency()).unwrap()
+                }
+                ("GET", "/subjects/currency/versions/2") => {
+                    serde_json::from_str(&currency()).unwrap()
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&mock.url);
+        let receipt = reg.register(&orders, &schema, false).await.unwrap();
+        for (case, changed) in [
+            ("text", &other_text),
+            ("version", &other_ref),
+            ("name", &renamed),
+        ] {
+            let result = reg
+                .registration_version(&orders, changed, false, &receipt)
+                .await;
+            assert!(
+                matches!(&result, Err(e) if e.is_writer_error()),
+                "numbered={numbered} {case}: {result:?}"
+            );
+        }
+        // Control: the registered schema recovers a version.
+        let version = reg
+            .registration_version(&orders, &schema, false, &receipt)
+            .await
+            .unwrap();
+        assert!(version.is_some(), "numbered={numbered}");
+        let seen = targets(&mock);
+        assert!(
+            !seen.iter().any(|t| t.starts_with("GET /schemas/ids/")),
+            "{seen:?}"
+        );
+    }
+}

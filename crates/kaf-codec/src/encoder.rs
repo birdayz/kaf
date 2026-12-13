@@ -396,7 +396,7 @@ impl Encoder {
         let mut fallback_aliases = None;
         let (read, version, effective, unreadable) = if register {
             let r = checks
-                .register(&subject, schema, self.opts.normalize)
+                .register_for_encoding(&subject, schema, self.opts.normalize)
                 .await?;
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
@@ -437,7 +437,10 @@ impl Encoder {
             }
             (read, r.version, effective, local.is_none())
         } else {
-            match checks.lookup(&subject, schema, self.opts.normalize).await {
+            match checks
+                .lookup_for_encoding(&subject, schema, self.opts.normalize)
+                .await
+            {
                 Ok(v) => {
                     let mut effective = v.to_schema();
                     let (read, local) = self.local_writer(&subject.context, v.id).await?;

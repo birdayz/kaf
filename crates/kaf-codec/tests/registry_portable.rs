@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use kaf_codec::registry::{NewSchema, Reference};
 use kaf_codec::{
-    Compiled, DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, RegistryClient,
-    RegistryConfig, RegistryError, SchemaSelector, SchemaType, Subject, Version,
+    Compiled, DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, IdPlacement,
+    RegistryClient, RegistryConfig, RegistryError, SchemaSelector, SchemaType, Subject, Version,
 };
-use kaf_testkit::registry::{Mock, route, serve};
+use kaf_testkit::registry::{Mock, response_gate, route, serve, serve_with};
 use serde_json::{Value, json};
 
 const REGISTER: &str = "/subjects/:.dst:mid/versions";
@@ -453,5 +453,258 @@ async fn formatting_only_is_portable_and_readback_warms_the_exact_pin() {
                 .count(),
             1
         );
+    }
+}
+
+const GUID: &str = "6e505ab6-b6f3-6e9d-c1ad-4114614a3806";
+const PARENT: &str = r#"{"$ref":"dir/mid.json"}"#;
+
+fn guided(text: &str) -> Value {
+    let mut doc = stored(text);
+    doc["guid"] = GUID.into();
+    doc
+}
+
+/// mid@5 (ID 11, GUID G, relative spelling) and a parent (ID 12) importing it
+/// as dir/mid.json. `global` is what the GUID endpoint says G is.
+async fn guid_world(global: &'static str) -> Mock {
+    let relative = guided(RELATIVE);
+    let global = json!({"schemaType":"JSON","schema":global,"guid":GUID,
+        "references":stored(RELATIVE)["references"]});
+    serve_with(move |method, path, _, _| {
+        let ok = |v: Value| (200, v.to_string(), vec![]);
+        match (method, path) {
+            ("GET", NUMBERED | LATEST) => ok(relative.clone()),
+            ("GET", "/contexts/.dst/schemas/ids/11") => {
+                ok(json!({"schemaType":"JSON","schema":RELATIVE,"guid":GUID,
+                    "references":relative["references"]}))
+            }
+            ("GET", p) if p.ends_with("/schemas/ids/12") => {
+                ok(json!({"schemaType":"JSON","schema":PARENT,
+                    "references":[reference("dir/mid.json", ":.dst:mid", 5)]}))
+            }
+            ("GET", p) if p.ends_with("/schemas/ids/11/versions") => {
+                ok(json!([{"subject":"mid","version":5}]))
+            }
+            ("GET", p) if p.ends_with("/schemas/ids/12/versions") => {
+                ok(json!([{"subject":"parent","version":1}]))
+            }
+            ("GET", p) if p == format!("/schemas/guids/{GUID}") => ok(global.clone()),
+            ("GET", "/subjects/:.dst:integer/versions/1") => ok(
+                json!({"subject":":.dst:integer","version":1,"id":2,"schemaType":"JSON",
+                    "schema":r#"{"type":"integer"}"#}),
+            ),
+            ("GET", "/subjects/:.dst:string/versions/1") => ok(
+                json!({"subject":":.dst:string","version":1,"id":3,"schemaType":"JSON",
+                    "schema":r#"{"type":"string"}"#}),
+            ),
+            _ => (
+                404,
+                r#"{"error_code":40401,"message":"none"}"#.into(),
+                vec![],
+            ),
+        }
+    })
+    .await
+}
+
+/// Reading a standalone writer's numeric ID or GUID certifies it only for
+/// standalone use. When the registry also discloses it with a rooted
+/// spelling, the import under dir/ differs in meaning, however the reads are
+/// ordered and whether the parent was prepared before or after them; a
+/// formatting-only disclosure changes nothing.
+#[tokio::test]
+async fn a_rooted_disclosure_of_a_standalone_writer_rejects_its_import() {
+    // The reads that certify the standalone writer, in order.
+    let orders: [&[&str]; 3] = [
+        &["id:11"],
+        &["guid:6e505ab6-b6f3-6e9d-c1ad-4114614a3806", "id:11"],
+        &["id:11", "guid:6e505ab6-b6f3-6e9d-c1ad-4114614a3806"],
+    ];
+    for (global, changes_meaning) in [(ROOTED, true), (FORMATTED, false)] {
+        for reads in orders {
+            for parent_first in [false, true] {
+                let server = guid_world(global).await;
+                let mut config = RegistryConfig::new(&server.url);
+                config.context = ".dst".into();
+                let reg = Arc::new(RegistryClient::new(config).unwrap());
+                let enc = Encoder::new(
+                    reg.clone(),
+                    EncoderOptions {
+                        validate: true,
+                        ..Default::default()
+                    },
+                );
+                let case = format!("{global} {reads:?} parent_first={parent_first}");
+                let parent_selector = SchemaSelector::Id(12);
+                let held = if parent_first {
+                    Some(
+                        enc.resolve("t", &parent_selector, false, None)
+                            .await
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                let guid_enc = Encoder::new(
+                    reg.clone(),
+                    EncoderOptions {
+                        placement: IdPlacement::PrefixGuid,
+                        validate: true,
+                        ..Default::default()
+                    },
+                );
+                for read in reads {
+                    let selector = SchemaSelector::parse(read, None).unwrap();
+                    guid_enc
+                        .resolve("t", &selector, false, None)
+                        .await
+                        .unwrap_or_else(|e| panic!("{case}: {read}: {e}"));
+                }
+                let fresh = enc.resolve("t", &parent_selector, false, None).await;
+                let mut results: Vec<String> = Vec::new();
+                for (what, parent) in [("held", held.map(Ok)), ("fresh", Some(fresh))]
+                    .into_iter()
+                    .filter_map(|(what, p)| p.map(|p| (what, p)))
+                {
+                    match parent.and_then(|p| enc.encode(&p, &json!(42))) {
+                        Ok(_) => assert!(!changes_meaning, "{case}: {what} accepted the import"),
+                        Err(err) => {
+                            assert!(changes_meaning, "{case}: {what}: {err}");
+                            assert!(
+                                err.to_string().contains("conflicting writers"),
+                                "{case}: {err}"
+                            );
+                            results.push(what.into());
+                        }
+                    }
+                }
+                if changes_meaning {
+                    assert!(!results.is_empty(), "{case}");
+                }
+                // The standalone writer itself stays usable.
+                let root = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+                let root = enc.resolve("t", &root, false, None).await.unwrap();
+                enc.encode(&root, &json!("ok")).unwrap();
+            }
+        }
+    }
+}
+
+/// A registration abandoned by its caller completes later with a rooted
+/// spelling of the relative writer. Equal as standalone documents, they
+/// differ under a parent: the held parent and the numeric proof expire, a
+/// fresh standalone retry works. A formatting-only spelling is the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_registration_that_returns_a_rooted_spelling_expires_the_parents() {
+    for (late, expired) in [(ROOTED, true), (FORMATTED, false)] {
+        let (gate, hold) = response_gate();
+        let refs = stored(RELATIVE)["references"].clone();
+        // What the registry stores; it becomes the late spelling once the
+        // abandoned registration is answered.
+        let current = Arc::new(std::sync::Mutex::new(RELATIVE));
+        let stored_text = current.clone();
+        let server = serve_with(move |method, path, _, _| {
+            let ok = |v: Value| (200, v.to_string(), vec![]);
+            let text = *stored_text.lock().unwrap();
+            match (method, path) {
+                ("POST", REGISTER) => {
+                    hold();
+                    ok(
+                        json!({"id":11,"version":5,"schemaType":"JSON","schema":late,
+                        "references":refs}),
+                    )
+                }
+                ("GET", NUMBERED | LATEST) => ok(stored(text)),
+                ("GET", "/contexts/.dst/schemas/ids/11") => {
+                    ok(json!({"schemaType":"JSON","schema":text,"references":refs}))
+                }
+                ("GET", p) if p.ends_with("/schemas/ids/12") => {
+                    ok(json!({"schemaType":"JSON","schema":PARENT,
+                        "references":[reference("dir/mid.json", ":.dst:mid", 5)]}))
+                }
+                ("GET", p) if p.ends_with("/schemas/ids/55") => ok(json!({"schema":"\"int\""})),
+                ("GET", p) if p.ends_with("/schemas/ids/55/versions") => {
+                    ok(json!([{"subject":"marker-value","version":1}]))
+                }
+                ("GET", "/subjects/:.dst:integer/versions/1") => ok(
+                    json!({"subject":":.dst:integer","version":1,"id":2,"schemaType":"JSON",
+                        "schema":r#"{"type":"integer"}"#}),
+                ),
+                ("GET", "/subjects/:.dst:string/versions/1") => ok(
+                    json!({"subject":":.dst:string","version":1,"id":3,"schemaType":"JSON",
+                        "schema":r#"{"type":"string"}"#}),
+                ),
+                _ => (
+                    404,
+                    r#"{"error_code":40401,"message":"none"}"#.into(),
+                    vec![],
+                ),
+            }
+        })
+        .await;
+        let mut config = RegistryConfig::new(&server.url);
+        config.context = ".dst".into();
+        let reg = Arc::new(RegistryClient::new(config).unwrap());
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                validate: true,
+                ..Default::default()
+            },
+        );
+        let parent = enc
+            .resolve("t", &SchemaSelector::Id(12), false, None)
+            .await
+            .unwrap();
+        let frame = enc.encode(&parent, &json!(42)).unwrap();
+        let root_selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+        let root = enc.resolve("t", &root_selector, false, None).await.unwrap();
+        let at_root = enc.encode(&root, &json!("ok")).unwrap();
+
+        let subject = Subject::in_context("mid", "dst");
+        let file = mid();
+        tokio::select! {
+            result = reg.register(&subject, &file, false) => panic!("expected a held POST: {result:?}"),
+            () = gate.started() => (),
+        }
+        // An unrelated owner cached after the cancellation signals the end of
+        // the detached attempt.
+        let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+        let marker = [0, 0, 0, 0, 55, 2];
+        decoder.prepare::<&str, &[u8]>(&[], &marker, false).await;
+        let owner = || {
+            decoder
+                .decode_prepared::<&str, &[u8]>("marker", &[], &marker, false)
+                .unwrap()
+                .unwrap()
+                .schema
+                .unwrap()
+                .subject
+        };
+        *current.lock().unwrap() = late;
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while owner().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached registration did not finish");
+
+        let case = format!("late {late}");
+        assert_eq!(enc.encode(&parent, &json!(42)).is_err(), expired, "{case}");
+        if expired {
+            let err = enc.encode(&parent, &json!(42)).unwrap_err();
+            assert!(
+                err.to_string().contains("conflicting writers") || err.registry().is_some(),
+                "{case}: {err}"
+            );
+        } else {
+            assert_eq!(enc.encode(&parent, &json!(42)).unwrap(), frame, "{case}");
+        }
+        // A fresh standalone retry resolves the writer and frames it as before.
+        let fresh = enc.resolve("t", &root_selector, false, None).await.unwrap();
+        assert_eq!(enc.encode(&fresh, &json!("ok")).unwrap(), at_root, "{case}");
     }
 }
