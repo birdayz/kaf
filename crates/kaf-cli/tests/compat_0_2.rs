@@ -754,8 +754,12 @@ fn partitions_of(sb: &Sandbox, topic: &str) -> u32 {
 #[test]
 fn version_and_help() {
     let sb = Sandbox::new(None);
-    let v = sb.run(&["--version"], b"");
-    assert!(v.ok() && v.out.starts_with("kaf "), "{}{}", v.out, v.err);
+    assert_eq!(env!("CARGO_PKG_VERSION_MAJOR"), "1");
+    for flag in ["--version", "-V"] {
+        let v = sb.run(&[flag], b"");
+        assert!(v.ok(), "{flag}: {}", v.err);
+        assert_eq!(v.out.trim_end(), concat!("kaf ", env!("CARGO_PKG_VERSION")));
+    }
     let h = sb.run(&["--help"], b"");
     for c in [
         "config",

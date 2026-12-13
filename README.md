@@ -67,7 +67,15 @@ run this in a separate terminal and wait for Kafka to start:
 docker run --rm -p 127.0.0.1:9092:9092 apache/kafka:4.1.1
 ```
 
-If you already use kaf, check `kaf config current-context` before writing to a cluster.
+In a new shell, clear connection overrides and use an empty config so the examples
+write to the local broker, not a saved cluster. Close this shell when you finish.
+
+```sh
+unset KAF_CLUSTER KAF_BROKERS KAF_VIA KAF_SCHEMA_REGISTRY KAF_KUBECTL_PLUGIN
+KAF_CONFIG=$(mktemp) || exit 1
+export KAF_CONFIG
+```
+
 Create a topic, send an order and extract its key with [jq](https://jqlang.org/):
 
 <!-- check -->

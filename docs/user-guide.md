@@ -8,10 +8,18 @@ See [release channels](releasing.md#channels) for packaging details.
 
 ## Working with records
 
-Run these examples in order on a fresh [test broker](../README.md#quick-start). With no
-configuration, kaf connects to `localhost:9092`. If you have saved clusters, check the
-current one with `kaf config current-context` before writing any data. The examples show
-piped output. The pipelines use [jq](https://jqlang.org/).
+Start a fresh [test broker](../README.md#quick-start) on `localhost:9092`. These examples
+write records and commit group offsets. In a new shell, clear connection overrides and
+use an empty config so writes cannot go to a saved cluster:
+
+```sh
+unset KAF_CLUSTER KAF_BROKERS KAF_VIA KAF_SCHEMA_REGISTRY KAF_KUBECTL_PLUGIN
+KAF_CONFIG=$(mktemp) || exit 1
+export KAF_CONFIG
+```
+
+Run the examples in order in this shell, then close it. They show piped output and use
+[jq](https://jqlang.org/).
 
 [Topics](#topics-and-records) · [Pipelines](#pipelines) · [Consumer groups](#consumer-groups) · [Schema Registry](#schema-registry) · [Output formats](#output-formats)
 
@@ -85,7 +93,7 @@ records from early Rust builds can move message indexes from the key into its sc
 To copy the original key, value and header bytes without decoding, create a destination
 with the same number of partitions:
 
-<!-- check -->
+<!-- check replay -->
 ```console
 $ kaf topic create orders-copy -p 3
 $ kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl
@@ -131,9 +139,10 @@ keep Kafka running and start Redpanda in a separate terminal for its Schema Regi
 docker run --rm -p 127.0.0.1:18081:8081 redpandadata/redpanda:v26.2.7 redpanda start --mode dev-container --smp 1
 ```
 
-In a fresh shell, start in an empty directory. Download the example schemas and point kaf
-at the test registry:
+In the [local test shell](#working-with-records), change to an empty directory. Download
+the example schemas and point kaf at the test registry:
 
+<!-- check sr -->
 ```sh
 for file in payment.avsc refund.proto customer.json; do
   curl -fsSLO "https://raw.githubusercontent.com/birdayz/kaf/master/examples/schemas/$file"
@@ -230,15 +239,13 @@ schemas, but it doesn't encrypt or decrypt data.
 it can publish the literal text `<encrypted>`. Use `consume --exact -o jsonl` to copy the
 original bytes without decoding or masking them.
 
-Remove the local override before checking other clusters or installing the MCP server:
+Close the local test shell to restore your usual config and registry settings.
 
-```sh
-unset KAF_SCHEMA_REGISTRY
-```
-
-**Backups and migration.** Export to a fresh, private directory. The schema inspector
-redacts sensitive properties and summarizes rules, but backup files contain full contracts.
-Preview an import before registering the active versions in the destination context:
+**Backups and migration.** This example needs a registry with contexts, such as Confluent
+Schema Registry. Select the registry you want to migrate and replace `billing` and `staging`
+with the source and destination contexts. Use a fresh, private directory: the schema
+inspector redacts sensitive properties and summarizes rules, but backup files contain
+full contracts. Check the dry run before registering the active versions in the destination:
 
 ```sh
 kaf schema export ./billing-backup --context billing

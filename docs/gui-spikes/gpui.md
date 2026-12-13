@@ -10,7 +10,8 @@ The native app uses [GPUI](https://gpui.rs) and shares cluster profiles with the
 
 The [stable 0.2 CLI](../../README.md#install) doesn’t include the desktop app. To install the
 kaf 1.0 alpha with the desktop app, use [Rust](https://rustup.rs/) 1.95 or newer. On Linux,
-install the [GPUI development packages](../../scripts/ci/gpui-deps.sh) first.
+install the packages listed in [gpui-deps.sh](../../scripts/ci/gpui-deps.sh) with your
+package manager. The list uses Ubuntu package names.
 
 ```sh
 cargo install --git https://github.com/birdayz/kaf --locked kaf kaf-app-gpui

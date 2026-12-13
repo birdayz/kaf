@@ -5,7 +5,8 @@ Marked examples are fenced ```console blocks preceded by an HTML comment:
 
   <!-- check -->        run the commands ("$ cmd" lines) and compare the output
   <!-- check run -->    run the commands, only require exit status 0
-  <!-- check sr -->     like check, needs a Schema Registry (KAF_TEST_SCHEMA_REGISTRY)
+  <!-- check sr -->     registry commands or the schema download loop (KAF_TEST_SCHEMA_REGISTRY)
+  <!-- check replay --> compare the exact records in orders and orders-copy after the pipeline
   <!-- check yaml -->   a ```yaml block: must load as a kaf config (kaf config view)
 
 Everything else in the block is the expected output. The comparison ignores differences in
@@ -21,6 +22,7 @@ Without KAF_TEST_BROKERS the script says so and exits 0 (like the integration te
 It fails when no example ran, when the number of "<!-- check" markers differs from the number
 of blocks it parsed, and, with CI set, when an "sr" example would be skipped.
 """
+import json
 import os
 import re
 import shutil
@@ -41,19 +43,18 @@ def main() -> int:
         print("check-readme: KAF_TEST_BROKERS is not set, skipping")
         return 0
     registry = os.environ.get("KAF_TEST_SCHEMA_REGISTRY")
-    kaf = os.environ.get("KAF") or shutil.which("kaf")
+    override = os.environ.get("KAF")
+    kaf = shutil.which(override or "kaf")
+    if not kaf and not override:
+        kaf = shutil.which(str(ROOT / "target/debug/kaf")) or shutil.which(str(ROOT / "target/release/kaf"))
     if not kaf:
-        for cand in ("target/debug/kaf", "target/release/kaf"):
-            if (ROOT / cand).exists():
-                kaf = str(ROOT / cand)
-                break
-    if not kaf:
-        print("check-readme: no kaf binary (set KAF=...)", file=sys.stderr)
+        print(f"check-readme: no executable {override or 'kaf'} (set KAF=...)", file=sys.stderr)
         return 1
+    kaf = os.path.abspath(kaf)
 
     # Each document starts with a fresh cluster namespace and empty config.
     files = [Path(sys.argv[1])] if len(sys.argv) > 1 else [ROOT / "README.md", ROOT / "docs/user-guide.md"]
-    return max(check(path, str(Path(kaf).resolve()), brokers, registry) for path in files)
+    return max(check(path, kaf, brokers, registry) for path in files)
 
 
 def check(readme: Path, kaf: str, brokers: str, registry) -> int:
@@ -73,9 +74,9 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
     home = tempfile.mkdtemp(prefix="check-readme-")
     bindir = Path(home) / "bin"
     bindir.mkdir()
-    (bindir / "kaf").symlink_to(Path(kaf).resolve())
+    (bindir / "kaf").symlink_to(kaf)
     env = dict(os.environ, HOME=home, PATH=f"{bindir}:{os.environ['PATH']}", NO_COLOR="1", TERM="dumb")
-    for var in ("KAF_CONFIG", "KAF_CLUSTER", "KAF_BROKERS", "KAF_SCHEMA_REGISTRY", "KAF_VIA"):
+    for var in ("KAF_CONFIG", "KAF_CLUSTER", "KAF_BROKERS", "KAF_SCHEMA_REGISTRY", "KAF_VIA", "KAF_KUBECTL_PLUGIN"):
         env.pop(var, None)
     if brokers != "localhost:9092":  # zero config means localhost:9092; anything else is passed in
         env["KAF_BROKERS"] = brokers
@@ -84,11 +85,6 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
 
     require_sr = bool(os.environ.get("CI"))
     try:
-        # Use the same files the guide downloads, from this revision rather than the network.
-        if registry:
-            for schema in (ROOT / "examples/schemas").glob("*"):
-                if schema.is_file():
-                    shutil.copyfile(schema, Path(home) / schema.name)
         for flag, lang, body in blocks:
             flag = flag.strip()
             if flag == "sr" and not registry:
@@ -99,6 +95,9 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
                 skipped += 1
                 continue
             ran += 1
+            if lang == "sh" and flag == "sr":
+                failures += check_downloads(body, env)
+                continue
             if lang == "yaml":
                 cfg = Path(home) / "check.yaml"
                 cfg.write_text(body)
@@ -109,9 +108,13 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
                     print(f"FAIL yaml block:\n{body}\n{p.stderr}")
                 continue
             failures += run_console(body, flag, sr_env if flag == "sr" else env, rename)
+            if flag == "replay":
+                failures += check_replay(env, rename("orders"), rename("orders-copy"))
     finally:
-        cleanup(kaf, sr_env, prefix, registry)
-        shutil.rmtree(home, ignore_errors=True)
+        try:
+            cleanup(kaf, sr_env, prefix, registry)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
     print(f"{readme.name}: ran {ran}, {skipped} skipped (no registry), {failures} failed")
     if ran == 0:
         print(f"{readme.name}: no example ran", file=sys.stderr)
@@ -122,8 +125,49 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
 def parse_blocks(text):
     """(blocks, number of markers); a block is (flag, language, body)."""
     text = text.replace("\r\n", "\n")
-    blocks = re.findall(r"<!-- check( run| sr| yaml)? -->\n```(console|yaml)\n(.*?)```", text, re.S)
+    blocks = re.findall(r"<!-- check( run| sr| replay| yaml)? -->\n```(console|sh|yaml)\n(.*?)```", text, re.S)
     return blocks, len(re.findall(r"<!-- check\b", text))
+
+
+def check_downloads(body, env) -> int:
+    # Run the guide's loop offline. Only documented URLs map to this revision's files.
+    shim = r'''
+    curl() {
+        local file=${2##*/}
+        [[ $# == 2 && $1 == -fsSLO && $2 == "https://raw.githubusercontent.com/birdayz/kaf/master/examples/schemas/$file" ]] || return 1
+        cp "$SCHEMAS/$file" .
+    }
+    '''
+    verify = '\n[[ $(printenv KAF_SCHEMA_REGISTRY) == http://localhost:18081 ]]'
+    p = subprocess.run(["bash", "-euc", shim + body + verify], cwd=env["HOME"],
+                       env=dict(env, SCHEMAS=str(ROOT / "examples/schemas")), stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        print("FAIL: schema downloads or registry setup")
+        return 1
+    return 0
+
+
+def check_replay(env, source, destination) -> int:
+    def run(*args):
+        return subprocess.run(["kaf", *args], env=env, cwd=env["HOME"], check=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True).stdout
+
+    def records(topic):
+        rows = [json.loads(line) for line in run("consume", topic, "--exact", "-o", "jsonl").splitlines()]
+        if len(rows) != 2 or any(row.pop("topic") != topic for row in rows):
+            raise ValueError(f"expected two records from {topic}")
+        return sorted(rows, key=lambda row: (row["partition"], row["offset"]))
+
+    try:
+        topics = json.loads(run("topics", "-o", "json"))
+        if not any(t["name"] == destination and t["partitions"] == 3 for t in topics):
+            raise ValueError(f"expected three partitions on {destination}")
+        if records(source) != records(destination):
+            raise ValueError(f"records in {destination} differ from {source}")
+    except (subprocess.CalledProcessError, ValueError, KeyError) as e:
+        print(f"FAIL: exact replay: {e}")
+        return 1
+    return 0
 
 
 def run_console(body, flag, env, rename) -> int:
@@ -138,7 +182,7 @@ def run_console(body, flag, env, rename) -> int:
         return 1
     bad = 0
     for cmd, expected in cmds:
-        p = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True,
+        p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], env=env, capture_output=True, text=True,
                            cwd=env["HOME"], stdin=subprocess.DEVNULL)
         actual = (p.stdout + p.stderr).splitlines()
         if p.returncode != 0:
@@ -183,10 +227,10 @@ def matches(expected, actual) -> bool:
 
 def cleanup(kaf, env, prefix, registry) -> None:
     def run(*args):
-        subprocess.run([kaf, *args], env=env, capture_output=True, stdin=subprocess.DEVNULL)
+        subprocess.run([kaf, *args], env=env, cwd=env["HOME"], capture_output=True, stdin=subprocess.DEVNULL)
 
     run("topic", "delete", f"{prefix}-*", "-y")
-    groups = subprocess.run([kaf, "groups", "-o", "name"], env=env, capture_output=True, text=True,
+    groups = subprocess.run([kaf, "groups", "-o", "name"], env=env, cwd=env["HOME"], capture_output=True, text=True,
                             stdin=subprocess.DEVNULL).stdout.split()
     for group in groups:
         if group.startswith(prefix + "-"):
