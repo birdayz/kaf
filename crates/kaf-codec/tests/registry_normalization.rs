@@ -12,8 +12,7 @@ use kaf_codec::{
 use kaf_testkit::registry::serve_with;
 use serde_json::json;
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
+use kaf_testkit::registry::response_gate;
 
 const REGISTER: &str = "/subjects/orders/versions";
 const NUMBERED: &str = "/subjects/orders/versions/1";
@@ -34,7 +33,7 @@ async fn deferred_avro_normalization_retains_the_original_dependency_until_publi
             version: 1,
         });
         let refs = order.references.clone();
-        let (gate, hold) = response_gate::response_gate();
+        let (gate, hold) = response_gate();
         let first = AtomicBool::new(true);
         let mock = serve_with(move |method, path, _, _| {
             let reply = match (method, path) {

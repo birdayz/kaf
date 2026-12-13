@@ -12,9 +12,7 @@ use kaf_codec::{
 use kaf_testkit::registry::{Mock, Response, route, serve, serve_with};
 use serde_json::{Value, json};
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
-use response_gate::response_gate;
+use kaf_testkit::registry::response_gate;
 
 const A: &str = "01010101-0101-0101-0101-010101010101";
 const B: &str = "02020202-0202-0202-0202-020202020202";
@@ -874,62 +872,72 @@ const WITH_PRICE: &str =
 const FRAME: &[u8] = b"\0\0\0\0\x07\x04ok";
 
 #[tokio::test]
-async fn failed_or_unrelated_deletes_keep_verified_dependency_pins() {
-    let server = serve(vec![
-        route(
-            "GET",
-            ID,
-            200,
-            &json!({"schema":WITH_PRICE,"references":[dependency("Price","price")]}).to_string(),
-        ),
-        route(
-            "GET",
-            PRICE_PATH,
-            200,
-            &json!({"subject":"price","version":1,"id":8,"schema":PRICE_TEXT}).to_string(),
-        ),
-        route(
-            "DELETE",
-            PRICE_TWO,
-            403,
-            r#"{"error_code":40301,"message":"denied"}"#,
-        ),
-        route("DELETE", PRICE_PATH, 200, "1"),
-    ])
-    .await;
-    let reg = client(&server);
-    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-    let selector = SchemaSelector::parse("id:7", None).unwrap();
-    let row = json!({"price":{"amount":"ok"}});
-    let held = enc.resolve("orders", &selector, false, None).await.unwrap();
-    let dec = strict(&reg);
-    assert!(
-        dec.decode("t", &NO_HEADERS, FRAME, false)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
-    let price = Subject::new("price");
+async fn refused_or_successful_deletes_of_another_version_keep_verified_dependency_pins() {
+    for refused in [true, false] {
+        let other = if refused {
+            route(
+                "DELETE",
+                PRICE_TWO,
+                403,
+                r#"{"error_code":40301,"message":"denied"}"#,
+            )
+        } else {
+            route("DELETE", PRICE_TWO, 200, "2")
+        };
+        let server = serve(vec![
+            route(
+                "GET",
+                ID,
+                200,
+                &json!({"schema":WITH_PRICE,"references":[dependency("Price","price")]})
+                    .to_string(),
+            ),
+            route(
+                "GET",
+                PRICE_PATH,
+                200,
+                &json!({"subject":"price","version":1,"id":8,"schema":PRICE_TEXT}).to_string(),
+            ),
+            other,
+            route("DELETE", PRICE_PATH, 200, "1"),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let selector = SchemaSelector::parse("id:7", None).unwrap();
+        let row = json!({"price":{"amount":"ok"}});
+        let held = enc.resolve("orders", &selector, false, None).await.unwrap();
+        let dec = strict(&reg);
+        assert!(
+            dec.decode("t", &NO_HEADERS, FRAME, false)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
+        let price = Subject::new("price");
 
-    // A refused deletion of another version changes nothing.
-    assert!(
-        reg.delete_version(&price, Version::Number(2), false)
-            .await
-            .is_err()
-    );
-    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
-    assert!(
-        dec.decode_prepared("t", &NO_HEADERS, FRAME, false)
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(reads(&server, PRICE_PATH), 1);
+        let two = reg.delete_version(&price, Version::Number(2), false).await;
+        assert_eq!(two.is_err(), refused);
+        assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME, "{refused}");
+        assert!(
+            dec.decode_prepared("t", &NO_HEADERS, FRAME, false)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(reads(&server, PRICE_PATH), 1);
+        let attempts = |path: &str| {
+            let prefix = format!("DELETE {path} ");
+            let requests = server.recorded.requests.lock().unwrap();
+            requests.iter().filter(|r| r.starts_with(&prefix)).count()
+        };
+        assert_eq!(attempts(PRICE_TWO), 1);
 
-    // Deleting the pinned version itself must invalidate both retained codecs.
-    assert_eq!(reg.delete_version(&price, PIN, false).await.unwrap(), 1);
-    conflicting(enc.encode(&held, &row), "deleted pin");
-    assert!(dec.decode_prepared("t", &NO_HEADERS, FRAME, false).is_err());
+        // Deleting the pinned version itself must invalidate both retained codecs.
+        assert_eq!(reg.delete_version(&price, PIN, false).await.unwrap(), 1);
+        conflicting(enc.encode(&held, &row), "deleted pin");
+        assert!(dec.decode_prepared("t", &NO_HEADERS, FRAME, false).is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1039,49 +1047,4 @@ async fn a_delayed_numbered_reply_cannot_republish_a_version_disputed_in_flight(
     assert!(err.to_string().contains("conflicting writers"), "{err}");
     // Once the dispute is settled, the next read can publish the version again.
     assert_eq!(reg.version(&subject, PIN, false).await.unwrap().schema, INT);
-}
-
-#[tokio::test]
-async fn a_successful_delete_of_an_unrelated_version_keeps_verified_dependency_pins() {
-    let server = serve(vec![
-        route(
-            "GET",
-            ID,
-            200,
-            &json!({"schema":WITH_PRICE,"references":[dependency("Price","price")]}).to_string(),
-        ),
-        route(
-            "GET",
-            PRICE_PATH,
-            200,
-            &json!({"subject":"price","version":1,"id":8,"schema":PRICE_TEXT}).to_string(),
-        ),
-        route("DELETE", PRICE_TWO, 200, "2"),
-    ])
-    .await;
-    let reg = client(&server);
-    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-    let selector = SchemaSelector::parse("id:7", None).unwrap();
-    let row = json!({"price":{"amount":"ok"}});
-    let held = enc.resolve("orders", &selector, false, None).await.unwrap();
-    let dec = strict(&reg);
-    assert!(
-        dec.decode("t", &NO_HEADERS, FRAME, false)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let price = Subject::new("price");
-    assert_eq!(
-        reg.delete_version(&price, Version::Number(2), false)
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
-    assert!(
-        dec.decode_prepared("t", &NO_HEADERS, FRAME, false)
-            .unwrap()
-            .is_some()
-    );
 }

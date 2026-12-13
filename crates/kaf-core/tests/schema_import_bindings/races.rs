@@ -1,11 +1,8 @@
 //! Race the destination POST itself, not a later encoder's ID check.
 use super::*;
-use kaf_codec::registry::{NewSchema, Reference};
-use kaf_codec::{SchemaType, Subject, Version};
+use kaf_codec::{Subject, Version};
 
-#[path = "../../../kaf-codec/tests/common/response_gate.rs"]
-mod response_gate;
-use response_gate::response_gate;
+use kaf_testkit::registry::{ResponseGate, response_gate};
 
 const A: &str = ":.dst:a";
 const B: &str = ":.dst:b";
@@ -41,63 +38,13 @@ async fn recreate(reg: &RegistryClient, name: &str, schema: &NewSchema) {
     assert_eq!((registered.version, registered.id), (Some(1), 21));
 }
 
-fn stale_child(error: &RegistryError) {
+fn stale_child(error: &RegistryError, subject: &str) {
     assert!(
         matches!(error, RegistryError::WriterReference(inner)
         if matches!(inner.as_ref(), RegistryError::InvalidResponse { url, message }
-            if url.ends_with("/subjects/:.dst:a/versions/1") && message.contains("conflicting writers"))),
-        "expected stale {A}@1, got {error:?}"
+            if url.ends_with(&format!("/subjects/{subject}/versions/1")) && message.contains("conflicting writers"))),
+        "expected stale {subject}@1, got {error:?}"
     );
-}
-
-// Use bare child subjects: a known edge is relative to its immediate owner.
-fn writer(kind: SchemaType, name: &str, child: Option<&str>) -> NewSchema {
-    let text = match (kind, child) {
-        (SchemaType::Avro, None) => format!(r#"{{"type":"record","name":"{name}","fields":[]}}"#),
-        (SchemaType::Avro, Some(c)) => format!(
-            r#"{{"type":"record","name":"{name}","fields":[{{"name":"value","type":"{c}"}}]}}"#
-        ),
-        (SchemaType::Json, None) => json!({"type":"object", "title":name}).to_string(),
-        (SchemaType::Json, Some(c)) => json!({"$ref":format!("urn:shop:{c}")}).to_string(),
-        (SchemaType::Protobuf, None) => format!(r#"syntax="proto3"; message {name} {{}}"#),
-        (SchemaType::Protobuf, Some(c)) => {
-            format!(r#"syntax="proto3"; import "{c}.proto"; message {name} {{ {c} value=1; }}"#)
-        }
-    };
-    let mut schema = NewSchema::new(kind, text);
-    if let Some(c) = child {
-        schema.references.push(Reference {
-            name: match kind {
-                SchemaType::Avro => c.to_owned(),
-                SchemaType::Json => format!("urn:shop:{c}"),
-                SchemaType::Protobuf => format!("{c}.proto"),
-            },
-            subject: c.to_owned(),
-            version: 1,
-        });
-    }
-    schema
-}
-
-fn body(schema: &NewSchema) -> Value {
-    let mut value = avro(&schema.schema);
-    if schema.schema_type != SchemaType::Avro {
-        value["schemaType"] = json!(schema.schema_type.registry_name());
-    }
-    if !schema.references.is_empty() {
-        value["references"] = json!(schema.references);
-    }
-    value
-}
-
-fn matching_post(subject: &str, schema: &NewSchema, id: i32, register: bool) -> Call {
-    let writer = body(schema);
-    let path = if register {
-        format!("{subject}/versions")
-    } else {
-        subject.to_owned()
-    };
-    post(&path, &writer, found(subject, 1, id, &writer))
 }
 
 #[tokio::test]
@@ -142,11 +89,60 @@ async fn preflight_checks_only_the_parents_direct_and_transitive_publications() 
                 };
                 assert_requests(&server, &calls);
                 if replaced == A {
-                    stale_child(&result.unwrap_err());
+                    stale_child(&result.unwrap_err(), A);
                 } else {
                     assert_eq!(result.unwrap(), 9);
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn normalized_gets_pin_a_bare_grandchild_in_the_middle_owners_context() {
+    let east = ":.east:a";
+    let middle = ":.east:b";
+    let seed = ":.east:seed";
+    let west = ":.west:p";
+    let a = writer(SchemaType::Avro, "shop.a", None);
+    let mut b = writer(SchemaType::Avro, "shop.b", Some("shop.a"));
+    b.references[0].subject = "a".into();
+    let mut submitted = writer(SchemaType::Avro, "shop.Seed", Some("shop.b"));
+    submitted.references[0].subject = "b".into();
+    let mut normalized = body(&submitted);
+    normalized["schema"] = json!(
+        r#"{"type":"record","namespace":"shop","name":"Seed","fields":[{"name":"value","type":"b"}]}"#
+    );
+    let mut parent = writer(SchemaType::Avro, "shop.Parent", Some("shop.b"));
+    parent.references[0].subject = middle.into();
+    let new = NewSchema::new(SchemaType::Avro, STRING);
+    for replaced in [east, ":.west:a"] {
+        // Only normalization of the earlier lookup can teach this plan
+        // either binding. The later parent has no changed spelling to walk.
+        let mut calls = vec![
+            post(seed, &body(&submitted), found(seed, 1, 9, &normalized)),
+            get(":.east:b/versions/1", found(middle, 1, 8, &body(&b))),
+            get(":.east:a/versions/1", found(east, 1, 7, &body(&a))),
+        ];
+        calls.extend(replacement(replaced, &body(&new)));
+        if replaced != east {
+            calls.push(matching_post(west, &parent, 10, true));
+        }
+        let server = scripted(&calls, |_| {}).await;
+        let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        let mut plan = reg.writer_checks();
+        plan.lookup(&Subject::parse(seed, None), &submitted, false)
+            .await
+            .unwrap();
+        recreate(&reg, replaced, &new).await;
+        let result = plan
+            .register(&Subject::parse(west, None), &parent, false)
+            .await;
+        assert_requests(&server, &calls);
+        if replaced == east {
+            stale_child(&result.unwrap_err(), east);
+        } else {
+            assert_eq!(result.unwrap().id, 10);
         }
     }
 }
@@ -181,10 +177,66 @@ async fn reusing_a_detached_destination_requires_a_fresh_plan_even_for_the_same_
         } else {
             plan.lookup(&first, &a, false).await.unwrap_err()
         };
-        stale_child(&err);
+        stale_child(&err, A);
         let fresh = reg.lookup(&first, &a, false).await.unwrap();
         assert_eq!((fresh.version, fresh.id), (1, 7));
         assert_requests(&server, &calls);
+    }
+}
+
+async fn gated_server(calls: &[Call], pending: usize) -> (Mock, ResponseGate) {
+    let (gate, hold) = response_gate();
+    let server = scripted(calls, move |index| {
+        if index == pending {
+            hold();
+        }
+    })
+    .await;
+    (server, gate)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protobuf_destination_must_still_be_attached_after_the_external_get() {
+    let root = Subject::parse(P, None);
+    let parent = writer(SchemaType::Protobuf, "p", Some("a"));
+    let leaf = writer(SchemaType::Protobuf, "a", None);
+    for register in [false, true] {
+        for deleted in [P, ":.other:p"] {
+            let mut calls = vec![
+                get(":.dst:a/versions/1", found(A, 1, 7, &body(&leaf))),
+                delete(deleted, json!([1])),
+            ];
+            if deleted != P {
+                calls.push(matching_post(P, &parent, 8, register));
+            }
+            // Pause the preflight GET, before either root POST can begin.
+            let (server, gate) = gated_server(&calls, 0).await;
+            let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+            let (result, ()) = tokio::join!(
+                async {
+                    if register {
+                        reg.register(&root, &parent, false).await.map(|r| r.id)
+                    } else {
+                        reg.lookup(&root, &parent, false).await.map(|r| r.id)
+                    }
+                },
+                async {
+                    gate.started().await;
+                    let other = Subject::parse(deleted, None);
+                    assert_eq!(reg.delete_subject(&other, false).await.unwrap(), [1]);
+                    gate.release();
+                }
+            );
+            assert_requests(&server, &calls);
+            if deleted == P {
+                assert!(
+                    matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == P),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap(), 8);
+            }
+        }
     }
 }
 
@@ -219,13 +271,7 @@ async fn gated_import(
         Change::ReplaceChild => calls.extend(replacement(A, &avro(STRING))),
         Change::OtherContext => calls.push(delete(":.other:a", json!([1]))),
     }
-    let (gate, hold) = response_gate();
-    let server = scripted(&calls, move |index| {
-        if index == pending {
-            hold();
-        }
-    })
-    .await;
+    let (server, gate) = gated_server(&calls, pending).await;
     let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
     let a = Subject::parse(A, None);
     if matches!(change, Change::DisputeVersion) {
@@ -321,25 +367,84 @@ async fn parent_posts_recheck_the_first_of_two_remapped_children_even_on_lookup_
     let source = parent("a", "b", 1);
     let rows = [("a", &a), ("b", &b), ("p", &source)];
     let p = parent(A, B, 6);
-    for last in [
-        vec![miss(P, &p)],
-        vec![post(P, &p, found(P, 7, 9, &p))],
+    let children = || {
         vec![
-            miss(P, &p),
-            post(":.dst:p/versions", &p, json!({"id":9,"version":7})),
-        ],
-    ] {
-        let mut calls = vec![
             post(A, &a, found(A, 1, 7, &a)),
             post(B, &b, found(B, 6, 8, &b)),
-        ];
+        ]
+    };
+    let recovery = || {
+        vec![
+            miss(P, &p),
+            post(":.dst:p/versions", &p, json!({"id":9})),
+            miss(P, &p),
+        ]
+    };
+    let busy = |target, status| Call {
+        status,
+        ..post(target, &p, json!({"message":"busy"}))
+    };
+    let lookup = "cannot look up p@1 as :.dst:p";
+    for (last, expected) in [
+        (vec![miss(P, &p)], lookup),
+        (vec![post(P, &p, found(P, 7, 9, &p))], lookup),
+        (
+            vec![
+                miss(P, &p),
+                post(":.dst:p/versions", &p, json!({"id":9,"version":7})),
+            ],
+            "cannot register p@1 as :.dst:p",
+        ),
+        (recovery(), "cannot verify registered writer for :.dst:p"),
+        // Retryable responses: assert_requests in gated_import must see no
+        // *second* POST with a binding to the recreated child at version 1.
+        (vec![busy(P, 503)], lookup),
+        (
+            vec![miss(P, &p), busy(":.dst:p/versions", 429)],
+            "cannot register p@1 as :.dst:p",
+        ),
+        (
+            vec![
+                miss(P, &p),
+                post(":.dst:p/versions", &p, json!({"id":9})),
+                busy(P, 429),
+            ],
+            "cannot verify registered writer for :.dst:p",
+        ),
+    ] {
+        let mut calls = children();
         calls.extend(last);
         let err = gated_import(&rows, calls, Change::ReplaceChild)
             .await
             .unwrap_err();
-        let TransferError::Registry { source, .. } = err else {
+        let TransferError::Registry { action, source } = err else {
             panic!("{err:?}")
         };
-        stale_child(&source);
+        // A later registration preflight can report the same stale pin
+        // without any extra requests. The lookup must fail on its own.
+        assert_eq!(action, expected);
+        stale_child(&source, A);
     }
+    // Without a detached pin, optional recovery may legitimately miss.
+    let mut calls = children();
+    calls.extend(recovery());
+    let imported = gated_import(&rows, calls, Change::OtherContext)
+        .await
+        .unwrap();
+    assert_eq!(imported[2].status, "registered");
+    assert_eq!((imported[2].id, imported[2].version), (Some(9), None));
+
+    // A rate-limited registration with valid pins must still retry.
+    let mut calls = children();
+    calls.extend([
+        miss(P, &p),
+        busy(":.dst:p/versions", 429),
+        post(":.dst:p/versions", &p, json!({"id":9,"version":7})),
+    ]);
+    let tmp = backup(&rows);
+    let server = scripted(&calls, |_| {}).await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let imported = import(&reg, Some(".dst"), tmp.path(), false).await.unwrap();
+    assert_requests(&server, &calls);
+    assert_eq!((imported[2].id, imported[2].version), (Some(9), Some(7)));
 }

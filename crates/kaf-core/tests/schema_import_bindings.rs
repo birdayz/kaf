@@ -4,11 +4,16 @@
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kaf_codec::{RegistryClient, RegistryConfig, RegistryError};
+use kaf_codec::registry::{NewSchema, Reference};
+use kaf_codec::{RegistryClient, RegistryConfig, RegistryError, SchemaType};
 use kaf_core::schema_transfer::{Imported, TransferError, import};
 use kaf_testkit::registry::{Mock, serve_with};
 use serde_json::{Value, json};
 
+#[path = "schema_import_bindings/json.rs"]
+mod json;
+#[path = "schema_import_bindings/limits.rs"]
+mod limits;
 #[path = "schema_import_bindings/races.rs"]
 mod races;
 
@@ -72,6 +77,56 @@ fn get(target: &str, reply: Value) -> Call {
         status: 200,
         reply,
     }
+}
+
+// Use bare child subjects: a known edge is relative to its immediate owner.
+fn writer(kind: SchemaType, name: &str, child: Option<&str>) -> NewSchema {
+    let text = match (kind, child) {
+        (SchemaType::Avro, None) => format!(r#"{{"type":"record","name":"{name}","fields":[]}}"#),
+        (SchemaType::Avro, Some(c)) => format!(
+            r#"{{"type":"record","name":"{name}","fields":[{{"name":"value","type":"{c}"}}]}}"#
+        ),
+        (SchemaType::Json, None) => json!({"type":"object", "title":name}).to_string(),
+        (SchemaType::Json, Some(c)) => json!({"$ref":format!("urn:shop:{c}")}).to_string(),
+        (SchemaType::Protobuf, None) => format!(r#"syntax="proto3"; message {name} {{}}"#),
+        (SchemaType::Protobuf, Some(c)) => {
+            format!(r#"syntax="proto3"; import "{c}.proto"; message {name} {{ {c} value=1; }}"#)
+        }
+    };
+    let mut schema = NewSchema::new(kind, text);
+    if let Some(c) = child {
+        schema.references.push(Reference {
+            name: match kind {
+                SchemaType::Avro => c.to_owned(),
+                SchemaType::Json => format!("urn:shop:{c}"),
+                SchemaType::Protobuf => format!("{c}.proto"),
+            },
+            subject: c.to_owned(),
+            version: 1,
+        });
+    }
+    schema
+}
+
+fn body(schema: &NewSchema) -> Value {
+    let mut value = avro(&schema.schema);
+    if schema.schema_type != SchemaType::Avro {
+        value["schemaType"] = json!(schema.schema_type.registry_name());
+    }
+    if !schema.references.is_empty() {
+        value["references"] = json!(schema.references);
+    }
+    value
+}
+
+fn matching_post(subject: &str, schema: &NewSchema, id: i32, register: bool) -> Call {
+    let writer = body(schema);
+    let path = if register {
+        format!("{subject}/versions")
+    } else {
+        subject.to_owned()
+    };
+    post(&path, &writer, found(subject, 1, id, &writer))
 }
 
 fn backup(rows: &[(&str, &Value)]) -> tempfile::TempDir {

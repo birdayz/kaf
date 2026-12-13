@@ -11,8 +11,7 @@ use kaf_codec::{
 use kaf_testkit::registry::{route, serve, serve_with};
 use serde_json::{Value, json};
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
+use kaf_testkit::registry::response_gate;
 
 const A: &str = "01010101-0101-0101-0101-010101010101";
 const B: &str = "02020202-0202-0202-0202-020202020202";
@@ -288,7 +287,7 @@ async fn post_guid_does_not_replace_a_guidless_numbered_reply_or_disappear_behin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_post_verifies_against_its_original_subject_generation() {
-    let (gate, hold) = response_gate::response_gate();
+    let (gate, hold) = response_gate();
     let mock = serve_with(move |method, path, _, _| {
         let mut value = order();
         value["guid"] = json!(match (method, path) {

@@ -5,9 +5,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use kaf_codec::registry::{NewSchema, RegistryClient, RegistryError};
+use kaf_codec::registry::{PreparedSchema, RegistryClient, RegistryError};
 use kaf_codec::subject::normalize_context;
-use kaf_codec::{CodecError, Compiled, SchemaSelector, SchemaType, Subject, Version};
+use kaf_codec::{CodecError, SchemaSelector, SchemaType, Subject, Version};
 
 use crate::schema_file;
 use crate::schema_registry::{display_metadata, display_rules};
@@ -347,7 +347,7 @@ impl SchemaAction {
                 let schema = load_file(reg, &target, path, format, refs).await?;
                 if let Some(version) = version {
                     match reg
-                        .check_compatibility(&target, version, &schema, normalize)
+                        .check_compatibility_prepared(&target, version, &schema, normalize)
                         .await
                     {
                         Ok(c) if c.is_compatible => {
@@ -364,11 +364,11 @@ impl SchemaAction {
                     }
                 } else {
                     let result = reg
-                        .register(&target, &schema, normalize)
+                        .register_prepared(&target, &schema, normalize)
                         .await
                         .map_err(error)?;
                     let v = reg
-                        .registration_version(&target, &schema, normalize, &result)
+                        .registration_version_prepared(&target, &schema, normalize, &result)
                         .await
                         .map_err(error)?
                         .map_or_else(String::new, |v| format!(" v{v}"));
@@ -518,28 +518,21 @@ async fn setting(
 }
 
 async fn lookup(reg: &RegistryClient, selector: &str, ctx: &str) -> Result<String, String> {
-    let (schema, ctx, id) = match SchemaSelector::parse(selector, None)? {
-        SchemaSelector::Id(n) => (
-            reg.schema_by_id(ctx, n).await.map_err(error)?,
-            ctx.to_owned(),
-            Some(n),
-        ),
-        SchemaSelector::Guid(g) => {
-            let (ctx, schema) = Compiled::guid_in_context(reg, g, ctx)
-                .await
-                .map_err(codec_error)?;
-            let id = schema.id;
-            (schema, ctx, id)
-        }
+    let inspection = match SchemaSelector::parse(selector, None)? {
+        SchemaSelector::Id(n) => reg.inspect_id(ctx, n).await.map_err(error)?,
+        SchemaSelector::Guid(g) => reg.inspect_guid(g, ctx).await.map_err(codec_error)?,
         _ => return Err("Enter id:NUMBER or guid:UUID.".into()),
     };
+    let details = inspection.details().await.map_err(error)?;
+    let ctx = details.context;
+    let schema = details.schema;
     let mut out = format!("{} · context {ctx}", schema.schema_type);
     if let Some(guid) = &schema.guid {
         let _ = write!(out, "\nGUID {guid}");
     }
-    if let Some(id) = id {
+    if let Some(id) = details.id {
         let _ = write!(out, "\nID {id}");
-        match reg.subjects_for_id(&ctx, id).await {
+        match details.subjects {
             Ok(uses) => {
                 for v in uses {
                     let _ = write!(out, "\n{}@{}", v.subject, v.version);
@@ -571,7 +564,7 @@ async fn load_file(
     path: &str,
     format: &str,
     refs: &str,
-) -> Result<NewSchema, String> {
+) -> Result<PreparedSchema, String> {
     let file = std::path::PathBuf::from(path);
     let kind = if format.is_empty() {
         file.extension()

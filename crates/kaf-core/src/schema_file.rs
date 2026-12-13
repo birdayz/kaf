@@ -1,6 +1,6 @@
 //! Prepare a local schema for compatibility checks and registration (RFC 0005).
 
-use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryError};
+use kaf_codec::registry::{NewSchema, PreparedSchema, Reference, RegistryClient, RegistryError};
 use kaf_codec::{CodecError, Compiled, SchemaType, Subject, SubjectVersion, Version};
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +38,8 @@ pub(crate) fn reference(
 
 /// Resolve each NAME=SUBJECT[@VERSION] against the actual owner, not the
 /// profile's default context. Compile the exact bindings sent to the registry.
+/// The result keeps the proof of the dependency reads: send it only through the
+/// `*_prepared` client methods, which re-verify that proof on every request.
 pub async fn prepare<'a>(
     reg: &RegistryClient,
     owner: &Subject,
@@ -45,7 +47,7 @@ pub async fn prepare<'a>(
     text: String,
     bindings: impl IntoIterator<Item = &'a str>,
     file: &str,
-) -> Result<NewSchema, Error> {
+) -> Result<PreparedSchema, Error> {
     owner.validate().map_err(Error::Invalid)?;
     let mut schema = NewSchema::new(kind, text);
     for item in bindings {
@@ -64,8 +66,8 @@ pub async fn prepare<'a>(
             .references
             .push(reference(owner, name, &binding.subject, version));
     }
-    let refs = reg
-        .resolve_file_references(&mut schema.references, &owner.context)
+    let (prepared, refs) = reg
+        .prepare_file(schema, &owner.context)
         .await
         .map_err(|e| match e.latest {
             Some(subject) => Error::Latest {
@@ -74,8 +76,8 @@ pub async fn prepare<'a>(
             },
             None => Error::Compile(e.source.into()),
         })?;
-    Compiled::compile(kind, &schema.schema, &refs, file)?;
-    Ok(schema)
+    Compiled::compile(kind, prepared.schema().schema.as_str(), &refs, file)?;
+    Ok(prepared)
 }
 
 #[cfg(test)]

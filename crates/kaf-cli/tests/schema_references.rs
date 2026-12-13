@@ -228,8 +228,8 @@ async fn prepare_pins_mixed_bindings_to_one_avro_dependency_in_either_order() {
         )
         .await
         .unwrap();
-        assert_eq!(schema.references.len(), 3);
-        assert!(schema.references.iter().all(|r| r.version == 1));
+        assert_eq!(schema.schema().references.len(), 3);
+        assert!(schema.schema().references.iter().all(|r| r.version == 1));
         let requests = std::mem::take(&mut *server.recorded.requests.lock().unwrap());
         // One verification per endpoint, not one fetch per binding.
         assert_eq!(requests.len(), gets.len());

@@ -1,16 +1,14 @@
 //! Conflicting registry observations must never yield two writers for a wire ID.
 use std::sync::Arc;
 
-use kaf_codec::{
-    EncodeSchema, Encoder, EncoderOptions, IdPlacement, RegistryClient, RegistryConfig,
-    RegistryError, SchemaSelector, wire,
-};
+use kaf_codec::{EncodeSchema, Encoder, EncoderOptions, RegistryError, SchemaSelector, wire};
 use kaf_testkit::registry::{Mock, route, serve, serve_with};
 use serde_json::{Value, json};
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
-use response_gate::response_gate;
+#[path = "common/registry.rs"]
+mod registry;
+use kaf_testkit::registry::response_gate;
+use registry::{client, encoder};
 
 const GUID: &str = "6e505ab6-b6f3-6e9d-c1ad-4114614a3806";
 const INT: &str = r#""int""#;
@@ -46,32 +44,6 @@ fn order(dependency: &str) -> Value {
 fn amount(subject: &str, ty: &str) -> Value {
     let schema = json!({"type":"record", "name":"Amount", "fields":[{"name":"n", "type":ty}]});
     json!({"subject":subject, "id":2, "version":1, "schemaType":"AVRO", "schema":schema.to_string()})
-}
-
-fn client(server: &Mock) -> Arc<RegistryClient> {
-    Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap())
-}
-
-fn encoder(reg: &Arc<RegistryClient>) -> Encoder {
-    Encoder::new(
-        reg.clone(),
-        EncoderOptions {
-            placement: IdPlacement::Header,
-            ..Default::default()
-        },
-    )
-}
-
-fn gets(server: &Mock, path: &str) -> usize {
-    let request = format!("GET {path} ");
-    server
-        .recorded
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r.starts_with(&request))
-        .count()
 }
 
 fn assert_gets(server: &Mock, paths: &[&str]) {
@@ -177,9 +149,9 @@ async fn denied_global_get_still_binds_one_writer_across_ids_subjects_and_contex
                 let retry = enc.resolve("t", &key, true, None).await.unwrap();
                 assert_int(&enc, &retry, Some(7), wire::KEY_SCHEMA_ID_HEADER);
             }
-            assert_eq!(gets(&server, "/schemas/ids/7"), 1);
-            assert_eq!(gets(&server, path), 1);
-            assert!(gets(&server, &global_path) >= 1);
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+            assert_eq!(server.recorded.count("GET", path), 1);
+            assert!(server.recorded.count("GET", &global_path) >= 1);
         }
     }
 }
@@ -344,7 +316,7 @@ async fn malformed_global_bindings_cannot_poison_a_retry() {
     ));
     let writer = reg.schema_by_guid(guid).await.unwrap();
     assert!(writer.references.is_empty());
-    assert_eq!(gets(&server, &path), 3);
+    assert_eq!(server.recorded.count("GET", &path), 3);
 }
 
 #[tokio::test]
@@ -427,7 +399,7 @@ async fn a_later_guid_only_get_must_honor_the_writer_certified_during_denial() {
         .await
         .unwrap();
     assert_int(&enc, &key, Some(7), wire::KEY_SCHEMA_ID_HEADER);
-    assert_eq!(gets(&server, &path), 1);
+    assert_eq!(server.recorded.count("GET", &path), 1);
     let guid = GUID.parse().unwrap();
     assert_conflict(&reg.schema_by_guid(guid).await.unwrap_err());
     let corrected = enc
@@ -435,7 +407,7 @@ async fn a_later_guid_only_get_must_honor_the_writer_certified_during_denial() {
         .await
         .unwrap();
     assert_int(&enc, &corrected, None, wire::VALUE_SCHEMA_ID_HEADER);
-    assert_eq!(gets(&server, &path), 3);
+    assert_eq!(server.recorded.count("GET", &path), 3);
 }
 
 #[tokio::test]
@@ -606,7 +578,7 @@ async fn late_reconciliation_failure_does_not_evict_a_corrected_numeric_writer()
         &corrected,
         &reg.schema_by_id(".", 7).await.unwrap()
     ));
-    assert_eq!(gets(&server, "/schemas/ids/7"), 3);
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -640,12 +612,12 @@ async fn a_third_numeric_miss_cannot_repopulate_a_disputed_revision() {
     assert_conflict(&other.await.unwrap().unwrap_err());
     stale.release();
     assert_conflict(&late.await.unwrap().unwrap_err());
-    assert_eq!(gets(&server, "/schemas/ids/7"), 3);
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 3);
 
     let fresh = reg.schema_by_id(".", 7).await.unwrap();
     assert_eq!(fresh.schema, INT);
-    assert_eq!(gets(&server, "/schemas/ids/7"), 4);
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 4);
     let hit = reg.schema_by_id(".", 7).await.unwrap();
     assert!(Arc::ptr_eq(&fresh, &hit));
-    assert_eq!(gets(&server, "/schemas/ids/7"), 4);
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 4);
 }

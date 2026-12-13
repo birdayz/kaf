@@ -161,7 +161,7 @@ impl KafServer {
                     ErrorKind::Timeout,
                     format!("{name} did not finish within {}s", def.deadline.as_secs()),
                 )
-                .hint(timeout_hint(def.read_only, def.idempotent))),
+                .hint(timeout_hint(&name, def.read_only, def.idempotent))),
             },
             () = context.ct.cancelled() => Err(ToolError::new(ErrorKind::Timeout, "cancelled by the client")),
         };
@@ -336,8 +336,10 @@ pub async fn serve_stdio(server: KafServer) -> Result<(), ServeError> {
 
 /// Retry advice after a deadline. A mutation may already have been applied
 /// when the future was dropped, so non-idempotent ones must be checked first.
-fn timeout_hint(read_only: bool, idempotent: bool) -> &'static str {
-    if read_only || idempotent {
+fn timeout_hint(name: &str, read_only: bool, idempotent: bool) -> &'static str {
+    if name == "delete_schema" {
+        "the delete may already have been applied; inspect the subject with get_schema and delete an explicit version number, never repeat \"latest\" or the same call blindly"
+    } else if read_only || idempotent {
         "the cluster may be slow or unreachable; narrow the request, retry once, or call diagnose"
     } else {
         "the change may already have been applied; check the current state (describe_group, consume) before retrying, as a blind retry can apply it twice"
@@ -350,8 +352,14 @@ mod timeout_hint_tests {
 
     #[test]
     fn non_idempotent_mutations_are_not_blindly_retried() {
-        assert!(timeout_hint(true, true).contains("retry once"));
-        assert!(timeout_hint(false, true).contains("retry once"));
-        assert!(timeout_hint(false, false).contains("already have been applied"));
+        assert!(timeout_hint("list_topics", true, true).contains("retry once"));
+        assert!(timeout_hint("x", false, true).contains("retry once"));
+        assert!(timeout_hint("produce", false, false).contains("already have been applied"));
+        let h = timeout_hint("delete_schema", false, false);
+        assert!(!h.contains("retry once"), "{h}");
+        assert!(
+            h.contains("get_schema") && h.contains("explicit version"),
+            "{h}"
+        );
     }
 }

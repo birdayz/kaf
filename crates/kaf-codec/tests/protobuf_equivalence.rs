@@ -57,14 +57,6 @@ fn posts(mock: &Mock, prefix: &str) -> usize {
         .count()
 }
 
-fn gets(mock: &Mock, path: &str) -> usize {
-    let requests = mock.recorded.requests.lock().unwrap();
-    requests
-        .iter()
-        .filter(|r| r.starts_with(&format!("GET {path} ")))
-        .count()
-}
-
 /// The same two pins spelled in different orders, with exact repeats.
 fn spellings() -> Vec<Vec<Reference>> {
     let l = || pin("left.proto", "left", 1);
@@ -167,8 +159,11 @@ async fn each_selector_certifies_the_same_qualified_protobuf_binding_set() {
             let encoded = enc.encode(&schema, &json!({"right":{"s":"x"}})).unwrap();
             assert_eq!(encoded.bytes, [0, 0, 0, 0, 7, 0, 18, 3, 10, 1, 120]);
         }
-        assert_eq!(gets(&mock, &global), 1);
-        assert_eq!(gets(&mock, "/contexts/.dst/schemas/ids/7"), 1);
+        assert_eq!(mock.recorded.count("GET", &global), 1);
+        assert_eq!(
+            mock.recorded.count("GET", "/contexts/.dst/schemas/ids/7"),
+            1
+        );
     }
 }
 
@@ -297,7 +292,11 @@ async fn a_non_protobuf_dependency_is_rejected_before_any_root_post() {
         }
         assert_eq!(posts(&mock, "/subjects/root"), 0, "{kind}");
         assert_eq!(posts(&mock, "/compatibility"), 0, "{kind}");
-        assert_eq!(gets(&mock, "/subjects/left/versions/1"), 0, "{kind}");
+        assert_eq!(
+            mock.recorded.count("GET", "/subjects/left/versions/1"),
+            0,
+            "{kind}"
+        );
     }
 }
 
@@ -356,16 +355,16 @@ async fn normalized_child_compiles_against_the_pin_not_a_sibling_alias() {
             .register(&Subject::new("parent"), &parent, false)
             .await
             .unwrap();
-        let before = gets(&mock, "/subjects/left/versions/1");
+        let before = mock.recorded.count("GET", "/subjects/left/versions/1");
         reg.writer_checks()
             .register(&Subject::new("top"), &spelled(left_first), false)
             .await
             .unwrap_or_else(|e| panic!("left first: {left_first}: {e}"));
         // The normalized parent was read, and compiling it needed no extra read
         // of the shared pin.
-        assert_eq!(gets(&mock, "/subjects/parent/versions/1"), 1);
+        assert_eq!(mock.recorded.count("GET", "/subjects/parent/versions/1"), 1);
         assert!(
-            gets(&mock, "/subjects/left/versions/1") - before <= 1,
+            mock.recorded.count("GET", "/subjects/left/versions/1") - before <= 1,
             "left first: {left_first}"
         );
         assert_eq!(posts(&mock, "/subjects/top/"), 1);

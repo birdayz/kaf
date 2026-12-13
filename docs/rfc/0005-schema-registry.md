@@ -167,11 +167,17 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   known GUID bindings without assigning an owner to a global response.
   A disputed numeric reply requires a fresh read. Compiled codecs check
   their dependencies, including transitive imports, before reuse after a
-  conflict or deletion observed by this client. These checks do not poll the
-  registry for external changes. A failed deletion with an uncertain outcome
-  invalidates the affected pins. Do not retry DELETE after a timeout waiting
-  for the server or an HTTP 5xx: the first request may have removed the
-  selected version, and `latest` may now name another one.
+  conflict or deletion observed by this client. File-based checks and
+  registration retain those pins through the response. A retry must verify
+  them again before sending. These checks do not poll the registry for
+  external changes.
+
+  A client serializes deletions of the same subject. A definite refusal
+  preserves the writer. A missing target, a successful deletion or an
+  uncertain outcome (including cancellation in flight) invalidates the
+  affected pins. Do not retry DELETE after a timeout waiting for the server
+  or an HTTP 5xx: the first request may have removed the selected version,
+  and `latest` may now name another one.
 
   When the registry normalizes schema file text, kaf checks the parsed
   writer before adopting its ID or GUID. For example,
@@ -413,9 +419,12 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   carry positive version and ID numbers and respect any pinned version. A
   numeric endpoint cannot return a different ID. Reject contradictions before
   caching the writer. Honor encryption evidence even on failed lookups, including
-  for already cached writers. Do not publish disputed aliases. If registration
-  returns only an ID, a follow-up lookup must agree on both subject and ID
-  before its version can be used.
+  for already cached writers. Do not publish disputed aliases. Subject lists
+  and sample counts belong to the numeric revision that identified the
+  writer. A registration or deletion can change the list of subjects without
+  changing the schema ID. Discard stale lists, including pending replies.
+  If registration returns only an ID, a follow-up lookup must agree on
+  both subject and ID before its version can be used.
 - **Missing schemas.** Only HTTP 404 with code 40401 (subject missing) or
   40403 (schema missing) from a schema lookup permits treating it as a new
   registration. For a compatibility check against `latest`, only HTTP 404
@@ -430,7 +439,9 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   with at most 0700 and 0600 permissions respectively. **`import`**
   registers versions references-first and rewrites reference versions to the
   numbers the target assigns; IDs are not preserved (that needs IMPORT mode).
-  Relative reference subjects resolve in the source context before remapping.
+  Both preview and import reject nonpositive versions of active schemas or
+  their references before contacting the destination. Relative reference
+  subjects resolve in the source context before remapping.
   On `--dry-run`, a dependent of a planned registration is also shown as
   `would-register`. Looking it up with the source version would either fail
   or check the wrong schema. A real import stops if it cannot determine a

@@ -665,6 +665,120 @@ async fn guid_inspection_only_uses_subjects_of_a_verified_context_id() {
     }
 }
 
+/// One numeric frame and one GUID frame on the same side whose writers
+/// contradict each other: ID 7 reports GUID G with writer A, but G resolves to
+/// ID 7 with writer B. The disputed ID must not be inspected: no subjects are
+/// requested for it and no stale row is reported, while an unrelated, consistent
+/// ID on the same topic still reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn for_topic_rejects_ids_whose_numeric_and_guid_writers_disagree() {
+    use kaf_testkit::registry::{route, serve};
+    let Some(mut e) = env() else { return };
+    let topic = e.topic("inspect-dispute");
+    let guid = "01010101-0101-0101-0101-010101010101";
+    let other_guid = "03030303-0303-0303-0303-030303030303";
+    let writer_a = r#"syntax = "proto3"; message Count { int32 n = 1; }"#;
+    let writer_b = r#"syntax = "proto3"; message Count { int32 n = 1; int32 m = 2; }"#;
+    let other = r#"syntax = "proto3"; message Other { int32 n = 1; }"#;
+    let header = [&[1; 17][..], &[0]].concat();
+    let rows_in = [
+        json!({"value":b64_encode(&[0,0,0,0,7,0,8,42]),"value_encoding":"base64"}),
+        json!({"value":b64_encode(&[8,42]),"value_encoding":"base64",
+            "headers":[{"key":"__value_schema_id","value":b64_encode(&header),"value_encoding":"base64"}]}),
+        json!({"value":b64_encode(&[0,0,0,0,9,0,8,42]),"value_encoding":"base64"}),
+    ]
+    .map(|r| r.to_string())
+    .join("\n");
+    e.ok(&["produce", &topic, "--input", "jsonl"], rows_in.as_bytes());
+
+    let m = serve(vec![
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7",
+            200,
+            &json!({"schemaType":"PROTOBUF","schema":writer_a,"guid":guid}).to_string(),
+        ),
+        route(
+            "GET",
+            &format!("/schemas/guids/{guid}"),
+            200,
+            &json!({"schemaType":"PROTOBUF","schema":writer_b,"guid":guid,"id":7}).to_string(),
+        ),
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":":.billing:Stale","version":5}]"#,
+        ),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"Wrong","version":4}]"#,
+        ),
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/9",
+            200,
+            &json!({"schemaType":"PROTOBUF","schema":other,"guid":other_guid}).to_string(),
+        ),
+        route(
+            "GET",
+            &format!("/schemas/guids/{other_guid}"),
+            200,
+            &json!({"schemaType":"PROTOBUF","schema":other,"guid":other_guid,"id":9}).to_string(),
+        ),
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/9/versions",
+            200,
+            r#"[{"subject":":.billing:Other","version":2}]"#,
+        ),
+        route("GET", "/contexts/.billing/subjects", 200, "[]"),
+    ])
+    .await;
+    e.registry = m.url;
+    let (out, err, ok) = e.kaf(
+        &[
+            "schema",
+            "for-topic",
+            &topic,
+            "--context",
+            "billing",
+            "-o",
+            "json",
+        ],
+        b"",
+    );
+    assert!(ok, "{err}");
+    let rows: Value = serde_json::from_str(&out).unwrap();
+    let rows = rows.as_array().unwrap();
+    // Positive control: the consistent ID is reported with its own subject.
+    assert_eq!(
+        rows.len(),
+        1,
+        "only the unrelated ID may report: {rows:?}\n{err}"
+    );
+    assert_eq!(rows[0]["subject"], ":.billing:Other");
+    assert_eq!(rows[0]["id"], 9);
+    assert_eq!(rows[0]["version"], 2);
+    // Negative control: the disputed writer never leaks into a row...
+    assert!(
+        !out.contains("Stale") && !out.contains("Wrong") && !out.contains("\"id\":7"),
+        "{out}"
+    );
+    // ...and its subjects are never even requested.
+    let reqs = m.recorded.requests.lock().unwrap();
+    assert!(
+        !reqs.iter().any(|r| r.contains("/ids/7/versions")),
+        "subjects requested for a disputed ID: {reqs:?}"
+    );
+    assert!(
+        reqs.iter().any(|r| r.contains("/ids/9/versions")),
+        "{reqs:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn numeric_samples_respect_context_and_count_mixed_placements_once() {
     use kaf_testkit::registry::{route, serve};

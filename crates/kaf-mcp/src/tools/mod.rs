@@ -554,10 +554,11 @@ pub(crate) static CATALOG: &[ToolDef] = &[
             output::<groups::DeleteGroupOffsetsOutput>,
         ),
     ),
+    // Not idempotent: repeating a delete of "latest" selects the next version.
     mutating(
         Tier::Admin,
         true,
-        true,
+        false,
         read(
             "delete_schema",
             "Delete schema",

@@ -3,7 +3,7 @@
 use std::fs;
 
 use kaf_codec::registry::{RegistryClient, RegistryConfig};
-use kaf_core::schema_transfer::import;
+use kaf_core::schema_transfer::{TransferError, import};
 use kaf_testkit::registry::{Mock, route, serve};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -70,6 +70,72 @@ fn requests(mock: &Mock, paths: &[&str]) -> Vec<Value> {
             body
         })
         .collect()
+}
+
+#[tokio::test]
+async fn import_checks_all_source_pins_before_preview_or_registration() {
+    const REGISTER_PARENT: &str = "/subjects/:.dst:parent/versions";
+    let mut cases = vec![(1, 1, 3)];
+    for bad in [0, -1, -2] {
+        // Bad external pin after a planned dependency, bad source row,
+        // and a bad pin that remapping the dependency could otherwise hide.
+        cases.extend([(1, 1, bad), (1, bad, 3), (bad, 1, 3)]);
+    }
+    for (dep, parent, external) in cases {
+        let tmp = backup(1, SCHEMA);
+        let path = tmp.path().join("dep/v1.json");
+        let mut child: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        child["version"] = json!(dep);
+        fs::write(path, child.to_string()).unwrap();
+        let row = json!({
+            "subject":"parent", "version":parent, "id":99, "schema_type":"json",
+            "schema":r#"{"allOf":[{"$ref":"urn:dep"},{"$ref":"urn:external"}]}"#,
+            "references":[{"name":"urn:dep","subject":"dep","version":dep},
+                          {"name":"urn:external","subject":"external","version":external}]
+        });
+        fs::write(tmp.path().join("parent/v1.json"), row.to_string()).unwrap();
+        // Deleted history is not part of the active import plan.
+        child["deleted"] = json!(true);
+        child["version"] = json!(0);
+        child["references"][0]["version"] = json!(-1);
+        fs::write(tmp.path().join("dep/v0.json"), child.to_string()).unwrap();
+        for dry_run in [true, false] {
+            let mock = serve(vec![
+                route("POST", LOOKUP, 404, r#"{"error_code":40403}"#),
+                route("POST", REGISTER, 200, &found().to_string()),
+                route("POST", PARENT, 404, r#"{"error_code":40403}"#),
+                route("POST", REGISTER_PARENT, 200, r#"{"id":9,"version":2}"#),
+            ])
+            .await;
+            let result = import(&client(&mock), Some("dst"), tmp.path(), dry_run).await;
+            if (dep, parent, external) != (1, 1, 3) {
+                assert!(
+                    mock.recorded.requests.lock().unwrap().is_empty(),
+                    "dep={dep}, parent={parent}, external={external}, dry_run={dry_run}"
+                );
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, TransferError::Invalid(ref msg) if msg.contains("positive")),
+                    "{err}"
+                );
+                assert!(!err.to_string().contains("private-"));
+                continue;
+            }
+            let rows = result.unwrap();
+            assert_eq!(rows.len(), 2);
+            if dry_run {
+                assert!(rows.iter().all(|r| r.status == "would-register"));
+                requests(&mock, &[LOOKUP]);
+            } else {
+                assert!(rows.iter().all(|r| r.status == "registered"));
+                let bodies = requests(&mock, &[LOOKUP, REGISTER, PARENT, REGISTER_PARENT]);
+                let refs = json!([{"name":"urn:dep","subject":":.dst:dep","version":5},
+                                  {"name":"urn:external","subject":":.dst:external","version":3}]);
+                assert_eq!(bodies[2]["references"], refs);
+                assert_eq!(bodies[3]["references"], refs);
+            }
+        }
+    }
 }
 
 #[tokio::test]

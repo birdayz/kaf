@@ -10,9 +10,7 @@ use kaf_codec::{
 use kaf_testkit::registry::{Mock, Route, route, serve, serve_with};
 use serde_json::{Value, json};
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
-use response_gate::response_gate;
+use kaf_testkit::registry::response_gate;
 
 const G: &str = "01010101-0101-0101-0101-010101010101";
 const PII: &str = r#"{"type":"object","properties":{"ssn":{"type":"string","minLength":16}}}"#;
@@ -1204,6 +1202,69 @@ async fn selective_masks_preserve_equivalent_named_context_bindings_and_aliases(
 }
 
 #[tokio::test]
+async fn a_fallback_id_and_guid_only_mask_compare_each_import_in_its_own_context() {
+    let schema =
+        json!({"properties":{"city":{"confluent:tags":["PII"]},"ssn":{"$ref":"dep.json"}}});
+    let writer = |subject| {
+        json!({"schemaType":"JSON","schema":schema.to_string(),"guid":G,
+        "ruleSet":rules(),"references":[{"name":"dep.json","subject":subject,"version":1}]})
+    };
+    for (pin, conflict) in [(":.:dep", false), ("dep", true)] {
+        for [first, second] in [[ID_HEADER, GUID_HEADER], [GUID_HEADER, ID_HEADER]] {
+            let numeric = writer("dep");
+            // No ID on the global endpoint. A relative name there selects
+            // .sales:dep, whereas the numeric GET fell back to the default.
+            let global = writer(pin);
+            let server = serve_with(move |method, path, _, _| {
+                let body = match (method, path) {
+                    ("GET", "/contexts/.sales/schemas/ids/7") => {
+                        return (
+                            404,
+                            r#"{"error_code":40403,"message":"Schema not found"}"#.into(),
+                            vec![],
+                        );
+                    }
+                    ("GET", "/schemas/ids/7") => numeric.clone(),
+                    ("GET", path) if path == format!("/schemas/guids/{G}") => global.clone(),
+                    ("GET", "/subjects/dep/versions/1") => leaf_version_for("dep", 8),
+                    ("GET", "/subjects/:.sales:dep/versions/1") => {
+                        leaf_version_for(":.sales:dep", 9)
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, body.to_string(), vec![])
+            })
+            .await;
+            let mut config = RegistryConfig::new(&server.url);
+            config.context = ".sales".into();
+            let decoder = Decoder::new(
+                Some(Arc::new(RegistryClient::new(config).unwrap())),
+                DecoderOptions {
+                    resolve_subjects: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            decode_frame(&decoder, first).await;
+            assert_cached_mask(&decoder, first, false, "before alias");
+            let info = decode_frame(&decoder, second).await.schema.unwrap();
+            if !conflict {
+                let local = second == ID_HEADER;
+                assert_eq!(
+                    info.context.as_deref(),
+                    Some(if local { "." } else { ".sales" })
+                );
+                assert_eq!(info.id, local.then_some(7));
+                assert_eq!(info.guid.as_deref(), Some(G));
+            }
+            for header in [first, second] {
+                assert_cached_mask(&decoder, header, conflict, pin);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_guid_mask_requires_the_same_reference_bindings_even_on_ruleless_inspection() {
     let schema =
         json!({"properties":{"city":{"confluent:tags":["PII"]},"ssn":{"$ref":"dep.json"}}});
@@ -1251,8 +1312,12 @@ async fn a_guid_mask_requires_the_same_reference_bindings_even_on_ruleless_inspe
 const LEAF: &str = r#"{"type":"string"}"#;
 const LEAF_GUID: &str = "02020202-0202-0202-0202-020202020202";
 
+fn leaf_version_for(subject: &str, id: i32) -> Value {
+    json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON","schema":LEAF})
+}
+
 fn leaf_version() -> Value {
-    json!({"subject":"leaf","version":1,"id":8,"schemaType":"JSON","schema":LEAF})
+    leaf_version_for("leaf", 8)
 }
 
 async fn serve_dependency(direct: bool, leaf: &Value, routes: Vec<Route>) -> Mock {
@@ -2007,8 +2072,8 @@ async fn numeric_disputes_invalidate_decoders_during_verification_compilation_an
 const DISPUTE_PATH: &str = "/subjects/dispute/versions/latest";
 const DISPUTE: &str = r#"{"subject":"dispute","version":1,"id":7,"schema":"\"string\""}"#;
 
-async fn serve_dispute(numeric: Route, global: &Value) -> Mock {
-    serve(vec![
+fn dispute_routes(numeric: Route, global: &Value) -> Vec<Route> {
+    vec![
         numeric,
         route(
             "GET",
@@ -2023,8 +2088,7 @@ async fn serve_dispute(numeric: Route, global: &Value) -> Mock {
             200,
             r#"[{"subject":"t-value","version":3}]"#,
         ),
-    ])
-    .await
+    ]
 }
 
 async fn dispute_numeric_writer(client: &Arc<RegistryClient>) {
@@ -2043,7 +2107,7 @@ async fn disputed_protected_protobuf_drops_public_indexes_and_derived_identity()
         "ruleSet":{"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}
     });
     let numeric = route("GET", "/schemas/ids/7", 200, &writer.to_string());
-    let server = serve_dispute(numeric, &writer).await;
+    let server = serve(dispute_routes(numeric, &writer)).await;
     let client = reg(&server.url);
     let decoder = Decoder::new(
         Some(client.clone()),
@@ -2091,14 +2155,7 @@ async fn disputed_protected_protobuf_drops_public_indexes_and_derived_identity()
 }
 
 fn subject_lookups(server: &Mock) -> usize {
-    server
-        .recorded
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r.starts_with("GET /schemas/ids/7/versions "))
-        .count()
+    server.recorded.count("GET", "/schemas/ids/7/versions")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2174,18 +2231,162 @@ async fn corrected_guid_uses_its_own_numeric_subject_revision() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_changes_retire_ready_and_pending_subject_lists_not_the_codec() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (operation, pending, header) in [
+        ("register", false, ID_HEADER),
+        ("register", true, GUID_HEADER),
+        ("version", false, GUID_HEADER),
+        ("version", true, ID_HEADER),
+        ("subject", false, ID_HEADER),
+        ("uncertain", true, GUID_HEADER),
+        ("cancelled", false, ID_HEADER),
+    ] {
+        let register = operation == "register";
+        let (gate, hold) = response_gate();
+        let (deletion, hold_delete) = response_gate();
+        let preferred = AtomicBool::new(!register);
+        let server = serve_with(move |method, path, _, body| {
+            let response = match (method, path) {
+                ("GET", "/schemas/ids/7") => json!({"guid":G,"schema":r#""int""#}),
+                ("GET", p) if p == format!("/schemas/guids/{G}") => {
+                    json!({"id":7,"guid":G,"schema":r#""int""#})
+                }
+                ("GET", "/schemas/ids/7/versions") => {
+                    let mut owners = vec![json!({"subject":"backup","version":3})];
+                    if preferred.load(Ordering::Acquire) {
+                        owners.push(json!({"subject":"t-value","version":1}));
+                    }
+                    if pending {
+                        hold(); // Keep the old snapshot while ownership changes.
+                    }
+                    json!(owners)
+                }
+                ("POST", "/subjects/t-value/versions") => {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(body).unwrap(),
+                        json!({"schema":r#""int""#})
+                    );
+                    preferred.store(true, Ordering::Release);
+                    json!({"id":7})
+                }
+                ("DELETE", "/subjects/t-value/versions/1") => {
+                    preferred.store(false, Ordering::Release);
+                    json!(1)
+                }
+                ("DELETE", "/subjects/t-value") => {
+                    preferred.store(false, Ordering::Release);
+                    if operation == "uncertain" {
+                        return (503, "{}".into(), vec![]);
+                    }
+                    if operation == "cancelled" {
+                        hold_delete();
+                    }
+                    json!([1])
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, response.to_string(), vec![])
+        })
+        .await;
+        let client = reg(&server.url);
+        let decoder = strict_avro(&client);
+        let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(header))];
+        let prepare = || decoder.prepare(&headers, &[0], false);
+        let owner = || {
+            let record = decoder
+                .decode_prepared("t", &headers, &[0], false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.value, 0);
+            let info = record.schema.unwrap();
+            assert_eq!(info.id, Some(7));
+            assert_eq!(info.guid.as_deref(), Some(G));
+            (info.subject, info.version)
+        };
+        let expected = |preferred| {
+            if preferred {
+                (Some("t-value".to_owned()), Some(1))
+            } else {
+                (Some("backup".to_owned()), Some(3))
+            }
+        };
+        let update = async {
+            if pending {
+                gate.started().await;
+            } else {
+                prepare().await;
+                assert_eq!(owner(), expected(!register));
+            }
+            let subject = Subject::new("t-value");
+            match operation {
+                "register" => {
+                    let file = NewSchema::new(SchemaType::Avro, r#""int""#);
+                    client.register(&subject, &file, false).await.unwrap();
+                }
+                "version" => {
+                    client
+                        .delete_version(&subject, kaf_codec::Version::Number(1), false)
+                        .await
+                        .unwrap();
+                }
+                "subject" => {
+                    client.delete_subject(&subject, false).await.unwrap();
+                }
+                "cancelled" => {
+                    // The server already changed the owners. Drop the waiting
+                    // request before allowing its response to arrive.
+                    tokio::select! {
+                        () = deletion.started() => (),
+                        result = client.delete_subject(&subject, false) => panic!("{result:?}"),
+                    }
+                    deletion.release();
+                }
+                "uncertain" => {
+                    let err = client.delete_subject(&subject, false).await.unwrap_err();
+                    assert_eq!(err.status(), Some(503));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(owner(), (None, None));
+            // No wait for an obsolete request, and no new schema GET.
+            prepare().await;
+            assert_eq!(owner(), expected(register));
+            if pending {
+                gate.release();
+            }
+        };
+        tokio::join!(
+            async {
+                if pending {
+                    prepare().await
+                }
+            },
+            update
+        );
+        prepare().await;
+        assert_eq!(owner(), expected(register));
+        assert_eq!(subject_lookups(&server), 2);
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+    }
+}
+
 #[tokio::test]
 async fn masked_numeric_frames_lose_their_subject_when_the_verifying_read_expires() {
     // Both failures retain a verified numeric read: one from the successful
     // GUID frame, the other from before compilation failed on the ID frame.
-    for denied in [true, false] {
-        let mut writer = json!({"schema":"invalid Avro",
-            "ruleSet":{"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}});
-        if denied {
-            writer["id"] = json!(7);
-            writer["guid"] = json!(G);
-            writer["schema"] = json!(r#""int""#);
-        }
+    for (denied, dispute_import) in [(true, false), (false, false), (true, true)] {
+        let mut writer = if denied {
+            let mut root = avro_parent();
+            root["id"] = json!(7);
+            root["guid"] = json!(G);
+            root
+        } else {
+            json!({"schema":"invalid Avro"})
+        };
+        writer["ruleSet"] = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]});
         let mut numeric = route("GET", "/schemas/ids/7", 200, &writer.to_string());
         if denied {
             numeric.responses.push_front((
@@ -2194,7 +2395,24 @@ async fn masked_numeric_frames_lose_their_subject_when_the_verifying_read_expire
                 vec![],
             ));
         }
-        let server = serve_dispute(numeric, &writer).await;
+        let mut routes = dispute_routes(numeric, &writer);
+        if denied {
+            let mut dep = avro_dependency();
+            routes.push(route(
+                "GET",
+                "/subjects/dep/versions/1",
+                200,
+                &dep.to_string(),
+            ));
+            dep["id"] = json!(9);
+            routes.push(route(
+                "GET",
+                "/subjects/dep/versions/latest",
+                200,
+                &dep.to_string(),
+            ));
+        }
+        let server = serve(routes).await;
         let client = reg(&server.url);
         let decoder = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
         let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(ID_HEADER))];
@@ -2226,7 +2444,23 @@ async fn masked_numeric_frames_lose_their_subject_when_the_verifying_read_expire
             (info.subject, info.version)
         };
         assert_eq!(masked(), (Some("t-value".into()), Some(3)));
-        dispute_numeric_writer(&client).await;
+        if dispute_import {
+            // No delete or change to the ID: the cached subject list is
+            // still current. Only the verifying codec's dependency pin dies.
+            let dep = Subject::new("dep");
+            let err = client
+                .version(&dep, kaf_codec::Version::Latest, false)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+            assert_eq!(masked(), (None, None));
+            client
+                .version(&dep, kaf_codec::Version::Number(1), false)
+                .await
+                .unwrap();
+        } else {
+            dispute_numeric_writer(&client).await;
+        }
         assert_eq!(masked(), (None, None));
         assert_eq!(subject_lookups(&server), 1);
     }
@@ -2245,7 +2479,7 @@ async fn unverified_numeric_error_cannot_read_the_prior_guid_subject() {
         .to_string(),
         vec![],
     ));
-    let server = serve_dispute(numeric, &first).await;
+    let server = serve(dispute_routes(numeric, &first)).await;
     let client = reg(&server.url);
     let decoder = strict_avro(&client);
     let before = decoder

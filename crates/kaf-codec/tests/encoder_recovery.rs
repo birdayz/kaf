@@ -10,8 +10,7 @@ use kaf_codec::{
 use kaf_testkit::registry::{Mock, Response, route, serve, serve_with};
 use serde_json::{Value, json};
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
+use kaf_testkit::registry::response_gate;
 
 const REGISTER: &str = "/subjects/orders-value/versions";
 const ID: &str = "/schemas/ids/7";
@@ -239,7 +238,7 @@ async fn a_normalized_numeric_reply_is_reusable_after_id_only_registration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_file_rejection_cannot_evict_a_new_numeric_revision() {
-    let (gate, hold) = response_gate::response_gate();
+    let (gate, hold) = response_gate();
     let first = std::sync::atomic::AtomicBool::new(true);
     let server = serve_with(move |method, path, _, _| match (method, path) {
         ("POST", REGISTER) => ok(json!({"id":7,"guid":GUID})),

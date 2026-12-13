@@ -100,7 +100,7 @@ pub struct DecoderOptions {
     pub key_proto_type: Option<String>,
     /// `--proto-type`.
     pub value_proto_type: Option<String>,
-    /// Look up subject and version once per verified context, ID and cache revision.
+    /// Cache subject and version per verified ID until the writer or its owners change.
     pub resolve_subjects: bool,
 }
 
@@ -168,6 +168,29 @@ pub struct Decoded {
 /// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
 type SubjectLookup = Arc<OnceCell<Option<Vec<SubjectVersionRef>>>>;
 
+// Registering or deleting an owner need not invalidate the writer itself.
+// A pending lookup can finish only in the generation where it started.
+#[derive(Default)]
+struct SubjectCache {
+    revision: u64,
+    cells: HashMap<(String, i32, u64), SubjectLookup>,
+}
+
+impl SubjectCache {
+    fn lookup(&mut self, reg: &RegistryClient, read: &NumericRead) -> SubjectLookup {
+        let revision = reg.subjects_revision();
+        if self.revision != revision {
+            self.cells.clear();
+            self.revision = revision;
+        }
+        self.cells.entry(read.subject_key()).or_default().clone()
+    }
+
+    fn cached(&self, read: &NumericRead) -> Option<(u64, SubjectLookup)> {
+        Some((self.revision, self.cells.get(&read.subject_key())?.clone()))
+    }
+}
+
 /// A decoded payload: JSON, Protobuf message type, paths shown as `<encrypted>`.
 type Decoding = (Json, Option<String>, Vec<String>);
 
@@ -229,13 +252,7 @@ impl Aliases {
         writer.protected |= Contract::enabled(schema.rule_set.as_ref());
         let prior = &writer.first;
         writer.conflict |= verified.is_none()
-            || (writer.context != context
-                && prior
-                    .references
-                    .iter()
-                    .chain(&schema.references)
-                    .any(|r| Subject::split_qualified(&r.subject).is_none()))
-            || !prior.same_writer_in(context, schema)
+            || !prior.same_writer_across(&writer.context, schema, context)
             || prior.metadata != schema.metadata
             || prior.rule_set != schema.rule_set;
     }
@@ -383,7 +400,7 @@ pub struct Decoder {
     value_proto: Option<MessageDescriptor>,
     entries: Mutex<HashMap<SchemaId, EntryCell>>,
     aliases: Mutex<Aliases>,
-    subjects: Mutex<HashMap<(String, i32, u64), SubjectLookup>>,
+    subjects: Mutex<SubjectCache>,
     warned: Mutex<HashSet<String>>,
     warnings: Mutex<Vec<String>>,
 }
@@ -962,10 +979,7 @@ impl Decoder {
             entry.subject_read(),
             &self.registry,
         ) {
-            let cell = lock(&self.subjects)
-                .entry(read.subject_key())
-                .or_default()
-                .clone();
+            let cell = lock(&self.subjects).lookup(reg, read);
             // A stale dependency proof is not a failed subject request. Let
             // another frame with current pins initialize the same revision.
             let _ = cell
@@ -1001,8 +1015,9 @@ impl Decoder {
         // cell was filled. Never borrow another revision's result or failure.
         let cell = entry
             .subject_read()
-            .and_then(|read| lock(&self.subjects).get(&read.subject_key()).cloned());
-        if let Some(Some(refs)) = cell.as_ref().and_then(|cell| cell.get())
+            .and_then(|read| lock(&self.subjects).cached(read));
+        if let Some((revision, cell)) = cell
+            && let Some(Some(refs)) = cell.get()
             && let Some(reg) = &self.registry
             && entry.check(reg).is_ok()
         {
@@ -1012,7 +1027,9 @@ impl Decoder {
                 .filter(|v| Subject::parse(&v.subject, None).name == want)
                 .max_by_key(|v| v.version)
                 .or_else(|| refs.first());
-            if let Some(p) = pick {
+            if let Some(p) = pick
+                && reg.subjects_revision() == revision
+            {
                 r.subject = Some(p.subject.clone());
                 r.version = Some(p.version);
             }

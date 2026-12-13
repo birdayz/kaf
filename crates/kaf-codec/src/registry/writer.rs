@@ -8,8 +8,11 @@ use crate::Compiled;
 /// One registration plan. Its destination pins, context-local IDs and global
 /// GUIDs must agree across all rows, even for versionless registrations.
 /// A fresh plan drops these comparisons, not the client's verified version
-/// observations (GETs and POSTs). A delete through this client detaches that
-/// subject's cache generation. After an external recreation, use a fresh client.
+/// observations (GETs and POSTs). A delete through this client invalidates
+/// only the affected version when known, or the whole subject when deleting
+/// it or when the affected number is unknown. A definite rejection preserves
+/// observations unless the registry reports the target missing or already
+/// deleted. After an external recreation, use a fresh client.
 pub struct WriterChecks<'a> {
     reg: &'a RegistryClient,
     pub(crate) proof: VersionProof,
@@ -110,7 +113,7 @@ impl WriterChecks<'_> {
         self.proof.check().map_err(stale_pin)
     }
 
-    fn check(
+    pub(super) fn check(
         &self,
         binding: &VersionBinding<'_>,
         version: Option<i32>,
@@ -121,7 +124,7 @@ impl WriterChecks<'_> {
 
     // Rebuild only this row's closure. Earlier publications stay on their
     // pins, not in a growing list of unrelated rows checked at every POST.
-    pub(super) async fn preflight(
+    async fn preflight(
         &mut self,
         subject: &Subject,
         schema: &NewSchema,
@@ -227,6 +230,49 @@ impl WriterChecks<'_> {
         Ok(Some(&pin.references))
     }
 
+    /// Check compatibility without discarding the prepared dependency proof.
+    pub async fn check_compatibility(
+        &mut self,
+        subject: &Subject,
+        version: Version,
+        schema: &NewSchema,
+        normalize: bool,
+    ) -> Result<Compatibility, RegistryError> {
+        let binding = self.reg.version_binding(subject)?;
+        let number = match version {
+            Version::Number(n) => Some(n),
+            Version::Latest => None,
+        };
+        self.preflight(subject, schema).await?;
+        self.check(&binding, number)?;
+        let mut q = vec![("verbose", "true".to_string())];
+        q.extend(flag("normalize", normalize));
+        let reply = self
+            .reg
+            .send_bounded(
+                Method::POST,
+                &[
+                    "compatibility",
+                    "subjects",
+                    &subject.qualified(),
+                    "versions",
+                    &version.as_path(),
+                ],
+                &q,
+                Some(&schema.body()),
+                None,
+                Some(WriterPost {
+                    plan: self,
+                    binding: &binding,
+                    number,
+                    registration: false,
+                }),
+            )
+            .await;
+        self.check(&binding, number)?;
+        reply.map(|(compatibility, _)| compatibility)
+    }
+
     /// Register and reconcile the response against this plan's observations.
     pub async fn register(
         &mut self,
@@ -237,7 +283,13 @@ impl WriterChecks<'_> {
         let binding = self.reg.version_binding(subject)?;
         self.preflight(subject, schema).await?;
         self.check(&binding, None)?;
-        let reply = self.reg.register_response(subject, schema, normalize).await;
+        let post = WriterPost {
+            plan: self,
+            binding: &binding,
+            number: None,
+            registration: true,
+        };
+        let reply = self.reg.register_response(post, schema, normalize).await;
         self.check(&binding, reply.as_ref().ok().and_then(|r| r.version))?;
         let r = reply?;
         let mut pin = Pin::new(r.id, schema.schema_type, &schema.schema, &schema.references);
@@ -296,9 +348,15 @@ impl WriterChecks<'_> {
         let binding = self.reg.version_binding(subject)?;
         self.preflight(subject, schema).await?;
         self.check(&binding, None)?;
+        let post = WriterPost {
+            plan: self,
+            binding: &binding,
+            number: None,
+            registration: false,
+        };
         let reply = self
             .reg
-            .lookup_response(subject, schema, normalize, registered.map(|r| r.id))
+            .lookup_response(post, schema, normalize, registered.map(|r| r.id))
             .await;
         // Check even a miss: a stale lookup must never trigger registration.
         self.check(&binding, reply.as_ref().ok().map(|r| r.version))?;
@@ -347,8 +405,8 @@ impl WriterChecks<'_> {
         let mut texts = HashSet::new();
         // A numbered GET can omit the GUID observed via latest. Consult
         // the generation captured *before* POST, not just its raw document.
-        let observed = version.and_then(|v| binding.observed(v));
-        if let Some((number, prior)) = version.zip(observed.as_ref()) {
+        let mut observed = version.and_then(|v| binding.observed(v));
+        if let Some((number, prior)) = version.zip(observed.as_mut()) {
             pin.standalone &= prior.scope != JsonScope::Portable;
             // Revoke only a contradiction between registry observations.
             // A request differing from two agreeing replies is not evidence
@@ -361,20 +419,28 @@ impl WriterChecks<'_> {
                 binding.dispute(number);
                 return Err(RegistryError::WriterConflict(destination.into()));
             }
-            if prior.schema_type == SchemaType::Json && prior.schema.as_ref() != response.1 {
-                Pin::compare_text(
-                    prior.schema_type,
-                    true,
-                    &prior.schema,
-                    response.1,
-                    destination,
-                )
-                .inspect_err(|err| {
-                    if matches!(err, RegistryError::WriterConflict(_)) {
-                        binding.dispute(number);
+            if prior.schema_type == SchemaType::Json {
+                // An omitted writer is the caller's text, not a second registry
+                // document. A real slash rewrite affects every existing parent,
+                // even if this lookup cannot be published as a portable pin.
+                if !submitted && prior.schema.as_ref() != response.1 {
+                    let scope = Pin::compare_json(&prior.schema, response.1, destination)
+                        .inspect_err(|err| {
+                            if matches!(err, RegistryError::WriterConflict(_)) {
+                                binding.dispute(number);
+                            }
+                        })?;
+                    if scope == JsonScope::StandaloneOnly {
+                        binding.restrict_to_root(number);
+                        prior.scope = scope;
                     }
-                })?;
+                }
+                if !pin.standalone && prior.scope == JsonScope::StandaloneOnly {
+                    return Err(RegistryError::WriterConflict(destination.into()));
+                }
             }
+        }
+        if let Some(prior) = &observed {
             pin.guid = pin.guid.or(prior.guid);
             let known = (
                 prior.schema_type,
@@ -664,40 +730,41 @@ impl Pin {
     }
 
     fn needs_text_comparison(&self, text: &str, destination: &str) -> Result<bool, RegistryError> {
-        if self.normalized.as_deref() == Some(text) {
+        if text == self.text || self.normalized.as_deref() == Some(text) {
             return Ok(false);
         }
-        Self::compare_text(self.kind, self.standalone, &self.text, text, destination)
+        match self.kind {
+            SchemaType::Protobuf => Ok(true),
+            SchemaType::Avro => {
+                Ok(Self::parse(&self.text, destination)? != Self::parse(text, destination)?)
+            }
+            SchemaType::Json => match Self::compare_json(&self.text, text, destination)? {
+                JsonScope::StandaloneOnly if !self.standalone => {
+                    Err(RegistryError::WriterConflict(destination.into()))
+                }
+                _ => Ok(false),
+            },
+        }
     }
 
-    fn compare_text(
-        kind: SchemaType,
-        standalone: bool,
+    fn parse(text: &str, destination: &str) -> Result<Value, RegistryError> {
+        serde_json::from_str(text).map_err(|_| RegistryError::WriterCompilation(destination.into()))
+    }
+
+    fn compare_json(
         original: &str,
         text: &str,
         destination: &str,
-    ) -> Result<bool, RegistryError> {
-        if text == original {
-            return Ok(false);
+    ) -> Result<JsonScope, RegistryError> {
+        let before = Self::parse(original, destination)?;
+        let after = Self::parse(text, destination)?;
+        if before == after {
+            Ok(JsonScope::Any)
+        } else if crate::json_schema::same_writer(&before, &after) {
+            Ok(JsonScope::StandaloneOnly)
+        } else {
+            Err(RegistryError::WriterConflict(destination.into()))
         }
-        if kind != SchemaType::Protobuf {
-            let parse = |s: &str| {
-                serde_json::from_str::<Value>(s)
-                    .map_err(|_| RegistryError::WriterCompilation(destination.into()))
-            };
-            let (submitted, received) = (parse(original)?, parse(text)?);
-            if submitted == received {
-                return Ok(false);
-            }
-            if kind == SchemaType::Json {
-                return if standalone && crate::json_schema::same_writer(&submitted, &received) {
-                    Ok(false)
-                } else {
-                    Err(RegistryError::WriterConflict(destination.into()))
-                };
-            }
-        }
-        Ok(true)
     }
 
     fn compile<'a>(
@@ -885,4 +952,52 @@ fn reference_error(mut source: RegistryError) -> RegistryError {
         _ => {}
     }
     RegistryError::WriterReference(Box::new(source))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn known_closure_charges_the_nested_binding_at_the_byte_boundary() {
+    use kaf_testkit::registry::{route, serve};
+
+    let server = serve(vec![route(
+        "POST",
+        "/subjects/b/versions",
+        200,
+        r#"{"id":7,"version":1}"#,
+    )])
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let mut plan = reg.writer_checks();
+    let mut middle = NewSchema::new(SchemaType::Json, r#"{"$ref":"urn:shop:a"}"#);
+    middle.references.push(Reference {
+        name: "urn:shop:a".into(),
+        subject: "a".into(),
+        version: 1,
+    });
+    plan.register(&Subject::new("b"), &middle, false)
+        .await
+        .unwrap();
+
+    // Each edge adds a one-byte owner context and a one-byte subject.
+    // Use preflight directly to avoid sending an 8 MiB alias over HTTP.
+    let fixed = 2 + 2 + "urn:shop:a".len() + "urn:shop:".len();
+    let parent = |extra| {
+        let name = format!("urn:shop:{}", "x".repeat(8 * 1024 * 1024 - fixed + extra));
+        let mut schema = NewSchema::new(SchemaType::Json, format!(r#"{{"$ref":"{name}"}}"#));
+        schema.references.push(Reference {
+            name,
+            subject: "b".into(),
+            version: 1,
+        });
+        schema
+    };
+    let root = Subject::new("parent");
+    plan.preflight(&root, &parent(0)).await.unwrap();
+    let err = plan.preflight(&root, &parent(1)).await.unwrap_err();
+    assert!(
+        matches!(&err, RegistryError::WriterReference(inner)
+        if matches!(inner.as_ref(), RegistryError::ReferenceLimit)),
+        "{err:?}"
+    );
+    assert_eq!(server.recorded.requests.lock().unwrap().len(), 1);
 }

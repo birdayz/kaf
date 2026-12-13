@@ -88,9 +88,21 @@ impl GuidAuthority {
 
 impl Schema {
     pub(crate) fn same_writer_in(&self, context: &str, other: &Self) -> bool {
-        self.schema_type == other.schema_type
-            && self.schema == other.schema
-            && same_bindings(context, &self.references, &other.references)
+        self.same_writer_across(context, other, context)
+    }
+
+    pub(crate) fn same_writer_across(&self, owner: &str, other: &Self, other_owner: &str) -> bool {
+        if self.schema_type != other.schema_type || self.schema != other.schema {
+            return false;
+        }
+        if owner == other_owner {
+            return same_bindings(owner, &self.references, &other.references);
+        }
+        // Even identical relative spellings can select different children.
+        writer::bindings(owner, &self.references)
+            .ok()
+            .zip(writer::bindings(other_owner, &other.references).ok())
+            .is_some_and(|(a, b)| a == b)
     }
 }
 

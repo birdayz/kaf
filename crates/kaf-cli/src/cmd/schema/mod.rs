@@ -11,15 +11,15 @@ use std::sync::Arc;
 use anyhow::{Context as _, anyhow, bail};
 use clap::{Args, Subcommand};
 use futures::{StreamExt, TryStreamExt, stream};
+use kaf_core::codec::CodecError;
 use kaf_core::codec::registry::{
-    Compatibility, NewSchema, Reference, RegistryClient, RegistryError, SchemaType,
+    Compatibility, PreparedSchema, Reference, RegistryClient, RegistryError, SchemaType,
     SubjectVersionInfo, SubjectVersionRef,
 };
 use kaf_core::codec::subject::{
     DEFAULT_CONTEXT, Subject, SubjectVersion, Version, glob_match, parse_context,
 };
 use kaf_core::codec::wire::SchemaId;
-use kaf_core::codec::{CodecError, Compiled};
 use kaf_core::schema_admin::{COMPAT_LEVELS, MODES, SettingKind};
 use kaf_core::schema_file;
 use kaf_core::schema_registry::{display_metadata, display_rules};
@@ -570,11 +570,9 @@ struct GotSchema {
 
 async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
     let reg = &sr.reg;
-    let (schema, context, num, guid) = if let Some(g) = id.strip_prefix("guid:") {
+    let inspection = if let Some(g) = id.strip_prefix("guid:") {
         let g = uuid::Uuid::parse_str(g).map_err(|e| anyhow!("invalid GUID {g:?}: {e}"))?;
-        let (context, s) = Compiled::guid_in_context(reg, g, &sr.id_context()).await?;
-        let num = s.id;
-        (s, context, num, Some(g.to_string()))
+        reg.inspect_guid(g, &sr.id_context()).await?
     } else {
         let n: i32 = id
             .strip_prefix("id:")
@@ -586,19 +584,20 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
                 anyhow!("invalid schema reference {id:?}: expected id:N or guid:UUID")
             })?;
         let ctx = sr.id_context();
-        let s = reg.schema_by_id(&ctx, n).await.map_err(|e| {
+        reg.inspect_id(&ctx, n).await.map_err(|e| {
             if e.is_schema_not_found() {
                 let message = format!("{e}; schema IDs are unique per context, try --context");
                 crate::exit::with_message(e, message)
             } else {
                 e.into()
             }
-        })?;
-        let guid = s.guid.clone();
-        (s, ctx, Some(n), guid)
+        })?
     };
-    let used_by = match num {
-        Some(n) => reg.subjects_for_id(&context, n).await.unwrap_or_else(|e| {
+    let details = inspection.details().await?;
+    let context = details.context;
+    let schema = details.schema;
+    let used_by = match details.id {
+        Some(n) => details.subjects.unwrap_or_else(|e| {
             eprintln!("warning: cannot list subjects for schema ID {n} in {context}: {e}");
             Vec::new()
         }),
@@ -610,8 +609,8 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
         }
     };
     let g = GotSchema {
-        id: num,
-        guid,
+        id: details.id,
+        guid: schema.guid.clone(),
         context,
         schema_type: schema.schema_type,
         schema: schema.schema.clone(),
@@ -680,7 +679,7 @@ async fn load_schema(
     sr: &Sr<'_>,
     owner: &Subject,
     a: &SchemaFileArgs,
-) -> anyhow::Result<NewSchema> {
+) -> anyhow::Result<PreparedSchema> {
     let text = std::fs::read_to_string(&a.file)
         .with_context(|| format!("cannot read {}", a.file.display()))?;
     let schema_type = match a.schema_type {
@@ -767,7 +766,7 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
         ensure_writable(sr.ctx)?;
     }
     let schema = load_schema(sr, &subject, a).await?;
-    let existing = match sr.reg.lookup(&subject, &schema, a.normalize).await {
+    let existing = match sr.reg.lookup_prepared(&subject, &schema, a.normalize).await {
         Ok(v) => Some(v),
         Err(e) if e.is_lookup_miss() => None,
         Err(e) => return Err(e.into()),
@@ -777,7 +776,7 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
         id: existing.as_ref().map(|v| v.id),
         version: existing.as_ref().map(|v| v.version),
         guid: existing.as_ref().and_then(|v| v.guid.clone()),
-        schema_type: schema.schema_type,
+        schema_type: schema.schema().schema_type,
         existing: existing.is_some(),
         dry_run,
         compatibility: None,
@@ -788,12 +787,15 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
                 Some(compatibility(sr, &subject, Version::Latest, &schema, a.normalize).await?);
         }
     } else if existing.is_none() {
-        let r = sr.reg.register(&subject, &schema, a.normalize).await?;
+        let r = sr
+            .reg
+            .register_prepared(&subject, &schema, a.normalize)
+            .await?;
         res.id = Some(r.id);
         res.guid = r.guid.clone();
         res.version = sr
             .reg
-            .registration_version(&subject, &schema, a.normalize, &r)
+            .registration_version_prepared(&subject, &schema, a.normalize, &r)
             .await?;
     }
     let out = sr.out();
@@ -848,12 +850,12 @@ async fn compatibility(
     sr: &Sr<'_>,
     subject: &Subject,
     version: Version,
-    schema: &NewSchema,
+    schema: &PreparedSchema,
     normalize: bool,
 ) -> anyhow::Result<Compatibility> {
     match sr
         .reg
-        .check_compatibility(subject, version, schema, normalize)
+        .check_compatibility_prepared(subject, version, schema, normalize)
         .await
     {
         Ok(c) => Ok(c),
@@ -1418,35 +1420,43 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
                     let ctx = sr.id_context();
                     let resolved = match id {
                         SchemaId::Id(i) => reg
-                            .schema_by_id_in_context(&ctx, i)
+                            .inspect_id_with_fallback(&ctx, i)
                             .await
-                            .map(|(ctx, s)| (ctx, Some(i), s.schema_type))
                             .map_err(CodecError::from),
-                        SchemaId::Guid(g) => Compiled::guid_in_context(reg, g, &ctx)
-                            .await
-                            .map(|(ctx, s)| (ctx, s.id, s.schema_type)),
+                        SchemaId::Guid(g) => reg.inspect_guid(g, &ctx).await,
                     };
-                    let (context, id_num, schema_type) = match resolved {
-                        Ok((context, Some(n), ty)) => (context, n, ty),
-                        Ok((context, None, _)) => {
-                            eprintln!(
-                                "warning: no verified numeric ID for schema {id} in {context}; cannot list subjects"
-                            );
-                            continue;
-                        }
+                    let inspection = match resolved {
+                        Ok(found) => found,
                         Err(e) => {
                             eprintln!("warning: cannot resolve schema {id} for {topic}: {e}");
                             continue;
                         }
                     };
+                    let context = inspection.context().to_owned();
+                    let Some(id_num) = inspection.id() else {
+                        eprintln!(
+                            "warning: no verified numeric ID for schema {id} in {context}; cannot list subjects"
+                        );
+                        continue;
+                    };
+                    // Retain the first read: a later frame can dispute this
+                    // revision even if the ID has already been used to count.
                     let (_, total) = counts
                         .entry((role, context, id_num))
-                        .or_insert((schema_type, 0u64));
+                        .or_insert((inspection, 0u64));
                     *total += count;
                 }
-                for ((role, context, id_num), (schema_type, count)) in counts {
+                for ((role, context, id_num), (inspection, count)) in counts {
                     let id = SchemaId::Id(id_num);
-                    let versions = match reg.subjects_for_id(&context, id_num).await {
+                    let details = match inspection.details().await {
+                        Ok(details) => details,
+                        Err(e) => {
+                            eprintln!("warning: cannot resolve schema {id} for {topic}: {e}");
+                            continue;
+                        }
+                    };
+                    let schema_type = details.schema.schema_type;
+                    let versions = match details.subjects {
                         Ok(v) => v,
                         Err(e) => {
                             eprintln!(

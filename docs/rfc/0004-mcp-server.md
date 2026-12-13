@@ -162,7 +162,10 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   registry errors) are returned as `warnings` while the value stays raw. The
   registry is one cached client per cluster. `delete_schema` mirrors `kaf schema
   delete`: soft by default, `permanent` soft-deletes first when needed, and a
-  dry run lists the versions affected. `register_schema` is idempotent (an
+  dry run lists the versions affected. `delete_schema` is not idempotent:
+  repeating `latest` may remove another version. After a timeout, check the
+  subject with `get_schema` and specify the exact version if deletion is
+  still necessary. `register_schema` is idempotent (an
   identical schema returns its existing ID); incompatible schemas are rejected
   by the registry and the error points at `check_compatibility`.
 - **`--via`** (global flag, RFC 0007) applies to every cluster in scope and

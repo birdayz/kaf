@@ -333,6 +333,96 @@ async fn latest_check_requires_http_and_registry_codes_to_agree() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_actions_recheck_the_compiled_dependency_when_the_post_returns() {
+    use kaf_testkit::registry::{response_gate, serve_with};
+    const REGISTER: &str = "/subjects/orders/versions";
+    const CHECK: &str = "/compatibility/subjects/orders/versions/latest?verbose=true";
+    const LATEST: &str = "/subjects/dep/versions/latest";
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, root, import, kind, before, after) in [
+        (
+            "orders.avsc",
+            r#"{"type":"record","name":"Order","fields":[{"name":"price","type":"Price"}]}"#,
+            "Price",
+            "AVRO",
+            r#"{"type":"record","name":"Price","fields":[]}"#,
+            r#"{"type":"record","name":"Price","fields":[{"name":"n","type":"int"}]}"#,
+        ),
+        (
+            "orders.json",
+            r#"{"$ref":"price.json"}"#,
+            "price.json",
+            "JSON",
+            r#"{"type":"integer"}"#,
+            r#"{"type":"string"}"#,
+        ),
+    ] {
+        let file = tmp.path().join(name);
+        std::fs::write(&file, root).unwrap();
+        for (op, target, confirm) in [(Register, REGISTER, "orders"), (Check, CHECK, "")] {
+            let (gate, hold) = response_gate();
+            let server = serve_with(move |method, path, _, body| {
+                let reply = match (method, path) {
+                    ("GET", "/subjects/dep/versions/1" | LATEST) => json!({
+                        "subject":"dep", "version":1, "id":7, "schemaType":kind,
+                        "schema":if path == LATEST {after} else {before}
+                    }),
+                    ("POST", path) if path == target => {
+                        let writer: Value = serde_json::from_str(body).unwrap();
+                        assert_eq!(writer["schema"], root);
+                        assert_eq!(
+                            writer["references"],
+                            json!([{"name":import,"subject":"dep","version":1}])
+                        );
+                        hold();
+                        if path == CHECK {
+                            json!({"is_compatible":true})
+                        } else {
+                            json!({"id":9})
+                        }
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, reply.to_string(), vec![])
+            })
+            .await;
+            let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+            let form = action(
+                op,
+                &[
+                    "orders",
+                    file.to_str().unwrap(),
+                    "",
+                    &format!("{import}=dep@1"),
+                    "",
+                    confirm,
+                ],
+            );
+            let (posted, ()) = tokio::join!(form.execute(&reg, false), async {
+                gate.started().await;
+                let err = reg
+                    .version(
+                        &Subject::new("dep"),
+                        kaf_core::codec::Version::Latest,
+                        false,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("conflicting writers"), "{err}");
+                gate.release();
+            });
+            let err = posted.unwrap_err();
+            assert!(
+                err.contains("conflicting writers") && err.contains("/subjects/dep/versions/1"),
+                "{err}"
+            );
+            assert_eq!(server.recorded.count("POST", target), 1);
+            assert_eq!(server.recorded.count("POST", "/subjects/orders"), 0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn interactive_register_only_reports_a_verified_version_after_id_only_success() {
     let tmp = tempfile::tempdir().unwrap();

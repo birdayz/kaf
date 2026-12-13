@@ -1,5 +1,8 @@
 //! Loopback HTTP/1.1 registry for recorded contracts and fault injection.
 
+mod gate;
+pub use gate::{ResponseGate, response_gate};
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +22,25 @@ pub struct Route {
 #[derive(Clone, Default)]
 pub struct Recorded {
     pub requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Recorded {
+    /// Number of requests with this exact method and target (including query).
+    pub fn count(&self, method: &str, target: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|request| method_and_target(request) == (method, target))
+            .count()
+    }
+}
+
+fn method_and_target(request: &str) -> (&str, &str) {
+    let mut parts = request.lines().next().unwrap_or_default().split(' ');
+    (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    )
 }
 
 pub struct Mock {
@@ -98,12 +120,9 @@ pub async fn serve_with(
                         buf.extend_from_slice(&tmp[..n]);
                     }
                     let body = String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
-                    let first = head.lines().next().unwrap_or_default().to_string();
-                    let mut parts = first.split(' ');
-                    let method = parts.next().unwrap_or_default().to_string();
-                    let target = parts.next().unwrap_or_default().to_string();
+                    let (method, target) = method_and_target(&head);
                     rec.requests.lock().unwrap().push(format!("{head}{body}"));
-                    let (status, resp, headers) = respond(&method, &target, &head, &body);
+                    let (status, resp, headers) = respond(method, target, &head, &body);
                     let mut out = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: {}\r\n",
                         resp.len()
@@ -129,4 +148,31 @@ pub fn route(method: &'static str, path: &str, status: u16, body: &str) -> Route
         path: path.to_string(),
         responses: VecDeque::from([(status, body.to_string(), vec![])]),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn counts_match_the_exact_method_and_target() {
+    use reqwest::Method;
+
+    let server = serve_with(|_, _, _, _| (200, "{}".into(), vec![])).await;
+    let client = reqwest::Client::new();
+    for (method, target) in [
+        (Method::GET, "/subjects/a"),
+        (Method::POST, "/subjects/a"),
+        (Method::GET, "/subjects/a?deleted=true"),
+        (Method::GET, "/subjects/abc"),
+        (Method::GET, "/subjects/a"),
+    ] {
+        client
+            .request(method, format!("{}{target}", server.url))
+            .send()
+            .await
+            .unwrap();
+    }
+    let calls = &server.recorded;
+    assert_eq!(calls.count("GET", "/subjects/a"), 2);
+    assert_eq!(calls.count("GET", "/subjects/a?deleted=true"), 1);
+    assert_eq!(calls.count("POST", "/subjects/a"), 1);
+    assert_eq!(calls.count("POST", "/subjects/a?deleted=true"), 0);
 }

@@ -315,7 +315,21 @@ fn import_order(items: Vec<Exported>) -> Result<Vec<Exported>, TransferError> {
         // Resolve relative subjects in the source context before ordering
         // or moving them. A default-context subject may have the same name.
         let owner = Subject::parse_checked(&e.subject, None).map_err(invalid_subject)?;
+        // Preview can skip a dependent lookup, and remapping can replace
+        // even an invalid source pin with a valid destination version.
+        if e.version <= 0 {
+            return Err(Invalid(format!(
+                "invalid backup for {owner}@{}; expected a positive schema version",
+                e.version
+            )));
+        }
         for reference in &mut e.references {
+            if reference.version <= 0 {
+                return Err(Invalid(format!(
+                    "invalid reference version {} in backup for {owner}@{}; pin each dependency to a positive version",
+                    reference.version, e.version
+                )));
+            }
             reference.subject = Subject::parse_checked(&reference.subject, Some(&owner.context))
                 .map_err(invalid_subject)?
                 .qualified();

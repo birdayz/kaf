@@ -78,20 +78,7 @@ impl Compiled {
         guid: uuid::Uuid,
         context: &str,
     ) -> Result<(String, std::sync::Arc<Schema>), CodecError> {
-        let mut ctx = crate::subject::parse_context(context).map_err(CodecError::Usage)?;
-        let mut schema = reg.schema_by_guid(guid).await?;
-        if let Some(read) = Self::verify_guid(
-            reg,
-            guid,
-            std::sync::Arc::make_mut(&mut schema),
-            false,
-            &mut ctx,
-        )
-        .await?
-        {
-            reg.confirm_writer(&read, None, &schema)?;
-        }
-        Ok((ctx, schema))
+        Ok(reg.inspect_guid(guid, context).await?.into_schema())
     }
 
     /// A GUID is global but numeric IDs and unqualified references are not.

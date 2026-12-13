@@ -9,9 +9,7 @@ use kaf_codec::{
 use kaf_testkit::registry::{route, serve, serve_with};
 use serde_json::json;
 
-#[path = "common/response_gate.rs"]
-mod response_gate;
-use response_gate::response_gate;
+use kaf_testkit::registry::response_gate;
 
 #[tokio::test]
 async fn ambiguous_reference_cannot_be_followed_or_cached_by_a_browser() {

@@ -41,6 +41,10 @@ fn stored(text: &str) -> Value {
 }
 
 async fn registry(text: &str) -> (Mock, RegistryClient) {
+    registry_with_lookup(text, text).await
+}
+
+async fn registry_with_lookup(text: &str, lookup: &str) -> (Mock, RegistryClient) {
     let leaf = |kind, id| {
         let subject = format!(":.dst:{kind}");
         route(
@@ -53,9 +57,10 @@ async fn registry(text: &str) -> (Mock, RegistryClient) {
         )
     };
     let reply = stored(text).to_string();
-    let mock = serve(vec![
+    let mock =
+        serve(vec![
         route("POST", REGISTER, 200, r#"{"id":11,"version":5}"#),
-        route("POST", "/subjects/:.dst:mid", 200, &reply),
+        route("POST", "/subjects/:.dst:mid", 200, &stored(lookup).to_string()),
         route("GET", NUMBERED, 200, &reply),
         route("GET", LATEST, 200, &reply),
         route(
@@ -76,7 +81,7 @@ async fn registry(text: &str) -> (Mock, RegistryClient) {
         leaf("integer", 2),
         leaf("string", 3),
     ])
-    .await;
+        .await;
     let client = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
     (mock, client)
 }
@@ -90,8 +95,19 @@ fn conflict(err: RegistryError) {
 
 #[tokio::test]
 async fn discovering_a_standalone_rewrite_expires_prepared_parents_but_not_the_root() {
-    for (text, value) in [(ROOTED, json!("ok")), (FORMATTED, json!(42))] {
-        let (mock, client) = registry(text).await;
+    for (text, lookup, portable) in [
+        (ROOTED, ROOTED, false),
+        (FORMATTED, FORMATTED, false),
+        (RELATIVE, ROOTED, false),
+        (RELATIVE, ROOTED, true),
+        (RELATIVE, FORMATTED, true),
+    ] {
+        let value = if text == ROOTED {
+            json!("ok")
+        } else {
+            json!(42)
+        };
+        let (mock, client) = registry_with_lookup(text, lookup).await;
         let reg = Arc::new(client);
         let enc = Encoder::new(
             reg.clone(),
@@ -133,18 +149,26 @@ async fn discovering_a_standalone_rewrite_expires_prepared_parents_but_not_the_r
             .unwrap();
         let at_root = enc.encode(&root, &json!("ok")).unwrap();
 
-        // Only this standalone comparison reveals whether the numbered
-        // document was normalized in a way that changes a nested base URI.
-        reg.lookup(&Subject::in_context("mid", "dst"), &mid(), false)
-            .await
-            .unwrap();
+        // A portable lookup must reject the rewrite. The contradictory
+        // observation still matters to parents prepared before that failure.
+        let subject = Subject::in_context("mid", "dst");
+        let mut plan = reg.writer_checks();
+        if portable {
+            plan.require_portable(&subject);
+        }
+        let result = plan.lookup(&subject, &mid(), false).await;
+        if portable && lookup == ROOTED {
+            conflict(result.unwrap_err());
+        } else {
+            result.unwrap();
+        }
         let before = mock.recorded.requests.lock().unwrap().len();
         assert_eq!(enc.encode(&root, &json!("ok")).unwrap(), at_root);
         let encoded = enc.encode(&parent, &value);
         let decoded = dec.decode_prepared("t", headers, &frame, false);
         assert_eq!(mock.recorded.requests.lock().unwrap().len(), before);
         let fresh = enc.resolve("t", &selector, false, None).await;
-        if text == ROOTED {
+        if lookup == ROOTED {
             for err in [encoded.unwrap_err(), decoded.unwrap_err()] {
                 let message = err.to_string();
                 assert!(
@@ -161,6 +185,46 @@ async fn discovering_a_standalone_rewrite_expires_prepared_parents_but_not_the_r
             assert_eq!(encoded.unwrap().bytes, frame);
             assert_eq!(decoded.unwrap().unwrap().value, value);
             assert_eq!(enc.encode(&fresh.unwrap(), &value).unwrap().bytes, frame);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_contradictory_json_replies_revoke_the_standalone_writer() {
+    let changed = r#"{"type":"integer"}"#;
+    for lookup in [Some(FORMATTED), Some(changed), None] {
+        let (_, client) = registry_with_lookup(RELATIVE, lookup.unwrap_or(RELATIVE)).await;
+        let reg = Arc::new(client);
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                validate: true,
+                ..Default::default()
+            },
+        );
+        let selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+        let held = enc.resolve("t", &selector, false, None).await.unwrap();
+        let frame = enc.encode(&held, &json!("ok")).unwrap();
+        let mut file = mid();
+        file.schema = changed.into();
+        let subject = Subject::in_context("mid", "dst");
+        if lookup.is_some() {
+            conflict(reg.lookup(&subject, &file, false).await.unwrap_err());
+        } else {
+            // Registration returns only {id,version}, not the submitted writer.
+            conflict(reg.register(&subject, &file, false).await.unwrap_err());
+        }
+        let result = enc.encode(&held, &json!("ok"));
+        if lookup == Some(changed) {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(err.registry(), Some(RegistryError::InvalidResponse { url, message })
+                if url.ends_with(NUMBERED) && message.contains("conflicting writers")),
+                "{err}"
+            );
+        } else {
+            // A mismatched file alone is not evidence against the held writer.
+            assert_eq!(result.unwrap(), frame);
         }
     }
 }

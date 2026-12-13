@@ -135,6 +135,13 @@ async fn tools_listed_per_tier() {
             assert_eq!(a.destructive_hint, Some(true), "{}", t.name);
         }
     }
+    // Deleting "latest" twice deletes two versions: not idempotent.
+    let delete = tools.iter().find(|t| t.name == "delete_schema").unwrap();
+    let a = delete.annotations.as_ref().unwrap();
+    assert_eq!(
+        (a.read_only_hint, a.destructive_hint, a.idempotent_hint),
+        (Some(false), Some(true), Some(false))
+    );
     let produce = tools.iter().find(|t| t.name == "produce").unwrap();
     let a = produce.annotations.as_ref().unwrap();
     assert_eq!(
@@ -1297,14 +1304,113 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
     }
 }
 
+/// The same MCP session can inspect an ID while a deletion is in flight.
+/// Cancellation must invalidate the numbered cache and the pending list,
+/// even if the registry has applied the delete but never sent a response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_schema_deletion_drops_stale_inspection_results() {
+    use kaf_testkit::registry::{response_gate, serve_with};
+    use rmcp::model::{ClientRequest, Request};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const V2: &str = "/subjects/:.billing:orders/versions/2";
+    const LIST: &str = "/contexts/.billing/schemas/ids/7/versions";
+    let (list, hold_list) = response_gate();
+    let (delete, hold_delete) = response_gate();
+    let deleted = AtomicBool::new(false);
+    let server = serve_with(move |method, path, _, _| {
+        let gone = deleted.load(Ordering::Acquire);
+        let (status, reply) = match (method, path) {
+            ("GET", "/contexts/.billing/schemas/ids/7") => (200, json!({"schema":"\"int\""})),
+            ("GET", LIST) if hold_list() => {
+                (200, json!([{"subject":":.billing:orders","version":2}]))
+            }
+            ("GET", LIST) => (200, json!([])),
+            ("GET", "/subjects/:.billing:orders/versions?deleted=true") => (200, json!([1, 2])),
+            ("GET", "/subjects/:.billing:orders/versions") if gone => (200, json!([1])),
+            ("GET", "/subjects/:.billing:orders/versions") => (200, json!([1, 2])),
+            ("GET", V2) if gone => (404, json!({"error_code":40402,"message":"missing"})),
+            ("GET", V2) => (
+                200,
+                json!({"subject":":.billing:orders","version":2,"id":7,"schema":"\"int\""}),
+            ),
+            ("DELETE", V2) => {
+                deleted.store(true, Ordering::Release);
+                hold_delete();
+                (200, json!(2))
+            }
+            ("DELETE", "/subjects/:.billing:orders/versions/1") => {
+                (403, json!({"error_code":40301,"message":"denied"}))
+            }
+            _ => (400, json!({})),
+        };
+        (status, reply.to_string(), vec![])
+    })
+    .await;
+    let c = connect(&billing_cfg(&server.url), Selection::default(), Tier::Admin).await;
+    let v2 = json!({"subject":"orders", "version":"2"});
+    let warm = call(&c, "get_schema", v2.clone()).await;
+    assert_ne!(warm.is_error, Some(true), "{}", text(&warm));
+    let (stale, ()) = tokio::join!(call(&c, "get_schema", json!({"id":7})), async {
+        list.started().await;
+        let args = json!({"subject":"orders","version":"latest","dry_run":false});
+        let params = CallToolRequestParams::new("delete_schema")
+            .with_arguments(args.as_object().unwrap().clone());
+        let request = c
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(Request::new(params)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        delete.started().await;
+        request.cancel(None).await.unwrap();
+        // A second DELETE cannot be dispatched until the first is dropped.
+        // Its definite refusal cannot itself explain either invalidation.
+        let denied = call(
+            &c,
+            "delete_schema",
+            json!({"subject":"orders","version":"1","dry_run":false}),
+        )
+        .await;
+        assert_eq!(denied.is_error, Some(true), "{}", text(&denied));
+        assert_eq!(
+            server
+                .recorded
+                .count("DELETE", "/subjects/:.billing:orders/versions/1"),
+            1
+        );
+        delete.release();
+        list.release();
+    });
+    assert_eq!(stale.is_error, Some(true));
+    assert!(
+        text(&stale).contains("subjects changed"),
+        "{}",
+        text(&stale)
+    );
+    let missing = call(&c, "get_schema", v2).await;
+    assert_eq!(missing.is_error, Some(true));
+    assert!(
+        text(&missing).contains("no such version"),
+        "{}",
+        text(&missing)
+    );
+    assert_eq!(server.recorded.count("GET", V2), 2);
+    assert_eq!(server.recorded.count("DELETE", V2), 1);
+    let fresh = call(&c, "get_schema", json!({"id":7})).await;
+    assert_ne!(fresh.is_error, Some(true), "{}", text(&fresh));
+    assert_eq!(server.recorded.count("GET", LIST), 2);
+}
+
 /// get_schema gives recovery advice only for the code that denotes the
 /// missing resource of the route that was called.
 #[tokio::test]
 async fn get_schema_hints_match_the_route_and_registry_code() {
     use kaf_testkit::registry::{route, serve};
-    const ID: &str = "no such schema ID";
-    const SUBJECT: &str = "no such subject";
-    const VERSION: &str = "no such version";
+    const ID: &str = "no such schema ID; call list_schemas to see the subjects";
+    const SUBJECT: &str = "no such subject; call list_schemas to see the subjects";
+    const VERSION: &str = "no such version; call get_schema without a version for the latest";
     const LOCAL: &str = "/contexts/.billing/schemas/ids/7";
     const DEFAULT: &str = "/schemas/ids/7";
     const VERSIONS: &str = "/subjects/orders/versions";
@@ -1351,7 +1457,7 @@ async fn get_schema_hints_match_the_route_and_registry_code() {
             assert_eq!(actual, expected, "{why}");
             assert_eq!(r.is_error, Some(true), "{why}");
             match want {
-                Some(advice) => assert!(t.contains(advice), "{why}"),
+                Some(advice) => assert!(t.contains(&format!("hint: {advice}")), "{why}"),
                 None => {
                     assert!(!t.contains("hint:"), "{why}");
                     for advice in [ID, SUBJECT, VERSION, "list_schemas"] {

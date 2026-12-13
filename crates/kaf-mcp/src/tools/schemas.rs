@@ -400,10 +400,17 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
         ToolError::new(ErrorKind::NotFound, format!("cluster {}: {e}", c.name)).hint(hint)
     };
     if let Some(id) = args.id {
-        let (context, s) = reg.schema_by_id_any_context(id).await.map_err(err)?;
-        let used_by = reg
-            .subjects_for_id(&context, id)
+        let details = reg
+            .inspect_id_with_fallback(reg.context(), id)
             .await
+            .map_err(err)?
+            .details()
+            .await
+            .map_err(err)?;
+        let context = details.context;
+        let s = details.schema;
+        let used_by = details
+            .subjects
             .map(|v| {
                 v.into_iter()
                     .map(|r| SubjectVersionRef {

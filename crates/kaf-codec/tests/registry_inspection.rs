@@ -4,41 +4,20 @@ use std::sync::Arc;
 
 use kaf_codec::registry::{NewSchema, Reference};
 use kaf_codec::{
-    Decoder, DecoderOptions, ENCRYPTED, Encoder, EncoderOptions, IdPlacement, RegistryClient,
-    RegistryConfig, RegistryError, SchemaSelector, SchemaType, Subject, Version, wire,
+    Decoder, DecoderOptions, ENCRYPTED, RegistryClient, RegistryError, SchemaSelector, SchemaType,
+    Subject, Version, wire,
 };
-use kaf_testkit::registry::{Mock, route, serve};
+use kaf_testkit::registry::{route, serve};
 use serde_json::{Value, json};
+
+#[path = "common/registry.rs"]
+mod registry;
+use kaf_testkit::registry::response_gate;
+use registry::{client, encoder};
 
 const G: &str = "01010101-0101-0101-0101-010101010101";
 const GLOBAL: &str = "/schemas/guids/01010101-0101-0101-0101-010101010101";
 const LOCAL: &str = "/schemas/ids/7";
-
-fn client(server: &Mock) -> Arc<RegistryClient> {
-    Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap())
-}
-
-fn encoder(reg: &Arc<RegistryClient>) -> Encoder {
-    Encoder::new(
-        reg.clone(),
-        EncoderOptions {
-            placement: IdPlacement::Header,
-            ..Default::default()
-        },
-    )
-}
-
-fn count(server: &Mock, path: &str) -> usize {
-    let prefix = format!("GET {path} ");
-    server
-        .recorded
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r.starts_with(&prefix))
-        .count()
-}
 
 fn protected(mut reply: Value) -> String {
     reply["ruleSet"] = json!({"encodingRules":[{"name":"private","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD","kind":"TRANSFORM"}]});
@@ -82,7 +61,7 @@ async fn an_invalid_numeric_binding_is_not_followed_or_cached_but_its_rule_survi
     );
     assert_eq!(reg.schema_by_id(".", 7).await.unwrap().schema, r#""int""#);
     assert_protected(reg).await;
-    assert_eq!(count(&server, LOCAL), 2);
+    assert_eq!(server.recorded.count("GET", LOCAL), 2);
     assert_eq!(server.recorded.requests.lock().unwrap().len(), 2);
 }
 
@@ -121,7 +100,7 @@ async fn numeric_inspection_checks_existing_guid_authority_and_retries_only_the_
                     reg.schema_by_id(".", 7).await.unwrap().schema,
                     r#""string""#
                 );
-                assert_eq!(count(&server, GLOBAL), 0);
+                assert_eq!(server.recorded.count("GET", GLOBAL), 0);
             }
             if denied {
                 encoder(&reg)
@@ -151,19 +130,146 @@ async fn numeric_inspection_checks_existing_guid_authority_and_retries_only_the_
                 matches!(err, RegistryError::InvalidResponse { ref message, .. } if message.contains("conflicting writers for the same schema GUID")),
                 "{err}"
             );
-            assert_eq!(count(&server, LOCAL), 1);
-            assert_eq!(count(&server, GLOBAL), 1);
+            assert_eq!(server.recorded.count("GET", LOCAL), 1);
+            assert_eq!(server.recorded.count("GET", GLOBAL), 1);
             let corrected = reg.schema_by_id(".", 7).await.unwrap();
             assert_eq!(corrected.schema, r#""int""#);
             assert_eq!(corrected.guid.as_deref(), Some(G));
             assert_protected(reg).await;
-            assert_eq!(count(&server, LOCAL), 2);
+            assert_eq!(server.recorded.count("GET", LOCAL), 2);
         }
     }
 }
 
 fn avro(name: &str, ty: &str) -> String {
     json!({"type":"record","name":name,"fields":[{"name":"n","type":ty}]}).to_string()
+}
+
+#[tokio::test]
+async fn browsing_a_local_writer_does_not_assign_a_global_imports_owner() {
+    let root = json!({"guid":G,"schema":avro("R", "D"),"references":[
+        {"name":"D","subject":"dep","version":1}
+    ]})
+    .to_string();
+    let a = "/contexts/.a/schemas/ids/7";
+    let b = "/contexts/.b/schemas/ids/7";
+    let dep = "/subjects/:.b:dep/versions/1";
+    let server = serve(vec![
+        route("GET", GLOBAL, 200, &root),
+        route("GET", a, 200, &root),
+        route("GET", b, 200, &root),
+        route(
+            "GET",
+            dep,
+            200,
+            &json!({"subject":":.b:dep","id":1,"version":1,"schema":avro("D","int")}).to_string(),
+        ),
+    ])
+    .await;
+    let mut config = kaf_codec::RegistryConfig::new(&server.url);
+    config.context = ".b".into();
+    let reg = Arc::new(RegistryClient::new(config).unwrap());
+    let global = reg.schema_by_guid(G.parse().unwrap()).await.unwrap();
+    assert!(global.id.is_none());
+    let pending = reg.inspect_id(".a", 7).await.unwrap();
+    assert_eq!(pending.id(), Some(7));
+    assert_eq!(server.recorded.requests.lock().unwrap().len(), 2);
+
+    let enc = encoder(&reg);
+    let writer = enc
+        .resolve("t", &SchemaSelector::Id(7), false, None)
+        .await
+        .unwrap();
+    let value = json!({"n":{"n":3}});
+    assert_eq!(enc.encode(&writer, &value).unwrap().bytes, [6]);
+    assert!(
+        matches!(pending.details().await, Err(RegistryError::InvalidResponse { ref message, .. }) if message.contains("schema GUID"))
+    );
+    assert!(reg.schema_by_id(".a", 7).await.is_err());
+    assert_eq!(enc.encode(&writer, &value).unwrap().bytes, [6]);
+    for (path, count) in [(GLOBAL, 1), (a, 2), (b, 1), (dep, 1)] {
+        assert_eq!(server.recorded.count("GET", path), count, "{path}");
+    }
+    assert_eq!(server.recorded.requests.lock().unwrap().len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
+    use kaf_testkit::registry::serve_with;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LIST: &str = "/schemas/ids/7/versions";
+    for deletion in [false, true] {
+        let (gate, hold) = response_gate();
+        let changed = AtomicBool::new(false);
+        let server = serve_with(move |method, path, _, _| {
+            let response = match (method, path) {
+                ("GET", LOCAL) => {
+                    let ty = if changed.load(Ordering::SeqCst) {
+                        "string"
+                    } else {
+                        "int"
+                    };
+                    json!({"guid":G,"schema":format!(r#""{ty}""#)})
+                }
+                ("GET", GLOBAL) => {
+                    changed.store(!deletion, Ordering::SeqCst);
+                    let ty = if deletion { "int" } else { "string" };
+                    json!({"id":7,"guid":G,"schema":format!(r#""{ty}""#)})
+                }
+                ("GET", LIST) if hold() => json!([{"subject":"old","version":1}]),
+                ("GET", LIST) => json!([{"subject":"new","version":2}]),
+                ("DELETE", "/subjects/old") => json!([1]),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, response.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server);
+        let guid = G.parse().unwrap();
+        let pending = if deletion {
+            reg.inspect_guid(guid, ".").await.unwrap()
+        } else {
+            reg.inspect_id_with_fallback(".", 7).await.unwrap()
+        };
+        let (stale, ()) = tokio::join!(pending.details(), async {
+            gate.started().await;
+            if deletion {
+                reg.delete_subject(&Subject::new("old"), false)
+                    .await
+                    .unwrap();
+            } else {
+                assert!(reg.inspect_guid(guid, ".").await.is_err());
+                assert_eq!(
+                    reg.schema_by_id(".", 7).await.unwrap().schema,
+                    r#""string""#
+                );
+            }
+            gate.release();
+        });
+        let expected = if deletion {
+            "subjects changed"
+        } else {
+            "conflicting writers"
+        };
+        assert!(
+            matches!(stale,Err(RegistryError::InvalidResponse { ref message, .. }) if message.contains(expected))
+        );
+        let fresh = reg
+            .inspect_id(".", 7)
+            .await
+            .unwrap()
+            .details()
+            .await
+            .unwrap();
+        let owners = fresh.subjects.unwrap();
+        assert_eq!(owners.len(), 1);
+        assert_eq!((owners[0].subject.as_str(), owners[0].version), ("new", 2));
+        assert_eq!(server.recorded.count("GET", LIST), 2);
+        assert_eq!(
+            server.recorded.count("GET", LOCAL),
+            if deletion { 1 } else { 2 }
+        );
+    }
 }
 
 #[tokio::test]
@@ -207,7 +313,7 @@ async fn only_files_can_resolve_latest_and_must_pin_it_before_use() {
                         "{err}"
                     );
                 }
-                assert_eq!(count(&server, latest), (number - 1) as usize);
+                assert_eq!(server.recorded.count("GET", latest), (number - 1) as usize);
                 let mut file = [Reference {
                     name: "D".into(),
                     subject: "dep".into(),
@@ -217,10 +323,12 @@ async fn only_files_can_resolve_latest_and_must_pin_it_before_use() {
                 assert_eq!(file[0].version, number);
                 assert_eq!(docs[0].info.schema, avro("D", ty));
             }
-            assert_eq!(count(&server, latest), 2);
-            assert_eq!(count(&server, mid_path), if nested { 4 } else { 0 });
-            assert_eq!(count(&server, LOCAL), if nested { 1 } else { 2 });
-            assert_eq!(count(&server, GLOBAL), if nested { 1 } else { 2 });
+            let calls = &server.recorded;
+            let root_reads = if nested { 1 } else { 2 };
+            assert_eq!(calls.count("GET", latest), 2);
+            assert_eq!(calls.count("GET", mid_path), if nested { 4 } else { 0 });
+            assert_eq!(calls.count("GET", LOCAL), root_reads);
+            assert_eq!(calls.count("GET", GLOBAL), root_reads);
         }
     }
 }

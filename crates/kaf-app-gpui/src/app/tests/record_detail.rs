@@ -119,8 +119,8 @@ fn record_detail_renders_each_header_value_distinctly(cx: &mut TestAppContext) {
             Some(
                 vec![
                     Header::new("n", None),
-                    Header::new("e", Some(Bytes::new())),
-                    Header::new("t", Some(Bytes::from_static(b"a\nb"))),
+                    Header::new("ee", Some(Bytes::new())),
+                    Header::new("ttt", Some(Bytes::from_static(b"a\nb"))),
                     Header::new("__value_schema_id", Some(Bytes::copy_from_slice(&raw_id))),
                 ]
                 .into_boxed_slice(),
@@ -130,6 +130,24 @@ fn record_detail_renders_each_header_value_distinctly(cx: &mut TestAppContext) {
         app.handle(Msg::Loaded { session }, cx);
     });
     cx.run_until_parked();
+    // The stored key/value pairs are exactly what the widths below are checked against.
+    rig.view.read_with(cx, |app, _| {
+        let m = app.msgs.as_ref().unwrap();
+        let h = m.store.get(0).unwrap().meta.headers.clone().unwrap();
+        let pairs: Vec<_> = h
+            .iter()
+            .map(|h| (h.key.as_str(), h.value.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("n", None),
+                ("ee", Some(&b""[..])),
+                ("ttt", Some(&b"a\nb"[..])),
+                ("__value_schema_id", Some(&raw_id[..])),
+            ]
+        );
+    });
     // The rendered text child sizes its wrapper, so the wrapper's measured width
     // is the width of the text actually shown: compare it with the width of the
     // literal expected string shaped in the same font (and with other strings).
@@ -182,7 +200,8 @@ fn record_detail_renders_each_header_value_distinctly(cx: &mut TestAppContext) {
             shaped(text, MONO_FONT)
         );
     }
-    for (i, key) in ["n", "e", "t", "__value_schema_id"].iter().enumerate() {
+    // Keys have distinct lengths, so interchanging two of them changes widths.
+    for (i, key) in ["n", "ee", "ttt", "__value_schema_id"].iter().enumerate() {
         assert!(
             near(keys[i], shaped(key, MONO_FONT)),
             "key {i} renders {key:?}"
@@ -197,6 +216,12 @@ fn record_detail_renders_each_header_value_distinctly(cx: &mut TestAppContext) {
         "raw ID not shown"
     );
     assert!(!near(widths[2], shaped("missing", MONO_FONT)));
+    for (i, other) in [(0, "ee"), (1, "n"), (2, "ee"), (3, "ttt")] {
+        assert!(
+            !near(keys[i], shaped(other, MONO_FONT)),
+            "key {i} not {other}"
+        );
+    }
 }
 
 #[cfg(debug_assertions)]

@@ -11,7 +11,7 @@ use kaf_codec::{
     DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
     SchemaSource,
 };
-use kaf_testkit::registry::{Route, route, serve};
+use kaf_testkit::registry::{Route, response_gate, route, serve, serve_with};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -614,6 +614,76 @@ async fn retries_5xx_and_429_then_succeeds() {
     assert_eq!(m.recorded.requests.lock().unwrap().len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncertain_registrations_expire_pending_subject_lists_but_refusals_do_not() {
+    use kaf_codec::registry::NewSchema;
+    use kaf_codec::{SchemaType, Subject};
+
+    const REGISTER: &str = "/subjects/orders/versions";
+    for (status, cancel) in [
+        (200, true),
+        (200, false),
+        (408, false),
+        (503, false),
+        (409, false),
+    ] {
+        let (list, hold_list) = response_gate();
+        let (post, hold_post) = response_gate();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", "/schemas/ids/7") => (200, json!({"schema":AVRO}).to_string(), vec![]),
+            ("GET", "/schemas/ids/7/versions") => {
+                hold_list();
+                (200, "[]".into(), vec![])
+            }
+            ("POST", REGISTER) => {
+                if cancel {
+                    hold_post();
+                }
+                // Even a 200 that fails subsequent writer checks can have
+                // added the subject to ID 7.
+                (
+                    status,
+                    json!({"id":7,"subject":"wrong"}).to_string(),
+                    vec![],
+                )
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let mut cfg = RegistryConfig::new(&server.url);
+        cfg.retries = 0;
+        let reg = RegistryClient::new(cfg).unwrap();
+        let pending = reg.inspect_id(".", 7).await.unwrap();
+        let (details, ()) = tokio::join!(pending.details(), async {
+            list.started().await;
+            let orders = Subject::new("orders");
+            let schema = NewSchema::new(SchemaType::Avro, AVRO);
+            let registration = reg.register(&orders, &schema, false);
+            if cancel {
+                tokio::select! {
+                    _ = registration => panic!("registration did not wait for release"),
+                    () = post.started() => (),
+                }
+                post.release();
+            } else {
+                let error = registration.await.unwrap_err();
+                assert_eq!(error.status(), (status != 200).then_some(status));
+            }
+            list.release();
+        });
+        assert_eq!(server.recorded.count("POST", REGISTER), 1);
+        if status == 409 {
+            assert!(details.unwrap().subjects.unwrap().is_empty());
+        } else {
+            assert!(
+                matches!(details, Err(RegistryError::InvalidResponse { ref message, .. })
+                if message.contains("subjects changed")),
+                "status {status}, cancel {cancel}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn numbered_deletes_cannot_accidentally_target_latest() {
     use kaf_codec::{Subject, Version};
@@ -925,6 +995,98 @@ async fn oauth_client_credentials_fetch_cache_and_refresh() {
     );
     assert!(reqs[1].contains("authorization: bearer tok-1"));
     assert!(reqs[2].contains("authorization: bearer tok-2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_rechecks_its_destination_after_waiting_for_oauth_refresh() {
+    use kaf_codec::registry::NewSchema;
+    use kaf_codec::{OAuthConfig, SchemaType, Subject, Version};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const REGISTER: &str = "/subjects/orders/versions";
+    const CHECK: &str = "/compatibility/subjects/orders/versions/1?verbose=true";
+    for (target, deleted) in [(REGISTER, None), (CHECK, Some(1)), (CHECK, Some(2))] {
+        let (delete, hold_delete) = response_gate();
+        let (refresh, hold_refresh) = response_gate();
+        let cached = AtomicBool::new(false);
+        let server = serve_with(move |method, path, head, _| {
+            let reply = match (method, path) {
+                ("POST", "/token") => {
+                    let token = if cached.swap(true, Ordering::SeqCst) {
+                        hold_refresh();
+                        "fresh"
+                    } else {
+                        "old"
+                    };
+                    json!({"access_token":token,"expires_in":3600})
+                }
+                ("DELETE", _) => {
+                    hold_delete();
+                    deleted.map_or_else(|| json!([1]), |n| json!(n))
+                }
+                ("POST", REGISTER | CHECK) if head.contains("Bearer old") => {
+                    return (401, "{}".into(), vec![]);
+                }
+                ("POST", CHECK) => json!({"is_compatible":true}),
+                ("POST", REGISTER) => json!({"id":7}),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let mut cfg = RegistryConfig::new(&server.url);
+        cfg.auth = RegistryAuth::OAuth(OAuthConfig {
+            token_url: format!("{}/token", server.url),
+            client_id: "cid".into(),
+            client_secret: "secret".into(),
+            scope: None,
+            logical_cluster: None,
+            identity_pool: None,
+        });
+        let reg = RegistryClient::new(cfg).unwrap();
+        let orders = Subject::new("orders");
+        let schema = NewSchema::new(SchemaType::Avro, AVRO);
+        // Dispatch DELETE first: while refreshing, the token lock prevents
+        // another request from starting. Finish it *during* the token wait.
+        let mut deletion = Box::pin(async {
+            if let Some(n) = deleted {
+                reg.delete_version(&orders, Version::Number(n), false)
+                    .await
+                    .unwrap();
+            } else {
+                reg.delete_subject(&orders, false).await.unwrap();
+            }
+        });
+        tokio::select! {
+            () = &mut deletion => panic!("DELETE did not wait for release"),
+            () = delete.started() => (),
+        }
+        let (result, ()) = tokio::join!(
+            async {
+                if target == REGISTER {
+                    reg.register(&orders, &schema, false).await.map(|_| ())
+                } else {
+                    reg.check_compatibility(&orders, Version::Number(1), &schema, false)
+                        .await
+                        .map(|_| ())
+                }
+            },
+            async {
+                refresh.started().await;
+                delete.release();
+                deletion.await;
+                refresh.release();
+            }
+        );
+        assert_eq!(server.recorded.count("POST", "/token"), 2);
+        if deleted == Some(2) {
+            result.unwrap();
+            assert_eq!(server.recorded.count("POST", target), 2);
+        } else {
+            assert!(matches!(result, Err(RegistryError::WriterConflict(_))));
+            assert_eq!(server.recorded.count("POST", target), 1);
+        }
+    }
 }
 
 #[tokio::test]

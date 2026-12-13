@@ -3443,7 +3443,7 @@ expression: tools
       "title": "Delete schema",
       "readOnlyHint": false,
       "destructiveHint": true,
-      "idempotentHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     }
   }
