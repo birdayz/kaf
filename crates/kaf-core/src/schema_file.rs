@@ -46,6 +46,7 @@ pub async fn prepare<'a>(
     bindings: impl IntoIterator<Item = &'a str>,
     file: &str,
 ) -> Result<NewSchema, Error> {
+    owner.validate().map_err(Error::Invalid)?;
     let mut schema = NewSchema::new(kind, text);
     for item in bindings {
         let (name, value) = item

@@ -786,6 +786,7 @@ async fn tui_confluent_codec_matrix() {
     let rows = window(&mut rx, &topic).await.rows;
     assert_eq!(rows.len(), 11);
     for (index, d) in rows[..9].iter().enumerate() {
+        let shown = kaf_tui::records::row(d);
         let headers: Vec<_> = d
             .record
             .headers
@@ -794,9 +795,9 @@ async fn tui_confluent_codec_matrix() {
             .collect();
         let source = ["prefix-v0", "prefix-v1", "header"][index % 3];
         assert_eq!(headers.len(), if source == "header" { 4 } else { 2 });
-        for (is_key, decoded, raw) in [
-            (true, &d.key, &d.record.key),
-            (false, &d.value, &d.record.value),
+        for (is_key, decoded, raw, chip) in [
+            (true, &d.key, &d.record.key, &shown.key_schema),
+            (false, &d.value, &d.record.value, &shown.value_schema),
         ] {
             let (subject, id, guid) = &schemas[2 * (index / 3) + usize::from(!is_key)];
             let value = decoded.as_ref().unwrap();
@@ -818,6 +819,10 @@ async fn tui_confluent_codec_matrix() {
             if source == "prefix-v0" {
                 assert_eq!(frame.id, wire::SchemaId::Id(*id));
                 assert_eq!(meta.subject.as_ref(), Some(subject));
+                let chip = chip.as_ref().unwrap();
+                assert_eq!(chip.subject.as_ref(), Some(subject));
+                assert_eq!(chip.context.as_ref(), Some(&context));
+                assert_eq!(chip.version, Some(1));
             } else {
                 assert_eq!(frame.id.to_string(), format!("guid {guid}"));
             }

@@ -962,6 +962,304 @@ async fn a_guid_mask_requires_the_same_reference_bindings_even_on_ruleless_inspe
 }
 
 #[tokio::test]
+async fn selective_masks_recheck_direct_and_transitive_pinned_documents() {
+    // Synthetic contradictory responses: CP itself pins one immutable writer
+    // per version. The parent bindings never change, only the observed leaf.
+    let leaf = json!({"subject":"leaf","version":1,"id":8,"schemaType":"JSON","schema":r#"{"type":"string"}"#});
+    let changed = r#"{"type":"string","confluent:tags":["PII"]}"#;
+    let leaf_guid = "02020202-0202-0202-0202-020202020202";
+    let leaf_ref = json!({"name":"leaf.json","subject":"leaf","version":1});
+    let middle = json!({"subject":"middle","version":1,"id":9,"schemaType":"JSON",
+        "schema":r#"{"$ref":"leaf.json"}"#,"references":[leaf_ref]});
+    for direct in [true, false] {
+        let binding = if direct {
+            leaf_ref.clone()
+        } else {
+            json!({"name":"middle.json","subject":"middle","version":1})
+        };
+        let schema = json!({"type":"object","properties":{
+            "city":{"type":"string","confluent:tags":["PII"]},"ssn":{"$ref":binding["name"]}}});
+        let root = json!({"schemaType":"JSON","schema":schema.to_string(),"guid":G,
+            "references":[binding],"ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"],
+                "name":"enc","kind":"TRANSFORM","mode":"WRITEREAD","params":{"encrypt.kek.name":"k"}}]}});
+        for change in [
+            "latest",
+            "renumbered",
+            "numeric",
+            "late claim",
+            "late metadata",
+            "late rule",
+            "other version",
+            "other context",
+            "matching",
+        ] {
+            let mut latest = leaf.clone();
+            match change {
+                "latest" => latest["schema"] = json!(changed),
+                "renumbered" => latest["id"] = json!(10),
+                "late claim" => latest["guid"] = json!(leaf_guid),
+                "late metadata" => latest["metadata"] = json!({"tags":{"$":["PII"]}}),
+                "late rule" => latest["ruleSet"] = rules(),
+                "other version" => {
+                    latest["schema"] = json!(changed);
+                    latest["version"] = json!(2);
+                    latest["id"] = json!(10);
+                }
+                "other context" => {
+                    latest["schema"] = json!(changed);
+                    latest["subject"] = json!(":.other:leaf");
+                }
+                _ => {}
+            }
+            let subject = Subject::parse(latest["subject"].as_str().unwrap(), None);
+            let m = serve(vec![
+                route("GET", "/schemas/ids/7", 200, &root.to_string()),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{G}"),
+                    200,
+                    &root.to_string(),
+                ),
+                route(
+                    "GET",
+                    "/subjects/middle/versions/1",
+                    200,
+                    &middle.to_string(),
+                ),
+                route("GET", "/subjects/leaf/versions/1", 200, &leaf.to_string()),
+                route(
+                    "GET",
+                    &format!("/subjects/{subject}/versions/latest"),
+                    200,
+                    &latest.to_string(),
+                ),
+                route(
+                    "GET",
+                    "/schemas/ids/8",
+                    200,
+                    &json!({"schemaType":"JSON","schema":changed}).to_string(),
+                ),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{leaf_guid}"),
+                    200,
+                    &json!({"schemaType":"JSON","schema":changed,"guid":leaf_guid}).to_string(),
+                ),
+            ])
+            .await;
+            let client = reg(&m.url);
+            let decoder = || {
+                Decoder::new(
+                    Some(client.clone()),
+                    DecoderOptions {
+                        value: kaf_codec::DecodeAs::JsonSchema,
+                        validate: true,
+                        resolve_subjects: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let warm = decoder();
+            for header in [GUID_HEADER, ID_HEADER] {
+                decode_frame(&warm, header).await;
+                assert_cached_mask(&warm, header, false, "initially selective");
+            }
+            if change == "numeric" {
+                client.schema_by_id(".", 8).await.unwrap();
+            } else {
+                if change == "late claim" {
+                    // The conflicting global document is unrelated until the
+                    // version inspection connects its GUID to the leaf ID.
+                    client
+                        .schema_by_guid(leaf_guid.parse().unwrap())
+                        .await
+                        .unwrap();
+                    assert_cached_mask(&warm, GUID_HEADER, false, "before claim");
+                }
+                let result = client
+                    .version(&subject, kaf_codec::Version::Latest, false)
+                    .await;
+                if matches!(change, "latest" | "renumbered") {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("conflicting writers")
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+            let whole = !matches!(change, "other version" | "other context" | "matching");
+            let fresh = decoder();
+            for header in [GUID_HEADER, ID_HEADER] {
+                assert_cached_mask(&warm, header, whole, change);
+                decode_frame(&fresh, header).await;
+                assert_cached_mask(&fresh, header, whole, change);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn compiled_avro_and_protobuf_masks_remember_imported_writers() {
+    // Both binary fixtures encode { home: { city: "Berlin", ssn: "example" } }.
+    for (ty, name, writer, address, changed, payload) in [
+        (
+            SchemaType::Avro,
+            "Address",
+            r#"{"type":"record","name":"User","fields":[{"name":"home","type":"Address"}]}"#,
+            r#"{"type":"record","name":"Address","fields":[{"name":"city","type":"string","confluent:tags":["PII"]},{"name":"ssn","type":"string"}]}"#,
+            r#"{"type":"record","name":"Address","fields":[{"name":"city","type":"string"},{"name":"ssn","type":"string","confluent:tags":["PII"]}]}"#,
+            b"\x0cBerlin\x0eexample".as_slice(),
+        ),
+        (
+            SchemaType::Protobuf,
+            "address.proto",
+            r#"syntax="proto3"; import "address.proto"; message User { Address home = 1; }"#,
+            r#"syntax="proto3"; import "confluent/meta.proto"; message Address { string city=1 [(confluent.field_meta).tags="PII"]; string ssn=2; }"#,
+            r#"syntax="proto3"; import "confluent/meta.proto"; message Address { string city=1; string ssn=2 [(confluent.field_meta).tags="PII"]; }"#,
+            b"\x00\x0a\x11\x0a\x06Berlin\x12\x07example".as_slice(),
+        ),
+    ] {
+        let root = json!({"schemaType":ty.registry_name(),"schema":writer,"ruleSet":rules(),
+            "references":[{"subject":"address","name":name,"version":1}]});
+        let dep = json!({"schemaType":ty.registry_name(),"schema":address,"subject":"address","version":1,"id":8});
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &root.to_string()),
+            route("GET", "/subjects/address/versions/1", 200, &dep.to_string()),
+            route(
+                "GET",
+                "/schemas/ids/8",
+                200,
+                &json!({"schemaType":ty.registry_name(),"schema":changed}).to_string(),
+            ),
+        ])
+        .await;
+        let client = reg(&m.url);
+        let dec = Decoder::new(
+            Some(client.clone()),
+            DecoderOptions {
+                value: if ty == SchemaType::Avro {
+                    kaf_codec::DecodeAs::Avro
+                } else {
+                    kaf_codec::DecodeAs::Protobuf
+                },
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = [ID_HEADER, payload].concat();
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        let before = dec
+            .decode("t", headers, &bytes, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before.value,
+            json!({"home":{"city":"<encrypted>","ssn":"example"}})
+        );
+        client.schema_by_id(".", 8).await.unwrap();
+        let after = dec
+            .decode_prepared("t", headers, &bytes, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.value, "<encrypted>");
+        assert_eq!(after.schema.unwrap().encrypted, ["$"]);
+    }
+}
+
+#[tokio::test]
+async fn a_version_claim_carries_guid_protection_to_numeric_frames_and_errors() {
+    let other = "02020202-0202-0202-0202-020202020202";
+    let link = json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":PII});
+    let global = json!({"schemaType":"JSON","schema":PII,"guid":G,"ruleSet":{"encodingRules":[{
+        "name":"enc","kind":"TRANSFORM","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD"}]}});
+    let headers = [
+        ("__key_schema_id", Some(GUID_HEADER)),
+        ("__value_schema_id", Some(ID_HEADER)),
+    ];
+    for order in ["fresh", "warm", "late claim"] {
+        for contradicted in [false, true] {
+            let mut numeric = json!({"schemaType":"JSON","schema":PII});
+            if contradicted {
+                numeric["guid"] = json!(other);
+            }
+            let m = serve(vec![
+                route("GET", "/subjects/s/versions/latest", 200, &link.to_string()),
+                route("GET", "/schemas/ids/7", 200, &numeric.to_string()),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{G}"),
+                    200,
+                    &global.to_string(),
+                ),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{other}"),
+                    200,
+                    &numeric.to_string(),
+                ),
+            ])
+            .await;
+            let client = reg(&m.url);
+            let dec = Decoder::new(
+                Some(client.clone()),
+                DecoderOptions {
+                    resolve_subjects: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let enc = encoder(&client, IdPlacement::Prefix);
+            let cached = if order != "fresh" {
+                assert_eq!(decode_frame(&dec, ID_HEADER).await.value["ssn"], "example");
+                let writer = enc.resolve("t", &sel("id:7"), false, None).await.unwrap();
+                check(&enc, &writer, false);
+                Some(writer)
+            } else {
+                None
+            };
+            if order == "late claim" {
+                dec.prepare(&headers, PAYLOAD, true).await;
+                check(&enc, cached.as_ref().unwrap(), false);
+            }
+            client
+                .version(&Subject::new("s"), kaf_codec::Version::Latest, false)
+                .await
+                .unwrap();
+            dec.prepare(&headers, PAYLOAD, true).await;
+            dec.prepare(&headers, PAYLOAD, false).await;
+            let key = dec
+                .decode_prepared("t", &headers, PAYLOAD, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(key.value, "<encrypted>");
+            assert_eq!(key.schema.unwrap().id, None);
+            if contradicted {
+                let visible = dec
+                    .decode_prepared("t", &headers, PAYLOAD, false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(visible.value["ssn"], "example");
+                assert_eq!(visible.schema.unwrap().guid.as_deref(), Some(other));
+            } else {
+                assert_cached_mask(&dec, ID_HEADER, true, order);
+            }
+            if let Some(writer) = cached {
+                check(&enc, &writer, !contradicted);
+            }
+            let writer = enc.resolve("t", &sel("id:7"), false, None).await.unwrap();
+            assert_eq!(writer.info.guid.as_deref(), contradicted.then_some(other));
+            check(&enc, &writer, !contradicted);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_guid_only_writer_honors_metadata_without_rules_in_either_order() {
     let global = json!({"schemaType":"JSON","schema":CITY,"ruleSet":rules(),"guid":G});
     let version = json!({"subject":"s","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":CITY,

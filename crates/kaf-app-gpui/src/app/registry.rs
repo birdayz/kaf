@@ -13,7 +13,7 @@ pub(super) struct Dialog {
     fields: Vec<Field>,
     focus: FocusHandle,
     busy: Option<u64>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     result: Option<String>,
 }
 

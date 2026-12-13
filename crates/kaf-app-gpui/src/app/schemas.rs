@@ -354,6 +354,48 @@ impl SubjectState {
         }
     }
 
+    fn set_mode(&mut self, mode: SchemaMode) {
+        self.mode = mode;
+        self.cur_change = 0;
+        self.refresh_change_starts();
+        if mode.diff() {
+            self.scroll_to_change();
+        } else {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+    }
+
+    pub(super) fn cycle_mode(&mut self) {
+        self.set_mode(match self.mode {
+            SchemaMode::Schema => SchemaMode::Contract,
+            SchemaMode::Contract => SchemaMode::Unified,
+            SchemaMode::Unified => SchemaMode::Split,
+            SchemaMode::Split => SchemaMode::Schema,
+        });
+    }
+
+    pub(super) fn toggle_contract(&mut self) {
+        self.set_mode(if self.mode == SchemaMode::Contract {
+            SchemaMode::Schema
+        } else {
+            SchemaMode::Contract
+        });
+    }
+
+    pub(super) fn set_baseline(&mut self, latest: bool) {
+        if self.mode.diff() {
+            self.compare_latest = latest;
+            self.recompute();
+        }
+    }
+
+    pub(super) fn toggle_diff_lines(&mut self) {
+        if self.mode.diff() {
+            self.diff_full = !self.diff_full;
+            self.apply_diff_view();
+        }
+    }
+
     pub fn apply(&mut self, d: SubjectDetail) {
         if let Some(want) = self.want_version
             && !d.versions.iter().any(|v| v.version == want)
@@ -763,16 +805,28 @@ impl KafApp {
         cx.notify();
     }
 
-    pub(super) fn toggle_contract(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn update_subject(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut SubjectState),
+    ) {
+        if self.view == View::Subject
+            && let Some(s) = self.subject.as_mut()
+            && s.detail.is_some()
+        {
+            update(s);
+            cx.notify();
+        }
+    }
+
+    // Unlike the diff controls, history must also work before the first
+    // successful detail response, e.g. for a deleted writer opened by a chip.
+    pub(super) fn toggle_schema_history(&mut self, cx: &mut Context<Self>) {
         if self.view == View::Subject
             && let Some(s) = self.subject.as_mut()
         {
-            s.mode = if s.mode == SchemaMode::Contract {
-                SchemaMode::Schema
-            } else {
-                SchemaMode::Contract
-            };
-            s.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            s.show_deleted = !s.show_deleted;
+            self.request_subject();
             cx.notify();
         }
     }
@@ -1531,13 +1585,8 @@ impl KafApp {
         .role(Role::Button)
         .aria_label("Show deleted")
         .aria_selected(st.show_deleted)
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            if let Some(s) = this.subject.as_mut() {
-                s.show_deleted = !s.show_deleted;
-                this.request_subject();
-                cx.notify();
-            }
-        }));
+        .child(kbd(t, "H"))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_schema_history(cx)));
         let Some(d) = st.detail.as_ref() else {
             let body = match &st.error {
                 Some(f) => failure_view(t, f),
@@ -1545,7 +1594,7 @@ impl KafApp {
             };
             return div()
                 .id("subject-detail")
-                .key_context("Browse")
+                .key_context("Browse SchemaSubject")
                 .track_focus(&self.browse_focus)
                 .flex_1()
                 .min_h_0()
@@ -1580,16 +1629,23 @@ impl KafApp {
             .px_6()
             .pt_4()
             .pb_2()
+            .flex_none()
             .flex()
+            .flex_wrap()
+            .gap_2()
             .items_center()
             .justify_between()
             .child(
                 div()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(size::XL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name.clone()),
@@ -1636,6 +1692,8 @@ impl KafApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .max_w_full()
+                    .flex_wrap()
                     .child(self.registry_button(t, cx))
                     .child(deleted_button)
                     .child(
@@ -1647,6 +1705,7 @@ impl KafApp {
                             BtnKind::Default,
                             cur.is_some(),
                         )
+                        .debug_selector(|| "copy-schema".into())
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 if let Some(v) = this.subject.as_ref().and_then(|s| s.version()) {
@@ -1789,19 +1848,10 @@ impl KafApp {
         ];
         let mode_chips = segmented(t, "sch-mode", &modes, mode, |v| {
             Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if let Some(s) = this.subject.as_mut() {
-                    s.mode = v;
-                    s.cur_change = 0;
-                    s.refresh_change_starts();
-                    if !v.diff() {
-                        s.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    } else {
-                        s.scroll_to_change();
-                    }
-                }
-                cx.notify();
+                this.update_subject(cx, |s| s.set_mode(v));
             }))
-        });
+        })
+        .child(kbd(t, "M"));
         let cmp = [
             (
                 false,
@@ -1814,28 +1864,33 @@ impl KafApp {
         ];
         let cmp_chips = segmented(t, "sch-cmp", &cmp, st.compare_latest, |v| {
             Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if let Some(s) = this.subject.as_mut() {
-                    s.compare_latest = v;
-                    s.recompute();
-                }
-                cx.notify();
+                this.update_subject(cx, |s| s.set_baseline(v));
             }))
-        });
+        })
+        .child(kbd(t, "B"));
         let vlabel = cur
             .as_ref()
             .map(|v| format!("v{}", v.version))
             .unwrap_or_default();
-        let content_bar =
-            div()
-                .h(px(40.))
-                .flex_none()
-                .px_4()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().flex().items_center().gap_3().child(mode_chips).when(
-                    mode.diff(),
-                    |el| {
+        let content_bar = div()
+            .min_h(px(40.))
+            .flex_none()
+            .px_4()
+            .py_1()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(mode_chips)
+                    .when(mode.diff(), |el| {
                         el.child(
                             div()
                                 .flex()
@@ -1849,87 +1904,87 @@ impl KafApp {
                                 )
                                 .child(cmp_chips),
                         )
-                    },
-                ))
-                .child(if !mode.diff() {
-                    div()
-                        .text_size(px(size::XS))
-                        .text_color(t.text_faint)
-                        .font_features(tnum())
-                        .child(format!("{} lines", st.lines().len()))
-                        .into_any_element()
-                } else {
-                    let n = st.change_starts.len();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(size::XS))
-                                .text_color(t.text_muted)
-                                .font_features(tnum())
-                                .child(if n == 0 {
-                                    "No changes".to_string()
-                                } else {
-                                    format!("Change {} of {n}", st.cur_change + 1)
-                                }),
-                        )
-                        .child(
-                            button(
-                                t,
-                                "chg-prev",
-                                "",
-                                Some(Icon::ArrowUp),
-                                BtnKind::Default,
-                                n > 0,
-                            )
-                            .when(n > 0, |b| {
-                                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.step_change(-1, cx)
-                                }))
+                    }),
+            )
+            .child(if !mode.diff() {
+                div()
+                    .text_size(px(size::XS))
+                    .text_color(t.text_faint)
+                    .font_features(tnum())
+                    .child(format!("{} lines", st.lines().len()))
+                    .into_any_element()
+            } else {
+                let n = st.change_starts.len();
+                div()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(size::XS))
+                            .text_color(t.text_muted)
+                            .font_features(tnum())
+                            .child(if n == 0 {
+                                "No changes".to_string()
+                            } else {
+                                format!("Change {} of {n}", st.cur_change + 1)
                             }),
+                    )
+                    .child(
+                        button(
+                            t,
+                            "chg-prev",
+                            "",
+                            Some(Icon::ArrowUp),
+                            BtnKind::Default,
+                            n > 0,
                         )
-                        .child(
-                            button(
-                                t,
-                                "chg-next",
-                                "",
-                                Some(Icon::ArrowDown),
-                                BtnKind::Default,
-                                n > 0,
+                        .when(n > 0, |b| {
+                            b.on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.step_change(-1, cx)),
                             )
-                            .when(n > 0, |b| {
-                                b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.step_change(1, cx)
-                                }))
-                            }),
+                        }),
+                    )
+                    .child(
+                        button(
+                            t,
+                            "chg-next",
+                            "",
+                            Some(Icon::ArrowDown),
+                            BtnKind::Default,
+                            n > 0,
                         )
-                        .child(
-                            button(
-                                t,
-                                "diff-full",
-                                if st.diff_full {
-                                    "Changes only"
-                                } else {
-                                    "Show all lines"
-                                },
-                                None,
-                                BtnKind::Default,
-                                true,
+                        .when(n > 0, |b| {
+                            b.on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.step_change(1, cx)),
                             )
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    if let Some(s) = this.subject.as_mut() {
-                                        s.diff_full = !s.diff_full;
-                                        s.apply_diff_view();
-                                    }
-                                    cx.notify();
-                                },
-                            )),
+                        }),
+                    )
+                    .child(
+                        button(
+                            t,
+                            "diff-full",
+                            if st.diff_full {
+                                "Changes only"
+                            } else {
+                                "Show all lines"
+                            },
+                            None,
+                            BtnKind::Default,
+                            true,
                         )
-                        .into_any_element()
-                });
+                        .debug_selector(|| "diff-full".into())
+                        .child(kbd(t, "V"))
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.update_subject(cx, SubjectState::toggle_diff_lines)
+                            },
+                        )),
+                    )
+                    .into_any_element()
+            });
 
         let lines_el: AnyElement = match mode {
             SchemaMode::Schema | SchemaMode::Contract => {
@@ -2023,6 +2078,7 @@ impl KafApp {
                                                 div()
                                                     .w_1_2()
                                                     .min_w_0()
+                                                    .overflow_hidden()
                                                     .border_r_1()
                                                     .border_color(t.border)
                                                     .child(match l {
@@ -2040,19 +2096,21 @@ impl KafApp {
                                                     }),
                                             )
                                             .child(
-                                                div().w_1_2().min_w_0().child(match r {
-                                                    Some(c) => render_code_line(
-                                                        &t,
-                                                        ("spr", i),
-                                                        c,
-                                                        true,
-                                                        Some(c.tag),
-                                                    ),
-                                                    None => div()
-                                                        .h(px(CODE_LINE_H))
-                                                        .bg(t.surface)
-                                                        .into_any_element(),
-                                                }),
+                                                div().w_1_2().min_w_0().overflow_hidden().child(
+                                                    match r {
+                                                        Some(c) => render_code_line(
+                                                            &t,
+                                                            ("spr", i),
+                                                            c,
+                                                            true,
+                                                            Some(c.tag),
+                                                        ),
+                                                        None => div()
+                                                            .h(px(CODE_LINE_H))
+                                                            .bg(t.surface)
+                                                            .into_any_element(),
+                                                    },
+                                                ),
                                             )
                                             .into_any_element()
                                     })
@@ -2155,7 +2213,7 @@ impl KafApp {
 
         div()
             .id("subject-detail")
-            .key_context("Browse")
+            .key_context("Browse SchemaSubject")
             .track_focus(&self.browse_focus)
             .flex_1()
             .min_h_0()
@@ -2316,6 +2374,25 @@ mod tests {
         assert!(st.diff_note.as_deref().unwrap().contains("latest version"));
     }
 
+    #[test]
+    fn missing_pin_suggests_history_only_until_history_is_included() {
+        let mut st = SubjectState::new("orders".into(), Some(1));
+        st.apply(detail(2, false));
+        let error = st.error.take().expect("missing active writer");
+        assert!(error.hints.iter().any(|h| h.contains("Show deleted")));
+        st.show_deleted = true;
+        st.apply(detail(2, false));
+        let error = st.error.expect("writer still missing with history");
+        assert!(
+            error
+                .hints
+                .iter()
+                .any(|h| h.contains("browse its versions"))
+        );
+        assert!(!error.hints.iter().any(|h| h.contains("Show deleted")));
+        assert_eq!(st.want_version, Some(1));
+    }
+
     // GPUI records debug selectors only in debug builds.
     #[cfg(debug_assertions)]
     #[gpui::test]
@@ -2328,8 +2405,14 @@ mod tests {
             rig.view.update_in(cx, |app, w, cx| {
                 app.open_subject("orders", Some(1), w, cx);
                 let req = app.subject.as_ref().unwrap().req;
+                let missing_pin = active.is_ok();
                 app.on_subject_detail(1, req, "orders".into(), active);
-                assert!(app.subject.as_ref().unwrap().version().is_none());
+                let st = app.subject.as_ref().unwrap();
+                assert!(st.version().is_none());
+                if missing_pin {
+                    let error = st.error.as_ref().unwrap();
+                    assert!(error.hints.iter().any(|h| h.contains("Show deleted")));
+                }
                 cx.notify();
             });
             cx.run_until_parked();

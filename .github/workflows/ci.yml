@@ -52,6 +52,12 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all --check
+      - name: Standalone desktop builds include CLI profile support
+        run: |
+          # A workspace build would also enable these features through the CLI.
+          cargo tree --locked -p kaf-app-gpui -e normal,features --depth 1 --prefix none > desktop-features.txt
+          grep -Fxq 'kaf-core feature "aws"' desktop-features.txt
+          grep -Fxq 'kaf-core feature "keyring"' desktop-features.txt
       - name: Cargo.lock is up to date and every crate inherits rust-version
         run: |
           cargo metadata --locked --format-version 1 > metadata.json
@@ -186,6 +192,8 @@ jobs:
           grep -Fxq 'test registry_worker::confirmed_registration_invalidates_a_subject_list_already_in_flight ... ok' tui.log
           grep -Fxq 'test registry_worker::provider_bodies_never_enter_browser_or_producer_failures ... ok' tui.log
           grep -Fxq 'test registry_worker::partial_import_reports_the_parent_failure_and_refreshes_the_dependency ... ok' tui.log
+          grep -Fxq 'test registry_worker::confirmed_registration_invalidates_a_subject_detail_already_in_flight ... ok' tui.log
+          grep -Fxq 'test registry_worker::partial_import_refreshes_a_subject_detail_already_in_flight ... ok' tui.log
           cargo test --locked --workspace --bin kaf-app-gpui -- \
             --include-ignored --show-output --color never --exact it::gpui_confluent_codec_matrix \
             it::registry_formats_references_and_deleted_versions it::records_carry_schema_chips \

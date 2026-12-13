@@ -329,8 +329,8 @@ pub async fn schemas(
     let (subjects, contexts, compatibility, mode) = tokio::join!(
         r.subjects(scope, false),
         r.contexts(),
-        r.compatibility_level(root.as_ref(), true),
-        r.mode(root.as_ref(), true)
+        kaf_core::schema_admin::effective_compatibility(r, root.as_ref()),
+        kaf_core::schema_admin::effective_mode(r, root.as_ref())
     );
     let mut contexts: BTreeSet<_> = contexts
         .unwrap_or_default()
@@ -342,7 +342,7 @@ pub async fn schemas(
     for name in subjects.map_err(|e| registry_failure(&e, r))? {
         let subject = Subject::parse(&name, scope);
         if subject.context == context {
-            names.insert(subject.qualified());
+            names.insert(name);
         } else {
             contexts.insert(subject.context);
         }
@@ -352,8 +352,8 @@ pub async fn schemas(
         context,
         contexts: contexts.into_iter().collect(),
         subjects: names.into_iter().collect(),
-        compatibility: compatibility.ok(),
-        mode: mode.ok(),
+        compatibility,
+        mode,
     })
 }
 
@@ -712,6 +712,57 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn context_settings_fall_back_to_global_only_on_missing_root() {
+        use kaf_core::codec::{RegistryClient, RegistryConfig};
+        use kaf_testkit::registry::{route, serve};
+
+        let common = |ctx: &str| {
+            vec![
+                route("GET", "/contexts", 200, r#"["."]"#),
+                route("GET", &format!("/contexts/{ctx}/subjects"), 200, "[]"),
+                route("GET", "/subjects", 200, "[]"),
+                route(
+                    "GET",
+                    "/config",
+                    200,
+                    r#"{"compatibilityLevel":"BACKWARD"}"#,
+                ),
+                route("GET", "/mode", 200, r#"{"mode":"READWRITE"}"#),
+            ]
+        };
+        // Missing root (404 despite defaultToGlobal): inherits the global values.
+        let mock = serve(common(".legacy")).await;
+        let mut config = RegistryConfig::new(&mock.url);
+        config.context = ".legacy".into();
+        let client = RegistryClient::new(config).unwrap();
+        let view = super::schemas(Some(&client), None, None).await.unwrap();
+        assert_eq!(view.compatibility.as_deref(), Some("BACKWARD"));
+        assert_eq!(view.mode.as_deref(), Some("READWRITE"));
+
+        // Denied root: no fallback, nothing is claimed.
+        let mut routes = common(".private");
+        routes.push(route(
+            "GET",
+            "/config/:.private:",
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        ));
+        routes.push(route(
+            "GET",
+            "/mode/:.private:",
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        ));
+        let mock = serve(routes).await;
+        let mut config = RegistryConfig::new(&mock.url);
+        config.context = ".private".into();
+        let client = RegistryClient::new(config).unwrap();
+        let view = super::schemas(Some(&client), None, None).await.unwrap();
+        assert_eq!(view.compatibility, None);
+        assert_eq!(view.mode, None);
     }
 
     #[test]

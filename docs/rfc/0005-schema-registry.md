@@ -51,7 +51,10 @@ setups). Both Confluent and Redpanda (`/contexts`, `/contexts/{context}/...`) su
 them.
 
 - Qualified subjects `:.ctx:subject` are accepted everywhere a subject is accepted
-  and shown as such; the default context `.` is shown unqualified.
+  and shown as such. The default context `.` is normally shown unqualified. When the
+  configured context is named, MCP returns default-context subjects as `:.:name`,
+  including references and record schema details. Passing a bare name to the next
+  tool would select the configured context instead.
 - Cluster config gains `schema-registry.context` (in the `schema-registry:` block,
   see Configuration). Schema ID lookups for that cluster's records are resolved in
   that context first (IDs are only unique per context), then the default context.

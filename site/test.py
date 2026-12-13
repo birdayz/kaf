@@ -9,7 +9,7 @@ from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
-from build import OUT as OUTPUT, render
+from build import OUT as OUTPUT, ROOT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
 INSTALL = 'curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/v0.2.14/godownloader.sh | sh -s -- -b "$HOME/.local/bin" v0.2.14'
@@ -119,7 +119,9 @@ def check_articles(page, url):
     expect(page.locator("#current-limits")).to_be_visible()
     expect(page.locator("#screenshots")).to_be_visible()
     gallery = page.locator("#screenshots ~ table a").evaluate_all("els => els.map(a => a.getAttribute('href'))")
-    assert set(gallery) == {p.name for p in OUTPUT.glob("gpui-*.png")}
+    sources = {p.name for p in (ROOT / "docs/gui-spikes/img").glob("gpui-*.png")}
+    assert set(gallery) == sources
+    assert {p.name for p in OUTPUT.glob("gpui-*.png")} == sources
     expect(page.locator("article")).not_to_contain_text("Historical performance and design notes")
     page.goto(url + "migration.html")
     expect(page.locator("td").filter(has_text="--acks leader")).to_contain_text("--acks none (both disable idempotence)")

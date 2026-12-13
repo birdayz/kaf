@@ -940,16 +940,8 @@ async fn list_subjects_inner(
     let root = context
         .map(Subject::context_root)
         .filter(|s| !s.is_default_context());
-    let compatibility = match r.compatibility_level(root.as_ref(), true).await {
-        Err(e) if root.is_some() && e.is_not_found() => {
-            r.compatibility_level(None, false).await.ok()
-        }
-        result => result.ok(),
-    };
-    let mode = match r.mode(root.as_ref(), true).await {
-        Err(e) if root.is_some() && e.is_not_found() => r.mode(None, false).await.ok(),
-        result => result.ok(),
-    };
+    let compatibility = kaf_core::schema_admin::effective_compatibility(&r, root.as_ref()).await;
+    let mode = kaf_core::schema_admin::effective_mode(&r, root.as_ref()).await;
     Ok(SubjectsSnapshot {
         url: r.url(),
         subjects,
@@ -1066,7 +1058,7 @@ async fn subject_detail_inner(
     let mut live = match r.versions(&subject, false).await {
         // After the last soft delete Confluent reports subject-not-found on
         // the active route. The deleted-inclusive read below is authoritative.
-        Err(e) if show_deleted && e.is_not_found() && e.error_code() == Some(40401) => Vec::new(),
+        Err(e) if show_deleted && e.is_subject_not_found() => Vec::new(),
         result => result.map_err(fail)?,
     };
     live.sort_unstable();

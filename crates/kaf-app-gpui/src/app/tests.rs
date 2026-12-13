@@ -9,6 +9,10 @@ use super::*;
 use crate::source::Backend;
 use crate::store::{Batch, Chip};
 
+mod partial_import;
+mod schema_keys;
+mod startup;
+
 pub(super) struct Rig {
     pub(super) view: Entity<KafApp>,
     cmds: mpsc::UnboundedReceiver<Cmd>,
@@ -1143,10 +1147,7 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
     ] {
         let show_deleted = kind == Purge;
         if show_deleted {
-            rig.view.update_in(cx, |app, _, _| {
-                app.subject.as_mut().unwrap().show_deleted = true;
-                app.request_subject();
-            });
+            cx.simulate_keystrokes("h");
             let [read]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
             let history = run(read);
             rig.view.update_in(cx, |app, _, cx| app.handle(history, cx));
@@ -1169,7 +1170,7 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
         cx.simulate_keystrokes(keys);
         cx.simulate_keystrokes("tab tab");
         cx.simulate_input(SUBJECT);
-        cx.dispatch_action(Submit);
+        cx.simulate_keystrokes(crate::platform_key("secondary-enter"));
         let [write]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
         let Cmd::SchemaAction(1, _, action) = &write else {
             panic!("missing {kind:?}")
@@ -2366,6 +2367,20 @@ fn schema_chip_jumps_to_the_subject_version(cx: &mut TestAppContext) {
             .any(|c| c.contains("SubjectDetail(") && c.contains("orders-value")),
         "{sent:?}"
     );
+}
+
+#[gpui::test]
+fn sidebar_paints_the_brand_in_both_themes(cx: &mut TestAppContext) {
+    let (_rig, cx) = setup(cx, "dev");
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        assert!(w.has_image_atlas_entry(&crate::assets::logo(Mode::Dark)));
+        assert!(!w.has_image_atlas_entry(&crate::assets::logo(Mode::Light)));
+        cx.set_global(Theme::light());
+        w.refresh();
+    });
+    cx.run_until_parked();
+    cx.update(|w, _| assert!(w.has_image_atlas_entry(&crate::assets::logo(Mode::Light))));
 }
 
 #[gpui::test]

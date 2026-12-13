@@ -185,7 +185,18 @@ mod tests {
         assert!(text.contains("/blob/v2.0.0/docs/gui-spikes/gpui.md#run-it"));
         assert!(text.contains("/raw/v2.0.0/docs/gui-spikes/img/gpui-messages-chips-dark.png"));
         assert!(text.contains("/raw/v2.0.0/assets/brand/wordmark-on-dark.svg"));
+        for path in [
+            "assets/brand/wordmark-on-light.svg",
+            "docs/img/kaf-demo.gif",
+            "docs/img/tui-messages.png",
+        ] {
+            assert!(text.contains(&format!(
+                "src=\"https://github.com/birdayz/kaf/raw/v2.0.0/{path}\""
+            )));
+        }
         assert!(!text.contains("](docs/"));
+        assert!(!text.contains("src=\"docs/"));
+        assert!(!text.contains("src=\"assets/brand/"));
     }
 
     fn fixture(dir: &Path) -> Package {

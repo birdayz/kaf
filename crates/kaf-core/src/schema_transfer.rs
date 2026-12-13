@@ -152,7 +152,7 @@ pub async fn export(
         let active = match reg.versions(&subject, false).await {
             // A fully soft-deleted subject has no active versions. Never
             // mistake transport failures or permission errors for deletion.
-            Err(e) if deleted && e.is_not_found() => Vec::new(),
+            Err(e) if deleted && e.is_subject_not_found() => Vec::new(),
             Err(e) => {
                 return Err(registry(
                     format!("cannot list the active versions of {subject}"),
@@ -302,9 +302,7 @@ fn read_export(dir: &Path) -> Result<Vec<Exported>, TransferError> {
 // turn its local name into a new context selector. Check before dropping any
 // explicit default qualifier, and again after relocation.
 fn checked_subject(subject: Subject) -> Result<Subject, TransferError> {
-    if matches!(subject.name.as_str(), "" | "." | "..")
-        || Subject::parse(&subject.qualified(), None) != subject
-    {
+    if subject.validate().is_err() {
         return Err(Invalid(
             "ambiguous subject or reference in backup; check the context and subject name".into(),
         ));
@@ -550,7 +548,12 @@ mod tests {
             (ex(":.::.other:orders", 1, &[]), None),
             (ex(":.src:orders", 1, &[(":.::.other:dep", 1)]), None),
             (ex(":.src:orders", 1, &[]), Some(".dst:unexpected")),
+            (ex(":.src:", 1, &[]), Some(".")),
+            (ex(":.src:.", 1, &[]), Some(".")),
             (ex(":.src:..", 1, &[]), Some(".")),
+            (ex(":.src:orders", 1, &[(":.src:", 1)]), Some(".")),
+            (ex(":.src:orders", 1, &[(":.src:.", 1)]), Some(".")),
+            (ex(":.src:orders", 1, &[(":.src:..", 1)]), Some(".")),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let first = ex(":.a:valid", 1, &[]);
@@ -605,6 +608,44 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         symlink(path, sub.join("v1.json")).unwrap();
         assert!(read_export(dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_version_is_not_a_fully_deleted_subject() {
+        for (code, absent) in [(40402, false), (404, false), (40401, true)] {
+            let mock = kaf_testkit::registry::serve_with(move |method, target, _, _| {
+                let (status, body) = match (method, target) {
+                    ("GET", "/subjects?deleted=true") => (200, json!(["orders"])),
+                    ("GET", "/subjects/orders/versions") => (404, json!({"error_code":code})),
+                    ("GET", "/subjects/orders/versions?deleted=true") => (200, json!([1])),
+                    ("GET", "/subjects/orders/versions/1?deleted=true") => (
+                        200,
+                        json!({"subject":"orders", "id":7, "version":1, "schema":"\"string\""}),
+                    ),
+                    _ => panic!("unexpected request {method} {target}"),
+                };
+                (status, body.to_string(), vec![])
+            })
+            .await;
+            let reg = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("backup");
+            let result = export(&reg, None, &dir, None, true).await;
+            if absent {
+                let rows = result.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].deleted);
+                assert!(read_export(&dir).unwrap()[0].deleted);
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("cannot list the active versions"),
+                    "{err}"
+                );
+                assert!(!dir.exists());
+                assert_eq!(mock.recorded.requests.lock().unwrap().len(), 2);
+            }
+        }
     }
 
     #[tokio::test]

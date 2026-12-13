@@ -333,6 +333,40 @@ fn versions_deleted_fails_when_the_active_lookup_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_not_found_cannot_authorize_purge_or_mark_a_live_writer_deleted() {
+    let dir = sandbox();
+    for args in [
+        &["schema", "versions", "s", "--deleted", "-o", "json"][..],
+        &["schema", "delete", "s@1", "--permanent", "-y"],
+    ] {
+        let server = kaf_testkit::registry::serve_with(|method, target, _, _| {
+            let (status, body) = match (method, target) {
+                ("GET", "/subjects/s/versions?deleted=true") => (200, "[1]".to_string()),
+                ("GET", "/subjects/s/versions") => (
+                    404,
+                    r#"{"error_code":40402,"message":"Version not found."}"#.into(),
+                ),
+                ("GET", "/subjects/s/versions/1?deleted=true") => (200, version_info("s", 1)),
+                ("DELETE", "/subjects/s/versions/1?permanent=true") => (200, "1".into()),
+                _ => panic!("unexpected request {method} {target}"),
+            };
+            (status, body, vec![])
+        })
+        .await;
+        let out = run(dir.path(), &server.url, args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(stderr(&out).contains("40402"), "{out:?}");
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.starts_with("GET /subjects/s/versions"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspection_and_export_status_never_print_private_contract_properties() {
     use kaf_testkit::registry::{route, serve};
     let dir = sandbox();

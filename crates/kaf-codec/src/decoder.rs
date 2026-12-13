@@ -24,7 +24,7 @@ use crate::compiled::Compiled;
 use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
-use crate::registry::{RegistryClient, Schema, SchemaType, SubjectVersionRef};
+use crate::registry::{MaskDependencies, RegistryClient, Schema, SchemaType, SubjectVersionRef};
 use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
 use crate::{json_schema, msgpack};
@@ -246,7 +246,11 @@ impl Aliases {
         } else {
             // Even without a verified alias, another lookup may have learned
             // protection for this exact frame after its cache cell was filled.
-            reg.protected_format(context, id, current.map(|e| e.has_metadata))?
+            reg.protected_format(
+                context,
+                id,
+                current.map(|e| (e.has_metadata, &e.dependencies)),
+            )?
         };
         // Missing or inconsistent evidence cannot support a selective mask or
         // a derived identity. Keep only the ID or GUID present on the wire.
@@ -256,6 +260,7 @@ impl Aliases {
             compiled: entry.map_or(Err(VERIFY_FAILURE), |e| e.compiled.clone()),
             contract: Some(Contract::whole()),
             has_metadata: false,
+            dependencies: MaskDependencies::default(),
             context,
             id,
             guid,
@@ -280,6 +285,7 @@ struct Entry {
     /// Encryption rules of the schema (RFC 0005 "Data contracts").
     contract: Option<Contract>,
     has_metadata: bool,
+    dependencies: MaskDependencies,
     context: String,
     id: Option<i32>,
     guid: Option<String>,
@@ -704,12 +710,21 @@ impl Decoder {
             } else {
                 None
             };
-            Ok::<_, CodecError>((compiled, contract))
+            let dependencies = if contract.as_ref().is_some_and(|mask| !mask.payload) {
+                MaskDependencies::new(&refs)
+            } else {
+                MaskDependencies::default()
+            };
+            Ok::<_, CodecError>((compiled, contract, dependencies))
         }
         .await;
-        let (compiled, contract) = match prepared {
-            Ok((compiled, contract)) => (Ok(Arc::new(compiled)), contract),
-            Err(_) if protected => (Err(failure), Some(Contract::whole())),
+        let (compiled, contract, dependencies) = match prepared {
+            Ok((compiled, contract, deps)) => (Ok(Arc::new(compiled)), contract, deps),
+            Err(_) if protected => (
+                Err(failure),
+                Some(Contract::whole()),
+                MaskDependencies::default(),
+            ),
             Err(e) => return Err(e),
         };
         if let Some(c) = &contract {
@@ -731,6 +746,7 @@ impl Decoder {
             compiled,
             contract,
             has_metadata: schema.metadata.is_some(),
+            dependencies,
             context,
             id: num,
             guid,

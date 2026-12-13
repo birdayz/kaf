@@ -28,17 +28,18 @@ fn kaf(dir: &Path) -> Command {
     cmd
 }
 
-fn fake(path: &Path) {
-    fs::write(
-        path,
-        r#"#!/bin/sh
-printf '%s\n' "${0##*/}" "$@"
-printf '%s\n' "${APPIMAGE_EXTRACT_AND_RUN:-unset}" >&2
-exit 42
-"#,
-    )
-    .unwrap();
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn fake(path: &Path) {
+    script(
+        path,
+        r#"printf '%s\n' "${0##*/}" "$@"
+printf '%s\n' "${APPIMAGE_EXTRACT_AND_RUN:-unset}" >&2
+exit 42"#,
+    );
 }
 
 #[test]
@@ -68,6 +69,8 @@ fn forwards_options_and_exit_status_without_loading_config() {
 
     let out = kaf(dir)
         .env("APPIMAGE_EXTRACT_AND_RUN", "custom")
+        .env("KAF_CLUSTER", "ambient")
+        .env("KAF_VIA", "socks5://user:secret@host:1000")
         .args([
             "--config",
             "other",
@@ -106,6 +109,30 @@ fn cargo_build_gets_help_and_other_args_but_not_env_secrets_in_argv() {
 }
 
 #[test]
+fn inherits_connection_settings_without_copying_them_to_argv() {
+    let dir = install();
+    let dir = dir.path();
+    // Check inside the companion, without echoing any credentials (even on failure).
+    script(
+        &dir.join("kaf-desktop"),
+        r#"[ "$KAF_CONFIG" = "$HOME/config sentinel" ] || exit 61
+[ "$KAF_CLUSTER" = 'cluster sentinel' ] || exit 62
+[ "$KAF_VIA" = 'socks5://user:secret@host:1000' ] || exit 63
+[ "$#" -eq 0 ] || exit 64"#,
+    );
+    let out = kaf(dir)
+        .env("KAF_CONFIG", dir.join("config sentinel"))
+        .env("KAF_CLUSTER", "cluster sentinel")
+        .env("KAF_VIA", "socks5://user:secret@host:1000")
+        .arg("desktop")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
 fn unsupported_cluster_overrides_never_launch_the_app() {
     let dir = install();
     let dir = dir.path();
@@ -131,6 +158,69 @@ fn unsupported_cluster_overrides_never_launch_the_app() {
 }
 
 #[test]
+fn rejects_explicit_cli_only_globals_instead_of_ignoring_them() {
+    let dir = install();
+    let dir = dir.path();
+    fake(&dir.join("kaf-desktop"));
+    for (args, flag) in [
+        (["-o", "json", "desktop"], "--output"),
+        (["desktop", "--color", "auto"], "--color"),
+    ] {
+        let out = kaf(dir).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packaged_app_uses_fuse_when_fusermount_is_available() {
+    let dir = install();
+    let dir = dir.path();
+    // The launcher checks PATH for the tool but does not execute it.
+    script(&dir.join("cwd/fusermount"), ": > called");
+    fake(&dir.join("kaf-desktop"));
+    let out = kaf(dir).arg("desktop").output().unwrap();
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert_eq!(out.stderr, b"unset\n");
+    assert!(!dir.join("cwd/called").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_prefers_adjacent_bundle_then_users_applications() {
+    let dir = install();
+    let dir = dir.path();
+    let home = dir.join("user home");
+    let binary = "Kaf.app/Contents/MacOS/kaf-desktop";
+    let adjacent = dir.join(binary);
+    let installed = home.join("Applications").join(binary);
+    for (app, status) in [(&adjacent, 41), (&installed, 42)] {
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        script(
+            app,
+            &format!(
+                r#"printf '%s\n' "$@"
+exit {status}"#
+            ),
+        );
+    }
+    for status in [41, 42] {
+        let out = kaf(dir)
+            .env("HOME", &home)
+            .args(["desktop", "--synthetic", "--help"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(status), "{out:?}");
+        assert_eq!(out.stdout, b"--synthetic\n--help\n");
+        if status == 41 {
+            fs::remove_file(&adjacent).unwrap();
+        }
+    }
+}
+
+#[test]
 fn broken_installation_does_not_fall_back_to_another_build() {
     let dir = install();
     let dir = dir.path();
@@ -153,5 +243,11 @@ fn missing_installation_never_uses_cwd_or_path() {
     let out = kaf(dir).arg("desktop").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--desktop"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("cargo build --locked --release -p kaf -p kaf-app-gpui"),
+        "{err}"
+    );
+    assert!(err.contains("./target/release/kaf desktop"), "{err}");
+    assert!(!err.contains("--desktop"), "{err}");
 }

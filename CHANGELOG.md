@@ -24,6 +24,10 @@ behaviors changed on purpose because they were wrong. The reasons are in the
 - **Terminal UI**: `kaf ui`. Topics, partitions, live record browser with JSON folding,
   search and export, consumer groups with lag, brokers, Schema Registry, confirmed mutations,
   themes and icon sets. `kaf ui --demo` needs no cluster.
+- **Desktop app**: `kaf desktop` opens the native GPUI app. Browse messages, produce records,
+  compare schema versions and inspect consumer lag. `kaf desktop --synthetic` needs no cluster.
+  Install the optional companion with the kaf 2 installer’s `--desktop` flag on Linux x86_64
+  (AppImage) or macOS (universal DMG). The CLI works without it.
 - **MCP server**: `kaf mcp` for Claude, Cursor, VS Code and other agents; read-only by
   default, write and admin tiers, dry-runs, audit log, `kaf mcp install <client>`.
 - **Cloud onboarding**: `kaf config add` (wizard) and `add confluent|redpanda|msk|eventhubs|generic|k8s`;
@@ -38,7 +42,7 @@ behaviors changed on purpose because they were wrong. The reasons are in the
   contexts.
 - `kaf doctor`: step-by-step connectivity diagnosis (DNS, TCP, TLS, ApiVersions, SASL, metadata,
   advertised listeners, permissions, Schema Registry) with concrete hints.
-- Output for every command: `-o table|wide|tsv|name|json|jsonl|yaml`, `--no-headers`, `--color`;
+- Output for data commands: `-o table|wide|tsv|name|json|jsonl|yaml`, `--no-headers`, `--color`;
   records as `pretty|value|jsonl|json-each-row|json|raw|hex|base64` or a kcat-style `--format`.
   Rich tables on a terminal, exact line-oriented data in pipes.
 - Partitioners that match other clients (`java`, `librdkafka`, `kafkajs`, `sarama`, ...), a per-cluster

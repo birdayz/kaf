@@ -74,8 +74,12 @@ To compare sample versions side by side, run:
 kaf desktop --synthetic --cluster staging --subject orders-value@3 --diff split --light
 ```
 
-Press `n` or `p` to move between changes. In Schemas, `x` cycles contexts, `t` toggles
-contract details and `a` opens registry actions. Select an action, fill in the fields and
+In Schemas, `x` cycles contexts. Open a subject and press `h` to show or hide deleted
+versions, even when no active version remains. Press `t` for contract details or `m` to
+cycle through Schema, Contract, Diff and Side by side. In either diff view, `b` switches
+between Previous and Latest, `v` toggles unchanged lines and `n` or `p` moves between changes.
+
+Press `a` to open registry actions. Select an action, fill in the fields and
 press Ctrl+Enter (Cmd+Enter on macOS). Registry changes require typed confirmation.
 Export files include sensitive metadata: keep them private.
 
@@ -104,7 +108,8 @@ The app refuses resets while the group has active members.
   frames and binary data cannot be copied into the editor. For an exact copy use
   `kaf consume --exact -o jsonl` in the CLI.
 - Table, JSON tree and schema text cannot be selected; use the copy buttons.
-- Automated checks cover keyboard actions, not pointer input.
+- Headless tests exercise keyboard actions and simulated clicks. The virtual display
+  tests used a keyboard, not a physical pointer.
 
 ## Screenshots
 

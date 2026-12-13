@@ -208,8 +208,14 @@ async fn prepare_pins_mixed_bindings_to_one_avro_dependency_in_either_order() {
     ])
     .await;
     for (bindings, gets) in [
-        (["Local=dep@1", "Local=dep@latest", "Local=dep"], 2),
-        (["Local=dep", "Local=dep@latest", "Local=dep@1"], 1),
+        (
+            ["Local=dep@1", "Local=dep@latest", "Local=dep"],
+            ["1", "latest"],
+        ),
+        (
+            ["Local=dep", "Local=dep@latest", "Local=dep@1"],
+            ["latest", "1"],
+        ),
     ] {
         let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
         let schema = schema_file::prepare(
@@ -225,13 +231,57 @@ async fn prepare_pins_mixed_bindings_to_one_avro_dependency_in_either_order() {
         assert_eq!(schema.references.len(), 3);
         assert!(schema.references.iter().all(|r| r.version == 1));
         let requests = std::mem::take(&mut *server.recorded.requests.lock().unwrap());
-        assert_eq!(requests.len(), gets);
-        assert!(
-            requests
-                .last()
-                .unwrap()
-                .starts_with("GET /subjects/dep/versions/latest ")
-        );
+        // One verification per endpoint, not one fetch per binding.
+        assert_eq!(requests.len(), gets.len());
+        for (request, selector) in requests.iter().zip(gets) {
+            assert!(request.starts_with(&format!("GET /subjects/dep/versions/{selector} ")));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_latest_and_numbered_bindings_stop_both_callers_before_any_post() {
+    let owner = ":.billing:invoice";
+    let dep = ":.billing:dep";
+    let pinned = "/subjects/:.billing:dep/versions/1";
+    let latest = "/subjects/:.billing:dep/versions/latest";
+    for (bindings, paths) in [
+        (["Local=dep@1", "Local=dep@latest"], [pinned, latest]),
+        (["Local=dep@latest", "Local=dep@1"], [latest, pinned]),
+    ] {
+        // If only the first document wins, this is a valid Avro registration.
+        let mut other: Value = serde_json::from_str(&dependency(dep, 1, "Other")).unwrap();
+        other["id"] = json!(10);
+        other["references"] = json!([{"name":"Child","subject":"child","version":1}]);
+        let server = serve(vec![
+            route("GET", paths[0], 200, &dependency(dep, 1, "Local")),
+            route("GET", paths[1], 200, &other.to_string()),
+        ])
+        .await;
+        let dir = fixture(&server.url);
+        std::fs::write(dir.path().join("invoice.avsc"), r#""Local""#).unwrap();
+        for (kind, verb) in [
+            (ActionKind::Register, "register"),
+            (ActionKind::Check, "check"),
+        ] {
+            let output = cli(&dir, owner, verb, &bindings);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{stderr}"
+            );
+            assert!(stderr.contains("conflicting writers"), "{stderr}");
+            let err = interactive(&dir, &server.url, owner, kind, &bindings)
+                .await
+                .unwrap_err();
+            assert!(err.contains("Unexpected registry response"), "{err}");
+            // No child GET, lookup, compatibility check or registration.
+            let requests = std::mem::take(&mut *server.recorded.requests.lock().unwrap());
+            assert_eq!(requests.len(), 4, "{requests:?}");
+            for (request, path) in requests.iter().zip(paths.into_iter().cycle()) {
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            }
+        }
     }
 }
 
@@ -341,6 +391,16 @@ clusters:
     dir
 }
 
+fn command(dir: &tempfile::TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kaf"));
+    cmd.env("KAF_CONFIG", dir.path().join("config"))
+        .env("HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env_remove("KAF_CLUSTER")
+        .env_remove("KAF_SCHEMA_REGISTRY");
+    cmd
+}
+
 fn cli(
     dir: &tempfile::TempDir,
     owner: &str,
@@ -352,12 +412,7 @@ fn cli(
     } else {
         owner.to_owned()
     };
-    Command::new(env!("CARGO_BIN_EXE_kaf"))
-        .env("KAF_CONFIG", dir.path().join("config"))
-        .env("HOME", dir.path())
-        .env("XDG_CACHE_HOME", dir.path())
-        .env_remove("KAF_CLUSTER")
-        .env_remove("KAF_SCHEMA_REGISTRY")
+    command(dir)
         .args(["schema", verb, &selector])
         .args(bindings.iter().flat_map(|&binding| ["--ref", binding]))
         .arg("-f")
@@ -382,6 +437,125 @@ async fn interactive(
     action.values[3] = bindings.join(", ");
     action.values[5] = if checking { "2" } else { owner }.into();
     action.execute(&reg, checking).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_confirmation_cannot_retarget_subject_mutations() {
+    let server = serve(vec![]).await;
+    let dir = fixture(&server.url);
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    for name in [":.::.other:orders", ":.src:", ":.src:.", ":.src:.."] {
+        for (kind, index, value) in [
+            (ActionKind::Purge, 1, "all"),
+            (ActionKind::Delete, 1, "2"),
+            (ActionKind::Mode, 2, "READONLY"),
+            (ActionKind::Compatibility, 2, "inherit"),
+            (ActionKind::Register, 1, "missing.avsc"),
+        ] {
+            let mut action = kind.form(Some(name), None);
+            action.values[index] = value.into();
+            // Validate before asking for confirmation or reading a file. Even
+            // repeating the invalid input verbatim cannot authorize the target.
+            for confirmation in ["", name] {
+                *action.values.last_mut().unwrap() = confirmation.into();
+                let err = action.execute(&reg, false).await.unwrap_err();
+                assert!(err.contains("ambiguous subject"), "{kind:?}: {err}");
+            }
+        }
+        for args in [
+            ["delete", name, "--permanent", "-y"],
+            ["mode", name, "--set", "READONLY"],
+            ["compat", name, "--set", "FULL"],
+        ] {
+            let output = command(&dir).arg("schema").args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("ambiguous subject"), "{args:?}: {stderr}");
+        }
+        assert!(server.recorded.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_owners_and_file_bindings_stop_before_the_first_lookup() {
+    let server = serve(vec![]).await;
+    let dir = fixture(&server.url);
+    for (owner, binding) in [
+        (":.::.other:orders", "Global=dep@1"),
+        (":.:orders", "Global=:.::.other:dep@1"),
+        (":.billing:orders", "Global=:.::.other:dep@latest"),
+        (":.billing:orders", "Global=:.src:"),
+        (":.billing:orders", "Global=:.src:.@1"),
+    ] {
+        for (kind, verb) in [
+            (ActionKind::Register, "register"),
+            (ActionKind::Check, "check"),
+        ] {
+            let refs = ["Local=first@latest", binding];
+            let output = cli(&dir, owner, verb, &refs);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("ambiguous subject"), "{stderr}");
+            let err = interactive(&dir, &server.url, owner, kind, &refs)
+                .await
+                .unwrap_err();
+            assert!(err.contains("ambiguous subject"), "{err}");
+            assert!(server.recorded.requests.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_registry_methods_reject_ambiguous_subjects_and_references() {
+    use kaf_core::codec::Version;
+    use kaf_core::codec::registry::{NewSchema, Reference};
+    let server = serve(vec![]).await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let bad = Subject::parse(":.::.other:orders", None);
+    let owner = Subject::new("orders");
+    let plain = NewSchema::new(SchemaType::Avro, "\"int\"");
+    let mut invalid = NewSchema::new(SchemaType::Avro, WRITER);
+    invalid.references.push(Reference {
+        name: "Local".into(),
+        subject: ":.::.other:dep".into(),
+        version: 1,
+    });
+    // The second binding would otherwise coalesce with the first after
+    // stripping the outer default qualifier. Check all names before fetching.
+    invalid.references.insert(
+        0,
+        Reference {
+            name: "Local".into(),
+            subject: ":.other:dep".into(),
+            version: 1,
+        },
+    );
+    assert!(
+        reg.resolve_references(&invalid.references, ".")
+            .await
+            .is_err()
+    );
+    for (target, schema) in [(&bad, &plain), (&owner, &invalid)] {
+        assert!(reg.register(target, schema, false).await.is_err());
+        assert!(reg.lookup(target, schema, false).await.is_err());
+        assert!(
+            reg.check_compatibility(target, Version::Latest, schema, false)
+                .await
+                .is_err()
+        );
+    }
+    assert!(reg.versions(&bad, true).await.is_err());
+    assert!(reg.version(&bad, Version::Number(1), true).await.is_err());
+    assert!(reg.referenced_by(&bad, Version::Latest).await.is_err());
+    assert!(reg.delete_subject(&bad, true).await.is_err());
+    assert!(
+        reg.delete_version(&bad, Version::Number(1), true)
+            .await
+            .is_err()
+    );
+    assert!(reg.set_mode(Some(&bad), "READONLY", false).await.is_err());
+    assert!(reg.delete_compatibility_level(&bad).await.is_err());
+    assert!(server.recorded.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

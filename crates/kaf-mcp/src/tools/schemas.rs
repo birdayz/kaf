@@ -60,8 +60,13 @@ impl From<Reference> for SchemaReference {
     }
 }
 
-fn new_schema(kind: SchemaKind, text: String, refs: Vec<SchemaReference>) -> NewSchema {
-    NewSchema {
+fn new_schema(
+    owner: &Subject,
+    kind: SchemaKind,
+    text: String,
+    refs: Vec<SchemaReference>,
+) -> Result<NewSchema, ToolError> {
+    let schema = NewSchema {
         schema_type: kind.into(),
         schema: text,
         references: refs
@@ -73,7 +78,12 @@ fn new_schema(kind: SchemaKind, text: String, refs: Vec<SchemaReference>) -> New
             })
             .collect(),
         ..Default::default()
-    }
+    };
+    // Validate before the concurrent settings request in check_compatibility.
+    schema
+        .validate_subjects(owner)
+        .map_err(ToolError::invalid)?;
+    Ok(schema)
 }
 
 fn subject(reg: &RegistryClient, s: &str) -> Result<Subject, ToolError> {
@@ -81,7 +91,7 @@ fn subject(reg: &RegistryClient, s: &str) -> Result<Subject, ToolError> {
     if s.is_empty() {
         return Err(ToolError::invalid("subject must not be empty"));
     }
-    Ok(Subject::parse(s, Some(reg.context())))
+    Subject::parse_checked(s, Some(reg.context())).map_err(ToolError::invalid)
 }
 
 /// How a subject is shown at the MCP boundary. When the cluster's configured
@@ -97,8 +107,22 @@ fn shown(s: &Subject, configured: &str) -> String {
 }
 
 /// [`shown`] for a name the registry returned from `context`.
-fn shown_name(name: &str, context: &str, configured: &str) -> String {
-    shown(&Subject::parse(name, Some(context)), configured)
+pub(crate) fn shown_name(name: &str, context: &str, configured: &str) -> String {
+    // An ambiguous spelling (e.g. a nested default qualifier) is kept as the
+    // registry sent it rather than normalized into another subject.
+    Subject::parse_checked(name, Some(context))
+        .map(|s| shown(&s, configured))
+        .unwrap_or_else(|_| name.to_string())
+}
+
+/// A reference returned by the registry: relative to the owning schema's
+/// context, so it is shown with that context's spelling.
+fn shown_reference(r: Reference, owner_context: &str, configured: &str) -> SchemaReference {
+    SchemaReference {
+        subject: shown_name(&r.subject, owner_context, configured),
+        name: r.name,
+        version: r.version,
+    }
 }
 
 fn version(v: Option<&str>) -> Result<Version, ToolError> {
@@ -215,7 +239,14 @@ pub async fn list_schemas(
     // The registry client already returns distinct names.
     names.sort();
     if let Some(f) = args.filter.as_deref().filter(|f| !f.is_empty()) {
-        names.retain(|n| util::matches_filter(f, n));
+        // Match the raw name and the spelling list_schemas returns.
+        names.retain(|n| {
+            util::matches_filter(f, n)
+                || util::matches_filter(
+                    f,
+                    &shown(&Subject::parse(n, scope.as_deref()), reg.context()),
+                )
+        });
     }
     let page = util::paginate(
         names,
@@ -368,7 +399,12 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
             guid: s.guid.clone(),
             schema_type: s.schema_type.as_str().to_string(),
             schema: s.schema.clone(),
-            references: s.references.iter().cloned().map(Into::into).collect(),
+            references: s
+                .references
+                .iter()
+                .cloned()
+                .map(|r| shown_reference(r, &context, reg.context()))
+                .collect(),
             metadata: s.metadata.as_ref().map(display_metadata),
             rule_set: s.rule_set.as_ref().map(display_rules),
             versions: Vec::new(),
@@ -389,7 +425,12 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
         guid: info.guid.clone(),
         schema_type: info.schema_type.as_str().to_string(),
         schema: info.schema.clone(),
-        references: info.references.iter().cloned().map(Into::into).collect(),
+        references: info
+            .references
+            .iter()
+            .cloned()
+            .map(|r| shown_reference(r, &subject.context, reg.context()))
+            .collect(),
         metadata: info.metadata.as_ref().map(display_metadata),
         rule_set: info.rule_set.as_ref().map(display_rules),
         versions: versions.unwrap_or_default(),
@@ -468,7 +509,7 @@ pub async fn check_compatibility(
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
     let err = |e| ToolError::from_registry(e, &c.name);
     let subject = subject(&reg, &args.subject)?;
-    let schema = new_schema(args.schema_type, args.schema, args.references);
+    let schema = new_schema(&subject, args.schema_type, args.schema, args.references)?;
     let (check, level) = tokio::join!(
         reg.check_compatibility(&subject, ver, &schema, args.normalize),
         reg.compatibility_level(Some(&subject), true)
@@ -567,7 +608,7 @@ pub async fn register_schema(
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Write)?;
     let err = |e| ToolError::from_registry(e, &c.name);
     let subject = subject(&reg, &args.subject)?;
-    let schema = new_schema(args.schema_type, args.schema, args.references);
+    let schema = new_schema(&subject, args.schema_type, args.schema, args.references)?;
     let mut out = RegisterSchemaOutput {
         cluster: c.name.clone(),
         subject: shown(&subject, reg.context()),
@@ -691,7 +732,7 @@ pub async fn delete_schema(
     let all = reg.versions(&subject, true).await.map_err(err)?;
     let active: BTreeSet<i32> = match reg.versions(&subject, false).await {
         Ok(v) => v.into_iter().collect(),
-        Err(e) if e.is_not_found() => BTreeSet::new(),
+        Err(e) if e.is_subject_not_found() => BTreeSet::new(),
         Err(e) => return Err(err(e)),
     };
     let explicit = args.version.is_some();
@@ -789,6 +830,8 @@ mod tests {
             ":.billing:orders"
         );
         assert_eq!(shown_name("orders", ".", "billing"), ":.:orders");
+        // Ambiguous nested qualifiers are preserved, never normalized.
+        assert_eq!(shown_name(":.::.other:dep", ".", "."), ":.::.other:dep");
         let back = Subject::parse(":.:orders", Some(".billing"));
         assert!(back.is_default_context() && back.name == "orders");
     }

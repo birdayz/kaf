@@ -197,8 +197,8 @@ struct Sr<'a> {
 }
 
 impl Sr<'_> {
-    fn subject(&self, s: &str) -> Subject {
-        Subject::parse(s, self.context.as_deref())
+    fn subject(&self, s: &str) -> anyhow::Result<Subject> {
+        Subject::parse_checked(s, self.context.as_deref()).map_err(|e| anyhow!(e))
     }
 
     fn subject_version(&self, s: &str) -> anyhow::Result<SubjectVersion> {
@@ -473,7 +473,7 @@ struct VersionRow {
     deleted: bool,
 }
 
-/// Active (not soft-deleted) versions of a subject. Only "not found" means
+/// Active (not soft-deleted) versions of a subject. Only "subject not found" means
 /// there are none; any other failure is an error, so a transient registry
 /// problem cannot mark live versions as deleted.
 pub(super) async fn active_versions(
@@ -486,13 +486,13 @@ pub(super) async fn active_versions(
 
 fn absent_is_empty(r: Result<Vec<i32>, RegistryError>) -> Result<Vec<i32>, RegistryError> {
     match r {
-        Err(e) if e.is_not_found() => Ok(Vec::new()),
+        Err(e) if e.is_subject_not_found() => Ok(Vec::new()),
         other => other,
     }
 }
 
 async fn versions(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
-    let subject = sr.subject(s);
+    let subject = sr.subject(s)?;
     let reg = &sr.reg;
     let all = reg
         .versions(&subject, deleted)
@@ -761,7 +761,7 @@ struct RegisterResult {
 }
 
 async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> anyhow::Result<()> {
-    let subject = sr.subject(s);
+    let subject = sr.subject(s)?;
     if !dry_run {
         ensure_writable(sr.ctx)?;
     }
@@ -1132,7 +1132,7 @@ async fn setting(
     let reg = &sr.reg;
     // Without a subject: the context level with a context, else global.
     let target = match subject {
-        Some(s) => Some(sr.subject(s)),
+        Some(s) => Some(sr.subject(s)?),
         None => sr.context.as_deref().map(Subject::context_root),
     };
     let level = |t: Option<&Subject>| match t {
@@ -1243,11 +1243,7 @@ async fn delete(sr: &Sr<'_>, s: &str, permanent: bool, dry_run: bool) -> anyhow:
         .versions(subject, true)
         .await
         .map_err(|e| not_found_hint(e, subject))?;
-    let active: Vec<i32> = match reg.versions(subject, false).await {
-        Ok(v) => v,
-        Err(e) if e.is_not_found() => Vec::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let active = active_versions(reg, subject).await?;
     // A version was given when parsing consumed an "@VERSION" suffix.
     let explicit = sv.subject.name != Subject::parse(s, sr.context.as_deref()).name;
     let targets: Vec<i32> = if explicit {
@@ -1702,10 +1698,10 @@ fn not_found_hint(e: RegistryError, subject: &Subject) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    fn api(status: u16) -> RegistryError {
+    fn api(status: u16, code: Option<i64>) -> RegistryError {
         RegistryError::Api {
             status,
-            code: None,
+            code,
             message: "x".into(),
             url: "u".into(),
         }
@@ -1714,9 +1710,19 @@ mod tests {
     #[test]
     fn only_not_found_means_no_active_versions() {
         assert_eq!(absent_is_empty(Ok(vec![1, 2])).unwrap(), [1, 2]);
-        assert!(absent_is_empty(Err(api(404))).unwrap().is_empty());
+        assert!(
+            absent_is_empty(Err(api(404, Some(40401))))
+                .unwrap()
+                .is_empty()
+        );
+        for code in [None, Some(40402), Some(40403)] {
+            assert!(absent_is_empty(Err(api(404, code))).is_err(), "{code:?}");
+        }
         for status in [429, 500, 503] {
-            assert!(absent_is_empty(Err(api(status))).is_err(), "{status}");
+            assert!(
+                absent_is_empty(Err(api(status, Some(40401)))).is_err(),
+                "{status}"
+            );
         }
         let transport = RegistryError::Transport {
             url: "u".into(),

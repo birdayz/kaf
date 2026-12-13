@@ -177,8 +177,8 @@ impl Drop for Backup {
 }
 
 fn payment_backup(subject: &str) -> Backup {
-    // The dependency at source v3 becomes v1 on registration. The second
-    // registration must use that version, not the source version.
+    // The dependency at source v3 becomes v1 or v2 on registration. The
+    // parent must use that destination version, not the source version.
     let path = std::env::temp_dir().join(unique("tui-sr"));
     std::fs::create_dir(&path).unwrap();
     let backup = Backup(path);
@@ -199,18 +199,62 @@ fn payment_backup(subject: &str) -> Backup {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_registration_invalidates_a_subject_list_already_in_flight() {
     let Some(b) = brokers() else { return };
-    write_with_delayed_list(&b, false).await;
+    write_with_delayed_read(&b, DelayedRead::List, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_import_reports_the_parent_failure_and_refreshes_the_dependency() {
     let Some(b) = brokers() else { return };
-    write_with_delayed_list(&b, true).await;
+    write_with_delayed_read(&b, DelayedRead::List, true).await;
 }
 
-async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_registration_invalidates_a_subject_detail_already_in_flight() {
+    let Some(b) = brokers() else { return };
+    write_with_delayed_read(&b, DelayedRead::Subject, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_import_refreshes_a_subject_detail_already_in_flight() {
+    let Some(b) = brokers() else { return };
+    write_with_delayed_read(&b, DelayedRead::Subject, true).await;
+}
+
+enum DelayedRead {
+    List,
+    Subject,
+}
+
+async fn write_with_delayed_read(brokers: &str, read: DelayedRead, partial_import: bool) {
     let subject = unique("tui-sr");
     let name = subject.clone();
+    let versions = format!("/subjects/{name}/versions");
+    // The list gains a new subject. The detail gains a second writer that
+    // widens the existing Payment.id from int to long.
+    let mut previous = serde_json::from_str::<Value>(PAYMENT).unwrap();
+    previous["fields"][0]["type"] = json!("int");
+    let (focus, delayed, stale, fresh, version) = match read {
+        DelayedRead::List => (
+            Focus::Schemas(None),
+            "/subjects".into(),
+            json!([]),
+            json!([name]),
+            1,
+        ),
+        DelayedRead::Subject => (
+            Focus::Subject(name.clone(), None),
+            versions.clone(),
+            json!([1]),
+            json!([1, 2]),
+            2,
+        ),
+    };
+    let settings = match read {
+        DelayedRead::List => String::new(),
+        DelayedRead::Subject => format!("/{name}"),
+    };
+    let config = format!("/config{settings}?defaultToGlobal=true");
+    let mode = format!("/mode{settings}?defaultToGlobal=true");
     let started = Arc::new(Notify::new());
     let old_read = started.clone();
     let (release, gate) = std::sync::mpsc::channel();
@@ -219,10 +263,10 @@ async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
     let server = serve_with(move |method, target, _, body| {
         let response = match (method, target) {
             ("GET", "/contexts") => json!(["."]),
-            ("GET", "/config?defaultToGlobal=true") => json!({"compatibilityLevel":"BACKWARD"}),
-            ("GET", "/mode?defaultToGlobal=true") => json!({"mode":"READWRITE"}),
-            ("GET", "/subjects") if registered.load(Ordering::Acquire) => json!([name]),
-            ("GET", "/subjects") => {
+            ("GET", path) if path == config => json!({"compatibilityLevel":"BACKWARD"}),
+            ("GET", path) if path == mode => json!({"mode":"READWRITE"}),
+            ("GET", path) if path == delayed && registered.load(Ordering::Acquire) => fresh.clone(),
+            ("GET", path) if path == delayed => {
                 // The worker must complete the mutation before this old
                 // snapshot can be delivered. The state test covers both
                 // completion orders when a second read is also in flight.
@@ -231,15 +275,22 @@ async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
                     gate.lock().unwrap().recv_timeout(Duration::from_secs(8))
                 })
                 .unwrap();
-                json!([])
+                stale.clone()
+            }
+            ("GET", path) if version == 2 && path == format!("{versions}/1") => {
+                json!({"subject":name,"version":1,"id":6,"schema":previous.to_string()})
+            }
+            ("GET", path)
+                if path == format!("{versions}/{version}") && registered.load(Ordering::Acquire) =>
+            {
+                json!({"subject":name,"version":version,"id":7,"schema":PAYMENT})
             }
             ("POST", path)
-                if path == format!("/subjects/{name}/versions")
-                    && serde_json::from_str::<Value>(body).ok()
-                        == Some(json!({"schema":PAYMENT})) =>
+                if path == versions
+                    && serde_json::from_str::<Value>(body).ok() == Some(json!({"schema":PAYMENT})) =>
             {
                 registered.store(true, Ordering::Release);
-                json!({"id":7,"version":1,"schemaType":"AVRO","schema":PAYMENT})
+                json!({"id":7,"version":version,"schemaType":"AVRO","schema":PAYMENT})
             }
             ("POST", path)
                 if path == format!("/subjects/{name}-order/versions")
@@ -247,7 +298,7 @@ async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
                     && serde_json::from_str::<Value>(body).ok()
                         == Some(json!({
                             "schema":ORDER,
-                            "references":[{"name":"shop.Payment", "subject":name, "version":1}]
+                            "references":[{"name":"shop.Payment", "subject":name, "version":version}]
                         })) =>
             {
                 return (
@@ -256,7 +307,12 @@ async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
                     vec![],
                 );
             }
-            ("DELETE", _) => json!([1]),
+            ("DELETE", path)
+                if path == format!("/subjects/{name}")
+                    || path == format!("/subjects/{name}?permanent=true") =>
+            {
+                json!((1..=version).collect::<Vec<_>>())
+            }
             _ => {
                 return (
                     404,
@@ -272,7 +328,7 @@ async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
     guard.subject(subject.clone());
     let backup = partial_import.then(|| payment_backup(&subject));
     let (session, mut rx) = worker(brokers, &server.url, false);
-    session.send(Request::Focus(Focus::Schemas(None)));
+    session.send(Request::Focus(focus));
     tokio::time::timeout(Duration::from_secs(15), started.notified())
         .await
         .unwrap();
@@ -290,21 +346,44 @@ async fn write_with_delayed_list(brokers: &str, partial_import: bool) {
     } else {
         session.send(Request::Mutate(1, register(&subject)));
         let reply = mutated(&mut rx, "registration").await.unwrap();
-        assert!(reply.contains(&format!("{subject} v1 · ID 7")), "{reply}");
+        assert!(
+            reply.contains(&format!("{subject} v{version} · ID 7")),
+            "{reply}"
+        );
     }
     release.send(()).unwrap();
     // The usual polling interval is ten seconds. Require an immediate
-    // follow-up, and inspect the *first* list instead of skipping stale ones.
-    let next = wait_for(&mut rx, "refetched subjects", |u| match u {
-        Update::Schemas(None, r) => Some(r.unwrap()),
+    // follow-up, and inspect the *first* reply instead of skipping stale ones.
+    let next = wait_for(&mut rx, "refetched registry snapshot", |u| match u {
+        Update::Schemas(..) | Update::Subject(..) => Some(u),
         _ => None,
     });
-    let view = tokio::time::timeout(Duration::from_secs(5), next)
+    let update = tokio::time::timeout(Duration::from_secs(5), next)
         .await
         .unwrap();
-    assert_eq!(view.subjects, [subject]);
-    assert_eq!(view.compatibility.as_deref(), Some("BACKWARD"));
-    assert_eq!(view.mode.as_deref(), Some("READWRITE"));
+    match (read, update) {
+        (DelayedRead::List, Update::Schemas(None, result)) => {
+            let view = result.unwrap();
+            assert_eq!(view.subjects, [subject]);
+            assert_eq!(view.compatibility.as_deref(), Some("BACKWARD"));
+            assert_eq!(view.mode.as_deref(), Some("READWRITE"));
+        }
+        (DelayedRead::Subject, Update::Subject(name, None, result)) => {
+            assert_eq!(name, subject);
+            let detail = result.unwrap();
+            assert_eq!(detail.name, subject);
+            assert_eq!(detail.latest, Some(2));
+            assert_eq!(detail.versions.len(), 2);
+            let old = &detail.versions[0];
+            let new = &detail.versions[1];
+            assert_eq!((old.version, old.id), (1, 6));
+            assert_eq!((new.version, new.id), (2, 7));
+            assert_eq!(new.schema, PAYMENT);
+            assert_eq!(detail.compatibility.as_deref(), Some("BACKWARD"));
+            assert_eq!(detail.mode.as_deref(), Some("READWRITE"));
+        }
+        (_, other) => panic!("wrong registry snapshot: {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

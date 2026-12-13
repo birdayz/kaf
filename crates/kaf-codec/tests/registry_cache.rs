@@ -11,6 +11,39 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 #[tokio::test]
+async fn ambiguous_reference_cannot_be_followed_or_cached_by_a_browser() {
+    let reply = |name| {
+        json!({
+            "subject":"orders", "version":1, "id":7, "schemaType":"JSON",
+            "schema": r#"{"$ref":"dep.json"}"#,
+            "references":[{"name":"dep.json", "subject":name, "version":1}]
+        })
+        .to_string()
+    };
+    let mut replies = route(
+        "GET",
+        "/subjects/orders/versions/1",
+        200,
+        &reply(":.::.other:dep"),
+    );
+    replies.responses.push_back((200, reply(":.:dep"), vec![]));
+    let server = serve(vec![replies]).await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let owner = Subject::new("orders");
+    assert!(
+        reg.version(&owner, Version::Number(1), false)
+            .await
+            .is_err()
+    );
+    let retry = reg
+        .version(&owner, Version::Number(1), false)
+        .await
+        .unwrap();
+    assert_eq!(retry.references[0].subject, ":.:dep");
+    assert_eq!(server.recorded.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn only_verified_guid_replies_can_be_cached() {
     let guid = "6e505ab6-b6f3-6e9d-c1ad-4114614a3806";
     let selector = SchemaSelector::parse(&format!("guid:{guid}"), None).unwrap();
@@ -178,6 +211,135 @@ async fn rejected_numeric_writer_cannot_protect_an_unrelated_public_guid() {
         .unwrap()
         .unwrap();
     assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn conflicting_versions_never_supply_cached_writers_but_keep_their_protection() {
+    let good = json!({"subject":"dep", "version":1, "id":7, "schemaType":"JSON", "schema":"{}",
+        "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806"});
+    let dep = Subject::new("dep");
+    let pin = Version::Number(1);
+    for (field, value) in [
+        ("id", json!(8)),
+        ("guid", json!("02020202-0202-0202-0202-020202020202")),
+        ("schemaType", json!("AVRO")),
+        ("schema", json!(r#"{"type":"object"}"#)),
+        (
+            "references",
+            json!([{"name":"x","subject":"another","version":1}]),
+        ),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        bad["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        for (first, second) in [
+            (pin, Version::Latest),
+            (Version::Latest, pin),
+            (Version::Latest, Version::Latest),
+        ] {
+            let mut latest = route(
+                "GET",
+                "/subjects/dep/versions/latest",
+                200,
+                &good.to_string(),
+            );
+            let mut numbered = route("GET", "/subjects/dep/versions/1", 200, &good.to_string());
+            let disputed = (200, bad.to_string(), vec![]);
+            if second == pin {
+                numbered.responses.push_front(disputed);
+            } else if first == pin {
+                latest.responses.push_front(disputed);
+            } else {
+                latest.responses.push_back(disputed);
+            }
+            let server = serve(vec![
+                latest,
+                numbered,
+                route(
+                    "GET",
+                    "/schemas/ids/7",
+                    200,
+                    r#"{"schemaType":"JSON","schema":"{}"}"#,
+                ),
+            ])
+            .await;
+            let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+            reg.version(&dep, first, false).await.unwrap();
+            let error = reg.version(&dep, second, false).await.unwrap_err();
+            assert!(
+                matches!(error, RegistryError::InvalidResponse { .. }),
+                "{field}: {error}"
+            );
+            // Reject both disputed documents. A clean numbered reply can be cached again.
+            let retry = reg.version(&dep, pin, false).await.unwrap();
+            assert_eq!(retry.id, 7);
+            assert_eq!(retry.schema, "{}");
+            assert!(!retry.deleted && retry.rule_set.is_none());
+            assert!(Arc::ptr_eq(
+                &retry,
+                &reg.version(&dep, pin, false).await.unwrap()
+            ));
+            assert_eq!(server.recorded.requests.lock().unwrap().len(), 3);
+            if field == "schema" {
+                // Only the rejected document reported the encryption rule.
+                let decoder = Decoder::new(Some(reg), DecoderOptions::default()).unwrap();
+                let frame = [(wire::VALUE_SCHEMA_ID_HEADER, Some([0u8, 0, 0, 0, 7]))];
+                let decoded = decoder
+                    .decode("t", &frame, br#"{"x":"private"}"#, false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(decoded.value, ENCRYPTED);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn purged_version_numbers_can_be_reused_in_a_new_cache_generation() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+    let mut old = json!({"subject":"dep","version":1,"id":7,"schema":"\"int\""});
+    let new = json!({"subject":"dep","version":1,"id":8,"schema":"\"string\"",
+        "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806"});
+    let mut pinned = route("GET", "/subjects/dep/versions/1", 200, &old.to_string());
+    old["deleted"] = json!(true);
+    pinned.responses.push_back((200, old.to_string(), vec![]));
+    pinned.responses.push_back((200, new.to_string(), vec![]));
+    let mut latest = new.clone();
+    latest["guid"] = json!("6E505AB6B6F36E9DC1AD4114614A3806");
+    let server = serve(vec![
+        pinned,
+        route(
+            "GET",
+            "/subjects/dep/versions/latest",
+            200,
+            &latest.to_string(),
+        ),
+        route("DELETE", "/subjects/dep", 200, "[1]"),
+        route("POST", "/subjects/dep/versions", 200, &new.to_string()),
+    ])
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let dep = Subject::new("dep");
+    let pin = Version::Number(1);
+    assert_eq!(reg.version(&dep, pin, false).await.unwrap().id, 7);
+    reg.delete_subject(&dep, false).await.unwrap();
+    assert!(reg.version(&dep, pin, true).await.unwrap().deleted);
+    reg.delete_subject(&dep, true).await.unwrap();
+    reg.register(
+        &dep,
+        &NewSchema::new(SchemaType::Avro, r#""string""#),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reg.version(&dep, Version::Latest, false).await.unwrap().id,
+        8
+    );
+    let active = reg.version(&dep, pin, false).await.unwrap();
+    assert_eq!(active.id, 8);
+    assert!(!active.deleted);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

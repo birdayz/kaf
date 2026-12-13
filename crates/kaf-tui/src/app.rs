@@ -3323,10 +3323,23 @@ mod tests {
             crate::form::Submit::Mutate(Mutation::Schema(action.clone()))
         );
         assert!(!f.busy && f.error.is_some());
+        // The failed attempt also invalidates the detail. Let its refresh
+        // land before retrying so success has a visible version to remove.
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
+        });
         let e = key(&mut a, KeyCode::Enter);
         let [Effect::Request(Request::Mutate(id, _))] = &e[..] else {
             panic!()
         };
+        let i = a.selected(ListId::Versions).unwrap();
+        assert_eq!(a.subject_data().unwrap().versions[i].version, 2);
+        assert!(a.cache.contains_key(&ListId::Versions));
         a.apply(Envelope {
             epoch: 1,
             update: Update::Mutated {
@@ -3339,6 +3352,7 @@ mod tests {
             a.subject_data().is_none(),
             "do not show the deleted version while refreshing"
         );
+        assert!(!a.cache.contains_key(&ListId::Versions));
         assert_eq!(
             key(&mut a, KeyCode::Char('y')),
             vec![Effect::Copy("Soft-deleted".into())]
@@ -3347,15 +3361,17 @@ mod tests {
         assert!(a.overlay.is_none());
     }
 
-    #[test]
-    fn failed_import_clears_cached_lists_and_details_but_keeps_the_error_and_draft() {
+    fn pending_import() -> (App, u64, Mutation) {
         let mut a = writable_app();
         let demo = Demo::new();
-        a.run(Action::OpenSubject("orders-value".into()));
+        let mut view = demo.schemas();
+        view.contexts.extend([".east".into(), ".west".into()]);
+        key(&mut a, KeyCode::Char('3'));
         a.apply(Envelope {
             epoch: 1,
-            update: Update::Schemas(None, Ok(demo.schemas())),
+            update: Update::Schemas(None, Ok(view)),
         });
+        a.run(Action::OpenSubject("orders-value".into()));
         a.apply(Envelope {
             epoch: 1,
             update: Update::Subject("orders-value".into(), None, demo.subject("orders-value")),
@@ -3370,32 +3386,75 @@ mod tests {
         let [Effect::Request(Request::Mutate(id, Mutation::Schema(action)))] = &effects[..] else {
             panic!()
         };
+        assert_eq!(action.kind, ActionKind::Import);
         assert_eq!(action.values, ["backup", ".", "import"]);
-        let error = "cannot register parent: HTTP 409";
+        (a, *id, Mutation::Schema(action.clone()))
+    }
+
+    const IMPORT_ERROR: &str = "cannot register parent: HTTP 409";
+
+    fn fail_import(a: &mut App, id: u64) {
+        assert!(a.schemas.data.is_some() && a.subject_data().is_some());
+        assert!(a.cache.contains_key(&ListId::Schemas));
+        assert!(a.cache.contains_key(&ListId::Versions));
+        assert_eq!(a.registry.contexts, [".", ".east", ".west"]);
         a.apply(Envelope {
             epoch: 1,
             update: Update::Mutated {
-                id: *id,
+                id,
                 verb: "import".into(),
-                result: Err(Failure::error(error, vec![])),
+                result: Err(Failure::error(IMPORT_ERROR, vec![])),
             },
         });
         assert!(a.schemas.data.is_none() && a.subject_data().is_none());
         assert!(!a.cache.contains_key(&ListId::Schemas));
         assert!(!a.cache.contains_key(&ListId::Versions));
+        assert!(a.registry.contexts.is_empty());
+    }
+
+    #[test]
+    fn failed_import_clears_cached_lists_and_details_but_keeps_the_error_and_draft() {
+        let (mut a, id, action) = pending_import();
+        fail_import(&mut a, id);
         a.apply(Envelope {
             epoch: 1,
-            update: Update::Subject("orders-value".into(), None, demo.subject("orders-value")),
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
         });
         let Some(Overlay::Form(f)) = &a.overlay else {
             panic!()
         };
         assert!(!f.busy);
-        assert_eq!(f.error.as_ref().unwrap().0, error);
-        assert_eq!(
-            f.validate().unwrap(),
-            crate::form::Submit::Mutate(Mutation::Schema(action.clone()))
-        );
+        assert_eq!(f.error.as_ref().unwrap().0, IMPORT_ERROR);
+        assert_eq!(f.validate().unwrap(), crate::form::Submit::Mutate(action));
+    }
+
+    #[test]
+    fn dismissed_import_invalidates_registry_caches_without_changing_the_new_form() {
+        let (mut a, id, _) = pending_import();
+        key(&mut a, KeyCode::Esc);
+        assert!(a.overlay.is_none());
+        a.run(Action::SchemaAction(ActionKind::Lookup));
+        typed(&mut a, "id:42");
+        key(&mut a, KeyCode::Enter);
+        let Some(Overlay::Form(before)) = a.overlay.clone() else {
+            panic!()
+        };
+        assert!(before.busy && before.req.unwrap() != id);
+        fail_import(&mut a, id);
+        let Some(Overlay::Form(after)) = &a.overlay else {
+            panic!()
+        };
+        assert_eq!(after, &before);
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.page(), &Page::Tab(Tab::Schemas));
+        key(&mut a, KeyCode::Char('C'));
+        assert!(a.overlay.is_none());
+        assert!(a.toasts.last().unwrap().text.contains("No contexts loaded"));
     }
 
     #[test]
@@ -3406,7 +3465,7 @@ mod tests {
         row.key = row.value.clone();
         let key_schema = row.key.as_mut().unwrap().schema.as_mut().unwrap();
         key_schema.context = Some(".west".into());
-        key_schema.subject = Some("orders-key".into());
+        key_schema.subject = Some(":.west:orders-key".into());
         key_schema.version = Some(2);
         let guid = "0cbb9623-b394-4881-8735-c5689f1fb273";
         let value_schema = row.value.as_mut().unwrap().schema.as_mut().unwrap();

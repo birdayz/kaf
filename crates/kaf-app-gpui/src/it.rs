@@ -850,6 +850,7 @@ async fn registry_deleted_history_propagates_listing_failures() {
     for (show_deleted, active, inclusive, kind) in [
         (false, (404, 40401), None, FailureKind::Error),
         (true, (404, 40402), None, FailureKind::Error),
+        (true, (404, 404), None, FailureKind::Error),
         (true, (403, 40301), None, FailureKind::Auth),
         (true, (503, 50001), None, FailureKind::Server),
         (true, (404, 40401), Some((401, 40101)), FailureKind::Auth),
@@ -885,6 +886,12 @@ async fn registry_deleted_history_propagates_listing_failures() {
                 .contains(&inclusive.unwrap_or(active).1.to_string())
         );
         assert!(!error.message.contains("private-token"));
+        if !show_deleted || active.1 != 40401 {
+            assert_eq!(
+                error.hints.iter().any(|h| h.contains("Show deleted")),
+                active.1 == 40401
+            );
+        }
         assert_eq!(
             mock.recorded.requests.lock().unwrap().len(),
             if inclusive.is_some() { 2 } else { 1 }

@@ -1,7 +1,7 @@
 //! Records in the message browser: from `kaf-core` records (bytes plus the
 //! decoded key and value) to what the views display.
 
-use kaf_core::codec::{Subject, wire};
+use kaf_core::codec::wire;
 use kaf_core::record::decode::{Decoded, SchemaInfo};
 use kaf_core::record::format::DecodedRecord;
 use kaf_core::record_codec::is_schema_header;
@@ -35,10 +35,7 @@ pub(crate) fn chip(s: &SchemaInfo) -> SchemaChip {
         source: s.source.clone(),
         message_type: s.message_type.clone(),
         context: s.context.clone(),
-        subject: s
-            .subject
-            .as_deref()
-            .map(|name| Subject::parse(name, s.context.as_deref()).qualified()),
+        subject: s.subject.clone(),
         version: s.version,
     }
 }

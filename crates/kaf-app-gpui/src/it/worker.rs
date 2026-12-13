@@ -57,6 +57,88 @@ async fn register(worker: &mut Backend, name: &str, schema: &str) -> Result<Stri
     }
 }
 
+async fn worker_detail(
+    worker: &mut Backend,
+    name: &str,
+    req: u64,
+    show_deleted: bool,
+    pin: Option<i32>,
+) -> SubjectDetail {
+    worker
+        .tx
+        .send(Cmd::SubjectDetail(0, req, name.into(), show_deleted, pin))
+        .unwrap();
+    let Msg::SubjectDetail {
+        cluster,
+        req: echoed,
+        name: subject,
+        result,
+    } = next_msg(&mut worker.rx).await
+    else {
+        panic!("expected subject detail for request {req}")
+    };
+    assert_eq!((cluster, echoed), (0, req));
+    assert_eq!(subject, name);
+    result.unwrap()
+}
+
+async fn check_pinned_history(worker: &mut Backend, registry: &RegistryClient, name: &str) {
+    // Extend AVRO_V1 with distinct, compatible fields. The 60 recent versions
+    // are v8..v67; neither the old pins nor their predecessors fit that window.
+    let subject = Subject::new(name);
+    let mut ids = BTreeMap::new();
+    for version in 2..=67 {
+        let schema = json!({
+            "type": "record", "name": "A", "namespace": "gpui",
+            "fields": [
+                {"name": "a", "type": "string"},
+                {"name": format!("field_{version}"), "type": "int", "default": 0}
+            ]
+        });
+        let writer = NewSchema::new(SchemaType::Avro, schema.to_string());
+        let registered = registry.register(&subject, &writer, false).await.unwrap();
+        ids.insert(version, registered.id);
+    }
+    assert_eq!(
+        registry
+            .delete_version(&subject, Version::Number(3), false)
+            .await
+            .unwrap(),
+        3
+    );
+
+    // Retry a missing writer with Show deleted, then toggle it for an active
+    // pin. Previous must skip the deleted v3 only on active-only requests.
+    for (req, deleted, pin, first, previous) in [
+        (13, false, Some(3), 8, 7),
+        (14, true, None, 8, 7),
+        (15, true, Some(3), 3, 2),
+        (16, false, Some(4), 4, 2),
+        (17, true, Some(4), 4, 3),
+    ] {
+        let detail = worker_detail(worker, name, req, deleted, pin).await;
+        assert_eq!(detail.version_count, if deleted { 67 } else { 66 });
+        let expected = (first < 8).then_some(first).into_iter().chain(8..=67);
+        assert!(
+            detail.versions.iter().map(|v| v.version).eq(expected),
+            "unexpected history for request {req} (deleted={deleted}, pin={pin:?})"
+        );
+        let recent = usize::from(first < 8);
+        assert_eq!(detail.extra_previous.len(), 1 + recent);
+        for (row, version) in [
+            (&detail.versions[0], first),
+            (detail.previous(0).unwrap(), previous),
+            (detail.previous(recent).unwrap(), 7),
+        ] {
+            assert_eq!(
+                (row.version, row.id, row.deleted),
+                (version, ids[&version], version == 3),
+                "request {req}"
+            );
+        }
+    }
+}
+
 async fn produce(
     worker: &mut Backend,
     req: u64,
@@ -223,29 +305,11 @@ async fn registration_and_framed_key_partitioning() {
     };
     assert!(result.unwrap().subjects.contains(&name));
 
-    // Opening the subject and then its pinned writer must each echo the active request.
-    for (req, version) in [(12, None), (17, Some(writer.version))] {
-        worker
-            .tx
-            .send(Cmd::SubjectDetail(0, req, name.clone(), false, version))
-            .unwrap();
-        let Msg::SubjectDetail {
-            cluster,
-            req: echoed,
-            name: subject,
-            result,
-        } = next_msg(&mut worker.rx).await
-        else {
-            panic!("expected subject detail for request {req}")
-        };
-        assert_eq!((cluster, echoed), (0, req));
-        assert_eq!(subject, name);
-        let detail = result.unwrap();
-        assert_eq!(detail.versions.len(), 1);
-        let row = &detail.versions[0];
-        assert_eq!((row.version, row.id), (writer.version, writer.id));
-        assert_eq!(row.schema, writer.schema);
-    }
+    let detail = worker_detail(&mut worker, &name, 12, false, None).await;
+    assert_eq!(detail.versions.len(), 1);
+    let row = &detail.versions[0];
+    assert_eq!((row.version, row.id), (writer.version, writer.id));
+    assert_eq!(row.schema, writer.schema);
 
     let mut expected = BTreeMap::new();
     for partition in [1, 3, 5] {
@@ -282,4 +346,6 @@ async fn registration_and_framed_key_partitioning() {
     .await
     .expect("broker read timed out");
     assert!(expected.is_empty(), "missing records: {expected:?}");
+
+    check_pinned_history(&mut worker, &registry, &name).await;
 }

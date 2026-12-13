@@ -9,6 +9,7 @@ mod types;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,6 +81,9 @@ impl ReferenceBudget {
         self.charge(refs.len(), 0)?;
         for r in refs {
             self.charge(0, context.len() + r.name.len() + r.subject.len())?;
+            // Validate before a malformed name can alias a previously seen
+            // dependency and bypass the checks in fetch_version.
+            Subject::parse_checked(&r.subject, Some(context)).map_err(RegistryError::Config)?;
         }
         Ok(())
     }
@@ -302,6 +306,13 @@ impl RegistryError {
         matches!(self, RegistryError::Api { status: 404, .. })
     }
 
+    /// Only a missing subject can stand for an empty active version list when
+    /// reading soft-deleted history. A missing version or route is not evidence
+    /// that every version was deleted.
+    pub fn is_subject_not_found(&self) -> bool {
+        self.is_not_found() && self.error_code() == Some(40401)
+    }
+
     /// True for authentication/authorization failures.
     pub fn is_auth(&self) -> bool {
         matches!(
@@ -311,6 +322,18 @@ impl RegistryError {
                 ..
             }
         )
+    }
+}
+
+impl NewSchema {
+    /// Reject ambiguous subjects before even a lookup can send this schema to
+    /// a different context. Bare references inherit the owner's context.
+    pub fn validate_subjects(&self, owner: &Subject) -> Result<(), String> {
+        owner.validate()?;
+        for r in &self.references {
+            Subject::parse_checked(&r.subject, Some(&owner.context))?;
+        }
+        Ok(())
     }
 }
 
@@ -332,6 +355,8 @@ fn cacheable_guid(guid: Option<&str>) -> bool {
 struct CachedVersion {
     info: Arc<SubjectVersionInfo>,
     response_bytes: usize,
+    // Latest establishes an identity to check, not a hit for an explicit pin.
+    numbered: bool,
 }
 
 // Each subject has its own cache generation. A delete detaches the entire
@@ -440,6 +465,40 @@ impl Protection {
     }
 }
 
+type VersionKey = (String, i32);
+
+// A binding can be contradicted by a new ID at the same subject/version,
+// even if neither ID ever receives a contradictory schema of its own.
+struct PinnedWriter {
+    local: LocalId,
+    guid: Option<Uuid>,
+    writer: Option<[u8; 32]>,
+    had_metadata: bool,
+    had_rules: bool,
+    conflict: bool,
+}
+
+/// The resolver returns the complete, budgeted transitive closure. Store just
+/// its version keys: the client retains the original fingerprints even when a
+/// version cache entry is evicted or a subsequent lookup is rejected.
+#[derive(Debug, Default)]
+pub(crate) struct MaskDependencies {
+    pins: Vec<VersionKey>,
+    checked: AtomicU64,
+}
+
+impl MaskDependencies {
+    pub(crate) fn new(refs: &[ResolvedReference]) -> Self {
+        Self {
+            pins: refs
+                .iter()
+                .map(|r| (r.info.subject.clone(), r.info.version))
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProtectedInputs {
     ids: HashMap<LocalId, Protection>,
@@ -448,17 +507,48 @@ struct ProtectedInputs {
     // or ID read can also justify masking a GUID without certifying a link.
     aliases: HashMap<LocalId, Uuid>,
     claims: HashMap<Uuid, HashSet<LocalId>>,
+    claimed_guids: HashMap<LocalId, HashSet<Uuid>>,
+    pins: HashMap<VersionKey, PinnedWriter>,
+    generation: u64,
     // Evidence that resolving this client's local ID reached default context.
     fallback: HashSet<i32>,
 }
 
 impl ProtectedInputs {
+    fn observe_pin(
+        &mut self,
+        version: VersionKey,
+        local: &LocalId,
+        guid: Option<Uuid>,
+        evidence: &Protection,
+    ) {
+        let pin = self.pins.entry(version).or_insert_with(|| PinnedWriter {
+            local: local.clone(),
+            guid,
+            writer: evidence.writer,
+            had_metadata: evidence.metadata.is_some(),
+            had_rules: evidence.enabled,
+            conflict: false,
+        });
+        pin.conflict |= pin.local != *local
+            || pin.writer != evidence.writer
+            || matches!((pin.guid, guid), (Some(a), Some(b)) if a != b);
+        pin.guid = pin.guid.or(guid);
+        // A mask built from a reply that omitted these cannot account for
+        // tags or rules supplied later by another endpoint.
+        pin.had_metadata &= evidence.metadata.is_some();
+        pin.had_rules &= evidence.enabled;
+    }
+
     fn record(
         &mut self,
         id: Option<LocalId>,
         guid: Option<Uuid>,
         mut evidence: Protection,
     ) -> bool {
+        // Invalidate all successful dependency checks, including when a new
+        // claim links two previously independent observations.
+        self.generation = self.generation.wrapping_add(1);
         if let (Some(key), Some(g)) = (&id, guid) {
             self.aliases.entry(key.clone()).or_insert(g);
         }
@@ -646,9 +736,8 @@ impl RegistryClient {
     ) -> bool {
         let mut known = lock(&self.protected_inputs);
         let local = id.map(|n| (context.to_owned(), n));
-        let linked = guid.or_else(|| known.aliases.get(local.as_ref()?).copied());
         let protected = known.record(
-            local,
+            local.clone(),
             guid,
             Protection {
                 enabled,
@@ -656,7 +745,11 @@ impl RegistryClient {
                 ..Default::default()
             },
         );
-        protected || linked.is_some_and(|g| self.guid_protection(&known, g).enabled)
+        protected
+            || match local {
+                Some(key) => self.local_protection(&known, &key).enabled,
+                None => guid.is_some_and(|g| self.guid_protection(&known, g).enabled),
+            }
     }
 
     pub(crate) fn protection_conflict(&self, context: &str, id: i32) {
@@ -670,17 +763,54 @@ impl RegistryClient {
         );
     }
 
-    fn observe_local(&self, context: &str, id: i32, guid: Option<&str>, evidence: Protection) {
+    fn observe_local(
+        &self,
+        context: &str,
+        id: i32,
+        guid: Option<&str>,
+        version: Option<VersionKey>,
+        evidence: Protection,
+    ) {
         let mut known = lock(&self.protected_inputs);
         let key = (context.to_owned(), id);
+        let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(version) = version {
+            known.observe_pin(version, &key, guid, &evidence);
+        }
         known.record(Some(key.clone()), None, evidence);
         // An ID-only registration or metadata-only version can supply the
         // rest of the evidence later. Keep the claim even before any rule.
         if !known.aliases.contains_key(&key)
-            && let Some(g) = guid.and_then(|s| Uuid::parse_str(s).ok())
+            && let Some(g) = guid
         {
+            known
+                .claimed_guids
+                .entry(key.clone())
+                .or_default()
+                .insert(g);
             known.claims.entry(g).or_default().insert(key);
         }
+    }
+
+    // Claims are for protection only. Merge them at read time, in either
+    // direction, so a later numeric GET can still disprove a claimed GUID.
+    fn local_protection(&self, known: &ProtectedInputs, key: &LocalId) -> Protection {
+        if let Some(g) = known.aliases.get(key) {
+            return self.guid_protection(known, *g);
+        }
+        let mut evidence = known.ids.get(key).cloned().unwrap_or_default();
+        if let Some(claims) = known.claimed_guids.get(key) {
+            let actual = lock(&self.by_id)
+                .get(key)
+                .and_then(|s| s.guid.as_deref())
+                .and_then(|g| Uuid::parse_str(g).ok());
+            for &g in claims {
+                if actual.is_none_or(|a| a == g) {
+                    evidence.merge(&self.guid_protection(known, g));
+                }
+            }
+        }
+        evidence
     }
 
     fn guid_protection(&self, known: &ProtectedInputs, g: Uuid) -> Protection {
@@ -706,42 +836,73 @@ impl RegistryClient {
         evidence
     }
 
+    fn dependencies_agree(&self, known: &ProtectedInputs, dependencies: &MaskDependencies) -> bool {
+        if dependencies.pins.is_empty()
+            || dependencies.checked.load(Ordering::Relaxed) == known.generation
+        {
+            return true;
+        }
+        for version in &dependencies.pins {
+            let Some(pin) = known.pins.get(version) else {
+                return false;
+            };
+            let evidence = self.local_protection(known, &pin.local);
+            if pin.conflict
+                || evidence.conflict
+                || evidence.writer != pin.writer
+                || (!pin.had_metadata && evidence.metadata.is_some())
+                || (!pin.had_rules && evidence.enabled)
+                || evidence
+                    .reference_context
+                    .as_deref()
+                    .is_some_and(|owner| owner != pin.local.0)
+            {
+                return false;
+            }
+        }
+        // Checking a large dependency graph is necessary only after a new
+        // registry observation, not on each record in a stream.
+        dependencies
+            .checked
+            .store(known.generation, Ordering::Relaxed);
+        true
+    }
+
     /// Check a failed or cached decode against all protection learned since it
     /// was prepared. A selective contract can only use metadata it actually saw.
     pub(crate) fn protected_format(
         &self,
         context: Option<&str>,
         id: SchemaId,
-        selective_has_metadata: Option<bool>,
+        selective: Option<(bool, &MaskDependencies)>,
     ) -> Option<(String, SchemaType)> {
         let known = lock(&self.protected_inputs);
         let ctx = context.unwrap_or(&self.context);
         let (ctx, evidence) = match id {
             SchemaId::Id(n) => {
                 let mut key = (ctx.to_owned(), n);
-                if context.is_none()
+                let mut evidence = self.local_protection(&known, &key);
+                if !evidence.enabled
+                    && context.is_none()
                     && known.fallback.contains(&n)
                     && !lock(&self.by_id).contains_key(&key)
-                    && !known.ids.get(&key).is_some_and(|e| e.enabled)
                 {
                     key.0 = DEFAULT_CONTEXT.into();
+                    evidence = self.local_protection(&known, &key);
                 }
-                let evidence = match known.aliases.get(&key) {
-                    Some(g) => self.guid_protection(&known, *g),
-                    None => known.ids.get(&key)?.clone(),
-                };
                 (key.0, evidence)
             }
             SchemaId::Guid(g) => (ctx.to_owned(), self.guid_protection(&known, g)),
         };
         if !evidence.enabled
-            || selective_has_metadata.is_some_and(|has_metadata| {
+            || selective.is_some_and(|(has_metadata, dependencies)| {
                 !evidence.conflict
                     && (has_metadata || evidence.metadata.is_none())
                     && evidence
                         .reference_context
                         .as_deref()
                         .is_none_or(|owner| owner == ctx)
+                    && self.dependencies_agree(&known, dependencies)
             })
         {
             return None;
@@ -769,6 +930,7 @@ impl RegistryClient {
             &subject.context,
             info.id,
             info.guid.as_deref(),
+            Some((info.subject.clone(), info.version)),
             Protection::observed(
                 Some(&subject.context),
                 info.schema_type,
@@ -778,6 +940,16 @@ impl RegistryClient {
                 info.metadata.as_ref(),
             ),
         );
+        // Browsers turn these into clickable subjects. Retain the protection
+        // evidence above but never cache or display a redirected reference.
+        for reference in &info.references {
+            Subject::parse_checked(&reference.subject, Some(&subject.context)).map_err(|_| {
+                self.invalid(
+                    &["subjects".into(), subject.qualified()],
+                    "invalid subject in schema reference",
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -809,11 +981,44 @@ impl RegistryClient {
         subject: &Subject,
         deleted: bool,
     ) -> Result<Vec<i32>, RegistryError> {
+        subject.validate().map_err(RegistryError::Config)?;
         self.get(
             &["subjects", &subject.qualified(), "versions"],
             &flag("deleted", deleted),
         )
         .await
+    }
+
+    // Call only for the same qualified subject and version. Two registry
+    // endpoints may omit a GUID or spell it differently, but neither a new
+    // ID nor a changed writer (including its child bindings) is safe to use.
+    fn check_same_writer(
+        &self,
+        previous: &SubjectVersionInfo,
+        current: &SubjectVersionInfo,
+    ) -> Result<(), RegistryError> {
+        let different_guid = previous
+            .guid
+            .as_deref()
+            .zip(current.guid.as_deref())
+            .is_some_and(|(a, b)| Uuid::parse_str(a).ok() != Uuid::parse_str(b).ok());
+        if previous.id != current.id
+            || different_guid
+            || previous.schema_type != current.schema_type
+            || previous.schema != current.schema
+            || previous.references != current.references
+        {
+            return Err(self.invalid(
+                &[
+                    "subjects".into(),
+                    current.subject.clone(),
+                    "versions".into(),
+                    current.version.to_string(),
+                ],
+                "conflicting writers for the same subject version; check the registry and context",
+            ));
+        }
+        Ok(())
     }
 
     /// One version of a subject. Numbered versions are cached.
@@ -833,6 +1038,7 @@ impl RegistryClient {
         deleted: bool,
         budget: Option<&mut ReferenceBudget>,
     ) -> Result<Arc<SubjectVersionInfo>, RegistryError> {
+        subject.validate().map_err(RegistryError::Config)?;
         let name = subject.qualified();
         let versions = lock(&self.versions)
             .entry(name.clone())
@@ -840,6 +1046,7 @@ impl RegistryClient {
             .clone();
         if let Version::Number(n) = version
             && let Some(hit) = lock(&versions).get(&n)
+            && hit.numbered
         {
             if let Some(budget) = budget {
                 budget.charge(0, hit.response_bytes)?;
@@ -858,11 +1065,25 @@ impl RegistryClient {
         self.check_version(subject, version, &info)?;
         let info = Arc::new(info);
         if !info.deleted && cacheable_guid(info.guid.as_deref()) {
-            lock(&versions).insert(
+            let mut versions = lock(&versions);
+            if let Some(previous) = versions.get(&info.version) {
+                // Compare under the insertion lock, also for concurrent misses.
+                // check_version already recorded any protection in the reply.
+                if let Err(error) = self.check_same_writer(&previous.info, &info) {
+                    // Neither disputed response should poison a corrected retry.
+                    versions.remove(&info.version);
+                    return Err(error);
+                }
+                if previous.numbered {
+                    return Ok(info);
+                }
+            }
+            versions.insert(
                 info.version,
                 CachedVersion {
                     info: info.clone(),
                     response_bytes,
+                    numbered: matches!(version, Version::Number(_)),
                 },
             );
         }
@@ -875,6 +1096,7 @@ impl RegistryClient {
         subject: &Subject,
         version: Version,
     ) -> Result<Vec<i32>, RegistryError> {
+        subject.validate().map_err(RegistryError::Config)?;
         self.get(
             &[
                 "subjects",
@@ -911,6 +1133,7 @@ impl RegistryClient {
             &ctx,
             id,
             schema.guid.as_deref().filter(|_| !wrong_id),
+            None,
             Protection::observed(
                 Some(&ctx),
                 schema.schema_type,
@@ -1044,6 +1267,9 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<Registered, RegistryError> {
+        schema
+            .validate_subjects(subject)
+            .map_err(RegistryError::Config)?;
         let mut registered: Registered = self
             .send(
                 Method::POST,
@@ -1080,6 +1306,7 @@ impl RegistryClient {
             &subject.context,
             registered.id,
             registered.guid.as_deref(),
+            registered.version.map(|n| (subject.qualified(), n)),
             evidence,
         );
         Ok(registered)
@@ -1112,6 +1339,9 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<SubjectVersionInfo, RegistryError> {
+        schema
+            .validate_subjects(subject)
+            .map_err(RegistryError::Config)?;
         let found = self
             .send(
                 Method::POST,
@@ -1126,6 +1356,7 @@ impl RegistryClient {
             &subject.context,
             found.id,
             found.guid.as_deref(),
+            None,
             Protection::submitted(&subject.context, schema),
         );
         Ok(found)
@@ -1139,6 +1370,9 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<Compatibility, RegistryError> {
+        schema
+            .validate_subjects(subject)
+            .map_err(RegistryError::Config)?;
         let mut q = vec![("verbose", "true".to_string())];
         q.extend(flag("normalize", normalize));
         self.send(
@@ -1165,7 +1399,7 @@ impl RegistryClient {
         subject: Option<&Subject>,
         inherit: bool,
     ) -> Result<String, RegistryError> {
-        let path = config_path("config", subject);
+        let path = config_path("config", subject)?;
         let v: Value = self
             .get(&as_refs(&path), &flag("defaultToGlobal", inherit))
             .await?;
@@ -1181,7 +1415,7 @@ impl RegistryClient {
         subject: Option<&Subject>,
         level: &str,
     ) -> Result<String, RegistryError> {
-        let path = config_path("config", subject);
+        let path = config_path("config", subject)?;
         let body = serde_json::json!({ "compatibility": level });
         let v: Value = self
             .send(Method::PUT, &as_refs(&path), &[], Some(&body))
@@ -1195,7 +1429,7 @@ impl RegistryClient {
 
     /// Removes a subject-level compatibility setting so it inherits again.
     pub async fn delete_compatibility_level(&self, subject: &Subject) -> Result<(), RegistryError> {
-        let path = config_path("config", Some(subject));
+        let path = config_path("config", Some(subject))?;
         let _: Value = self
             .send(Method::DELETE, &as_refs(&path), &[], None)
             .await?;
@@ -1208,7 +1442,7 @@ impl RegistryClient {
         subject: Option<&Subject>,
         inherit: bool,
     ) -> Result<String, RegistryError> {
-        let path = config_path("mode", subject);
+        let path = config_path("mode", subject)?;
         let v: Value = self
             .get(&as_refs(&path), &flag("defaultToGlobal", inherit))
             .await?;
@@ -1224,7 +1458,7 @@ impl RegistryClient {
         mode: &str,
         force: bool,
     ) -> Result<String, RegistryError> {
-        let path = config_path("mode", subject);
+        let path = config_path("mode", subject)?;
         let body = serde_json::json!({ "mode": mode });
         let v: Value = self
             .send(
@@ -1242,7 +1476,7 @@ impl RegistryClient {
 
     /// Removes a subject-level mode so it inherits again.
     pub async fn delete_mode(&self, subject: &Subject) -> Result<(), RegistryError> {
-        let path = config_path("mode", Some(subject));
+        let path = config_path("mode", Some(subject))?;
         let _: Value = self
             .send(Method::DELETE, &as_refs(&path), &[], None)
             .await?;
@@ -1258,6 +1492,7 @@ impl RegistryClient {
         subject: &Subject,
         permanent: bool,
     ) -> Result<Vec<i32>, RegistryError> {
+        subject.validate().map_err(RegistryError::Config)?;
         let r = self
             .send(
                 Method::DELETE,
@@ -1277,6 +1512,7 @@ impl RegistryClient {
         version: Version,
         permanent: bool,
     ) -> Result<i32, RegistryError> {
+        subject.validate().map_err(RegistryError::Config)?;
         let r = self
             .send(
                 Method::DELETE,
@@ -1345,7 +1581,9 @@ impl RegistryClient {
         latest: &mut HashMap<Subject, i32>,
     ) -> Result<Vec<ResolvedReference>, ReferenceError> {
         let mut out = Vec::new();
-        let mut seen = HashMap::<_, Arc<SubjectVersionInfo>>::new();
+        // A node expanded via latest can satisfy another latest alias, but
+        // must not suppress the first explicitly numbered lookup (or vice versa).
+        let mut seen = HashMap::<_, (Arc<SubjectVersionInfo>, bool)>::new();
         let mut bindings = HashSet::new();
         let mut budget = ReferenceBudget::default();
         budget.edges(references, context)?;
@@ -1367,7 +1605,10 @@ impl RegistryClient {
                 r.version
             };
             let key = (subject.qualified(), version);
-            match fetched.or_else(|| seen.get(&key).cloned()) {
+            match fetched.or_else(|| {
+                let (info, numbered) = seen.get(&key)?;
+                (r.version <= 0 || *numbered).then(|| info.clone())
+            }) {
                 Some(info) => {
                     let alias = (info.schema_type == SchemaType::Json).then(|| r.name.clone());
                     if bindings.insert((key.clone(), alias)) {
@@ -1375,7 +1616,8 @@ impl RegistryClient {
                         if seen.contains_key(&key) {
                             budget.charge(0, info.schema.len())?;
                         }
-                        seen.insert(key, info.clone());
+                        seen.entry(key)
+                            .or_insert_with(|| (info.clone(), r.version > 0));
                         out.push(ResolvedReference {
                             name: r.name,
                             subject,
@@ -1399,11 +1641,16 @@ impl RegistryClient {
                         })?;
                     if version == Version::Latest {
                         latest.insert(subject.clone(), info.version);
-                        // A numbered binding may already have expanded this version.
-                        if let Some(previous) = seen.get(&(subject.qualified(), info.version)) {
-                            stack.push((r, ctx, depth, Some(previous.clone())));
-                            continue;
-                        }
+                    }
+                    if let Some((previous, numbered)) =
+                        seen.get_mut(&(subject.qualified(), info.version))
+                    {
+                        // Check the walk's own snapshot too: a concurrent deletion
+                        // may have detached the original cache generation.
+                        self.check_same_writer(previous, &info)?;
+                        *numbered |= r.version > 0;
+                        stack.push((r, ctx, depth, Some(previous.clone())));
+                        continue;
                     }
                     budget.edges(&info.references, &subject.context)?;
                     let children: Vec<Reference> = info.references.clone();
@@ -1767,13 +2014,8 @@ fn flag(name: &'static str, on: bool) -> Vec<(&'static str, String)> {
 // Scoped endpoints can return local names, qualified names, or both. Never
 // follow a foreign subject into another context for enrichment or export.
 fn scoped_subject(name: &str, scope: Option<&str>) -> Option<String> {
-    let subject = Subject::parse(name, scope);
+    let subject = Subject::parse_checked(name, scope).ok()?;
     if scope.is_some_and(|ctx| subject.context != ctx) {
-        return None;
-    }
-    // Stripping an explicit default qualifier must not expose a second
-    // qualifier which a caller would then resolve in another context.
-    if subject.is_default_context() && Subject::split_qualified(&subject.name).is_some() {
         return None;
     }
     Some(subject.qualified())
@@ -1792,13 +2034,15 @@ fn context_path<'a>(ctx: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
 
 /// `config` / `config/{subject}`; a context root (`:.ctx:`) addresses the
 /// context-level setting.
-fn config_path(kind: &str, subject: Option<&Subject>) -> Vec<String> {
-    match subject {
-        Some(s) if !(s.name.is_empty() && s.is_default_context()) => {
-            vec![kind.to_string(), s.qualified()]
+fn config_path(kind: &str, subject: Option<&Subject>) -> Result<Vec<String>, RegistryError> {
+    let mut path = vec![kind.to_string()];
+    if let Some(s) = subject {
+        s.validate_target(true).map_err(RegistryError::Config)?;
+        if !s.name.is_empty() || !s.is_default_context() {
+            path.push(s.qualified());
         }
-        _ => vec![kind.to_string()],
     }
+    Ok(path)
 }
 
 fn as_refs(v: &[String]) -> Vec<&str> {
@@ -2017,17 +2261,17 @@ mod tests {
             context_path(".c", &["schemas", "ids", "1"]),
             ["contexts", ".c", "schemas", "ids", "1"]
         );
-        assert_eq!(config_path("config", None), ["config"]);
+        assert_eq!(config_path("config", None).unwrap(), ["config"]);
         assert_eq!(
-            config_path("config", Some(&Subject::new("s"))),
+            config_path("config", Some(&Subject::new("s"))).unwrap(),
             ["config", "s"]
         );
         assert_eq!(
-            config_path("config", Some(&Subject::context_root("c"))),
+            config_path("config", Some(&Subject::context_root("c"))).unwrap(),
             ["config", ":.c:"]
         );
         assert_eq!(
-            config_path("mode", Some(&Subject::context_root("."))),
+            config_path("mode", Some(&Subject::context_root("."))).unwrap(),
             ["mode"]
         );
     }

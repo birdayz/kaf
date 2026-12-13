@@ -24,6 +24,31 @@ pub const COMPAT_LEVELS: &[&str] = &[
 ];
 pub const MODES: &[&str] = &["READWRITE", "READONLY", "READONLY_OVERRIDE", "IMPORT"];
 
+/// Effective compatibility of a context root (`None`: global/default context).
+/// Some registries answer 404 for an unset named-context root despite
+/// `defaultToGlobal`: retry the global level then, but never on denial or
+/// any other error. Returns `None` when unknown.
+pub async fn effective_compatibility(
+    reg: &RegistryClient,
+    root: Option<&Subject>,
+) -> Option<String> {
+    match reg.compatibility_level(root, true).await {
+        Err(e) if root.is_some() && e.is_not_found() => {
+            reg.compatibility_level(None, false).await.ok()
+        }
+        result => result.ok(),
+    }
+}
+
+/// Effective mode of a context root; same fallback rules as
+/// [`effective_compatibility`].
+pub async fn effective_mode(reg: &RegistryClient, root: Option<&Subject>) -> Option<String> {
+    match reg.mode(root, true).await {
+        Err(e) if root.is_some() && e.is_not_found() => reg.mode(None, false).await.ok(),
+        result => result.ok(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
     Lookup,
@@ -197,9 +222,8 @@ fn yes(text: &str) -> Result<bool, String> {
 }
 
 fn subject(name: &str) -> Result<Subject, String> {
-    let target = Subject::parse(name, None);
+    let target = Subject::parse_checked(name, None)?;
     if target.name.trim().is_empty()
-        || matches!(target.name.as_str(), "." | "..")
         || name.trim() != name
         || (name != target.qualified()
             && !(target.is_default_context() && name == format!(":.:{}", target.name)))
@@ -316,8 +340,7 @@ impl SchemaAction {
                     [confirm] => (false, *confirm),
                     _ => return Err("Incomplete setting.".into()),
                 };
-                confirmed(confirm, name)?;
-                setting(reg, self.kind, scope, name, value, force).await
+                setting(reg, self.kind, scope, name, value, force, confirm).await
             }
             (Delete | Purge, [name, version, confirm]) => {
                 let target = subject(name)?;
@@ -407,6 +430,7 @@ async fn setting(
     name: &str,
     value: &str,
     force: bool,
+    confirm: &str,
 ) -> Result<String, String> {
     let target = match scope {
         "subject" => Some(subject(name)?),
@@ -419,6 +443,7 @@ async fn setting(
             );
         }
     };
+    confirmed(confirm, name)?;
     let target = target.as_ref();
     let mode = kind == ActionKind::Mode;
     let choices = if mode { MODES } else { COMPAT_LEVELS };

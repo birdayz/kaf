@@ -53,6 +53,33 @@ impl Subject {
         }
     }
 
+    /// Parse a concrete subject, as distinct from the pseudo-subject that
+    /// addresses a context's settings.
+    pub fn parse_checked(s: &str, default_context: Option<&str>) -> Result<Self, String> {
+        let subject = Self::parse(s, default_context);
+        subject.validate()?;
+        Ok(subject)
+    }
+
+    /// A concrete name must survive being sent as a registry path segment
+    /// and parsed again. Dropping an outer default qualifier, for example,
+    /// must not turn a local name into a different context's subject.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_target(false)
+    }
+
+    pub(crate) fn validate_target(&self, allow_context_root: bool) -> Result<(), String> {
+        if (!allow_context_root && self.name.is_empty())
+            || matches!(self.name.as_str(), "." | "..")
+            || Self::parse(&self.qualified(), None) != *self
+        {
+            return Err(
+                "invalid or ambiguous subject; use a subject name or :.context:name".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The subject in the default context.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -151,7 +178,7 @@ impl SubjectVersion {
                 return Err(format!("missing subject name in {s:?}"));
             }
             return Ok(Self {
-                subject: Subject::parse(name, default_context),
+                subject: Subject::parse_checked(name, default_context)?,
                 version: v.parse()?,
             });
         }
@@ -159,7 +186,7 @@ impl SubjectVersion {
             return Err("subject must not be empty".into());
         }
         Ok(Self {
-            subject: Subject::parse(s, default_context),
+            subject: Subject::parse_checked(s, default_context)?,
             version: Version::Latest,
         })
     }
@@ -222,6 +249,33 @@ mod tests {
         let explicit_default = Subject::parse(":.:orders", Some("billing"));
         assert_eq!(explicit_default.to_string(), "orders");
         assert_eq!(Subject::context_root("billing").qualified(), ":.billing:");
+    }
+
+    #[test]
+    fn concrete_subjects_round_trip_before_version_selection() {
+        for bad in [
+            ":.::.other:orders",
+            ":.::.:orders",
+            ":.src:",
+            ":.src:.",
+            ":.src:..",
+            ".",
+            "..",
+        ] {
+            for suffix in ["", "@2", "@latest"] {
+                assert!(
+                    SubjectVersion::parse(&format!("{bad}{suffix}"), Some(".profile")).is_err()
+                );
+            }
+        }
+        for (name, context) in [
+            (":.:orders", "."),
+            (":.src:orders", ".src"),
+            ("orders", ".profile"),
+        ] {
+            let parsed = SubjectVersion::parse(&format!("{name}@2"), Some(".profile")).unwrap();
+            assert_eq!(parsed.subject, Subject::in_context("orders", context));
+        }
     }
 
     #[test]

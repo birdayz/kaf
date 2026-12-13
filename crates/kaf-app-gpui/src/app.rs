@@ -72,7 +72,11 @@ actions!(
         SchemaActions,
         CopyResult,
         CycleContext,
-        ToggleContract
+        ToggleContract,
+        ToggleSchemaHistory,
+        CycleSchemaMode,
+        ToggleDiffBaseline,
+        ToggleDiffLines
     ]
 );
 
@@ -80,6 +84,7 @@ pub fn bind_keys(cx: &mut App) {
     let app = Some("KafApp");
     let editor = Some("Editor");
     let browse = Some("Browse && !TextInput");
+    let subject = Some("SchemaSubject && !TextInput");
     cx.bind_keys([
         KeyBinding::new("up", Up, app),
         KeyBinding::new("down", Down, app),
@@ -110,7 +115,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-k", OpenKeySchema, browse),
         KeyBinding::new("a", SchemaActions, browse),
         KeyBinding::new("x", CycleContext, browse),
-        KeyBinding::new("t", ToggleContract, browse),
+        KeyBinding::new("t", ToggleContract, subject),
+        KeyBinding::new("h", ToggleSchemaHistory, subject),
+        KeyBinding::new("m", CycleSchemaMode, subject),
+        KeyBinding::new("b", ToggleDiffBaseline, subject),
+        KeyBinding::new("v", ToggleDiffLines, subject),
         KeyBinding::new(
             crate::platform_key("secondary-c"),
             CopyResult,
@@ -758,6 +767,9 @@ impl KafApp {
                         self.topics_error = Some(e.clone());
                         // --view groups|schemas on a dead cluster shows that view's error state.
                         self.apply_initial_nav();
+                        // An unattended benchmark can never start on a dead cluster.
+                        let e = self.topics_error.clone().unwrap_or_default();
+                        self.fail_bench(format!("cluster is not reachable: {e}"), cx);
                     }
                 }
             }
@@ -779,13 +791,18 @@ impl KafApp {
                     Err(e) => self.topics_error = Some(e),
                 }
                 self.refilter_topics(cx);
-                if let Some(name) = self.auto_open.take()
-                    && self.topics_error.is_none()
-                {
+                if let Some(e) = self.topics_error.clone() {
+                    // Interactive launches keep the target for a retry; a benchmark
+                    // has nobody to retry, so it fails instead of idling.
+                    if let Some(name) = self.auto_open.clone() {
+                        self.fail_bench(format!("cannot list topics to open {name:?}: {e}"), cx);
+                    }
+                } else if let Some(name) = self.auto_open.take() {
                     if let Some(ix) = self.topics.iter().position(|t| t.name == name) {
                         self.open_topic(ix, cx);
                     } else {
                         self.show_toast(&format!("Topic {name:?} not found"), cx);
+                        self.fail_bench(format!("topic {name:?} not found"), cx);
                     }
                 }
             }
@@ -820,7 +837,11 @@ impl KafApp {
             }
             Msg::StreamError { session, error } => {
                 if let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) {
-                    m.on_stream_error(error);
+                    let before_load = !m.loaded;
+                    m.on_stream_error(error.clone());
+                    if before_load {
+                        self.fail_bench(format!("stream failed before loading: {error}"), cx);
+                    }
                 }
             }
             Msg::Stopped { session, reason } => {
@@ -899,19 +920,44 @@ impl KafApp {
         }
     }
 
-    /// Screenshot and test hooks: queue the requested starting view.
+    /// A benchmark has nobody to retry or read a toast: record the failure and
+    /// let the process exit nonzero. Interactive launches are unaffected.
+    fn fail_bench(&mut self, message: String, cx: &mut Context<Self>) {
+        let failed = cx.has_global::<crate::DesktopExit>()
+            && cx.global::<crate::DesktopExit>().code() != std::process::ExitCode::SUCCESS;
+        if self.bench == Bench::None || failed {
+            return;
+        }
+        crate::fail_startup(cx, &message);
+    }
+
+    /// Screenshot and test hooks: queue the requested starting view. The startup
+    /// targets belong to the cluster the app started on and are consumed once.
     fn apply_initial_nav(&mut self) {
-        match self.initial.view.as_deref() {
+        match self.initial.view.take().as_deref() {
             Some("groups") => self.pending.push(Nav::Groups),
             Some("schemas") => self.pending.push(Nav::Schemas),
             _ => {}
         }
-        if let Some(g) = self.initial.group.clone() {
+        if let Some(g) = self.initial.group.take() {
             self.pending.push(Nav::OpenGroup(g));
         }
-        if let Some((s, v)) = self.initial.subject.clone() {
+        if let Some((s, v)) = self.initial.subject.take() {
             self.pending.push(Nav::OpenSubject(s, v));
         }
+    }
+
+    /// The user chose another cluster: startup navigation (queued or not yet
+    /// queued, with its dialog, reset target and diff mode) must not land there.
+    fn cancel_startup_nav(&mut self) {
+        self.auto_open = None;
+        self.pending.clear();
+        self.initial.view = None;
+        self.initial.group = None;
+        self.initial.subject = None;
+        self.initial.dialog = None;
+        self.initial.reset_to = None;
+        self.initial.diff = None;
     }
 
     /// Applies queued navigation and mutation results that need a window.
@@ -1098,7 +1144,7 @@ impl KafApp {
         self.close_topic();
         self.view = View::Topics;
         self.cluster = i;
-        self.auto_open = None;
+        self.cancel_startup_nav();
         self.topics.clear();
         self.topic_view.clear();
         self.topics_error = None;
@@ -1871,9 +1917,21 @@ impl Render for KafApp {
                         this.open_registry_dialog(w, cx)
                     }))
                     .on_action(cx.listener(|this, _: &CycleContext, _, cx| this.cycle_context(cx)))
-                    .on_action(
-                        cx.listener(|this, _: &ToggleContract, _, cx| this.toggle_contract(cx)),
-                    )
+                    .on_action(cx.listener(|this, _: &ToggleContract, _, cx| {
+                        this.update_subject(cx, SubjectState::toggle_contract)
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleSchemaHistory, _, cx| {
+                        this.toggle_schema_history(cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &CycleSchemaMode, _, cx| {
+                        this.update_subject(cx, SubjectState::cycle_mode)
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleDiffBaseline, _, cx| {
+                        this.update_subject(cx, |s| s.set_baseline(!s.compare_latest))
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleDiffLines, _, cx| {
+                        this.update_subject(cx, SubjectState::toggle_diff_lines)
+                    }))
                     .on_action(cx.listener(Self::on_up))
                     .on_action(cx.listener(Self::on_down))
                     .on_action(cx.listener(Self::on_page_up))

@@ -22,7 +22,9 @@ mod store;
 mod synth;
 mod theme;
 
+use std::cell::Cell;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Instant;
 
 use clap::Parser as _;
@@ -222,6 +224,19 @@ fn launch(cli: Cli, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<
             return Err("--via has no effect with --synthetic".into());
         }
     }
+    // Only the scroll benchmark can target something other than a topic.
+    // Reject incompatible targets before opening a window that could never finish.
+    if let Some(bench) = cli.bench {
+        let other_view =
+            matches!(cli.view.as_deref(), Some("groups" | "schemas")) || cli.group.is_some();
+        if cli.subject.is_some()
+            || cli.dialog.is_some()
+            || (other_view && (cli.open.is_some() || !matches!(bench, BenchArg::Scroll)))
+            || (cli.group.is_some() && matches!(cli.view.as_deref(), Some("topics" | "schemas")))
+        {
+            return Err("invalid benchmark target; use --open TOPIC, or --bench scroll with --view groups or --view schemas".into());
+        }
+    }
     let fault = cli.registry_fault.map(|f| match f {
         FaultArg::Down => admin::RegistryFault::Down,
         FaultArg::Unauthorized => admin::RegistryFault::Unauthorized,
@@ -249,7 +264,8 @@ fn launch(cli: Cli, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<
         via,
         initial: Initial {
             cluster: setting(cli.cluster, "KAF_CLUSTER")?,
-            view: cli.view,
+            // Topics is the default view, including the implicit benchmark topic.
+            view: cli.view.filter(|view| view != "topics"),
             topic: cli.open,
             group: cli.group,
             subject: cli.subject,
@@ -264,6 +280,52 @@ fn launch(cli: Cli, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<
             },
         },
     })
+}
+
+/// GPUI runs the launch callback inside its event loop. Carry failures back
+/// out to the launcher, including asynchronous errors in benchmark mode.
+#[derive(Clone, Default)]
+struct DesktopExit(Rc<Cell<bool>>);
+impl gpui::Global for DesktopExit {}
+
+impl DesktopExit {
+    fn code(&self) -> ExitCode {
+        if self.0.get() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn fail_startup(cx: &mut App, message: &str) {
+    eprintln!("kaf-desktop: {message}");
+    cx.default_global::<DesktopExit>().0.set(true);
+    cx.quit();
+}
+
+fn open_desktop<T, E: std::fmt::Display>(
+    cx: &mut App,
+    status: DesktopExit,
+    open: impl FnOnce(&mut App, WindowOptions) -> Result<T, E>,
+) {
+    cx.set_global(status);
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("kaf".into()),
+            ..Default::default()
+        }),
+        app_id: Some("kaf-desktop".into()),
+        icon: Some(assets::window_icon()),
+        window_min_size: Some(size(px(900.), px(560.))),
+        ..Default::default()
+    };
+    match open(cx, options) {
+        Ok(_) => cx.activate(true),
+        Err(e) => fail_startup(cx, &format!("cannot open window: {e:#}")),
+    }
 }
 
 fn main() -> ExitCode {
@@ -310,25 +372,15 @@ fn main() -> ExitCode {
         }
     };
 
+    let status = DesktopExit::default();
+    let result = status.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         assets::load_fonts(cx);
         input::bind_keys(cx);
         app::bind_keys(cx);
         cx.set_global(theme::Theme::dark());
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("kaf".into()),
-                    ..Default::default()
-                }),
-                app_id: Some("kaf-desktop".into()),
-                icon: Some(assets::window_icon()),
-                window_min_size: Some(size(px(900.), px(560.))),
-                ..Default::default()
-            },
-            |window, cx| {
+        open_desktop(cx, status, |cx, options| {
+            cx.open_window(options, |window, cx| {
                 cx.set_global(app::initial_theme(window, initial.theme));
                 cx.new(|cx| {
                     let palette = initial.palette;
@@ -346,15 +398,10 @@ fn main() -> ExitCode {
                     }
                     app
                 })
-            },
-        );
-        if let Err(e) = window {
-            eprintln!("kaf-desktop: cannot open window: {e:#}");
-            cx.quit();
-        }
-        cx.activate(true);
+            })
+        });
     });
-    ExitCode::SUCCESS
+    result.code()
 }
 
 #[cfg(test)]
@@ -366,6 +413,59 @@ mod tests {
         let cli = Cli::try_parse_from(std::iter::once("kaf-desktop").chain(args.iter().copied()))
             .map_err(|e| e.to_string())?;
         launch(cli, |_| None)
+    }
+
+    #[gpui::test]
+    fn window_matches_the_packaged_app_and_failure_reaches_the_launcher(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let desktop = include_str!("../../../packaging/desktop/kaf-desktop.desktop");
+        let status = DesktopExit::default();
+        assert_eq!(status.code(), ExitCode::SUCCESS);
+        cx.update(|cx| {
+            open_desktop(cx, status.clone(), |_, options| {
+                let app_id = options.app_id.as_deref().unwrap();
+                assert_eq!(app_id, "kaf-desktop");
+                for key in ["StartupWMClass", "Icon", "Exec"] {
+                    assert!(
+                        desktop
+                            .lines()
+                            .any(|line| line == format!("{key}={app_id}"))
+                    );
+                }
+                assert_eq!(options.icon.unwrap(), assets::window_icon());
+                Err::<(), _>("display unavailable")
+            });
+        });
+        assert_eq!(status.code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn explicit_connection_settings_override_the_launch_environment() {
+        let cli = Cli::try_parse_from([
+            "kaf-desktop",
+            "--config",
+            "saved",
+            "-c",
+            "dev",
+            "--via",
+            "direct",
+        ])
+        .unwrap();
+        let from_env = |key: &str| match key {
+            "KAF_CONFIG" => Some("env-config".into()),
+            "KAF_CLUSTER" => Some("staging".into()),
+            "KAF_VIA" => Some("ssh://bastion".into()),
+            _ => None,
+        };
+        let l = launch(cli, from_env).unwrap();
+        assert_eq!(l.config.unwrap(), std::path::Path::new("saved"));
+        assert_eq!(l.initial.cluster.as_deref(), Some("dev"));
+        assert_eq!(l.via.as_deref(), Some("direct"));
+        let env = launch(Cli::try_parse_from(["kaf-desktop"]).unwrap(), from_env).unwrap();
+        assert_eq!(env.config.unwrap(), std::path::Path::new("env-config"));
+        assert_eq!(env.initial.cluster.as_deref(), Some("staging"));
+        assert_eq!(env.via.as_deref(), Some("ssh://bastion"));
     }
 
     #[test]
@@ -437,6 +537,28 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should fail");
         }
+    }
+
+    #[test]
+    fn unattended_benchmarks_need_a_supported_target() {
+        for args in [
+            &["--bench", "startup", "--view", "groups"][..],
+            &["--bench", "tail", "--group", "orders"],
+            &["--bench", "scroll", "--subject", "orders-value"],
+            &["--bench", "scroll", "--view", "schemas", "--open", "orders"],
+            &["--bench", "scroll", "--view", "topics", "--group", "orders"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert!(
+            parse(&["--bench", "startup", "--view", "topics"])
+                .unwrap()
+                .initial
+                .view
+                .is_none()
+        );
+        assert!(parse(&["--bench", "scroll", "--view", "groups"]).is_ok());
+        assert!(parse(&["--bench", "tail", "--open", "orders"]).is_ok());
     }
 
     #[test]
