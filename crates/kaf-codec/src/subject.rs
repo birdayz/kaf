@@ -9,24 +9,51 @@ use std::str::FromStr;
 /// The default schema context.
 pub const DEFAULT_CONTEXT: &str = ".";
 
-/// Normalizes a context name: `""`/`.` → `.`, `billing` → `.billing`.
+// Accept one complete qualifier wrapper, not arbitrary leading/trailing
+// colons. Inspect padding inside the wrapper and after the leading dot too.
+fn context_name(raw: &str) -> Option<&str> {
+    let name = match raw.strip_prefix(":.") {
+        Some(rest) => rest.strip_suffix(':')?,
+        None => raw.strip_prefix('.').unwrap_or(raw),
+    };
+    (!raw.is_empty()
+        && !name.starts_with('.')
+        && name.trim() == name
+        && !name.contains([':', '/', '\\'])
+        && !name.chars().any(char::is_control))
+    .then_some(name)
+}
+
+/// Check a supplied context before selecting a registry scope. Accept billing,
+/// .billing or :.billing: and an explicit . or :.: for the default context.
+/// Absence is represented separately by the caller, never by a blank string.
+pub fn parse_context(raw: &str) -> Result<String, String> {
+    context_name(raw)
+        .map(|name| format!(".{name}"))
+        .ok_or_else(|| "invalid schema context; use . for default or a name such as .billing without surrounding whitespace".into())
+}
+
+// Infallible constructors must not lose invalid input: even a second pass
+// must reject it rather than silently selecting a different context.
+fn unchecked_context(raw: &str) -> String {
+    context_name(raw).map_or_else(|| raw.to_owned(), |name| format!(".{name}"))
+}
+
+/// Normalize for display. Keep the legacy empty-string default here only;
+/// use [parse_context] to validate any explicit input before registry access.
 pub fn normalize_context(context: &str) -> String {
-    let c = context.trim();
-    let c = c.strip_prefix(':').unwrap_or(c);
-    let c = c.strip_suffix(':').unwrap_or(c);
-    if c.is_empty() || c == "." {
+    if context.is_empty() {
         DEFAULT_CONTEXT.to_string()
-    } else if c.starts_with('.') {
-        c.to_string()
     } else {
-        format!(".{c}")
+        unchecked_context(context)
     }
 }
 
 /// A subject in a context.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Subject {
-    /// Normalized context, `.` for the default context.
+    /// Normalized after [Subject::validate] or [Subject::parse_checked] succeeds
+    /// (`.` is default). [Subject::parse] preserves unchecked explicit qualifiers.
     pub context: String,
     /// Subject name without the context qualifier. Empty for the context itself
     /// (used for context-level config and mode).
@@ -51,7 +78,7 @@ impl Subject {
             };
         }
         Self {
-            context: normalize_context(default_context.unwrap_or(DEFAULT_CONTEXT)),
+            context: unchecked_context(default_context.unwrap_or(DEFAULT_CONTEXT)),
             name: s.to_string(),
         }
     }
@@ -72,13 +99,7 @@ impl Subject {
     }
 
     pub(crate) fn validate_target(&self, allow_context_root: bool) -> Result<(), String> {
-        // Only one canonical context qualifier is allowed, including for
-        // named owners. The empty suffix of the explicit default (:.:)
-        // normalizes to a dot, while an extra dot or padding is lossy.
-        let canonical = self
-            .context
-            .strip_prefix('.')
-            .is_some_and(|raw| normalize_context(raw) == self.context);
+        let canonical = self.context.starts_with('.') && context_name(&self.context).is_some();
         if !canonical
             || (!allow_context_root && self.name.is_empty())
             || matches!(self.name.as_str(), "." | "..")
@@ -102,7 +123,7 @@ impl Subject {
 
     pub fn in_context(name: impl Into<String>, context: &str) -> Self {
         Self {
-            context: normalize_context(context),
+            context: unchecked_context(context),
             name: name.into(),
         }
     }
@@ -245,6 +266,62 @@ mod tests {
         assert_eq!(normalize_context("billing"), ".billing");
         assert_eq!(normalize_context(".billing"), ".billing");
         assert_eq!(normalize_context(":.billing:"), ".billing");
+    }
+
+    #[test]
+    fn raw_contexts_cannot_retarget_a_subject_or_settings_root() {
+        for raw in [
+            "",
+            " ",
+            " .billing",
+            ".billing ",
+            ". billing",
+            "..",
+            "..billing",
+            ":. :",
+            ":.billing :",
+            ":. billing:",
+            ":..:",
+            ":..billing:",
+            ":billing:",
+            ":.billing",
+            ".billing:",
+            "::.billing::",
+            ":.src::.billing:",
+            "a/b",
+            "a\\b",
+            "a\tb",
+        ] {
+            assert!(parse_context(raw).is_err(), "{raw:?}");
+            assert!(
+                Subject::parse_checked("orders", Some(raw)).is_err(),
+                "{raw:?}"
+            );
+            assert!(
+                Subject::in_context("orders", raw).validate().is_err(),
+                "{raw:?}"
+            );
+            assert!(
+                Subject::context_root(raw).validate_target(true).is_err(),
+                "{raw:?}"
+            );
+            if !raw.is_empty() {
+                assert_eq!(normalize_context(raw), raw);
+            }
+        }
+        for (raw, expected) in [
+            (".", "."),
+            (":.:", "."),
+            ("billing", ".billing"),
+            (".billing", ".billing"),
+            (":.billing:", ".billing"),
+            (".a.b", ".a.b"),
+        ] {
+            assert_eq!(parse_context(raw).unwrap(), expected);
+            let root = Subject::context_root(raw);
+            assert_eq!(root.context, expected);
+            root.validate_target(true).unwrap();
+        }
     }
 
     #[test]

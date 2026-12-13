@@ -81,6 +81,21 @@
     }
   },
   {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-avsc/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+      "version": 1,
+      "id": 1,
+      "guid": "b6c334a2-9a89-3664-f05e-8c271c811097",
+      "schemaType": "AVRO",
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
+      "ts": 1797097219151,
+      "deleted": false
+    }
+  },
+  {
     "method": "POST",
     "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-avsc/versions",
     "request": {
@@ -203,21 +218,6 @@
   },
   {
     "method": "GET",
-    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-avsc/versions/1",
-    "status": 200,
-    "response": {
-      "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
-      "version": 1,
-      "id": 1,
-      "guid": "b6c334a2-9a89-3664-f05e-8c271c811097",
-      "schemaType": "AVRO",
-      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
-      "ts": 1797097219151,
-      "deleted": false
-    }
-  },
-  {
-    "method": "GET",
     "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/2/versions",
     "status": 200,
     "response": [
@@ -280,6 +280,21 @@
         }
       ],
       "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-proto/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+      "version": 1,
+      "id": 3,
+      "guid": "fec8eaf4-bc66-0ea0-0f6a-635d86470b82",
+      "schemaType": "PROTOBUF",
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nmessage Address {\n  string city = 1;\n}\n",
+      "ts": 1797097219340,
+      "deleted": false
     }
   },
   {
@@ -402,21 +417,6 @@
         }
       ],
       "ts": 1797097219428,
-      "deleted": false
-    }
-  },
-  {
-    "method": "GET",
-    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-proto/versions/1",
-    "status": 200,
-    "response": {
-      "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
-      "version": 1,
-      "id": 3,
-      "guid": "fec8eaf4-bc66-0ea0-0f6a-635d86470b82",
-      "schemaType": "PROTOBUF",
-      "schema": "syntax = \"proto3\";\npackage shop;\n\nmessage Address {\n  string city = 1;\n}\n",
-      "ts": 1797097219340,
       "deleted": false
     }
   },

@@ -441,19 +441,32 @@ async fn interactive(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_requires_a_real_lookup_miss_and_a_trustworthy_dry_run() {
-    for (status, body, new_subject) in [
+    for (status, body, lookup_miss, new_subject) in [
         (
             404,
             r#"{"error_code":40401,"message":"Subject not found"}"#,
+            true,
             true,
         ),
         (
             404,
             r#"{"error_code":40402,"message":"Version not found"}"#,
             false,
+            false,
         ),
-        (404, "route not found", false),
-        (403, r#"{"error_code":40401,"message":"Denied"}"#, false),
+        (
+            404,
+            r#"{"error_code":40403,"message":"Schema not found"}"#,
+            true,
+            false,
+        ),
+        (404, "route not found", false, false),
+        (
+            403,
+            r#"{"error_code":40401,"message":"Denied"}"#,
+            false,
+            false,
+        ),
     ] {
         let server = serve(vec![
             route("POST", "/subjects/lookup", status, body),
@@ -493,12 +506,23 @@ async fn registration_requires_a_real_lookup_miss_and_a_trustworthy_dry_run() {
                 .output()
                 .unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
+            let expected = if args[1] == ":.:lookup" {
+                lookup_miss
+            } else {
+                new_subject
+            };
             assert_eq!(
                 out.status.success(),
-                new_subject,
+                expected,
                 "{args:?} {status} {body}: {err}"
             );
-            if !new_subject {
+            if !expected {
+                if status == 403 {
+                    assert!(
+                        err.contains("40401") && !err.contains("subject not found"),
+                        "{err}"
+                    );
+                }
                 assert!(err.contains(&format!("HTTP {status}")), "{err}");
                 assert!(out.stdout.is_empty());
                 assert!(!err.contains("kaf schemas"), "{err}");
@@ -510,12 +534,86 @@ async fn registration_requires_a_real_lookup_miss_and_a_trustworthy_dry_run() {
                 .collect();
             let check = "/compatibility/subjects/check/versions/latest?verbose=true";
             match (args[1], args[0]) {
-                (":.:lookup", _) if new_subject => {
+                (":.:lookup", _) if lookup_miss => {
                     assert_eq!(paths, ["/subjects/lookup", "/subjects/lookup/versions"])
                 }
                 (":.:lookup", _) => assert_eq!(paths, ["/subjects/lookup"]),
                 (_, "register") => assert_eq!(paths, ["/subjects/check", check]),
                 _ => assert_eq!(paths, [check]),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_confirmed_absent_override_makes_reset_idempotent() {
+    for (verb, kind, path, unset, wrong, value) in [
+        (
+            "compat",
+            ActionKind::Compatibility,
+            "/config/orders",
+            40408,
+            40409,
+            r#"{"compatibilityLevel":"BACKWARD"}"#,
+        ),
+        (
+            "mode",
+            ActionKind::Mode,
+            "/mode/orders",
+            40409,
+            40408,
+            r#"{"mode":"READWRITE"}"#,
+        ),
+    ] {
+        let error = |code| json!({"error_code":code,"message":"private"}).to_string();
+        for (status, body, absent) in [
+            (404, error(unset), true),
+            (404, error(wrong), false),
+            (404, error(40401), false),
+            (404, "route not found".into(), false),
+            (403, error(unset), false),
+        ] {
+            let mut read = route("GET", path, 200, value);
+            if absent {
+                read.responses.push_front((status, body.clone(), vec![]));
+            }
+            let server = serve(vec![route("DELETE", path, status, &body), read]).await;
+            let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+            let mut form = kind.form(Some("orders"), None);
+            form.values[2] = "inherit".into();
+            *form.values.last_mut().unwrap() = "orders".into();
+            let result = form.execute(&reg, false).await;
+            let out = command(&fixture(&server.url))
+                .args(["schema", verb, ":.:orders", "--unset", "-o", "json"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                absent,
+                "{verb} {status} {body}: {err}"
+            );
+            if absent {
+                assert!(result.unwrap().contains("inherits"));
+                let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(row["source"], "global");
+            } else {
+                for message in [err.into_owned(), result.unwrap_err()] {
+                    assert!(message.contains(&format!("HTTP {status}")), "{message}");
+                    assert!(!message.contains("private"), "{message}");
+                }
+                assert!(out.stdout.is_empty());
+            }
+            let calls = server.recorded.requests.lock().unwrap();
+            assert_eq!(calls.len(), if absent { 4 } else { 2 });
+            assert!(
+                calls[..2]
+                    .iter()
+                    .all(|r| r.starts_with(&format!("DELETE {path} ")))
+            );
+            if absent {
+                assert!(calls[2].starts_with(&format!("GET {path} ")));
+                assert!(calls[3].starts_with(&format!("GET {path}?defaultToGlobal=true ")));
             }
         }
     }

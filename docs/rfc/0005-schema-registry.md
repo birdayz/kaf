@@ -157,7 +157,10 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   missing from later lookups. kaf compares the available registry responses
   together. It refuses to attach an ID or GUID to a conflicting writer or
   different references. When the registry normalizes schema file text, kaf
-  checks the parsed writer before adopting its ID or GUID. Inconsistent protection
+  checks the parsed writer before adopting its ID or GUID. For example,
+  Redpanda may return a JSON Schema `$ref` of `/address.json` for `address.json`.
+  kaf accepts this at the document root without a base ID, but not a renamed
+  registry binding or a change to literal data. Inconsistent protection
   metadata or rules cannot establish a safe field mask. A decoder retains
   known protection across ID and GUID frames without inferring an ID for a
   GUID-only response. A producer also remembers protection discovered on a
@@ -391,7 +394,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
 - **Missing schemas.** Only HTTP 404 with code 40401 (subject missing) or
   40403 (schema missing) from a schema lookup permits treating it as a new
   registration. For a compatibility check against `latest`, only HTTP 404
-  with 40401 means the subject has no versions. Propagate other failures.
+  with 40401 means the subject has no versions. For a numeric ID, try the
+  default context only after HTTP 404 with 40403 in the selected context.
+  Treat an override as absent on read or reset only for HTTP 404 with 40408
+  (compatibility) or 40409 (mode). Propagate other failures.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
   version, id, guid, type, schema, references, metadata, rule set). An existing
   subject directory is never overwritten. Use a private, trusted directory:

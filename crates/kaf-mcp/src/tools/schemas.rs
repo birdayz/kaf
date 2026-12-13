@@ -56,6 +56,12 @@ fn new_schema(
     text: String,
     refs: Vec<SchemaReference>,
 ) -> Result<NewSchema, ToolError> {
+    // Same spelling rule as the top-level subject: no surrounding whitespace.
+    if refs.iter().any(|r| r.subject.trim() != r.subject) {
+        return Err(ToolError::invalid(
+            "ambiguous subject: remove surrounding whitespace from reference subjects",
+        ));
+    }
     let schema = NewSchema {
         schema_type: kind.into(),
         schema: text,
@@ -143,15 +149,10 @@ fn version(v: Option<&str>) -> Result<Version, ToolError> {
 /// The context to list: the argument, else the cluster's configured context
 /// when it isn't the default one, so listed names resolve in get_schema,
 /// register_schema and delete_schema (which use the configured context).
-fn list_scope(arg: Option<&str>, configured: &str) -> Option<String> {
-    use kaf_core::codec::subject::{DEFAULT_CONTEXT, normalize_context};
-    match arg.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(c) => Some(normalize_context(c)),
-        None if normalize_context(configured) != DEFAULT_CONTEXT => {
-            Some(normalize_context(configured))
-        }
-        None => None,
-    }
+fn list_scope(arg: Option<&str>, configured: &str) -> Result<Option<String>, ToolError> {
+    use kaf_core::codec::subject::{DEFAULT_CONTEXT, parse_context};
+    let scope = parse_context(arg.unwrap_or(configured)).map_err(ToolError::invalid)?;
+    Ok((arg.is_some() || scope != DEFAULT_CONTEXT).then_some(scope))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -240,7 +241,7 @@ pub async fn list_schemas(
 ) -> Result<ListSchemasOutput, ToolError> {
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
     let err = |e| ToolError::from_registry(e, &c.name);
-    let scope = list_scope(args.context.as_deref(), reg.context());
+    let scope = list_scope(args.context.as_deref(), reg.context())?;
     let mut names = reg.subjects(scope.as_deref(), false).await.map_err(err)?;
     // The registry client already returns distinct names.
     names.sort();
@@ -659,7 +660,7 @@ pub async fn register_schema(
     let version = reg
         .registration_version(&subject, &schema, args.normalize, &r)
         .await
-        .ok();
+        .map_err(err)?;
     out.id = Some(r.id);
     out.version = version;
     out.guid = r.guid;
@@ -818,11 +819,26 @@ mod tests {
 
     #[test]
     fn listing_defaults_to_the_configured_context() {
-        assert_eq!(list_scope(None, "."), None);
-        assert_eq!(list_scope(None, ".billing").as_deref(), Some(".billing"));
-        assert_eq!(list_scope(None, "billing").as_deref(), Some(".billing"));
-        assert_eq!(list_scope(Some("ops"), ".billing").as_deref(), Some(".ops"));
-        assert_eq!(list_scope(Some(" "), ".").as_deref(), None);
+        assert_eq!(list_scope(None, ".").unwrap(), None);
+        assert_eq!(
+            list_scope(None, ".billing").unwrap().as_deref(),
+            Some(".billing")
+        );
+        assert_eq!(
+            list_scope(None, "billing").unwrap().as_deref(),
+            Some(".billing")
+        );
+        assert_eq!(
+            list_scope(Some("ops"), ".billing").unwrap().as_deref(),
+            Some(".ops")
+        );
+        assert_eq!(
+            list_scope(Some("."), ".billing").unwrap().as_deref(),
+            Some(".")
+        );
+        for bad in ["", " ", " .billing", ":. :", ":.ops :"] {
+            assert!(list_scope(Some(bad), ".billing").is_err());
+        }
     }
 
     #[test]

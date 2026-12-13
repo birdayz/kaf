@@ -4,7 +4,7 @@
 mod limit_tests;
 mod limits;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::registry::ReferenceBudget;
@@ -12,6 +12,73 @@ use crate::registry::ReferenceBudget;
 use jsonschema::{Retrieve, Uri, Validator};
 use referencing::{Draft, Registry, uri};
 use serde_json::Value as Json;
+
+/// Redpanda returns e.g. `address.json` as `/address.json` even without
+/// normalize=true. At the writer root (json-schema:///) they resolve to
+/// the same URI. Never apply this to instance data or under another base.
+pub(crate) fn same_writer(a: &Json, b: &Json) -> bool {
+    // Mark only actual reference values, not other occurrences of the same
+    // string (e.g. const, examples or the name of a property).
+    fn collect(
+        node: &Json,
+        draft: Draft,
+        refs: &mut HashSet<*const Json>,
+        budget: &mut ReferenceBudget,
+    ) -> Result<(), crate::registry::RegistryError> {
+        if node.get("$id").is_some()
+            || node.get("id").is_some()
+            || draft.detect(node).ok() != Some(draft)
+        {
+            return Ok(());
+        }
+        if let Some(value) = node.get("$ref") {
+            budget.charge(1, 0)?;
+            refs.insert(std::ptr::from_ref(value));
+        }
+        for child in draft.subresources_of(node) {
+            collect(child, draft, refs, budget)?;
+        }
+        Ok(())
+    }
+
+    fn rooted(relative: &str, absolute: &str) -> bool {
+        absolute.strip_prefix('/') == Some(relative)
+            && referencing::UriRef::parse(relative).is_ok_and(|uri| {
+                !uri.has_scheme()
+                    && uri.authority().is_none()
+                    && !uri.path().as_str().is_empty()
+                    && !uri.path().as_str().starts_with('/')
+            })
+    }
+
+    fn equal(a: &Json, b: &Json, refs: &HashSet<*const Json>) -> bool {
+        match (a, b) {
+            (Json::Object(x), Json::Object(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .all(|(key, v)| y.get(key).is_some_and(|w| equal(v, w, refs)))
+            }
+            (Json::Array(x), Json::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(v, w)| equal(v, w, refs))
+            }
+            (Json::String(x), Json::String(y)) if x != y => {
+                refs.contains(&std::ptr::from_ref(a)) && (rooted(x, y) || rooted(y, x))
+            }
+            _ => a == b,
+        }
+    }
+
+    if a == b {
+        return true;
+    }
+    let Ok(draft) = Draft::default().detect(a) else {
+        return false;
+    };
+    let mut refs = HashSet::new();
+    collect(a, draft, &mut refs, &mut ReferenceBudget::default()).is_ok()
+        && !refs.is_empty()
+        && equal(a, b, &refs)
+}
 
 /// A parsed registry JSON Schema with its references.
 #[derive(Debug)]
@@ -505,6 +572,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn root_reference_spelling_is_not_a_general_json_rewrite() {
+        let a = json!({"$ref":"address.json"});
+        let b = json!({"$ref":"/address.json"});
+        let pairs = |node: &Json| {
+            [
+                json!({"properties":{"home":{"$id":"nested/","allOf":[node]}}}),
+                json!({"$schema":"http://json-schema.org/draft-04/schema#","id":"https://example.test/a/","items":node}),
+                json!({"$schema":"https://example.test/meta","allOf":[node]}),
+                json!({"const":node,"allOf":[a]}),
+                json!({"examples":[node]}),
+                json!({"enum":[node]}),
+                json!({"properties":{"$ref":{"default":node}}}),
+            ]
+        };
+        for (x, y) in pairs(&a).into_iter().zip(pairs(&b)) {
+            assert!(!same_writer(&x, &y), "{x}");
+        }
+        for path in [
+            "", "#anchor", "?query", "/host", "//host", "urn:x", "bad path",
+        ] {
+            assert!(!same_writer(
+                &json!({"$ref":path}),
+                &json!({"$ref":format!("/{path}")})
+            ));
+        }
+        let doc = |node| json!({"properties":{"$ref":{"allOf":[node]}},"const":a});
+        assert!(same_writer(&doc(&a), &doc(&b)));
+        assert!(same_writer(&doc(&b), &doc(&a)));
     }
 
     #[test]

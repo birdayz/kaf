@@ -188,9 +188,15 @@ pub struct Cell {
 /// Unchanged lines shown around each change in the hunk view.
 const CONTEXT: usize = 3;
 
-/// Soft-wrap width (characters) of the full-width code view and of one diff column.
-const WRAP_FULL: usize = 170;
-const WRAP_HALF: usize = 78;
+const VERSIONS_W: f32 = 250.;
+const LINE_NUMBER_W: f32 = 46.;
+const CHANGE_MARK_W: f32 = 14.;
+
+#[derive(Default)]
+struct CodeLayout {
+    width: gpui::Pixels,
+    wrapper: Option<gpui::LineWrapperHandle>,
+}
 
 /// Structural form for display and diffs (like `kaf schema diff`): Avro and JSON
 /// schemas pretty-printed so a minified one-line schema becomes line-diffable;
@@ -205,39 +211,84 @@ pub fn pretty(format: &str, text: &str) -> String {
     }
 }
 
-/// Splits a long line into fixed-width rows so rows keep a constant height.
-fn wrap(c: &Cell, max: usize) -> Vec<Cell> {
-    if c.text.chars().count() <= max {
-        return vec![c.clone()];
-    }
-    let idx: Vec<usize> = c
-        .text
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(c.text.len()))
-        .collect();
-    let mut out = Vec::new();
-    let mut k = 0;
-    while k + 1 < idx.len() {
-        let (s, e) = (idx[k], idx[(k + max).min(idx.len() - 1)]);
-        let clip = |r: &Range<usize>| {
-            (r.start.max(s) < r.end.min(e)).then(|| r.start.max(s) - s..r.end.min(e) - s)
+impl CodeLayout {
+    /// Keep a uniform row height, but wrap by glyph width (including fallback
+    /// fonts), not character count. GPUI gives us byte offsets into the original
+    /// line so token and replacement ranges can be clipped without losing text.
+    fn wrap(&mut self, c: &Cell, split: bool) -> Vec<Cell> {
+        let breaks: Vec<usize> = if let Some(wrapper) = &mut self.wrapper {
+            let pane = if split { self.width / 2. } else { self.width };
+            // Leave room for the divider and pixel snapping at fractional scale.
+            let available = (pane - px(LINE_NUMBER_W + CHANGE_MARK_W + 3.)).max(px(1.));
+            wrapper
+                .wrap_line(
+                    &[gpui::LineFragment::text(&c.text)],
+                    available,
+                    gpui::IndentAdjustment::NoIndent,
+                )
+                .map(|b| b.ix)
+                .collect()
+        } else {
+            // Bound row lengths before the first window layout.
+            c.text
+                .char_indices()
+                .step_by(170)
+                .skip(1)
+                .map(|(i, _)| i)
+                .collect()
         };
-        out.push(Cell {
-            no: if k == 0 { c.no } else { 0 },
-            text: c.text[s..e].to_string(),
-            spans: c
-                .spans
-                .iter()
-                .filter_map(|(r, t)| clip(r).map(|r| (r, *t)))
-                .collect(),
-            tag: c.tag,
-            emph: c.emph.iter().filter_map(clip).collect(),
-            fold: false,
-        });
-        k += max;
+        if breaks.is_empty() {
+            return vec![c.clone()];
+        }
+        let mut out = Vec::with_capacity(breaks.len() + 1);
+        // Both lexing and intra_line emit ordered, disjoint ranges. Advance
+        // each slice once, retaining a token that continues on the next row.
+        let mut spans = c.spans.as_slice();
+        let mut emph = c.emph.as_slice();
+        let mut s = 0;
+        for e in breaks.into_iter().chain(std::iter::once(c.text.len())) {
+            while spans.first().is_some_and(|(r, _)| r.end <= s) {
+                spans = &spans[1..];
+            }
+            while emph.first().is_some_and(|r| r.end <= s) {
+                emph = &emph[1..];
+            }
+            let clip = |r: &Range<usize>| r.start.saturating_sub(s)..r.end.min(e) - s;
+            out.push(Cell {
+                no: if s == 0 { c.no } else { 0 },
+                text: c.text[s..e].to_string(),
+                spans: spans
+                    .iter()
+                    .take_while(|(r, _)| r.start < e)
+                    .map(|(r, t)| (clip(r), *t))
+                    .collect(),
+                tag: c.tag,
+                emph: emph.iter().take_while(|r| r.start < e).map(clip).collect(),
+                fold: false,
+            });
+            s = e;
+        }
+        out
     }
-    out
+
+    fn lines(&mut self, format: &str, text: &str) -> Vec<Cell> {
+        text.lines()
+            .enumerate()
+            .flat_map(|(i, l)| {
+                self.wrap(
+                    &Cell {
+                        no: i + 1,
+                        text: l.to_string(),
+                        spans: schema_spans(format, l),
+                        tag: ChangeTag::Equal,
+                        emph: Vec::new(),
+                        fold: false,
+                    },
+                    false,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Character-level changes between two lines, as byte ranges in each.
@@ -282,11 +333,14 @@ pub struct SubjectState {
     pub mode: SchemaMode,
     pub show_deleted: bool,
     pub scroll: UniformListScrollHandle,
+    layout: CodeLayout,
     pub schema_lines: Vec<Cell>,
     contract_lines: Vec<Cell>,
     /// What the diff views show: hunks with context, or everything with `diff_full`.
     pub unified: Vec<Cell>,
     pub split: Vec<(Option<Cell>, Option<Cell>)>,
+    /// Unwrapped source lines: resizing must not rerun the diff or cut a
+    /// context line in half when calculating the fold mask.
     unified_full: Vec<Cell>,
     split_full: Vec<(Option<Cell>, Option<Cell>)>,
     pub diff_full: bool,
@@ -294,25 +348,6 @@ pub struct SubjectState {
     pub change_starts: Vec<usize>,
     pub cur_change: usize,
     pub diff_note: Option<String>,
-}
-
-fn line_cells(format: &str, text: &str, tag: ChangeTag) -> Vec<Cell> {
-    text.lines()
-        .enumerate()
-        .flat_map(|(i, l)| {
-            wrap(
-                &Cell {
-                    no: i + 1,
-                    text: l.to_string(),
-                    spans: schema_spans(format, l),
-                    tag,
-                    emph: Vec::new(),
-                    fold: false,
-                },
-                WRAP_FULL,
-            )
-        })
-        .collect()
 }
 
 impl SubjectState {
@@ -329,6 +364,7 @@ impl SubjectState {
             mode: SchemaMode::Schema,
             show_deleted: false,
             scroll: UniformListScrollHandle::new(),
+            layout: CodeLayout::default(),
             schema_lines: Vec::new(),
             contract_lines: Vec::new(),
             unified: Vec::new(),
@@ -368,14 +404,32 @@ impl SubjectState {
         }
     }
 
+    fn resize_content(&mut self, window: &Window, cx: &App) {
+        // Both sidebars are fixed-width, non-shrinking siblings of the list.
+        let width = window.viewport_size().width - px(SIDEBAR_W + VERSIONS_W);
+        if self.layout.width == width && self.layout.wrapper.is_some() {
+            return;
+        }
+        self.layout.width = width;
+        self.layout.wrapper.get_or_insert_with(|| {
+            cx.text_system()
+                .line_wrapper(gpui::font(MONO_FONT), px(size::SM))
+        });
+        if let Some(cur) = self.detail.as_ref().and_then(|d| d.versions.get(self.sel)) {
+            let text = pretty(&cur.format, &cur.schema);
+            self.schema_lines = self.layout.lines(&cur.format, &text);
+            self.contract_lines = self.layout.lines("json", &cur.contract);
+            self.reflow_diff();
+        }
+    }
+
     fn set_mode(&mut self, mode: SchemaMode) {
         self.mode = mode;
         self.cur_change = 0;
         self.refresh_change_starts();
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         if mode.diff() {
             self.scroll_to_change();
-        } else {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
     }
 
@@ -474,8 +528,8 @@ impl SubjectState {
             return;
         };
         let cur_text = pretty(&cur.format, &cur.schema);
-        self.schema_lines = line_cells(&cur.format, &cur_text, ChangeTag::Equal);
-        self.contract_lines = line_cells("json", &cur.contract, ChangeTag::Equal);
+        self.schema_lines = self.layout.lines(&cur.format, &cur_text);
+        self.contract_lines = self.layout.lines("json", &cur.contract);
         let Some(other) = base else {
             self.diff_note = Some(if self.compare_latest {
                 "This is the latest version.".into()
@@ -519,20 +573,14 @@ impl SubjectState {
                         on += 1;
                         nn += 1;
                         let c = mk(nn, text, &new.format, ChangeTag::Equal);
-                        self.unified_full.extend(wrap(&c, WRAP_FULL));
-                        let (l, r) = (
-                            wrap(
-                                &Cell {
-                                    no: on,
-                                    ..c.clone()
-                                },
-                                WRAP_HALF,
-                            ),
-                            wrap(&c, WRAP_HALF),
-                        );
-                        for i in 0..l.len().max(r.len()) {
-                            self.split_full.push((l.get(i).cloned(), r.get(i).cloned()));
-                        }
+                        self.split_full.push((
+                            Some(Cell {
+                                no: on,
+                                ..c.clone()
+                            }),
+                            Some(c.clone()),
+                        ));
+                        self.unified_full.push(c);
                     }
                     ChangeTag::Delete => {
                         on += 1;
@@ -550,16 +598,12 @@ impl SubjectState {
                 d.emph = dr;
                 i.emph = ir;
             }
-            for c in dels.iter().chain(ins.iter()) {
-                self.unified_full.extend(wrap(c, WRAP_FULL));
-            }
             for k in 0..dels.len().max(ins.len()) {
-                let l = dels.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
-                let r = ins.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
-                for i in 0..l.len().max(r.len()) {
-                    self.split_full.push((l.get(i).cloned(), r.get(i).cloned()));
-                }
+                self.split_full
+                    .push((dels.get(k).cloned(), ins.get(k).cloned()));
             }
+            self.unified_full.extend(dels);
+            self.unified_full.extend(ins);
         }
         if diff.ratio() >= 1.0 {
             self.diff_note = Some(format!(
@@ -573,6 +617,14 @@ impl SubjectState {
     /// Builds what the diff views show (hunks with context unless `diff_full`), the
     /// change positions, and puts the first change in view.
     pub fn apply_diff_view(&mut self) {
+        self.cur_change = 0;
+        self.reflow_diff();
+        if self.mode.diff() {
+            self.scroll_to_change();
+        }
+    }
+
+    fn reflow_diff(&mut self) {
         let fold = |n: usize| Cell {
             no: 0,
             text: format!("⋯ {n} unchanged line{}", if n == 1 { "" } else { "s" }),
@@ -613,7 +665,7 @@ impl SubjectState {
                     unified.push(fold(hidden));
                     hidden = 0;
                 }
-                unified.push(c.clone());
+                unified.extend(self.layout.wrap(c, false));
             } else {
                 hidden += 1;
             }
@@ -638,7 +690,20 @@ impl SubjectState {
                     split.push((Some(fold(hidden)), Some(fold(hidden))));
                     hidden = 0;
                 }
-                split.push(p.clone());
+                // Align source lines, padding the shorter side of a wrapped pair.
+                let mut left =
+                    p.0.as_ref()
+                        .map(|c| self.layout.wrap(c, true))
+                        .unwrap_or_default()
+                        .into_iter();
+                let mut right =
+                    p.1.as_ref()
+                        .map(|c| self.layout.wrap(c, true))
+                        .unwrap_or_default()
+                        .into_iter();
+                for _ in 0..left.len().max(right.len()) {
+                    split.push((left.next(), right.next()));
+                }
             } else {
                 hidden += 1;
             }
@@ -648,11 +713,7 @@ impl SubjectState {
         }
         self.unified = unified;
         self.split = split;
-        self.cur_change = 0;
         self.refresh_change_starts();
-        if self.mode.diff() {
-            self.scroll_to_change();
-        }
     }
 
     /// Row indexes where a change block starts in the diff mode being shown.
@@ -685,7 +746,7 @@ impl SubjectState {
     pub fn scroll_to_change(&self) {
         if let Some(i) = self.change_starts.get(self.cur_change) {
             self.scroll
-                .scroll_to_item(i.saturating_sub(2), ScrollStrategy::Top);
+                .scroll_to_item_strict(i.saturating_sub(2), ScrollStrategy::Top);
         }
     }
 
@@ -891,7 +952,9 @@ impl KafApp {
         cx: &mut Context<Self>,
     ) {
         self.leave_messages();
-        self.subject = Some(SubjectState::new(name.to_string(), version));
+        let mut subject = SubjectState::new(name.to_string(), version);
+        subject.resize_content(window, cx);
+        self.subject = Some(subject);
         self.view = View::Subject;
         if self.schemas.snapshot.is_none() && !self.schemas.loading {
             self.request_subjects();
@@ -1589,9 +1652,12 @@ impl KafApp {
     pub(super) fn render_subject(
         &mut self,
         t: &Theme,
-        _window: &Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(st) = self.subject.as_mut() {
+            st.resize_content(window, cx);
+        }
         let Some(st) = self.subject.as_ref() else {
             return div().into_any_element();
         };
@@ -1750,7 +1816,7 @@ impl KafApp {
         // Versions panel
         let nv = d.versions.len();
         let vers = div()
-            .w(px(250.))
+            .w(px(VERSIONS_W))
             .flex_none()
             .flex()
             .flex_col()
@@ -2017,7 +2083,9 @@ impl KafApp {
         let lines_el: AnyElement = match mode {
             _ if cur.is_none() => {
                 let (body, hint) = st.empty_versions();
-                empty_state(t, Icon::FileJson, "No versions", body, Some(hint)).into_any_element()
+                empty_state(t, Icon::FileJson, "No versions", body, Some(hint))
+                    .debug_selector(|| format!("{body} {hint}"))
+                    .into_any_element()
             }
             SchemaMode::Schema | SchemaMode::Contract => {
                 if st.lines().is_empty() && mode == SchemaMode::Contract {
@@ -2347,7 +2415,7 @@ fn render_code_line(
         .bg(bg)
         .child(
             div()
-                .w(px(46.))
+                .w(px(LINE_NUMBER_W))
                 .flex_none()
                 .pr_2()
                 .text_right()
@@ -2355,10 +2423,18 @@ fn render_code_line(
                 .font_features(tnum())
                 .child(gutter),
         )
-        .child(div().w(px(14.)).flex_none().text_color(markc).child(mark))
         .child(
             div()
+                .w(px(CHANGE_MARK_W))
+                .flex_none()
+                .text_color(markc)
+                .child(mark),
+        )
+        .child(
+            div()
+                .flex_none()
                 .whitespace_nowrap()
+                .debug_selector(|| format!("{}:{}", id.0, c.text))
                 .child(json_text(t, c.text.clone(), &c.spans, extra)),
         )
         .into_any_element()
@@ -2378,6 +2454,55 @@ mod tests {
                 ..Default::default()
             }],
             ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn wrapping_preserves_multibyte_highlights_and_fits_the_gutters(cx: &mut gpui::TestAppContext) {
+        let system = cx.text_system();
+        let font = gpui::font(MONO_FONT);
+        let id = system.resolve_font(&font);
+        let size = px(size::SM);
+        let mut layout = CodeLayout {
+            width: px(402.),
+            wrapper: Some(system.line_wrapper(font, size)),
+        };
+        let replacement = "é🌐".repeat(65);
+        // One token crossing many rows, followed by many short tokens and
+        // highlight ranges on the same line.
+        let text = format!("[\"start-{replacement}-end\",{}null]", "true,".repeat(500));
+        let emph = std::iter::once(8..8 + replacement.len())
+            .chain(text.match_indices("true").map(|(i, v)| i..i + v.len()))
+            .collect();
+        let cell = Cell {
+            no: 42,
+            spans: schema_spans("json", &text),
+            text,
+            tag: ChangeTag::Insert,
+            emph,
+            fold: false,
+        };
+        for (split, width) in [(false, px(402.)), (true, px(200.))] {
+            let rows = layout.wrap(&cell, split);
+            let mut emphasized = String::new();
+            let mut highlighted = String::new();
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.no, if i == 0 { 42 } else { 0 });
+                assert_eq!(row.tag, ChangeTag::Insert);
+                let mut pixels = px(LINE_NUMBER_W + CHANGE_MARK_W);
+                for c in row.text.chars() {
+                    pixels += system.layout_width(id, size, c);
+                }
+                assert!(pixels <= width, "{pixels:?} > {width:?}");
+                for r in &row.emph {
+                    emphasized.push_str(&row.text[r.clone()]);
+                }
+                for (r, _) in &row.spans {
+                    highlighted.push_str(&row.text[r.clone()]);
+                }
+            }
+            assert_eq!(emphasized, format!("{replacement}{}", "true".repeat(500)));
+            assert_eq!(highlighted, cell.text);
         }
     }
 

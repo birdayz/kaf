@@ -403,6 +403,182 @@ async fn guidless_replies_cannot_hide_a_disputed_latest_guid() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inferred_guids_must_agree_with_the_pins_own_cache_generation() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+
+    const A: &str = "01010101-0101-0101-0101-010101010101";
+    const B: &str = "02020202-0202-0202-0202-020202020202";
+    const WAIT: Duration = Duration::from_secs(10);
+    for latest in ["before", "during", "after", "across deletion"] {
+        let pause = matches!(latest, "during" | "across deletion");
+        let started = Arc::new(Notify::new());
+        let signal = started.clone();
+        let (resume, waiter) = mpsc::channel();
+        let gate = Mutex::new(waiter);
+        let replaced = AtomicBool::new(false);
+        let server = serve_with(move |method, target, _, _| {
+            let reply = match (method, target) {
+                ("GET", "/subjects/dep/versions/1")
+                | ("POST", "/subjects/dep" | "/subjects/dep/versions") => json!({
+                    "subject":"dep", "version":1, "id":7, "schemaType":"JSON", "schema":"{}"
+                }),
+                ("GET", "/subjects/dep/versions/latest") => {
+                    let guid = if replaced.load(Ordering::SeqCst) { B } else { A };
+                    json!({"subject":"dep", "version":1, "id":7, "guid":guid, "schemaType":"JSON", "schema":"{}"})
+                }
+                ("DELETE", "/subjects/dep") => {
+                    replaced.store(true, Ordering::SeqCst);
+                    json!([1])
+                }
+                ("GET", "/schemas/ids/7") => json!({"guid":B,"schemaType":"JSON","schema":"{}"}),
+                ("GET", "/schemas/guids/02020202-0202-0202-0202-020202020202") => {
+                    if pause {
+                        signal.notify_one();
+                        tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT).unwrap());
+                    }
+                    json!({"guid":B,"id":7,"schemaType":"JSON","schema":"{}"})
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+        let dep = Subject::new("dep");
+        let pin = Version::Number(1);
+        assert_eq!(reg.version(&dep, pin, false).await.unwrap().guid, None);
+        if matches!(latest, "before" | "across deletion") {
+            reg.version(&dep, Version::Latest, false).await.unwrap();
+        }
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                placement: IdPlacement::Header,
+                ..Default::default()
+            },
+        );
+        let selector = SchemaSelector::parse("dep@1", None).unwrap();
+        let (result, ()) = tokio::join!(enc.resolve("t", &selector, false, None), async {
+            if pause {
+                tokio::time::timeout(WAIT, started.notified())
+                    .await
+                    .unwrap();
+                if latest == "across deletion" {
+                    reg.delete_subject(&dep, false).await.unwrap();
+                }
+                reg.version(&dep, Version::Latest, false).await.unwrap();
+                resume.send(()).unwrap();
+            }
+        });
+        if latest == "after" {
+            // Inference must in turn constrain a later version response.
+            let writer = result.unwrap();
+            assert_eq!(writer.info.guid.as_deref(), Some(B));
+            assert_eq!(reg.version(&dep, pin, false).await.unwrap().guid, None);
+            let err = reg.version(&dep, Version::Latest, false).await.unwrap_err();
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+            continue;
+        }
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting writers"),
+            "{latest}: {err}"
+        );
+        if latest == "across deletion" {
+            // Evidence in a detached generation cannot veto a new binding.
+            let writer = enc.resolve("t", &selector, false, None).await.unwrap();
+            assert_eq!(writer.info.guid.as_deref(), Some(B));
+        } else {
+            // Neither file entry point may bypass the very same version pin.
+            let file = NewSchema::new(SchemaType::Json, "{}");
+            for register in [false, true] {
+                let err = enc
+                    .from_file("t", &file, Some(dep.clone()), register, false, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("conflicting writers"), "{err}");
+            }
+        }
+        assert_eq!(reg.version(&dep, pin, false).await.unwrap().guid, None);
+    }
+}
+
+#[tokio::test]
+async fn malformed_dependency_guids_cannot_change_a_protobuf_writer() {
+    let good = json!({"subject":"dep","version":1,"id":7,"schemaType":"PROTOBUF",
+        "schema":r#"syntax="proto3"; message Leaf { int32 value = 1; }"#});
+    let parent = json!({"schemaType":"PROTOBUF",
+        "schema":r#"syntax="proto3"; import "leaf.proto"; message Envelope { Leaf leaf = 1; }"#,
+        "references":[{"name":"leaf.proto","subject":"dep","version":1}]});
+    for warm in [false, true] {
+        let mut bad = good.clone();
+        if warm {
+            bad["id"] = json!(8);
+            bad["schema"] = json!(r#"syntax="proto3"; message Leaf { string value = 1; }"#);
+        }
+        bad["guid"] = json!("bad-guid");
+        bad["ruleSet"] = json!({"encodingRules":[{
+            "name":"enc","kind":"TRANSFORM","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD"
+        }]});
+        let mut pin = route("GET", "/subjects/dep/versions/1", 200, &good.to_string());
+        pin.responses.push_front((200, bad.to_string(), vec![]));
+        let id = if warm { 8 } else { 7 };
+        let numeric = json!({"schemaType":"PROTOBUF", "schema":bad["schema"]});
+        let server = serve(vec![
+            pin,
+            route(
+                "GET",
+                "/subjects/dep/versions/latest",
+                200,
+                &good.to_string(),
+            ),
+            route("GET", "/schemas/ids/9", 200, &parent.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/ids/{id}"),
+                200,
+                &numeric.to_string(),
+            ),
+        ])
+        .await;
+        let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+        if warm {
+            reg.version(&Subject::new("dep"), Version::Latest, false)
+                .await
+                .unwrap();
+        }
+        let enc = Encoder::new(reg, EncoderOptions::default());
+        let root = SchemaSelector::Id(9);
+        let err = enc.resolve("t", &root, false, None).await.unwrap_err();
+        assert!(matches!(
+            err.registry(),
+            Some(RegistryError::InvalidResponse { .. })
+        ));
+        assert!(err.to_string().contains("invalid schema GUID"), "{err}");
+        // Only the rejected dependency reported the rule.
+        let leaf = enc
+            .resolve("t", &SchemaSelector::Id(id), false, None)
+            .await
+            .unwrap();
+        let err = enc.encode(&leaf, &json!({"value":[]})).unwrap_err();
+        assert!(err.to_string().contains("protected input"), "{err}");
+        for _ in 0..2 {
+            let writer = enc.resolve("t", &root, false, None).await.unwrap();
+            let out = enc.encode(&writer, &json!({"leaf":{"value":42}})).unwrap();
+            assert_eq!(out.bytes, [0, 0, 0, 0, 9, 0, 10, 2, 8, 42]);
+        }
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("GET /subjects/dep/versions/1 "))
+                .count(),
+            2
+        );
+    }
+}
+
 #[tokio::test]
 async fn purged_version_numbers_can_be_reused_in_a_new_cache_generation() {
     use kaf_codec::registry::{NewSchema, SchemaType};

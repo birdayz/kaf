@@ -12,11 +12,14 @@ export LIBGL_ALWAYS_SOFTWARE=1 WGPU_BACKEND=vulkan
 check() {
   local expected=$1 message=$2 status=0
   shift 2
-  xvfb-run -a dbus-run-session -- timeout -k 5s 45s "$kaf" desktop \
-    --synthetic --cluster staging --records 100 "$@" >"$work/out" 2>"$work/err" || status=$?
+  # Ubuntu's xvfb-run merges stderr into stdout. Capture the CLI's streams
+  # inside the wrapper so a diagnostic on stdout still fails this check.
+  # shellcheck disable=SC2016 # Expand the arguments in the inner shell.
+  xvfb-run -a dbus-run-session -- bash -c 'exec "$@" >"$HOME/out" 2>"$HOME/err"' _ \
+    timeout -k 5s 45s "$kaf" desktop --synthetic --cluster staging --records 100 "$@" || status=$?
   if [[ $status != "$expected" ]] || ! grep -Fq "$message" "$work/err"; then
     echo "kaf desktop $*: expected status $expected and '$message', got $status" >&2
-    cat "$work/err" >&2
+    cat "$work/out" "$work/err" >&2
     exit 1
   fi
   echo "kaf desktop $*: status $status"

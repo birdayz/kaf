@@ -505,6 +505,122 @@ async fn import_plans_transitive_dependencies_but_checks_external_references() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_retains_authorization_exit_code_when_verifying_a_normalized_writer() {
+    use kaf_testkit::registry::{route, serve};
+    use serde_json::json;
+    let dir = sandbox();
+    let root = dir.path().join("export");
+    std::fs::create_dir_all(root.join("order")).unwrap();
+    let text = r#"syntax="proto3"; import "dep.proto"; message Order { Dep to=1; }"#;
+    let refs = json!([{"name":"dep.proto", "subject":"dep", "version":3}]);
+    let entry = json!({"subject":"order", "id":10, "version":1, "schema_type":"protobuf", "schema":text,"references":refs});
+    std::fs::write(root.join("order/v1.json"), entry.to_string()).unwrap();
+    let found = json!({"subject":"order", "id":7, "version":2, "schemaType":"PROTOBUF", "schema":text.replace("=1", " = 1"), "references":refs});
+    let registry = serve(vec![
+        route("POST", "/subjects/order", 200, &found.to_string()),
+        route(
+            "GET",
+            "/subjects/dep/versions/3",
+            403,
+            r#"{"error_code":40301,"message":"private-value"}"#,
+        ),
+    ])
+    .await;
+    let out = run(
+        dir.path(),
+        &registry.url,
+        &["schema", "import", root.to_str().unwrap()],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(
+        err.contains("HTTP 403, error 40301") && err.contains("resolve a reference"),
+        "{err}"
+    );
+    assert!(
+        out.stdout.is_empty() && !err.contains("private-") && !err.contains("conflicting writers")
+    );
+    let requests = registry.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("POST /subjects/order "));
+    assert!(requests[1].starts_with("GET /subjects/dep/versions/3 "));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_rejects_mismatched_writers_and_disputed_recovered_guids() {
+    use kaf_testkit::registry::{route, serve};
+    use serde_json::json;
+    let dir = sandbox();
+    let file = dir.path().join("orders.avsc");
+    std::fs::write(&file, r#""string""#).unwrap();
+    let guid = "01010101-0101-0101-0101-010101010101";
+    for (stage, schema) in [
+        ("lookup", "int"),
+        ("register", "int"),
+        ("recovery", "int"),
+        ("guid", "string"),
+    ] {
+        let reply = json!({"subject":"orders", "id":7,"version":5,"schema":format!("\"{schema}\""), "guid":guid});
+        let mut lookup = route("POST", "/subjects/orders", 404, r#"{"error_code":40403}"#);
+        let mut registered = json!({"id":7});
+        let n = match stage {
+            "lookup" => {
+                lookup = route("POST", "/subjects/orders", 200, &reply.to_string());
+                1
+            }
+            "register" => {
+                registered = reply;
+                2
+            }
+            _ => {
+                lookup.responses.push_back((200, reply.to_string(), vec![]));
+                if stage == "guid" {
+                    registered["guid"] = json!("02020202-0202-0202-0202-020202020202");
+                }
+                3
+            }
+        };
+        let server = serve(vec![
+            lookup,
+            route(
+                "POST",
+                "/subjects/orders/versions",
+                200,
+                &registered.to_string(),
+            ),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &server.url,
+            &[
+                "schema",
+                "register",
+                "orders",
+                "-f",
+                file.to_str().unwrap(),
+                "-o",
+                "json",
+            ],
+        );
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{stage}: {out:?}"
+        );
+        assert!(
+            stderr(&out).contains("conflicting writers for destination orders@5"),
+            "{out:?}"
+        );
+        let reqs = server.recorded.requests.lock().unwrap();
+        assert_eq!(reqs.len(), n);
+        for (req, suffix) in reqs.iter().zip(["", "/versions", ""]) {
+            assert!(req.starts_with(&format!("POST /subjects/orders{suffix} ")));
+            assert!(req.ends_with(r#"{"schema":"\"string\""}"#));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_never_guesses_a_dependency_version_after_id_only_registration() {
     use kaf_testkit::registry::{route, serve};
     let dir = sandbox();

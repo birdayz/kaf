@@ -10,6 +10,7 @@ use kaf_core::codec::{Decoder, DecoderOptions, RegistryClient, Subject, Version}
 use kaf_core::record::decode::{DecoderChain, JsonDecoder};
 use kaf_core::record::{Bytes, Header};
 use kaf_core::record_codec::SchemaDecoder;
+use kaf_core::schema_admin::SettingKind;
 use kaf_core::schema_registry::{display_metadata, display_rules};
 
 use crate::model::{
@@ -319,9 +320,10 @@ pub async fn schemas(
     error: Option<&str>,
     selected: Option<&str>,
 ) -> Result<SchemasView, Failure> {
-    use kaf_core::codec::subject::normalize_context;
+    use kaf_core::codec::subject::parse_context;
     let r = registry.ok_or_else(|| no_registry(error))?;
-    let context = normalize_context(selected.unwrap_or_else(|| r.context()));
+    let context = parse_context(selected.unwrap_or_else(|| r.context()))
+        .map_err(|e| Failure::error(e, vec![]))?;
     let scope = (context != ".").then_some(context.as_str());
     let root = scope.map(Subject::context_root);
     // Older registries don't implement /contexts; /subjects also avoids a
@@ -329,14 +331,10 @@ pub async fn schemas(
     let (subjects, contexts, compatibility, mode) = tokio::join!(
         r.subjects(scope, false),
         r.contexts(),
-        kaf_core::schema_admin::effective_compatibility(r, root.as_ref()),
-        kaf_core::schema_admin::effective_mode(r, root.as_ref())
+        SettingKind::Compat.effective(r, root.as_ref()),
+        SettingKind::Mode.effective(r, root.as_ref())
     );
-    let mut contexts: BTreeSet<_> = contexts
-        .unwrap_or_default()
-        .iter()
-        .map(|s| normalize_context(s))
-        .collect();
+    let mut contexts: BTreeSet<_> = contexts.unwrap_or_default().into_iter().collect();
     contexts.extend([".".into(), context.clone()]);
     let mut names = BTreeSet::new();
     for name in subjects.map_err(|e| registry_failure(&e, r))? {
@@ -352,8 +350,8 @@ pub async fn schemas(
         context,
         contexts: contexts.into_iter().collect(),
         subjects: names.into_iter().collect(),
-        compatibility,
-        mode,
+        compatibility: compatibility.ok(),
+        mode: mode.ok(),
     })
 }
 
@@ -410,8 +408,8 @@ pub async fn subject(
     Ok(SubjectDetail {
         name: name.to_string(),
         latest: numbers.last().copied(),
-        compatibility: r.compatibility_level(Some(&subject), true).await.ok(),
-        mode: r.mode(Some(&subject), true).await.ok(),
+        compatibility: SettingKind::Compat.effective(r, Some(&subject)).await.ok(),
+        mode: SettingKind::Mode.effective(r, Some(&subject)).await.ok(),
         versions,
     })
 }
@@ -651,7 +649,12 @@ mod tests {
         use serde_json::json;
 
         let mut routes = vec![
-            route("GET", "/contexts", 200, r#"[".",".billing"]"#),
+            route(
+                "GET",
+                "/contexts",
+                200,
+                r#"[".",".billing",":. :",".other "]"#,
+            ),
             route(
                 "GET",
                 "/contexts/.billing/subjects",
@@ -685,6 +688,12 @@ mod tests {
         let mut config = RegistryConfig::new(&mock.url);
         config.context = ".billing".into();
         let client = RegistryClient::new(config).unwrap();
+        assert!(
+            super::schemas(Some(&client), None, Some(":. :"))
+                .await
+                .is_err()
+        );
+        assert!(mock.recorded.requests.lock().unwrap().is_empty());
         let view = super::schemas(Some(&client), None, None).await.unwrap();
         assert_eq!(view.context, ".billing");
         assert_eq!(view.contexts, [".", ".billing"]);
@@ -733,8 +742,30 @@ mod tests {
                 route("GET", "/mode", 200, r#"{"mode":"READWRITE"}"#),
             ]
         };
-        // Missing root (404 despite defaultToGlobal): inherits the global values.
-        let mock = serve(common(".legacy")).await;
+        // A missing route is not evidence that the context inherits.
+        let mock = serve(common(".unsupported")).await;
+        let client = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+        let view = super::schemas(Some(&client), None, Some(".unsupported"))
+            .await
+            .unwrap();
+        assert_eq!(view.compatibility, None);
+        assert_eq!(view.mode, None);
+
+        // Unset root despite defaultToGlobal: inherit the global values.
+        let mut routes = common(".legacy");
+        routes.push(route(
+            "GET",
+            "/config/:.legacy:",
+            404,
+            r#"{"error_code":40408,"message":"Not configured"}"#,
+        ));
+        routes.push(route(
+            "GET",
+            "/mode/:.legacy:",
+            404,
+            r#"{"error_code":40409,"message":"Not configured"}"#,
+        ));
+        let mock = serve(routes).await;
         let mut config = RegistryConfig::new(&mock.url);
         config.context = ".legacy".into();
         let client = RegistryClient::new(config).unwrap();

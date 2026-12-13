@@ -63,10 +63,12 @@ Two contracts use recordings from stock Confluent Schema Registry 8.4.1:
 - [Codecs](../crates/kaf-codec/tests/confluent_contract.rs): [33 exchanges](../crates/kaf-codec/tests/fixtures/confluent-8.4.1.json)
   for Avro, Protobuf and JSON Schema with references in a non-default context. The tests
   compare canonical schemas, IDs, GUIDs, versions and framed records.
-- [Subject lifecycle](../crates/kaf-codec/tests/confluent_lifecycle.rs): [78 exchanges](../crates/kaf-codec/tests/fixtures/confluent-lifecycle-8.4.1.json)
+- [Subject lifecycle](../crates/kaf-codec/tests/confluent_lifecycle.rs): [80 exchanges](../crates/kaf-codec/tests/fixtures/confluent-lifecycle-8.4.1.json)
   for discovery, normalization, compatibility, modes, reference queries, metadata, soft
-  and permanent deletion, including errors 40401–40409, 40901 and 42201–42206. The stock
-  image accepts a CEL rule set but omits it on reads. This is not a test of rule execution.
+  and permanent deletion, including errors 40401–40409, 40901 and 42201–42206. Repeating
+  a compatibility or mode reset returns 40401 even when the subject exists. A read of the
+  unset override returns 40408 or 40409 instead. The stock image accepts a CEL rule set but
+  omits it on reads. This is not a test of rule execution.
 
 Offline, a loopback server checks each request in order, including query strings, media
 types and JSON bodies. Separate fault tests cover authorization, transient errors, retries,

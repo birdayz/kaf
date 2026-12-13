@@ -69,6 +69,19 @@ pub fn display_rules(rules: &Value) -> Value {
 }
 
 impl Profile {
+    fn registry_context(&self) -> Result<Option<String>, ProfileError> {
+        self.cluster
+            .schema_registry
+            .as_ref()
+            .and_then(|block| block.context.as_deref())
+            .map(kaf_codec::subject::parse_context)
+            .transpose()
+            .map_err(|message| ProfileError::Invalid {
+                cluster: self.display_name().to_string(),
+                message: format!("schema-registry.context: {message}"),
+            })
+    }
+
     /// Registry connection settings with secrets resolved, or `None` when the
     /// cluster has no `schema-registry-url`.
     pub fn schema_registry_config(&self) -> Result<Option<RegistryConfig>, ProfileError> {
@@ -114,8 +127,8 @@ impl Profile {
             address: p.address,
             credentials: p.credentials,
         });
-        if let Some(ctx) = &block.context {
-            cfg.context = kaf_codec::subject::normalize_context(ctx);
+        if let Some(ctx) = self.registry_context()? {
+            cfg.context = ctx;
         }
         let creds = c.schema_registry_credentials.as_ref();
         cfg.auth = match block
@@ -249,7 +262,7 @@ impl Profile {
         };
         Ok(EncoderOptions {
             strategy,
-            context: block.context.clone(),
+            context: self.registry_context()?,
             ..Default::default()
         })
     }
@@ -344,6 +357,34 @@ mod tests {
             matches!(cfg.auth, RegistryAuth::Basic { ref username, ref password } if username == "u" && password == "p")
         );
         assert_eq!(cfg.context, ".");
+    }
+
+    #[test]
+    fn registry_and_encoder_reject_ambiguous_configured_contexts() {
+        for raw in [
+            "",
+            " ",
+            " .billing",
+            ".billing ",
+            ":. :",
+            ":..billing:",
+            ":.billing :",
+            ":billing:",
+        ] {
+            let p = profile(
+                &format!(
+                    "current-cluster: a\nclusters: [{{name: a, brokers: [x], schema-registry-url: 'https://sr', schema-registry: {{context: '{raw}'}}}}]"
+                ),
+                &Overrides::default(),
+            );
+            assert!(
+                p.schema_registry_config()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("schema-registry.context")
+            );
+            assert!(p.encoder_options().is_err());
+        }
     }
 
     #[test]

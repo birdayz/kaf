@@ -98,6 +98,52 @@ fn history_key_recovers_deleted_writers_and_opens_their_actions(cx: &mut TestApp
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn empty_deleted_history_renders_the_same_hint_in_every_mode(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    let empty = |req| Msg::SubjectDetail {
+        cluster: 1,
+        req,
+        name: SUBJECT.into(),
+        result: Ok(SubjectDetail::default()),
+    };
+    rig.view.update_in(cx, |app, w, cx| {
+        app.open_subject(SUBJECT, None, w, cx);
+        app.handle(empty(app.subject.as_ref().unwrap().req), cx);
+    });
+    cx.run_until_parked();
+    rig.drain();
+    let active =
+        "This subject has no active versions. Turn on Show deleted to see soft-deleted versions.";
+    let inclusive = "No versions were found, including soft-deleted versions. Check the subject and context. Versions may have been permanently deleted.";
+    assert!(cx.debug_bounds(active).is_some());
+    cx.simulate_keystrokes("h");
+    let [Cmd::SubjectDetail(1, req, name, true, None)]: [Cmd; 1] =
+        rig.drain_raw().try_into().unwrap()
+    else {
+        panic!("expected a deleted-inclusive history read");
+    };
+    assert_eq!(name, SUBJECT);
+    rig.view
+        .update_in(cx, |app, _, cx| app.handle(empty(req), cx));
+    for mode in [
+        SchemaMode::Schema,
+        SchemaMode::Contract,
+        SchemaMode::Unified,
+        SchemaMode::Split,
+    ] {
+        cx.run_until_parked();
+        rig.view.update_in(cx, |app, _, _| {
+            let st = app.subject.as_ref().unwrap();
+            assert!(st.mode == mode && st.show_deleted && !st.loading);
+        });
+        assert!(cx.debug_bounds(inclusive).is_some());
+        assert!(cx.debug_bounds(active).is_none());
+        cx.simulate_keystrokes("m");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn narrow_subject_wraps_actions_instead_of_clipping_them(cx: &mut TestAppContext) {
     let (rig, cx) = setup(cx, "dev");
     let name = format!("{SUBJECT}.{}-value", "settled.".repeat(16));
@@ -172,14 +218,14 @@ fn split_paints_long_replacements_inside_each_half(cx: &mut TestAppContext) {
         let divider = viewport.center().x;
         let tolerance = px(1.).scale(window.scale_factor());
         // Intra-line highlights are painted by GPUI's text layout itself.
-        // Both glyph runs are wider than their cells; the content masks, not
-        // merely the row bounds, must hide the overhang at the divider.
+        // Both sides must paint multiple continuations. Check the actual
+        // highlights as well as the masks: clipping alone loses text.
         let quads = window.painted_quads();
         for (color, left, right) in [
             (t.danger, viewport.left(), divider),
             (t.success, divider, viewport.right()),
         ] {
-            let mut overlong = false;
+            let mut rows = 0;
             for q in quads
                 .iter()
                 .filter(|q| q.background == color.opacity(0.32).into())
@@ -189,14 +235,122 @@ fn split_paints_long_replacements_inside_each_half(cx: &mut TestAppContext) {
                     mask.left() >= left - tolerance && mask.right() <= right + tolerance,
                     "paint mask {mask:?} escaped {left:?}..{right:?}"
                 );
-                overlong |= q.bounds.right() > right + tolerance;
+                assert!(
+                    q.bounds.left() >= mask.left() - tolerance
+                        && q.bounds.right() <= mask.right() + tolerance,
+                    "highlight {:?} clipped by {mask:?}",
+                    q.bounds
+                );
+                rows += 1;
             }
             assert!(
-                overlong,
-                "expected highlighted text extending past {right:?}"
+                rows > 1,
+                "expected multiple visible highlighted rows per side"
             );
         }
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn resizing_reflows_the_suffix_inside_each_text_pane(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    let version = |version, suffix: &str| {
+        SchemaVersion {
+        id: version,
+        version,
+        format: "json".into(),
+        schema: serde_json::json!({"title": format!("{} {suffix}", "a".repeat(90))}).to_string(),
+        contract: serde_json::to_string_pretty(&serde_json::json!({
+            "metadata":{"properties":{"note":format!("{} {} CONTRACT", "🌐".repeat(30), "a".repeat(90))}}
+        })).unwrap().into(),
+        ..Default::default()
+    }
+    };
+    let base = rig.view.update_in(cx, |app, w, cx| {
+        app.open_subject(SUBJECT, Some(2), w, cx);
+        let req = app.subject.as_ref().unwrap().req;
+        app.handle(
+            Msg::SubjectDetail {
+                cluster: 1,
+                req,
+                name: SUBJECT.into(),
+                result: Ok(SubjectDetail {
+                    versions: vec![version(1, "ORIGINAL"), version(2, "REPLACED")],
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        app.subject
+            .as_ref()
+            .unwrap()
+            .scroll
+            .0
+            .borrow()
+            .base_handle
+            .clone()
+    });
+    // These are selectors on the non-shrinking text elements themselves, not
+    // their containing rows. In a wide window the entire source line fits.
+    let wide = gpui::size(px(2400.), px(900.));
+    for (mode, suffixes) in [
+        (SchemaMode::Schema, &["sl:REPLACED\""][..]),
+        (SchemaMode::Contract, &["sl:CONTRACT\""][..]),
+        (SchemaMode::Unified, &["ul:ORIGINAL\"", "ul:REPLACED\""][..]),
+        (SchemaMode::Split, &["spl:ORIGINAL\"", "spr:REPLACED\""][..]),
+    ] {
+        cx.simulate_resize(wide);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(suffixes[0]).is_none());
+        cx.simulate_resize(gpui::size(px(900.), px(560.)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end");
+        let viewport = base.bounds();
+        rig.view.update_in(cx, |app, _, _| {
+            let st = app.subject.as_ref().unwrap();
+            assert!(st.mode == mode);
+            let joined =
+                |lines: &[schemas::Cell]| lines.iter().map(|c| c.text.as_str()).collect::<String>();
+            assert_eq!(
+                joined(&st.schema_lines),
+                schemas::pretty("json", &st.version().unwrap().schema).replace('\n', "")
+            );
+            let old: String = st
+                .split
+                .iter()
+                .filter_map(|(l, _)| l.as_ref().map(|c| c.text.as_str()))
+                .collect();
+            let new: String = st
+                .split
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().map(|c| c.text.as_str()))
+                .collect();
+            assert_eq!(new, joined(&st.schema_lines));
+            assert_eq!(old, new.replace("REPLACED", "ORIGINAL"));
+        });
+        for &suffix in suffixes {
+            let bounds = cx.debug_bounds(suffix).expect(suffix);
+            let left = if suffix.starts_with("spr:") {
+                viewport.center().x
+            } else {
+                viewport.left()
+            };
+            let right = if suffix.starts_with("spl:") {
+                viewport.center().x
+            } else {
+                viewport.right()
+            };
+            assert!(
+                bounds.left() >= left
+                    && bounds.right() <= right
+                    && bounds.top() >= viewport.top()
+                    && bounds.bottom() <= viewport.bottom(),
+                "{suffix}: {bounds:?} outside {viewport:?}"
+            );
+        }
+        cx.simulate_keystrokes("m");
+    }
 }
 
 #[gpui::test]
@@ -270,8 +424,17 @@ fn keyboard_reads_the_last_line_without_changing_the_writer(cx: &mut TestAppCont
             step > px(0.) && step < viewport.size.height,
             "page must overlap: {step:?}, {viewport:?}"
         );
+        cx.simulate_keystrokes("pagedown");
+        let next = -base.offset().y - step;
+        assert!(
+            next > px(0.) && next < viewport.size.height,
+            "second page must advance and overlap: {next:?}"
+        );
         cx.simulate_keystrokes("pageup");
-        assert_eq!(base.offset().y, px(0.));
+        assert_eq!(-base.offset().y, step);
+        rig.view.update_in(cx, |app, _, _| {
+            assert_eq!(app.subject.as_ref().unwrap().version().unwrap().version, 2);
+        });
         cx.simulate_keystrokes("end");
         cx.run_until_parked();
         assert_eq!(scroll.is_scrolled_to_end(), Some(true), "{last}");
@@ -310,6 +473,87 @@ fn keyboard_reads_the_last_line_without_changing_the_writer(cx: &mut TestAppCont
                 app.subject.as_ref().unwrap().version().unwrap().version,
                 expected,
                 "{keys}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn writer_change_resets_text_but_diff_jumps_to_the_late_change(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    let writer = |n| {
+        let mut v = long_schema(45);
+        v.schema = v.schema.replace("CHANGED", &format!("writer-{n}"));
+        v.version = n;
+        v.id = n;
+        let props: serde_json::Value = serde_json::from_str(&v.schema).unwrap();
+        v.contract =
+            serde_json::to_string_pretty(&serde_json::json!({"metadata":{"properties":props}}))
+                .unwrap()
+                .into();
+        v
+    };
+    let base = rig.view.update_in(cx, |app, w, cx| {
+        app.open_subject(SUBJECT, Some(2), w, cx);
+        let req = app.subject.as_ref().unwrap().req;
+        app.handle(
+            Msg::SubjectDetail {
+                cluster: 1,
+                req,
+                name: SUBJECT.into(),
+                result: Ok(SubjectDetail {
+                    versions: (1..=3).map(writer).collect(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        app.subject
+            .as_ref()
+            .unwrap()
+            .scroll
+            .0
+            .borrow()
+            .base_handle
+            .clone()
+    });
+    cx.simulate_resize(gpui::size(px(900.), px(560.)));
+    cx.run_until_parked();
+    // Leave the full diff enabled: its first change is well below the fold.
+    cx.simulate_keystrokes("m m v m m");
+    for (mode, scroll, switch, version) in [
+        (SchemaMode::Schema, "end", "up", 3),
+        (SchemaMode::Contract, "t pagedown", "down", 2),
+    ] {
+        cx.simulate_keystrokes(scroll);
+        assert!(base.offset().y < px(0.));
+        cx.simulate_keystrokes(switch);
+        rig.view.update_in(cx, |app, _, _| {
+            let st = app.subject.as_ref().unwrap();
+            assert!(st.mode == mode && st.diff_full);
+            assert_eq!(st.version().unwrap().version, version);
+            assert!(st.change_starts[0] > 30);
+        });
+        assert_eq!(base.offset().y, px(0.));
+        if cfg!(debug_assertions) {
+            assert_eq!(cx.debug_bounds("sl-0").unwrap().top(), base.bounds().top());
+        }
+    }
+    for keys in ["m", "home n", "m", "home p"] {
+        cx.simulate_keystrokes(keys);
+        rig.view.update_in(cx, |app, w, cx| {
+            let st = app.subject.as_ref().unwrap();
+            assert!(st.diff_full && st.change_starts.len() == 1);
+            assert!(-base.offset().y > base.bounds().size.height);
+            let highlight = cx.global::<Theme>().success.opacity(0.32);
+            let viewport = base.bounds().scale(w.scale_factor());
+            assert!(
+                w.painted_quads().iter().any(|q| {
+                    q.background == highlight.into()
+                        && q.bounds.top() >= viewport.top()
+                        && q.bounds.bottom() <= viewport.bottom()
+                }),
+                "{keys}: expected replacement in view"
             );
         });
     }

@@ -72,8 +72,8 @@ impl Compiled {
         guid: uuid::Uuid,
         context: &str,
     ) -> Result<(String, std::sync::Arc<Schema>), CodecError> {
+        let mut ctx = crate::subject::parse_context(context).map_err(CodecError::Usage)?;
         let mut schema = reg.schema_by_guid(guid).await?;
-        let mut ctx = context.to_owned();
         Self::verify_guid(
             reg,
             guid,
@@ -154,6 +154,17 @@ impl Compiled {
         schema: &mut Schema,
         local: Option<&Schema>,
     ) -> Result<(), CodecError> {
+        Self::verify_version(reg, context, id, schema, local, None).await
+    }
+
+    pub(crate) async fn verify_version(
+        reg: &RegistryClient,
+        context: &str,
+        id: i32,
+        schema: &mut Schema,
+        local: Option<&Schema>,
+        version: Option<(&crate::registry::VersionBinding<'_>, i32)>,
+    ) -> Result<(), CodecError> {
         // A malformed GUID or a later failed lookup must not discard a rule
         // learned for the requested ID, even on a previously cached writer.
         let protected = Contract::enabled(schema.rule_set.as_ref())
@@ -185,13 +196,20 @@ impl Compiled {
         // establish a new link. Reconcile rules even on an identity error.
         let agreed = Self::agreed_guid(guid, &aliases);
         let result = Self::reconcile(schema, &aliases);
-        reg.protect(
-            context,
-            Some(id),
-            agreed.as_ref().ok().copied().flatten(),
-            protected || Contract::enabled(schema.rule_set.as_ref()),
-            format,
-        );
+        let protected = protected || Contract::enabled(schema.rule_set.as_ref());
+        let alias = agreed.as_ref().ok().copied().flatten();
+        if let (Some(pin), Some(guid)) = (version, alias) {
+            reg.confirm_version_alias(
+                pin,
+                id,
+                guid,
+                protected,
+                schema.schema_type,
+                result.is_ok(),
+            )?;
+        } else {
+            reg.protect(context, Some(id), alias, protected, format);
+        }
         if agreed.is_err() || result.is_err() {
             reg.protection_conflict(context, id);
         }
@@ -260,7 +278,9 @@ impl Compiled {
     /// bindings separately and compile both against the same dependencies.
     pub fn same_writer(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Json(a), Self::Json(b)) => a.schema() == b.schema(),
+            (Self::Json(a), Self::Json(b)) => {
+                crate::json_schema::same_writer(a.schema(), b.schema())
+            }
             (Self::Avro(a), Self::Avro(b)) => {
                 matches!((serde_json::to_value(a.schema()), serde_json::to_value(b.schema())), (Ok(a), Ok(b)) if a == b)
             }

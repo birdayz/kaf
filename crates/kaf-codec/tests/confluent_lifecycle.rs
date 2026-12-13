@@ -135,9 +135,14 @@ async fn exercise_overrides(
     );
     assert_eq!(client.mode(subject, false).await.unwrap(), "READWRITE");
     client.delete_mode(address).await.unwrap();
+    // A repeated DELETE gets 40401 even though the subject still exists.
+    // Unlike the GET below, this is not a confirmed missing-override code.
+    let message = api_error(client.delete_mode(address).await, 40401);
+    assert!(message.contains("setting or subject"));
     api_error(client.mode(subject, false).await, 40409);
     assert_eq!(client.mode(subject, true).await.unwrap(), "READWRITE");
     client.delete_compatibility_level(address).await.unwrap();
+    api_error(client.delete_compatibility_level(address).await, 40401);
     api_error(client.compatibility_level(subject, false).await, 40408);
     assert_eq!(
         client.compatibility_level(subject, true).await.unwrap(),

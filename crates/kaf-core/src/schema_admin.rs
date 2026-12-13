@@ -24,28 +24,70 @@ pub const COMPAT_LEVELS: &[&str] = &[
 ];
 pub const MODES: &[&str] = &["READWRITE", "READONLY", "READONLY_OVERRIDE", "IMPORT"];
 
-/// Effective compatibility of a context root (`None`: global/default context).
-/// Some registries answer 404 for an unset named-context root despite
-/// `defaultToGlobal`: retry the global level then, but never on denial or
-/// any other error. Returns `None` when unknown.
-pub async fn effective_compatibility(
-    reg: &RegistryClient,
-    root: Option<&Subject>,
-) -> Option<String> {
-    match reg.compatibility_level(root, true).await {
-        Err(e) if root.is_some() && e.is_not_found() => {
-            reg.compatibility_level(None, false).await.ok()
-        }
-        result => result.ok(),
-    }
+/// A registry override. The two endpoints have different not-configured
+/// codes; a missing resource or route is not an instruction to inherit.
+#[derive(Clone, Copy)]
+pub enum SettingKind {
+    Compat,
+    Mode,
 }
 
-/// Effective mode of a context root; same fallback rules as
-/// [`effective_compatibility`].
-pub async fn effective_mode(reg: &RegistryClient, root: Option<&Subject>) -> Option<String> {
-    match reg.mode(root, true).await {
-        Err(e) if root.is_some() && e.is_not_found() => reg.mode(None, false).await.ok(),
-        result => result.ok(),
+impl SettingKind {
+    fn unset(self, e: &RegistryError) -> bool {
+        let code = match self {
+            Self::Compat => 40408,
+            Self::Mode => 40409,
+        };
+        e.is_not_found() && e.error_code() == Some(code)
+    }
+
+    /// Reset an override, including one that is already absent.
+    pub async fn clear(self, reg: &RegistryClient, target: &Subject) -> Result<(), RegistryError> {
+        let result = match self {
+            Self::Compat => reg.delete_compatibility_level(target).await,
+            Self::Mode => reg.delete_mode(target).await,
+        };
+        match result {
+            Err(e) if self.unset(&e) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn read(
+        self,
+        reg: &RegistryClient,
+        target: Option<&Subject>,
+        inherit: bool,
+    ) -> Result<String, RegistryError> {
+        match self {
+            Self::Compat => reg.compatibility_level(target, inherit).await,
+            Self::Mode => reg.mode(target, inherit).await,
+        }
+    }
+
+    /// Read only this level. None means the registry confirmed no override.
+    pub async fn own(
+        self,
+        reg: &RegistryClient,
+        target: Option<&Subject>,
+    ) -> Result<Option<String>, RegistryError> {
+        match self.read(reg, target, false).await {
+            Err(e) if target.is_some() && self.unset(&e) => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    /// Older registries can return the missing-override code despite
+    /// defaultToGlobal. Retry the global level only in that case.
+    pub async fn effective(
+        self,
+        reg: &RegistryClient,
+        target: Option<&Subject>,
+    ) -> Result<String, RegistryError> {
+        match self.read(reg, target, true).await {
+            Err(e) if target.is_some() && self.unset(&e) => self.read(reg, None, false).await,
+            other => other,
+        }
     }
 }
 
@@ -223,23 +265,16 @@ fn yes(text: &str) -> Result<bool, String> {
 
 fn subject(name: &str) -> Result<Subject, String> {
     let target = Subject::parse_checked(name, None)?;
-    if target.name.trim().is_empty()
-        || name.trim() != name
-        || (name != target.qualified()
-            && !(target.is_default_context() && name == format!(":.:{}", target.name)))
-    {
+    if target.name.trim().is_empty() || name.trim() != name {
         return Err("Enter a subject name, not a context.".into());
     }
     Ok(target)
 }
 
 fn context(s: &str) -> Result<Option<&str>, String> {
-    if matches!(s, "" | ".")
-        || (s.starts_with('.')
-            && !s.starts_with("..")
-            && !s.contains([':', '/', '\\'])
-            && s.trim() == s)
-    {
+    // Blank means all/original contexts in the transfer forms. A settings
+    // target must be canonical so a default alias cannot become global.
+    if s.is_empty() || (s.starts_with('.') && kaf_codec::subject::parse_context(s).is_ok()) {
         Ok(optional(s))
     } else {
         Err("Enter a context such as .billing or . for the default context.".into())
@@ -326,7 +361,7 @@ impl SchemaAction {
                     let v = reg
                         .registration_version(&target, &schema, normalize, &result)
                         .await
-                        .ok()
+                        .map_err(error)?
                         .map_or_else(String::new, |v| format!(" v{v}"));
                     let guid = result
                         .guid
@@ -453,16 +488,12 @@ async fn setting(
     }
     if value == "INHERIT" {
         let t = target.ok_or("A global setting cannot inherit.")?;
-        let result = if mode {
-            reg.delete_mode(t).await
+        let setting = if mode {
+            SettingKind::Mode
         } else {
-            reg.delete_compatibility_level(t).await
+            SettingKind::Compat
         };
-        if let Err(e) = result
-            && e.error_code() != Some(if mode { 40409 } else { 40408 })
-        {
-            return Err(error(e));
-        }
+        setting.clear(reg, t).await.map_err(error)?;
         return Ok(format!("{scope} {name} now inherits its setting."));
     }
     if !choices.contains(&value.as_str()) {

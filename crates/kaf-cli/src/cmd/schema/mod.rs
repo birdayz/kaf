@@ -16,11 +16,11 @@ use kaf_core::codec::registry::{
     SubjectVersionInfo, SubjectVersionRef,
 };
 use kaf_core::codec::subject::{
-    DEFAULT_CONTEXT, Subject, SubjectVersion, Version, glob_match, normalize_context,
+    DEFAULT_CONTEXT, Subject, SubjectVersion, Version, glob_match, parse_context,
 };
 use kaf_core::codec::wire::SchemaId;
 use kaf_core::codec::{CodecError, Compiled};
-use kaf_core::schema_admin::{COMPAT_LEVELS, MODES};
+use kaf_core::schema_admin::{COMPAT_LEVELS, MODES, SettingKind};
 use kaf_core::schema_file;
 use kaf_core::schema_registry::{display_metadata, display_rules};
 use serde::Serialize;
@@ -217,6 +217,10 @@ impl Sr<'_> {
 }
 
 fn connect<'a>(ctx: &'a Ctx, context: Option<&str>) -> anyhow::Result<Sr<'a>> {
+    let context = context
+        .map(parse_context)
+        .transpose()
+        .map_err(|e| anyhow!("--context: {e}"))?;
     let profile = ctx.profile()?;
     let reg = ctx.registry()?.ok_or_else(|| {
         anyhow!(
@@ -224,11 +228,8 @@ fn connect<'a>(ctx: &'a Ctx, context: Option<&str>) -> anyhow::Result<Sr<'a>> {
             profile.display_name()
         )
     })?;
-    let context = match context {
-        Some(c) => Some(normalize_context(c)),
-        None if reg.context() != DEFAULT_CONTEXT => Some(reg.context().to_string()),
-        None => None,
-    };
+    let context =
+        context.or_else(|| (reg.context() != DEFAULT_CONTEXT).then(|| reg.context().to_string()));
     Ok(Sr { ctx, reg, context })
 }
 
@@ -586,7 +587,7 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
             })?;
         let ctx = sr.id_context();
         let s = reg.schema_by_id(&ctx, n).await.map_err(|e| {
-            if e.is_not_found() {
+            if e.is_schema_not_found() {
                 let message = format!("{e}; schema IDs are unique per context, try --context");
                 crate::exit::with_message(e, message)
             } else {
@@ -793,8 +794,7 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
         res.version = sr
             .reg
             .registration_version(&subject, &schema, a.normalize, &r)
-            .await
-            .ok();
+            .await?;
     }
     let out = sr.out();
     out.object(&res, |w| {
@@ -1061,12 +1061,6 @@ struct Setting {
     source: String,
 }
 
-#[derive(Clone, Copy)]
-enum SettingKind {
-    Compat,
-    Mode,
-}
-
 fn validate_choice(
     v: Option<String>,
     choices: &[&str],
@@ -1107,18 +1101,6 @@ async fn mode(
     setting(sr, SettingKind::Mode, subject, set, unset, force).await
 }
 
-async fn read_setting(
-    reg: &RegistryClient,
-    kind: SettingKind,
-    target: Option<&Subject>,
-    inherit: bool,
-) -> Result<String, RegistryError> {
-    match kind {
-        SettingKind::Compat => reg.compatibility_level(target, inherit).await,
-        SettingKind::Mode => reg.mode(target, inherit).await,
-    }
-}
-
 async fn setting(
     sr: &Sr<'_>,
     kind: SettingKind,
@@ -1131,7 +1113,11 @@ async fn setting(
     // Without a subject: the context level with a context, else global.
     let target = match subject {
         Some(s) => Some(sr.subject(s)?),
-        None => sr.context.as_deref().map(Subject::context_root),
+        None => sr
+            .context
+            .as_deref()
+            .filter(|c| *c != DEFAULT_CONTEXT)
+            .map(Subject::context_root),
     };
     let level = |t: Option<&Subject>| match t {
         Some(s) if !s.name.is_empty() => "subject",
@@ -1153,29 +1139,11 @@ async fn setting(
         (value, level(target.as_ref()))
     } else {
         if unset && let Some(t) = &target {
-            let r = match kind {
-                SettingKind::Compat => reg.delete_compatibility_level(t).await,
-                SettingKind::Mode => reg.delete_mode(t).await,
-            };
-            match r {
-                Ok(()) => {}
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e.into()),
-            }
+            kind.clear(reg, t).await?;
         }
-        // The effective value and where it comes from.
-        match read_setting(reg, kind, target.as_ref(), false).await {
-            Ok(v) => (v, level(target.as_ref())),
-            Err(e) if e.is_not_found() && target.is_some() => {
-                match read_setting(reg, kind, target.as_ref(), true).await {
-                    Ok(v) => (v, "global"),
-                    Err(e) if e.is_not_found() => {
-                        (read_setting(reg, kind, None, false).await?, "global")
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Err(e) => return Err(e.into()),
+        match kind.own(reg, target.as_ref()).await? {
+            Some(v) => (v, level(target.as_ref())),
+            None => (kind.effective(reg, target.as_ref()).await?, "global"),
         }
     };
     let res = Setting {

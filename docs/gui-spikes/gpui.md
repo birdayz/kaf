@@ -79,9 +79,14 @@ versions, even when no active version remains. Press `t` for contract details or
 cycle through Schema, Contract, Diff and Side by side. In either diff view, `b` switches
 between Previous and Latest, `v` toggles unchanged lines and `n` or `p` moves between changes.
 
-Use Page Up / Page Down to scroll the text and Home / End to reach its first or last line.
-These keys keep the selected version. To change versions, use ↑ / ↓ or `k` / `j`,
-Shift+Page Up / Shift+Page Down for a page of versions, or `g` / `G` for newest / oldest.
+Long lines wrap to fit each pane. Use Page Up / Page Down to scroll the text and Home / End
+to reach its first or last line. These keys keep the selected version. To change versions,
+use ↑ / ↓ or `k` / `j`, Shift+Page Up / Shift+Page Down for a page of versions, or `g` / `G`
+for the newest / oldest loaded version.
+
+The version list shows the 60 most recent versions plus any older writer you opened
+directly. For example, `kaf desktop --subject orders-value@2` pins version 2. Previous
+can compare against a version outside this list.
 
 Press `a` to open registry actions. Select an action, fill in the fields and
 press Ctrl+Enter (Cmd+Enter on macOS). Registry changes require typed confirmation.
@@ -103,8 +108,8 @@ The app refuses resets while the group has active members.
 - When a broker stream reaches one million records or a 512 MiB buffer budget, the app stops
   loading records and shows a notice. Buffered records remain available. This is not a
   limit on process memory.
-- Exercised on Linux/Wayland only (sway). X11 is built but not tested; Windows and macOS are not
-  exercised. Client-side window decorations (for example on GNOME) are untested.
+- Interactive testing covers Linux on Wayland (sway). Linux CI checks startup and error exits
+  on X11 with Xvfb. Windows, macOS and client-side window decorations remain untested interactively.
 - Not verified with a screen reader, and input methods (IME) are not tested. The text field is a
   small single-line input: no undo/redo, word movement, or multi-line.
 - The editor accepts up to 16 KiB per field. For larger records use `kaf produce`.

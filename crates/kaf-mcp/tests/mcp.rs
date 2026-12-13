@@ -835,6 +835,19 @@ async fn ambiguous_schema_targets_are_rejected_before_mcp_lookups_or_writes() {
         assert!(text(&deleted).contains("ambiguous subject"), "{deleted:?}");
         assert!(server.recorded.requests.lock().unwrap().is_empty());
     }
+    for padded in [" dep", "dep ", " :.other:dep", ":.:dep "] {
+        for tool in ["register_schema", "check_compatibility"] {
+            let mut args = json!({"subject":":.:orders", "schema":"\"int\"",
+                "references":[{"name":"X", "subject":padded, "version":1}]});
+            if tool == "register_schema" {
+                args["dry_run"] = json!(false);
+            }
+            let result = call(&c, tool, args).await;
+            assert_eq!(result.is_error, Some(true), "{padded:?}");
+            assert!(text(&result).contains("ambiguous subject"), "{result:?}");
+            assert!(server.recorded.requests.lock().unwrap().is_empty());
+        }
+    }
     for bad in [
         ":..:orders",
         ":..billing:orders",
@@ -871,19 +884,32 @@ async fn ambiguous_schema_targets_are_rejected_before_mcp_lookups_or_writes() {
 #[tokio::test]
 async fn schema_tools_distinguish_missing_subjects_from_failed_prerequisites() {
     use kaf_testkit::registry::{route, serve};
-    for (status, body, missing) in [
+    for (status, body, lookup_miss, new_subject) in [
         (
             404,
             r#"{"error_code":40401,"message":"Subject not found"}"#,
+            true,
             true,
         ),
         (
             404,
             r#"{"error_code":40402,"message":"Version not found"}"#,
             false,
+            false,
         ),
-        (404, "route not found", false),
-        (403, r#"{"error_code":40401,"message":"Denied"}"#, false),
+        (
+            404,
+            r#"{"error_code":40403,"message":"Schema not found"}"#,
+            true,
+            false,
+        ),
+        (404, "route not found", false, false),
+        (
+            403,
+            r#"{"error_code":40401,"message":"Denied"}"#,
+            false,
+            false,
+        ),
     ] {
         let server = serve(vec![
             route("POST", "/subjects/lookup", status, body),
@@ -941,29 +967,41 @@ async fn schema_tools_distinguish_missing_subjects_from_failed_prerequisites() {
         assert_eq!(check.is_error, Some(true));
         assert_eq!(
             text(&check).contains("register_schema creates it"),
-            missing,
+            new_subject,
             "{}",
             text(&check)
         );
-        if missing {
+        let assert_failure = |result: &CallToolResult| {
+            let message = text(result);
+            assert_eq!(result.is_error, Some(true), "{message}");
+            assert!(message.contains(&format!("HTTP {status}")), "{message}");
+            assert!(!message.contains("register_schema creates it"), "{message}");
+            if status == 403 {
+                assert!(message.contains("40401"), "{message}");
+                let lower = message.to_lowercase();
+                assert!(
+                    !lower.contains("subject not found") && !lower.contains("no such subject"),
+                    "{message}"
+                );
+            }
+        };
+        if lookup_miss {
             assert_eq!(ok(&registration)["registered"], true);
+        } else {
+            assert_failure(&registration);
+        }
+        if new_subject {
             assert_eq!(ok(&dry_run)["registered"], false);
             assert!(ok(&dry_run)["compatible"].is_null());
         } else {
-            for result in [&registration, &dry_run, &check] {
-                assert_eq!(result.is_error, Some(true), "{}", text(result));
-                assert!(
-                    text(result).contains(&format!("HTTP {status}")),
-                    "{}",
-                    text(result)
-                );
-            }
+            assert_failure(&dry_run);
+            assert_failure(&check);
         }
         let reqs = requests(&server);
         assert_eq!(reqs.matches("POST /subjects/lookup ").count(), 1, "{reqs}");
         assert_eq!(
             reqs.matches("POST /subjects/lookup/versions ").count(),
-            usize::from(missing),
+            usize::from(lookup_miss),
             "{reqs}"
         );
         assert_eq!(
@@ -1113,7 +1151,7 @@ async fn default_context_subjects_round_trip_under_a_named_context() {
     let reg = ok(&call(
         &c,
         "register_schema",
-        json!({"subject": ":.:orders", "schema": "\"string\"", "dry_run": true}),
+        json!({"subject": ":.:orders", "schema": got["schema"], "references": got["references"], "dry_run": true}),
     )
     .await);
     assert_eq!(reg["subject"], ":.:orders", "{reg}");
@@ -1139,6 +1177,20 @@ async fn default_context_subjects_round_trip_under_a_named_context() {
     let reqs = m.recorded.requests.lock().unwrap().join("\n");
     assert!(!reqs.contains("billing:orders"), "{reqs}");
     assert!(!reqs.contains("DELETE"), "{reqs}");
+}
+
+/// Broker, registry and cleanup guard of the live tests, or the common skip
+/// diagnostic (CI detects skips by it).
+fn live_registry() -> Option<(String, String, kaf_testkit::Cleanup)> {
+    let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let (Some(brokers), Some(registry)) =
+        (var("KAF_TEST_BROKERS"), var("KAF_TEST_SCHEMA_REGISTRY"))
+    else {
+        eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
+        return None;
+    };
+    let guard = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
+    Some((brokers, registry, guard))
 }
 
 fn billing_cfg(url: &str) -> String {
@@ -1281,6 +1333,51 @@ async fn references_of_another_context_owner_round_trip() {
     assert!(!reqs.contains(":.billing:"), "{reqs}");
 }
 
+/// A pinned version that is missing must not suggest registering it; only the
+/// latest-version check of a new subject does.
+#[tokio::test]
+async fn pinned_compatibility_miss_does_not_recommend_registration() {
+    use kaf_testkit::registry::serve_with;
+    let m = serve_with(|_, _, _, _| {
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject 'orders' not found."}"#.into(),
+            vec![],
+        )
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let pinned = call(
+        &c,
+        "check_compatibility",
+        json!({"subject": ":.:orders", "schema": "\"string\"", "version": "3"}),
+    )
+    .await;
+    assert_eq!(pinned.is_error, Some(true));
+    assert!(text(&pinned).contains("not found"), "{}", text(&pinned));
+    assert!(
+        !text(&pinned).contains("register_schema"),
+        "{}",
+        text(&pinned)
+    );
+    let latest = call(
+        &c,
+        "check_compatibility",
+        json!({"subject": ":.:orders", "schema": "\"string\""}),
+    )
+    .await;
+    assert!(
+        text(&latest).contains("register_schema creates it"),
+        "{}",
+        text(&latest)
+    );
+    let reqs = requests(&m).replace("%3A", ":");
+    assert!(
+        reqs.contains("POST /compatibility/subjects/orders/versions/3"),
+        "{reqs}"
+    );
+}
+
 /// A default-context reference of a named owner keeps its explicit qualifier,
 /// and the returned array is a valid input: the POST body is unchanged.
 #[tokio::test]
@@ -1329,13 +1426,29 @@ async fn explicit_default_reference_round_trips_into_check_compatibility() {
     )
     .await);
     assert_eq!(chk["compatible"], true, "{chk}");
-    let reqs = requests(&m);
-    let post = reqs
-        .split("\n\n")
-        .find(|r| r.contains("POST /compatibility/"))
-        .map(str::to_string)
-        .unwrap_or_else(|| reqs.clone());
-    assert!(reqs.contains(r#""subject":":.:dep""#), "{post}\n{reqs}");
+    // Exactly one POST, to the named owner, carrying the original bindings.
+    let posts: Vec<String> = m
+        .recorded
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with("POST "))
+        .cloned()
+        .collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let line = posts[0].lines().next().unwrap().replace("%3A", ":");
+    assert!(
+        line.starts_with("POST /compatibility/subjects/:.billing:orders/versions/latest"),
+        "{line}"
+    );
+    let body = posts[0].split("\r\n\r\n").nth(1).unwrap();
+    let sent: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        sent["references"],
+        json!([{"name":"d.proto","subject":":.:dep","version":1}]),
+        "{body}"
+    );
 }
 
 /// When the active-versions read fails for anything but a missing
@@ -1392,18 +1505,9 @@ async fn permanent_delete_needs_a_trustworthy_active_versions_read() {
 /// the default context in get_schema.
 #[tokio::test]
 async fn record_schema_subjects_round_trip_under_a_named_context_live() {
-    let (Some(brokers), Some(registry)) = (
-        std::env::var("KAF_TEST_BROKERS")
-            .ok()
-            .filter(|v| !v.is_empty()),
-        std::env::var("KAF_TEST_SCHEMA_REGISTRY")
-            .ok()
-            .filter(|v| !v.is_empty()),
-    ) else {
-        eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
+    let Some((brokers, registry, guard)) = live_registry() else {
         return;
     };
-    let guard = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
     let topic = guard.topic(kaf_testkit::unique("mcp-it-ctx"));
     let (ksub, vsub) = (
         guard.subject(format!("{topic}-key")),
@@ -1465,19 +1569,10 @@ async fn record_schema_subjects_round_trip_under_a_named_context_live() {
 
 #[tokio::test]
 async fn schema_tools_and_decoding_against_registry() {
-    let (Some(brokers), Some(registry)) = (
-        std::env::var("KAF_TEST_BROKERS")
-            .ok()
-            .filter(|v| !v.is_empty()),
-        std::env::var("KAF_TEST_SCHEMA_REGISTRY")
-            .ok()
-            .filter(|v| !v.is_empty()),
-    ) else {
-        eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
+    // Deletes the topic and subjects when the test ends, also on failure.
+    let Some((brokers, registry, guard)) = live_registry() else {
         return;
     };
-    // Deletes the topic and subjects when the test ends, also on failure.
-    let guard = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
     let sel = Selection {
         brokers: Some(vec![brokers]),
         schema_registry: Some(registry),

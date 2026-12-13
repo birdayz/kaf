@@ -7,7 +7,7 @@ use kaf_codec::{
     Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
     Subject,
 };
-use kaf_testkit::registry::{Mock, Route, route, serve};
+use kaf_testkit::registry::{Mock, Route, route, serve, serve_with};
 use serde_json::{Value, json};
 
 const G: &str = "01010101-0101-0101-0101-010101010101";
@@ -484,11 +484,22 @@ async fn files_must_match_the_writer_even_without_a_guid_or_when_only_the_format
                 .from_file("t", &file, None, register, false, None)
                 .await
                 .unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("schema file and registry returned conflicting writer schemas"),
-                "{err}"
-            );
+            if !register || format_only {
+                assert!(
+                    matches!(
+                        err.registry(),
+                        Some(kaf_codec::RegistryError::WriterConflict(_))
+                    ),
+                    "{err}"
+                );
+            } else {
+                // An ID-only registration needs the numeric read to see this conflict.
+                assert!(
+                    err.to_string()
+                        .contains("schema file and registry returned conflicting writer schemas"),
+                    "{err}"
+                );
+            }
         }
     }
 }
@@ -981,11 +992,20 @@ async fn direct_writer_reads_and_submissions_recheck_the_mask_without_an_encoder
                     .await
                     .unwrap();
             }
-            "register" => {
-                client.register(&subject, &file, true).await.unwrap();
-            }
             _ => {
-                client.lookup(&subject, &file, true).await.unwrap();
+                let result = if operation == "register" {
+                    client.register(&subject, &file, true).await.map(|_| ())
+                } else {
+                    client.lookup(&subject, &file, true).await.map(|_| ())
+                };
+                if matches!(change, "none" | "id only") {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(kaf_codec::RegistryError::WriterConflict(_))),
+                        "{operation} {change}: {result:?}"
+                    );
+                }
             }
         }
         for header in [ID_HEADER, GUID_HEADER] {
@@ -1046,7 +1066,11 @@ fn leaf_version() -> Value {
     json!({"subject":"leaf","version":1,"id":8,"schemaType":"JSON","schema":LEAF})
 }
 
-async fn serve_dependency(direct: bool, leaf: &Value, mut routes: Vec<Route>) -> Mock {
+async fn serve_dependency(direct: bool, leaf: &Value, routes: Vec<Route>) -> Mock {
+    serve(dependency_routes(direct, leaf, routes)).await
+}
+
+fn dependency_routes(direct: bool, leaf: &Value, mut routes: Vec<Route>) -> Vec<Route> {
     let leaf_ref = json!({"name":"leaf.json","subject":"leaf","version":1});
     let middle = json!({"subject":"middle","version":1,"id":9,"schemaType":"JSON",
         "schema":r#"{"$ref":"leaf.json"}"#,"references":[leaf_ref]});
@@ -1076,7 +1100,7 @@ async fn serve_dependency(direct: bool, leaf: &Value, mut routes: Vec<Route>) ->
         ),
         route("GET", "/subjects/leaf/versions/1", 200, &leaf.to_string()),
     ]);
-    serve(routes).await
+    routes
 }
 
 fn parent_decoder(client: &Arc<RegistryClient>) -> Decoder {
@@ -1204,6 +1228,7 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
     for case in [
         "cached numeric",
         "verified alias",
+        "verified alias, same text",
         "same text",
         "matching",
         "omitted",
@@ -1261,7 +1286,17 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
             .await
             .unwrap();
         assert_cached_mask(&warm, GUID_HEADER, disputed_text, "after global lookup");
-        if case == "verified alias" {
+        if matches!(case, "verified alias" | "verified alias, same text") {
+            // No numeric GUID. The identical-text case isolates the verified
+            // alias check: even the bare subject claim cannot mask the parent.
+            assert_eq!(client.schema_by_id(".", 8).await.unwrap().guid, None);
+            client
+                .version(&Subject::new("alias"), kaf_codec::Version::Latest, false)
+                .await
+                .unwrap();
+            for header in [GUID_HEADER, ID_HEADER] {
+                assert_cached_mask(&warm, header, disputed_text, "before verification");
+            }
             let alias = encoder(&client, IdPlacement::Prefix)
                 .resolve("t", &sel("alias"), false, None)
                 .await
@@ -1276,6 +1311,174 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
             assert_cached_mask(&warm, header, whole, case);
             decode_frame(&fresh, header).await;
             assert_cached_mask(&fresh, header, whole, case);
+        }
+    }
+}
+
+const OTHER_GUID: &str = "03030303-0303-0303-0303-030303030303";
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+// Stop the first matching GET after it reaches the fake. A second request
+// can publish its reply before we release the first, without timing sleeps.
+fn response_gate() -> (
+    Arc<tokio::sync::Notify>,
+    std::sync::mpsc::Sender<()>,
+    impl Fn() -> bool,
+) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let (release, held) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some(held));
+    (started, release, move || {
+        let Some(held) = gate.lock().unwrap().take() else {
+            return false;
+        };
+        signal.notify_one();
+        tokio::task::block_in_place(|| held.recv_timeout(WAIT).unwrap());
+        true
+    })
+}
+
+fn numeric_leaf(guid: Option<&str>) -> kaf_testkit::registry::Response {
+    let mut reply = json!({"schemaType":"JSON","schema":LEAF});
+    if let Some(guid) = guid {
+        reply["guid"] = json!(guid);
+    }
+    (200, reply.to_string(), vec![])
+}
+
+async fn warm_parent(client: &Arc<RegistryClient>) -> Decoder {
+    let decoder = parent_decoder(client);
+    for header in [GUID_HEADER, ID_HEADER] {
+        decode_frame(&decoder, header).await;
+        assert_cached_mask(&decoder, header, false, "initially selective");
+    }
+    decoder
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
+    let a = Some(LEAF_GUID);
+    let b = Some(OTHER_GUID);
+    for (first, late) in [(b, a), (a, b), (a, a), (a, None), (b, None), (None, b)] {
+        let mut leaf = leaf_version();
+        leaf["guid"] = json!(LEAF_GUID);
+        let routes = dependency_routes(false, &leaf, vec![]);
+        let (started, release, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            if path == "/schemas/ids/8" {
+                return numeric_leaf(if hold() { late } else { first });
+            }
+            let route = routes
+                .iter()
+                .find(|r| r.method == method && r.path == path)
+                .unwrap();
+            route.responses[0].clone()
+        })
+        .await;
+        let client = reg(&server.url);
+        let warm = warm_parent(&client).await;
+        let reader = client.clone();
+        let delayed = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
+        tokio::time::timeout(WAIT, started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.schema_by_id(".", 8).await.unwrap().guid.as_deref(),
+            first
+        );
+        for header in [GUID_HEADER, ID_HEADER] {
+            assert_cached_mask(&warm, header, first == b, "first publication");
+        }
+        release.send(()).unwrap();
+        let result = delayed.await.unwrap();
+        if first.zip(late).is_some_and(|(x, y)| x != y) {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicting writers")
+            );
+        } else {
+            assert_eq!(result.unwrap().guid.as_deref(), late);
+        }
+        let whole = first == b || late == b;
+        for header in [GUID_HEADER, ID_HEADER] {
+            assert_cached_mask(&warm, header, whole, "late publication");
+        }
+        // Retry after eviction or read the retained GUID after an omission.
+        let retry = client.schema_by_id(".", 8).await.unwrap();
+        assert_eq!(retry.guid.as_deref(), first.or(late));
+        let fresh = parent_decoder(&client);
+        for header in [GUID_HEADER, ID_HEADER] {
+            assert_cached_mask(&warm, header, whole, "after retry");
+            decode_frame(&fresh, header).await;
+            assert_cached_mask(&fresh, header, whole, "fresh after retry");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_publication_and_version_alias_certification_check_each_other() {
+    for alias_first in [true, false] {
+        let mut leaf = leaf_version();
+        leaf["guid"] = json!(LEAF_GUID);
+        let routes = dependency_routes(true, &leaf, vec![]);
+        let (numeric_started, release_numeric, hold_numeric) = response_gate();
+        let (global_started, release_global, hold_global) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            if path == "/schemas/ids/8" {
+                return numeric_leaf(hold_numeric().then_some(OTHER_GUID));
+            }
+            if path == format!("/schemas/guids/{LEAF_GUID}") {
+                hold_global();
+                return numeric_leaf(Some(LEAF_GUID));
+            }
+            let route = routes
+                .iter()
+                .find(|r| r.method == method && r.path == path)
+                .unwrap();
+            route.responses[0].clone()
+        })
+        .await;
+        let client = reg(&server.url);
+        let warm = warm_parent(&client).await;
+        let reader = client.clone();
+        let numeric = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
+        tokio::time::timeout(WAIT, numeric_started.notified())
+            .await
+            .unwrap();
+        // A concurrent ID miss returns no GUID. The encoder must not rely on
+        // that omission if a concrete contradictory GUID publishes meanwhile.
+        let enc = encoder(&client, IdPlacement::Header);
+        let alias =
+            tokio::spawn(async move { enc.resolve("t", &sel("leaf@1"), false, None).await });
+        tokio::time::timeout(WAIT, global_started.notified())
+            .await
+            .unwrap();
+        if alias_first {
+            release_global.send(()).unwrap();
+            assert_eq!(
+                alias.await.unwrap().unwrap().info.guid.as_deref(),
+                Some(LEAF_GUID)
+            );
+            assert_cached_mask(&warm, ID_HEADER, false, "before conflicting GET");
+            release_numeric.send(()).unwrap();
+            let err = numeric.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+        } else {
+            release_numeric.send(()).unwrap();
+            assert_eq!(
+                numeric.await.unwrap().unwrap().guid.as_deref(),
+                Some(OTHER_GUID)
+            );
+            assert_cached_mask(&warm, ID_HEADER, true, "before stale certification");
+            release_global.send(()).unwrap();
+            let err = alias.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+        }
+        for header in [GUID_HEADER, ID_HEADER] {
+            assert_cached_mask(&warm, header, true, "after both publications");
         }
     }
 }
@@ -1331,6 +1534,15 @@ async fn imported_contracts_are_checked_on_initial_and_late_reads() {
                     let first = decode_frame(&warm, header).await;
                     assert_eq!(first.value == "<encrypted>", initial && whole, "{tagged}");
                     assert_cached_mask(&warm, header, initial && whole, field);
+                    let warnings = warm.take_warnings();
+                    assert_eq!(warnings.len(), 1, "{warnings:?}");
+                    let warning = &warnings[0];
+                    assert_eq!(
+                        warning.contains("whole payload"),
+                        initial && whole,
+                        "{warning}"
+                    );
+                    assert_eq!(warning.contains("city"), !(initial && whole), "{warning}");
                 }
                 if !initial {
                     client
@@ -1344,6 +1556,7 @@ async fn imported_contracts_are_checked_on_initial_and_late_reads() {
                     decode_frame(&fresh, header).await;
                     assert_cached_mask(&fresh, header, whole, field);
                 }
+                assert!(warm.take_warnings().is_empty());
             }
         }
     }
@@ -1762,6 +1975,68 @@ async fn confluent_registration_protects_already_decoded_id_and_guid() {
     }
 }
 
+// Captured from Redpanda by redpanda::json_schema_with_references_and_validation.
+// IDs and subjects are stable here; only the schema URI gains a leading slash.
+#[tokio::test]
+async fn redpanda_roots_a_file_reference_but_not_its_registry_binding() {
+    let source = r#"{"title":"User","type":"object","properties":{"name":{"type":"string"},"home":{"$ref":"address.json"}},"required":["name"]}"#;
+    let stored = r#"{"title":"User","type":"object","properties":{"name":{"type":"string"},"home":{"$ref":"/address.json"}},"required":["name"]}"#;
+    let city = r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#;
+    let mut file = NewSchema::new(SchemaType::Json, source);
+    file.references.push(Reference {
+        name: "address.json".into(),
+        subject: "address".into(),
+        version: 1,
+    });
+    for rename in [false, true] {
+        let submitted = json!({"schemaType":"JSON","schema":source,"references":file.references});
+        let mut numeric = json!({"schemaType":"JSON","schema":stored,"references":file.references});
+        if rename {
+            numeric["references"][0]["name"] = json!("/address.json");
+        }
+        let mock = serve_with(move |method, path, _, body| {
+            let mut reply = numeric.clone();
+            match (method, path) {
+                ("GET", "/subjects/address/versions/1") => reply = json!({"subject":"address","id":6,"version":1,"schemaType":"JSON","schema":city,"deleted":false}),
+                ("GET", "/schemas/ids/7") => (),
+                ("POST", "/subjects/t-value/versions" | "/subjects/t-value") => {
+                    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), submitted);
+                    reply["id"] = json!(7);
+                    reply["version"] = json!(1);
+                    if path == "/subjects/t-value" {
+                        reply["subject"] = json!("t-value");
+                        reply["deleted"] = json!(false);
+                    }
+                }
+                _ => return (500, String::new(), vec![]),
+            }
+            (200, reply.to_string(), vec![])
+        }).await;
+        let client = reg(&mock.url);
+        let enc = encoder(&client, IdPlacement::Prefix);
+        for register in [false, true] {
+            let result = enc.from_file("t", &file, None, register, false, None).await;
+            if rename {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("conflicting writer")
+                );
+                continue;
+            }
+            let writer = result.unwrap();
+            assert_eq!(writer.info.id, Some(7));
+            enc.encode(&writer, &json!({"name":"ada","home":{"city":"Berlin"}}))
+                .unwrap();
+            assert!(
+                enc.encode(&writer, &json!({"name":"ada","home":{}}))
+                    .is_err()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn normalized_files_keep_their_verified_identity() {
     for (ty,source,normalized,input) in [
@@ -1902,21 +2177,40 @@ async fn registration_alone_can_contradict_matching_reads_but_never_exposes_cont
         let file = NewSchema::new(SchemaType::Json, PII);
         let summary = client
             .register(&Subject::new("t-value"), &file, false)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(summary).unwrap(),
-            json!({"id":7,"guid":G,"version":1})
-        );
+            .await;
+        let writer_conflict = matches!(field, "schemaType" | "schema" | "references");
+        if writer_conflict {
+            let err = summary.unwrap_err();
+            assert!(
+                matches!(err, kaf_codec::RegistryError::WriterConflict(_)),
+                "{field}: {err}"
+            );
+            assert!(!format!("{err:?}").contains("private-123"));
+        } else {
+            assert_eq!(
+                serde_json::to_value(summary.unwrap()).unwrap(),
+                json!({"id":7,"guid":G,"version":1})
+            );
+        }
         let enc = encoder(&client, IdPlacement::Header);
         let error = enc
             .from_file("t", &file, None, true, false, None)
             .await
             .unwrap_err();
-        assert!(
-            error.to_string().contains(&format!("conflicting {reason}")),
-            "{field}: {error}"
-        );
+        if writer_conflict {
+            assert!(
+                matches!(
+                    error.registry(),
+                    Some(kaf_codec::RegistryError::WriterConflict(_))
+                ),
+                "{field}: {error}"
+            );
+        } else {
+            assert!(
+                error.to_string().contains(&format!("conflicting {reason}")),
+                "{field}: {error}"
+            );
+        }
         assert!(!error.to_string().contains("private-123"));
     }
 }

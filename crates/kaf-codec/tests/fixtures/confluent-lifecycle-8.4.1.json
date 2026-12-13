@@ -438,6 +438,15 @@
     }
   },
   {
+    "method": "DELETE",
+    "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' not found."
+    }
+  },
+  {
     "method": "GET",
     "path": "/mode/:.schema-it-lifecycle-1797104255105209052:address-value",
     "status": 404,
@@ -460,6 +469,15 @@
     "status": 200,
     "response": {
       "compatibilityLevel": "FULL_TRANSITIVE"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/config/:.schema-it-lifecycle-1797104255105209052:address-value",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-it-lifecycle-1797104255105209052:address-value' not found."
     }
   },
   {

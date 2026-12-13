@@ -14,6 +14,7 @@ use kaf_core::codec::{RegistryClient, Subject, Version};
 use kaf_core::plans::PlanStore;
 use kaf_core::profile::Profile;
 use kaf_core::record::partitioner::Strategy;
+use kaf_core::schema_admin::SettingKind;
 use kaf_core::schema_registry::{display_metadata, display_rules};
 use tokio::sync::mpsc;
 
@@ -937,8 +938,8 @@ async fn list_subjects_inner(
     let root = context
         .map(Subject::context_root)
         .filter(|s| !s.is_default_context());
-    let compatibility = kaf_core::schema_admin::effective_compatibility(&r, root.as_ref()).await;
-    let mode = kaf_core::schema_admin::effective_mode(&r, root.as_ref()).await;
+    let compatibility = SettingKind::Compat.effective(&r, root.as_ref()).await.ok();
+    let mode = SettingKind::Mode.effective(&r, root.as_ref()).await.ok();
     Ok(SubjectsSnapshot {
         url: r.url(),
         subjects,
@@ -1121,14 +1122,19 @@ async fn subject_detail_inner(
             extra_previous.insert(all[i + 1], row);
         }
     }
-    let own = r.compatibility_level(Some(&subject), false).await.ok();
+    let (compatibility, compatibility_own) = match SettingKind::Compat.own(&r, Some(&subject)).await
+    {
+        Ok(Some(own)) => (Some(own), true),
+        Ok(None) => (
+            SettingKind::Compat.effective(&r, Some(&subject)).await.ok(),
+            false,
+        ),
+        Err(_) => (None, false),
+    };
     Ok(SubjectDetail {
-        compatibility: match &own {
-            Some(c) => Some(c.clone()),
-            None => r.compatibility_level(Some(&subject), true).await.ok(),
-        },
-        compatibility_own: own.is_some(),
-        mode: r.mode(Some(&subject), true).await.ok(),
+        compatibility,
+        compatibility_own,
+        mode: SettingKind::Mode.effective(&r, Some(&subject)).await.ok(),
         versions,
         version_count: all.len(),
         extra_previous,

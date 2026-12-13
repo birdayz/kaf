@@ -99,7 +99,11 @@ pub fn code(e: &anyhow::Error) -> u8 {
                 _ => ERROR,
             };
         }
-        if let Some(RegistryError::Api { status, .. }) = cause.downcast_ref::<RegistryError>() {
+        // Includes a dependency GET required to verify a normalized writer.
+        if let Some(status) = cause
+            .downcast_ref::<RegistryError>()
+            .and_then(RegistryError::status)
+        {
             return match status {
                 404 => NOT_FOUND,
                 401 | 403 => AUTH,

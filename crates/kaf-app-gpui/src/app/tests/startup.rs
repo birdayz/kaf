@@ -434,3 +434,79 @@ fn startup_view_follows_neither_a_switch_nor_a_reconnect(cx: &mut TestAppContext
         });
     }
 }
+
+#[gpui::test]
+fn group_detail_failures_fail_a_scroll_benchmark_at_once(cx: &mut TestAppContext) {
+    for (error, why) in [
+        ("not authorized", "denied"),
+        ("group g no longer exists", "gone"),
+    ] {
+        let initial = started_on_dev(|i| i.group = Some("g".into()));
+        let (_rig, cx) = setup_with(cx, initial, Bench::Scroll);
+        cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+        _rig.view.update_in(cx, |app, w, cx| {
+            app.handle(
+                Msg::Status {
+                    cluster: 1,
+                    status: ok(),
+                },
+                cx,
+            );
+            app.drain_pending(w, cx);
+            assert!(app.view == View::GroupDetail, "{why}");
+            // Negative controls: still loading, and another group's answer.
+            assert!(!failed(cx), "{why}: loading is not a failure");
+            app.handle(
+                Msg::GroupDetail {
+                    cluster: 1,
+                    name: "other".into(),
+                    result: Err(error.into()),
+                },
+                cx,
+            );
+            app.drain_pending(w, cx);
+            assert!(!failed(cx), "{why}: unrelated group");
+            app.handle(
+                Msg::GroupDetail {
+                    cluster: 1,
+                    name: "g".into(),
+                    result: Err(error.into()),
+                },
+                cx,
+            );
+            app.drain_pending(w, cx);
+            // No clock advance: the cause is reported immediately.
+            assert!(failed(cx), "{why}");
+        });
+    }
+}
+
+#[gpui::test]
+fn normal_completion_keeps_a_running_benchmark_successful(cx: &mut TestAppContext) {
+    for (bench, name) in [(Bench::Scroll, "scroll"), (Bench::Tail, "tail")] {
+        for reason in [
+            crate::source::StopReason::Ended,
+            crate::source::StopReason::Limit {
+                records: 1,
+                bytes: 64,
+            },
+        ] {
+            let initial = started_on_dev(|i| i.topic = Some("orders".into()));
+            let (_rig, cx) = setup_with(cx, initial, bench);
+            cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+            _rig.view.update_in(cx, |app, _, cx| {
+                let session = stream_open(app, cx);
+                app.handle(Msg::Loaded { session }, cx);
+                assert!(app.bench_started.is_some(), "{name} started");
+                app.handle(Msg::Stopped { session, reason }, cx);
+                assert!(!failed(cx), "{name} {reason:?}");
+            });
+            // The startup watchdog no longer applies once the run started.
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(BENCH_START_TIMEOUT + Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|_, cx| assert!(!failed(cx), "{name} {reason:?} after the deadline"));
+        }
+    }
+}

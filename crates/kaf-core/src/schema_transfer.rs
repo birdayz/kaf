@@ -10,14 +10,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use kaf_codec::Compiled;
-use kaf_codec::registry::{
-    NewSchema, Reference, Registered, RegistryClient, RegistryError, SchemaType, SubjectVersionInfo,
-};
+use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryError, SchemaType};
 use kaf_codec::subject::{Subject, Version, glob_match};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::schema_file::reference;
 use crate::schema_registry::{display_metadata, display_rules};
@@ -375,99 +371,6 @@ pub struct Imported {
     pub status: &'static str,
 }
 
-// Multiple source versions can collapse to one destination version. Keep one
-// verified writer per destination pin, not just its number in the source map.
-struct DestinationPin<'a> {
-    id: i32,
-    guid: Option<Uuid>,
-    schema_type: SchemaType,
-    schema: &'a str,
-    references: Vec<Reference>,
-}
-
-impl DestinationPin<'_> {
-    async fn agrees(
-        &mut self,
-        reg: &RegistryClient,
-        context: &str,
-        submitted: &NewSchema,
-        registered: Option<&Registered>,
-        lookup: Option<&SubjectVersionInfo>,
-    ) -> bool {
-        // Missing GUIDs neither contradict nor erase an earlier observation.
-        for guid in [
-            registered.and_then(|r| r.guid.as_deref()),
-            lookup.and_then(|v| v.guid.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let Ok(guid) = Uuid::parse_str(guid) else {
-                return false;
-            };
-            if *self.guid.get_or_insert(guid) != guid {
-                return false;
-            }
-        }
-        let mut texts = HashSet::new();
-        for (kind, text, refs) in [
-            Some((
-                submitted.schema_type,
-                submitted.schema.as_str(),
-                submitted.references.as_slice(),
-            )),
-            registered.map(|r| r.writer_binding(submitted)),
-            lookup.map(|v| (v.schema_type, v.schema.as_str(), v.references.as_slice())),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if kind != self.schema_type || !same_bindings(context, &self.references, refs) {
-                return false;
-            }
-            if text != self.schema {
-                texts.insert(text);
-            }
-        }
-        // Registries can normalize schema text. Avoid compiling or fetching
-        // references for exact matches and JSON formatting differences.
-        if !texts.is_empty() && self.schema_type != SchemaType::Protobuf {
-            let Ok(root) = serde_json::from_str::<Value>(self.schema) else {
-                return false;
-            };
-            texts.retain(|text| !serde_json::from_str::<Value>(text).is_ok_and(|v| v == root));
-        }
-        if texts.is_empty() || self.schema_type == SchemaType::Json {
-            return texts.is_empty();
-        }
-        let Ok(refs) = reg.resolve_references(&self.references, context).await else {
-            return false;
-        };
-        let compile = |text| Compiled::compile(self.schema_type, text, &refs, "import");
-        let Ok(root) = compile(self.schema) else {
-            return false;
-        };
-        texts
-            .into_iter()
-            .all(|text| compile(text).is_ok_and(|other| root.same_writer(&other)))
-    }
-}
-
-// Reference order and relative spelling can change; names, qualified subjects
-// and the remapped version numbers must not.
-fn same_bindings(context: &str, a: &[Reference], b: &[Reference]) -> bool {
-    fn bindings<'a>(context: &str, refs: &'a [Reference]) -> Option<Vec<(&'a str, Subject, i32)>> {
-        let mut bindings = Vec::with_capacity(refs.len());
-        for r in refs {
-            let subject = Subject::parse_checked(&r.subject, Some(context)).ok()?;
-            bindings.push((r.name.as_str(), subject, r.version));
-        }
-        bindings.sort_unstable();
-        Some(bindings)
-    }
-    a == b || (a.len() == b.len() && bindings(context, a) == bindings(context, b))
-}
-
 /// Register non-deleted versions, or only look them up for a dry run. Passing
 /// a context relocates subjects; otherwise they keep their original context.
 /// Callers must check the profile's write policy before applying an import.
@@ -477,6 +380,15 @@ pub async fn import(
     dir: &Path,
     dry_run: bool,
 ) -> Result<Vec<Imported>, TransferError> {
+    let context = context
+        .map(kaf_codec::subject::parse_context)
+        .transpose()
+        .map_err(|reason| {
+            Invalid(format!(
+                "ambiguous subject or reference destination: {reason}"
+            ))
+        })?;
+    let context = context.as_deref();
     let dir = dir.to_owned();
     let ordered = tokio::task::spawn_blocking(move || import_order(read_export(&dir)?))
         .await
@@ -502,7 +414,7 @@ pub async fn import(
         .map(|r| (r.subject.as_str(), r.version))
         .collect();
     let mut versions = HashMap::new();
-    let mut pins = HashMap::new();
+    let mut writers = reg.writer_checks();
     let mut results = Vec::new();
     for e in &ordered {
         let key = (e.subject.as_str(), e.version);
@@ -529,10 +441,10 @@ pub async fn import(
             metadata: e.metadata.clone(),
             rule_set: e.rule_set.clone(),
         };
-        let mut lookup = if planned_dependency {
+        let lookup = if planned_dependency {
             None
         } else {
-            match reg.lookup(subject, &schema, false).await {
+            match writers.lookup(subject, &schema, false).await {
                 Ok(v) => Some(v),
                 Err(err) if err.is_lookup_miss() => None,
                 Err(err) => {
@@ -543,62 +455,44 @@ pub async fn import(
                 }
             }
         };
-        let (status, version, id, registered) = match (lookup.as_ref(), dry_run) {
-            (Some(v), _) => ("exists", Some(v.version), Some(v.id), None),
-            (None, true) => ("would-register", None, None, None),
+        let (status, version, id) = match (lookup, dry_run) {
+            (Some(v), _) => ("exists", Some(v.version), Some(v.id)),
+            (None, true) => ("would-register", None, None),
             (None, false) => {
-                let r = reg.register(subject, &schema, false).await.map_err(|err| {
-                    registry(
-                        format!("cannot register {}@{} as {subject}", e.subject, e.version),
-                        err,
-                    )
-                })?;
-                if r.version.is_none() {
-                    // Retain the follow-up writer and GUID, not just its number.
-                    lookup = match reg.lookup_registered(subject, &schema, false, &r).await {
-                        Ok(v) => Some(v),
-                        Err(err) if required.contains(&key) => {
-                            return Err(registry(
-                                format!(
-                                    "destination version of {}@{} is unknown; check the registered dependency and retry",
-                                    e.subject, e.version
-                                ),
-                                err,
-                            ));
-                        }
-                        Err(_) => None,
-                    };
-                }
-                let version = r.version.or_else(|| lookup.as_ref().map(|v| v.version));
-                ("registered", version, Some(r.id), Some(r))
+                let r = writers
+                    .register(subject, &schema, false)
+                    .await
+                    .map_err(|err| {
+                        registry(
+                            format!("cannot register {}@{} as {subject}", e.subject, e.version),
+                            err,
+                        )
+                    })?;
+                let version = match writers
+                    .registration_version(subject, &schema, false, &r)
+                    .await
+                {
+                    Ok(v) => Some(v),
+                    Err(err) if err.is_writer_error() => {
+                        return Err(registry(
+                            format!("cannot verify registered writer for {subject}"),
+                            err,
+                        ));
+                    }
+                    Err(err) if required.contains(&key) => {
+                        return Err(registry(
+                            format!(
+                                "destination version of {}@{} is unknown; check the registered dependency and retry",
+                                e.subject, e.version
+                            ),
+                            err,
+                        ));
+                    }
+                    Err(_) => None,
+                };
+                ("registered", version, Some(r.id))
             }
         };
-        if let (Some(version), Some(id)) = (version, id) {
-            let pin = pins
-                .entry((subject, version))
-                .or_insert_with(|| DestinationPin {
-                    id,
-                    guid: None,
-                    schema_type: e.schema_type,
-                    schema: &e.schema,
-                    references: schema.references.clone(),
-                });
-            if pin.id != id
-                || !pin
-                    .agrees(
-                        reg,
-                        &subject.context,
-                        &schema,
-                        registered.as_ref(),
-                        lookup.as_ref(),
-                    )
-                    .await
-            {
-                return Err(Invalid(format!(
-                    "conflicting writers for destination {subject}@{version}; check the registry and context"
-                )));
-            }
-        }
         versions.insert(key, version);
         results.push(Imported {
             subject: subject.qualified(),

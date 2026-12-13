@@ -255,6 +255,7 @@ async fn latest_check_requires_http_and_registry_codes_to_agree() {
     for (status, body) in [
         (403, r#"{"error_code":40401,"message":"Denied"}"#),
         (404, r#"{"error_code":40402,"message":"Version not found"}"#),
+        (404, r#"{"error_code":40403,"message":"Schema not found"}"#),
         (404, "no such route"),
     ] {
         let mock = serve(vec![route(

@@ -16,6 +16,7 @@ use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
 use crate::registry::{
     NewSchema, RegistryClient, RegistryError, Schema, SchemaType, SubjectVersionInfo,
+    VersionBinding,
 };
 use crate::subject::{Subject, SubjectVersion, Version};
 use crate::wire::{self, SchemaId};
@@ -333,6 +334,7 @@ impl Encoder {
                 Subject::parse(&name, Some(&ctx))
             }
         };
+        let binding = self.registry.version_binding(&subject)?;
         let (id, version, effective, unreadable) = if register {
             let r = self
                 .registry
@@ -357,12 +359,13 @@ impl Encoder {
                 metadata: r.metadata,
                 rule_set: r.rule_set,
             };
-            Compiled::verify_numeric(
+            Compiled::verify_version(
                 &self.registry,
                 &subject.context,
                 r.id,
                 &mut effective,
                 local.as_deref(),
+                r.version.map(|n| (&binding, n)),
             )
             .await?;
             (r.id, r.version, effective, local.is_none())
@@ -373,7 +376,7 @@ impl Encoder {
                 .await
             {
                 Ok(v) => {
-                    let effective = self.verified_version(&subject.context, &v).await?;
+                    let effective = self.verified_version(&binding, &v).await?;
                     (v.id, Some(v.version), effective, false)
                 }
                 Err(e) if e.is_lookup_miss() => {
@@ -435,17 +438,19 @@ impl Encoder {
 
     async fn verified_version(
         &self,
-        context: &str,
+        binding: &VersionBinding<'_>,
         version: &SubjectVersionInfo,
     ) -> Result<Schema, CodecError> {
+        let context = &binding.subject.context;
         let mut schema = version.to_schema();
         let local = self.local_writer(context, version.id).await?;
-        Compiled::verify_numeric(
+        Compiled::verify_version(
             &self.registry,
             context,
             version.id,
             &mut schema,
             local.as_deref(),
+            Some((binding, version.version)),
         )
         .await?;
         Ok(schema)
@@ -456,10 +461,11 @@ impl Encoder {
         subject: &Subject,
         version: Version,
     ) -> Result<(String, Schema, Option<String>, Option<i32>), CodecError> {
-        let v = self.registry.version(subject, version, false).await?;
+        let binding = self.registry.version_binding(subject)?;
+        let v = self.registry.writer_version(&binding, version).await?;
         Ok((
             subject.context.clone(),
-            self.verified_version(&subject.context, &v).await?,
+            self.verified_version(&binding, &v).await?,
             Some(v.subject.clone()),
             Some(v.version),
         ))

@@ -646,13 +646,34 @@ impl Decoder {
             .unwrap_or_else(|| {
                 Err("schema was not loaded (Decoder::prepare was not called)".into())
             });
-        if let Some(reg) = &self.registry
-            && let Some(masked) = lock(&self.aliases).fallback(id, cached.as_deref().ok(), reg)
-        {
-            self.warn_once(format!("alias {id}"), format!("schema {id} has incomplete or conflicting protection information; masking the whole payload"));
-            return Ok(Arc::new(masked));
+        let fallback = self
+            .registry
+            .as_ref()
+            .and_then(|reg| lock(&self.aliases).fallback(id, cached.as_deref().ok(), reg));
+        let (entry, reason) = match fallback {
+            Some(masked) => (
+                Arc::new(masked),
+                "incomplete or conflicting protection information",
+            ),
+            None => (cached?, "data-contract encryption rules"),
+        };
+        // References and aliases can invalidate the compiled field selection
+        // even before the first decode. Announce only the effective mask.
+        if let Some(c) = &entry.contract {
+            self.warn_once_with(format!("encrypted {id}"), || {
+                let scope = if c.payload {
+                    "the whole payload".into()
+                } else {
+                    c.fields
+                        .iter()
+                        .map(|p| p.escape_debug().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!("schema {id} has {reason}; kaf masks {scope} as {ENCRYPTED} and does not decrypt")
+            });
         }
-        cached
+        Ok(entry)
     }
 
     async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
@@ -727,20 +748,6 @@ impl Decoder {
             ),
             Err(e) => return Err(e),
         };
-        if let Some(c) = &contract {
-            let scope = if c.payload {
-                "the whole payload".into()
-            } else {
-                c.fields
-                    .iter()
-                    .map(|p| p.escape_debug().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            self.warn_once(format!("encrypted {id}"), format!(
-                "schema {id} has data-contract encryption rules; kaf masks {scope} as {ENCRYPTED} and does not decrypt"
-            ));
-        }
         Ok(Entry {
             format: schema.schema_type,
             compiled,
@@ -878,7 +885,12 @@ impl Decoder {
     }
 
     fn warn_once(&self, key: String, message: String) {
+        self.warn_once_with(key, || message);
+    }
+
+    fn warn_once_with(&self, key: String, message: impl FnOnce() -> String) {
         if lock(&self.warned).insert(key) {
+            let message = message();
             tracing::warn!("{message}");
             lock(&self.warnings).push(message);
         }

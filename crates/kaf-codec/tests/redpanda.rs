@@ -46,8 +46,10 @@ async fn json_schema_with_references_and_validation() {
     let Some((reg, guard)) = registry(".") else {
         return;
     };
-    let addr = Subject::new(guard.subject(unique("address")));
+    // Cleanup runs in registration order, including on panic. Delete the
+    // referencing writer first, or the registry rejects dependency deletion.
     let user = Subject::new(guard.subject(unique("user-value")));
+    let addr = Subject::new(guard.subject(unique("address")));
     let r = reg
         .register(
             &addr,
@@ -90,6 +92,16 @@ async fn json_schema_with_references_and_validation() {
     let ok = enc
         .encode(&schema, &json!({"name": "ada", "home": {"city": "Berlin"}}))
         .unwrap();
+    // Redpanda roots the $ref in the stored schema but keeps the original
+    // binding name. Both file paths must still identify the same writer.
+    for register in [false, true] {
+        let file = enc
+            .from_file("t", &s, Some(user.clone()), register, false, None)
+            .await
+            .unwrap();
+        let value = json!({"name": "ada", "home": {"city": "Berlin"}});
+        assert_eq!(enc.encode(&file, &value).unwrap(), ok);
+    }
     let bad = enc.encode(&schema, &json!({"name": "ada", "home": {}}));
     assert!(bad.unwrap_err().to_string().contains("city"));
 
@@ -174,8 +186,8 @@ async fn protobuf_references_nested_messages_and_compat() {
     let Some((reg, guard)) = registry(".") else {
         return;
     };
-    let money = Subject::new(guard.subject(unique("money")));
     let pay = Subject::new(guard.subject(unique("pay-value")));
+    let money = Subject::new(guard.subject(unique("money")));
     reg.register(
         &money,
         &NewSchema::new(

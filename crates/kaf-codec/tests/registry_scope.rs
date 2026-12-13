@@ -123,6 +123,59 @@ const INVALID_SUBJECTS: [&str; 9] = [
 ];
 
 #[tokio::test]
+async fn a_numeric_id_can_cross_contexts_only_on_an_explicit_schema_miss() {
+    for (status, body, missing) in [
+        (
+            404,
+            r#"{"error_code":40403,"message":"Schema 7 not found"}"#,
+            true,
+        ),
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#,
+            false,
+        ),
+        (
+            404,
+            r#"{"error_code":40402,"message":"Version not found"}"#,
+            false,
+        ),
+        (
+            404,
+            r#"{"error_code":404,"message":"HTTP 404 Not Found"}"#,
+            false,
+        ),
+        (404, "route not found", false),
+        (403, r#"{"error_code":40403,"message":"Denied"}"#, false),
+    ] {
+        let path = "/contexts/.billing/schemas/ids/7";
+        let mock = serve(vec![
+            route("GET", path, status, body),
+            // ID 7 can have a different writer in the default context.
+            route("GET", "/schemas/ids/7", 200, r#"{"schema":"\"string\""}"#),
+        ])
+        .await;
+        let mut cfg = RegistryConfig::new(&mock.url);
+        cfg.context = ".billing".into();
+        let client = RegistryClient::new(cfg).unwrap();
+        let result = client.schema_by_id_any_context(7).await;
+        if missing {
+            let (context, schema) = result.unwrap();
+            assert_eq!(context, ".");
+            assert_eq!(schema.schema, r#""string""#);
+        } else {
+            assert_eq!(result.unwrap_err().status(), Some(status));
+        }
+        let calls = mock.recorded.requests.lock().unwrap();
+        assert_eq!(calls.len(), 1 + usize::from(missing), "{status}: {body}");
+        assert!(calls[0].starts_with(&format!("GET {path} ")));
+        if missing {
+            assert!(calls[1].starts_with("GET /schemas/ids/7 "));
+        }
+    }
+}
+
+#[tokio::test]
 async fn id_links_use_the_resolved_context_and_preserve_distinct_versions() {
     let mut links = vec![
         json!({"subject":"charge","version":1}),

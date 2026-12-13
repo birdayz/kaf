@@ -73,6 +73,281 @@ fn requests(mock: &Mock, paths: &[&str]) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn even_the_first_lookup_registration_or_recovery_must_bind_the_submitted_writer() {
+    let tmp = backup(1, SCHEMA);
+    for (field, value) in [
+        ("schema", json!(CHANGED)),
+        ("guid", json!("private-malformed-guid")),
+        (
+            "references",
+            json!([{"name":"urn:base","subject":":.:base","version":1}]),
+        ),
+    ] {
+        let mut reply = found();
+        reply[field] = value;
+        let body = reply.to_string();
+        for (register, recovery) in [(false, false), (true, false), (true, true)] {
+            let mut paths = vec![LOOKUP];
+            let mut routes = vec![];
+            if register {
+                paths.push(REGISTER);
+                let mut lookup = route("POST", LOOKUP, 404, r#"{"error_code":40403}"#);
+                if recovery {
+                    paths.push(LOOKUP);
+                    lookup.responses.push_back((200, body.clone(), vec![]));
+                }
+                routes.push(lookup);
+                routes.push(route(
+                    "POST",
+                    REGISTER,
+                    200,
+                    if recovery { r#"{"id":7}"# } else { &body },
+                ));
+            } else {
+                routes.push(route("POST", LOOKUP, 200, &body));
+            }
+            let mock = serve(routes).await;
+            let err = import(&client(&mock), Some("dst"), tmp.path(), false)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("conflicting writers for destination :.dst:dep@5"),
+                "{err}"
+            );
+            assert!(!format!("{err:?}").contains("private-"));
+            requests(&mock, &paths);
+        }
+    }
+}
+
+#[tokio::test]
+async fn binding_order_is_incidental_but_import_names_are_not() {
+    let tmp = backup(1, SCHEMA);
+    let path = tmp.path().join("dep/v1.json");
+    let mut entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    entry["references"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"urn:two","subject":"two","version":2}));
+    fs::write(path, entry.to_string()).unwrap();
+    for name in ["urn:two", "urn:changed"] {
+        let mut reply = found();
+        reply["references"] = json!([
+            {"name":name,"subject":"two","version":2},
+            {"name":"urn:base","subject":"base","version":1}
+        ]);
+        let mock = serve(vec![
+            route("POST", LOOKUP, 200, &reply.to_string()),
+            route("POST", PARENT, 404, r#"{"error_code":40401}"#),
+        ])
+        .await;
+        let result = import(&client(&mock), Some("dst"), tmp.path(), true).await;
+        let reqs = mock.recorded.requests.lock().unwrap();
+        assert!(reqs[0].starts_with(&format!("POST {LOOKUP} ")));
+        if name == "urn:two" {
+            assert_eq!(result.unwrap()[1].status, "would-register");
+            assert_eq!(reqs.len(), 2);
+            assert!(reqs[1].starts_with(&format!("POST {PARENT} ")));
+            let body: Value =
+                serde_json::from_str(reqs[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["references"][0]["version"], 5);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicting writers")
+            );
+            assert_eq!(reqs.len(), 1);
+        }
+    }
+}
+
+// A provider can rewrite both Avro names and Protobuf layout. In either
+// format the normalized root has to compile against the same dependency tree.
+#[tokio::test]
+async fn normalized_writers_verify_every_remapped_dependency_before_the_parent() {
+    for (kind, leaf, dep, middle, normalized, changed, leaf_name, dep_name) in [
+        (
+            "PROTOBUF",
+            r#"syntax="proto3"; message Leaf { string city=1; }"#,
+            r#"syntax="proto3"; import "leaf.proto"; message Dep { Leaf to=1; }"#,
+            r#"syntax="proto3"; import "dep.proto"; message Middle { Dep to=1; }"#,
+            r#"syntax = "proto3"; import "dep.proto"; message Middle { Dep to = 1; }"#,
+            r#"syntax = "proto3"; import "dep.proto"; message Middle { Dep to = 2; }"#,
+            "leaf.proto",
+            "dep.proto",
+        ),
+        (
+            "AVRO",
+            r#"{"type":"record","name":"shop.Leaf","fields":[{"name":"city","type":"string"}]}"#,
+            r#"{"type":"record","name":"shop.Dep","fields":[{"name":"to","type":"shop.Leaf"}]}"#,
+            r#"{"type":"record","name":"shop.Middle","fields":[{"name":"to","type":"shop.Dep"},{"name":"cost","type":{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}}]}"#,
+            r#"{"type":"record","name":"Middle","namespace":"shop","fields":[{"name":"to","type":"Dep"},{"name":"cost","type":{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}}]}"#,
+            r#"{"type":"record","name":"Middle","namespace":"shop","fields":[{"name":"to","type":"Dep"},{"name":"cost","type":{"type":"bytes","logicalType":"decimal","precision":6,"scale":3}}]}"#,
+            "shop.Leaf",
+            "shop.Dep",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let refs = |name: &str, subject: &str, version| json!([{"name":name,"subject":subject,"version":version}]);
+        let (parent, middle_name) = if kind == "AVRO" {
+            (
+                r#"{"type":"record","name":"shop.Parent","fields":[{"name":"order","type":"shop.Middle"}]}"#,
+                "shop.Middle",
+            )
+        } else {
+            (
+                r#"syntax="proto3"; import "middle.proto"; message Parent { Middle order=1; }"#,
+                "middle.proto",
+            )
+        };
+        for (subject, schema, references) in [
+            ("leaf", leaf, json!([])),
+            ("dep", dep, refs(leaf_name, "leaf", 1)),
+            ("middle", middle, refs(dep_name, "dep", 1)),
+            ("parent", parent, refs(middle_name, "middle", 1)),
+        ] {
+            let row = json!({"subject":subject,"version":1,"id":1,"schema_type":kind,"schema":schema,"references":references});
+            let dir = tmp.path().join(subject);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("v1.json"), row.to_string()).unwrap();
+        }
+        let first = json!({"subject":":.dst:leaf","id":7,"version":5,"schemaType":kind,"schema":leaf,"guid":GUID});
+        let second = json!({"subject":":.dst:dep","id":8,"version":6,"schemaType":kind,"schema":dep,"references":refs(leaf_name,"leaf",5)});
+        for case in [
+            "equivalent",
+            "changed",
+            "malformed",
+            "forbidden",
+            "missing",
+            "wrong id",
+            "cached guid",
+            "different leaf",
+        ] {
+            let mut returned = first.clone();
+            let mut dependency = second.clone();
+            let mut text = normalized;
+            let mut status = 200;
+            match case {
+                // The GET itself can return a normalized spelling. Verify it
+                // against only its child bindings, without another GET.
+                "equivalent" => {
+                    dependency["schema"] = if kind == "AVRO" {
+                        json!(
+                            r#"{"type":"record","name":"Dep","namespace":"shop","fields":[{"name":"to","type":"Leaf"}]}"#
+                        )
+                    } else {
+                        json!(dep.replace("to=1", "to = 1"))
+                    }
+                }
+                "changed" => text = changed,
+                "malformed" => text = r#""private-malformed-schema""#,
+                "forbidden" => status = 403,
+                "missing" => status = 404,
+                "wrong id" => dependency["id"] = json!(80),
+                "cached guid" => returned["guid"] = json!(OTHER),
+                "different leaf" => returned["schema"] = json!(leaf.replace("city", "region")),
+                _ => {}
+            }
+            if status != 200 {
+                returned = json!({"error_code":if status==403 {40301} else {40401},"message":"private-value"});
+            }
+            let reply = json!({"subject":":.dst:middle","id":9,"version":7,"schemaType":kind,"schema":text,"references":refs(dep_name,"dep",6)});
+            let mock = serve(vec![
+                route("POST", "/subjects/:.dst:leaf", 200, &first.to_string()),
+                route("POST", LOOKUP, 200, &second.to_string()),
+                route("POST", "/subjects/:.dst:middle", 200, &reply.to_string()),
+                route(
+                    "GET",
+                    "/subjects/:.dst:dep/versions/6",
+                    200,
+                    &dependency.to_string(),
+                ),
+                route(
+                    "GET",
+                    "/subjects/:.dst:leaf/versions/5",
+                    status,
+                    &returned.to_string(),
+                ),
+                route("POST", PARENT, 404, r#"{"error_code":40401}"#),
+                route(
+                    "POST",
+                    "/subjects/:.dst:parent/versions",
+                    200,
+                    r#"{"id":11,"version":1}"#,
+                ),
+            ])
+            .await;
+            let reg = client(&mock);
+            let mut paths = vec![];
+            if case == "cached guid" {
+                reg.version(
+                    &kaf_codec::Subject::in_context("leaf", "dst"),
+                    kaf_codec::Version::Number(5),
+                    false,
+                )
+                .await
+                .unwrap();
+                paths.push("GET /subjects/:.dst:leaf/versions/5 ");
+            }
+            paths.extend([
+                "POST /subjects/:.dst:leaf ",
+                "POST /subjects/:.dst:dep ",
+                "POST /subjects/:.dst:middle ",
+                "GET /subjects/:.dst:dep/versions/6 ",
+            ]);
+            if case != "cached guid" {
+                paths.push("GET /subjects/:.dst:leaf/versions/5 ");
+            }
+            let result = import(&reg, Some("dst"), tmp.path(), false).await;
+            if case == "equivalent" {
+                assert_eq!(result.unwrap()[3].status, "registered");
+                paths.extend([
+                    "POST /subjects/:.dst:parent ",
+                    "POST /subjects/:.dst:parent/versions ",
+                ]);
+            } else {
+                let err = result.unwrap_err();
+                assert!(!format!("{err:?}").contains("private-"));
+                let reason = match case {
+                    "forbidden" | "missing" => {
+                        let cause = std::error::Error::source(&err)
+                            .unwrap()
+                            .downcast_ref::<kaf_codec::RegistryError>()
+                            .unwrap();
+                        assert_eq!(cause.status(), Some(status));
+                        assert_eq!(cause.is_auth(), status == 403);
+                        assert!(!cause.is_lookup_miss());
+                        if status == 403 {
+                            "HTTP 403, error 40301"
+                        } else {
+                            "HTTP 404, error 40401"
+                        }
+                    }
+                    "malformed" => "cannot compile writer",
+                    "wrong id" => "conflicting writers for destination :.dst:dep@6",
+                    "changed" => "conflicting writers for destination :.dst:middle@7",
+                    _ => "conflicting writers for destination :.dst:leaf@5",
+                };
+                assert!(err.to_string().contains(reason), "{kind} {case}: {err}");
+            }
+            let reqs = mock.recorded.requests.lock().unwrap();
+            assert_eq!(reqs.len(), paths.len(), "{kind} {case}: {reqs:?}");
+            for (request, path) in reqs.iter().zip(paths) {
+                assert!(request.starts_with(path), "{kind} {case}: {request}");
+                if path == "POST /subjects/:.dst:middle " {
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(body["references"], refs(dep_name, ":.dst:dep", 6));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn conflicting_lookup_or_registration_stops_before_the_parent() {
     let tmp = backup(2, SCHEMA);
     for (field, changed) in [

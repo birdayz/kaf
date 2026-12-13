@@ -224,7 +224,7 @@ impl Registered {
     /// Writer returned by registration, filling only omitted fields from the
     /// request. An explicit empty reference list is evidence, not an omission.
     /// This does not verify that the returned writer matches the request.
-    pub fn writer_binding<'a>(
+    pub(super) fn writer_binding<'a>(
         &'a self,
         submitted: &'a NewSchema,
     ) -> (SchemaType, &'a str, &'a [Reference]) {
