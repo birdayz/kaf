@@ -18,10 +18,14 @@ use serde_json::{Value, json};
 mod registry;
 use registry::client;
 
+#[path = "codec_identity/closure.rs"]
+mod closure;
+
 const DEP: &str = r#"{"type":"record","name":"D","fields":[{"name":"x","type":"int"}]}"#;
 const ROOT: &str = r#"{"type":"record","name":"R","fields":[{"name":"d","type":"D"}]}"#;
 const GUID_A: &str = "01010101-0101-0101-0101-010101010101";
 const GUID_B: &str = "02020202-0202-0202-0202-020202020202";
+const GUID_C: &str = "03030303-0303-0303-0303-030303030303";
 /// The dependency's schema ID.
 const DEP_ID: i32 = 3;
 
@@ -85,6 +89,12 @@ fn owner(id: i32, reply_guid: Option<&'static str>, numeric_guid: Option<&'stati
 /// `dep_subject` is how the owner's reference names the dependency (qualified
 /// for another context).
 async fn serve_world(owner: Owner, dep: &Dep, dep_subject: &'static str) -> Mock {
+    serve_world_late(owner, dep, dep_subject, guid(None)).await
+}
+
+/// Like [`serve_world`]; `late` is a GUID the owner gains later, shown by its
+/// subject reads and its numeric read once set.
+async fn serve_world_late(owner: Owner, dep: &Dep, dep_subject: &'static str, late: Guid) -> Mock {
     let dep = dep.clone();
     let refs = json!([{"name":"D","subject":dep_subject,"version":1}]);
     let dep_path = format!("/subjects/{dep_subject}/versions/1");
@@ -95,10 +105,10 @@ async fn serve_world(owner: Owner, dep: &Dep, dep_subject: &'static str) -> Mock
     let owner_guids = owner_guid.map(|g| format!("/schemas/guids/{g}"));
     serve_with(move |method, path, _, _| {
         let ok = |v: Value| (200, v.to_string(), vec![]);
-        let owner_doc = |guid| {
+        let owner_doc = |guid: Option<&'static str>| {
             with_guid(
                 json!({"subject":"s","version":1,"id":owner.id,"schema":ROOT,"references":refs}),
-                guid,
+                guid.or(read(&late)),
             )
         };
         match (method, path) {
@@ -116,7 +126,7 @@ async fn serve_world(owner: Owner, dep: &Dep, dep_subject: &'static str) -> Mock
             }
             ("GET", p) if p == owner_ids => ok(with_guid(
                 json!({"schema":ROOT,"references":refs}),
-                owner.numeric_guid,
+                owner.numeric_guid.or(read(&late)),
             )),
             ("GET", p) if p == dep_ids => ok(with_guid(json!({"schema":DEP}), read(&dep.numeric))),
             ("GET", p) if owner.global && Some(p) == owner_guids.as_deref() => ok(with_guid(
@@ -400,7 +410,7 @@ async fn a_held_file_encoder_checks_a_dependency_guid_learned_later() {
 /// A key file encoder and a value selector share one client. The value is
 /// the dependency itself, by subject (dep@1) or by ID; its numeric read supplies
 /// a GUID its numbered document omitted. A GUID distinct from the key's keeps
-/// the key usable; the key's own GUID fails it.
+/// the key usable; the key's own GUID fails it. Both selectors' outcomes count.
 #[tokio::test]
 async fn a_key_and_value_pair_share_one_dependency() {
     for selector in ["dep@1", "id:3"] {
@@ -421,12 +431,161 @@ async fn a_key_and_value_pair_share_one_dependency() {
                 accepted,
                 "{selector} key, learned={learned}"
             );
-            if accepted && selector == "dep@1" {
+            if accepted {
                 let out = enc.encode(&value.unwrap(), &json!({"x": 1})).unwrap();
-                assert_eq!(wire_guid(&out.bytes).to_string(), learned);
-            } else if !accepted {
+                assert_eq!(wire_guid(&out.bytes).to_string(), learned, "{selector}");
+            } else {
                 assert_conflict(&key_result.unwrap_err());
+                if let Err(e) = value {
+                    assert_conflict(&e);
+                }
             }
+        }
+    }
+}
+
+/// Two live sources for the dependency's GUID must agree: the numeric read
+/// (published by resolving the child) and a later latest GET. The owner stays
+/// at B throughout, so a key only fails when the sources disagree with each
+/// other, not because the child collides with the owner.
+#[tokio::test]
+async fn a_held_key_needs_the_numeric_and_version_guids_to_agree() {
+    for (latest, agrees) in [(GUID_A, true), (GUID_C, false)] {
+        let d = dep(None);
+        let o = owner(5, Some(GUID_B), None);
+        let server = serve_world(o, &d, "dep").await;
+        let reg = client(&server);
+        let enc = encoder(&reg, &o);
+        let key = from_file(&enc, false, true, "dep").await.unwrap();
+        *d.numeric.lock().unwrap() = Some(GUID_A);
+        let value = enc
+            .resolve(
+                "t",
+                &SchemaSelector::parse("id:3", None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let out = enc.encode(&value, &json!({"x": 1})).unwrap();
+        assert_eq!(wire_guid(&out.bytes).to_string(), GUID_A);
+        assert!(enc.encode(&key, &record()).is_ok());
+        *d.guid.lock().unwrap() = Some(latest);
+        let seen = reg
+            .version(&Subject::new("dep"), Version::Latest, false)
+            .await;
+        let key_result = enc.encode(&key, &record());
+        assert_eq!(key_result.is_ok(), agrees, "latest={latest}: {seen:?}");
+        if let Err(e) = key_result {
+            assert_conflict(&e);
+        }
+    }
+}
+
+/// The numeric read says B for the dependency while its version document says
+/// A. Whichever is learned first, an owner at B cannot be certified, and a
+/// consistent control (both A) works.
+#[tokio::test]
+async fn a_version_guid_cannot_hide_a_contradicting_numeric_guid() {
+    // Numeric first, then the owner is resolved.
+    for (numeric, accepted) in [(GUID_B, false), (GUID_A, true)] {
+        let d = dep(Some(GUID_A));
+        *d.numeric.lock().unwrap() = Some(numeric);
+        let o = owner(5, Some(GUID_B), None);
+        let server = serve_world(o, &d, "dep").await;
+        let reg = client(&server);
+        reg.schema_by_id(".", DEP_ID).await.unwrap();
+        let enc = encoder(&reg, &o);
+        for subject_selector in [true, false] {
+            let result = if subject_selector {
+                let s = SchemaSelector::parse("s", None).unwrap();
+                enc.resolve("t", &s, false, None).await
+            } else {
+                from_file(&enc, false, false, "dep").await
+            };
+            match (result, accepted) {
+                (Ok(schema), true) => {
+                    let out = enc.encode(&schema, &record()).unwrap();
+                    assert_eq!(wire_guid(&out.bytes).to_string(), GUID_B);
+                }
+                (Err(e), false) => assert_conflict(&e),
+                (other, _) => panic!("numeric={numeric}: {:?}", other.err()),
+            }
+        }
+    }
+    // The owner first, then the contradicting numeric read: the held writer fails.
+    for (numeric, holds) in [(GUID_B, false), (GUID_A, true)] {
+        let d = dep(Some(GUID_A));
+        let o = owner(5, Some(GUID_B), None);
+        let server = serve_world(o, &d, "dep").await;
+        let reg = client(&server);
+        let enc = encoder(&reg, &o);
+        let held = from_file(&enc, false, false, "dep").await.unwrap();
+        assert!(enc.encode(&held, &record()).is_ok());
+        *d.numeric.lock().unwrap() = Some(numeric);
+        // A contradicting numeric read may be refused outright; either way the
+        // held writer must not survive it.
+        let read = reg.schema_by_id(".", DEP_ID).await;
+        if holds {
+            read.unwrap();
+        }
+        let result = enc.encode(&held, &record());
+        assert_eq!(result.is_ok(), holds, "numeric={numeric}: {result:?}");
+        if let Err(e) = result {
+            assert_conflict(&e);
+        }
+    }
+}
+
+/// A held owner that had no GUID learns one (a later latest GET): equal to its
+/// child's GUID the writer and the reader stop; distinct, both keep working
+/// and the wire bytes do not change.
+#[tokio::test]
+async fn a_held_owner_that_learns_its_guid_later_is_checked_against_its_child() {
+    let none: Vec<(String, Option<Vec<u8>>)> = vec![];
+    for (learned, collides) in [(GUID_A, true), (GUID_B, false)] {
+        let late = guid(None);
+        let d = dep(Some(GUID_A));
+        let o = owner(5, None, None);
+        let server = serve_world_late(o, &d, "dep", late.clone()).await;
+        let reg = client(&server);
+        let enc = encoder(&reg, &o);
+        let writer = enc
+            .resolve("t", &SchemaSelector::parse("s", None).unwrap(), false, None)
+            .await
+            .unwrap();
+        let before = enc.encode(&writer, &record()).unwrap();
+        let decoder = Decoder::new(
+            Some(reg.clone()),
+            DecoderOptions {
+                value: DecodeAs::Avro,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let frame = before.bytes.clone();
+        assert_eq!(
+            decoder
+                .decode("t", &none, &frame, false)
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            record_value()
+        );
+        *late.lock().unwrap() = Some(learned);
+        reg.version(&Subject::new("s"), Version::Latest, false)
+            .await
+            .unwrap();
+        let again = enc.encode(&writer, &record());
+        let read = decoder.decode("t", &none, &frame, false).await;
+        if collides {
+            assert_conflict(&again.unwrap_err());
+            assert_conflict(&read.unwrap_err());
+        } else {
+            assert_eq!(again.unwrap().bytes, before.bytes, "wire bytes unchanged");
+            assert_eq!(read.unwrap().unwrap().value, record_value());
         }
     }
 }

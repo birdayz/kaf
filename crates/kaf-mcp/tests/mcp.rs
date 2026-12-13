@@ -30,6 +30,8 @@ mod schema_compatibility;
 mod schema_dependency_retry;
 #[path = "mcp/schema_lists.rs"]
 mod schema_lists;
+#[path = "mcp/schema_registration.rs"]
+mod schema_registration;
 
 async fn connect_server(server: KafServer) -> Client {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
@@ -1366,7 +1368,7 @@ fn assert_delete_trace(m: &kaf_testkit::registry::Mock, targets: &[&str]) {
 fn assert_uncertain_delete(t: &str, why: &str) {
     assert!(t.contains("may already have been applied"), "{why}: {t}");
     assert!(
-        t.contains("delete_schema (permanent=true, dry_run=true) without a version")
+        t.contains("delete_schema (permanent=true, dry_run=true) with no version")
             && t.contains("explicit version number")
             && t.contains("never repeat \"latest\""),
         "{why}: {t}"
@@ -1443,6 +1445,29 @@ async fn delete_outcomes_are_classified_by_what_the_registry_knew() {
         !gets.is_empty() && gets.iter().all(|l| l == &expected),
         "{gets:?}"
     );
+}
+
+/// The DELETE of version 2 succeeds but reports another or no version: the
+/// registry may have changed, so the outcome is uncertain and not repeated.
+#[tokio::test]
+async fn wrong_numbered_delete_receipts_are_uncertain() {
+    for (why, receipt) in [("other version", "3"), ("zero", "0"), ("negative", "-1")] {
+        let m = delete_registry(move |_| (200, receipt.into(), vec![])).await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+        let t = failed(&call(&c, "delete_schema", delete_latest()).await, why);
+        // The registry's own message says "before retrying", so the generic
+        // uncertainty helper (which forbids the word) does not apply.
+        assert!(t.contains("unexpected deleted version"), "{why}: {t}");
+        assert!(t.contains("may already have been applied"), "{why}: {t}");
+        assert!(
+            t.contains("explicit version number") && t.contains("never repeat \"latest\""),
+            "{why}: {t}"
+        );
+        for wrong in ["diagnose", "get_schema"] {
+            assert!(!t.contains(wrong), "{why}: {t}");
+        }
+        assert_delete_trace(&m, &["/subjects/orders/versions/2"]);
+    }
 }
 
 #[tokio::test]
@@ -1552,9 +1577,103 @@ async fn subject_delete_reports_the_final_receipt_not_the_preview() {
         let args = json!({"subject":":.:orders", "permanent":permanent, "dry_run":false});
         let r = call(&c, "delete_schema", args).await;
         assert_delete_trace(&m, targets);
-        assert_eq!(ok(&r)["versions"], versions);
+        let data = ok(&r);
+        assert_eq!(data["versions"], versions);
+        assert_eq!(data["total"], versions.as_array().unwrap().len());
+        assert_eq!(data["truncated"], false);
         assert_eq!(text(&r), summary);
     }
+}
+
+#[tokio::test]
+async fn a_short_text_summary_does_not_truncate_a_receipt_that_fits() {
+    let receipt: Vec<i32> = (1..=100_000).collect();
+    let body = serde_json::to_string(&receipt).unwrap();
+    let m = kaf_testkit::registry::serve_with(move |method, target, _, _| match (method, target) {
+        ("GET", ORDER_HISTORY | ORDER_ACTIVE) | ("DELETE", "/subjects/orders") => {
+            (200, body.clone(), vec![])
+        }
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let reply = call(
+        &c,
+        "delete_schema",
+        json!({"subject":":.:orders", "dry_run":false}),
+    )
+    .await;
+    assert_delete_trace(&m, &["/subjects/orders"]);
+    let data = ok(&reply);
+    assert_eq!(data["total"], receipt.len());
+    assert_eq!(data["truncated"], false);
+    assert_eq!(data["versions"].as_array().unwrap().len(), receipt.len());
+    assert_eq!(data["versions"][99_999], 100_000);
+    assert!(text(&reply).contains("and 99980 more (100000 in all)"));
+}
+
+/// A whole-subject purge can return more than 1 MiB of versions. Its
+/// receipt must not become an error suggesting that the caller retry.
+#[tokio::test]
+async fn oversized_schema_previews_and_receipts_remain_successful_and_explicit() {
+    let list = |last| serde_json::to_string(&(1..=last).rev().collect::<Vec<i32>>()).unwrap();
+    let history = list(200_000);
+    let active = list(199_999);
+    // Version 200000 is already soft-deleted. Version 200001 arrives after preflight.
+    let soft = serde_json::to_string(&(1..=199_999).chain([200_001]).collect::<Vec<_>>()).unwrap();
+    let purged = list(200_001);
+    let m = kaf_testkit::registry::serve_with(move |method, target, _, _| match (method, target) {
+        ("GET", ORDER_HISTORY) => (200, history.clone(), vec![]),
+        ("GET", ORDER_ACTIVE) => (200, active.clone(), vec![]),
+        ("DELETE", "/subjects/orders") => (200, soft.clone(), vec![]),
+        ("DELETE", "/subjects/orders?permanent=true") => (200, purged.clone(), vec![]),
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
+    let mut args = purge(None);
+    args["dry_run"] = json!(true);
+    let preview = call(&c, "delete_schema", args.clone()).await;
+    assert_delete_trace(&m, &[]);
+    args["version"] = json!("200000");
+    let explicit = ok(&call(&c, "delete_schema", args).await);
+    assert_eq!(explicit["versions"], json!([200000]));
+    assert_eq!(explicit["truncated"], false);
+    assert_eq!(explicit["total"], 1);
+    let receipt = call(&c, "delete_schema", purge(None)).await;
+    for (r, total, deleted) in [(preview, 200_000, false), (receipt, 200_001, true)] {
+        let data = ok(&r);
+        assert_eq!(data["deleted"], deleted);
+        assert_eq!(data["dry_run"], !deleted);
+        assert_eq!(data["permanent"], true);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["total"], total);
+        assert_eq!(data["versions"], json!((1..=20).collect::<Vec<i32>>()));
+        assert!(serde_json::to_vec(&r).unwrap().len() < 2048);
+        let t = text(&r);
+        assert!(t.contains(&format!("({total} in all)")), "{t}");
+        assert!(!t.contains("call again") && !t.contains("retry"), "{t}");
+        if deleted {
+            assert!(
+                t.starts_with("deleted permanently") && t.ends_with("partial receipt"),
+                "{t}"
+            );
+        } else {
+            assert!(
+                t.starts_with("would delete") && t.contains("explicit version number"),
+                "{t}"
+            );
+        }
+    }
+    assert_eq!(m.recorded.count("GET", ORDER_HISTORY), 3);
+    assert_eq!(m.recorded.count("GET", ORDER_ACTIVE), 3);
+    assert_eq!(m.recorded.count("DELETE", "/subjects/orders"), 1);
+    assert_eq!(
+        m.recorded
+            .count("DELETE", "/subjects/orders?permanent=true"),
+        1
+    );
+    assert_eq!(first_lines(&m).len(), 8);
 }
 
 #[tokio::test]
@@ -1581,7 +1700,7 @@ async fn a_huge_soft_receipt_stays_bounded_in_the_failure() {
         "{t}"
     );
     assert!(
-        t.contains("permanent=true, dry_run=true, no version"),
+        t.contains("(permanent=true, dry_run=true) and one explicit version number each"),
         "{t}"
     );
     assert!(

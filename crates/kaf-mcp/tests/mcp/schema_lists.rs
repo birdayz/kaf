@@ -172,21 +172,135 @@ async fn a_stalled_list_leaves_the_writer_with_a_null_list() {
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
-/// The writer and the version list are read together. A list without the
-/// version just read means the subject changed in between: neither is
-/// reported.
+/// Let the first owner read exhaust its own budget after a deletion in the
+/// same session. A fresh lookup can already see the change while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_owner_list_still_checks_the_context_revision() {
+    use kaf_testkit::registry::response_gate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn during_delete(subject: &'static str) -> CallToolResult {
+        let (gate, hold) = response_gate();
+        let versions = format!("/subjects/{subject}/versions");
+        let gone = AtomicBool::new(false);
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", "/schemas/ids/7") => (200, SCHEMA.into(), vec![]),
+            ("GET", OWNERS) => {
+                let owners = if gone.load(Ordering::Acquire) {
+                    "[]"
+                } else {
+                    r#"[{"subject":"orders","version":1}]"#
+                };
+                hold();
+                (200, owners.into(), vec![])
+            }
+            ("GET", p) if p == versions || p == format!("{versions}?deleted=true") => {
+                (200, "[1]".into(), vec![])
+            }
+            ("DELETE", p) if p == format!("{versions}/1") => {
+                gone.store(subject == "orders", Ordering::Release);
+                (200, "1".into(), vec![])
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let c = registry_session(&server).await;
+        let (pending, (deleted, fresh)) =
+            tokio::join!(call(&c, "get_schema", json!({"id":7})), async {
+                gate.started().await;
+                let args = json!({"subject":subject, "version":"1", "dry_run":false});
+                let deleted = call(&c, "delete_schema", args).await;
+                let fresh = call(&c, "get_schema", json!({"id":7})).await;
+                (deleted, fresh)
+            });
+        gate.release();
+        assert_eq!(ok(&deleted)["deleted"], true);
+        let owners = if subject == "orders" {
+            json!([])
+        } else {
+            json!([{"subject":"orders","version":1}])
+        };
+        assert_eq!(ok(&fresh)["used_by"], owners);
+        assert_eq!(server.recorded.count("GET", OWNERS), 2);
+        pending
+    }
+
+    let (stale, unaffected) =
+        tokio::join!(during_delete("orders"), during_delete(":.other:orders"));
+    assert_eq!(stale.is_error, Some(true), "{}", text(&stale));
+    assert!(
+        text(&stale).contains("subjects may have changed"),
+        "{}",
+        text(&stale)
+    );
+    assert!(stale.structured_content.is_none());
+    let data = ok(&unaffected);
+    assert_eq!(data["schema"], r#""int""#);
+    assert_eq!(data.get("used_by"), Some(&Value::Null));
+}
+
+/// The writer and the version list are read together. The old latest can
+/// have disappeared or still be active behind a newer head.
 #[tokio::test]
 async fn a_version_list_that_disagrees_with_the_writer_fails_closed() {
-    let server = serve(vec![
-        route("GET", "/subjects/orders/versions/latest", 200, SCHEMA),
-        route("GET", VERSIONS, 200, "[2,3]"),
-    ])
-    .await;
-    let c = registry_session(&server).await;
-    let reply = call(&c, "get_schema", json!({"subject":"orders"})).await;
-    assert_eq!(reply.is_error, Some(true), "{}", text(&reply));
-    assert!(text(&reply).contains("changed while"), "{}", text(&reply));
-    assert!(reply.structured_content.is_none());
+    for (selector, changed) in [
+        ("latest", "[2,3]"),
+        ("latest", "[1,2]"),
+        ("latest", "[2,1]"),
+        ("1", "[2,3]"),
+    ] {
+        let mut list = route("GET", VERSIONS, 200, "[1]");
+        list.responses.push_back((200, changed.into(), vec![]));
+        let path = format!("{VERSIONS}/{selector}");
+        let server = serve(vec![route("GET", &path, 200, SCHEMA), list]).await;
+        let c = registry_session(&server).await;
+        let mut query = json!({"subject":"orders"});
+        if selector != "latest" {
+            query["version"] = json!(selector);
+        }
+        ok(&call(&c, "get_schema", query.clone()).await);
+        let reply = call(&c, "get_schema", query).await;
+        assert_eq!(reply.is_error, Some(true), "{}", text(&reply));
+        assert!(text(&reply).contains("changed while"), "{}", text(&reply));
+        assert!(reply.structured_content.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_missing_subject_is_not_an_unavailable_version_list() {
+    let head = r#"{"subject":"orders","id":8,"version":2,"schema":"\"long\""}"#;
+    for (selector, writer, number) in [("1", SCHEMA, 1), ("latest", head, 2)] {
+        // Both the active older pin and the maximum of an unsorted list are
+        // valid. A generic 404 cannot contradict either, but 40401 can.
+        let mut list = route("GET", VERSIONS, 200, "[2,1]");
+        list.responses.push_back((404, "{}".into(), vec![]));
+        list.responses
+            .push_back((404, r#"{"error_code":40401}"#.into(), vec![]));
+        let path = format!("{VERSIONS}/{selector}");
+        let server = serve(vec![route("GET", &path, 200, writer), list]).await;
+        let c = registry_session(&server).await;
+        let args = json!({"subject":"orders", "version":selector});
+        let warm = ok(&call(&c, "get_schema", args.clone()).await);
+        assert_eq!(warm["version"], number);
+        assert_eq!(warm["versions"], json!([2, 1]));
+        let unavailable = ok(&call(&c, "get_schema", args.clone()).await);
+        assert_eq!(unavailable["version"], number);
+        assert_eq!(unavailable.get("versions"), Some(&Value::Null));
+        let missing = call(&c, "get_schema", args).await;
+        assert_eq!(missing.is_error, Some(true), "{}", text(&missing));
+        assert!(
+            text(&missing).contains("no such subject"),
+            "{}",
+            text(&missing)
+        );
+        assert!(missing.structured_content.is_none());
+        assert_eq!(server.recorded.count("GET", VERSIONS), 3);
+        // The numbered writer was cached; the list alone proved it missing.
+        assert_eq!(
+            server.recorded.count("GET", &path),
+            if selector == "1" { 1 } else { 3 }
+        );
+    }
 }
 
 /// A list that arrives but cannot be parsed is not "unavailable": it is

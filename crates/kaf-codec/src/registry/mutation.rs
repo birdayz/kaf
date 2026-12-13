@@ -53,6 +53,8 @@ pub(super) struct DeleteGuard {
     permit: Option<tokio::sync::OwnedMutexGuard<()>>,
     target: Option<Version>,
     disposition: Mutex<DeleteDisposition>,
+    /// Status of a refusal, known from its headers before any body arrives.
+    refusal: Mutex<Option<StatusCode>>,
     started: Instant,
     deadline: Option<tokio::time::Instant>,
     #[cfg(test)]
@@ -181,8 +183,17 @@ impl Operation<'_> {
                 post.plan.check(post.binding, post.number)?;
                 let subject = post.binding.subject;
                 post.registration.map(|schema| {
+                    // Absence evidence belongs to this attempt, not to the
+                    // start of preflight or an earlier rate-limited attempt.
+                    let mut request = post.binding.request.clone();
+                    {
+                        let versions = lock(&request.versions);
+                        request.publication = versions.publication;
+                        request.head_revision = versions.head_revision;
+                    }
                     Mutation::Register(Arc::new(Registration {
                         versions: client.versions.clone(),
+                        request,
                         revision: client.subjects_revision_handle(&subject.context),
                         protected_inputs: client.protected_inputs.clone(),
                         subject: subject.clone(),
@@ -195,10 +206,10 @@ impl Operation<'_> {
             }
         };
         let req = req.timeout(client.timeout.min(client.remaining(started)?));
-        Ok(match mutation {
+        match mutation {
             Some(mutation) => InFlight::dispatch(mutation, req).await,
-            None => req.send().await.map(|response| (response, None)),
-        })
+            None => Ok(req.send().await.map(|response| (response, None))),
+        }
     }
 }
 
@@ -212,6 +223,7 @@ enum Mutation {
 // plan before we learn the ID, and the reply can omit the entire writer.
 struct Registration {
     versions: Generations,
+    request: VersionRequest,
     revision: Arc<AtomicU64>,
     protected_inputs: Arc<Mutex<ProtectedInputs>>,
     subject: Subject,
@@ -221,18 +233,27 @@ struct Registration {
     exited: Arc<tokio::sync::Notify>,
 }
 
+// A spelling change can require the live plan's compiler and imports.
+// A detached attempt must not start another registry request to verify it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Disclosure {
+    Compatible,
+    Unverified,
+    Conflict,
+}
+
 impl Registration {
-    fn complete(&self, reply: &MutationReply) {
+    fn complete(&self, reply: &MutationReply) -> Result<(), RegistryError> {
         let registered = match reply {
             Ok((resp, Some(Ok(bytes)))) if resp.status().is_success() => {
                 serde_json::from_slice(bytes).ok()
             }
             _ => None,
         };
-        self.finish(registered);
+        self.finish(registered)
     }
 
-    fn finish(&self, registered: Option<Registered>) {
+    fn finish(&self, registered: Option<Registered>) -> Result<(), RegistryError> {
         let name = self.subject.qualified();
         let context = &self.subject.context;
         let registered = registered.filter(|r| r.identifies(&name));
@@ -254,45 +275,78 @@ impl Registration {
                 r.version.filter(|v| *v > 0).map(|n| (name.clone(), n)),
                 evidence,
             );
+            if r.deleted
+                && let Some(n) = r.version.filter(|n| *n > 0)
+            {
+                // A history reply is not a new registration. Retire only
+                // publications visible to this request, not a later refill.
+                if !self
+                    .request
+                    .record_missing_number(&mut lock(&self.request.versions), n)
+                {
+                    self.revision.fetch_add(1, Ordering::Release);
+                }
+                return Ok(());
+            }
         } else if context != DEFAULT_CONTEXT {
             lock(&self.protected_inputs).uncertain_registration(context, &self.submitted);
         }
         // A concurrent whole-subject deletion may have detached the
         // generation captured during registration preflight.
-        {
+        let result = {
             let generations = lock(&self.versions);
             let mut active = generations.get(&name).map(|g| lock(&g.versions));
             if let Some(versions) = &mut active {
                 versions.registration_changed();
             }
-            if self.cancelled.load(Ordering::Acquire)
-                && let Some(r) = registered
-            {
-                self.reconcile(&r, active.as_deref_mut());
-            }
-        }
+            registered.map_or(Ok(()), |r| self.reconcile(&r, active.as_deref_mut()))
+        };
         self.revision.fetch_add(1, Ordering::Release);
+        result
     }
 
-    // No writer plan remains to compile aliases or certify a new document.
     // Compare only fields the registry actually supplied. Never substitute
     // the submission for a missing field when disputing another observation.
-    fn reconcile(&self, receipt: &Registered, active: Option<&mut VersionStore>) {
+    fn reconcile(
+        &self,
+        receipt: &Registered,
+        active: Option<&mut VersionStore>,
+    ) -> Result<(), RegistryError> {
         let context = &self.subject.context;
         let number = receipt.version.filter(|n| *n > 0);
         let guid = receipt.guid.as_deref().map(Uuid::parse_str).transpose();
         let invalid_guid = guid.is_err();
         let guid = guid.unwrap_or_default();
         let reported = receipt.writer_evidence();
-        let contradicts = |kind, text: &str, refs: &[Reference]| {
-            reported.kind.is_some_and(|k| k != kind)
-                || reported.text.is_some_and(|s| s != text)
+        let compare = |kind, text: &str, refs: &[Reference]| {
+            if reported.kind.is_some_and(|k| k != kind)
                 || reported
                     .references
                     .is_some_and(|rs| !same_bindings(context, rs, refs))
+            {
+                return Disclosure::Conflict;
+            }
+            let Some(new) = reported.text.filter(|s| *s != text) else {
+                return Disclosure::Compatible;
+            };
+            if kind != SchemaType::Protobuf
+                && let (Ok(a), Ok(b)) = (
+                    serde_json::from_str::<Value>(text),
+                    serde_json::from_str::<Value>(new),
+                )
+            {
+                if a == b {
+                    return Disclosure::Compatible;
+                }
+                if kind == SchemaType::Json && !crate::json_schema::same_writer(&a, &b) {
+                    return Disclosure::Conflict;
+                }
+            }
+            Disclosure::Unverified
         };
         let prior = number
             .and_then(|n| active.as_ref()?.entries.get(&n))
+            .filter(|p| p.id == receipt.id)
             .map(VersionIdentity::observed);
         // A changed owner alone does not contradict the old numeric ID. A
         // different writer for this ID invalidates even an ID-only selector.
@@ -300,45 +354,69 @@ impl Registration {
         let mut known = lock(&self.protected_inputs);
         let numeric = known.numeric.get(&key);
         let cached_guid = known.cached_guid(&key).or_else(|| numeric?.verified);
-        let writer_conflict = if let Some(schema) = known.by_id.get(&key) {
-            contradicts(schema.schema_type, &schema.schema, &schema.references)
-        } else if let (Some(prior), Some(kind), Some(text), Some(refs)) = (
+        let mut evidence = if let Some(schema) = known.by_id.get(&key) {
+            compare(schema.schema_type, &schema.schema, &schema.references)
+        } else if let Some(info) = numeric.and_then(|state| state.selector.upgrade()) {
+            compare(info.schema_type, &info.schema, &info.references)
+        } else if let (Some(writer), Some(kind), Some(text), Some(refs)) = (
             numeric.and_then(|state| state.writer),
             reported.kind,
             reported.text,
             reported.references,
-        ) {
-            // A subject selector can certify the numeric writer even if the
-            // ID endpoint is forbidden. Compare only a complete disclosure.
-            Fingerprint::new(context, kind, text, refs).is_ok_and(|new| prior != new)
-        } else {
-            false
-        };
-        let numeric_conflict = writer_conflict
-            || cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
-            || prior.as_ref().is_some_and(|p| {
-                p.id == receipt.id
-                    && (p.guid.zip(guid).is_some_and(|(a, b)| a != b)
-                        || contradicts(p.schema_type, &p.schema, &p.references))
-            });
-        if numeric_conflict {
-            known.invalidate_numeric(&key);
-        }
-        let Some((versions, n)) = active.zip(number) else {
-            return;
-        };
-        if receipt.deleted
-            || invalid_guid
-            || numeric_conflict
-            || prior.is_none_or(|p| p.id != receipt.id)
+        ) && Fingerprint::new(context, kind, text, refs).is_ok_and(|new| writer != new)
         {
-            // Fence cold plans and pending reads too. A fresh GET, never
-            // this unverified response, must establish the active writer.
-            versions.invalidate(n, VersionChange::ConflictingGets);
-        } else if let Some(identity) = versions.entries.get_mut(&n) {
-            identity.learn_guid(guid);
-            versions.published(n);
+            // An exact digest can disprove a byte match, not a normalized alias.
+            Disclosure::Unverified
+        } else {
+            Disclosure::Compatible
+        };
+        if let Some(p) = &prior {
+            evidence = evidence.max(compare(p.schema_type, &p.schema, &p.references));
         }
+        if cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
+            || prior
+                .as_ref()
+                .and_then(|p| p.guid)
+                .zip(guid)
+                .is_some_and(|(a, b)| a != b)
+        {
+            evidence = Disclosure::Conflict;
+        }
+        let detached = self.cancelled.load(Ordering::Acquire);
+        if evidence == Disclosure::Conflict {
+            known.invalidate_numeric(&key);
+        } else if evidence == Disclosure::Unverified && (detached || prior.is_none()) {
+            known.expire_numeric(&key);
+        }
+        drop(known);
+        if !detached {
+            // The caller can still compile compatible aliases. Do not publish
+            // a new version after a conclusive dispute against another slot.
+            if evidence == Disclosure::Conflict {
+                let mut target = self.subject.qualified();
+                if let Some(n) = number {
+                    target = format!("{target}@{n}");
+                    if let Some(versions) = active
+                        && self.request.current(versions, n)
+                    {
+                        versions.invalidate(n, VersionChange::ConflictingPost);
+                    }
+                }
+                return Err(RegistryError::WriterConflict(target));
+            }
+            return Ok(());
+        }
+        if let Some((versions, n)) = active.zip(number) {
+            if invalid_guid || evidence != Disclosure::Compatible || prior.is_none() {
+                // Fence cold plans and pending reads too. A fresh GET, never
+                // this unverified response, must establish the active writer.
+                versions.invalidate(n, VersionChange::ConflictingGets);
+            } else if let Some(identity) = versions.entries.get_mut(&n) {
+                identity.learn_guid(guid);
+                versions.published(n);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -348,7 +426,7 @@ impl Mutation {
             Self::Delete(guard) => guard.cancelled(),
             Self::Register(registration) => {
                 registration.cancelled.store(true, Ordering::Release);
-                registration.finish(None);
+                let _ = registration.finish(None);
             }
         }
     }
@@ -360,7 +438,7 @@ type MutationReply = reqwest::Result<(reqwest::Response, Option<reqwest::Result<
 
 struct InFlight {
     mutation: Mutation,
-    pending: Option<futures::future::BoxFuture<'static, MutationReply>>,
+    pending: Option<futures::future::BoxFuture<'static, Result<MutationReply, RegistryError>>>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -397,6 +475,7 @@ impl Mutation {
         let buffer = match self {
             Self::Delete(guard) if refusal(status) => {
                 *lock(&guard.disposition) = DeleteDisposition::Refused;
+                *lock(&guard.refusal) = Some(status);
                 status == StatusCode::NOT_FOUND
             }
             // Preserve header-driven registration retries on server errors.
@@ -411,19 +490,22 @@ impl Mutation {
         Ok((resp, body))
     }
 
-    async fn observe(self, req: reqwest::RequestBuilder) -> MutationReply {
+    async fn observe(self, req: reqwest::RequestBuilder) -> Result<MutationReply, RegistryError> {
         let reply = self.exchange(req).await;
         match &self {
             Self::Delete(guard) => guard.complete(&reply),
-            Self::Register(registration) if !refused(&reply) => registration.complete(&reply),
+            Self::Register(registration) if !refused(&reply) => registration.complete(&reply)?,
             _ => {}
         }
-        reply
+        Ok(reply)
     }
 }
 
 impl InFlight {
-    async fn dispatch(mutation: Mutation, req: reqwest::RequestBuilder) -> MutationReply {
+    async fn dispatch(
+        mutation: Mutation,
+        req: reqwest::RequestBuilder,
+    ) -> Result<MutationReply, RegistryError> {
         let mut attempt = Self {
             pending: Some(Box::pin(mutation.clone().observe(req))),
             mutation,
@@ -456,6 +538,24 @@ impl Drop for InFlight {
 }
 
 impl RegistryClient {
+    // The live plan compiled two different spellings against the same
+    // imports and disproved an alias. Do not evict an unrelated refill.
+    pub(super) fn dispute_disclosed_writer(&self, subject: &Subject, prior: &VersionObservation) {
+        let key = (subject.context.clone(), prior.id);
+        let Ok(writer) = Fingerprint::new(
+            &subject.context,
+            prior.schema_type,
+            &prior.schema,
+            &prior.references,
+        ) else {
+            return;
+        };
+        let mut known = lock(&self.protected_inputs);
+        if known.numeric.get(&key).and_then(|state| state.writer) == Some(writer) {
+            known.invalidate_numeric(&key);
+        }
+    }
+
     async fn begin_delete(
         &self,
         subject: &Subject,
@@ -478,6 +578,7 @@ impl RegistryClient {
             permit: None,
             target,
             disposition: Mutex::new(DeleteDisposition::NotSent),
+            refusal: Mutex::new(None),
             started,
             deadline: None,
             #[cfg(test)]
@@ -529,7 +630,15 @@ impl RegistryClient {
         match deadline {
             Some(end) => tokio::time::timeout_at(end, send)
                 .await
-                .unwrap_or_else(|_| Err(self.delete_deadline())),
+                .unwrap_or_else(|_| {
+                    // A refusal already seen in the headers is the answer,
+                    // even if its body had not finished arriving.
+                    let refused = *lock(&guard.refusal);
+                    Err(refused.map_or_else(
+                        || self.delete_deadline(),
+                        |status| api_error(&Method::DELETE, status, &[], self.url()),
+                    ))
+                }),
             None => send.await,
         }
         .map(|(receipt, _)| receipt)

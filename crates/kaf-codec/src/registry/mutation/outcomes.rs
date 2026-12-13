@@ -311,9 +311,10 @@ async fn waiting_for_the_token_lock_after_a_401_respects_the_deadline() {
     // Another request is refreshing the token when the 401 arrives.
     let refreshing = client.token.lock().await;
     gate.release();
-    let err = tokio::time::timeout(Duration::from_secs(10), task)
+    // The watchdog sits between what is left (about 2s) and a fresh budget (8s).
+    let err = tokio::time::timeout(Duration::from_secs(5), task)
         .await
-        .expect("the token wait outlived the operation deadline")
+        .expect("the token wait outlived what was left of the budget")
         .unwrap()
         .unwrap_err();
     drop(refreshing);
@@ -382,4 +383,126 @@ async fn a_failed_token_refresh_after_a_429_reports_not_sent() {
     assert_eq!(server.recorded.count("DELETE", "/subjects/orders"), 1);
     assert_eq!(client.subjects_revision("."), 0);
     binding.check(Some(1)).unwrap();
+}
+
+/// A caller deadline that is already past must stop a delete even when its
+/// turn is free and every other step would be ready; nothing is sent.
+#[tokio::test]
+async fn an_expired_caller_deadline_sends_nothing_even_with_a_free_turn() {
+    use futures::FutureExt;
+    let server = serve_with(|method, path, _, _| match (method, path) {
+        ("DELETE", "/subjects/orders") => (200, "[1]".into(), vec![]),
+        ("DELETE", "/subjects/orders/versions/1") => (200, "1".into(), vec![]),
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let subject = Subject::new("orders");
+    let binding = client.version_binding(&subject).unwrap();
+    let past = tokio::time::Instant::now();
+    let errors = [
+        client
+            .delete_subject_detailed_within(&subject, false, past)
+            .await
+            .unwrap_err(),
+        client
+            .delete_version_detailed_within(&subject, Version::Number(1), false, past)
+            .await
+            .unwrap_err(),
+    ];
+    for err in errors {
+        assert_eq!(err.disposition, DeleteDisposition::NotSent, "{err:?}");
+        assert!(
+            matches!(err.source, RegistryError::Transport { .. }),
+            "{err:?}"
+        );
+    }
+    assert!(server.recorded.requests.lock().unwrap().is_empty());
+    assert_eq!(client.subjects_revision("."), 0);
+    assert!(client.detached_exit.notified().now_or_never().is_none());
+    binding.check(Some(1)).unwrap();
+    // Control: the same calls with time left are sent and answered.
+    let later = tokio::time::Instant::now() + Duration::from_secs(30);
+    assert_eq!(
+        client
+            .delete_subject_detailed_within(&subject, false, later)
+            .await
+            .unwrap(),
+        [1]
+    );
+    assert_eq!(
+        client
+            .delete_version_detailed_within(&subject, Version::Number(1), false, later)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// A successful DELETE that names the wrong version, or none, may have
+/// changed the registry: the attempt stays uncertain.
+#[tokio::test]
+async fn an_unexpected_numbered_receipt_is_uncertain() {
+    for (receipt, version) in [
+        ("3", Version::Number(1)),
+        ("0", Version::Number(1)),
+        ("-1", Version::Number(1)),
+        ("0", Version::Latest),
+    ] {
+        let server = serve_with(move |_, _, _, _| (200, receipt.into(), vec![])).await;
+        let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        let err = client
+            .delete_version_detailed(&Subject::new("orders"), version, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.disposition, DeleteDisposition::Uncertain, "{receipt}");
+        assert!(
+            matches!(err.source, RegistryError::InvalidResponse { .. }),
+            "{receipt}: {err:?}"
+        );
+        assert_eq!(server.recorded.requests.lock().unwrap().len(), 1);
+    }
+    // Control: the receipt for the requested version succeeds.
+    let server = serve_with(|_, _, _, _| (200, "1".into(), vec![])).await;
+    let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let deleted = client
+        .delete_version_detailed(&Subject::new("orders"), Version::Number(1), false)
+        .await;
+    assert_eq!(deleted.unwrap(), 1);
+}
+
+/// The registry sends refusal headers and then stalls the body. The caller's
+/// deadline ends the wait, but the refusal it already saw is the answer.
+#[tokio::test]
+async fn a_caller_deadline_during_a_refusal_body_keeps_the_refusal() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let attempts = [403u16, 404, 422].map(|status| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let registry = tokio::spawn(async move {
+            let mut lines = BufReader::new(listener.accept().await.unwrap().0).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: 100\r\n\r\n{{\"err");
+            lines.get_mut().write_all(head.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await; // the rest never arrives
+        });
+        let client = RegistryClient::new(RegistryConfig::new(&url)).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let err = client
+            .delete_version_detailed_within(
+                &Subject::new("orders"),
+                Version::Number(1),
+                false,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        registry.abort();
+        (status, err)
+    });
+    for (status, err) in futures::future::join_all(attempts).await {
+        assert_eq!(err.disposition, DeleteDisposition::Refused, "{status}");
+        assert_eq!(err.source.status(), Some(status), "{err:?}");
+    }
 }

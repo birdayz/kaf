@@ -61,11 +61,24 @@ async fn cancel_and_complete(reg: &Arc<RegistryClient>, gate: ResponseGate, sche
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_receipt_revokes_only_the_contradicted_writer() {
     const ID: &str = "/schemas/ids/7";
+    let references = |subject| json!([{"name":"leaf.json", "subject":subject, "version":1}]);
     for (reply, stale_version, stale_id) in [
         (json!({"version":3,"id":8}), true, false),
         (json!({"version":3,"id":7,"schema":"false"}), true, true),
         (json!({"version":3,"id":7,"schemaType":"AVRO"}), true, true),
         (json!({"version":3,"id":7,"guid":B}), true, true),
+        (json!({"version":3,"id":7,"guid":"invalid"}), true, false),
+        (json!({"version":3,"id":7,"deleted":true}), true, false),
+        (
+            json!({"version":3,"id":7,"references":references(":.other:leaf")}),
+            true,
+            true,
+        ),
+        (
+            json!({"version":3,"id":7,"references":references(":.:leaf")}),
+            false,
+            false,
+        ),
         (json!({"version":3,"id":7,"guid":A}), false, false),
         (json!({"version":4,"id":8}), false, false),
     ] {
@@ -74,11 +87,15 @@ async fn a_late_receipt_revokes_only_the_contradicted_writer() {
             ("GET", NUMBERED) => {
                 let mut writer = order();
                 writer["guid"] = json!(A);
+                writer["references"] = references("leaf");
                 ok(writer)
             }
             ("GET", ID | "/contexts/.other/schemas/ids/7") => {
-                ok(json!({"schemaType":"JSON", "schema":"{}", "guid":A}))
+                ok(json!({"schemaType":"JSON", "schema":"{}", "guid":A, "references":references(":.:leaf")}))
             }
+            ("GET", "/subjects/leaf/versions/1") => ok(json!({
+                "subject":"leaf", "version":1, "id":12, "schemaType":"JSON", "schema":"{}"
+            })),
             ("POST", REGISTER) => ok(late.clone()),
             _ => (403, "{}".into(), vec![]),
         })
@@ -102,7 +119,9 @@ async fn a_late_receipt_revokes_only_the_contradicted_writer() {
         let row = json!({"value":42});
         let bytes = enc.encode(&version, &row).unwrap().bytes;
         assert_eq!(enc.encode(&numeric, &row).unwrap().bytes, bytes);
-        cancel_and_complete(&reg, gate, &NewSchema::new(SchemaType::Json, "{}")).await;
+        let mut submitted = NewSchema::new(SchemaType::Json, "{}");
+        submitted.references = importing("leaf", 1).references;
+        cancel_and_complete(&reg, gate, &submitted).await;
         assert_eq!(
             enc.encode(&version, &row).is_err(),
             stale_version,
@@ -143,7 +162,14 @@ async fn a_late_receipt_revokes_only_the_contradicted_writer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disclosed_writer_can_dispute_an_id_even_when_the_id_endpoint_is_denied() {
-    for (schema, stale) in [("{}", false), ("false", true)] {
+    for (schema, stale, cancel) in [
+        ("{}", false, true),
+        ("{}", false, false),
+        ("{ }", false, true),
+        ("{ }", false, false),
+        ("false", true, true),
+        ("false", true, false),
+    ] {
         let (server, gate) = gated(move |method, path| match (method, path) {
             ("GET", NUMBERED) => ok(order()),
             ("POST", REGISTER) => ok(json!({
@@ -165,9 +191,158 @@ async fn a_disclosed_writer_can_dispute_an_id_even_when_the_id_endpoint_is_denie
             .unwrap();
         let row = json!({});
         enc.encode(&writer, &row).unwrap();
-        cancel_and_complete(&reg, gate, &NewSchema::new(SchemaType::Json, schema)).await;
-        assert_eq!(enc.encode(&writer, &row).is_err(), stale);
+        let submitted = NewSchema::new(SchemaType::Json, schema);
+        if cancel {
+            cancel_and_complete(&reg, gate, &submitted).await;
+        } else {
+            gate.release();
+            let receipt = reg
+                .register(&Subject::new("orders"), &submitted, false)
+                .await;
+            if stale {
+                assert!(receipt.unwrap_err().is_writer_error());
+            } else {
+                assert_eq!(receipt.unwrap().version, Some(4));
+            }
+        }
+        assert_eq!(
+            enc.encode(&writer, &row).is_err(),
+            stale,
+            "schema={schema} cancel={cancel}"
+        );
+        assert_eq!(server.recorded.count("POST", REGISTER), 1);
         assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_document_retires_only_the_identified_active_slot() {
+    const INCLUSIVE: &str = "/subjects/orders/versions/3?deleted=true";
+    const SIBLING: &str = "/subjects/orders/versions/2";
+    for (path, foreign) in [
+        (INCLUSIVE, false),
+        (NUMBERED, false),
+        (LOOKUP, false),
+        (REGISTER, false),
+        (INCLUSIVE, true),
+        (REGISTER, true),
+    ] {
+        let mut deleted = order();
+        deleted["deleted"] = json!(true);
+        if foreign {
+            deleted["subject"] = json!("other");
+        }
+        let server = serve_with(move |method, route, _, _| match (method, route) {
+            ("GET", LATEST) => ok(order()),
+            ("GET", SIBLING) => ok(json!({"subject":"orders", "version":2, "id":6, "schemaType":"JSON", "schema":"{}"})),
+            ("GET", "/schemas/ids/7" | "/schemas/ids/6") => ok(json!({"schemaType":"JSON", "schema":"{}"})),
+            (_, r) if r == path => ok(deleted.clone()),
+            _ => (400, "{}".into(), vec![]),
+        }).await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let resolve = async |selector| {
+            enc.resolve(
+                "orders",
+                &SchemaSelector::parse(selector, None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let held = resolve("orders").await;
+        let sibling = resolve("orders@2").await;
+        let numeric = enc
+            .resolve("orders", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap();
+        let row = json!({});
+        let frame = enc.encode(&held, &row).unwrap();
+        let second = enc.encode(&sibling, &row).unwrap();
+        let subject = Subject::new("orders");
+        let schema = NewSchema::new(SchemaType::Json, "{}");
+        match path {
+            REGISTER => {
+                reg.register(&subject, &schema, false).await.unwrap_err();
+            }
+            LOOKUP => {
+                reg.lookup(&subject, &schema, false).await.unwrap_err();
+            }
+            INCLUSIVE if !foreign => {
+                assert!(reg.version(&subject, PIN, true).await.unwrap().deleted)
+            }
+            _ => {
+                reg.version(&subject, PIN, path == INCLUSIVE)
+                    .await
+                    .unwrap_err();
+            }
+        }
+        assert_eq!(
+            enc.encode(&held, &row).is_ok(),
+            foreign,
+            "{path}, foreign={foreign}"
+        );
+        assert_eq!(enc.encode(&numeric, &row).unwrap(), frame);
+        assert_eq!(enc.encode(&sibling, &row).unwrap(), second);
+        assert_eq!(server.recorded.count("GET", LATEST), 1);
+        assert_eq!(
+            server.recorded.count(
+                if matches!(path, LOOKUP | REGISTER) {
+                    "POST"
+                } else {
+                    "GET"
+                },
+                path
+            ),
+            1
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_deleted_document_cannot_retire_a_newer_publication() {
+    for registration in [false, true] {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", LATEST) => ok(order()),
+            ("GET", "/schemas/ids/7") => ok(json!({"schemaType":"JSON", "schema":"{}"})),
+            ("GET", "/subjects/orders/versions/3?deleted=true") | ("POST", REGISTER) => {
+                hold();
+                let mut deleted = order();
+                deleted["deleted"] = json!(true);
+                ok(deleted)
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let subject = Subject::new("orders");
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let delayed = async {
+            if registration {
+                reg.register(&subject, &NewSchema::new(SchemaType::Json, "{}"), false)
+                    .await
+                    .unwrap_err();
+            } else {
+                assert!(reg.version(&subject, PIN, true).await.unwrap().deleted);
+            }
+        };
+        let ((), fresh) = tokio::join!(delayed, async {
+            gate.started().await;
+            let writer = enc
+                .resolve(
+                    "orders",
+                    &SchemaSelector::parse("orders", None).unwrap(),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            gate.release();
+            writer
+        });
+        assert_eq!(enc.encode(&fresh, &json!({})).unwrap().bytes[4], 7);
     }
 }
 

@@ -19,6 +19,8 @@ mod detached;
 mod omissions;
 #[path = "registry_active/registration.rs"]
 mod registration;
+#[path = "registry_active/unnumbered.rs"]
+mod unnumbered;
 
 const A: &str = "01010101-0101-0101-0101-010101010101";
 const B: &str = "02020202-0202-0202-0202-020202020202";
@@ -249,13 +251,22 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
                 | MissingLookup(_)
                 | MissingCompatibility
         );
-        let statuses = if matches!((version, change), (Latest, Register(_) | FirstNumber)) {
-            // A late 40401 must not report "no versions" after the first registration.
+        let statuses = if matches!(
+            (version, change),
+            (
+                Latest,
+                Register(_) | FirstNumber | ReadHead(Some(3)) | MissingNumber(2)
+            )
+        ) {
+            // Include a terminal miss against the same and unrelated evidence.
             &[200, 429, 404][..]
         } else {
             &[200, 429]
         };
         for &status in statuses {
+            // Refreshing Exact(3) leaves a verdict or retry valid, but it
+            // contradicts an older "no versions" reply. A miss for 2 does not.
+            let conflict = conflict || (status == 404 && matches!(change, ReadHead(Some(3))));
             let (gate, hold) = response_gate();
             let target = check.clone();
             let first = AtomicBool::new(warm);

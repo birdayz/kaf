@@ -165,21 +165,32 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   A list is `null` if not requested or unavailable, and `[]` only if the
   registry reported no results in scope. A malformed owner name or a
   nonpositive version is a tool error. Valid owners in another context
-  are out of scope. `check_compatibility` reads the optional level before
+  are out of scope. If the registry confirms that the subject is missing,
+  do not return a cached version. A numbered writer must appear in any
+  active list returned with it. For `latest` it must also be the highest
+  active version. `check_compatibility` reads the optional level before
   asking for a verdict. Bound the time spent on optional lists and levels
   so a slow lookup alone does not prevent returning the writer or verdict.
 - **Schema deletion.** `delete_schema` mirrors `kaf schema delete`: soft by
   default, `permanent` soft-deletes first when needed, and a dry run lists
   the versions affected. Report the versions in the registry's reply,
-  not the preview. If a purge fails or times out, include a bounded summary
-  of the completed soft deletion. Distinguish an unsent request, a refusal
+  not the preview. Return the number of distinct versions as `total`. If
+  the complete list would exceed the response limit, set `truncated` to
+  `true` and show only the first 20 in ascending order. This applies to
+  both previews and confirmed deletions. A partial list cannot establish
+  that a version is gone. Check a specific version with `dry_run=true`.
+  If a purge fails or times out, include a bounded summary of the completed
+  soft deletion. Distinguish an unsent request, a refusal
   and an uncertain result. After a lost reply or a failed purge, preview
   `delete_schema` with `permanent=true`, `dry_run=true` and **no version**
   to include soft-deleted versions. For an active-only list use `get_schema`.
-  If deletion is still necessary, specify the exact version. Repeating
+  If deletion is still necessary, specify the exact version. Never advise
+  retrying the original call after a confirmed soft deletion. Repeating
   `latest` may remove another version.
 - **Schema registration.** `register_schema` is idempotent (an identical
-  schema returns its existing ID).
+  schema returns its existing ID). If registration succeeds with only an
+  ID and the optional version lookup times out, return the ID with a null
+  version. Still reject a disputed writer or dependency.
   The registry rejects incompatible schemas and the error points at
   `check_compatibility`.
 - **`--via`** (global flag, RFC 0007) applies to every cluster in scope and

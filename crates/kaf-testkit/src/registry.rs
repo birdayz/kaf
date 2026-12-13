@@ -65,6 +65,12 @@ pub fn truncated_reply(status: u16, body: &str) -> Response {
     fault("truncate", status, body)
 }
 
+/// Complete headers (status and an advertised body), then silence: the body
+/// never arrives and the connection stays open.
+pub fn stalled_body_reply(status: u16, body: &str) -> Response {
+    fault("stall-body", status, body)
+}
+
 pub struct Mock {
     pub url: String,
     pub recorded: Recorded,
@@ -166,6 +172,14 @@ pub async fn serve_with_connection_limit(
                     match injected.as_deref() {
                         Some("drop") => return,
                         Some("stall") => std::future::pending::<()>().await,
+                        Some("stall-body") => {
+                            let head = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: {}\r\n\r\n",
+                                resp.len() + 64
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            std::future::pending::<()>().await
+                        }
                         Some("truncate") => {
                             let out = format!(
                                 "HTTP/1.1 {status} X\r\nContent-Type: application/vnd.schemaregistry.v1+json\r\nContent-Length: {}\r\n\r\n{}",

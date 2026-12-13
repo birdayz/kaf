@@ -167,7 +167,7 @@ pub struct Decoded {
 }
 
 /// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
-type SubjectLookup = Arc<OnceCell<Option<Vec<SubjectVersionRef>>>>;
+type SubjectLookup = Arc<OnceCell<Option<Arc<Vec<SubjectVersionRef>>>>>;
 
 // Replace a stale cell rather than retaining every revision. A late reply
 // can only fill its own cell, not a new one allocated for the same ID.
@@ -912,7 +912,17 @@ impl Decoder {
             // Commit the alias only after the final dependency read and
             // compilation. Failed lookups still contribute masking evidence.
             failure = Prepared::Unverified;
-            let pins = reg.confirm_codec(&context, numeric.as_ref(), pins, &schema)?;
+            let pins = reg
+                .confirm_codec(&context, numeric.as_ref(), pins, &schema)
+                .inspect_err(|error| {
+                    // A disputed import invalidates the field selection just
+                    // as it would on reuse. Do not retain even a masked alias.
+                    if matches!(error, RegistryError::WriterConflict(_))
+                        && contract.as_ref().is_some_and(|mask| !mask.payload)
+                    {
+                        failure = Prepared::Disputed;
+                    }
+                })?;
             let writer = VerifiedCodec {
                 compiled,
                 numeric,
@@ -1034,7 +1044,7 @@ impl Decoder {
             let _ = cell
                 .get_or_try_init(|| async {
                     entry.check(reg)?;
-                    match reg.subjects_for_id(&read.context, read.id).await {
+                    match reg.tracked_owners(&read.context, read.id).await {
                         // Don't make a malformed list a permanent cache miss.
                         Err(e @ RegistryError::InvalidResponse { .. }) => Err(e),
                         result => Ok(result.ok()),

@@ -18,6 +18,11 @@ fn order_replies(writer: &Value) -> (Value, Value) {
 
 #[track_caller]
 fn assert_stale_price(error: RegistryError) {
+    assert_stale(error, PRICE);
+}
+
+#[track_caller]
+fn assert_stale(error: RegistryError, path: &str) {
     assert!(
         error.is_writer_error() && !error.is_lookup_miss(),
         "{error:?}"
@@ -25,7 +30,7 @@ fn assert_stale_price(error: RegistryError) {
     assert!(
         matches!(&error, RegistryError::WriterReference(source)
         if matches!(source.as_ref(), RegistryError::InvalidResponse { url, message }
-            if url.ends_with(PRICE) && message.contains("conflicting writers"))),
+            if url.ends_with(path) && message.contains("conflicting writers"))),
         "{error:?}"
     );
 }
@@ -188,6 +193,53 @@ fn json_price(version: i32) -> Value {
         "references":[{"name":"currency.json", "subject":"currency", "version":version}]})
 }
 
+#[tokio::test]
+async fn a_terminal_subject_miss_revokes_only_same_subject_historical_imports() {
+    let (schema, writer) = order_with_price();
+    let price = Subject::new("price");
+    for subject in [&price, &Subject::new("orders")] {
+        for compatibility in [false, true] {
+            let path = if compatibility {
+                format!("/compatibility/subjects/{subject}/versions/latest?verbose=true")
+            } else {
+                format!("/subjects/{subject}")
+            };
+            let miss =
+                json!({"error_code":40401, "message":format!("Subject '{subject}' not found.")});
+            let mock = serve(vec![
+                route("GET", PRICE, 200, &json_price(1).to_string()),
+                route(
+                    "POST",
+                    path.trim_end_matches("?verbose=true"),
+                    404,
+                    &miss.to_string(),
+                ),
+            ])
+            .await;
+            let reg = client(&mock.url);
+            reg.version(&price, Version::Number(1), false)
+                .await
+                .unwrap();
+            let err = if compatibility {
+                reg.check_compatibility(subject, Version::Latest, &schema, false)
+                    .await
+                    .unwrap_err()
+            } else {
+                reg.lookup(subject, &schema, false).await.unwrap_err()
+            };
+            if subject == &price {
+                assert_stale_price(err);
+            } else {
+                assert!(
+                    err.is_subject_not_found() && err.is_lookup_miss(),
+                    "{err:?}"
+                );
+            }
+            assert_requests(&mock, &[("GET", PRICE), ("POST", &path)], &writer);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_replies_recheck_a_previously_unseen_dependency() {
     const CHECK: &str = "/compatibility/subjects/orders/versions/latest?verbose=true";
@@ -251,6 +303,181 @@ async fn terminal_replies_recheck_a_previously_unseen_dependency() {
                 assert!(result.expect_err(&case).is_subject_not_found(), "{case}");
             }
             assert_requests(&mock, &[("POST", path), ("GET", read)], &writer);
+        }
+    }
+}
+
+fn numeric(writer: &Value, guid: &str) -> Value {
+    json!({"schemaType":"JSON", "guid":guid,
+        "schema":writer["schema"], "references":writer["references"]})
+}
+
+#[tokio::test]
+async fn numeric_guids_bind_both_ends_of_a_registration_and_its_receipt() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = order_with_price();
+    for (id, path) in [(4, "/schemas/ids/4"), (7, "/schemas/ids/7")] {
+        // Inspect before preflight, or after the POST but before reporting
+        // the version. Only the ID endpoint supplies this writer's GUID.
+        for (before, guid, numbered) in [
+            (true, A, true),
+            (true, B, true),
+            (false, A, true),
+            (false, A, false),
+        ] {
+            let mut price = json_price(1);
+            let mut reply = if numbered {
+                order_replies(&writer).0
+            } else {
+                json!({"id":7,"guid":A})
+            };
+            let inspected = if id == 7 {
+                price["guid"] = json!(A);
+                reply.as_object_mut().unwrap().remove("guid");
+                numeric(&writer, guid)
+            } else {
+                numeric(&price, guid)
+            };
+            let mock = serve(vec![
+                route("GET", PRICE, 200, &price.to_string()),
+                route("GET", path, 200, &inspected.to_string()),
+                route("POST", REGISTER, 200, &reply.to_string()),
+            ])
+            .await;
+            let reg = client(&mock.url);
+            reg.version(&Subject::new("price"), Version::Number(1), false)
+                .await
+                .unwrap();
+            let mut calls = vec![("GET", PRICE)];
+            if before {
+                reg.schema_by_id(".", id).await.unwrap();
+                calls.push(("GET", path));
+            }
+            let receipt = reg.register(&orders, &schema, false).await;
+            calls.push(("POST", REGISTER));
+            if before && guid == A {
+                assert!(
+                    matches!(receipt, Err(RegistryError::WriterConflict(pin)) if pin == "orders@3")
+                );
+            } else {
+                let receipt = receipt.unwrap();
+                assert_eq!(receipt.version, numbered.then_some(3));
+                assert_eq!(receipt.guid.as_deref(), (id == 4).then_some(A));
+                if !before {
+                    reg.schema_by_id(".", id).await.unwrap();
+                    calls.push(("GET", path));
+                }
+                let result = reg
+                    .registration_version(&orders, &schema, false, &receipt)
+                    .await;
+                if before {
+                    assert_eq!(result.unwrap(), Some(3));
+                } else {
+                    assert_stale(result.unwrap_err(), if id == 4 { PRICE } else { path });
+                }
+            }
+            assert_requests(&mock, &calls, &writer);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_dependency_reads_during_post_fence_replies_and_retries() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = order_with_price();
+    let (registered, found) = order_replies(&writer);
+    for (target, recovery) in [(REGISTER, false), (LOOKUP, false), (LOOKUP, true)] {
+        // An unrelated numeric ID must not stop a retry. A distinct GUID
+        // learned for the actual import is safe on a terminal success.
+        for (status, id, guid) in [
+            (200, 4, A),
+            (200, 4, B),
+            (429, 4, A),
+            (429, 5, B),
+            (404, 4, A),
+            (404, 5, B),
+        ] {
+            if status == 404 && !recovery {
+                continue;
+            }
+            let (gate, hold) = response_gate();
+            let path = format!("/schemas/ids/{id}");
+            let read = path.clone();
+            let inspected = numeric(&json_price(id - 3), guid).to_string();
+            let reply = if target == REGISTER {
+                &registered
+            } else {
+                &found
+            }
+            .to_string();
+            let mock = serve_with(move |method, path, _, _| match (method, path) {
+                ("GET", PRICE) => (200, json_price(1).to_string(), vec![]),
+                ("GET", p) if p == read => (200, inspected.clone(), vec![]),
+                ("POST", p) if p == target => {
+                    if hold() && status == 429 {
+                        return (429, "{}".into(), vec![("Retry-After".into(), "0".into())]);
+                    }
+                    if status == 404 {
+                        return (
+                            404,
+                            json!({"error_code":40403, "message":"Schema not found"}).to_string(),
+                            vec![],
+                        );
+                    }
+                    (200, reply.clone(), vec![])
+                }
+                ("POST", REGISTER) if recovery => {
+                    (200, json!({"id":7, "guid":A}).to_string(), vec![])
+                }
+                _ => (400, "{}".into(), vec![]),
+            })
+            .await;
+            let reg = client(&mock.url);
+            reg.version(&Subject::new("price"), Version::Number(1), false)
+                .await
+                .unwrap();
+            let pending = async {
+                if target == LOOKUP && !recovery {
+                    return reg
+                        .lookup(&orders, &schema, false)
+                        .await
+                        .map(|row| Some(row.version));
+                }
+                let receipt = reg.register(&orders, &schema, false).await?;
+                assert!(
+                    recovery || guid == B,
+                    "a conflicting registration returned a receipt"
+                );
+                assert_eq!(receipt.version, (!recovery).then_some(3));
+                reg.registration_version(&orders, &schema, false, &receipt)
+                    .await
+            };
+            let (result, ()) = tokio::join!(pending, async {
+                gate.started().await;
+                let observed = reg.schema_by_id(".", id).await.unwrap();
+                assert_eq!(observed.guid.as_deref(), Some(guid));
+                gate.release();
+            });
+            let mut calls = vec![("GET", PRICE)];
+            if recovery {
+                calls.push(("POST", REGISTER));
+            }
+            calls.extend([("POST", target), ("GET", &path)]);
+            let case = format!("{target} {status}, recovery={recovery}, id={id}, guid={guid}");
+            if guid == B {
+                assert_eq!(result.expect(&case), (status != 404).then_some(3));
+                if status == 429 {
+                    calls.push(("POST", target));
+                }
+            } else if status == 200 {
+                assert!(
+                    matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == "orders@3"),
+                    "{case}: {result:?}"
+                );
+            } else {
+                assert_stale_price(result.expect_err(&case));
+            }
+            assert_requests(&mock, &calls, &writer);
         }
     }
 }

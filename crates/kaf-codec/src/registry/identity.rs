@@ -3,7 +3,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Fingerprint([u8; 32]);
 
 impl Fingerprint {

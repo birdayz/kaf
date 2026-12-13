@@ -17,7 +17,8 @@ pub struct WriterChecks<'a> {
     reg: &'a RegistryClient,
     pub(crate) proof: VersionProof,
     // Replaceable only when this row reconciles the newly learned identity.
-    incomplete: HashMap<(Subject, i32), VersionPin>,
+    incomplete: HashMap<(Subject, i32), DependencyWatch>,
+    owner: Option<DependencyWatch>,
     started: bool,
     pins: HashMap<(Subject, i32), Arc<Pin>>,
     ids: HashMap<LocalId, Arc<Pin>>,
@@ -35,7 +36,8 @@ pub(super) struct RegistrationProof {
     guid: Option<String>,
     pins: VersionProof,
     // A follow-up lookup can itself resolve a cold writer during normalization.
-    incomplete: HashMap<(Subject, i32), VersionPin>,
+    incomplete: HashMap<(Subject, i32), DependencyWatch>,
+    owner: Option<DependencyWatch>,
 }
 
 #[derive(Clone)]
@@ -63,6 +65,7 @@ impl RegistryClient {
             reg: self,
             proof: VersionProof::default(),
             incomplete: HashMap::new(),
+            owner: None,
             started: false,
             pins: HashMap::new(),
             ids: HashMap::new(),
@@ -97,6 +100,37 @@ impl RegistryClient {
             .await
     }
 
+    // Version reporting must still prove the registration, even when the
+    // optional lookup cannot run or is cut short.
+    fn registration_binding<'a>(
+        &self,
+        subject: &'a Subject,
+        registered: &'a Registered,
+    ) -> Result<(VersionBinding<'a>, &'a RegistrationProof), RegistryError> {
+        let mut binding = self.version_binding(subject)?;
+        let publication = registered
+            .publication
+            .as_ref()
+            .filter(|p| {
+                p.id == registered.id
+                    && p.guid == registered.guid
+                    && p.pins.root.as_ref().is_some_and(|pin| {
+                        pin.number == registered.version
+                            && Weak::ptr_eq(&pin.attached, &binding.request.attached)
+                    })
+            })
+            .ok_or_else(|| RegistryError::WriterConflict(subject.qualified()))?;
+        // A fresh revision would bless a deletion between registration and
+        // recovery. A miss there must not become a versionless success.
+        binding.request.revision = publication.revision;
+        binding.check(registered.version)?;
+        publication.pins.check().map_err(stale_pin)?;
+        for pending in publication.incomplete.values().chain(&publication.owner) {
+            pending.check().map_err(stale_pin)?;
+        }
+        Ok((binding, publication))
+    }
+
     /// An ID-only registration succeeds even if the version lookup is
     /// unavailable. Never turn an explicit writer contradiction into success.
     pub async fn registration_version(
@@ -116,6 +150,33 @@ impl RegistryClient {
             Err(_) => Ok(None),
         }
     }
+
+    /// [`registration_version`](Self::registration_version) whose recovery
+    /// lookup may use at most `budget`. When it runs out the version is
+    /// unknown (`None`), but only after the registration's proof is checked
+    /// again: a writer or dependency retired while the lookup was pending is
+    /// an error, never a successful registration.
+    pub async fn registration_version_within(
+        &self,
+        subject: &Subject,
+        schema: &NewSchema,
+        normalize: bool,
+        registered: &Registered,
+        budget: std::time::Duration,
+    ) -> Result<Option<i32>, RegistryError> {
+        match tokio::time::timeout(
+            budget,
+            self.registration_version(subject, schema, normalize, registered),
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(_) => {
+                self.registration_binding(subject, registered)?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 impl WriterChecks<'_> {
@@ -130,7 +191,7 @@ impl WriterChecks<'_> {
     // during ID-only recovery cannot hide that the plan is now invalid.
     fn check_proof(&self) -> Result<(), RegistryError> {
         self.proof.check().map_err(stale_pin)?;
-        for pin in self.incomplete.values() {
+        for pin in self.incomplete.values().chain(&self.owner) {
             pin.check().map_err(stale_pin)?;
         }
         Ok(())
@@ -159,6 +220,7 @@ impl WriterChecks<'_> {
         if self.started {
             self.proof = VersionProof::default();
             self.incomplete.clear();
+            self.owner = None;
         }
         self.started = true;
         self.check_proof()?;
@@ -217,8 +279,12 @@ impl WriterChecks<'_> {
                     .map_err(stale_pin)?;
             }
             let binding = self.reg.version_binding(&child)?;
-            let Some(evidence) =
-                binding.capture_dependency(r.version, &mut self.proof, &mut self.incomplete)?
+            let Some(evidence) = binding.capture_dependency(
+                self.reg,
+                r.version,
+                &mut self.proof,
+                &mut self.incomplete,
+            )?
             else {
                 if previous.is_some() {
                     return Err(RegistryError::WriterConflict(format!(
@@ -299,7 +365,7 @@ impl WriterChecks<'_> {
                 let evidence = self
                     .reg
                     .version_binding(&subject)?
-                    .capture_dependency(number, &mut self.proof, &mut self.incomplete)?
+                    .capture_dependency(self.reg, number, &mut self.proof, &mut self.incomplete)?
                     .ok_or_else(conflict)?;
                 if !self.check_dependency(&subject, number, (*pin).clone(), evidence, None)? {
                     return Err(conflict());
@@ -409,6 +475,10 @@ impl WriterChecks<'_> {
             registration: Some(schema),
         };
         let reply = self.reg.register_response(post, schema, normalize).await;
+        // A deleted reply can itself revoke the pins. Keep that diagnosis.
+        if matches!(reply, Err(RegistryError::WriterConflict(_))) {
+            return reply;
+        }
         self.check_reply(&binding, reply.as_ref().ok().and_then(|r| r.version))?;
         let mut r = reply?;
         if r.version.is_none() {
@@ -436,6 +506,7 @@ impl WriterChecks<'_> {
             guid: r.guid.clone(),
             pins: self.proof.clone(),
             incomplete: self.incomplete.clone(),
+            owner: self.owner.clone(),
         }));
         Ok(r)
     }
@@ -460,35 +531,20 @@ impl WriterChecks<'_> {
         normalize: bool,
         registered: &Registered,
     ) -> Result<i32, RegistryError> {
-        let mut binding = self.reg.version_binding(subject)?;
-        let publication = registered
-            .publication
-            .as_ref()
-            .filter(|p| {
-                p.id == registered.id
-                    && p.guid == registered.guid
-                    && p.pins.root.as_ref().is_some_and(|pin| {
-                        pin.number == registered.version
-                            && Weak::ptr_eq(&pin.attached, &binding.request.attached)
-                    })
-            })
-            .ok_or_else(|| RegistryError::WriterConflict(subject.qualified()))?;
-        // A fresh revision would bless a deletion between registration and
-        // recovery. A miss there must not become a versionless success.
-        binding.request.revision = publication.revision;
-        binding.check(registered.version)?;
-        publication.pins.check().map_err(stale_pin)?;
-        for pending in publication.incomplete.values() {
-            pending.check().map_err(stale_pin)?;
-        }
+        let (binding, publication) = self.reg.registration_binding(subject, registered)?;
         if let Some(version) = registered.version {
             self.check_proof()?;
             return Ok(version);
         }
-        Ok(self
+        let result = self
             .find(binding, schema, normalize, Some(publication))
-            .await?
-            .version)
+            .await;
+        if result.as_ref().is_err_and(|e| !e.is_writer_error()) {
+            // A failed lookup had no owner to compare with any newly
+            // learned imports. Don't report a stale receipt as ID-only.
+            self.reg.registration_binding(subject, registered)?;
+        }
+        Ok(result?.version)
     }
 
     async fn find(
@@ -503,6 +559,7 @@ impl WriterChecks<'_> {
         if let Some(publication) = registered {
             self.proof.extend(publication.pins.clone());
             self.incomplete.extend(publication.incomplete.clone());
+            self.owner.clone_from(&publication.owner);
         }
         binding.watch(None);
         self.check(&binding, None)?;
@@ -516,6 +573,9 @@ impl WriterChecks<'_> {
             .reg
             .lookup_response(post, schema, normalize, registered.map(|r| r.id))
             .await;
+        if matches!(reply, Err(RegistryError::WriterConflict(_))) {
+            return reply;
+        }
         // Check even a miss: a stale lookup must never trigger registration.
         self.check_reply(&binding, reply.as_ref().ok().map(|r| r.version))?;
         if let Err(error) = &reply {
@@ -613,6 +673,15 @@ impl WriterChecks<'_> {
         // A plan may also know this ID from another subject. Keep that
         // evidence separate from the client's actual version observation.
         let reported_guid = pin.guid;
+        if !pin.references.is_empty() {
+            // Either side of an owner/import collision can have its GUID
+            // only in the ID cache. Never publish that as version evidence.
+            let (guid, watch) =
+                self.reg
+                    .watch_writer_guid(&subject.context, pin.id, pin.guid, &mut self.proof)?;
+            pin.guid = guid;
+            self.owner = Some(watch);
+        }
         let response = reported.binding(schema);
         let scope = JsonScope::for_post(
             pin.kind,
@@ -653,6 +722,7 @@ impl WriterChecks<'_> {
                 && !before.same_writer(&after)
                 && proof.check().is_ok()
             {
+                self.reg.dispute_disclosed_writer(subject, prior);
                 binding.dispute(number);
             }
             return Err(err);
@@ -693,6 +763,9 @@ impl WriterChecks<'_> {
                 pin.guid(stored.guid.as_deref(), destination)?;
             }
             // A read-back or concurrent verification may add a GUID.
+            if pin.guid.zip(checked_guid).is_some_and(|(a, b)| a != b) {
+                return Err(RegistryError::WriterConflict(destination.into()));
+            }
             pin.guid = pin.guid.or(checked_guid);
             if pin.guid != checked_guid {
                 let extra = self.compare_plan(subject, version, &mut pin, destination)?;
@@ -877,7 +950,12 @@ impl WriterChecks<'_> {
             pin.guid(info.guid.as_deref(), &name)?;
             let binding = self.reg.version_binding(&dep.subject)?;
             let evidence = binding
-                .capture_dependency(info.version, &mut self.proof, &mut self.incomplete)?
+                .capture_dependency(
+                    self.reg,
+                    info.version,
+                    &mut self.proof,
+                    &mut self.incomplete,
+                )?
                 .ok_or(RegistryError::WriterConflict(name))?;
             let resolved = (!preflight).then_some((dep, &docs[..i]));
             if !self.check_dependency(&dep.subject, info.version, pin, evidence, resolved)? {

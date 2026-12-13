@@ -64,6 +64,13 @@ impl KafServer {
         Ok(Self::with_scope(scope, audit))
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_time_scale(mut self, scale: u32) -> Self {
+        self.ctx = self.ctx.with_time_scale(scale);
+        self
+    }
+
     pub(crate) fn with_scope(scope: Scope, audit: Option<AuditLog>) -> Self {
         let tier = scope.max_tier();
         let tools = tools::CATALOG
@@ -154,7 +161,7 @@ impl KafServer {
         let args = req.arguments.unwrap_or_default();
         let audit_args = (!def.read_only && self.audit.is_some()).then(|| args.clone());
         let result = tokio::select! {
-            r = tokio::time::timeout(def.deadline, tools::dispatch(&self.ctx, &name, args)) => match r {
+            r = tokio::time::timeout(self.ctx.scaled(def.deadline), tools::dispatch(&self.ctx, &name, args)) => match r {
                 Ok(Some(r)) => r,
                 Ok(None) => Err(ToolError::new(ErrorKind::Internal, format!("no handler for {name}"))),
                 Err(_) => Err(ToolError::new(
@@ -345,6 +352,9 @@ fn timeout_hint(name: &str, read_only: bool, idempotent: bool) -> &'static str {
         "the change may already have been applied; check the current state (describe_group, consume) before retrying, as a blind retry can apply it twice"
     }
 }
+
+#[cfg(test)]
+mod delete_deadlines;
 
 #[cfg(test)]
 mod timeout_hint_tests {

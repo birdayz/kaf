@@ -503,16 +503,28 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
         within_budget(started, reg.versions(&subject, false))
     );
     let info = info.map_err(err)?;
-    // The writer and the list were read concurrently. A list that does not
-    // contain the version just read shows a registration or deletion in
-    // between: neither answer is reliable, so fail instead of combining them.
-    if let Some(Ok(list)) = &versions
-        && !list.contains(&info.version)
-    {
+    // A confirmed subject miss contradicts even a cached numbered writer.
+    // An unavailable list says nothing about the writer's existence.
+    let versions = match versions {
+        Some(Err(e)) if e.is_subject_not_found() => return Err(err(e)),
+        other => schema_list(other, &c.name)?,
+    };
+    // The reads are concurrent. A newly registered head can make the latest
+    // snapshot stale even when the old writer is still active.
+    let conflict = match (&versions, ver) {
+        (Some(list), Version::Latest) if list.iter().max() != Some(&info.version) => {
+            Some("is not the latest active version")
+        }
+        (Some(list), Version::Number(_)) if !list.contains(&info.version) => {
+            Some("is not in the version list")
+        }
+        _ => None,
+    };
+    if let Some(reason) = conflict {
         return Err(ToolError::new(
             ErrorKind::Registry,
             format!(
-                "cluster {}: subject {} changed while it was being read (version {} is not in the version list); retry",
+                "cluster {}: subject {} changed while it was being read (version {} {reason}); retry",
                 c.name,
                 args.subject.as_deref().unwrap_or_default(),
                 info.version
@@ -535,7 +547,7 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
             .collect(),
         metadata: info.metadata.as_ref().map(display_metadata),
         rule_set: info.rule_set.as_ref().map(display_rules),
-        versions: schema_list(versions, &c.name)?,
+        versions,
         used_by: None,
     })
 }
@@ -719,6 +731,7 @@ pub async fn register_schema(
     ctx: &Ctx,
     args: RegisterSchemaArgs,
 ) -> Result<RegisterSchemaOutput, ToolError> {
+    let started = std::time::Instant::now();
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Write)?;
     let err = |e| ToolError::from_registry(e, &c.name);
     let subject = subject(&reg, &args.subject)?;
@@ -764,8 +777,19 @@ pub async fn register_schema(
         .register(&subject, &schema, args.normalize)
         .await
         .map_err(err)?;
+    // The registration is done; its version is a follow-up lookup that may be
+    // unavailable (the ID alone is a valid answer). A slow one gets the same
+    // bounded budget as other optional lookups instead of costing the whole
+    // result at the tool deadline. A contradiction, or a writer or dependency
+    // retired meanwhile, still fails the call.
     let version = reg
-        .registration_version(&subject, &schema, args.normalize, &r)
+        .registration_version_within(
+            &subject,
+            &schema,
+            args.normalize,
+            &r,
+            optional_budget(started.elapsed()),
+        )
         .await
         .map_err(err)?;
     out.id = Some(r.id);
@@ -801,8 +825,12 @@ pub struct DeleteSchemaArgs {
 pub struct DeleteSchemaOutput {
     pub cluster: String,
     pub subject: String,
-    /// The versions deleted (or that would be).
+    /// Versions deleted or selected for deletion, in ascending order. If truncated, only the first 20.
     pub versions: Vec<i32>,
+    /// Number of distinct versions in the complete receipt or preview.
+    pub total: usize,
+    /// True if the full list exceeded the response limit. A missing number then means unknown, not absent.
+    pub truncated: bool,
     pub permanent: bool,
     pub dry_run: bool,
     pub deleted: bool,
@@ -823,9 +851,13 @@ impl Output for DeleteSchemaOutput {
                 "(soft)"
             },
             self.subject,
-            plural(self.versions.len()),
-            version_list(&self.versions),
-            if self.dry_run {
+            plural(self.total),
+            version_summary(&self.versions, self.total),
+            if self.truncated && self.dry_run {
+                "; partial list: preview an explicit version number before deleting it"
+            } else if self.truncated {
+                "; partial receipt"
+            } else if self.dry_run {
                 "; call again with dry_run=false to delete"
             } else {
                 ""
@@ -836,22 +868,21 @@ impl Output for DeleteSchemaOutput {
 
 /// Recovery advice when a DELETE may have been applied (deadline, lost reply,
 /// 5xx): repeating "latest" would select, and delete, another version.
-pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; preview with delete_schema (permanent=true, dry_run=true) without a version to see which versions still exist, then use an explicit version number if needed; never repeat \"latest\" or the same call blindly";
+pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; preview with delete_schema (permanent=true, dry_run=true) with no version to include soft-deleted versions, or with one explicit version number to check it (a long list may be partial, and an omitted version is not proof it is gone); never repeat \"latest\" or the same call blindly";
 
-/// Versions as `1, 2, 4`; beyond twenty only the first twenty and a count, so
-/// a huge receipt cannot blow up a text.
+const SHOWN: usize = 20;
+
 fn version_list(list: &[i32]) -> String {
-    const SHOWN: usize = 20;
     let mut sorted = list.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
+    version_summary(&sorted, sorted.len())
+}
+
+fn version_summary(sorted: &[i32], total: usize) -> String {
     let mut out: Vec<String> = sorted.iter().take(SHOWN).map(i32::to_string).collect();
-    if sorted.len() > SHOWN {
-        out.push(format!(
-            "and {} more ({} in all)",
-            sorted.len() - SHOWN,
-            sorted.len()
-        ));
+    if total > SHOWN {
+        out.push(format!("and {} more ({total} in all)", total - SHOWN));
     }
     out.join(", ")
 }
@@ -869,7 +900,7 @@ fn with_progress(mut out: ToolError, soft: &[i32], subject: &str) -> ToolError {
     );
     // The uncertain-delete advice already says to use explicit versions.
     if out.hint.as_deref() != Some(DELETE_UNCERTAIN_HINT) {
-        let next = "check which of those versions still exist with delete_schema (permanent=true, dry_run=true, no version), then finish with explicit version numbers, never \"latest\"";
+        let next = "check them with delete_schema (permanent=true, dry_run=true) and one explicit version number each, then finish with explicit version numbers, never \"latest\"";
         out.hint = Some(match out.hint.take() {
             Some(h) => format!("{h}; {next}"),
             None => next.into(),
@@ -900,13 +931,19 @@ fn budget_timeout(subject: &str, sent: bool, soft: &[i32]) -> ToolError {
         )
         .hint(DELETE_UNCERTAIN_HINT)
     } else {
-        ToolError::new(
+        let out = ToolError::new(
             ErrorKind::Timeout,
             format!(
                 "delete_schema ran out of time before sending the DELETE of {subject}; nothing was changed by that step"
             ),
-        )
-        .hint("retry once, or call diagnose")
+        );
+        // After a confirmed soft delete repeating the call would select
+        // another version: only the recovery advice below applies.
+        if soft.is_empty() {
+            out.hint("retry once, or call diagnose")
+        } else {
+            out
+        }
     };
     with_progress(out, soft, subject)
 }
@@ -974,7 +1011,7 @@ pub async fn delete_schema(
     ctx: &Ctx,
     args: DeleteSchemaArgs,
 ) -> Result<DeleteSchemaOutput, ToolError> {
-    delete_schema_within(ctx, args, super::DELETE_BUDGET).await
+    delete_schema_within(ctx, args, ctx.scaled(super::DELETE_BUDGET)).await
 }
 
 async fn delete_schema_within(
@@ -987,6 +1024,16 @@ async fn delete_schema_within(
     let err = |e| ToolError::from_registry(e, &c.name);
     let subject = subject(&reg, &args.subject)?;
     let label = shown(&subject, reg.context());
+    // Reserve room for the flags, count and twenty i32s before committing
+    // to a delete. The registry may return more versions than preflight saw.
+    if serde_json::to_vec(&(&c.name, &label))
+        .is_ok_and(|v| v.len() + 1024 > super::MAX_RESPONSE_BYTES)
+    {
+        return Err(ToolError::new(
+            ErrorKind::TooLarge,
+            "cluster and subject names are too long for a delete receipt; no DELETE was sent",
+        ));
+    }
     let preflight = tokio::time::timeout_at(deadline, async {
         let all = reg.versions(&subject, true).await?;
         let active: BTreeSet<i32> = match reg.versions(&subject, false).await {
@@ -1023,7 +1070,11 @@ async fn delete_schema_within(
                     shown(&subject, reg.context())
                 ),
             )
-            .hint("call get_schema to see the versions"));
+            .hint(if args.permanent {
+                "preview with delete_schema (permanent=true, dry_run=true) without a version to include soft-deleted versions"
+            } else {
+                "call get_schema to see the versions"
+            }));
         }
         if !args.permanent && !active.contains(&v) {
             return Err(ToolError::invalid(format!(
@@ -1034,7 +1085,7 @@ async fn delete_schema_within(
         }
         vec![v]
     } else if args.permanent {
-        all.clone()
+        all
     } else if active.is_empty() {
         return Err(ToolError::invalid(format!(
             "subject {} is already soft-deleted",
@@ -1066,14 +1117,25 @@ async fn delete_schema_within(
             targets = timed_delete(deadline, delete, cluster, &soft, &label).await?;
         }
     }
-    Ok(DeleteSchemaOutput {
+    targets.sort_unstable();
+    targets.dedup();
+    let mut receipt = DeleteSchemaOutput {
         cluster: c.name.clone(),
         subject: label,
+        total: targets.len(),
+        truncated: false,
         versions: targets,
         permanent: args.permanent,
         dry_run: args.dry_run,
         deleted: !args.dry_run,
-    })
+    };
+    // A confirmed deletion is a success even if the full receipt would
+    // become a generic size error in Reply::new. Keep previews usable too.
+    if serde_json::to_vec(&receipt).is_ok_and(|v| v.len() > super::MAX_RESPONSE_BYTES) {
+        receipt.versions.truncate(SHOWN);
+        receipt.truncated = true;
+    }
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -1222,6 +1284,8 @@ mod tests {
             e.text()
         );
         assert!(!e.text().contains("may have been applied"), "{}", e.text());
+        // Repeating the call would select another version: no retry advice.
+        assert!(!e.text().contains("retry"), "{}", e.text());
     }
 
     #[test]

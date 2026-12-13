@@ -271,6 +271,137 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const OWNERS: &str = "/schemas/ids/7/versions";
+    const VERSIONS: &str = "/subjects/orders-value/versions";
+    for (evidence, pending) in [
+        ("omitted", false),
+        ("omitted", true),
+        ("missing subject", false),
+        ("missing subject", true),
+        ("missing version", false),
+        ("missing version", true),
+        ("deleted", false),
+        ("deleted", true),
+        ("unchanged", false),
+        ("unchanged", true),
+    ] {
+        let removed = evidence != "unchanged";
+        let (gate, hold) = response_gate();
+        let changed = AtomicBool::new(false);
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("GET", LOCAL) => json!({"schema":r#""int""#}),
+                ("GET", OWNERS) => {
+                    let mut owners = vec![json!({"subject":"backup","version":3})];
+                    if !changed.load(Ordering::Acquire) {
+                        owners.push(json!({"subject":"orders-value","version":1}));
+                    }
+                    if pending {
+                        hold();
+                    }
+                    json!(owners)
+                }
+                ("GET", VERSIONS) => {
+                    changed.store(removed, Ordering::Release);
+                    match evidence {
+                        "missing subject" => return (404, r#"{"error_code":40401}"#.into(), vec![]),
+                        "unchanged" => json!([1, 2]),
+                        _ => json!([2]),
+                    }
+                }
+                ("GET", "/subjects/orders-value/versions/1") => {
+                    changed.store(true, Ordering::Release);
+                    return (404, r#"{"error_code":40402}"#.into(), vec![]);
+                }
+                ("GET", "/subjects/orders-value/versions/1?deleted=true") => {
+                    changed.store(true, Ordering::Release);
+                    json!({"subject":"orders-value","version":1,"id":7,"deleted":true,"schema":r#""int""#})
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server);
+        let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+        let frame = &[0, 0, 0, 0, 7, 2];
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        let prepare = || decoder.prepare(headers, frame, false);
+        let owner = || {
+            let row = decoder
+                .decode_prepared("orders", headers, frame, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.value, 1);
+            let schema = row.schema.unwrap();
+            schema.subject.zip(schema.version)
+        };
+        let old = || Some(("orders-value".to_owned(), 1));
+        // No subject GET prewarms version 1. The ID's owners may be the
+        // only evidence of it, and they may not have arrived yet.
+        tokio::join!(prepare(), async {
+            if pending {
+                gate.started().await;
+            } else {
+                prepare().await;
+                assert_eq!(owner(), old());
+            }
+            let subject = Subject::new("orders-value");
+            match evidence {
+                "missing version" => assert_eq!(
+                    reg.version(&subject, Version::Number(1), false)
+                        .await
+                        .unwrap_err()
+                        .error_code(),
+                    Some(40402)
+                ),
+                "deleted" => assert!(
+                    reg.version(&subject, Version::Number(1), true)
+                        .await
+                        .unwrap()
+                        .deleted
+                ),
+                "missing subject" => assert_eq!(
+                    reg.versions(&subject, false)
+                        .await
+                        .unwrap_err()
+                        .error_code(),
+                    Some(40401)
+                ),
+                _ => {
+                    reg.versions(&subject, false).await.unwrap();
+                }
+            }
+            if pending {
+                gate.release();
+            }
+        });
+        assert_eq!(
+            owner(),
+            if removed { None } else { old() },
+            "{evidence} pending={pending}"
+        );
+        prepare().await;
+        assert_eq!(
+            owner(),
+            if removed {
+                Some(("backup".into(), 3))
+            } else {
+                old()
+            }
+        );
+        assert_eq!(
+            server.recorded.count("GET", OWNERS),
+            1 + usize::from(removed)
+        );
+        assert_eq!(server.recorded.count("GET", LOCAL), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_context_cannot_retire_a_pending_or_cached_owner_list() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -286,6 +417,9 @@ async fn another_context_cannot_retire_a_pending_or_cached_owner_list() {
                     hold();
                 }
                 json!([{"subject":"orders-value","version":2}])
+            }
+            ("GET", "/subjects/:.other:orders-value/versions") => {
+                return (404, r#"{"error_code":40401}"#.into(), vec![]);
             }
             ("POST", "/subjects/:.other:orders-value/versions") => json!({"id":7,"version":1}),
             ("DELETE", "/subjects/:.other:orders-value") => json!([1]),
@@ -313,6 +447,13 @@ async fn another_context_cannot_retire_a_pending_or_cached_owner_list() {
     let (details, ()) = tokio::join!(pending.details(), async {
         gate.started().await;
         let other = Subject::in_context("orders-value", ".other");
+        assert!(
+            reg.versions(&other, false)
+                .await
+                .unwrap_err()
+                .is_subject_not_found()
+        );
+        read().await;
         reg.register(
             &other,
             &NewSchema::new(SchemaType::Avro, r#""string""#),
