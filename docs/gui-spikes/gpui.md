@@ -8,23 +8,26 @@ The native app uses [GPUI](https://gpui.rs) and shares cluster profiles with the
 
 ## Run it
 
-The desktop app is part of **kaf 2**, which is not yet released. The [stable installer](../../README.md#install)
-installs only the 0.2.14 CLI. To build both executables from a
-checkout, use [Rust](https://rustup.rs/) 1.95 or newer and install the
-[Linux build dependencies](../ci.md#desktop-app-gpui) if applicable. Run from the repository root:
+The [stable 0.2 CLI](../../README.md#install) doesn’t include the desktop app. To install the
+kaf 1.0 alpha with the desktop app, use [Rust](https://rustup.rs/) 1.95 or newer. On Linux,
+install the packages listed in [gpui-deps.sh](../../scripts/ci/gpui-deps.sh) with your
+package manager. The list uses Ubuntu package names.
 
 ```sh
-cargo build --locked --release -p kaf -p kaf-app-gpui
-./target/release/kaf desktop --synthetic --cluster staging --open orders
+cargo install --git https://github.com/birdayz/kaf --locked kaf kaf-app-gpui
 ```
 
-This opens the sample `orders` topic without a broker. Press `c` on a record to edit a copy.
-You can try the editor on the synthetic `staging` cluster, but sending requires a real cluster.
+Check that `kaf --version` shows 1.0 and `kaf desktop --help` lists the app options.
+If you have more than one installation, put Cargo’s bin directory (normally `~/.cargo/bin`)
+first on your `PATH`. The CLI looks for the app next to its own executable.
 
-The launcher looks next to `kaf` for `kaf-desktop` or the Cargo build `kaf-app-gpui`.
-On macOS it also checks for `Kaf.app` there, in `~/Applications` and in `/Applications`.
-Use `./target/release/kaf` in place of `kaf` below unless that build is already on your
-`PATH`. Run `kaf desktop --help` for all options.
+Open the sample `orders` topic without a broker:
+
+```sh
+kaf desktop --synthetic --cluster staging --open orders
+```
+
+Press `c` on a record to edit a copy. Sending requires a real cluster.
 
 ### Connect to a cluster
 
@@ -123,13 +126,10 @@ The app refuses resets while the group has active members.
   frames and binary data cannot be copied into the editor. For an exact copy use
   `kaf consume --exact -o jsonl` in the CLI.
 - Table, JSON tree and schema text cannot be selected; use the copy buttons.
-- Headless tests exercise keyboard actions and simulated clicks. The virtual display
-  tests used a keyboard, not a physical pointer.
 
 ## Screenshots
 
-The screenshots use synthetic data in a debug build on a virtual sway display with software
-Vulkan. The full window is 1920×1080. The HiDPI examples are 1920×1200 crops at 2× scale.
+The screenshots show sample data. Select an image to see it at full size.
 
 | View | Dark | Light |
 |---|---|---|
@@ -146,6 +146,11 @@ Vulkan. The full window is 1920×1080. The HiDPI examples are 1920×1200 crops a
 | HiDPI | [Schema diff](img/gpui-hidpi-diff-split-dark-2x-crop.png) | [Group detail](img/gpui-hidpi-group-detail-light-2x-crop.png) · [Reset offsets](img/gpui-hidpi-reset-light-2x-crop.png) |
 
 ## Tests
+
+The screenshots use synthetic data in a debug build on a virtual sway display with software
+Vulkan. The full window is 1920×1080. The HiDPI examples are 1920×1200 crops at 2× scale.
+Headless tests exercise keyboard actions and simulated clicks. The virtual display
+tests used a keyboard, not a physical pointer.
 
 `--synthetic` generates 10,000 topics, a 1M-record stream at 5k records/s, about 5,200 groups
 and 5,000 subjects. `--registry-fault down|401|503|garbage|missing` simulates registry failures.

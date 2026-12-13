@@ -113,7 +113,7 @@ pub struct Cluster {
     )]
     pub schema_registry_credentials: Option<Credentials>,
 
-    // New in kaf 2 (all optional).
+    // New in kaf 1.0 (all optional).
     /// confluent | redpanda | msk | eventhubs | generic
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -184,7 +184,7 @@ pub struct Sasl {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
     /// OAUTHBEARER SASL extensions (e.g. Confluent Cloud's `logicalCluster`
-    /// and `identityPoolId`). New in kaf 2.
+    /// and `identityPoolId`). New in kaf 1.0.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extensions: std::collections::BTreeMap<String, String>,
     /// SASL handshake version of kaf 0.2. Ignored: negotiated.

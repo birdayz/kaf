@@ -1,4 +1,4 @@
-# RFC 0001: kaf 2 — Rust rewrite
+# RFC 0001: kaf 1.0 — Rust rewrite
 
 - Status: Accepted (partially implemented)
 - Created: 2026-12-08
@@ -94,12 +94,12 @@ These are requirements, not aspirations. Reviews should reject changes that viol
   (RFC 0006).
 - Linux, macOS, Windows; x86_64 and aarch64.
 
-## Non-goals (for 2.0)
+## Non-goals (for 1.0)
 
 - Kerberos/GSSAPI authentication (kaf 0.2 never exposed it). Revisit on demand.
 - Managing Kafka Connect, ksqlDB, or cloud control planes beyond what onboarding
   needs (listing clusters, fetching bootstrap URLs, creating credentials).
-- ACL management and quotas (candidates for 2.x).
+- ACL management and quotas (candidates for 1.x).
 - Being a general-purpose Rust Kafka client library. `kaf-client` is internal
   (`publish = false`) until it proves itself.
 - Load generation/benchmarking beyond `produce --repeat`.
@@ -194,7 +194,7 @@ Rules:
 for static builds, painful cross-compiles and Windows), an opaque string-config API,
 and the Rust `AdminClient` (0.40) lacks list/describe groups, list offsets,
 incremental alter configs, offset delete and reassignments, all of which kaf needs.
-Nothing in kaf 2 links librdkafka, including as a fallback.
+Nothing in kaf 1.0 links librdkafka, including as a fallback.
 
 ### Pure-Rust candidates (surveyed 2026-12-08)
 
@@ -294,7 +294,10 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
 
 ## Distribution and migration
 
-- Binary name stays `kaf`; version `2.0.0`. Config path stays `~/.kaf/config`
+**Version decision (2026-12-13).** The Rust rewrite is the first stable release after
+the 0.2 series. It ships as `v1.0.0`, not a second major release.
+
+- Binary name stays `kaf`; version `1.0.0`. Config path stays `~/.kaf/config`
   (env `KAF_CONFIG` overrides; XDG path considered, see open questions).
 - Release (amended 2026-12, implemented in `.github/workflows/release.yml`,
   `publish.yml`, `crates/xtask`, `packaging/`; see [releasing](../releasing.md)): GitHub
@@ -310,8 +313,8 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
   macOS disk image containing `Kaf.app`. No Windows desktop package is built.
 - The Go code stays on the branch until CLI parity (M2), then `cmd/`, `pkg/`,
   `go.mod` and `godownloader.sh` are deleted. The last Go release is tagged
-  `v0.2.x` and remains installable.
-- `kaf 0.2 → 2` migration notes for the intentional behavior changes (partitioner
+  `v0.2.14` and remains installable.
+- `kaf 0.2 → 1.0` migration notes for the intentional behavior changes (partitioner
   default, header filter semantics, templates, ...): [migrating-from-0.2](../migrating-from-0.2.md)
   (a page of its own instead of the README, since the list grew past "a few").
 
@@ -326,7 +329,7 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
 | M4 | MCP | `kaf mcp` with read tools, write tiers, install helpers |
 | M5 | TUI | `kaf ui` screens per RFC 0003 |
 | M6 | Desktop app | `kaf desktop` launches the GPUI app with topics, messages, groups and schemas (RFC 0003) |
-| M7 | 2.0 release | packaging, docs, migration notes |
+| M7 | 1.0 release | packaging, docs, migration notes |
 
 M4, M5 and M6 can run in parallel once M2's core API is stable.
 

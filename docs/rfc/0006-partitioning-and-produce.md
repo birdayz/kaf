@@ -14,7 +14,7 @@ clients use different hashes, so "where is key X?" has no single answer. kaf 0.2
 this worse: no-key records all went to one partition (audit P1), and keyed records
 used sarama's FNV variant, which matches no mainstream client (P3).
 
-kaf 2 defaults to the Java client's behavior, can mimic every common client, lets a
+kaf 1.0 defaults to the Java client's behavior, can mimic every common client, lets a
 cluster declare which one its applications use, and explains its decisions.
 
 ## Partitioners

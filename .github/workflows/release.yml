@@ -1,6 +1,6 @@
 # Builds the release artifacts of every platform and drafts the GitHub release.
 #
-#   git tag v2.0.0 && git push origin v2.0.0
+#   git tag v1.0.0 && git push origin v1.0.0
 #
 # A tag push builds everything, then creates a *draft* release with the archives, the
 # desktop app (AppImage and dmg), SHA256SUMS with its Sigstore

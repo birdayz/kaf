@@ -244,10 +244,15 @@ fn missing_installation_never_uses_cwd_or_path() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("desktop app not found"), "{err}");
+    let hint = err
+        .lines()
+        .find(|line| line.contains("hint:"))
+        .expect("install hint");
     assert!(
-        err.contains("cargo build --locked --release -p kaf -p kaf-app-gpui"),
+        hint.contains("https://nerden.de/kaf/desktop.html#run-it"),
         "{err}"
     );
-    assert!(err.contains("./target/release/kaf desktop"), "{err}");
-    assert!(!err.contains("--desktop"), "{err}");
+    assert!(!hint.contains("target/"), "{err}");
+    assert!(!hint.contains("--desktop"), "{err}");
 }

@@ -302,7 +302,7 @@ pub async fn consume(ctx: &Ctx, mut a: ConsumeArgs) -> anyhow::Result<()> {
     if a.limit_messages == Some(0) {
         a.limit_messages = None;
     }
-    // `--max-messages 0` (new in kaf 2) can never print anything, so even
+    // `--max-messages 0` (new in kaf 1.0) can never print anything, so even
     // --follow ends immediately, before connecting: no group is joined (which
     // would rebalance its members) and nothing is committed.
     if a.max_messages == Some(0) {

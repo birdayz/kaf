@@ -42,7 +42,7 @@ Notes:
   endpoint (checked against its API spec 2026-12-08); kaf reports "GUID schema IDs not
   supported by this registry" rather than a generic 404.
 - AWS Glue Schema Registry framing (`0x03` header version byte + compression byte +
-  UUID) is recognized and reported; decoding Glue is out of scope for 2.0.
+  UUID) is recognized and reported; decoding Glue is out of scope for 1.0.
 
 ## Contexts
 
@@ -87,9 +87,9 @@ rules, migration rules, CEL conditions/transforms, field-level encryption).
   Checks and registration previews include the registry’s verbose compatibility
   messages verbatim. These can contain the previous schema. Treat the results
   as private, including structured output and tool responses.
-- kaf does **not** execute rules in 2.0. When a record's schema has encryption rules,
+- kaf does **not** execute rules in 1.0. When a record's schema has encryption rules,
   encrypted fields are shown as `<encrypted>` with a note, instead of garbage.
-  Executing CEL/migration rules and CSFLE decryption (KMS access) are 2.x candidates.
+  Executing CEL/migration rules and CSFLE decryption (KMS access) are 1.x candidates.
 
 ## Decoding
 
@@ -388,7 +388,7 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   pins. Reordering registry references must not change the message type.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
-  compatibility with early kaf 2 builds, an ID-only Protobuf header (no index
+  compatibility with early Rust builds, an ID-only Protobuf header (no index
   bytes) is read with the message indexes at the start of the payload. Message
   indexes count nested types like Confluent's `DescriptorProto` lists (synthetic
   map entry types included). `confluent/meta.proto` and
@@ -510,7 +510,7 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
 ## Open questions
 
 1. "Both schema registries" was read as Confluent and Redpanda. Do we need AWS Glue
-   decoding in 2.0 (common with MSK)?
+   decoding in 1.0 (common with MSK)?
 2. Should kaf execute data-contract rules (CEL conditions, migrations) on consume?
 3. Default ID placement for produce once GUIDs are widespread: stay `prefix` (most
    compatible) or follow the registry's capabilities?

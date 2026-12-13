@@ -2,15 +2,24 @@
 
 [Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [Desktop app](#desktop-app) · [MCP server](#mcp-server)
 
-This guide covers the [kaf 2 alpha](../README.md#developers-kaf-2-alpha).
+This guide covers the [kaf 1.0 alpha](../README.md#developers-kaf-10-alpha).
 The [install script and package managers](../README.md#install) provide the stable 0.2 CLI.
 See [release channels](releasing.md#channels) for packaging details.
 
 ## Working with records
 
-The examples below build on one another. Run them from the repository root against a
-local test broker (`docker compose up -d kafka`). With no config, kaf connects to
-`localhost:9092`. The output shown is what you get in a pipe, without terminal styling.
+Start a fresh [test broker](../README.md#quick-start) on `localhost:9092`. These examples
+write records and commit group offsets. In a new shell, clear connection overrides and
+use an empty config so writes cannot go to a saved cluster:
+
+```sh
+unset KAF_CLUSTER KAF_BROKERS KAF_VIA KAF_SCHEMA_REGISTRY KAF_KUBECTL_PLUGIN
+KAF_CONFIG=$(mktemp) || exit 1
+export KAF_CONFIG
+```
+
+Run the examples in order in this shell, then close it. They show piped output and use
+[jq](https://jqlang.org/).
 
 [Topics](#topics-and-records) · [Pipelines](#pipelines) · [Consumer groups](#consumer-groups) · [Schema Registry](#schema-registry) · [Output formats](#output-formats)
 
@@ -78,13 +87,16 @@ $ kaf topics -o json | jq -r '.[] | select(.name == "orders") | .partitions'
 
 `--input jsonl` uses the recorded timestamp and partition. To repartition into a topic with a
 different layout, add `--ignore-partition`. Decoded keys and values are re-encoded. This can
-change the key bytes used for compaction and partitioning. For example, replaying an early
-kaf 2 Protobuf record moves message indexes from the key into its schema header.
+change the key bytes used for compaction and partitioning. For example, replaying Protobuf
+records from early Rust builds can move message indexes from the key into its schema header.
 
-To copy the original key, value and header bytes without decoding:
+To copy the original key, value and header bytes without decoding, create a destination
+with the same number of partitions:
 
-```sh
-kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl
+<!-- check replay -->
+```console
+$ kaf topic create orders-copy -p 3
+$ kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl
 ```
 
 Commands that delete or overwrite ask for confirmation on a terminal and refuse to run
@@ -120,12 +132,21 @@ kaf reads and writes all three built-in Confluent formats: Avro, Protobuf and JS
 Keys and values can use different schemas. On consume, kaf looks up each schema from the
 record headers or payload prefix. Use `-o jsonl` to see `key_schema` and `value_schema`.
 
-Set `schema-registry-url` on the cluster or pass `--schema-registry URL`. To run these examples
-locally, start Redpanda’s registry alongside the Kafka broker. Use a fresh shell with no
-existing registry override:
+Set `schema-registry-url` on the cluster or pass `--schema-registry URL`. For a local test,
+keep Kafka running and start Redpanda in a separate terminal for its Schema Registry:
 
 ```sh
-docker compose --profile redpanda up -d --wait redpanda
+docker run --rm -p 127.0.0.1:18081:8081 redpandadata/redpanda:v26.2.7 redpanda start --mode dev-container --smp 1
+```
+
+In the [local test shell](#working-with-records), change to an empty directory. Download
+the example schemas and point kaf at the test registry:
+
+<!-- check sr -->
+```sh
+for file in payment.avsc refund.proto customer.json; do
+  curl -fsSLO "https://raw.githubusercontent.com/birdayz/kaf/master/examples/schemas/$file"
+done
 export KAF_SCHEMA_REGISTRY=http://localhost:18081
 ```
 
@@ -134,9 +155,9 @@ Use `payments-value@1` to pin a version, or `auto` to use the topic's default va
 
 <!-- check sr -->
 ```console
-$ kaf schema register payments-value -f examples/schemas/payment.avsc --dry-run
+$ kaf schema register payments-value -f payment.avsc --dry-run
 ✓ would register payments-value as a new version (compatible)
-$ kaf schema register payments-value -f examples/schemas/payment.avsc
+$ kaf schema register payments-value -f payment.avsc
 ✓ registered payments-value version 1 (id …)
 $ kaf topic create payments
 $ echo '{"id":7,"order_id":2,"amount":99.5,"currency":"EUR"}' | kaf produce payments --value-schema payments-value
@@ -158,7 +179,7 @@ The JSON mapping uses camelCase field names and strings for 64-bit integers.
 <!-- check sr -->
 ```console
 $ kaf topic create refunds
-$ echo '{"paymentId":"p7","cents":"9950"}' | kaf produce refunds --value-schema-file examples/schemas/refund.proto --register --proto-type shop.Refund
+$ echo '{"paymentId":"p7","cents":"9950"}' | kaf produce refunds --value-schema-file refund.proto --register --proto-type shop.Refund
 $ kaf consume refunds
 {"paymentId":"p7","cents":"9950"}
 ```
@@ -172,7 +193,7 @@ Use `--value-format json-schema` for registry-framed JSON and `--value-format js
 <!-- check sr -->
 ```console
 $ kaf topic create customers
-$ echo '{"id":7,"name":"Ada"}' | kaf produce customers --value-schema-file examples/schemas/customer.json --register --validate
+$ echo '{"id":7,"name":"Ada"}' | kaf produce customers --value-schema-file customer.json --register --validate
 $ kaf consume customers --value-format json-schema --validate
 {"id":7,"name":"Ada"}
 ```
@@ -218,15 +239,13 @@ schemas, but it doesn't encrypt or decrypt data.
 it can publish the literal text `<encrypted>`. Use `consume --exact -o jsonl` to copy the
 original bytes without decoding or masking them.
 
-Remove the local override before checking other clusters or installing the MCP server:
+Close the local test shell to restore your usual config and registry settings.
 
-```sh
-unset KAF_SCHEMA_REGISTRY
-```
-
-**Backups and migration.** Export to a fresh, private directory. The schema inspector
-redacts sensitive properties and summarizes rules, but backup files contain full contracts.
-Preview an import before registering the active versions in the destination context:
+**Backups and migration.** This example needs a registry with contexts, such as Confluent
+Schema Registry. Select the registry you want to migrate and replace `billing` and `staging`
+with the source and destination contexts. Use a fresh, private directory: the schema
+inspector redacts sensitive properties and summarizes rules, but backup files contain
+full contracts. Check the dry run before registering the active versions in the destination:
 
 ```sh
 kaf schema export ./billing-backup --context billing
@@ -248,20 +267,42 @@ registry settings.
 
 ## Add a cluster
 
-`kaf config add` starts a wizard that saves the cluster, stores secrets in the OS keychain and
-runs a connectivity check. For scripts, name the provider:
+`kaf config add` walks you through saving and testing a connection. It uses the OS keychain
+when available. For Azure Event Hubs, enter the connection string at the masked prompt
+instead of putting it in your shell history.
+
+For scripts, choose your provider below and replace the sample connection details.
+`env:NAME` reads a secret from the named environment variable.
+
+**Confluent Cloud**
 
 ```sh
 kaf config add confluent prod --bootstrap pkc-abc12.eu-central-1.aws.confluent.cloud:9092 \
     --api-key KEY --api-secret env:CC_SECRET \
     --sr-url https://psrc-xyz.aws.confluent.cloud --sr-api-key SRKEY --sr-api-secret env:CC_SR_SECRET
+```
+
+**Redpanda**
+
+```sh
 kaf config add redpanda rp --bootstrap seed-abc.byoc.prd.cloud.redpanda.com:9092 --user app --password env:RP_PASSWORD
+```
+
+**Amazon MSK**
+
+```sh
 kaf config add msk orders-msk --bootstrap b-1.orders.abc123.c2.kafka.eu-west-1.amazonaws.com:9098 --profile data-prod
-kaf config add eventhubs eh --connection-string 'Endpoint=sb://…'
+```
+
+**Other Kafka clusters**
+
+```sh
 kaf config add generic corp --bootstrap k1:9093 --security-protocol SASL_SSL \
     --sasl-mechanism SCRAM-SHA-512 --username app --password env:KAFKA_PASSWORD
-kaf config import ccloud            # also: rpk, properties FILE
 ```
+
+To import existing settings, use `kaf config import ccloud`, `kaf config import rpk`
+or `kaf config import properties FILE`.
 
 The 0.2 form still works, and `kaf doctor` explains a failing connection:
 
@@ -339,9 +380,11 @@ addresses work. Details: [RFC 0007](rfc/0007-kubernetes-and-tunneling.md).
 kaf k8s ls -A                          # clusters in all namespaces
 kaf config add k8s kafka/my-cluster    # saves k8s/kafka/my-cluster; credentials stay in the cluster's Secrets
 kaf -c k8s/kafka/my-cluster topics
-kubectl kaf topics                     # as a kubectl plugin: current context and namespace
-kaf --via ssh://bastion topics         # SSH bastion; also socks5://host:port
 ```
+
+To use kaf as a [kubectl plugin](krew.md), put a link named `kubectl-kaf` to the `kaf`
+executable on your `PATH`. Then `kubectl kaf topics` uses kubectl’s current context and namespace.
+For an SSH tunnel instead of Kubernetes, use `kaf --via ssh://bastion topics`.
 
 ## Terminal UI
 
@@ -384,9 +427,9 @@ subject and destination context before confirming a write.
 
 ## Desktop app
 
-[Build the desktop app](gui-spikes/gpui.md#run-it) alongside the kaf 2 CLI. Run `kaf desktop`
+[Install the desktop app](gui-spikes/gpui.md#run-it) alongside the CLI. Run `kaf desktop`
 for your current cluster, or `kaf desktop --synthetic` to explore sample data without a broker.
-To investigate lag on the `prod` cluster from the [configuration example](#configuration):
+To investigate lag, replace `prod` with the name of a saved cluster:
 
 ```sh
 kaf desktop --cluster prod --view groups
@@ -417,9 +460,11 @@ $ kaf mcp install claude-code --print
 }
 ```
 
-`kaf mcp install claude-code|claude-desktop|cursor|vscode` writes that entry into the client's
-config. Without flags an agent can only read: list topics and groups, consume a bounded number of
-records, check schemas, run diagnostics. `--allow-write` adds produce, create topic, alter config and
+Omit `--print` to write the entry to the client’s config. Replace `claude-code` with
+`claude-desktop`, `cursor` or `vscode` for other clients.
+
+By default an agent can only read: list topics and groups, consume a bounded number of
+records, check schemas and run diagnostics. `--allow-write` adds produce, create topic, alter config and
 offset resets; `--allow-admin` adds deletions. Tools above the allowed tier are not listed,
 mutations are dry-runs first, `--audit-log FILE` records changes, and clusters with `read-only: true`
 stay read-only. `kaf mcp tools [--allow-write]` shows what an agent would see. See
@@ -444,11 +489,13 @@ Specification: [RFC 0009](rfc/0009-output-and-pipelines.md).
 Cluster names come from the local config. Topic and group lookups have a 1.5 second deadline.
 If a lookup fails, completion returns no candidates without printing errors at the prompt.
 
-```sh
-source <(kaf completion bash)                 # ~/.bashrc
-source <(kaf completion zsh)                  # ~/.zshrc
-kaf completion fish | source                  # ~/.config/fish/config.fish
-```
+Add the line for your shell to its startup file:
+
+| File | Line |
+|---|---|
+| `~/.bashrc` | `source <(kaf completion bash)` |
+| `~/.zshrc` | `source <(kaf completion zsh)` |
+| `~/.config/fish/config.fish` | `kaf completion fish \| source` |
 
 ## Compatibility
 

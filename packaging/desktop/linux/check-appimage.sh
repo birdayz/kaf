@@ -3,7 +3,7 @@
 # layout, desktop entry and icon, the glibc the binary and bundled libraries need, and that every
 # library resolves from inside the AppDir except the system ones it is meant to take from the host.
 #
-#   packaging/desktop/linux/check-appimage.sh dist/kaf-desktop_v2.0.0_linux_amd64.AppImage
+#   packaging/desktop/linux/check-appimage.sh dist/kaf-desktop_v1.0.0_linux_amd64.AppImage
 # MAX_GLIBC (default 2.35): the newest glibc symbol version allowed.
 set -euo pipefail
 

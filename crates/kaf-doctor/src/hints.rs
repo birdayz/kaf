@@ -5,6 +5,9 @@ use kaf_core::client::SecurityProtocol;
 
 use crate::target::{HostKind, Provider, Target, host_kind};
 
+pub(crate) const UPGRADE_BROKER: &str =
+    "Upgrade to Kafka 2.4 or later. Kafka 2.1–2.3 support only some commands.";
+
 /// Ports managed services use, so a wrong port gets a specific hint.
 fn provider_ports(p: Provider) -> &'static str {
     match p {

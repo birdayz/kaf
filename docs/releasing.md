@@ -1,7 +1,7 @@
 # Releasing kaf
 
-This describes the release process for kaf 2 (RFC 0001, "Distribution and migration").
-**kaf 2 is unreleased.** The current stable release, 0.2.14, is CLI-only. A tag push builds
+This describes the release process for kaf 1.0 (RFC 0001, "Distribution and migration").
+**kaf 1.0 is unreleased.** The current stable release, 0.2.14, is CLI-only. A tag push builds
 and **drafts** a GitHub release; publishing the draft triggers the package channels.
 For the checks that run on every change see [ci.md](ci.md).
 
@@ -26,8 +26,8 @@ Homebrew, the AUR packages, `cargo binstall` and the install scripts expect; `xt
 the templates and `packaging/install.sh` agree with it. Change them in all places or none.
 The archived README links to the user guide on GitHub at the release tag.
 
-Every kaf 2 release requires both desktop packages, but the CLI archive stays independent
-of the app and its graphics libraries. The kaf 2 installer, `kaf-installer.sh`, defaults to the CLI.
+Every kaf 1.0 release requires both desktop packages, but the CLI archive stays independent
+of the app and its graphics libraries. The kaf 1.0 installer, `kaf-installer.sh`, defaults to the CLI.
 Use `--desktop` to install both, or `--desktop --no-cli` for just the app. With both installed,
 `kaf desktop` launches the app; `kaf desktop --synthetic` opens sample data.
 Windows on ARM and a Windows desktop app are not built.
@@ -103,7 +103,7 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
    `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts;
    `release` renders `SHA256SUMS` and the package files (`xtask render`), signs, attests and drafts the
    release with the changelog section plus the verification snippet as notes. Versions with a `-`
-   (`2.0.0-rc.1`) are marked pre-release.
+   (`1.0.0-rc.1`) are marked pre-release.
 4. Check the draft: download an archive, run `kaf --version` and `man ./man/kaf.1`, inspect the AppImage
    (`./kaf-desktop_*.AppImage --appimage-extract`) and open the dmg on a Mac. Test `kaf desktop --synthetic`
    with the corresponding app installed and check the logo in the window and launcher, then publish the draft.
@@ -133,13 +133,13 @@ the AUR only accepts pushes to packages that exist and that your account maintai
 3. **The name `kaf-bin` may already be taken**: the AUR has a [kaf-bin](https://aur.archlinux.org/packages/kaf-bin)
    for the Go versions. If you do not maintain it, ask its maintainer to add you as co-maintainer or to
    disown it, or file an orphan/adoption request; the package keeps its history and its users, and the new
-   PKGBUILD simply replaces the old one (`pkgver` 2.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
+   PKGBUILD simply replaces the old one (`pkgver` 1.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
    are created by their first push.
 4. **First push of each package**, after the first release is published (the rendered PKGBUILDs are release
    assets), from any machine with `makepkg` and your key:
 
    ```sh
-   tag=v2.0.0
+   tag=v1.0.0
    for pkg in kaf-bin kaf-desktop-bin kaf-git; do
      git clone ssh://aur@aur.archlinux.org/$pkg.git && cd $pkg   # "empty repository" is expected for new packages
      case $pkg in
@@ -165,7 +165,7 @@ with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`
 
 ## Channels
 
-When the first kaf 2 release is published, test the attached `kaf-installer.sh`
+When kaf 1.0.0 is published, test the attached `kaf-installer.sh`
 and `kaf-installer.ps1` against its real downloads. Replace the pinned 0.2.14
 installer in [Install](../README.md#install), update the stable version on the
 [homepage](../site/home.html) and in the [user guide](user-guide.md), and check
@@ -205,12 +205,12 @@ target compiles from source in `rust:1-alpine` with the same flags as `release.y
 cargo build --release --locked --target x86_64-unknown-linux-musl -p kaf
 
 # Archive of a platform (man pages and completions come from the binary itself)
-cargo run -p xtask -- package --tag v2.0.0 --target x86_64-unknown-linux-musl \
+cargo run -p xtask -- package --tag v1.0.0 --target x86_64-unknown-linux-musl \
     --bin target/x86_64-unknown-linux-musl/release/kaf --out dist
 
 # For a full release, put the four CLI archives, AppImage and dmg in dist/.
 # Local renders can omit desktop artifacts and their corresponding package files.
-cargo run -p xtask -- render --tag v2.0.0 --dist dist --out dist
+cargo run -p xtask -- render --tag v1.0.0 --dist dist --out dist
 # ...or only to check the templates (zero checksums for what is missing):
 cargo run -p xtask -- render --tag v0.0.0-test --dist /tmp/d --out /tmp/r --placeholder
 

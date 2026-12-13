@@ -22,6 +22,10 @@
 
 ## Install
 
+The script and package managers install the [stable 0.2 CLI](https://github.com/birdayz/kaf/blob/v0.2.14/README.md#usage).
+The quick start, terminal UI, desktop app and Schema Registry commands use the
+[kaf 1.0 alpha](#developers-kaf-10-alpha), the first Rust version.
+
 ### Install script
 
 On Linux and macOS, install the [stable CLI (0.2.14)](https://github.com/birdayz/kaf/releases/tag/v0.2.14):
@@ -41,25 +45,38 @@ Add `~/.local/bin` to your `PATH` if needed, then run `kaf --version`.
 | macOS or Linux ([Homebrew](https://formulae.brew.sh/formula/kaf)) | `brew install kaf` |
 | Windows ([Scoop](https://github.com/ScoopInstaller/Main/blob/master/bucket/kaf.json)) | `scoop install kaf` |
 
-### Developers: kaf 2 alpha
+### Developers: kaf 1.0 alpha
 
-The examples below use **kaf 2**, which is not yet released. The stable CLI does not include
-the terminal UI, desktop app or Schema Registry commands. To build the CLI and terminal UI
-with [Rust](https://rustup.rs/) 1.95 or newer:
+To install the CLI and terminal UI, use [Rust](https://rustup.rs/) 1.95 or newer.
+For the desktop app, [install both executables together](docs/gui-spikes/gpui.md#run-it) instead.
 
 ```sh
 cargo install --git https://github.com/birdayz/kaf --locked kaf
 ```
 
-Run `kaf --version` to check which binary is on your `PATH`, then try `kaf ui --demo` without a broker.
-For `kaf desktop`, [build the CLI and desktop app together](docs/gui-spikes/gpui.md#run-it).
+Check that `kaf --version` shows 1.0. If it still shows 0.2, put Cargo’s bin directory
+(normally `~/.cargo/bin`) first on your `PATH`.
 
 ## Quick start
 
-With no config, kaf connects to `localhost:9092`. To start a local broker, run
-`docker compose up -d kafka` from a checkout of this repository.
+Try `kaf ui --demo` without a broker, or use a test cluster for the following commands.
+With no configuration, kaf connects to `localhost:9092`. To start a temporary broker with Docker,
+run this in a separate terminal and wait for Kafka to start:
 
-Create a topic and send an order. Read the value with kaf and extract the key with [jq](https://jqlang.org/):
+```sh
+docker run --rm -p 127.0.0.1:9092:9092 apache/kafka:4.1.1
+```
+
+In a new shell, clear connection overrides and use an empty config so the examples
+write to the local broker, not a saved cluster. Close this shell when you finish.
+
+```sh
+unset KAF_CLUSTER KAF_BROKERS KAF_VIA KAF_SCHEMA_REGISTRY KAF_KUBECTL_PLUGIN
+KAF_CONFIG=$(mktemp) || exit 1
+export KAF_CONFIG
+```
+
+Create a topic, send an order and extract its key with [jq](https://jqlang.org/):
 
 <!-- check -->
 ```console
@@ -98,10 +115,10 @@ Run `kaf desktop` to browse the same clusters as the CLI. Open a topic to inspec
 compare schema versions or edit a copy of a record. In **Consumer groups**, open a group
 and select a partition to inspect records near its committed offset.
 
-[Build the desktop app](docs/gui-spikes/gpui.md#run-it), then try it from the checkout without a broker:
+[Install the desktop app](docs/gui-spikes/gpui.md#run-it), then open the sample `orders` topic without a broker:
 
 ```sh
-./target/release/kaf desktop --synthetic --cluster staging --open orders
+kaf desktop --synthetic --cluster staging --open orders
 ```
 
 ![kaf desktop message browser with schema chips and record detail](docs/gui-spikes/img/gpui-messages-chips-dark.png)

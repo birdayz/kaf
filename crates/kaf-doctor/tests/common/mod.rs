@@ -137,6 +137,8 @@ pub struct Fake {
     pub advertise: Option<(String, i32)>,
     /// Cluster ID in Metadata responses.
     pub cluster_id: &'static str,
+    /// API key, minimum and maximum versions sent in ApiVersions responses.
+    pub apis: Vec<(ApiKey, i16, i16)>,
     /// Also advertise Redpanda's vendor API key 15000 in ApiVersions.
     pub vendor_key: bool,
 }
@@ -151,6 +153,13 @@ impl Fake {
             sasl: None,
             advertise: None,
             cluster_id: "doctor-fake",
+            apis: vec![
+                (ApiKey::Fetch, 4, 13),
+                (ApiKey::Metadata, 1, 12),
+                (ApiKey::SaslHandshake, 0, 1),
+                (ApiKey::ApiVersions, 0, 3),
+                (ApiKey::SaslAuthenticate, 0, 2),
+            ],
             vendor_key: false,
         }
     }
@@ -233,16 +242,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(fake: Arc<Fake>, addr: SocketA
                 });
                 ApiVersionsResponse::default()
                     .with_api_keys(
-                        [
-                            range(ApiKey::Fetch, 4, 13),
-                            range(ApiKey::Metadata, 1, 12),
-                            range(ApiKey::SaslHandshake, 0, 1),
-                            range(ApiKey::ApiVersions, 0, 3),
-                            range(ApiKey::SaslAuthenticate, 0, 2),
-                        ]
-                        .into_iter()
-                        .chain(vendor)
-                        .collect(),
+                        fake.apis
+                            .iter()
+                            .map(|&(key, min, max)| range(key, min, max))
+                            .chain(vendor)
+                            .collect(),
                     )
                     .encode(&mut body, version)
             }

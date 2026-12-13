@@ -1,7 +1,7 @@
 //! kaf 0.2 compatibility suite (RFC 0001 principle 2, RFC 0002 parity tables).
 //!
 //! Every command, alias, flag and argument form of kaf 0.2 (git history,
-//! fd9c0ca) is a row of [rows] with its status in kaf 2 and a machine check:
+//! fd9c0ca) is a row of [rows] with its status in kaf 1.0 and a machine check:
 //!
 //! * [Check::Flags], [Check::Cmd], [Check::Accepts] and [Check::Rejects] run
 //!   the binary without a broker;
@@ -33,7 +33,7 @@ enum Status {
     Same,
     /// Intentional change; the note says why and what replaces it.
     Changed,
-    /// New in kaf 2.
+    /// New in kaf 1.0.
     New,
 }
 
@@ -102,15 +102,15 @@ fn rows() -> Vec<Row> {
     let p = "Produce";
     let q = "Query";
     let sh = "Shell";
-    let nw = "New in kaf 2";
+    let nw = "New in kaf 1.0";
     vec![
         // ---- global ------------------------------------------------------
         row(g, "kaf", "--config PATH", Same, "Also `KAF_CONFIG`.", vec![Flags("", &["--config"])]),
         row(g, "kaf", "-b, --brokers a:9092,b:9092", Same, "Comma separated or repeated; works without any config. Also `KAF_BROKERS`.", vec![Flags("", &["-b", "--brokers"]), Accepts(&["-b", "a:1,b:2", "topics"]), Test("brokers_flag_without_config")]),
         row(g, "kaf", "--schema-registry URL", Same, "Also `KAF_SCHEMA_REGISTRY`.", vec![Flags("", &["--schema-registry"])]),
-        row(g, "kaf", "-v, --verbose", Changed, "0.2 turned on sarama logging; kaf 2 logs to stderr through `tracing` (`-v` debug, `-vv` trace; `KAF_LOG` takes a filter).", vec![Flags("", &["-v", "--verbose"]), Accepts(&["-vv", "topics"])]),
+        row(g, "kaf", "-v, --verbose", Changed, "0.2 turned on sarama logging; kaf 1.0 logs to stderr through `tracing` (`-v` debug, `-vv` trace; `KAF_LOG` takes a filter).", vec![Flags("", &["-v", "--verbose"]), Accepts(&["-vv", "topics"])]),
         row(g, "kaf", "-c, --cluster NAME", Same, "Temporary current cluster. Also `KAF_CLUSTER`.", vec![Flags("", &["-c", "--cluster"]), Test("config_lifecycle")]),
-        row(g, "kaf", "--version", Changed, "Prints `kaf 2.x.y` instead of `VERSION (COMMIT)`; `-V` also works.", vec![Flags("", &["--version"]), Test("version_and_help")]),
+        row(g, "kaf", "--version", Changed, "Prints `kaf 1.x.y` instead of `VERSION (COMMIT)`; `-V` also works.", vec![Flags("", &["--version"]), Test("version_and_help")]),
         row(g, "kaf", "-h, --help", Same, "", vec![Flags("", &["-h", "--help"])]),
         row(g, "kaf", "config file ~/.kaf/config (all examples/*.yaml)", Same, "kaf 0.2 files are read unchanged; written files stay readable by kaf 0.2 unless new-only keys are used.", vec![Test("config_examples_load"), Test("written_config_is_0_2_shaped"), Test("sasl_config_of_0_2_connects")]),
         // ---- config ------------------------------------------------------
@@ -124,7 +124,7 @@ fn rows() -> Vec<Row> {
         row(c, "config get-clusters", "get-clusters [--no-headers]", Same, "Adds AUTH and PROVIDER columns.", vec![Cmd("config get-clusters"), Flags("config get-clusters", &["--no-headers"]), Test("config_lifecycle")]),
         row(c, "config current-context", "current-context", Same, "", vec![Cmd("config current-context"), Test("config_lifecycle")]),
         row(c, "config remove-cluster", "remove-cluster NAME", Changed, "Confirms on a terminal (`-y`/`--noconfirm` skips; refuses without a terminal unless `-y`); also removes the keychain secrets kaf stored.", vec![Cmd("config remove-cluster"), Test("config_lifecycle")]),
-        row(c, "config import", "import ccloud", Changed, "Idempotent upsert of cluster `ccloud` (audit S7); 0.2 appended a duplicate on every run. Without an argument kaf 2 lists `ccloud|rpk|properties`.", vec![Cmd("config import ccloud"), Test("config_import_ccloud")]),
+        row(c, "config import", "import ccloud", Changed, "Idempotent upsert of cluster `ccloud` (audit S7); 0.2 appended a duplicate on every run. Without an argument kaf 1.0 lists `ccloud|rpk|properties`.", vec![Cmd("config import ccloud"), Test("config_import_ccloud")]),
         // ---- topics ------------------------------------------------------
         row(t, "topics", "topics [--no-headers]", Same, "Adds `-o`, `--internal` and a name filter (glob).", vec![Cmd("topics"), Flags("topics", &["--no-headers"]), Test("topic_lifecycle")]),
         row(t, "topic ls", "topic ls [--no-headers]", Same, "", vec![Cmd("topic ls"), Flags("topic ls", &["--no-headers"]), Test("topic_lifecycle")]),
@@ -146,8 +146,8 @@ fn rows() -> Vec<Row> {
         row(gr, "group delete-offsets", "delete-offsets GROUP -t TOPIC (-p N | --all-partitions | --offset-map JSON)", Same, "A partition selection is required, as in 0.2.", vec![Flags("group delete-offsets", &["-t", "--topic", "-p", "--partition", "--all-partitions", "--offset-map"]), Test("group_flows")]),
         row(gr, "group delete-offsets", "--noconfirm", Same, "Alias of `-y`/`--yes`.", vec![Accepts(&["group", "delete-offsets", "g", "-t", "t", "-p", "0", "--noconfirm"]), Test("group_flows")]),
         row(gr, "group commit", "commit GROUP -t TOPIC --offset X", Changed, "Admin OffsetCommit instead of joining the group; plan preview and `--dry-run`; `--offset` also takes times and `+N`/`-N` shifts; targets outside the log are clamped.", vec![Flags("group commit", &["-t", "--topic", "--offset"]), Test("group_flows")]),
-        row(gr, "group commit", "-p N | --all-partitions | --offset-map JSON", Changed, "0.2 defaulted to partition 0 when none was given; kaf 2 requires an explicit selection and says so.", vec![Flags("group commit", &["-p", "--partition", "--all-partitions", "--offset-map"]), Rejects(&["group", "commit", "g", "-t", "t", "--offset", "1"], &["--partition", "--all-partitions"]), Test("group_flows")]),
-        row(gr, "group commit", "-o OFFSET (short of --offset)", Changed, "kaf 2 reserves `-o` for `--output`; on `group commit` a `-o` value that is not an output format is read as the offset, so 0.2 invocations keep working.", vec![Accepts(&["group", "commit", "g", "-t", "t", "-o", "5", "-p", "0", "--dry-run"]), Accepts(&["group", "commit", "g", "-t", "t", "-olatest", "--all-partitions", "--dry-run"]), Test("group_flows")]),
+        row(gr, "group commit", "-p N | --all-partitions | --offset-map JSON", Changed, "0.2 defaulted to partition 0 when none was given; kaf 1.0 requires an explicit selection and says so.", vec![Flags("group commit", &["-p", "--partition", "--all-partitions", "--offset-map"]), Rejects(&["group", "commit", "g", "-t", "t", "--offset", "1"], &["--partition", "--all-partitions"]), Test("group_flows")]),
+        row(gr, "group commit", "-o OFFSET (short of --offset)", Changed, "kaf 1.0 reserves `-o` for `--output`; on `group commit` a `-o` value that is not an output format is read as the offset, so 0.2 invocations keep working.", vec![Accepts(&["group", "commit", "g", "-t", "t", "-o", "5", "-p", "0", "--dry-run"]), Accepts(&["group", "commit", "g", "-t", "t", "-olatest", "--all-partitions", "--dry-run"]), Test("group_flows")]),
         row(gr, "group commit", "--noconfirm", Same, "Alias of `-y`/`--yes`; without it a pipe is refused, as 0.2's prompt aborted.", vec![Accepts(&["group", "commit", "g", "-t", "t", "--offset", "1", "-p", "0", "--noconfirm"]), Test("group_flows")]),
         row(gr, "group peek", "peek GROUP [-t TOPICS] [-p PARTITIONS] [-B N] [-A N]", Same, "", vec![Flags("group peek", &["-t", "--topics", "-p", "--partitions", "-B", "--before", "-A", "--after"]), Test("group_flows")]),
         // ---- nodes -------------------------------------------------------
@@ -557,7 +557,7 @@ fn table_covers_the_kaf_0_2_source() {
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
 
-/// What happens to a README example when kaf 2 runs it in a script.
+/// What happens to a README example when kaf 1.0 runs it in a script.
 fn example_note(e: &Example) -> &'static str {
     let c = e.command;
     if e.needs_yes {
@@ -565,7 +565,7 @@ fn example_note(e: &Example) -> &'static str {
     } else if c.contains("group describe") {
         "works for an existing group; an unknown group is an error naming `kaf groups`"
     } else if c.contains("--version") {
-        "prints `kaf 2.x.y`"
+        "prints `kaf 1.x.y`"
     } else if c.contains("select-cluster") {
         "lists the clusters (a picker on a terminal)"
     } else if c.contains("produce") && !c.contains("-f |") {
@@ -578,16 +578,16 @@ fn example_note(e: &Example) -> &'static str {
 fn render_doc() -> String {
     let mut s = String::new();
     s.push_str(
-        "# kaf 0.2 → kaf 2 compatibility\n\n\
+        "# kaf 0.2 → kaf 1.0 compatibility\n\n\
 <!-- Generated by crates/kaf-cli/tests/compat_0_2.rs (test compat_doc_is_current); do not edit. \
 Change the table there and run:\n\
 KAF_UPDATE_COMPAT_DOC=1 cargo test -p kaf --test compat_0_2 compat_doc_is_current -->\n\n\
 Every command, alias, flag and argument form of kaf 0.2 (the Go source at commit fd9c0ca) and what \
-it does in kaf 2. Each row is checked by the executable suite in \
+it does in kaf 1.0. Each row is checked by the executable suite in \
 `crates/kaf-cli/tests/compat_0_2.rs` (RFC 0001 principle 2, RFC 0002 parity tables); the suite \
 also fails when a flag registered in the 0.2 source has no row.\n\n\
-Legend: **=** same behavior, **Δ** intentional change (the reason is in the notes; where kaf 2 rejects \
-a 0.2 form, the error names the replacement), **+** new in kaf 2.\n\n\
+Legend: **=** same behavior, **Δ** intentional change (the reason is in the notes; where kaf 1.0 rejects \
+a 0.2 form, the error names the replacement), **+** new in kaf 1.0.\n\n\
 Checked by: `help` the flag or command is listed by `--help`; `accepts` the invocation parses; `rejects` it \
 fails with the documented message; a test name is a behavior test against a broker (`KAF_TEST_BROKERS`).\n\n\
 Dropped without a replacement: sarama logging (`-v` is now kaf's own debug log), the Go `text/template` \
@@ -636,8 +636,8 @@ function set of `produce --template` (MiniJinja has its own), `--broker-version`
     s.push_str(
         "\n## README examples of kaf 0.2\n\nRun verbatim by `readme_examples` (topic, group and broker \
 names are replaced by unique ones). The `group commit` examples ask for confirmation; as with 0.2's \
-prompt, kaf 2 refuses without a terminal, so the suite also runs them with `--noconfirm`.\n\n\
-| Example | In kaf 2, without a terminal |\n|---|---|\n",
+prompt, kaf 1.0 refuses without a terminal, so the suite also runs them with `--noconfirm`.\n\n\
+| Example | In kaf 1.0, without a terminal |\n|---|---|\n",
     );
     for e in README {
         s.push_str(&format!("| `{}` | {} |\n", esc(e.command), example_note(e)));
@@ -754,8 +754,12 @@ fn partitions_of(sb: &Sandbox, topic: &str) -> u32 {
 #[test]
 fn version_and_help() {
     let sb = Sandbox::new(None);
-    let v = sb.run(&["--version"], b"");
-    assert!(v.ok() && v.out.starts_with("kaf "), "{}{}", v.out, v.err);
+    assert_eq!(env!("CARGO_PKG_VERSION_MAJOR"), "1");
+    for flag in ["--version", "-V"] {
+        let v = sb.run(&[flag], b"");
+        assert!(v.ok(), "{flag}: {}", v.err);
+        assert_eq!(v.out.trim_end(), concat!("kaf ", env!("CARGO_PKG_VERSION")));
+    }
     let h = sb.run(&["--help"], b"");
     for c in [
         "config",
@@ -894,7 +898,7 @@ fn config_examples_load() {
 
 #[test]
 fn written_config_is_0_2_shaped() {
-    // Files written by kaf 2 use only keys kaf 0.2 knows.
+    // Files written by kaf 1.0 use only keys kaf 0.2 knows.
     let sb = Sandbox::new(None);
     let ok = |args: &[&str]| {
         let r = sb.run(args, b"");
@@ -1592,7 +1596,7 @@ fn produce_flags() {
         r.iter().map(|r| s(r, "payload")).collect::<Vec<_>>(),
         ["hello", "dflt"]
     );
-    // json-each-row input with kaf 0.2's empty-string key and kaf 2's null key
+    // json-each-row input with kaf 0.2's empty-string key and kaf 1.0's null key
     sb.ok(
         &["produce", &t2, "--input", "json-each-row"],
         b"{\"key\":\"\",\"payload\":\"e\"}\n{\"key\":null,\"payload\":\"n\"}\n",
@@ -1813,7 +1817,7 @@ fn completion_scripts() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         let r = sb.run(&["completion", shell], b"");
         assert!(
-            // kaf 2 prints a short registration script that calls back into kaf
+            // kaf 1.0 prints a short registration script that calls back into kaf
             // (dynamic completion of clusters, topics and groups; RFC 0002).
             r.ok() && r.out.contains("kaf") && r.out.contains("COMPLETE"),
             "{shell}: {}",
@@ -1890,7 +1894,7 @@ fn readme_examples() {
     assert!(r.ok() && r.out.contains(&a), "{}", r.err);
     let r = run(&sub("kaf groups"));
     assert!(r.ok(), "{}", r.err);
-    // 0.2 printed an empty group in state Dead; kaf 2 says the group is unknown
+    // 0.2 printed an empty group in state Dead; kaf 1.0 says the group is unknown
     let r = run(&sub("group describe"));
     assert!(!r.ok() && r.err.contains("kaf groups"), "{}", r.err);
     let r = run(&sub("echo test"));
