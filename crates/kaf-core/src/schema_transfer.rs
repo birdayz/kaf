@@ -405,9 +405,9 @@ pub async fn import(
             targets.insert(name, checked_subject(target)?);
         }
     }
-    // An ID-only registration succeeds even if the lookup fails, unless a
-    // dependent needs that exact destination version. Keys retain the source
-    // context even when a target context was specified.
+    // After an ID-only registration, an unavailable version is tolerable only
+    // if no dependent needs it. Writer verification failures are always fatal.
+    // Keys retain the source context even when a target context was specified.
     let required: HashSet<_> = ordered
         .iter()
         .flat_map(|e| &e.references)
@@ -415,6 +415,9 @@ pub async fn import(
         .collect();
     let mut versions = HashMap::new();
     let mut writers = reg.writer_checks();
+    for r in ordered.iter().flat_map(|e| &e.references) {
+        writers.require_portable(&targets[&r.subject]);
+    }
     let mut results = Vec::new();
     for e in &ordered {
         let key = (e.subject.as_str(), e.version);

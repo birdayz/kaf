@@ -73,6 +73,74 @@ fn requests(mock: &Mock, paths: &[&str]) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn a_root_relative_rewrite_is_unsafe_for_a_relocated_dependency() {
+    // Under dir/mid.json, leaf.json selects the integer writer, not the
+    // string at /leaf.json. Without a parent both spellings select /leaf.json.
+    let tmp = tempfile::tempdir().unwrap();
+    let refs = json!([
+        {"name":"/dir/leaf.json", "subject":"integer", "version":1},
+        {"name":"/leaf.json", "subject":"string", "version":1}
+    ]);
+    let mid = json!({
+        "subject":":.src:mid", "version":1, "id":8, "schema_type":"json",
+        "schema":r#"{"$ref":"leaf.json"}"#, "references":refs
+    });
+    let parent = json!({
+        "subject":":.src:parent", "version":1, "id":9, "schema_type":"json",
+        "schema":r#"{"$ref":"dir/mid.json"}"#,
+        "references":[{"name":"dir/mid.json", "subject":"mid", "version":1}]
+    });
+    let returned = json!({
+        "subject":":.dst:mid", "version":5, "id":11, "schemaType":"JSON",
+        "schema":r#"{"$ref":"/leaf.json"}"#, "references":refs
+    });
+    let save = |subject, row: &Value| {
+        let dir = tmp.path().join(subject);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("v1.json"), row.to_string()).unwrap();
+    };
+    save("mid", &mid);
+    let lookup = "/subjects/:.dst:mid";
+    let mock = serve(vec![route("POST", lookup, 200, &returned.to_string())]).await;
+    let rows = import(&client(&mock), Some(".dst"), tmp.path(), false)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].version, Some(5));
+    save("parent", &parent);
+    for register in [false, true] {
+        let routes = if register {
+            vec![
+                route("POST", lookup, 404, r#"{"error_code":40403}"#),
+                route(
+                    "POST",
+                    &format!("{lookup}/versions"),
+                    200,
+                    &returned.to_string(),
+                ),
+            ]
+        } else {
+            vec![route("POST", lookup, 200, &returned.to_string())]
+        };
+        let mock = serve(routes).await;
+        let err = import(&client(&mock), Some(".dst"), tmp.path(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicting writers for destination :.dst:mid@5"),
+            "{err}"
+        );
+        let reqs = mock.recorded.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1 + usize::from(register), "{reqs:?}");
+        assert!(
+            reqs.iter()
+                .all(|r| r.starts_with(&format!("POST {lookup}"))),
+            "{reqs:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn even_the_first_lookup_registration_or_recovery_must_bind_the_submitted_writer() {
     let tmp = backup(1, SCHEMA);
     for (field, value) in [
@@ -292,14 +360,18 @@ async fn normalized_writers_verify_every_remapped_dependency_before_the_parent()
                 .unwrap();
                 paths.push("GET /subjects/:.dst:leaf/versions/5 ");
             }
-            paths.extend([
-                "POST /subjects/:.dst:leaf ",
-                "POST /subjects/:.dst:dep ",
-                "POST /subjects/:.dst:middle ",
-                "GET /subjects/:.dst:dep/versions/6 ",
-            ]);
+            paths.push("POST /subjects/:.dst:leaf ");
+            // A GUID conflict with a warmed version is visible on the first POST.
             if case != "cached guid" {
-                paths.push("GET /subjects/:.dst:leaf/versions/5 ");
+                paths.extend([
+                    "POST /subjects/:.dst:dep ",
+                    "POST /subjects/:.dst:middle ",
+                    "GET /subjects/:.dst:dep/versions/6 ",
+                ]);
+                // Reject a disputed dependency before walking its children.
+                if case != "wrong id" {
+                    paths.push("GET /subjects/:.dst:leaf/versions/5 ");
+                }
             }
             let result = import(&reg, Some("dst"), tmp.path(), false).await;
             if case == "equivalent" {
@@ -319,6 +391,12 @@ async fn normalized_writers_verify_every_remapped_dependency_before_the_parent()
                             .unwrap();
                         assert_eq!(cause.status(), Some(status));
                         assert_eq!(cause.is_auth(), status == 403);
+                        // A dependency GET can be missing without the POST being a miss.
+                        assert_eq!(
+                            cause.error_code(),
+                            Some(if status == 403 { 40301 } else { 40401 })
+                        );
+                        assert!(!cause.is_not_found());
                         assert!(!cause.is_lookup_miss());
                         if status == 403 {
                             "HTTP 403, error 40301"

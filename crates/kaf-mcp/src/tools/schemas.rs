@@ -286,8 +286,9 @@ pub async fn list_schemas(
                 guid: v.guid.clone(),
                 references: v.references.len(),
             }),
-            // Deleted between listing and lookup.
-            Err(e) if e.is_not_found() => {}
+            // Deleted between listing and lookup: only the registry's own
+            // subject-not-found counts; a proxy 404 or another code is a failure.
+            Err(e) if e.is_subject_not_found() => {}
             Err(e) => return Err(err(e)),
         }
     }
@@ -519,7 +520,7 @@ pub async fn check_compatibility(
     let schema = new_schema(&subject, args.schema_type, args.schema, args.references)?;
     let (check, level) = tokio::join!(
         reg.check_compatibility(&subject, ver, &schema, args.normalize),
-        reg.compatibility_level(Some(&subject), true)
+        kaf_core::schema_admin::SettingKind::Compat.effective(&reg, Some(&subject))
     );
     let check = check.map_err(|e| {
         let new_subject = e.is_subject_not_found() && ver == Version::Latest;

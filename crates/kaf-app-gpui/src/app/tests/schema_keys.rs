@@ -6,6 +6,43 @@ use schemas::SchemaMode;
 
 const SUBJECT: &str = ":.billing:orders";
 
+fn open_writer(
+    rig: &Rig,
+    cx: &mut gpui::VisualTestContext,
+    versions: Vec<SchemaVersion>,
+) -> UniformListScrollHandle {
+    open_schema_detail(
+        rig,
+        cx,
+        SubjectDetail {
+            version_count: versions.len(),
+            versions,
+            ..Default::default()
+        },
+    )
+}
+
+fn open_schema_detail(
+    rig: &Rig,
+    cx: &mut gpui::VisualTestContext,
+    detail: SubjectDetail,
+) -> UniformListScrollHandle {
+    rig.view.update_in(cx, |app, w, cx| {
+        app.open_subject(SUBJECT, Some(2), w, cx);
+        let req = app.subject.as_ref().unwrap().req;
+        app.handle(
+            Msg::SubjectDetail {
+                cluster: 1,
+                req,
+                name: SUBJECT.into(),
+                result: Ok(detail),
+            },
+            cx,
+        );
+        app.subject.as_ref().unwrap().scroll.clone()
+    })
+}
+
 #[gpui::test]
 fn history_key_recovers_deleted_writers_and_opens_their_actions(cx: &mut TestAppContext) {
     let (mut rig, cx) = setup(cx, "dev");
@@ -112,10 +149,12 @@ fn empty_deleted_history_renders_the_same_hint_in_every_mode(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     rig.drain();
-    let active =
-        "This subject has no active versions. Turn on Show deleted to see soft-deleted versions.";
-    let inclusive = "No versions were found, including soft-deleted versions. Check the subject and context. Versions may have been permanently deleted.";
-    assert!(cx.debug_bounds(active).is_some());
+    let active_body = "This subject has no active versions.";
+    let active_hint = "Turn on Show deleted to see soft-deleted versions.";
+    let history_body = "No versions were found, including soft-deleted versions.";
+    let history_hint = "Check the subject and context. Versions may have been permanently deleted.";
+    assert!(cx.debug_bounds(active_body).is_some());
+    assert!(cx.debug_bounds(active_hint).is_some());
     cx.simulate_keystrokes("h");
     let [Cmd::SubjectDetail(1, req, name, true, None)]: [Cmd; 1] =
         rig.drain_raw().try_into().unwrap()
@@ -136,8 +175,12 @@ fn empty_deleted_history_renders_the_same_hint_in_every_mode(cx: &mut TestAppCon
             let st = app.subject.as_ref().unwrap();
             assert!(st.mode == mode && st.show_deleted && !st.loading);
         });
-        assert!(cx.debug_bounds(inclusive).is_some());
-        assert!(cx.debug_bounds(active).is_none());
+        let body = cx.debug_bounds(history_body).expect("empty history body");
+        let hint = cx.debug_bounds(history_hint).expect("empty history hint");
+        assert!(body.size.height > px(0.) && hint.size.height > px(0.));
+        assert!(hint.top() >= body.bottom());
+        assert!(cx.debug_bounds(active_body).is_none());
+        assert!(cx.debug_bounds(active_hint).is_none());
         cx.simulate_keystrokes("m");
     }
 }
@@ -174,6 +217,144 @@ fn narrow_subject_wraps_actions_instead_of_clipping_them(cx: &mut TestAppContext
     }
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn many_references_keep_text_and_long_links_reachable_at_minimum_size(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    let long_subject = format!(":.shared:{}-value", "regional-".repeat(18));
+    let mut references = vec![("id.proto".to_owned(), ":.shared:ids".to_owned(), 3)];
+    for i in 1..20 {
+        references.push((
+            format!("domain/orders/shipping/region_{i}.proto"),
+            format!(":.shared:domain.orders.shipping-region-{i}-value"),
+            i,
+        ));
+    }
+    references.push((
+        format!("{}tracking.proto", "regional/".repeat(17)),
+        long_subject.clone(),
+        42,
+    ));
+    let imports = references
+        .iter()
+        .map(|(name, _, _)| format!("import \"{name}\";\n"))
+        .collect::<String>();
+    let contract_refs: Vec<_> = references.iter().map(|(name, subject, version)| {
+        serde_json::json!({"name":name, "subject":subject, "version":version})
+    }).collect();
+    let detail = SubjectDetail {
+        versions: vec![
+            SchemaVersion {id: 101, version: 1, format: "protobuf".into(), schema: "syntax = \"proto3\";\nmessage Order {\n  int32 id = 1;\n}".into(), ..Default::default()},
+            SchemaVersion {
+                id: 102,
+                version: 2,
+                format: "protobuf".into(),
+                schema: format!("syntax = \"proto3\";\n{imports}message Order {{\n  string id = 1;\n}}"),
+                references,
+                contract: serde_json::to_string_pretty(&serde_json::json!({"subject":SUBJECT, "version":2, "id":102, "references":contract_refs})).unwrap().into(),
+                ..Default::default()
+            }
+        ],
+        version_count: 2,
+        compatibility: Some("BACKWARD_TRANSITIVE".into()),
+        mode: Some("READWRITE".into()),
+        referenced_by: (980..=999).collect(),
+        ..Default::default()
+    };
+    let scroll = open_schema_detail(&rig, cx, detail);
+    let base = scroll.0.borrow().base_handle.clone();
+    let window = gpui::size(px(900.), px(560.));
+    cx.simulate_resize(window);
+    cx.run_until_parked();
+    rig.drain();
+    for (keys, first, last) in [
+        ("home", "sl-0", "sl:}"),
+        ("t home", "sl-0", "sl:}"),
+        ("m v home", "ul-0", "ul:}"),
+        ("m home", "spr-0", "spr:}"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        let viewport = base.bounds();
+        let panel = cx.debug_bounds("subject-refs").unwrap();
+        assert!(viewport.size.height >= px(40.) && viewport.bottom() <= panel.top());
+        assert!(panel.bottom() <= window.height && panel.right() <= window.width);
+        let head = cx.debug_bounds(first).expect(first);
+        assert!(head.top() >= viewport.top() && head.bottom() <= viewport.bottom());
+        cx.simulate_keystrokes("pagedown");
+        assert!(base.offset().y < px(0.));
+        cx.simulate_keystrokes("end");
+        assert_eq!(scroll.is_scrolled_to_end(), Some(true));
+        let tail = cx.debug_bounds(last).expect(last);
+        assert!(tail.top() >= viewport.top() && tail.bottom() <= viewport.bottom());
+    }
+    let panel = cx.debug_bounds("subject-refs").unwrap();
+    let offset = base.offset();
+    // Reverse IDs are readable but never trigger a lookup on Enter.
+    let last = "ref:Referenced by schema #999";
+    assert!(cx.debug_bounds(last).is_none());
+    cx.simulate_keystrokes("left enter");
+    let row = cx.debug_bounds(last).expect(last);
+    assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+    assert!(rig.drain_raw().is_empty());
+    cx.simulate_keystrokes("right");
+    assert!(cx.debug_bounds("ref:id.proto → :.shared:ids v3").is_some());
+    assert!(cx.debug_bounds(last).is_none());
+    assert_eq!(base.offset(), offset);
+    // Mouse scrolling belongs to the reference list, not the schema. The old
+    // keyboard selection is no longer visible and must not follow on Enter.
+    let position = panel.center();
+    cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ref:id.proto → :.shared:ids v3").is_none());
+    assert!(cx.debug_bounds("selected-reference").is_none());
+    assert_eq!(base.offset(), offset);
+    cx.simulate_keystrokes("enter right");
+    assert!(cx.debug_bounds("ref:id.proto → :.shared:ids v3").is_some());
+    // Never open a stale link after switching writers.
+    cx.simulate_keystrokes("down enter up enter");
+    assert!(rig.drain_raw().is_empty());
+    assert!(cx.debug_bounds("selected-reference").is_none());
+    // Traverse all 20 reverse IDs to the final continuation of the long import.
+    for _ in 0..21 {
+        cx.simulate_keystrokes("left");
+        let selected = cx.debug_bounds("selected-reference").unwrap();
+        assert!(selected.top() >= panel.top() && selected.bottom() <= panel.bottom());
+    }
+    cx.simulate_keystrokes("enter");
+    assert!(
+        matches!(rig.drain_raw().as_slice(), [Cmd::SubjectDetail(1, _, name, false, Some(42))] if name == &long_subject)
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn clicking_a_continuation_opens_the_full_reference(cx: &mut TestAppContext) {
+    let (mut rig, cx) = setup(cx, "dev");
+    let subject = format!(":.shared:{}-value", "regional-".repeat(15));
+    let version = SchemaVersion {
+        id: 21,
+        version: 2,
+        format: "protobuf".into(),
+        schema: "syntax = \"proto3\";\nimport \"amount.proto\";".into(),
+        references: vec![("amount.proto".into(), subject.clone(), 7)],
+        ..Default::default()
+    };
+    open_writer(&rig, cx, vec![version]);
+    cx.simulate_resize(gpui::size(px(900.), px(560.)));
+    cx.run_until_parked();
+    rig.drain();
+    let row = cx.debug_bounds("ref-1").expect("long subject must wrap");
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    assert!(
+        matches!(rig.drain_raw().as_slice(), [Cmd::SubjectDetail(1, _, name, false, Some(7))] if name == &subject)
+    );
+}
+
 #[gpui::test]
 fn split_paints_long_replacements_inside_each_half(cx: &mut TestAppContext) {
     let (rig, cx) = setup(cx, "dev");
@@ -184,22 +365,7 @@ fn split_paints_long_replacements_inside_each_half(cx: &mut TestAppContext) {
         schema: serde_json::json!({"title": text.repeat(175), "type":"object"}).to_string(),
         ..Default::default()
     };
-    rig.view.update_in(cx, |app, w, cx| {
-        app.open_subject(SUBJECT, Some(2), w, cx);
-        let req = app.subject.as_ref().unwrap().req;
-        app.handle(
-            Msg::SubjectDetail {
-                cluster: 1,
-                req,
-                name: SUBJECT.into(),
-                result: Ok(SubjectDetail {
-                    versions: vec![version(1, "A"), version(2, "B")],
-                    ..Default::default()
-                }),
-            },
-            cx,
-        );
-    });
+    open_writer(&rig, cx, vec![version(1, "A"), version(2, "B")]);
     cx.simulate_resize(gpui::size(px(900.), px(560.)));
     cx.run_until_parked();
     cx.simulate_keystrokes("m m m");
@@ -267,30 +433,12 @@ fn resizing_reflows_the_suffix_inside_each_text_pane(cx: &mut TestAppContext) {
         ..Default::default()
     }
     };
-    let base = rig.view.update_in(cx, |app, w, cx| {
-        app.open_subject(SUBJECT, Some(2), w, cx);
-        let req = app.subject.as_ref().unwrap().req;
-        app.handle(
-            Msg::SubjectDetail {
-                cluster: 1,
-                req,
-                name: SUBJECT.into(),
-                result: Ok(SubjectDetail {
-                    versions: vec![version(1, "ORIGINAL"), version(2, "REPLACED")],
-                    ..Default::default()
-                }),
-            },
-            cx,
-        );
-        app.subject
-            .as_ref()
-            .unwrap()
-            .scroll
-            .0
-            .borrow()
-            .base_handle
-            .clone()
-    });
+    let scroll = open_writer(
+        &rig,
+        cx,
+        vec![version(1, "ORIGINAL"), version(2, "REPLACED")],
+    );
+    let base = scroll.0.borrow().base_handle.clone();
     // These are selectors on the non-shrinking text elements themselves, not
     // their containing rows. In a wide window the entire source line fits.
     let wide = gpui::size(px(2400.), px(900.));
@@ -383,23 +531,7 @@ fn keyboard_reads_the_last_line_without_changing_the_writer(cx: &mut TestAppCont
             ..Default::default()
         }
     };
-    let scroll = rig.view.update_in(cx, |app, w, cx| {
-        app.open_subject(SUBJECT, Some(2), w, cx);
-        let req = app.subject.as_ref().unwrap().req;
-        app.handle(
-            Msg::SubjectDetail {
-                cluster: 1,
-                req,
-                name: SUBJECT.into(),
-                result: Ok(SubjectDetail {
-                    versions: vec![writer(1), writer(2), writer(3)],
-                    ..Default::default()
-                }),
-            },
-            cx,
-        );
-        app.subject.as_ref().unwrap().scroll.clone()
-    });
+    let scroll = open_writer(&rig, cx, vec![writer(1), writer(2), writer(3)]);
     cx.simulate_resize(gpui::size(px(900.), px(560.)));
     cx.run_until_parked();
     rig.drain();
@@ -493,30 +625,8 @@ fn writer_change_resets_text_but_diff_jumps_to_the_late_change(cx: &mut TestAppC
                 .into();
         v
     };
-    let base = rig.view.update_in(cx, |app, w, cx| {
-        app.open_subject(SUBJECT, Some(2), w, cx);
-        let req = app.subject.as_ref().unwrap().req;
-        app.handle(
-            Msg::SubjectDetail {
-                cluster: 1,
-                req,
-                name: SUBJECT.into(),
-                result: Ok(SubjectDetail {
-                    versions: (1..=3).map(writer).collect(),
-                    ..Default::default()
-                }),
-            },
-            cx,
-        );
-        app.subject
-            .as_ref()
-            .unwrap()
-            .scroll
-            .0
-            .borrow()
-            .base_handle
-            .clone()
-    });
+    let scroll = open_writer(&rig, cx, (1..=3).map(writer).collect());
+    let base = scroll.0.borrow().base_handle.clone();
     cx.simulate_resize(gpui::size(px(900.), px(560.)));
     cx.run_until_parked();
     // Leave the full diff enabled: its first change is well below the fold.
@@ -560,6 +670,93 @@ fn writer_change_resets_text_but_diff_jumps_to_the_late_change(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn folded_diff_resizes_by_source_line_and_pads_uneven_replacements(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    let before = format!("// before {}", "a".repeat(175));
+    let after = format!("// after {}", "b".repeat(179));
+    let short = "  string x = 1;";
+    let long = format!("  string field_{} = 1;", "z".repeat(121));
+    let next = "  int32 id = 2;";
+    let prior = [before.as_str(), "message Order {", "  // name"];
+    let following = [next, "  // notes", after.as_str()];
+    let version = |version, field: &str| SchemaVersion {
+        id: version,
+        version,
+        format: "protobuf".into(),
+        schema: [
+            "syntax = \"proto3\";",
+            "package shop;",
+            "// A",
+            "// B",
+            "// C",
+        ]
+        .into_iter()
+        .chain(prior)
+        .chain([field])
+        .chain(following)
+        .chain(["}", "// D", "// E", "// F"])
+        .collect::<Vec<_>>()
+        .join("\n"),
+        ..Default::default()
+    };
+    open_writer(&rig, cx, vec![version(1, short), version(2, &long)]);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("m m m");
+    let mut counts = Vec::new();
+    for width in [2400., 900., 2400.] {
+        cx.simulate_resize(gpui::size(px(width), px(560.)));
+        cx.run_until_parked();
+        rig.view.update_in(cx, |app, _, _| {
+            let st = app.subject.as_ref().unwrap();
+            assert!(st.mode == SchemaMode::Split && !st.diff_full);
+            let check = |cells: Vec<&schemas::Cell>, replacement: &str| {
+                let folds: Vec<_> = cells
+                    .iter()
+                    .filter(|c| c.fold)
+                    .map(|c| c.text.as_str())
+                    .collect();
+                assert_eq!(folds, ["⋯ 5 unchanged lines", "⋯ 4 unchanged lines"]);
+                let content: String = cells
+                    .iter()
+                    .filter(|c| !c.fold)
+                    .map(|c| c.text.as_str())
+                    .collect();
+                assert_eq!(
+                    content,
+                    format!("{}{replacement}{}", prior.concat(), following.concat())
+                );
+            };
+            check(st.unified.iter().collect(), &format!("{short}{long}"));
+            check(
+                st.split.iter().filter_map(|(l, _)| l.as_ref()).collect(),
+                short,
+            );
+            check(
+                st.split.iter().filter_map(|(_, r)| r.as_ref()).collect(),
+                &long,
+            );
+            let start = st.change_starts[0];
+            assert_eq!(st.split[start].0.as_ref().unwrap().text, short);
+            let aligned = st
+                .split
+                .iter()
+                .position(|(l, _)| l.as_ref().is_some_and(|c| c.text == next))
+                .unwrap();
+            assert_eq!(st.split[aligned].1.as_ref().unwrap().text, next);
+            assert!(aligned > start + 1);
+            assert!(
+                st.split[start + 1..aligned]
+                    .iter()
+                    .all(|(l, r)| l.is_none() && r.is_some())
+            );
+            counts.push(aligned - start);
+        });
+    }
+    assert!(counts[1] > counts[0]);
+    assert_eq!(counts[2], counts[0]);
+}
+
+#[gpui::test]
 fn keyboard_diff_modes_baselines_and_folding_follow_the_selected_writer(cx: &mut TestAppContext) {
     let (mut rig, cx) = setup(cx, "dev");
     let mut previous = long_schema(99);
@@ -573,22 +770,7 @@ fn keyboard_diff_modes_baselines_and_folding_follow_the_selected_writer(cx: &mut
     latest.version = 3;
     latest.id = 3;
     latest.schema = latest.schema.replace("CHANGED", "LATEST");
-    rig.view.update_in(cx, |app, w, cx| {
-        app.open_subject(SUBJECT, Some(2), w, cx);
-        let req = app.subject.as_ref().unwrap().req;
-        app.handle(
-            Msg::SubjectDetail {
-                cluster: 1,
-                req,
-                name: SUBJECT.into(),
-                result: Ok(SubjectDetail {
-                    versions: vec![previous, writer, latest],
-                    ..Default::default()
-                }),
-            },
-            cx,
-        );
-    });
+    open_writer(&rig, cx, vec![previous, writer, latest]);
     cx.run_until_parked();
     rig.drain();
     cx.simulate_keystrokes("m b v");

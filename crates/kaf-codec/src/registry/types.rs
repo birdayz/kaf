@@ -206,6 +206,8 @@ pub struct Registered {
     pub version: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guid: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(super) deleted: bool,
     // Newer providers can return a full writer. Do not copy contract data
     // into the registration summary, but retain it for input protection.
     #[serde(skip_serializing)]

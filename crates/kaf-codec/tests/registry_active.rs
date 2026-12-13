@@ -1,0 +1,316 @@
+//! Successful HTTP responses can still be unusable active writers. These
+//! fault variants surround otherwise ordinary Confluent lookup/version replies.
+
+use std::sync::Arc;
+
+use kaf_codec::registry::{NewSchema, Reference};
+use kaf_codec::{
+    Decoder, DecoderOptions, ENCRYPTED, Encoder, EncoderOptions, RegistryClient, RegistryConfig,
+    RegistryError, SchemaSelector, SchemaType, Subject, Version,
+};
+use kaf_testkit::registry::{route, serve, serve_with};
+use serde_json::{Value, json};
+
+#[path = "common/response_gate.rs"]
+mod response_gate;
+
+const A: &str = "01010101-0101-0101-0101-010101010101";
+const B: &str = "02020202-0202-0202-0202-020202020202";
+const LOOKUP: &str = "/subjects/orders";
+const REGISTER: &str = "/subjects/orders/versions";
+const NUMBERED: &str = "/subjects/orders/versions/3";
+const LATEST: &str = "/subjects/orders/versions/latest";
+const PIN: Version = Version::Number(3);
+
+fn client(url: &str) -> Arc<RegistryClient> {
+    Arc::new(RegistryClient::new(RegistryConfig::new(url)).unwrap())
+}
+
+fn order() -> Value {
+    json!({"subject":"orders", "version":3, "id":7, "schemaType":"JSON", "schema":"{}"})
+}
+
+#[tokio::test]
+async fn deleted_post_is_a_hard_writer_error_but_still_protects_the_cached_id() {
+    let mut deleted = order();
+    deleted["deleted"] = json!(true);
+    deleted["ruleSet"] = json!({"domainRules":[{"name":"private-rule", "type":"ENCRYPT_PAYLOAD"}]});
+    for op in ["lookup", "register", "recovery"] {
+        let mut reply = deleted.clone();
+        reply["guid"] = json!(A);
+        let registration = if op == "register" {
+            reply.clone()
+        } else {
+            json!({"id":7})
+        };
+        let mock = serve(vec![
+            route(
+                "GET",
+                "/schemas/ids/7",
+                200,
+                r#"{"schemaType":"JSON","schema":"{}"}"#,
+            ),
+            route("POST", LOOKUP, 200, &reply.to_string()),
+            route("POST", REGISTER, 200, &registration.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let decoder = Decoder::new(
+            Some(reg.clone()),
+            DecoderOptions {
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let frame = [("__value_schema_id", Some([0_u8, 0, 0, 0, 7]))];
+        let payload = br#"{"city":"Berlin"}"#;
+        let before = decoder
+            .decode("t", &frame, payload, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.value["city"], "Berlin");
+        let subject = Subject::new("orders");
+        let schema = NewSchema::new(SchemaType::Json, "{}");
+        let err = match op {
+            "lookup" => reg.lookup(&subject, &schema, false).await.unwrap_err(),
+            "register" => reg.register(&subject, &schema, false).await.unwrap_err(),
+            _ => {
+                let r = reg.register(&subject, &schema, false).await.unwrap();
+                // Optional recovery must not downgrade deleted to 'no version'.
+                reg.registration_version(&subject, &schema, false, &r)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        assert!(
+            err.is_writer_error() && !err.is_lookup_miss(),
+            "{op}: {err}"
+        );
+        assert!(err.to_string().contains("deleted") && !format!("{err:?}").contains("private-"));
+        let after = decoder
+            .decode_prepared("t", &frame, payload, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.value, ENCRYPTED, "{op}");
+        let reqs = mock.recorded.requests.lock().unwrap();
+        let paths = match op {
+            "lookup" => &[LOOKUP][..],
+            "register" => &[REGISTER][..],
+            _ => &[REGISTER, LOOKUP][..],
+        };
+        assert_eq!(reqs.len(), 1 + paths.len());
+        for (request, path) in reqs[1..].iter().zip(paths) {
+            assert!(request.starts_with(&format!("POST {path} ")));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body, json!({"schemaType":"JSON","schema":"{}"}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_inclusive_reads_can_use_a_deleted_version_and_active_retries_fetch_again() {
+    let mut deleted = order();
+    deleted["deleted"] = json!(true);
+    let parent = json!({"schemaType":"JSON", "schema":r#"{"$ref":"order.json"}"#,
+        "references":[{"name":"order.json", "subject":"orders", "version":3}]});
+    for op in ["browse", "selector", "dependency"] {
+        let mut versions = route("GET", NUMBERED, 200, &deleted.to_string());
+        versions
+            .responses
+            .push_back((200, deleted.to_string(), vec![]));
+        versions
+            .responses
+            .push_back((200, order().to_string(), vec![]));
+        let mock = serve(vec![
+            versions,
+            route(
+                "GET",
+                "/schemas/ids/7",
+                200,
+                r#"{"schemaType":"JSON","schema":"{}"}"#,
+            ),
+            route("GET", "/schemas/ids/8", 200, &parent.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let subject = Subject::new("orders");
+        assert!(reg.version(&subject, PIN, true).await.unwrap().deleted);
+        if op == "browse" {
+            let err = reg.version(&subject, PIN, false).await.unwrap_err();
+            assert!(
+                matches!(err, RegistryError::InvalidResponse { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains("deleted"));
+        } else {
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let selector = if op == "selector" {
+                SchemaSelector::parse("orders@3", None).unwrap()
+            } else {
+                SchemaSelector::Id(8)
+            };
+            let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+            assert!(
+                matches!(err.registry(), Some(RegistryError::InvalidResponse { .. })),
+                "{op}: {err}"
+            );
+            assert!(err.to_string().contains("deleted"));
+            let ok = enc.resolve("t", &selector, false, None).await.unwrap();
+            let expected = if op == "selector" { 7 } else { 8 };
+            assert_eq!(ok.info.id, Some(expected));
+            assert_eq!(
+                enc.encode(&ok, &json!({})).unwrap().bytes[4],
+                expected as u8
+            );
+        }
+        let good = reg.version(&subject, PIN, false).await.unwrap();
+        assert!(!good.deleted);
+        assert!(Arc::ptr_eq(
+            &good,
+            &reg.version(&subject, PIN, false).await.unwrap()
+        ));
+        let reqs = mock.recorded.requests.lock().unwrap();
+        let reads: Vec<_> = reqs
+            .iter()
+            .filter(|req| req.starts_with("GET /subjects/"))
+            .map(|req| req.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                "/subjects/orders/versions/3?deleted=true",
+                NUMBERED,
+                NUMBERED
+            ],
+            "{op}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_guid_does_not_replace_a_guidless_numbered_reply_or_disappear_behind_it() {
+    for register in [false, true] {
+        let mut first = order();
+        first["guid"] = json!(A);
+        let mut conflicting = order();
+        conflicting["guid"] = json!(B);
+        let mock = serve(vec![
+            route(
+                "POST",
+                if register { REGISTER } else { LOOKUP },
+                200,
+                &first.to_string(),
+            ),
+            route("GET", NUMBERED, 200, &order().to_string()),
+            route("GET", LATEST, 200, &conflicting.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let subject = Subject::new("orders");
+        let schema = NewSchema::new(SchemaType::Json, "{}");
+        if register {
+            reg.register(&subject, &schema, false).await.unwrap();
+        } else {
+            reg.lookup(&subject, &schema, false).await.unwrap();
+        }
+        assert_eq!(reg.version(&subject, PIN, false).await.unwrap().guid, None);
+        let err = reg
+            .version(&subject, Version::Latest, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicting writers"), "{err}");
+        let calls = mock.recorded.requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].starts_with(&format!("GET {NUMBERED} ")));
+        assert!(calls[2].starts_with(&format!("GET {LATEST} ")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_post_verifies_against_its_original_subject_generation() {
+    let (gate, hold) = response_gate::response_gate();
+    let mock = serve_with(move |method, path, _, _| {
+        let mut value = order();
+        value["guid"] = json!(match (method, path) {
+            ("GET", LATEST) => A,
+            ("GET", NUMBERED) => B,
+            ("POST", LOOKUP) => {
+                hold();
+                B
+            }
+            ("DELETE", LOOKUP) => return (200, "[3]".into(), vec![]),
+            _ => return (400, "{}".into(), vec![]),
+        });
+        (200, value.to_string(), vec![])
+    })
+    .await;
+    let client = client(&mock.url);
+    let subject = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    client
+        .version(&subject, Version::Latest, false)
+        .await
+        .unwrap();
+    let (late, ()) = tokio::join!(client.lookup(&subject, &schema, false), async {
+        gate.started().await;
+        client.delete_subject(&subject, false).await.unwrap();
+        let new = client.version(&subject, PIN, false).await.unwrap();
+        assert_eq!(new.guid.as_deref(), Some(B));
+        gate.release();
+    });
+    assert!(
+        matches!(late, Err(RegistryError::WriterConflict(_))),
+        "{late:?}"
+    );
+    assert_eq!(
+        client
+            .lookup(&subject, &schema, false)
+            .await
+            .unwrap()
+            .guid
+            .as_deref(),
+        Some(B)
+    );
+}
+
+#[tokio::test]
+async fn an_omitted_registration_writer_may_be_normalized_on_its_first_get() {
+    let file = NewSchema::new(
+        SchemaType::Avro,
+        r#"{"type":"record","name":"shop.Order","fields":[]}"#,
+    );
+    let text = r#"{"type":"record","name":"Order","namespace":"shop","fields":[]}"#;
+    let reply = json!({"subject":"orders","id":7,"version":3,"schema":text});
+    for as_child in [false, true] {
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, r#"{"id":7,"version":3}"#),
+            route("GET", NUMBERED, 200, &reply.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let subject = Subject::new("orders");
+        reg.register(&subject, &file, false).await.unwrap();
+        if as_child {
+            let docs = reg
+                .resolve_references(
+                    &[Reference {
+                        name: "shop.Order".into(),
+                        subject: "orders".into(),
+                        version: 3,
+                    }],
+                    ".",
+                )
+                .await
+                .unwrap();
+            assert_eq!(docs[0].info.schema, text);
+        }
+        assert_eq!(
+            reg.version(&subject, PIN, false).await.unwrap().schema,
+            text
+        );
+        assert_eq!(mock.recorded.requests.lock().unwrap().len(), 2);
+    }
+}

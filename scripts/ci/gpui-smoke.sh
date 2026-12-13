@@ -17,8 +17,8 @@ check() {
   # shellcheck disable=SC2016 # Expand the arguments in the inner shell.
   xvfb-run -a dbus-run-session -- bash -c 'exec "$@" >"$HOME/out" 2>"$HOME/err"' _ \
     timeout -k 5s 45s "$kaf" desktop --synthetic --cluster staging --records 100 "$@" || status=$?
-  if [[ $status != "$expected" ]] || ! grep -Fq "$message" "$work/err"; then
-    echo "kaf desktop $*: expected status $expected and '$message', got $status" >&2
+  if [[ $status != "$expected" || -s "$work/out" ]] || ! grep -Fq "$message" "$work/err"; then
+    echo "kaf desktop $*: expected status $expected, empty stdout and '$message' on stderr; got status $status" >&2
     cat "$work/out" "$work/err" >&2
     exit 1
   fi

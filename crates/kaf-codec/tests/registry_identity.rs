@@ -65,6 +65,80 @@ async fn selectors_reject_the_wrong_context_version_or_id_without_caching() {
 }
 
 #[tokio::test]
+async fn public_numeric_inspection_rejects_bad_guids_but_keeps_reported_protection() {
+    for protected in [true, false] {
+        let good = json!({"schemaType":"JSON", "schema":"{}", "guid":GUID});
+        let mut bad = good.clone();
+        bad["guid"] = json!("bad-guid");
+        if protected {
+            bad["ruleSet"] = json!({"encodingRules":[{
+                "name":"enc","kind":"TRANSFORM","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD"
+            }]});
+        }
+        let mut numeric = route("GET", "/schemas/ids/7", 200, &good.to_string());
+        numeric.responses.push_front((200, bad.to_string(), vec![]));
+        let server = serve(vec![
+            numeric,
+            route(
+                "GET",
+                &format!("/schemas/guids/{GUID}"),
+                200,
+                &good.to_string(),
+            ),
+        ])
+        .await;
+        let client = registry(&server.url);
+        // Browsers and schema get use this API directly, without a selector.
+        let err = client.schema_by_id(".", 7).await.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::InvalidResponse { ref message, .. }
+            if message.contains("invalid schema GUID")),
+            "{err}"
+        );
+        let retry = client.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(retry.guid.as_deref(), Some(GUID));
+        assert!(Arc::ptr_eq(
+            &retry,
+            &client.schema_by_id(".", 7).await.unwrap()
+        ));
+        let dec = Decoder::new(
+            Some(client),
+            DecoderOptions {
+                value: kaf_codec::DecodeAs::JsonSchema,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let headers = [("__value_schema_id", Some([0_u8, 0, 0, 0, 7]))];
+        let decoded = dec
+            .decode("t", &headers, br#"{"city":"Berlin"}"#, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let info = decoded.schema.unwrap();
+        assert_eq!(info.id, Some(7));
+        if protected {
+            assert_eq!(decoded.value, ENCRYPTED);
+            assert_eq!(info.encrypted, ["$"]);
+            assert_eq!(info.guid, None);
+        } else {
+            assert_eq!(decoded.value, json!({"city":"Berlin"}));
+            assert!(info.encrypted.is_empty());
+            assert_eq!(info.guid.as_deref(), Some(GUID));
+        }
+        let calls = server.recorded.requests.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.starts_with("GET /schemas/ids/7 "))
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_wrong_dependency_cannot_substitute_a_weaker_mask() {
     let parent = json!({
         "schemaType":"JSON", "schema":r#"{"type":"object","properties":{"home":{"$ref":"address.json"}}}"#,

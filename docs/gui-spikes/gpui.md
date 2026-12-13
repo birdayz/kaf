@@ -84,6 +84,10 @@ to reach its first or last line. These keys keep the selected version. To change
 use ↑ / ↓ or `k` / `j`, Shift+Page Up / Shift+Page Down for a page of versions, or `g` / `G`
 for the newest / oldest loaded version.
 
+Use ← / → to move through reference lines independently of the schema. Long names wrap.
+Press Enter on any line of an outgoing reference to open its exact subject and version.
+Referenced-by entries show schema IDs only.
+
 The version list shows the 60 most recent versions plus any older writer you opened
 directly. For example, `kaf desktop --subject orders-value@2` pins version 2. Previous
 can compare against a version outside this list.

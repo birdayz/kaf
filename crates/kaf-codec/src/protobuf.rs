@@ -62,7 +62,14 @@ pub struct ProtoSchema {
 impl ProtoSchema {
     /// Compiles a schema; `references` are `(import name, source)` pairs.
     pub fn compile(source: &str, references: &[(String, String)]) -> Result<Self, String> {
-        let mut files: HashMap<String, String> = references.iter().cloned().collect();
+        let mut files = HashMap::new();
+        for (name, text) in references {
+            if files.entry(name.clone()).or_insert_with(|| text.clone()) != text {
+                return Err(
+                    "ambiguous Protobuf import; supply only one source per filename".into(),
+                );
+            }
+        }
         files
             .entry("confluent/meta.proto".into())
             .or_insert_with(|| CONFLUENT_META.into());

@@ -18,6 +18,36 @@ fn client(url: &str) -> RegistryClient {
 }
 
 #[tokio::test]
+async fn json_lookup_counts_root_relative_rewrites_not_just_distinct_bindings() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    for count in [1024, 1025] {
+        let schema = |name| json!({"allOf":vec![json!({"$ref":name}); count]}).to_string();
+        let mut writer = NewSchema::new(SchemaType::Json, schema("leaf.json"));
+        writer.references.push(dep("leaf.json"));
+        let found = json!({
+            "subject":"root", "version":1, "id":7, "schemaType":"JSON",
+            "schema":schema("/leaf.json"), "references":writer.references,
+        });
+        let m = serve(vec![route(
+            "POST",
+            "/subjects/root",
+            200,
+            &found.to_string(),
+        )])
+        .await;
+        let result = client(&m.url)
+            .lookup(&Subject::new("root"), &writer, false)
+            .await;
+        if count == 1024 {
+            assert_eq!(result.unwrap().id, 7);
+        } else {
+            assert!(matches!(result, Err(RegistryError::WriterConflict(_))));
+        }
+        assert_eq!(m.recorded.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn graph_limits_count_nested_edges_and_binding_names_before_fetching() {
     let leaf = json!({"subject":"leaf","version":1,"id":1,"schema":"\"int\""}).to_string();
     let parent = json!({"subject":"parent","version":1,"id":2,"schema":"\"long\"","references":[dep("leaf")]}).to_string();

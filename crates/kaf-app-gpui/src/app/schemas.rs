@@ -215,14 +215,14 @@ impl CodeLayout {
     /// Keep a uniform row height, but wrap by glyph width (including fallback
     /// fonts), not character count. GPUI gives us byte offsets into the original
     /// line so token and replacement ranges can be clipped without losing text.
-    fn wrap(&mut self, c: &Cell, split: bool) -> Vec<Cell> {
-        let breaks: Vec<usize> = if let Some(wrapper) = &mut self.wrapper {
+    fn breaks(&mut self, text: &str, split: bool) -> Vec<usize> {
+        if let Some(wrapper) = &mut self.wrapper {
             let pane = if split { self.width / 2. } else { self.width };
             // Leave room for the divider and pixel snapping at fractional scale.
             let available = (pane - px(LINE_NUMBER_W + CHANGE_MARK_W + 3.)).max(px(1.));
             wrapper
                 .wrap_line(
-                    &[gpui::LineFragment::text(&c.text)],
+                    &[gpui::LineFragment::text(text)],
                     available,
                     gpui::IndentAdjustment::NoIndent,
                 )
@@ -230,13 +230,16 @@ impl CodeLayout {
                 .collect()
         } else {
             // Bound row lengths before the first window layout.
-            c.text
-                .char_indices()
+            text.char_indices()
                 .step_by(170)
                 .skip(1)
                 .map(|(i, _)| i)
                 .collect()
-        };
+        }
+    }
+
+    fn wrap(&mut self, c: &Cell, split: bool) -> Vec<Cell> {
+        let breaks = self.breaks(&c.text, split);
         if breaks.is_empty() {
             return vec![c.clone()];
         }
@@ -320,6 +323,109 @@ fn intra_line(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     (dr, ir)
 }
 
+/// Every continuation still points to the exact registry target, never a
+/// subject parsed back out of display text. Reverse references are IDs only.
+struct ReferenceRow {
+    target: Option<usize>,
+    continuation: bool,
+    text: String,
+}
+
+#[derive(Default)]
+struct ReferenceList {
+    rows: Vec<ReferenceRow>,
+    selected: Option<usize>,
+    scroll: UniformListScrollHandle,
+}
+
+impl ReferenceList {
+    fn new(layout: &mut CodeLayout, writer: &SchemaVersion, incoming: &[i32]) -> Self {
+        let mut rows = Vec::new();
+        for (i, (name, subject, version)) in writer.references.iter().enumerate() {
+            let label = format!("{name} → {subject} v{version}").replace(['\n', '\r'], " ");
+            let mut start = 0;
+            for end in layout
+                .breaks(&label, false)
+                .into_iter()
+                .chain(std::iter::once(label.len()))
+            {
+                rows.push(ReferenceRow {
+                    target: Some(i),
+                    continuation: start > 0,
+                    text: label[start..end].to_owned(),
+                });
+                start = end;
+            }
+        }
+        rows.extend(incoming.iter().map(|id| ReferenceRow {
+            target: None,
+            continuation: false,
+            text: format!("Referenced by schema #{id}"),
+        }));
+        Self {
+            rows,
+            ..Self::default()
+        }
+    }
+
+    fn render_row(&self, row: usize, t: &Theme, cx: &mut Context<KafApp>) -> Option<AnyElement> {
+        let item = self.rows.get(row)?;
+        let selected = self.selected == Some(row);
+        let number = if item.continuation {
+            "↳".into()
+        } else {
+            item.target
+                .map_or_else(String::new, |i| (i + 1).to_string())
+        };
+        Some(
+            div()
+                .id(("ref", row))
+                .role(Role::ListItem)
+                .aria_selected(selected)
+                .debug_selector(|| {
+                    if selected {
+                        "selected-reference".into()
+                    } else {
+                        format!("ref-{row}")
+                    }
+                })
+                .w_full()
+                .h(px(CODE_LINE_H))
+                .flex()
+                .items_center()
+                .text_size(px(size::SM))
+                .font_family(MONO_FONT)
+                .text_color(t.text_muted)
+                .when(selected, |el| el.bg(t.selection))
+                .when_some(item.target, |el, i| {
+                    el.cursor_pointer()
+                        .when(!selected, |el| el.hover(|s| s.bg(t.hover)))
+                        .text_color(t.accent)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                            this.follow_reference(i, w, cx)
+                        }))
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(LINE_NUMBER_W + CHANGE_MARK_W))
+                        .pr_2()
+                        .text_right()
+                        .text_color(t.text_faint)
+                        .child(number),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .debug_selector(|| format!("ref:{}", item.text))
+                        .child(item.text.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 pub struct SubjectState {
     pub name: String,
     pub req: u64,
@@ -334,6 +440,7 @@ pub struct SubjectState {
     pub show_deleted: bool,
     pub scroll: UniformListScrollHandle,
     layout: CodeLayout,
+    refs: ReferenceList,
     pub schema_lines: Vec<Cell>,
     contract_lines: Vec<Cell>,
     /// What the diff views show: hunks with context, or everything with `diff_full`.
@@ -365,6 +472,7 @@ impl SubjectState {
             show_deleted: false,
             scroll: UniformListScrollHandle::new(),
             layout: CodeLayout::default(),
+            refs: ReferenceList::default(),
             schema_lines: Vec::new(),
             contract_lines: Vec::new(),
             unified: Vec::new(),
@@ -415,12 +523,31 @@ impl SubjectState {
             cx.text_system()
                 .line_wrapper(gpui::font(MONO_FONT), px(size::SM))
         });
-        if let Some(cur) = self.detail.as_ref().and_then(|d| d.versions.get(self.sel)) {
+        if let Some(d) = self.detail.as_ref()
+            && let Some(cur) = d.versions.get(self.sel)
+        {
+            self.refs = ReferenceList::new(&mut self.layout, cur, &d.referenced_by);
             let text = pretty(&cur.format, &cur.schema);
             self.schema_lines = self.layout.lines(&cur.format, &text);
             self.contract_lines = self.layout.lines("json", &cur.contract);
             self.reflow_diff();
         }
+    }
+
+    pub(super) fn step_reference(&mut self, direction: isize) {
+        let n = self.refs.rows.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let current = self
+            .refs
+            .selected
+            .map_or(if direction > 0 { -1 } else { 0 }, |i| i as isize);
+        let next = (current + direction).rem_euclid(n) as usize;
+        self.refs.selected = Some(next);
+        self.refs
+            .scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
     }
 
     fn set_mode(&mut self, mode: SchemaMode) {
@@ -523,10 +650,12 @@ impl SubjectState {
         self.diff_note = None;
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         let Some(cur) = cur else {
+            self.refs = ReferenceList::default();
             self.schema_lines.clear();
             self.contract_lines.clear();
             return;
         };
+        self.refs = ReferenceList::new(&mut self.layout, &cur, &d.referenced_by);
         let cur_text = pretty(&cur.format, &cur.schema);
         self.schema_lines = self.layout.lines(&cur.format, &cur_text);
         self.contract_lines = self.layout.lines("json", &cur.contract);
@@ -1105,6 +1234,24 @@ impl KafApp {
             && let Some(name) = self.schemas.name_at(self.schemas.sel).map(str::to_string)
         {
             self.open_subject(&name, None, window, cx);
+        } else if self.view == View::Subject
+            && let Some(s) = &self.subject
+            && let Some(row) = s.refs.selected
+            && let Some(i) = s.refs.rows.get(row).and_then(|r| r.target)
+        {
+            self.follow_reference(i, window, cx);
+        }
+    }
+
+    fn follow_reference(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, subject, version)) = self
+            .subject
+            .as_ref()
+            .and_then(SubjectState::version)
+            .and_then(|v| v.references.get(index))
+            .cloned()
+        {
+            self.open_subject(&subject, Some(version), window, cx);
         }
     }
 
@@ -1714,7 +1861,7 @@ impl KafApp {
                 .child(body)
                 .into_any_element();
         };
-        let cur = st.version().cloned();
+        let cur = st.version();
         let name = st.name.clone();
         let fmt = cur.as_ref().map(|v| v.format.clone()).unwrap_or_default();
         let latest = d.versions.last().map(|v| v.version);
@@ -2083,9 +2230,7 @@ impl KafApp {
         let lines_el: AnyElement = match mode {
             _ if cur.is_none() => {
                 let (body, hint) = st.empty_versions();
-                empty_state(t, Icon::FileJson, "No versions", body, Some(hint))
-                    .debug_selector(|| format!("{body} {hint}"))
-                    .into_any_element()
+                empty_state(t, Icon::FileJson, "No versions", body, Some(hint)).into_any_element()
             }
             SchemaMode::Schema | SchemaMode::Contract => {
                 if st.lines().is_empty() && mode == SchemaMode::Contract {
@@ -2216,90 +2361,61 @@ impl KafApp {
             }
         };
 
-        // References
-        let refs = cur
-            .as_ref()
-            .map(|v| v.references.clone())
-            .unwrap_or_default();
-        let refby = d.referenced_by.clone();
-        let refs_panel = (!refs.is_empty() || !refby.is_empty()).then(|| {
+        // Keep the text viewport available even at 900×560. Page keys stay
+        // with the text; the independently scrollable list uses Left/Right.
+        let n = st.refs.rows.len();
+        let refs_panel = (n > 0).then(|| {
+            let count = cur.as_ref().map_or(0, |v| v.references.len());
+            let incoming = d.referenced_by.len();
             div()
+                .id("subject-refs")
+                .debug_selector(|| "subject-refs".into())
                 .flex_none()
-                .px_4()
-                .py_2p5()
                 .flex()
                 .flex_col()
-                .gap_2()
                 .border_t_1()
                 .border_color(t.border)
                 .bg(t.surface)
-                .when(!refs.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .child("References"),
-                            )
-                            .children(refs.iter().enumerate().map(|(i, (rname, subj, ver))| {
-                                let (s2, v2) = (subj.clone(), *ver);
-                                div()
-                                    .id(("ref", i))
-                                    .h(px(24.))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(t.border_strong)
-                                    .hover(|s| s.bg(t.hover))
-                                    .text_size(px(size::XS))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                                        let s = s2.clone();
-                                        this.open_subject(&s, Some(v2), w, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_color(t.text_muted)
-                                            .child(rname.clone()),
-                                    )
-                                    .child(icon(Icon::ChevronRight, 11., t.text_faint))
-                                    .child(
-                                        div().text_color(t.accent).child(format!("{subj} v{ver}")),
-                                    )
-                            })),
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.update_subject(cx, |s| s.refs.selected = None);
+                }))
+                .child(
+                    div()
+                        .h(px(26.))
+                        .px_4()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(size::XS))
+                        .text_color(t.text_muted)
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .child(format!("References {count}  ·  Referenced by {incoming}")),
+                        )
+                        .child(kbd(t, "←"))
+                        .child(kbd(t, "→"))
+                        .when(count > 0, |el| el.child(kbd(t, "Enter"))),
+                )
+                .child(
+                    uniform_list(
+                        "reference-lines",
+                        n,
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            let t = cx.global::<Theme>().clone();
+                            let Some(st) = &this.subject else {
+                                return Vec::new();
+                            };
+                            range
+                                .filter_map(|row| st.refs.render_row(row, &t, cx))
+                                .collect::<Vec<_>>()
+                        }),
                     )
-                })
-                .when(!refby.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .child("Referenced by"),
-                            )
-                            .children(
-                                refby
-                                    .iter()
-                                    .map(|id| chip(t, None, format!("schema #{id}"))),
-                            ),
-                    )
-                })
+                    .track_scroll(&st.refs.scroll)
+                    .h(px(CODE_LINE_H * n.min(3) as f32))
+                    .flex_none(),
+                )
         });
 
         div()

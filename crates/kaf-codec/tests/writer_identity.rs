@@ -5,10 +5,14 @@ use std::sync::Arc;
 use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryConfig, SchemaType};
 use kaf_codec::{
     Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
-    Subject,
+    Subject, wire,
 };
 use kaf_testkit::registry::{Mock, Route, route, serve, serve_with};
 use serde_json::{Value, json};
+
+#[path = "common/response_gate.rs"]
+mod response_gate;
+use response_gate::response_gate;
 
 const G: &str = "01010101-0101-0101-0101-010101010101";
 const PII: &str = r#"{"type":"object","properties":{"ssn":{"type":"string","minLength":16}}}"#;
@@ -263,10 +267,19 @@ async fn conflicting_accepted_links_protect_both_guid_only_selectors() {
         check(&header, &s, false);
         cached.push(s);
     }
-    for name in ["a", "b"] {
-        let linked = header.resolve("t", &sel(name), false, None).await.unwrap();
-        header.encode(&linked, &json!({})).unwrap();
+    let linked = header.resolve("t", &sel("a"), false, None).await.unwrap();
+    assert_eq!(linked.info.guid.as_deref(), Some(guids[0]));
+    header.encode(&linked, &json!({})).unwrap();
+    for s in &cached {
+        check(&header, s, false);
     }
+    // The numeric response omitted its GUID. It cannot authorize a second
+    // alias that contradicts the one already verified for this ID.
+    let err = header
+        .resolve("t", &sel("b"), false, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
     for s in &cached {
         check(&header, s, true);
     }
@@ -1316,28 +1329,8 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
 }
 
 const OTHER_GUID: &str = "03030303-0303-0303-0303-030303030303";
-const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-// Stop the first matching GET after it reaches the fake. A second request
-// can publish its reply before we release the first, without timing sleeps.
-fn response_gate() -> (
-    Arc<tokio::sync::Notify>,
-    std::sync::mpsc::Sender<()>,
-    impl Fn() -> bool,
-) {
-    let started = Arc::new(tokio::sync::Notify::new());
-    let signal = started.clone();
-    let (release, held) = std::sync::mpsc::channel();
-    let gate = std::sync::Mutex::new(Some(held));
-    (started, release, move || {
-        let Some(held) = gate.lock().unwrap().take() else {
-            return false;
-        };
-        signal.notify_one();
-        tokio::task::block_in_place(|| held.recv_timeout(WAIT).unwrap());
-        true
-    })
-}
+const UNRELATED_GUID: &str = "04040404-0404-0404-0404-040404040404";
+const LEAF_GUIDS: [&str; 3] = [LEAF_GUID, OTHER_GUID, UNRELATED_GUID];
 
 fn numeric_leaf(guid: Option<&str>) -> kaf_testkit::registry::Response {
     let mut reply = json!({"schemaType":"JSON","schema":LEAF});
@@ -1345,6 +1338,36 @@ fn numeric_leaf(guid: Option<&str>) -> kaf_testkit::registry::Response {
         reply["guid"] = json!(guid);
     }
     (200, reply.to_string(), vec![])
+}
+
+fn leaf_lookups(server: &Mock) -> usize {
+    server
+        .recorded
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with("GET /schemas/ids/8 "))
+        .count()
+}
+
+async fn cached_leaf_after_race(
+    client: &RegistryClient,
+    server: &Mock,
+    evicted: bool,
+) -> Arc<kaf_codec::registry::Schema> {
+    // The corrected response deliberately agrees with the first one, so
+    // its contents alone cannot prove eviction. Count actual GETs too.
+    assert_eq!(leaf_lookups(server), 2);
+    let retry = client.schema_by_id(".", 8).await.unwrap();
+    let expected = if evicted { 3 } else { 2 };
+    assert_eq!(leaf_lookups(server), expected);
+    assert!(Arc::ptr_eq(
+        &retry,
+        &client.schema_by_id(".", 8).await.unwrap()
+    ));
+    assert_eq!(leaf_lookups(server), expected);
+    retry
 }
 
 async fn warm_parent(client: &Arc<RegistryClient>) -> Decoder {
@@ -1356,6 +1379,33 @@ async fn warm_parent(client: &Arc<RegistryClient>) -> Decoder {
     decoder
 }
 
+// None of the global replies carries an ID or a rule. After the retry,
+// protection for the losing GUID cannot come from the numeric cache.
+async fn check_leaf_frames(decoder: &Decoder, prepare: bool, disputed: bool) {
+    let payload = br#""private""#;
+    for guid in LEAF_GUIDS {
+        let id = wire::SchemaId::Guid(guid.parse().unwrap());
+        let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(wire::header_value(id)))];
+        if prepare {
+            decoder.prepare(&headers, payload, false).await;
+        }
+        let frame = decoder
+            .decode_prepared("t", &headers, payload, false)
+            .unwrap()
+            .unwrap();
+        let info = frame.schema.unwrap();
+        assert_eq!(info.guid.as_deref(), Some(guid));
+        assert_eq!((info.id, info.subject, info.version), (None, None, None));
+        if disputed && guid != UNRELATED_GUID {
+            assert_eq!(frame.value, kaf_codec::ENCRYPTED, "{guid}");
+            assert_eq!(info.encrypted, ["$"], "{guid}");
+        } else {
+            assert_eq!(frame.value, "private", "{guid}");
+            assert!(info.encrypted.is_empty(), "{guid}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
     let a = Some(LEAF_GUID);
@@ -1364,10 +1414,15 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
         let mut leaf = leaf_version();
         leaf["guid"] = json!(LEAF_GUID);
         let routes = dependency_routes(false, &leaf, vec![]);
-        let (started, release, hold) = response_gate();
+        let (gate, hold) = response_gate();
         let server = serve_with(move |method, path, _, _| {
             if path == "/schemas/ids/8" {
                 return numeric_leaf(if hold() { late } else { first });
+            }
+            if let Some(guid) = path.strip_prefix("/schemas/guids/")
+                && LEAF_GUIDS.contains(&guid)
+            {
+                return numeric_leaf(Some(guid));
             }
             let route = routes
                 .iter()
@@ -1378,11 +1433,10 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
         .await;
         let client = reg(&server.url);
         let warm = warm_parent(&client).await;
+        check_leaf_frames(&warm, true, false).await;
         let reader = client.clone();
         let delayed = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
-        tokio::time::timeout(WAIT, started.notified())
-            .await
-            .unwrap();
+        gate.started().await;
         assert_eq!(
             client.schema_by_id(".", 8).await.unwrap().guid.as_deref(),
             first
@@ -1390,9 +1444,10 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&warm, header, first == b, "first publication");
         }
-        release.send(()).unwrap();
+        gate.release();
         let result = delayed.await.unwrap();
-        if first.zip(late).is_some_and(|(x, y)| x != y) {
+        let disputed = first.zip(late).is_some_and(|(x, y)| x != y);
+        if disputed {
             assert!(
                 result
                     .unwrap_err()
@@ -1406,14 +1461,65 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&warm, header, whole, "late publication");
         }
-        // Retry after eviction or read the retained GUID after an omission.
-        let retry = client.schema_by_id(".", 8).await.unwrap();
+        let retry = cached_leaf_after_race(&client, &server, disputed).await;
         assert_eq!(retry.guid.as_deref(), first.or(late));
         let fresh = parent_decoder(&client);
+        check_leaf_frames(&warm, false, disputed).await;
+        check_leaf_frames(&fresh, true, disputed).await;
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&warm, header, whole, "after retry");
             decode_frame(&fresh, header).await;
             assert_cached_mask(&fresh, header, whole, "fresh after retry");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_numeric_misses_compare_writers_even_when_guids_agree_or_are_absent() {
+    for guid in [Some(LEAF_GUID), None] {
+        for (field, changed) in [
+            ("schemaType", json!("AVRO")),
+            ("schema", json!(r#"{"type":"integer"}"#)),
+            (
+                "references",
+                json!([{"name":"other.json","subject":"other","version":2}]),
+            ),
+        ] {
+            let mut good = json!({"schemaType":"JSON", "schema":LEAF});
+            if field == "references" {
+                good["schema"] = json!(r#"{"$ref":"other.json"}"#);
+                good["references"] = json!([{"name":"other.json","subject":"other","version":1}]);
+            }
+            if let Some(guid) = guid {
+                good["guid"] = json!(guid);
+            }
+            let mut late = good.clone();
+            late[field] = changed;
+            let (gate, hold) = response_gate();
+            let server = serve_with(move |method, path, _, _| {
+                assert_eq!((method, path), ("GET", "/schemas/ids/8"));
+                let reply = if hold() { &late } else { &good };
+                (200, reply.to_string(), vec![])
+            })
+            .await;
+            let client = reg(&server.url);
+            let reader = client.clone();
+            let delayed = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
+            gate.started().await;
+            let first = client.schema_by_id(".", 8).await.unwrap();
+            assert_eq!(first.guid.as_deref(), guid);
+            gate.release();
+            let err = delayed.await.unwrap().unwrap_err();
+            assert!(
+                matches!(err, kaf_codec::RegistryError::InvalidResponse { ref message, .. }
+                if message.contains("conflicting writers")),
+                "{field}: {err}"
+            );
+            let retry = cached_leaf_after_race(&client, &server, true).await;
+            assert_eq!(retry.schema_type, SchemaType::Json);
+            assert_eq!(retry.schema, first.schema);
+            assert_eq!(retry.guid.as_deref(), guid);
+            assert_eq!(retry.references, first.references);
         }
     }
 }
@@ -1424,8 +1530,8 @@ async fn numeric_publication_and_version_alias_certification_check_each_other() 
         let mut leaf = leaf_version();
         leaf["guid"] = json!(LEAF_GUID);
         let routes = dependency_routes(true, &leaf, vec![]);
-        let (numeric_started, release_numeric, hold_numeric) = response_gate();
-        let (global_started, release_global, hold_global) = response_gate();
+        let (numeric_gate, hold_numeric) = response_gate();
+        let (global_gate, hold_global) = response_gate();
         let server = serve_with(move |method, path, _, _| {
             if path == "/schemas/ids/8" {
                 return numeric_leaf(hold_numeric().then_some(OTHER_GUID));
@@ -1445,41 +1551,121 @@ async fn numeric_publication_and_version_alias_certification_check_each_other() 
         let warm = warm_parent(&client).await;
         let reader = client.clone();
         let numeric = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
-        tokio::time::timeout(WAIT, numeric_started.notified())
-            .await
-            .unwrap();
+        numeric_gate.started().await;
         // A concurrent ID miss returns no GUID. The encoder must not rely on
         // that omission if a concrete contradictory GUID publishes meanwhile.
         let enc = encoder(&client, IdPlacement::Header);
         let alias =
             tokio::spawn(async move { enc.resolve("t", &sel("leaf@1"), false, None).await });
-        tokio::time::timeout(WAIT, global_started.notified())
-            .await
-            .unwrap();
+        global_gate.started().await;
         if alias_first {
-            release_global.send(()).unwrap();
+            global_gate.release();
             assert_eq!(
                 alias.await.unwrap().unwrap().info.guid.as_deref(),
                 Some(LEAF_GUID)
             );
             assert_cached_mask(&warm, ID_HEADER, false, "before conflicting GET");
-            release_numeric.send(()).unwrap();
+            numeric_gate.release();
             let err = numeric.await.unwrap().unwrap_err();
             assert!(err.to_string().contains("conflicting writers"), "{err}");
         } else {
-            release_numeric.send(()).unwrap();
+            numeric_gate.release();
             assert_eq!(
                 numeric.await.unwrap().unwrap().guid.as_deref(),
                 Some(OTHER_GUID)
             );
             assert_cached_mask(&warm, ID_HEADER, true, "before stale certification");
-            release_global.send(()).unwrap();
+            global_gate.release();
             let err = alias.await.unwrap().unwrap_err();
             assert!(err.to_string().contains("conflicting writers"), "{err}");
         }
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&warm, header, true, "after both publications");
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evicted_numeric_writer_cannot_certify_a_selector_after_global_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (target, refill, corrected) in [
+        ("leaf@1", false, OTHER_GUID),
+        ("leaf@1", true, LEAF_GUID),
+        ("id:8", false, OTHER_GUID),
+        ("id:8", true, LEAF_GUID),
+    ] {
+        let (numeric_gate, hold_numeric) = response_gate();
+        let (global_gate, hold_global) = response_gate();
+        let attempts = AtomicUsize::new(0);
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", "/subjects/leaf/versions/1") => (200, leaf_version().to_string(), vec![]),
+            ("GET", "/schemas/ids/8") => {
+                let guid = match attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        hold_numeric();
+                        OTHER_GUID
+                    }
+                    1 => LEAF_GUID,
+                    _ => corrected,
+                };
+                numeric_leaf(Some(guid))
+            }
+            ("GET", p) if p == format!("/schemas/guids/{LEAF_GUID}") => {
+                hold_global();
+                numeric_leaf(Some(LEAF_GUID))
+            }
+            ("GET", p) if p == format!("/schemas/guids/{OTHER_GUID}") => {
+                numeric_leaf(Some(OTHER_GUID))
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let client = reg(&server.url);
+        let reader = client.clone();
+        let numeric = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
+        numeric_gate.started().await;
+        // The pin omits its GUID. Like the direct ID selector, it must read
+        // A from a concurrent numeric GET and verify against global A.
+        let enc = encoder(&client, IdPlacement::Header);
+        let pending =
+            tokio::spawn(async move { enc.resolve("t", &sel(target), false, None).await });
+        global_gate.started().await;
+        numeric_gate.release();
+        let err = numeric.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("conflicting writers"), "{err}");
+        assert_eq!(leaf_lookups(&server), 2);
+        if refill {
+            // Even another successful GET of A must not revive the evicted
+            // observation held by the original selector.
+            assert_eq!(
+                client.schema_by_id(".", 8).await.unwrap().guid.as_deref(),
+                Some(corrected)
+            );
+            assert_eq!(leaf_lookups(&server), 3);
+        }
+        global_gate.release();
+        let err = pending.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                err.registry(),
+                Some(kaf_codec::RegistryError::InvalidResponse { .. })
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("conflicting writers"), "{err}");
+
+        // Only a new resolution using a corrected numeric observation can
+        // produce a header. A stale alias would also veto the retry with B.
+        let enc = encoder(&client, IdPlacement::Header);
+        let writer = enc.resolve("t", &sel(target), false, None).await.unwrap();
+        let frame = enc.encode(&writer, &json!("value")).unwrap();
+        let id = wire::SchemaId::Guid(corrected.parse().unwrap());
+        assert_eq!(
+            frame.header,
+            Some((wire::VALUE_SCHEMA_ID_HEADER, wire::header_value(id)))
+        );
+        assert_eq!(leaf_lookups(&server), 3);
     }
 }
 
@@ -1585,14 +1771,19 @@ async fn registering_a_different_id_for_the_same_pin_invalidates_a_warm_mask() {
             assert_cached_mask(&dec, header, false, "before registration");
         }
         let file = NewSchema::new(SchemaType::Json, LEAF);
-        let registered = client
-            .register(&Subject::new("leaf"), &file, false)
-            .await
-            .unwrap();
-        assert_eq!(
-            (registered.id, registered.version, registered.guid),
-            (id, Some(1), None)
-        );
+        let result = client.register(&Subject::new("leaf"), &file, false).await;
+        if id == 8 {
+            let registered = result.unwrap();
+            assert_eq!(
+                (registered.id, registered.version, registered.guid),
+                (id, Some(1), None)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(kaf_codec::RegistryError::WriterConflict(_))
+            ));
+        }
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&dec, header, id != 8, "after registration");
         }

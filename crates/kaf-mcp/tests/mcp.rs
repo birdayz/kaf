@@ -1014,6 +1014,285 @@ async fn schema_tools_distinguish_missing_subjects_from_failed_prerequisites() {
     }
 }
 
+fn first_lines(m: &kaf_testkit::registry::Mock) -> Vec<String> {
+    m.recorded
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.lines().next().unwrap_or_default().replace("%3A", ":"))
+        .collect()
+}
+
+/// Control characters in a subject (also behind a nested qualifier) are
+/// rejected before any request: URL construction would drop them and retarget
+/// the call.
+#[tokio::test]
+async fn control_characters_in_subjects_are_rejected_without_requests() {
+    let server = kaf_testkit::registry::serve(vec![]).await;
+    let c = connect(&billing_cfg(&server.url), Selection::default(), Tier::Admin).await;
+    for bad in [
+        ":.::\t.prod:orders",
+        ":.::\n.prod:orders",
+        ":.::\r.prod:orders",
+        "or\tders",
+        "or\nders",
+        "or\rders",
+        ":.other:or\tders",
+    ] {
+        for (tool, args) in [
+            ("get_schema", json!({"subject": bad})),
+            (
+                "delete_schema",
+                json!({"subject": bad, "permanent": true, "dry_run": false}),
+            ),
+            (
+                "check_compatibility",
+                json!({"subject": bad, "schema": "\"int\""}),
+            ),
+            (
+                "register_schema",
+                json!({"subject": bad, "schema": "\"int\"", "dry_run": false}),
+            ),
+            (
+                "check_compatibility",
+                json!({"subject": ":.:orders", "schema": "\"int\"",
+                       "references": [{"name": "X", "subject": bad, "version": 1}]}),
+            ),
+            (
+                "register_schema",
+                json!({"subject": ":.:orders", "schema": "\"int\"", "dry_run": false,
+                       "references": [{"name": "X", "subject": bad, "version": 1}]}),
+            ),
+        ] {
+            let r = call(&c, tool, args).await;
+            assert_eq!(r.is_error, Some(true), "{tool} {bad:?}: {}", text(&r));
+        }
+    }
+    assert!(
+        first_lines(&server).is_empty(),
+        "{:?}",
+        first_lines(&server)
+    );
+}
+
+/// A proxy 404 or an unrelated registry code on the latest-version read is a
+/// failure, not a deleted subject; only subject-not-found drops the row.
+#[tokio::test]
+async fn list_schemas_propagates_failed_latest_reads() {
+    use kaf_testkit::registry::serve_with;
+    for (status, body, dropped) in [
+        (404, "<html>proxy</html>", false),
+        (
+            404,
+            r#"{"error_code":40408,"message":"Config not found"}"#,
+            false,
+        ),
+        (
+            404,
+            r#"{"error_code":40402,"message":"Version not found"}"#,
+            false,
+        ),
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#,
+            true,
+        ),
+    ] {
+        let m = serve_with(move |method, target, _, _| match (method, target) {
+            ("GET", t) if t.starts_with("/subjects?") || t == "/subjects" => {
+                (200, r#"["a"]"#.into(), vec![])
+            }
+            ("GET", t) if t.starts_with("/subjects/a/versions/latest") => {
+                (status, body.into(), vec![])
+            }
+            _ => (500, "unexpected".into(), vec![]),
+        })
+        .await;
+        let cfg = format!(
+            "current-cluster: dev\nclusters:\n  - name: dev\n    brokers: ['127.0.0.1:1']\n    schema-registry-url: '{}'\n",
+            m.url
+        );
+        let c = connect(&cfg, Selection::default(), Tier::Read).await;
+        let r = call(&c, "list_schemas", json!({})).await;
+        if dropped {
+            assert_eq!(ok(&r)["subjects"], json!([]), "{status} {body}");
+        } else {
+            assert_eq!(r.is_error, Some(true), "{status} {body}: {}", text(&r));
+        }
+    }
+}
+
+/// check_compatibility reports the effective level: an older registry's
+/// missing-override reply falls back to the global level, a denial does not.
+#[tokio::test]
+async fn compatibility_level_uses_the_effective_setting() {
+    use kaf_testkit::registry::serve_with;
+    for (override_status, override_body, level) in [
+        (
+            404,
+            r#"{"error_code":40408,"message":"No config"}"#,
+            json!("FULL"),
+        ),
+        (
+            403,
+            r#"{"error_code":40301,"message":"Denied"}"#,
+            Value::Null,
+        ),
+    ] {
+        let m = serve_with(move |method, target, _, _| {
+            let path = target.split('?').next().unwrap_or_default();
+            match (method, path) {
+                ("GET", "/config/orders") => (override_status, override_body.into(), vec![]),
+                ("GET", "/config") => (200, r#"{"compatibilityLevel":"FULL"}"#.into(), vec![]),
+                ("POST", p) if p.starts_with("/compatibility/") => {
+                    (200, r#"{"is_compatible":true}"#.into(), vec![])
+                }
+                _ => (500, "unexpected".into(), vec![]),
+            }
+        })
+        .await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Read).await;
+        let r = ok(&call(
+            &c,
+            "check_compatibility",
+            json!({"subject": ":.:orders", "schema": "\"int\""}),
+        )
+        .await);
+        assert_eq!(r["compatible"], true, "{r}");
+        assert_eq!(r["level"], level, "{override_status}: {r}");
+        let global = first_lines(&m)
+            .iter()
+            .any(|l| l.starts_with("GET /config HTTP") || l.starts_with("GET /config?"));
+        assert_eq!(global, override_status == 404, "{:?}", first_lines(&m));
+    }
+}
+
+/// A malformed GUID from an ID lookup is an invalid registry response, not
+/// metadata to publish.
+#[tokio::test]
+async fn get_schema_by_id_rejects_a_malformed_guid() {
+    use kaf_testkit::registry::serve_with;
+    let m = serve_with(|method, target, _, _| {
+        let path = target.split('?').next().unwrap_or_default();
+        match (method, path) {
+            ("GET", p) if p.ends_with("/schemas/ids/7") => (
+                200,
+                r#"{"schema":"\"int\"","guid":"bad-guid"}"#.into(),
+                vec![],
+            ),
+            ("GET", p) if p.ends_with("/schemas/ids/7/versions") => {
+                (200, r#"[{"subject":"orders","version":1}]"#.into(), vec![])
+            }
+            _ => (
+                404,
+                r#"{"error_code":40403,"message":"Schema not found"}"#.into(),
+                vec![],
+            ),
+        }
+    })
+    .await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Read).await;
+    let r = call(&c, "get_schema", json!({"id": 7})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    assert!(
+        !text(&r).contains("bad-guid\"") || r.structured_content.is_none(),
+        "{}",
+        text(&r)
+    );
+}
+
+/// ID-only registration followed by a lookup that contradicts the submitted
+/// writer is a conflict, never a registered result with an unknown version.
+#[tokio::test]
+async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
+    use kaf_testkit::registry::serve_with;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let guid_a = "11111111-1111-4111-8111-111111111111";
+    let guid_b = "22222222-2222-4222-8222-222222222222";
+    for (follow_schema, follow_guid) in [(r#""long""#, guid_a), (r#""int""#, guid_b)] {
+        let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+        let n = lookups.clone();
+        let m = serve_with(move |method, target, _, _| {
+            let path = target.split('?').next().unwrap_or_default();
+            match (method, path) {
+                ("POST", "/subjects/orders") => {
+                    if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            404,
+                            r#"{"error_code":40403,"message":"Schema not found"}"#.into(),
+                            vec![],
+                        )
+                    } else {
+                        let body = json!({"subject":"orders","id":8,"version":2,
+                            "schema": follow_schema, "guid": follow_guid})
+                        .to_string();
+                        (200, body, vec![])
+                    }
+                }
+                ("POST", "/subjects/orders/versions") => {
+                    (200, json!({"id":8,"guid":guid_a}).to_string(), vec![])
+                }
+                ("POST", p) if p.starts_with("/compatibility/") => {
+                    (200, r#"{"is_compatible":true}"#.into(), vec![])
+                }
+                ("GET", "/subjects/orders/versions") => (200, "[1]".into(), vec![]),
+                _ => (500, "unexpected".into(), vec![]),
+            }
+        })
+        .await;
+        let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Write).await;
+        let r = call(
+            &c,
+            "register_schema",
+            json!({"subject": ":.:orders", "schema": "\"int\"", "dry_run": false}),
+        )
+        .await;
+        assert_eq!(
+            r.is_error,
+            Some(true),
+            "{follow_schema}/{follow_guid}: {}",
+            text(&r)
+        );
+    }
+}
+
+/// list_schemas validates its context argument before any registry request,
+/// and an omitted context differs from an explicit default.
+#[tokio::test]
+async fn list_schemas_rejects_malformed_contexts_without_requests() {
+    use kaf_testkit::registry::serve_with;
+    let m = serve_with(|_, _, _, _| (200, "[]".into(), vec![])).await;
+    let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Read).await;
+    for bad in [
+        "",
+        " ",
+        " .billing",
+        ".billing ",
+        ":.billing:x",
+        ":..:",
+        "..x",
+        ".a\tb",
+    ] {
+        let r = call(&c, "list_schemas", json!({"context": bad})).await;
+        assert_eq!(r.is_error, Some(true), "{bad:?}: {}", text(&r));
+        assert!(
+            text(&r).contains("invalid schema context"),
+            "{bad:?}: {}",
+            text(&r)
+        );
+    }
+    assert!(first_lines(&m).is_empty(), "{:?}", first_lines(&m));
+    ok(&call(&c, "list_schemas", json!({})).await);
+    ok(&call(&c, "list_schemas", json!({"context": "."})).await);
+    let lines = first_lines(&m);
+    assert!(
+        lines[0].starts_with("GET /contexts/.billing/subjects"),
+        "{lines:?}"
+    );
+    assert!(lines[1].starts_with("GET /subjects"), "{lines:?}");
+}
+
 #[tokio::test]
 async fn schema_tools_redact_contracts_and_do_not_guess_a_registered_version() {
     use kaf_testkit::registry::{route, serve};

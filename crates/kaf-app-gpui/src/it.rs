@@ -844,6 +844,89 @@ async fn registry_deleted_history_handles_an_entirely_soft_deleted_subject() {
     assert_eq!(d.mode.as_deref(), Some("READONLY"));
 }
 
+/// Subject settings are read from their own endpoints and only the endpoint's
+/// own "not configured" code means "inherit". Anything else (another code, a
+/// swapped compat/mode code, a bare 404, denial, a server error) must not turn
+/// into the inherited or global value: the detail shows no setting at all and
+/// issues no second read, while a successful inherited route stays unused.
+#[tokio::test]
+async fn subject_detail_never_invents_settings_from_unrelated_failures() {
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    // (status, compat code, mode code, expected compat, expected mode)
+    type Case = (u16, i32, i32, Option<&'static str>, Option<&'static str>);
+    let cases: [Case; 6] = [
+        // Control: the endpoint-specific codes inherit (global mode read as fallback).
+        (404, 40408, 40409, Some("FULL"), Some("READWRITE")),
+        (404, 40401, 40401, None, None),
+        (404, 404, 404, None, None),
+        // Swapped codes belong to the other endpoint.
+        (404, 40409, 40408, None, None),
+        // Denied or failing, even with the unset code in the body.
+        (403, 40408, 40409, None, None),
+        (500, 40408, 40409, None, None),
+    ];
+    for (status, compat_code, mode_code, want_compat, want_mode) in cases {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let mock = kaf_testkit::registry::serve_with(move |_, target, _, _| {
+            log.lock().unwrap().push(target.to_string());
+            let fail = |code: i32| {
+                (
+                    status,
+                    json!({"error_code": code, "message": "x"}).to_string(),
+                    vec![],
+                )
+            };
+            let ok = |v: serde_json::Value| (200, v.to_string(), vec![]);
+            match target {
+                "/subjects/s/versions" => ok(json!([1])),
+                "/subjects/s/versions/1" => ok(json!({
+                    "subject":"s", "version":1, "id":7,
+                    "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+                    "schemaType":"JSON", "schema":r#"{"type":"object"}"#
+                })),
+                "/subjects/s/versions/latest/referencedby" => ok(json!([])),
+                "/config/s" => fail(compat_code),
+                "/mode/s?defaultToGlobal=true" => fail(mode_code),
+                // Inherited routes: only reachable through a genuine "not configured".
+                "/config/s?defaultToGlobal=true" | "/config" | "/config?defaultToGlobal=true" => {
+                    ok(json!({"compatibilityLevel":"FULL"}))
+                }
+                "/mode" | "/mode?defaultToGlobal=true" => ok(json!({"mode":"READWRITE"})),
+                _ => panic!("unexpected request {target}"),
+            }
+        })
+        .await;
+        let (ctx, mut rx, _) = registry_ctx(&mock.url);
+        let d = subject_detail(&ctx, &mut rx, "s", false).await.unwrap();
+        let case = (status, compat_code, mode_code);
+        assert_eq!(d.compatibility.as_deref(), want_compat, "{case:?}");
+        assert_eq!(d.mode.as_deref(), want_mode, "{case:?}");
+        assert!(!d.compatibility_own, "{case:?}");
+        let seen = seen.lock().unwrap();
+        let count = |t: &str| seen.iter().filter(|s| s.as_str() == t).count();
+        // Server errors are retried by the client; everything else is read once.
+        let reads = |n: usize| if status >= 500 { n >= 1 } else { n == 1 };
+        assert!(reads(count("/config/s")), "{case:?}: own read");
+        assert!(reads(count("/mode/s?defaultToGlobal=true")), "{case:?}");
+        if want_compat.is_none() {
+            for t in [
+                "/config/s?defaultToGlobal=true",
+                "/config",
+                "/config?defaultToGlobal=true",
+            ] {
+                assert_eq!(count(t), 0, "{case:?}: {t} must not be read");
+            }
+        }
+        if want_mode.is_none() {
+            for t in ["/mode", "/mode?defaultToGlobal=true"] {
+                assert_eq!(count(t), 0, "{case:?}: {t} must not be read");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn registry_deleted_history_propagates_listing_failures() {
     use serde_json::json;

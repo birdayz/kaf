@@ -102,6 +102,9 @@ impl Subject {
         let canonical = self.context.starts_with('.') && context_name(&self.context).is_some();
         if !canonical
             || (!allow_context_root && self.name.is_empty())
+            // URL path construction drops tabs, LF and CR even inside a
+            // segment. Removing one could turn a local name into a qualifier.
+            || self.name.chars().any(char::is_control)
             || matches!(self.name.as_str(), "." | "..")
             || Self::split_qualified(&self.name).is_some()
             || Self::parse(&self.qualified(), None) != *self
@@ -374,6 +377,26 @@ mod tests {
             let parsed = SubjectVersion::parse(&format!("{name}@2"), Some(".profile")).unwrap();
             assert_eq!(parsed.subject, Subject::in_context("orders", context));
         }
+    }
+
+    #[test]
+    fn subject_controls_cannot_disappear_on_the_way_to_the_registry() {
+        for control in ['\t', '\n', '\r', '\0', '\u{7f}', '\u{9f}'] {
+            for name in [
+                format!("ord{control}ers"),
+                format!(":.::{control}.prod:orders"),
+            ] {
+                let target = Subject::parse(&name, None);
+                assert!(target.validate().is_err(), "{name:?}");
+                assert!(target.validate_target(true).is_err(), "{name:?}");
+                assert!(SubjectVersion::parse(&format!("{name}@2"), None).is_err());
+            }
+        }
+        // Literal percent escapes are part of the subject, not controls.
+        assert_eq!(
+            Subject::parse_checked("ord%09ers", None).unwrap().name,
+            "ord%09ers"
+        );
     }
 
     #[test]

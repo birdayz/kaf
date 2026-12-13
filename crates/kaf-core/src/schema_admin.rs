@@ -236,7 +236,13 @@ impl ActionKind {
                 .map_or_else(String::new, |c| format!(":{c}:"))
         });
         match self {
-            Self::Lookup => values[1] = ctx.unwrap_or_else(|| ".".into()),
+            Self::Lookup => {
+                // Prefill the default only for an absent selection. Preserve an
+                // explicitly blank field so submitting it requires a choice.
+                if context != Some("") {
+                    values[1] = ctx.unwrap_or_else(|| ".".into());
+                }
+            }
             Self::Export | Self::PlanImport | Self::Import => values[1] = ctx.unwrap_or_default(),
             Self::Mode | Self::Compatibility => {
                 values[0] = "subject".into();
@@ -323,7 +329,10 @@ impl SchemaAction {
         }
         let values = self.values.iter().map(String::as_str).collect::<Vec<_>>();
         match (self.kind, values.as_slice()) {
-            (Lookup, [selector, ctx]) => lookup(reg, selector, context(ctx)?.unwrap_or(".")).await,
+            (Lookup, [selector, ctx]) => {
+                let ctx = context(ctx)?.ok_or("Enter a context; use . for the default context.")?;
+                lookup(reg, selector, ctx).await
+            }
             (Check | Register, [name, path, format, refs, normalize, last]) => {
                 let target = subject(name)?;
                 let normalize = yes(normalize)?;
@@ -508,16 +517,15 @@ async fn setting(
     Ok(format!("{scope} {name}: {actual}"))
 }
 
-async fn lookup(reg: &RegistryClient, selector: &str, context: &str) -> Result<String, String> {
-    let ctx = normalize_context(context);
+async fn lookup(reg: &RegistryClient, selector: &str, ctx: &str) -> Result<String, String> {
     let (schema, ctx, id) = match SchemaSelector::parse(selector, None)? {
         SchemaSelector::Id(n) => (
-            reg.schema_by_id(&ctx, n).await.map_err(error)?,
-            ctx,
+            reg.schema_by_id(ctx, n).await.map_err(error)?,
+            ctx.to_owned(),
             Some(n),
         ),
         SchemaSelector::Guid(g) => {
-            let (ctx, schema) = Compiled::guid_in_context(reg, g, &ctx)
+            let (ctx, schema) = Compiled::guid_in_context(reg, g, ctx)
                 .await
                 .map_err(codec_error)?;
             let id = schema.id;

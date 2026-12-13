@@ -33,14 +33,6 @@ fn unique(name: &str) -> String {
 
 type Headers = Vec<(String, Option<Vec<u8>>)>;
 
-async fn cleanup(reg: &RegistryClient, subjects: &[Subject]) {
-    // Referencing subjects first: a referenced subject can't be deleted.
-    for s in subjects {
-        let _ = reg.delete_subject(s, false).await;
-        let _ = reg.delete_subject(s, true).await;
-    }
-}
-
 #[tokio::test]
 async fn json_schema_with_references_and_validation() {
     let Some((reg, guard)) = registry(".") else {
@@ -125,7 +117,6 @@ async fn json_schema_with_references_and_validation() {
     let info = got.schema.unwrap();
     assert_eq!(info.format, SchemaType::Json);
     assert_eq!(info.subject.as_deref(), Some(user.name.as_str()));
-    cleanup(&reg, &[user, addr]).await;
 }
 
 #[tokio::test]
@@ -178,7 +169,6 @@ async fn contexts_scope_ids_and_subjects() {
         .unwrap();
     assert_eq!(got.value, json!("hello"));
     assert_eq!(got.schema.unwrap().context.as_deref(), Some(ctx.as_str()));
-    cleanup(&reg, &[subject]).await;
 }
 
 #[tokio::test]
@@ -275,7 +265,6 @@ async fn protobuf_references_nested_messages_and_compat() {
             .len(),
         1
     );
-    cleanup(&reg, &[pay, money]).await;
 }
 
 #[tokio::test]

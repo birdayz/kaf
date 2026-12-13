@@ -135,6 +135,59 @@ async fn writes_use_the_selected_scope_and_errors_do_not_echo_contracts() {
 }
 
 #[tokio::test]
+async fn lookup_requires_an_explicit_context_after_clearing_the_selection() {
+    // The same numeric ID names different writers in the two contexts.
+    let server = serve(vec![
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7",
+            200,
+            r#"{"schema":"\"int\""}"#,
+        ),
+        route(
+            "GET",
+            "/contexts/.billing/schemas/ids/7/versions",
+            200,
+            "[]",
+        ),
+        route("GET", "/schemas/ids/7", 200, r#"{"schema":"\"string\""}"#),
+        route("GET", "/schemas/ids/7/versions", 200, "[]"),
+    ])
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let mut lookup = Lookup.form(None, Some(".billing"));
+    assert_eq!(lookup.values[1], ".billing");
+    lookup.values[1].clear();
+    for selector in ["id:7", "guid:01010101-0101-0101-0101-010101010101"] {
+        lookup.values[0] = selector.into();
+        let err = lookup.execute(&reg, true).await.unwrap_err();
+        assert!(err.contains("Enter a context"), "{err}");
+    }
+    assert_eq!(Lookup.form(None, Some("")).values[1], "");
+    assert_eq!(Lookup.form(None, None).values[1], ".");
+    assert!(server.recorded.requests.lock().unwrap().is_empty());
+
+    lookup.values[0] = "id:7".into();
+    for (ctx, writer) in [(".billing", "int"), (".", "string")] {
+        lookup.values[1] = ctx.into();
+        let output = lookup.execute(&reg, true).await.unwrap();
+        assert!(output.contains(&format!("context {ctx}\n")), "{output}");
+        assert!(output.ends_with(&format!("\"{writer}\"")), "{output}");
+    }
+    let requests = server.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (pair, prefix) in requests
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(["/contexts/.billing", ""])
+    {
+        assert!(pair[0].starts_with(&format!("GET {prefix}/schemas/ids/7 ")));
+        assert!(pair[1].starts_with(&format!("GET {prefix}/schemas/ids/7/versions ")));
+    }
+}
+
+#[tokio::test]
 async fn successful_id_and_guid_lookups_only_expose_public_contract_details() {
     let guid = "01010101-0101-0101-0101-010101010101";
     let mut contract = json!({
@@ -287,14 +340,19 @@ async fn interactive_register_only_reports_a_verified_version_after_id_only_succ
     std::fs::write(&file, r#""string""#).unwrap();
     let subject = ":.shop:orders";
     let found = |id| json!({"subject":subject,"version":7,"id":id,"schema":"\"string\""});
+    let mut conflict = found(42);
+    conflict["schema"] = json!("\"int\"");
     for (status, reply, suffix) in [
         (
             403,
             json!({"error_code":40301,"message":"private-value"}),
-            "",
+            Some(""),
         ),
-        (200, found(41), ""),
-        (200, found(42), " v7"),
+        (200, found(41), Some("")),
+        (200, found(42), Some(" v7")),
+        // Unlike a missing version, a contradictory writer for the same ID
+        // must never be reported as a successful ID-only registration.
+        (200, conflict, None),
     ] {
         let server = serve(vec![
             route(
@@ -317,9 +375,19 @@ async fn interactive_register_only_reports_a_verified_version_after_id_only_succ
             &[subject, file.to_str().unwrap(), "", "", "yes", subject],
         )
         .execute(&reg, false)
-        .await
-        .unwrap();
-        assert_eq!(output, format!("Registered {subject}{suffix} · ID 42"));
+        .await;
+        if let Some(suffix) = suffix {
+            assert_eq!(
+                output.unwrap(),
+                format!("Registered {subject}{suffix} · ID 42")
+            );
+        } else {
+            let err = output.unwrap_err();
+            assert!(
+                err.contains(&format!("conflicting writers for destination {subject}@7")),
+                "{err}"
+            );
+        }
         let requests = server.recorded.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         for (request, path) in requests.iter().zip(["/versions", ""]) {

@@ -15,7 +15,7 @@ use crate::decoder::{SchemaRef, SchemaSource};
 use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
 use crate::registry::{
-    NewSchema, RegistryClient, RegistryError, Schema, SchemaType, SubjectVersionInfo,
+    NewSchema, NumericRead, RegistryClient, RegistryError, Schema, SchemaType, SubjectVersionInfo,
     VersionBinding,
 };
 use crate::subject::{Subject, SubjectVersion, Version};
@@ -241,13 +241,14 @@ impl Encoder {
     ) -> Result<EncodeSchema, CodecError> {
         let reg = &self.registry;
         let ctx = self.opts.context.as_deref();
-        let (context, schema, subject, version) = match selector {
+        let auto_subject;
+        let (context, schema, read, pin) = match selector {
             SchemaSelector::Id(id) => {
-                let (context, s) = reg.schema_by_id_any_context(*id).await?;
+                let (read, s) = reg.numeric_in_context(reg.context(), *id).await?;
                 let mut schema = Arc::unwrap_or_clone(s);
                 schema.id = Some(*id);
-                Compiled::verify_numeric(reg, &context, *id, &mut schema, None).await?;
-                (context, schema, None, None)
+                Compiled::verify_numeric(reg, &read, &mut schema).await?;
+                (read.context.clone(), schema, Some(read), None)
             }
             SchemaSelector::Guid(g) => {
                 let mut schema = Arc::unwrap_or_clone(reg.schema_by_guid(*g).await?);
@@ -256,14 +257,27 @@ impl Encoder {
                     IdPlacement::Prefix | IdPlacement::HeaderId
                 );
                 let mut context = reg.context().to_owned();
-                Compiled::verify_guid(reg, *g, &mut schema, numeric, &mut context).await?;
-                (context, schema, None, None)
+                let read =
+                    Compiled::verify_guid(reg, *g, &mut schema, numeric, &mut context).await?;
+                (context, schema, read, None)
             }
-            SchemaSelector::Subject(sv) => self.by_subject(&sv.subject, sv.version).await?,
-            SchemaSelector::Auto => {
-                let name = self.opts.strategy.subject(topic, is_key, None)?;
-                self.by_subject(&Subject::parse(&name, ctx), Version::Latest)
-                    .await?
+            SchemaSelector::Subject(_) | SchemaSelector::Auto => {
+                let (subject, version) = if let SchemaSelector::Subject(sv) = selector {
+                    (&sv.subject, sv.version)
+                } else {
+                    let name = self.opts.strategy.subject(topic, is_key, None)?;
+                    auto_subject = Subject::parse(&name, ctx);
+                    (&auto_subject, Version::Latest)
+                };
+                let binding = reg.version_binding(subject)?;
+                let v = reg.writer_version(&binding, version).await?;
+                let (read, schema) = self.verified_version(&binding, &v).await?;
+                (
+                    subject.context.clone(),
+                    schema,
+                    Some(read),
+                    Some((binding, v.version)),
+                )
             }
         };
         let compiled = Compiled::from_registry(
@@ -275,6 +289,18 @@ impl Encoder {
             &describe(selector),
         )
         .await?;
+        // A competing response can disprove the binding while references
+        // are fetched. Certify only after the last await, before publication.
+        if let Some(read) = read {
+            reg.confirm_writer(
+                &read,
+                pin.as_ref().map(|(binding, n)| (binding, *n)),
+                &schema,
+            )?;
+        }
+        let (subject, version) = pin
+            .map(|(binding, n)| (binding.subject.qualified(), n))
+            .unzip();
         self.finish(
             compiled,
             is_key,
@@ -301,6 +327,10 @@ impl Encoder {
         is_key: bool,
         message_type: Option<&str>,
     ) -> Result<EncodeSchema, CodecError> {
+        // Compilation can fetch references relative to the supplied owner.
+        if let Some(owner) = &subject {
+            owner.validate().map_err(RegistryError::Config)?;
+        }
         let ctx = subject
             .as_ref()
             .map(|s| s.context.clone())
@@ -335,14 +365,14 @@ impl Encoder {
             }
         };
         let binding = self.registry.version_binding(&subject)?;
-        let (id, version, effective, unreadable) = if register {
+        let (read, version, effective, unreadable) = if register {
             let r = self
                 .registry
                 .register(&subject, schema, self.opts.normalize)
                 .await?;
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
-            let local = self.local_writer(&subject.context, r.id).await?;
+            let (read, local) = self.local_writer(&subject.context, r.id).await?;
             let mut effective = Schema {
                 id: Some(r.id),
                 guid: r.guid,
@@ -359,16 +389,9 @@ impl Encoder {
                 metadata: r.metadata,
                 rule_set: r.rule_set,
             };
-            Compiled::verify_version(
-                &self.registry,
-                &subject.context,
-                r.id,
-                &mut effective,
-                local.as_deref(),
-                r.version.map(|n| (&binding, n)),
-            )
-            .await?;
-            (r.id, r.version, effective, local.is_none())
+            Compiled::verify_version(&self.registry, &read, &mut effective, local.as_deref())
+                .await?;
+            (read, r.version, effective, local.is_none())
         } else {
             match self
                 .registry
@@ -376,8 +399,8 @@ impl Encoder {
                 .await
             {
                 Ok(v) => {
-                    let effective = self.verified_version(&binding, &v).await?;
-                    (v.id, Some(v.version), effective, false)
+                    let (read, effective) = self.verified_version(&binding, &v).await?;
+                    (read, Some(v.version), effective, false)
                 }
                 Err(e) if e.is_lookup_miss() => {
                     return Err(CodecError::Usage(format!(
@@ -390,7 +413,12 @@ impl Encoder {
         let conflict = || {
             CodecError::Usage("schema file and registry returned conflicting writer schemas or references; check the subject and registry context".into())
         };
-        if effective.schema_type != schema.schema_type || effective.references != schema.references
+        if effective.schema_type != schema.schema_type
+            || !crate::registry::same_bindings(
+                &subject.context,
+                &effective.references,
+                &schema.references,
+            )
         {
             return Err(conflict());
         }
@@ -408,12 +436,14 @@ impl Encoder {
                 return Err(conflict());
             }
         }
+        self.registry
+            .confirm_writer(&read, version.map(|n| (&binding, n)), &effective)?;
         self.finish(
             compiled,
             is_key,
             message_type,
             subject.context.clone(),
-            Some(id),
+            Some(read.id),
             effective.guid,
             Some(subject.qualified()),
             version,
@@ -429,10 +459,11 @@ impl Encoder {
         &self,
         context: &str,
         id: i32,
-    ) -> Result<Option<Arc<Schema>>, CodecError> {
-        match self.registry.schema_by_id(context, id).await {
+    ) -> Result<(NumericRead, Option<Arc<Schema>>), CodecError> {
+        let read = self.registry.numeric_read(context, id)?;
+        match self.registry.read_numeric(&read).await {
             Err(e @ RegistryError::InvalidResponse { .. }) => Err(e.into()),
-            result => Ok(result.ok()),
+            result => Ok((read, result.ok())),
         }
     }
 
@@ -440,35 +471,12 @@ impl Encoder {
         &self,
         binding: &VersionBinding<'_>,
         version: &SubjectVersionInfo,
-    ) -> Result<Schema, CodecError> {
+    ) -> Result<(NumericRead, Schema), CodecError> {
         let context = &binding.subject.context;
         let mut schema = version.to_schema();
-        let local = self.local_writer(context, version.id).await?;
-        Compiled::verify_version(
-            &self.registry,
-            context,
-            version.id,
-            &mut schema,
-            local.as_deref(),
-            Some((binding, version.version)),
-        )
-        .await?;
-        Ok(schema)
-    }
-
-    async fn by_subject(
-        &self,
-        subject: &Subject,
-        version: Version,
-    ) -> Result<(String, Schema, Option<String>, Option<i32>), CodecError> {
-        let binding = self.registry.version_binding(subject)?;
-        let v = self.registry.writer_version(&binding, version).await?;
-        Ok((
-            subject.context.clone(),
-            self.verified_version(&binding, &v).await?,
-            Some(v.subject.clone()),
-            Some(v.version),
-        ))
+        let (read, local) = self.local_writer(context, version.id).await?;
+        Compiled::verify_version(&self.registry, &read, &mut schema, local.as_deref()).await?;
+        Ok((read, schema))
     }
 
     #[allow(clippy::too_many_arguments)]

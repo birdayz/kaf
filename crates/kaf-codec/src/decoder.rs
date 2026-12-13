@@ -689,17 +689,24 @@ impl Decoder {
         };
         let (context, schema, verified) = match id {
             SchemaId::Id(i) => {
-                let (ctx, mut schema) = reg.schema_by_id_any_context(i).await?;
-                let verified =
-                    Compiled::verify_numeric(reg, &ctx, i, Arc::make_mut(&mut schema), None).await;
-                (ctx, schema, verified)
+                let (read, mut schema) = reg.numeric_in_context(reg.context(), i).await?;
+                let verified = Compiled::verify_numeric(reg, &read, Arc::make_mut(&mut schema))
+                    .await
+                    .and_then(|()| reg.confirm_writer(&read, None, &schema).map_err(Into::into));
+                (read.context, schema, verified)
             }
             SchemaId::Guid(g) => {
                 let mut schema = reg.schema_by_guid(g).await?;
                 let mut ctx = reg.context().to_owned();
                 let verified =
                     Compiled::verify_guid(reg, g, Arc::make_mut(&mut schema), false, &mut ctx)
-                        .await;
+                        .await
+                        .and_then(|read| {
+                            if let Some(read) = read {
+                                reg.confirm_writer(&read, None, &schema)?;
+                            }
+                            Ok(())
+                        });
                 (ctx, schema, verified)
             }
         };

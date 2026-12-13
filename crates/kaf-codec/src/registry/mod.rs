@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 pub use types::*;
 pub use writer::WriterChecks;
+pub(crate) use writer::same_bindings;
 
 use crate::contract::Contract;
 use crate::subject::{DEFAULT_CONTEXT, Subject, Version, parse_context};
@@ -314,7 +315,9 @@ impl RegistryError {
         }
     }
 
-    /// True for 404s: unknown subject, version, schema or unset config.
+    /// True only when the requested operation itself returned HTTP 404.
+    /// Unlike [`Self::status`], this excludes a 404 while resolving a writer's
+    /// dependency: the prerequisite failed, not the original lookup.
     pub fn is_not_found(&self) -> bool {
         matches!(self, RegistryError::Api { status: 404, .. })
     }
@@ -353,13 +356,43 @@ impl RegistryError {
     }
 }
 
+/// Protobuf imports share one filename namespace across the entire graph.
+/// Even identical source text can have different pinned children.
+#[derive(Default)]
+pub(crate) struct ProtobufImports(HashMap<String, (Subject, i32)>);
+
+impl ProtobufImports {
+    pub(crate) fn bind(
+        &mut self,
+        name: &str,
+        subject: &Subject,
+        version: i32,
+    ) -> Result<(), String> {
+        if let Some((owner, pin)) = self.0.get(name) {
+            if owner != subject || *pin != version {
+                return Err(
+                    "ambiguous Protobuf import; bind each filename to a single subject version"
+                        .into(),
+                );
+            }
+        } else {
+            self.0.insert(name.into(), (subject.clone(), version));
+        }
+        Ok(())
+    }
+}
+
 impl NewSchema {
     /// Reject ambiguous subjects before even a lookup can send this schema to
     /// a different context. Bare references inherit the owner's context.
     pub fn validate_subjects(&self, owner: &Subject) -> Result<(), String> {
         owner.validate()?;
+        let mut imports = ProtobufImports::default();
         for r in &self.references {
-            Subject::parse_checked(&r.subject, Some(&owner.context))?;
+            let subject = Subject::parse_checked(&r.subject, Some(&owner.context))?;
+            if self.schema_type == SchemaType::Protobuf {
+                imports.bind(&r.name, &subject, r.version)?;
+            }
         }
         Ok(())
     }
@@ -391,9 +424,39 @@ struct VersionIdentity {
     // binding without a version GET, and a numbered reply can omit its GUID.
     guid: Option<Uuid>,
     cached: Option<CachedVersion>,
+    // A verified POST establishes a writer but never satisfies a version GET.
+    post: Option<VersionObservation>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VersionObservation {
+    id: i32,
+    guid: Option<Uuid>,
+    schema_type: SchemaType,
+    schema: Arc<str>,
+    references: Arc<[Reference]>,
+    submitted: bool,
 }
 
 impl VersionIdentity {
+    fn observed(&self) -> VersionObservation {
+        if let Some(cached) = &self.cached {
+            let info = &cached.info;
+            VersionObservation {
+                id: self.id,
+                guid: self.guid,
+                schema_type: info.schema_type,
+                schema: Arc::from(info.schema.as_str()),
+                references: Arc::from(info.references.as_slice()),
+                submitted: false,
+            }
+        } else {
+            let mut observed = self.post.clone().expect("a verified GET or POST");
+            observed.guid = self.guid;
+            observed
+        }
+    }
+
     fn agrees(&self, id: i32, guid: Option<Uuid>) -> bool {
         self.id == id && !matches!((self.guid, guid), (Some(a), Some(b)) if a != b)
     }
@@ -405,9 +468,67 @@ pub(crate) struct VersionBinding<'a> {
     versions: SubjectVersions,
 }
 
+impl VersionBinding<'_> {
+    fn observed(&self, version: i32) -> Option<VersionObservation> {
+        lock(&self.versions)
+            .get(&version)
+            .map(VersionIdentity::observed)
+    }
+
+    // Called after the submitted and returned writers (including normalized
+    // spellings) have been checked. A concurrent change needs its own proof.
+    fn publish_post(
+        &self,
+        version: i32,
+        previous: Option<&VersionObservation>,
+        observed: VersionObservation,
+    ) -> Result<Option<Uuid>, RegistryError> {
+        let conflict = || RegistryError::WriterConflict(format!("{}@{version}", self.subject));
+        let mut versions = lock(&self.versions);
+        if let Some(identity) = versions.get_mut(&version) {
+            let current = identity.observed();
+            if !identity.agrees(observed.id, observed.guid)
+                || (previous != Some(&current)
+                    && (observed.schema_type != current.schema_type
+                        || observed.schema != current.schema
+                        || !same_bindings(
+                            &self.subject.context,
+                            &observed.references,
+                            &current.references,
+                        )))
+            {
+                return Err(conflict());
+            }
+            identity.guid = identity.guid.or(observed.guid);
+            if identity.cached.is_none() && !observed.submitted {
+                identity.post = Some(observed);
+            }
+            return Ok(identity.guid);
+        }
+        if previous.is_some() {
+            return Err(conflict());
+        }
+        let guid = observed.guid;
+        versions.insert(
+            version,
+            VersionIdentity {
+                id: observed.id,
+                guid,
+                cached: None,
+                post: Some(observed),
+            },
+        );
+        Ok(guid)
+    }
+}
+
+// A normalized dependency needs its own children to compare both spellings.
+// Defer that check to the walk's postorder rather than opening a second walk.
+type PendingVersions = HashMap<VersionKey, (VersionObservation, SubjectVersions, usize)>;
+
 enum VersionRead<'a> {
     Browse { deleted: bool },
-    Dependency(&'a mut ReferenceBudget),
+    Dependency(&'a mut ReferenceBudget, &'a mut PendingVersions),
     Writer,
 }
 
@@ -430,6 +551,30 @@ pub struct RegistryClient {
 }
 
 type LocalId = (String, i32);
+
+/// The numeric cache revision observed *before* a GET or cache hit. Keep it
+/// through any global lookup so a conflict invalidates all pending readers.
+pub(crate) struct NumericRead {
+    pub(crate) context: String,
+    pub(crate) id: i32,
+    revision: u64,
+}
+
+impl NumericRead {
+    fn key(&self) -> LocalId {
+        (self.context.clone(), self.id)
+    }
+}
+
+#[derive(Default)]
+struct NumericAuthority {
+    revision: u64,
+    // Separate from the masking links retained even for failed selectors.
+    verified: Option<Uuid>,
+    // The ID endpoint can be denied. Remember the verified writer even then.
+    writer: Option<[u8; 32]>,
+    disputed: bool,
+}
 
 /// Shared by selectors and decoders. A rule or metadata omitted in one reply
 /// can be supplied by another; two different explicit values are not safe to
@@ -551,6 +696,7 @@ struct ProtectedInputs {
     // A numeric reply can disprove a claim. Publish its GUID and invalidate
     // cached mask checks together, under the same lock as the other evidence.
     by_id: HashMap<LocalId, Arc<Schema>>,
+    numeric: HashMap<LocalId, NumericAuthority>,
     ids: HashMap<LocalId, Protection>,
     guids: HashMap<Uuid, Protection>,
     // Only the writer verifier can establish an alias. A version, registration
@@ -820,34 +966,6 @@ impl RegistryClient {
             }
     }
 
-    // Another numeric miss could publish a GUID during the global lookup.
-    // Check it and certify the alias in the same protection generation.
-    pub(crate) fn confirm_numeric_alias(
-        &self,
-        context: &str,
-        id: i32,
-        guid: Uuid,
-        protected: bool,
-        format: SchemaType,
-    ) -> bool {
-        let mut known = lock(&self.protected_inputs);
-        let key = (context.to_owned(), id);
-        if let Some(other) = known.cached_guid(&key).filter(|g| *g != guid) {
-            known.dispute_guids(key, other, guid, format);
-            return false;
-        }
-        known.record(
-            Some(key),
-            Some(guid),
-            Protection {
-                enabled: protected,
-                format: Some(format),
-                ..Default::default()
-            },
-        );
-        true
-    }
-
     pub(crate) fn protection_conflict(&self, context: &str, id: i32) {
         lock(&self.protected_inputs).record(
             Some((context.to_owned(), id)),
@@ -861,6 +979,19 @@ impl RegistryClient {
 }
 
 impl ProtectedInputs {
+    fn revision(&self, key: &LocalId) -> u64 {
+        self.numeric.get(key).map_or(0, |state| state.revision)
+    }
+
+    fn invalidate_numeric(&mut self, key: &LocalId) {
+        self.by_id.remove(key);
+        let state = self.numeric.entry(key.clone()).or_default();
+        state.revision = state.revision.wrapping_add(1);
+        state.verified = None;
+        state.writer = None;
+        state.disputed = true;
+    }
+
     fn cached_guid(&self, key: &LocalId) -> Option<Uuid> {
         self.by_id
             .get(key)
@@ -1143,41 +1274,101 @@ impl RegistryClient {
         Ok(VersionBinding { subject, versions })
     }
 
-    // Compare and publish under the same lock as version GETs. In particular,
-    // latest could have supplied a GUID while the global lookup was in flight.
-    pub(crate) fn confirm_version_alias(
+    // The local read and any global verification can race other GETs. Protect
+    // both identities first; only successful checks may publish a writer.
+    pub(crate) fn confirm_writer(
         &self,
-        (binding, version): (&VersionBinding<'_>, i32),
-        id: i32,
-        guid: Uuid,
-        protected: bool,
-        format: SchemaType,
-        verified: bool,
+        read: &NumericRead,
+        pin: Option<(&VersionBinding<'_>, i32)>,
+        schema: &Schema,
     ) -> Result<(), RegistryError> {
-        let context = &binding.subject.context;
-        let mut versions = lock(&binding.versions);
-        if versions
-            .get(&version)
-            .is_some_and(|identity| !identity.agrees(id, Some(guid)))
+        let guid = schema
+            .guid
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| {
+                self.invalid(
+                    &["schemas".into(), "ids".into(), read.id.to_string()],
+                    "invalid schema GUID; check the registry context",
+                )
+            })?;
+        let writer = Protection::observed(
+            None,
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
+            None,
+            None,
+        )
+        .writer;
+        // Always acquire the version lock before the numeric/protection lock.
+        let mut versions = pin.map(|(binding, _)| lock(&binding.versions));
+        let mut known = lock(&self.protected_inputs);
+        let key = read.key();
+        let evidence = Protection {
+            enabled: Contract::enabled(schema.rule_set.as_ref()),
+            format: Some(schema.schema_type),
+            ..Default::default()
+        };
+        let mut identity = None;
+        if let Some((binding, number)) = pin {
+            identity = versions.as_mut().and_then(|v| v.get_mut(&number));
+            // Every versioned POST or GET must already have established a
+            // complete writer. Never re-create one evicted during verification.
+            if identity.as_ref().is_none_or(|v| !v.agrees(read.id, guid)) {
+                known.record(
+                    Some(key),
+                    None,
+                    Protection {
+                        conflict: true,
+                        ..evidence
+                    },
+                );
+                return Err(self.version_conflict(&binding.subject.qualified(), number));
+            }
+        }
+        let prior = known.numeric.get(&key);
+        let other = known
+            .cached_guid(&key)
+            .or_else(|| prior.and_then(|s| s.verified))
+            .zip(guid)
+            .filter(|(a, b)| a != b);
+        let stale = known.revision(&key) != read.revision || prior.is_some_and(|s| s.disputed);
+        if stale
+            || other.is_some()
+            || prior.is_some_and(|s| s.writer.is_some() && s.writer != writer)
+            || known.by_id.get(&key).is_some_and(|s| {
+                s.schema_type != schema.schema_type
+                    || s.schema != schema.schema
+                    || s.references != schema.references
+            })
         {
-            // Retain rules from every endpoint, but never certify this alias.
-            self.protect(context, Some(id), None, protected, Some(format));
-            self.protection_conflict(context, id);
-            return Err(self.version_conflict(&binding.subject.qualified(), version));
+            known.record(
+                Some(key.clone()),
+                None,
+                Protection {
+                    conflict: true,
+                    ..evidence
+                },
+            );
+            if !stale {
+                known.invalidate_numeric(&key);
+            }
+            if let Some((a, b)) = other {
+                known.dispute_guids(key, a, b, schema.schema_type);
+            }
+            return Err(self.numeric_conflict(read.id));
         }
-        if !self.confirm_numeric_alias(context, id, guid, protected, format) {
-            return Err(self.version_conflict(&binding.subject.qualified(), version));
+        let state = known.numeric.entry(key.clone()).or_default();
+        state.writer = writer;
+        if let Some(g) = guid {
+            state.verified = Some(g);
+            if let Some(identity) = identity {
+                identity.guid = Some(g);
+            }
         }
-        // A metadata conflict still protects aliases, but a failed writer
-        // check must not seed an inferred GUID for a later corrected retry.
-        if verified {
-            let identity = versions.entry(version).or_insert(VersionIdentity {
-                id,
-                guid: None,
-                cached: None,
-            });
-            identity.guid = Some(guid);
-        }
+        known.record(Some(key), guid, evidence);
         Ok(())
     }
 
@@ -1215,9 +1406,9 @@ impl RegistryClient {
         let name = subject.qualified();
         let deleted = matches!(read, VersionRead::Browse { deleted: true });
         let writer = matches!(read, VersionRead::Writer);
-        let budget = match read {
-            VersionRead::Dependency(budget) => Some(budget),
-            _ => None,
+        let (budget, pending) = match read {
+            VersionRead::Dependency(budget, pending) => (Some(budget), Some(pending)),
+            _ => (None, None),
         };
         if let Version::Number(n) = version
             && let Some(hit) = lock(&binding.versions)
@@ -1260,35 +1451,94 @@ impl RegistryClient {
             ));
         }
         let info = Arc::new(info);
-        if !info.deleted {
-            let mut versions = lock(&binding.versions);
-            let identity = versions.entry(info.version).or_insert(VersionIdentity {
-                id: info.id,
-                guid,
-                cached: None,
-            });
-            // Compare under the insertion lock, also for concurrent misses.
-            // check_version already recorded any protection in the reply.
-            if !identity.agrees(info.id, guid)
-                || identity
-                    .cached
-                    .as_ref()
-                    .is_some_and(|previous| !Self::same_version_writer(&previous.info, &info))
+        if info.deleted {
+            return Ok(info);
+        }
+        let post = lock(&binding.versions)
+            .get(&info.version)
+            .filter(|identity| identity.cached.is_none())
+            .map(VersionIdentity::observed);
+        if let Some(prior) = post.as_ref() {
+            if prior.id != info.id
+                || prior.guid.zip(guid).is_some_and(|(a, b)| a != b)
+                || prior.schema_type != info.schema_type
+                || !same_bindings(&subject.context, &prior.references, &info.references)
             {
-                // Neither disputed response should poison a corrected retry.
-                versions.remove(&info.version);
-                return Err(self.version_conflict(&name, info.version));
+                return Err(RegistryError::WriterConflict(format!(
+                    "{subject}@{}",
+                    info.version
+                )));
             }
-            identity.guid = identity.guid.or(guid);
-            if identity.cached.as_ref().is_none_or(|hit| !hit.numbered) {
-                identity.cached = Some(CachedVersion {
-                    info: info.clone(),
-                    response_bytes,
-                    numbered: matches!(version, Version::Number(_)),
-                });
+            if prior.schema.as_ref() != info.schema {
+                if let Some(pending) = pending {
+                    pending.insert(
+                        (name, info.version),
+                        (prior.clone(), binding.versions.clone(), response_bytes),
+                    );
+                    return Ok(info);
+                }
+                Box::pin(writer::same_submission(self, subject, prior, &info)).await?;
             }
         }
+        self.publish_version(
+            &binding.versions,
+            post.as_ref(),
+            CachedVersion {
+                info: info.clone(),
+                response_bytes,
+                numbered: matches!(version, Version::Number(_)),
+            },
+        )?;
         Ok(info)
+    }
+
+    fn publish_version(
+        &self,
+        versions: &SubjectVersions,
+        prior: Option<&VersionObservation>,
+        reply: CachedVersion,
+    ) -> Result<(), RegistryError> {
+        let info = &reply.info;
+        let guid = info.guid.as_deref().and_then(|s| Uuid::parse_str(s).ok());
+        let mut versions = lock(versions);
+        if let Some(identity) = versions.get_mut(&info.version) {
+            if let Some(previous) = &identity.cached {
+                if !identity.agrees(info.id, guid)
+                    || !Self::same_version_writer(&previous.info, info)
+                {
+                    // Neither disputed response should poison a corrected retry.
+                    versions.remove(&info.version);
+                    return Err(self.version_conflict(&info.subject, info.version));
+                }
+                identity.guid = identity.guid.or(guid);
+                if previous.numbered {
+                    return Ok(());
+                }
+            } else if prior != Some(&identity.observed()) {
+                // A concurrent POST was not part of the normalization check.
+                return Err(RegistryError::WriterConflict(format!(
+                    "{}@{}",
+                    info.subject, info.version
+                )));
+            }
+            identity.guid = identity.guid.or(guid);
+            identity.cached = Some(reply);
+            identity.post = None;
+        } else {
+            if prior.is_some() {
+                return Err(self.version_conflict(&info.subject, info.version));
+            }
+            versions.insert(
+                info.version,
+                VersionIdentity {
+                    id: info.id,
+                    guid,
+                    cached: Some(reply),
+                    post: None,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Schema IDs referencing a subject version.
@@ -1313,23 +1563,56 @@ impl RegistryClient {
 
     // ---- schemas by ID / GUID ----
 
-    /// Schema by ID in `context` (IDs are only unique per context). Cached.
-    pub async fn schema_by_id(&self, context: &str, id: i32) -> Result<Arc<Schema>, RegistryError> {
+    fn numeric_conflict(&self, id: i32) -> RegistryError {
+        self.invalid(
+            &["schemas".into(), "ids".into(), id.to_string()],
+            "conflicting writers for the same schema ID; check the registry and context",
+        )
+    }
+
+    pub(crate) fn numeric_read(
+        &self,
+        context: &str,
+        id: i32,
+    ) -> Result<NumericRead, RegistryError> {
         if id <= 0 {
             return Err(RegistryError::Config(
                 "expected a positive schema ID".into(),
             ));
         }
-        let ctx = parse_context(context).map_err(RegistryError::Config)?;
-        if let Some(hit) = lock(&self.protected_inputs).by_id.get(&(ctx.clone(), id)) {
-            return Ok(hit.clone());
+        let context = parse_context(context).map_err(RegistryError::Config)?;
+        let revision = lock(&self.protected_inputs).revision(&(context.clone(), id));
+        Ok(NumericRead {
+            context,
+            id,
+            revision,
+        })
+    }
+
+    /// Schema by ID in `context` (IDs are only unique per context). Cached.
+    pub async fn schema_by_id(&self, context: &str, id: i32) -> Result<Arc<Schema>, RegistryError> {
+        self.read_numeric(&self.numeric_read(context, id)?).await
+    }
+
+    pub(crate) async fn read_numeric(
+        &self,
+        read: &NumericRead,
+    ) -> Result<Arc<Schema>, RegistryError> {
+        {
+            let known = lock(&self.protected_inputs);
+            let key = read.key();
+            if known.revision(&key) != read.revision {
+                return Err(self.numeric_conflict(read.id));
+            }
+            if let Some(hit) = known.by_id.get(&key) {
+                return Ok(hit.clone());
+            }
         }
-        let id_s = id.to_string();
-        let path = context_path(&ctx, &["schemas", "ids", &id_s]);
+        let id = read.id.to_string();
+        let path = context_path(&read.context, &["schemas", "ids", &id]);
         let schema: Schema = self.get(&path, &[]).await?;
         self.publish_numeric(
-            ctx,
-            id,
+            read,
             schema,
             #[cfg(test)]
             || {},
@@ -1338,11 +1621,11 @@ impl RegistryClient {
 
     fn publish_numeric(
         &self,
-        ctx: String,
-        id: i32,
+        read: &NumericRead,
         schema: Schema,
         #[cfg(test)] before_insert: impl FnOnce(),
     ) -> Result<Arc<Schema>, RegistryError> {
+        let (ctx, id) = read.key();
         // Record protection on the requested identity, before checking any
         // claimed alias. Even a contradictory reply can protect a cached row.
         let wrong_id = schema.id.is_some_and(|returned| returned != id);
@@ -1354,6 +1637,7 @@ impl RegistryClient {
             schema.rule_set.as_ref(),
             schema.metadata.as_ref(),
         );
+        let writer = evidence.writer;
         // Publish the numeric GUID and bump the protection generation under
         // one lock, so a concurrent mask check cannot cache the previous link.
         let mut known = lock(&self.protected_inputs);
@@ -1371,17 +1655,22 @@ impl RegistryClient {
         }
         let schema = Arc::new(schema);
         let Ok(guid) = schema.guid.as_deref().map(Uuid::parse_str).transpose() else {
-            // Let the selector reconcile protection before reporting an
-            // invalid GUID, but never cache that writer for a later lookup.
-            return Ok(schema);
+            return Err(invalid("invalid schema GUID; check the registry context"));
         };
         let key = (ctx, id);
+        if known.revision(&key) != read.revision {
+            return Err(self.numeric_conflict(id));
+        }
         let prior = known
             .cached_guid(&key)
-            .or_else(|| known.aliases.get(&key).copied());
+            .or_else(|| known.numeric.get(&key).and_then(|state| state.verified));
         let conflicting_guid = prior.zip(guid).filter(|(a, b)| a != b);
         let previous = known.by_id.get(&key);
         if conflicting_guid.is_some()
+            || known
+                .numeric
+                .get(&key)
+                .is_some_and(|state| state.writer.is_some() && state.writer != writer)
             || previous.is_some_and(|s| {
                 s.schema_type != schema.schema_type
                     || s.schema != schema.schema
@@ -1390,18 +1679,19 @@ impl RegistryClient {
         {
             // Two misses can finish in either order. Evict the disputed
             // writer, never its protection, so a corrected GET can retry.
-            known.by_id.remove(&key);
+            known.invalidate_numeric(&key);
             if let Some((a, b)) = conflicting_guid {
                 known.dispute_guids(key, a, b, schema.schema_type);
             }
-            return Err(invalid(
-                "conflicting writers for the same schema ID; check the registry and context",
-            ));
+            return Err(self.numeric_conflict(id));
         }
         // An omitted GUID cannot retract one already published by a peer.
         if previous.is_none_or(|s| s.guid.is_none() && guid.is_some()) {
             #[cfg(test)]
             before_insert();
+            if let Some(state) = known.numeric.get_mut(&key) {
+                state.disputed = false;
+            }
             known.by_id.insert(key, schema.clone());
         }
         Ok(schema)
@@ -1422,15 +1712,25 @@ impl RegistryClient {
         context: &str,
         id: i32,
     ) -> Result<(String, Arc<Schema>), RegistryError> {
-        let ctx = parse_context(context).map_err(RegistryError::Config)?;
-        match self.schema_by_id(&ctx, id).await {
-            Ok(s) => Ok((ctx, s)),
-            Err(e) if e.is_schema_not_found() && ctx != DEFAULT_CONTEXT => {
-                if ctx == self.context {
+        let (read, schema) = self.numeric_in_context(context, id).await?;
+        Ok((read.context, schema))
+    }
+
+    pub(crate) async fn numeric_in_context(
+        &self,
+        context: &str,
+        id: i32,
+    ) -> Result<(NumericRead, Arc<Schema>), RegistryError> {
+        let read = self.numeric_read(context, id)?;
+        match self.read_numeric(&read).await {
+            Ok(s) => Ok((read, s)),
+            Err(e) if e.is_schema_not_found() && read.context != DEFAULT_CONTEXT => {
+                if read.context == self.context {
                     lock(&self.protected_inputs).fallback.insert(id);
                 }
-                let s = self.schema_by_id(DEFAULT_CONTEXT, id).await?;
-                Ok((DEFAULT_CONTEXT.to_string(), s))
+                let fallback = self.numeric_read(DEFAULT_CONTEXT, id)?;
+                let s = self.read_numeric(&fallback).await?;
+                Ok((fallback, s))
             }
             Err(e) => Err(e),
         }
@@ -1517,9 +1817,6 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<Registered, RegistryError> {
-        schema
-            .validate_subjects(subject)
-            .map_err(RegistryError::Config)?;
         let mut registered: Registered = self
             .send(
                 Method::POST,
@@ -1557,6 +1854,11 @@ impl RegistryClient {
             registered.version.map(|n| (subject.qualified(), n)),
             evidence,
         );
+        if registered.deleted {
+            return Err(RegistryError::WriterConflict(format!(
+                "{subject} (registration returned a deleted version)"
+            )));
+        }
         Ok(registered)
     }
 
@@ -1566,9 +1868,6 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<SubjectVersionInfo, RegistryError> {
-        schema
-            .validate_subjects(subject)
-            .map_err(RegistryError::Config)?;
         let found = self
             .send(
                 Method::POST,
@@ -1577,7 +1876,16 @@ impl RegistryClient {
                 Some(&schema.body()),
             )
             .await?;
-        self.check_version(subject, Version::Latest, &found, Some(schema))?;
+        // Retain protection before rejecting deleted history. These POSTs
+        // only ask for active writers, including during ID-only recovery.
+        let checked = self.check_version(subject, Version::Latest, &found, Some(schema));
+        if found.deleted {
+            return Err(RegistryError::WriterConflict(format!(
+                "{subject}@{} (lookup returned a deleted version)",
+                found.version
+            )));
+        }
+        checked?;
         Ok(found)
     }
 
@@ -1589,9 +1897,7 @@ impl RegistryClient {
         schema: &NewSchema,
         normalize: bool,
     ) -> Result<Compatibility, RegistryError> {
-        schema
-            .validate_subjects(subject)
-            .map_err(RegistryError::Config)?;
+        self.writer_checks().preflight(subject, schema).await?;
         let mut q = vec![("verbose", "true".to_string())];
         q.extend(flag("normalize", normalize));
         self.send(
@@ -1783,14 +2089,14 @@ impl RegistryClient {
     }
 
     /// Resolves references recursively, dependencies first, each subject version
-    /// once. Keep distinct JSON reference names even when they identify
+    /// once. Keep distinct JSON and Protobuf names even when they identify
     /// the same subject version. Unqualified subjects use the given context.
     pub async fn resolve_references(
         &self,
         references: &[Reference],
         context: &str,
     ) -> Result<Vec<ResolvedReference>, RegistryError> {
-        self.walk_references(references, context, &mut HashMap::new())
+        self.walk_references(references, context, &mut HashMap::new(), None)
             .await
             .map_err(|e| e.source)
     }
@@ -1805,7 +2111,7 @@ impl RegistryClient {
     ) -> Result<Vec<ResolvedReference>, ReferenceError> {
         let mut latest = HashMap::new();
         let docs = self
-            .walk_references(references, context, &mut latest)
+            .walk_references(references, context, &mut latest, None)
             .await?;
         for r in references.iter_mut().filter(|r| r.version <= 0) {
             r.version = latest[&Subject::parse(&r.subject, Some(context))];
@@ -1818,11 +2124,14 @@ impl RegistryClient {
         references: &[Reference],
         context: &str,
         latest: &mut HashMap<Subject, i32>,
+        preflight: Option<&WriterChecks<'_>>,
     ) -> Result<Vec<ResolvedReference>, ReferenceError> {
         let mut out = Vec::new();
+        let mut imports = ProtobufImports::default();
         // A node expanded via latest can satisfy another latest alias, but
         // must not suppress the first explicitly numbered lookup (or vice versa).
         let mut seen = HashMap::<_, (Arc<SubjectVersionInfo>, bool)>::new();
+        let mut pending = PendingVersions::new();
         let mut bindings = HashSet::new();
         let mut budget = ReferenceBudget::default();
         let context = parse_context(context).map_err(RegistryError::Config)?;
@@ -1845,12 +2154,41 @@ impl RegistryClient {
                 r.version
             };
             let key = (subject.qualified(), version);
+            // During import preflight, traverse pins already verified in this
+            // plan without reading back an entire known subtree. A pending
+            // normalization check still needs real documents for compilation.
+            if let Some(plan) = preflight
+                && pending.is_empty()
+                && let Some(children) = plan.known_import(&subject, version)?
+            {
+                imports
+                    .bind(&r.name, &subject, version)
+                    .map_err(RegistryError::Config)?;
+                if bindings.insert((key, None)) {
+                    budget.edges(children, &subject.context)?;
+                    for child in children.iter().rev() {
+                        stack.push((child.clone(), subject.context.clone(), depth + 1, None));
+                    }
+                }
+                continue;
+            }
             match fetched.or_else(|| {
                 let (info, numbered) = seen.get(&key)?;
                 (r.version <= 0 || *numbered).then(|| info.clone())
             }) {
                 Some(info) => {
-                    let alias = (info.schema_type == SchemaType::Json).then(|| r.name.clone());
+                    if info.schema_type == SchemaType::Protobuf {
+                        imports
+                            .bind(&r.name, &subject, info.version)
+                            .map_err(RegistryError::Config)?;
+                    } else if preflight.is_some() {
+                        return Err(RegistryError::WriterConflict(format!(
+                            "{subject}@{}",
+                            info.version
+                        ))
+                        .into());
+                    }
+                    let alias = (info.schema_type != SchemaType::Avro).then(|| r.name.clone());
                     if bindings.insert((key.clone(), alias)) {
                         // First use was charged as a complete HTTP response.
                         if seen.contains_key(&key) {
@@ -1858,11 +2196,26 @@ impl RegistryClient {
                         }
                         seen.entry(key)
                             .or_insert_with(|| (info.clone(), r.version > 0));
-                        out.push(ResolvedReference {
+                        let dep = ResolvedReference {
                             name: r.name,
                             subject,
                             info,
-                        });
+                        };
+                        if let Some((prior, versions, response_bytes)) =
+                            pending.remove(&(dep.info.subject.clone(), dep.info.version))
+                        {
+                            writer::same_dependency(&prior, &dep, &out)?;
+                            self.publish_version(
+                                &versions,
+                                Some(&prior),
+                                CachedVersion {
+                                    info: dep.info.clone(),
+                                    response_bytes,
+                                    numbered: r.version > 0,
+                                },
+                            )?;
+                        }
+                        out.push(dep);
                     }
                 }
                 None => {
@@ -1875,7 +2228,7 @@ impl RegistryClient {
                         .fetch_version(
                             &self.version_binding(&subject)?,
                             version,
-                            VersionRead::Dependency(&mut budget),
+                            VersionRead::Dependency(&mut budget, &mut pending),
                         )
                         .await
                         .map_err(|source| ReferenceError {
@@ -2398,7 +2751,7 @@ mod tests {
         .unwrap();
         let mut checked = false;
         client
-            .publish_numeric(".".into(), 8, numeric, || {
+            .publish_numeric(&client.numeric_read(".", 8).unwrap(), numeric, || {
                 // Exactly between generation invalidation and insertion, a mask
                 // check must not be able to cache the old GUID for this generation.
                 assert!(matches!(

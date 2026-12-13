@@ -10,6 +10,7 @@ use crate::source::Backend;
 use crate::store::{Batch, Chip};
 
 mod partial_import;
+mod record_detail;
 mod schema_keys;
 mod startup;
 

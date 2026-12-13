@@ -80,7 +80,9 @@ actions!(
         SchemaPageUp,
         SchemaPageDown,
         SchemaStart,
-        SchemaEnd
+        SchemaEnd,
+        PreviousReference,
+        NextReference
     ]
 );
 
@@ -147,6 +149,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("pagedown", SchemaPageDown, subject),
         KeyBinding::new("home", SchemaStart, subject),
         KeyBinding::new("end", SchemaEnd, subject),
+        KeyBinding::new("left", PreviousReference, subject),
+        KeyBinding::new("right", NextReference, subject),
         KeyBinding::new("shift-pageup", PageUp, subject),
         KeyBinding::new("shift-pagedown", PageDown, subject),
         KeyBinding::new("/", FocusFilter, browse),
@@ -1998,6 +2002,12 @@ impl Render for KafApp {
                     .on_action(cx.listener(|this, _: &ToggleDiffLines, _, cx| {
                         this.update_subject(cx, SubjectState::toggle_diff_lines)
                     }))
+                    .on_action(cx.listener(|this, _: &PreviousReference, _, cx| {
+                        this.update_subject(cx, |s| s.step_reference(-1))
+                    }))
+                    .on_action(cx.listener(|this, _: &NextReference, _, cx| {
+                        this.update_subject(cx, |s| s.step_reference(1))
+                    }))
                     .on_action(cx.listener(|this, _: &SchemaPageUp, _, cx| {
                         this.update_subject(cx, |s| s.page_content(-1))
                     }))
@@ -3116,6 +3126,7 @@ fn empty_state(t: &Theme, ic: Icon, title: &str, body: &str, hint: Option<&str>)
                 div()
                     .text_color(t.text_muted)
                     .text_center()
+                    .debug_selector(|| body.to_string())
                     .child(body.to_string()),
             )
             .children(hint.map(|h| {
@@ -3123,6 +3134,7 @@ fn empty_state(t: &Theme, ic: Icon, title: &str, body: &str, hint: Option<&str>)
                     .text_size(px(size::SM))
                     .text_color(t.text_faint)
                     .text_center()
+                    .debug_selector(|| h.to_string())
                     .child(h.to_string())
             })),
     )
@@ -3138,6 +3150,18 @@ fn fmt_time(tz: &jiff::tz::TimeZone, ms: i64) -> (String, String) {
             )
         }
         Err(_) => (String::new(), ms.to_string()),
+    }
+}
+
+const MAX_DETAIL_HEADERS: usize = 100;
+
+fn detail_header_value(h: &kaf_core::client::Header) -> String {
+    match h.value.as_deref() {
+        None => "∅ null".into(),
+        Some(v) if kaf_core::record_codec::is_schema_header(&h.key) => {
+            format!("{} bytes · schema ID", v.len())
+        }
+        Some(v) => preview(Some(v), 128).0,
     }
 }
 
@@ -3662,20 +3686,21 @@ impl KafApp {
                 .into_any_element()
         };
         let pc = t.partition_color(r.meta.partition);
+        let notice = |text: &'static str| {
+            div()
+                .text_color(t.warning)
+                .debug_selector(|| text.to_string())
+                .child(text)
+        };
         let headers = r.meta.headers.as_ref().map(|h| {
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(h.iter().take(100).map(|h| {
-                    let v = match h.value.as_deref() {
-                        None => "∅ null".into(),
-                        Some(v) if kaf_core::record_codec::is_schema_header(&h.key) => {
-                            format!("{} bytes · schema ID", v.len())
-                        }
-                        Some(v) => preview(Some(v), 128).0,
-                    };
+                .children(h.iter().take(MAX_DETAIL_HEADERS).enumerate().map(|(i, h)| {
+                    let v = detail_header_value(h);
                     div()
+                        .debug_selector(|| format!("detail-header-{i}"))
                         .flex()
                         .gap_2()
                         .font_family(MONO_FONT)
@@ -3683,8 +3708,14 @@ impl KafApp {
                         .child(div().text_color(t.syn_key).truncate().child(h.key.clone()))
                         .child(div().min_w_0().truncate().text_color(t.text_muted).child(v))
                 }))
-                .when(h.len() > 100, |el| {
-                    el.child(format!("… {} more headers", h.len() - 100))
+                .when(h.len() > MAX_DETAIL_HEADERS, |el| {
+                    let more = h.len() - MAX_DETAIL_HEADERS;
+                    let label = if more == 1 {
+                        "… 1 more header".into()
+                    } else {
+                        format!("… {more} more headers")
+                    };
+                    el.child(div().debug_selector(|| label.clone()).child(label))
                 })
         });
         let kind = if d.value.is_some() {
@@ -3809,11 +3840,9 @@ impl KafApp {
                     ))
                     .child(row("Size", mono(human_bytes(size_bytes as u64))))
                     .when(r.meta.unresolved, |el| {
-                        el.child(
-                            div()
-                                .text_color(t.warning)
-                                .child("Schema unresolved. Check your registry and context."),
-                        )
+                        el.child(notice(
+                            "Schema unresolved. Check your registry and context.",
+                        ))
                     })
                     .children(
                         [
@@ -3873,11 +3902,7 @@ impl KafApp {
                                     }))
                                     .children(c.message_type.clone().map(mono))
                                     .when(!c.encrypted.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(t.warning)
-                                                .child("Encrypted fields masked"),
-                                        )
+                                        el.child(notice("Encrypted fields masked"))
                                     })
                                     .into_any_element(),
                             ))

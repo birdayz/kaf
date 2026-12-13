@@ -159,8 +159,11 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   different references. When the registry normalizes schema file text, kaf
   checks the parsed writer before adopting its ID or GUID. For example,
   Redpanda may return a JSON Schema `$ref` of `/address.json` for `address.json`.
-  kaf accepts this at the document root without a base ID, but not a renamed
-  registry binding or a change to literal data. Inconsistent protection
+  kaf accepts this for a standalone writer without a base ID, but not a
+  renamed registry binding or a change to literal data. During import, a
+  subject referenced by another schema must retain the original `$ref`:
+  `leaf.json` and `/leaf.json` can resolve to different schemas when the
+  parent loads the document as `dir/mid.json`. Inconsistent protection
   metadata or rules cannot establish a safe field mask. A decoder retains
   known protection across ID and GUID frames without inferring an ID for a
   GUID-only response. A producer also remembers protection discovered on a
@@ -328,6 +331,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   and rejects recursive filters that it cannot bound. Instance data in
   examples, defaults, constants and enumerations is not a schema unless a
   reference selects it.
+- **Protobuf imports.** Each filename must refer to a single qualified
+  subject and version across the entire dependency tree. Repeated imports
+  of the same pin coalesce. Before lookup, compatibility checking or
+  registration, kaf reads any unknown dependencies and rejects conflicting
+  pins. Reordering registry references must not change the message type.
 - **Protobuf JSON** is the canonical mapping (camelCase names, 64-bit integers as
   strings) with default-valued fields included, so zero values are visible. For
   compatibility with early kaf 2 builds, an ID-only Protobuf header (no index

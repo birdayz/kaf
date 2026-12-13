@@ -1,7 +1,6 @@
 //! Registry fault injection: rejected or stale replies must not become writers.
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 use kaf_codec::{
     Decoder, DecoderOptions, ENCRYPTED, Encoder, EncoderOptions, IdPlacement, RegistryClient,
@@ -9,7 +8,10 @@ use kaf_codec::{
 };
 use kaf_testkit::registry::{route, serve, serve_with};
 use serde_json::json;
-use tokio::sync::Notify;
+
+#[path = "common/response_gate.rs"]
+mod response_gate;
+use response_gate::response_gate;
 
 #[tokio::test]
 async fn ambiguous_reference_cannot_be_followed_or_cached_by_a_browser() {
@@ -409,13 +411,9 @@ async fn inferred_guids_must_agree_with_the_pins_own_cache_generation() {
 
     const A: &str = "01010101-0101-0101-0101-010101010101";
     const B: &str = "02020202-0202-0202-0202-020202020202";
-    const WAIT: Duration = Duration::from_secs(10);
     for latest in ["before", "during", "after", "across deletion"] {
         let pause = matches!(latest, "during" | "across deletion");
-        let started = Arc::new(Notify::new());
-        let signal = started.clone();
-        let (resume, waiter) = mpsc::channel();
-        let gate = Mutex::new(waiter);
+        let (gate, hold) = response_gate();
         let replaced = AtomicBool::new(false);
         let server = serve_with(move |method, target, _, _| {
             let reply = match (method, target) {
@@ -434,8 +432,7 @@ async fn inferred_guids_must_agree_with_the_pins_own_cache_generation() {
                 ("GET", "/schemas/ids/7") => json!({"guid":B,"schemaType":"JSON","schema":"{}"}),
                 ("GET", "/schemas/guids/02020202-0202-0202-0202-020202020202") => {
                     if pause {
-                        signal.notify_one();
-                        tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT).unwrap());
+                        hold();
                     }
                     json!({"guid":B,"id":7,"schemaType":"JSON","schema":"{}"})
                 }
@@ -461,14 +458,12 @@ async fn inferred_guids_must_agree_with_the_pins_own_cache_generation() {
         let selector = SchemaSelector::parse("dep@1", None).unwrap();
         let (result, ()) = tokio::join!(enc.resolve("t", &selector, false, None), async {
             if pause {
-                tokio::time::timeout(WAIT, started.notified())
-                    .await
-                    .unwrap();
+                gate.started().await;
                 if latest == "across deletion" {
                     reg.delete_subject(&dep, false).await.unwrap();
                 }
                 reg.version(&dep, Version::Latest, false).await.unwrap();
-                resume.send(()).unwrap();
+                gate.release();
             }
         });
         if latest == "after" {
@@ -502,6 +497,400 @@ async fn inferred_guids_must_agree_with_the_pins_own_cache_generation() {
         }
         assert_eq!(reg.version(&dep, pin, false).await.unwrap().guid, None);
     }
+}
+
+#[tokio::test]
+async fn versioned_file_replies_pin_the_complete_writer_even_without_a_guid() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+
+    for (first, second) in [
+        ("pin", "lookup"),
+        ("pin", "register"),
+        ("lookup", "pin"),
+        ("register", "pin"),
+        ("lookup", "register"),
+        ("register", "lookup"),
+    ] {
+        for change in ["id", "schema", "schema with guid"] {
+            let served = AtomicBool::new(false);
+            let server = serve_with(move |method, path, _, _| {
+                let mut reply = match (method, path) {
+                    ("GET", "/subjects/t-value/versions/1")
+                    | ("POST", "/subjects/t-value" | "/subjects/t-value/versions") => {
+                        let later = served.swap(true, Ordering::SeqCst);
+                        let id = if later && change == "id" { 8 } else { 7 };
+                        let text = if later && change != "id" {
+                            r#""string""#
+                        } else {
+                            r#""int""#
+                        };
+                        if path.ends_with("/versions") {
+                            // Some servers return a version without echoing the submitted text.
+                            json!({"id":id,"version":1})
+                        } else {
+                            json!({"subject":"t-value","id":id,"version":1,"schema":text})
+                        }
+                    }
+                    ("GET", "/schemas/ids/7" | "/schemas/ids/8") if change == "id" => {
+                        json!({"schema":r#""int""#})
+                    }
+                    ("GET", _) => {
+                        return (
+                            403,
+                            r#"{"error_code":40301,"message":"denied"}"#.into(),
+                            vec![],
+                        );
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                if change == "schema with guid" {
+                    reply["guid"] = json!("01010101-0101-0101-0101-010101010101");
+                }
+                (200, reply.to_string(), vec![])
+            })
+            .await;
+            let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+            let enc = Encoder::new(reg, EncoderOptions::default());
+            for (method, key) in [(first, true), (second, false)] {
+                let result = if method == "pin" {
+                    let selector = SchemaSelector::parse("t-value@1", None).unwrap();
+                    enc.resolve("t", &selector, key, None).await
+                } else {
+                    let text = if key || change == "id" {
+                        r#""int""#
+                    } else {
+                        r#""string""#
+                    };
+                    let file = NewSchema::new(SchemaType::Avro, text);
+                    enc.from_file(
+                        "t",
+                        &file,
+                        Some(Subject::new("t-value")),
+                        method == "register",
+                        key,
+                        None,
+                    )
+                    .await
+                };
+                if key {
+                    let writer = result.unwrap();
+                    assert_eq!(
+                        enc.encode(&writer, &json!(42)).unwrap().bytes,
+                        [0, 0, 0, 0, 7, 84]
+                    );
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.to_string().contains("conflicting writers"),
+                        "{first} -> {second} {change}: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_without_version_must_recheck_the_numeric_alias() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+
+    const A: &str = "01010101-0101-0101-0101-010101010101";
+    const B: &str = "02020202-0202-0202-0202-020202020202";
+    let (numeric, hold_numeric) = response_gate();
+    let (global, hold_global) = response_gate();
+    let server = serve_with(move |method, path, _, _| {
+        let reply = match (method, path) {
+            ("POST", "/subjects/t-value/versions") => json!({"id":7,"guid":A}),
+            ("GET", "/schemas/ids/7") => {
+                if hold_numeric() {
+                    json!({"schema":r#""int""#,"guid":B})
+                } else {
+                    json!({"schema":r#""int""#})
+                }
+            }
+            ("GET", _) if path == format!("/schemas/guids/{A}") => {
+                hold_global();
+                json!({"schema":r#""int""#,"guid":A})
+            }
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, reply.to_string(), vec![])
+    })
+    .await;
+    let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+    let reader = reg.clone();
+    let pending = tokio::spawn(async move { reader.schema_by_id(".", 7).await });
+    numeric.started().await;
+    let enc = Encoder::new(
+        reg,
+        EncoderOptions {
+            placement: IdPlacement::Header,
+            ..Default::default()
+        },
+    );
+    let file = NewSchema::new(SchemaType::Avro, r#""int""#);
+    let (writer, ()) = tokio::join!(enc.from_file("t", &file, None, true, false, None), async {
+        global.started().await;
+        numeric.release();
+        assert_eq!(pending.await.unwrap().unwrap().guid.as_deref(), Some(B));
+        global.release();
+    });
+    let err = writer.unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+}
+
+#[tokio::test]
+async fn failed_verification_cannot_veto_a_corrected_numeric_or_version_read() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+
+    const A: &str = "01010101-0101-0101-0101-010101010101";
+    const B: &str = "02020202-0202-0202-0202-020202020202";
+    for first in ["version", "registration", "inferred"] {
+        let int = json!({"schema":r#""int""#,"guid":B});
+        let string = json!({"schema":r#""string""#,"guid":A});
+        let mut pin = json!({"subject":"t-value","version":1,"id":7,"schema":r#""int""#});
+        let mut latest = pin.clone();
+        latest["guid"] = json!(B);
+        let mut local = route("GET", "/schemas/ids/7", 200, &int.to_string());
+        if first == "inferred" {
+            local
+                .responses
+                .push_front((200, string.to_string(), vec![]));
+        } else {
+            pin["guid"] = json!(A);
+            local.responses.push_front((
+                403,
+                r#"{"error_code":40301,"message":"denied"}"#.into(),
+                vec![],
+            ));
+        }
+        let server = serve(vec![
+            local,
+            route("GET", "/subjects/t-value/versions/1", 200, &pin.to_string()),
+            route(
+                "GET",
+                "/subjects/t-value/versions/latest",
+                200,
+                &latest.to_string(),
+            ),
+            route(
+                "POST",
+                "/subjects/t-value/versions",
+                200,
+                &json!({"id":7,"guid":A}).to_string(),
+            ),
+            route(
+                "GET",
+                &format!("/schemas/guids/{A}"),
+                200,
+                &string.to_string(),
+            ),
+            route("GET", &format!("/schemas/guids/{B}"), 200, &int.to_string()),
+        ])
+        .await;
+        let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                placement: IdPlacement::Header,
+                ..Default::default()
+            },
+        );
+        let err = if first == "registration" {
+            let file = NewSchema::new(SchemaType::Avro, r#""int""#);
+            enc.from_file("t", &file, None, true, false, None).await
+        } else {
+            let pin = SchemaSelector::parse("t-value@1", None).unwrap();
+            enc.resolve("t", &pin, false, None).await
+        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting writer schemas"),
+            "{first}: {err}"
+        );
+        if first == "inferred" {
+            // No deletion: an unsuccessful inference must not fill the pin's GUID.
+            let corrected = reg
+                .version(&Subject::new("t-value"), Version::Latest, false)
+                .await
+                .unwrap();
+            assert_eq!(corrected.guid.as_deref(), Some(B));
+        } else {
+            let writer = enc
+                .resolve("t", &SchemaSelector::Id(7), false, None)
+                .await
+                .unwrap();
+            assert_eq!(writer.info.guid.as_deref(), Some(B));
+            let bytes = enc.encode(&writer, &json!(42)).unwrap();
+            assert_eq!(bytes.header.unwrap().1[1..], [2; 16]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dispute_during_dependency_compilation_prevents_encoder_publication() {
+    let (numeric, hold_numeric) = response_gate();
+    let (dependency, hold_dependency) = response_gate();
+    let server = serve_with(move |method, path, _, _| {
+        let reply = match (method, path) {
+            ("GET", "/schemas/ids/7") => {
+                if hold_numeric() {
+                    json!({"schemaType":"JSON", "schema":"{}"})
+                } else {
+                    json!({"schemaType":"JSON", "schema":r#"{"$ref":"dep.json"}"#,
+                        "references":[{"name":"dep.json","subject":"dep","version":1}]})
+                }
+            }
+            ("GET", "/subjects/dep/versions/1") => {
+                hold_dependency();
+                json!({"subject":"dep", "version":1, "id":8, "schemaType":"JSON", "schema":"{}"})
+            }
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, reply.to_string(), vec![])
+    })
+    .await;
+    let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+    let reader = reg.clone();
+    let pending = tokio::spawn(async move { reader.schema_by_id(".", 7).await });
+    numeric.started().await;
+    let enc = Encoder::new(reg, EncoderOptions::default());
+    let (result, ()) = tokio::join!(
+        enc.resolve("t", &SchemaSelector::Id(7), false, None),
+        async {
+            dependency.started().await;
+            numeric.release();
+            let err = pending.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+            dependency.release();
+        }
+    );
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+}
+
+#[tokio::test]
+async fn denied_numeric_reads_still_bind_one_writer_across_subjects() {
+    const A: &str = "01010101-0101-0101-0101-010101010101";
+    const B: &str = "02020202-0202-0202-0202-020202020202";
+    for (change, recovered) in [
+        ("text", false),
+        ("guid", false),
+        ("text", true),
+        ("guid", true),
+    ] {
+        let mut first = json!({"subject":"a","version":1,"id":7,"schema":r#""int""#});
+        let mut other = json!({"subject":"b","version":1,"id":7,"schema":r#""string""#});
+        if change == "guid" {
+            first["guid"] = json!(A);
+            other["guid"] = json!(B);
+            other["schema"] = first["schema"].clone();
+        }
+        let mut numeric = route(
+            "GET",
+            "/schemas/ids/7",
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        );
+        if recovered {
+            numeric
+                .responses
+                .push_back((200, other.to_string(), vec![]));
+            numeric
+                .responses
+                .push_back((200, first.to_string(), vec![]));
+        }
+        let mock = serve(vec![
+            numeric,
+            route("GET", "/subjects/a/versions/1", 200, &first.to_string()),
+            route("GET", "/subjects/b/versions/1", 200, &other.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{A}"),
+                200,
+                &first.to_string(),
+            ),
+            route(
+                "GET",
+                &format!("/schemas/guids/{B}"),
+                200,
+                &other.to_string(),
+            ),
+        ])
+        .await;
+        let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap());
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let a = SchemaSelector::parse("a@1", None).unwrap();
+        let b = SchemaSelector::parse("b@1", None).unwrap();
+        enc.resolve("t", &a, true, None).await.unwrap();
+        if recovered {
+            let err = reg.schema_by_id(".", 7).await.unwrap_err();
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+            let corrected = reg.schema_by_id(".", 7).await.unwrap();
+            assert_eq!(corrected.schema, r#""int""#);
+        } else {
+            for _ in 0..2 {
+                let err = enc.resolve("t", &b, false, None).await.unwrap_err();
+                assert!(err.to_string().contains("conflicting writers"), "{err}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_effective_file_check_cannot_certify_an_id_only_registration() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+
+    const A: &str = "01010101-0101-0101-0101-010101010101";
+    const B: &str = "02020202-0202-0202-0202-020202020202";
+    let mock = serve(vec![
+        route(
+            "POST",
+            "/subjects/t-value/versions",
+            200,
+            &json!({"id":7,"guid":A}).to_string(),
+        ),
+        route("GET", "/schemas/ids/7", 200, r#"{"schema":"\"int\""}"#),
+        route(
+            "GET",
+            "/subjects/b/versions/1",
+            200,
+            &json!({"subject":"b","id":7,"version":1,"guid":B,"schema":r#""int""#}).to_string(),
+        ),
+        route(
+            "GET",
+            &format!("/schemas/guids/{A}"),
+            200,
+            &json!({"guid":A,"schema":r#""int""#}).to_string(),
+        ),
+        route(
+            "GET",
+            &format!("/schemas/guids/{B}"),
+            200,
+            &json!({"guid":B,"schema":r#""int""#}).to_string(),
+        ),
+    ])
+    .await;
+    let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap());
+    let enc = Encoder::new(
+        reg,
+        EncoderOptions {
+            placement: IdPlacement::Header,
+            ..Default::default()
+        },
+    );
+    let file = NewSchema::new(SchemaType::Avro, r#""string""#);
+    let err = enc
+        .from_file("t", &file, None, true, false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting writer schemas"),
+        "{err}"
+    );
+    let b = SchemaSelector::parse("b@1", None).unwrap();
+    let writer = enc.resolve("t", &b, false, None).await.unwrap();
+    assert_eq!(writer.info.guid.as_deref(), Some(B));
 }
 
 #[tokio::test]
@@ -629,12 +1018,8 @@ async fn purged_version_numbers_can_be_reused_in_a_new_cache_generation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
-    const WAIT: Duration = Duration::from_secs(10);
     for (version, whole_subject) in [(Version::Number(2), false), (Version::Latest, true)] {
-        let started = Arc::new(Notify::new());
-        let signal = started.clone();
-        let (resume, waiter) = mpsc::channel();
-        let gate = Mutex::new(Some(waiter));
+        let (gate, hold) = response_gate();
         let gone = if whole_subject { 40401 } else { 40402 };
         let replaced = Arc::new(AtomicBool::new(false));
         let active = replaced.clone();
@@ -644,17 +1029,14 @@ async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
                     json!({"subject":"s","version":2,"id":8,"schema":"\"int\""})
                 }
                 ("GET", "/subjects/s/versions/2" | "/subjects/s/versions/latest") => {
-                    let Some(waiter) = gate.lock().unwrap().take() else {
+                    // Hold the first live v2 response until the delete succeeds.
+                    if !hold() {
                         return (
                             404,
                             json!({"error_code":gone,"message":"deleted"}).to_string(),
                             vec![],
                         );
-                    };
-                    // The server already has a live v2 response. Hold back the
-                    // bytes until the client's delete has returned successfully.
-                    signal.notify_one();
-                    tokio::task::block_in_place(|| waiter.recv_timeout(WAIT).unwrap());
+                    }
                     json!({"subject":"s","version":2,"id":7,"schema":"\"string\""})
                 }
                 ("DELETE", "/subjects/s/versions/2") if !whole_subject => json!(2),
@@ -668,9 +1050,7 @@ async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
         let reader = client.clone();
         let get =
             tokio::spawn(async move { reader.version(&Subject::new("s"), version, false).await });
-        tokio::time::timeout(WAIT, started.notified())
-            .await
-            .unwrap();
+        gate.started().await;
         let subject = Subject::new("s");
         if whole_subject {
             assert_eq!(
@@ -686,7 +1066,7 @@ async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
                 2
             );
         }
-        resume.send(()).unwrap();
+        gate.release();
         assert_eq!(get.await.unwrap().unwrap().version, 2);
         let enc = Encoder::new(client.clone(), EncoderOptions::default());
         let selector = SchemaSelector::parse("s@2", None).unwrap();
@@ -714,11 +1094,7 @@ async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
 async fn a_reference_walk_cannot_mix_writers_across_cache_generations() {
     use kaf_codec::registry::Reference;
 
-    const WAIT: Duration = Duration::from_secs(10);
-    let started = Arc::new(Notify::new());
-    let signal = started.clone();
-    let (resume, waiter) = mpsc::channel();
-    let gate = Mutex::new(waiter);
+    let (gate, hold) = response_gate();
     let server = serve_with(move |method, target, _, _| {
         let reply = match (method, target) {
             ("GET", "/subjects/dep/versions/latest") => json!({
@@ -726,8 +1102,7 @@ async fn a_reference_walk_cannot_mix_writers_across_cache_generations() {
                 "schema":r#"{"type":"integer"}"#
             }),
             ("GET", "/subjects/gate/versions/1") => {
-                signal.notify_one();
-                tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT).unwrap());
+                hold();
                 json!({"subject":"gate","version":1,"id":8,"schemaType":"JSON","schema":"{}"})
             }
             ("DELETE", "/subjects/dep") => json!([1]),
@@ -755,12 +1130,10 @@ async fn a_reference_walk_cannot_mix_writers_across_cache_generations() {
         });
         reader.resolve_file_references(&mut refs, ".").await
     });
-    tokio::time::timeout(WAIT, started.notified())
-        .await
-        .unwrap();
+    gate.started().await;
     let dep = Subject::new("dep");
     assert_eq!(client.delete_subject(&dep, false).await.unwrap(), [1]);
-    resume.send(()).unwrap();
+    gate.release();
     let err = walk.await.unwrap().unwrap_err().source;
     assert!(matches!(err, RegistryError::InvalidResponse { .. }));
     assert!(err.to_string().contains("conflicting writers"), "{err}");

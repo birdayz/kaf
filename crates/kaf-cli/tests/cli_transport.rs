@@ -333,6 +333,144 @@ fn versions_deleted_fails_when_the_active_lookup_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_lists_skip_only_a_vanished_subject() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    for (reply, vanished) in [
+        (
+            r#"{"error_code":40401,"message":"Subject 's' not found."}"#,
+            true,
+        ),
+        (
+            r#"{"error_code":40402,"message":"Version not found."}"#,
+            false,
+        ),
+        (
+            r#"{"error_code":40408,"message":"Subject config not found."}"#,
+            false,
+        ),
+        ("Not Found", false),
+    ] {
+        let server = serve(vec![
+            route("GET", "/subjects", 200, r#"["s","other"]"#),
+            route(
+                "GET",
+                "/subjects/other/versions/latest",
+                200,
+                &version_info("other", 1),
+            ),
+            route("GET", "/subjects/s/versions/latest", 404, reply),
+        ])
+        .await;
+        for args in [
+            &["schemas", "-o", "name"][..],
+            &["schema", "ls", "-o", "name"],
+        ] {
+            let out = run(dir.path(), &server.url, args);
+            if vanished {
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(out.stdout, b"other\n");
+            } else {
+                assert_eq!(out.status.code(), Some(3), "{reply}: {out:?}");
+                assert!(out.stdout.is_empty(), "{out:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_describe_inherits_only_missing_overrides() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    for status in [404, 403] {
+        let server = serve(vec![
+            route(
+                "GET",
+                "/subjects/s/versions/latest",
+                200,
+                &version_info("s", 1),
+            ),
+            route("GET", "/subjects/s/versions", 200, "[1]"),
+            route("GET", "/subjects/s/versions/1/referencedby", 200, "[]"),
+            route("GET", "/config/s", status, r#"{"error_code":40408}"#),
+            route("GET", "/mode/s", status, r#"{"error_code":40409}"#),
+            route("GET", "/config", 200, r#"{"compatibilityLevel":"FULL"}"#),
+            route("GET", "/mode", 200, r#"{"mode":"READONLY"}"#),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &server.url,
+            &["schema", "describe", "s", "-o", "json"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let requests = server.recorded.requests.lock().unwrap();
+        for (endpoint, field, global) in [
+            ("config", "compatibility", "FULL"),
+            ("mode", "mode", "READONLY"),
+        ] {
+            let calls = |target: &str| {
+                requests
+                    .iter()
+                    .filter(|r| r.starts_with(&format!("GET /{target} ")))
+                    .count()
+            };
+            assert_eq!(
+                calls(&format!("{endpoint}/s?defaultToGlobal=true")),
+                1,
+                "{requests:?}"
+            );
+            assert_eq!(calls(endpoint), usize::from(status == 404), "{requests:?}");
+            assert_eq!(
+                info.get(field),
+                Some(&serde_json::json!((status == 404).then_some(global)))
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_get_suggests_context_only_for_a_missing_id_and_rejects_bad_guids() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    for (status, reply, hint) in [
+        (
+            404,
+            r#"{"error_code":40403,"message":"Schema 7 not found."}"#,
+            true,
+        ),
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found."}"#,
+            false,
+        ),
+        (404, "Not Found", false),
+        (200, r#"{"schema":"\"int\"","guid":"bad-guid"}"#, false),
+    ] {
+        let server = serve(vec![route("GET", "/schemas/ids/7", status, reply)]).await;
+        let out = run(
+            dir.path(),
+            &server.url,
+            &["schema", "get", "id:7", "-o", "json"],
+        );
+        assert!(out.stdout.is_empty(), "{out:?}");
+        if status == 404 {
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+        } else {
+            assert!(
+                !out.status.success() && stderr(&out).contains("GUID"),
+                "{out:?}"
+            );
+        }
+        assert_eq!(stderr(&out).contains("--context"), hint, "{reply}: {out:?}");
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /schemas/ids/7 "));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn version_not_found_cannot_authorize_purge_or_mark_a_live_writer_deleted() {
     let dir = sandbox();
     for args in [
@@ -505,45 +643,71 @@ async fn import_plans_transitive_dependencies_but_checks_external_references() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn import_retains_authorization_exit_code_when_verifying_a_normalized_writer() {
+async fn import_retains_authorization_exit_code_during_preflight_and_normalization() {
     use kaf_testkit::registry::{route, serve};
     use serde_json::json;
     let dir = sandbox();
     let root = dir.path().join("export");
     std::fs::create_dir_all(root.join("order")).unwrap();
-    let text = r#"syntax="proto3"; import "dep.proto"; message Order { Dep to=1; }"#;
-    let refs = json!([{"name":"dep.proto", "subject":"dep", "version":3}]);
-    let entry = json!({"subject":"order", "id":10, "version":1, "schema_type":"protobuf", "schema":text,"references":refs});
-    std::fs::write(root.join("order/v1.json"), entry.to_string()).unwrap();
-    let found = json!({"subject":"order", "id":7, "version":2, "schemaType":"PROTOBUF", "schema":text.replace("=1", " = 1"), "references":refs});
-    let registry = serve(vec![
-        route("POST", "/subjects/order", 200, &found.to_string()),
-        route(
-            "GET",
-            "/subjects/dep/versions/3",
-            403,
-            r#"{"error_code":40301,"message":"private-value"}"#,
+    for (kind, name, text, normalized) in [
+        (
+            "AVRO",
+            "shop.Dep",
+            r#"{"type":"record","name":"shop.Order","fields":[{"name":"to","type":"shop.Dep"}]}"#,
+            r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"to","type":"shop.Dep"}]}"#,
         ),
-    ])
-    .await;
-    let out = run(
-        dir.path(),
-        &registry.url,
-        &["schema", "import", root.to_str().unwrap()],
-    );
-    let err = stderr(&out);
-    assert_eq!(out.status.code(), Some(4), "{err}");
-    assert!(
-        err.contains("HTTP 403, error 40301") && err.contains("resolve a reference"),
-        "{err}"
-    );
-    assert!(
-        out.stdout.is_empty() && !err.contains("private-") && !err.contains("conflicting writers")
-    );
-    let requests = registry.recorded.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].starts_with("POST /subjects/order "));
-    assert!(requests[1].starts_with("GET /subjects/dep/versions/3 "));
+        (
+            "PROTOBUF",
+            "dep.proto",
+            r#"syntax="proto3"; import "dep.proto"; message Order { Dep to=1; }"#,
+            r#"syntax="proto3"; import "dep.proto"; message Order { Dep to = 1; }"#,
+        ),
+    ] {
+        let refs = json!([{"name":name, "subject":"dep", "version":3}]);
+        let entry = json!({"subject":"order", "id":10, "version":1, "schema_type":kind.to_lowercase(), "schema":text,"references":refs});
+        std::fs::write(root.join("order/v1.json"), entry.to_string()).unwrap();
+        let found = json!({"subject":"order", "id":7, "version":2, "schemaType":kind, "schema":normalized, "references":refs});
+        let registry = serve(vec![
+            route("POST", "/subjects/order", 200, &found.to_string()),
+            route(
+                "GET",
+                "/subjects/dep/versions/3",
+                403,
+                r#"{"error_code":40301,"message":"private-value"}"#,
+            ),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &registry.url,
+            &["schema", "import", root.to_str().unwrap()],
+        );
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(4), "{err}");
+        assert!(
+            err.contains("HTTP 403, error 40301") && err.contains("resolve a reference"),
+            "{err}"
+        );
+        assert!(
+            out.stdout.is_empty()
+                && !err.contains("private-")
+                && !err.contains("conflicting writers")
+        );
+        let requests = registry.recorded.requests.lock().unwrap();
+        // Protobuf must disambiguate import names before even the lookup.
+        if kind == "PROTOBUF" {
+            assert_eq!(requests.len(), 1);
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].starts_with("POST /subjects/order "));
+        }
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .starts_with("GET /subjects/dep/versions/3 ")
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

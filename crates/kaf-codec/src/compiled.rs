@@ -5,7 +5,9 @@ use crate::contract::Contract;
 use crate::error::CodecError;
 use crate::json_schema::JsonSchemaCodec;
 use crate::protobuf::ProtoSchema;
-use crate::registry::{RegistryClient, RegistryError, ResolvedReference, Schema, SchemaType};
+use crate::registry::{
+    NumericRead, RegistryClient, RegistryError, ResolvedReference, Schema, SchemaType,
+};
 
 /// A schema ready to decode/encode.
 #[derive(Debug)]
@@ -46,10 +48,14 @@ impl Compiled {
                     .map_err(err)
             }
             SchemaType::Protobuf => {
-                let refs: Vec<(String, String)> = references
-                    .iter()
-                    .map(|r| (r.name.clone(), r.info.schema.clone()))
-                    .collect();
+                let mut imports = crate::registry::ProtobufImports::default();
+                let mut refs = Vec::with_capacity(references.len());
+                for r in references {
+                    imports
+                        .bind(&r.name, &r.subject, r.info.version)
+                        .map_err(err)?;
+                    refs.push((r.name.clone(), r.info.schema.clone()));
+                }
                 ProtoSchema::compile(text, &refs)
                     .map(Compiled::Protobuf)
                     .map_err(err)
@@ -74,14 +80,17 @@ impl Compiled {
     ) -> Result<(String, std::sync::Arc<Schema>), CodecError> {
         let mut ctx = crate::subject::parse_context(context).map_err(CodecError::Usage)?;
         let mut schema = reg.schema_by_guid(guid).await?;
-        Self::verify_guid(
+        if let Some(read) = Self::verify_guid(
             reg,
             guid,
             std::sync::Arc::make_mut(&mut schema),
             false,
             &mut ctx,
         )
-        .await?;
+        .await?
+        {
+            reg.confirm_writer(&read, None, &schema)?;
+        }
         Ok((ctx, schema))
     }
 
@@ -94,41 +103,42 @@ impl Compiled {
         schema: &mut Schema,
         numeric: bool,
         context: &mut String,
-    ) -> Result<(), CodecError> {
+    ) -> Result<Option<NumericRead>, CodecError> {
         let id = schema.id.take();
         let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
         // schema_by_guid already validated and filled the global GUID.
         debug_assert!(matches(schema));
         let Some(id) = id else {
-            return Ok(());
+            return Ok(None);
         };
         let required = numeric
             || schema
                 .references
                 .iter()
                 .any(|r| crate::subject::Subject::split_qualified(&r.subject).is_none());
-        let (ctx, destination) = match reg.schema_by_id_in_context(context, id).await {
-            Ok((ctx, s)) if matches(&s) => (ctx, s),
+        let (read, destination) = match reg.numeric_in_context(context, id).await {
+            Ok((read, s)) if matches(&s) => (read, s),
             // Without local references, a GUID frame is self-sufficient.
             // Do not attribute another context's subjects to this schema.
-            _ if !required => return Ok(()),
+            _ if !required => return Ok(None),
             Err(e) => return Err(e.into()),
-            Ok((ctx, _)) => {
+            Ok((read, _)) => {
                 return Err(CodecError::Usage(format!(
-                    "schema ID {id} in destination context {ctx} does not verify GUID {guid}; check schema-registry.context or select the registered subject explicitly"
+                    "schema ID {id} in destination context {} does not verify GUID {guid}; check schema-registry.context or select the registered subject explicitly",
+                    read.context
                 )));
             }
         };
         // The association is now confirmed for protection even if metadata
         // disagrees. Public output still requires successful reconciliation.
-        *context = ctx;
+        context.clone_from(&read.context);
         schema.id = Some(id);
         reg.protect_input(context, Some(id), Some(guid), false);
         let result = Self::reconcile(schema, &[&destination]);
         if result.is_err() {
             reg.protection_conflict(context, id);
         }
-        result
+        result.map(|()| Some(read))
     }
 
     fn guid(schema: &Schema) -> Result<Option<uuid::Uuid>, CodecError> {
@@ -145,26 +155,25 @@ impl Compiled {
             })
     }
 
-    /// For versions and registration results, keep the context-local ID
-    /// response until the global endpoint has also supplied its evidence.
+    /// Verify a direct numeric read against its global alias, if present.
     pub(crate) async fn verify_numeric(
         reg: &RegistryClient,
-        context: &str,
-        id: i32,
+        read: &NumericRead,
         schema: &mut Schema,
-        local: Option<&Schema>,
     ) -> Result<(), CodecError> {
-        Self::verify_version(reg, context, id, schema, local, None).await
+        Self::verify_version(reg, read, schema, None).await
     }
 
+    /// For versions and registration results, keep the context-local ID
+    /// response until the global endpoint has also supplied its evidence.
     pub(crate) async fn verify_version(
         reg: &RegistryClient,
-        context: &str,
-        id: i32,
+        read: &NumericRead,
         schema: &mut Schema,
         local: Option<&Schema>,
-        version: Option<(&crate::registry::VersionBinding<'_>, i32)>,
     ) -> Result<(), CodecError> {
+        let context = &read.context;
+        let id = read.id;
         // A malformed GUID or a later failed lookup must not discard a rule
         // learned for the requested ID, even on a previously cached writer.
         let protected = Contract::enabled(schema.rule_set.as_ref())
@@ -198,20 +207,14 @@ impl Compiled {
         let result = Self::reconcile(schema, &aliases);
         let protected = protected || Contract::enabled(schema.rule_set.as_ref());
         let alias = agreed.as_ref().ok().copied().flatten();
-        if let (Some(pin), Some(guid)) = (version, alias) {
-            reg.confirm_version_alias(
-                pin,
-                id,
-                guid,
-                protected,
-                schema.schema_type,
-                result.is_ok(),
-            )?;
-        } else {
-            reg.protect(context, Some(id), alias, protected, format);
-        }
         if agreed.is_err() || result.is_err() {
+            // A masking link is not a successful writer verification.
+            reg.protect(context, Some(id), alias, protected, format);
             reg.protection_conflict(context, id);
+        } else if protected {
+            // File selectors still have to compare the submitted writer. Keep
+            // protection now, but defer the identity commit until then.
+            reg.protect(context, Some(id), None, true, format);
         }
         schema.guid = agreed?.map(|g| g.to_string());
         result

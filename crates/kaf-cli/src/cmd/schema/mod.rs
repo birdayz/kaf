@@ -327,7 +327,7 @@ async fn list_subjects(sr: &Sr<'_>, args: ListArgs) -> anyhow::Result<()> {
                         deleted,
                     })),
                     // Deleted between listing and lookup.
-                    Err(e) if e.is_not_found() => Ok(None),
+                    Err(e) if e.is_subject_not_found() => Ok(None),
                     Err(e) => Err(e),
                 }
             }
@@ -395,8 +395,8 @@ async fn describe(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
     let num = Version::Number(info.version);
     let (versions, compat, mode, refby) = tokio::join!(
         reg.versions(&sv.subject, deleted),
-        reg.compatibility_level(Some(&sv.subject), true),
-        reg.mode(Some(&sv.subject), true),
+        SettingKind::Compat.effective(reg, Some(&sv.subject)),
+        SettingKind::Mode.effective(reg, Some(&sv.subject)),
         reg.referenced_by(&sv.subject, num),
     );
     let d = Described {
