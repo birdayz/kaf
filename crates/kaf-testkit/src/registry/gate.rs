@@ -6,6 +6,20 @@ use tokio::sync::Notify;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// In a `start_paused` test, don't let an idle Tokio runtime skip over a
+/// deadline while the kernel is still delivering loopback traffic. Advance
+/// time explicitly after observing the event under test. The blocking task
+/// times out independently so a missed notification cannot hang the suite.
+pub async fn with_manual_time(test: impl Future<Output = ()>) {
+    let (done, wait) = mpsc::channel();
+    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(WAIT));
+    tokio::time::timeout(WAIT, test)
+        .await
+        .expect("manual-clock test exceeded its virtual time budget");
+    done.send(()).expect("loopback traffic stalled");
+    guard.await.unwrap().unwrap();
+}
+
 pub struct ResponseGate {
     started: Arc<Notify>,
     release: mpsc::Sender<()>,

@@ -233,13 +233,16 @@ async fn an_observed_removal_stops_a_held_retry_that_depends_on_the_removed_vers
 /// must not revoke the new publication when its reply finally arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_old_list_does_not_revoke_a_newer_publication() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
     for kind in [SchemaType::Avro, SchemaType::Json] {
+        let current = AtomicI32::new(5);
         let (gate, hold) = response_gate();
         let hold = std::sync::Mutex::new(Some(hold));
         let server = serve_with(move |method, path, _, _| {
             let ok = |v: Value| (200, v.to_string(), vec![]);
             match (method, path) {
-                ("GET", DEP_1) => ok(doc(kind, "dep", 1, 5)),
+                ("GET", DEP_1) => ok(doc(kind, "dep", 1, current.load(Ordering::SeqCst))),
                 ("GET", DEPS) => {
                     if let Some(hold) = hold.lock().unwrap().take() {
                         hold();
@@ -247,7 +250,10 @@ async fn a_delayed_old_list_does_not_revoke_a_newer_publication() {
                     ok(json!([2]))
                 }
                 ("DELETE", DEP_1) => ok(json!(1)),
-                ("POST", DEPS) => ok(json!({"id":8, "version":1})),
+                ("POST", DEPS) => {
+                    current.store(8, Ordering::SeqCst);
+                    ok(json!({"id":8, "version":1}))
+                }
                 ("POST", PARENT) => ok(json!({"id":9, "version":1})),
                 _ => (400, "{}".into(), vec![]),
             }
@@ -282,6 +288,11 @@ async fn a_delayed_old_list_does_not_revoke_a_newer_publication() {
             .register(&Subject::new("p"), &parent(kind, &["dep"]), false)
             .await;
         assert_eq!(registered.unwrap().id, 9, "{kind:?}");
+        // Only a JSON parent must read the new stored spelling.
+        assert_eq!(
+            server.recorded.count("GET", DEP_1),
+            1 + usize::from(kind == SchemaType::Json)
+        );
         assert_eq!(server.recorded.count("POST", PARENT), 1);
     }
 }

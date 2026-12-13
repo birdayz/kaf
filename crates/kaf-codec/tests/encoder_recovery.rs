@@ -405,3 +405,50 @@ async fn same_guid_with_different_text_requires_a_fresh_numeric_get() {
     );
     assert_eq!(numeric_reads(&server), 2);
 }
+
+/// The public lookup and register never report an ID that another reply has
+/// disputed (only the file encoder, which reads the ID afresh, may use it
+/// provisionally); a fresh read of the ID lifts the dispute.
+#[tokio::test]
+async fn public_lookup_and_register_do_not_report_a_disputed_id_until_it_is_read_afresh() {
+    use kaf_codec::Subject;
+    const GUID_B: &str = "02020202-0202-0202-0202-020202020202";
+    let miss = || {
+        (
+            404,
+            json!({"error_code":40403,"message":"no schema"}).to_string(),
+            vec![],
+        )
+    };
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", ID) => ok(json!({"schema":INT,"guid":GUID})),
+        ("POST", "/subjects/t" | "/subjects/u") => miss(),
+        ("POST", "/subjects/t/versions") => ok(json!({"id":7,"guid":GUID_B})),
+        ("POST", "/subjects/u/versions") => ok(json!({"id":7})),
+        ("POST", "/subjects/e") => ok(json!({"subject":"e","version":2,"id":7,"schema":INT})),
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let schema = NewSchema::new(SchemaType::Avro, INT);
+    let (t, u, e) = (Subject::new("t"), Subject::new("u"), Subject::new("e"));
+    reg.inspect_id_with_fallback(".", 7).await.unwrap();
+    // Control: undisputed, an existing schema is reported.
+    assert_eq!(reg.lookup(&e, &schema, false).await.unwrap().id, 7);
+    // Another subject reports the ID under a different GUID: refused, and the ID is disputed.
+    assert!(reg.register(&t, &schema, false).await.is_err());
+    for error in [
+        reg.lookup(&e, &schema, false).await.unwrap_err(),
+        reg.register(&u, &schema, false).await.unwrap_err(),
+    ] {
+        let text = error.to_string();
+        assert!(
+            text.contains("conflicting writers") && text.contains("schema ID 7"),
+            "{text}"
+        );
+    }
+    // Fresh read: the registry agrees with the first reply again.
+    reg.inspect_id_with_fallback(".", 7).await.unwrap();
+    assert_eq!(reg.lookup(&e, &schema, false).await.unwrap().id, 7);
+    assert_eq!(reg.register(&u, &schema, false).await.unwrap().id, 7);
+}

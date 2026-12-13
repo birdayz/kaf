@@ -168,9 +168,12 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   Check IDs and GUIDs across the whole reference graph, including between
   imports. An ID is local to a context. Multiple references to the same
   writer are valid. A version and its numeric lookup must agree, even
-  when a later read supplies a missing GUID. For an ID-only codec or one
-  of its imports, conflicting GUIDs from active versions observed for the
-  same ID and writer in that context make the ID ambiguous. A selector
+  when a later read supplies a missing GUID. Conflicting GUIDs from active
+  versions observed for the same ID and writer in that context make the ID
+  ambiguous. ID-only codecs, their imports and schema inspection must all
+  reject that ambiguity. Inspection checks the live claims again after
+  listing owners. A version's claim alone does not permanently bind a GUID
+  to an ID: removing that version can resolve the ambiguity. A selector
   pinned to a subject version checks that version against its numeric and
   global lookups. If verification disproves the version’s claim, discard
   that claim but retain any protection rules. A new, nonconflicting GUID

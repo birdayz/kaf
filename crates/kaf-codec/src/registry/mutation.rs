@@ -240,43 +240,54 @@ struct Registration {
     exited: Arc<tokio::sync::Notify>,
 }
 
-// The HTTP observer may hand an unresolved comparison to a live writer
-// plan. Keep the guard through early errors and cancellation of that plan.
+// A registration's HTTP observer runs before the live plan can check its
+// own pins. Transfer only the original revision; until then, an early exit
+// must retire unresolved observations, not agreeing IDs or renewed claims.
 pub(super) struct PendingNumeric {
     inputs: Arc<Mutex<ProtectedInputs>>,
-    unresolved: Mutex<Option<(LocalId, u64)>>,
+    response: Mutex<Option<PendingPost>>,
+}
+
+struct PendingPost {
+    revision: u64,
+    unresolved: Option<LocalId>,
+    slot: Option<(VersionRequest, i32, Weak<()>)>,
 }
 
 impl PendingNumeric {
     pub(super) fn new(client: &RegistryClient) -> Self {
         Self {
             inputs: client.protected_inputs.clone(),
-            unresolved: Mutex::default(),
+            response: Mutex::default(),
         }
     }
 
-    pub(super) fn arm(&self, key: &LocalId, revision: u64) {
-        lock(&self.unresolved).get_or_insert_with(|| (key.clone(), revision));
-    }
-
-    pub(super) fn current(&self, revision: u64) -> bool {
-        lock(&self.unresolved)
-            .as_ref()
-            .is_none_or(|(_, prior)| *prior == revision)
-    }
-
-    pub(super) fn resolved(&self) {
-        lock(&self.unresolved).take();
+    pub(super) fn handoff(&self, revision: u64) -> bool {
+        lock(&self.response)
+            .take_if(|p| p.revision == revision)
+            .is_some()
     }
 }
 
 impl Drop for PendingNumeric {
     fn drop(&mut self) {
-        let unresolved = lock(&self.unresolved).take();
-        if let Some((key, revision)) = unresolved {
+        let Some(pending) = lock(&self.response).take() else {
+            return;
+        };
+        if let Some((request, number, claim)) = pending.slot {
+            let mut store = lock(&request.versions);
+            if request.current(&store, number)
+                && store
+                    .entries
+                    .get(&number)
+                    .is_some_and(|entry| Arc::downgrade(&entry.claim).ptr_eq(&claim))
+            {
+                store.invalidate(number, VersionChange::ConflictingGets);
+            }
+        }
+        if let Some(key) = pending.unresolved {
             let mut known = lock(&self.inputs);
-            // Uncertainty requires a refresh, not a sticky contradiction.
-            if known.revision(&key) == revision {
+            if known.revision(&key) == pending.revision {
                 known.expire_numeric(&key);
             }
         }
@@ -288,7 +299,7 @@ impl Drop for PendingNumeric {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Disclosure {
     Compatible,
-    // Same standalone writer. Only a live plan can restrict its portability.
+    // Same standalone writer, but potentially different under a parent URI.
     StandaloneOnly,
     Unverified,
     Conflict,
@@ -330,6 +341,60 @@ impl WriterEvidence<'_> {
             }
         }
         Disclosure::Unverified
+    }
+}
+
+impl ProtectedInputs {
+    pub(super) fn post_numeric(
+        &self,
+        key: &LocalId,
+        reported: &WriterEvidence<'_>,
+    ) -> (Option<NumericWriter>, Option<Uuid>, Disclosure) {
+        let guid = self
+            .cached_guid(key)
+            .or_else(|| self.numeric.get(key)?.verified);
+        let numeric = self.comparison_writer(key);
+        let disclosure = numeric.as_ref().map_or(Disclosure::Compatible, |writer| {
+            reported.compare(&key.0, writer.binding())
+        });
+        (numeric, guid, disclosure)
+    }
+
+    // Record a registry spelling on the current revision, independently of
+    // whether the caller's submission is accepted or even has a version.
+    pub(super) fn note_post(
+        &mut self,
+        key: &LocalId,
+        guid: Option<Uuid>,
+        reported: &WriterEvidence<'_>,
+        comparison: Disclosure,
+    ) {
+        let Some(text) = reported.text else { return };
+        // Omitted kind is not evidence against a JSON import. The actual
+        // text may be our only observation until the first numeric GET.
+        if reported.kind.is_some_and(|kind| kind != SchemaType::Json) {
+            return;
+        }
+        let Some(spelling) = identity::JsonSpelling::new(&key.0, text, reported.references) else {
+            return;
+        };
+        let docs = self
+            .numeric
+            .entry(key.clone())
+            .or_default()
+            .documents
+            .get_or_insert_default();
+        if comparison == Disclosure::StandaloneOnly {
+            docs.standalone_only.store(true, Ordering::Release);
+        }
+        docs.posts.record(spelling);
+        if let Some(guid) = guid {
+            self.global
+                .entry(guid)
+                .or_default()
+                .spellings
+                .record(spelling);
+        }
     }
 }
 
@@ -378,7 +443,20 @@ impl Registration {
                     .record_missing_number(&mut lock(&self.request.versions), n)
                     == Some(false)
                 {
-                    self.revision.fetch_add(1, Ordering::Release);
+                    // Cancellation bumps the revision once in finish(None),
+                    // before InFlight hands the attempt to the runtime. Allow
+                    // that bump, but never retire lists refreshed by another
+                    // registration, even one that only returned an ID.
+                    let seen = self
+                        .request
+                        .owner_revision
+                        .wrapping_add(u64::from(self.cancelled.load(Ordering::Acquire)));
+                    let _ = self.revision.compare_exchange(
+                        seen,
+                        seen.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 }
                 return Ok(());
             }
@@ -412,59 +490,60 @@ impl Registration {
         let invalid_guid = guid.is_err();
         let guid = guid.unwrap_or_default();
         let reported = receipt.writer_evidence();
-        let prior = number
+        let slot = number
             .and_then(|n| active.as_ref()?.entries.get(&n))
-            .filter(|p| p.id == receipt.id)
-            .map(VersionIdentity::observed);
+            .filter(|p| p.id == receipt.id);
+        let prior = slot.map(VersionIdentity::observed);
         // A changed owner alone does not contradict the old numeric ID. A
         // different writer for this ID invalidates even an ID-only selector.
         let key = (context.clone(), receipt.id);
         let mut known = lock(&self.protected_inputs);
-        let numeric = known.numeric.get(&key);
-        let cached_guid = known.cached_guid(&key).or_else(|| numeric?.verified);
-        let document = known.numeric_writer(&key);
-        let mut evidence = if let Some(writer) = &document {
-            reported.compare(context, writer.binding())
-        } else if let (Some(writer), Some(kind), Some(text), Some(refs)) = (
-            numeric.and_then(|state| state.writer),
-            reported.kind,
-            reported.text,
-            reported.references,
-        ) && Fingerprint::new(context, kind, text, refs).is_ok_and(|new| writer != new)
-        {
-            // An exact digest can disprove a byte match, not a normalized alias.
-            Disclosure::Unverified
-        } else {
-            Disclosure::Compatible
-        };
+        let (_, cached_guid, numeric) = known.post_numeric(&key, &reported);
+        let mut evidence = numeric;
+        let mut slot_unresolved = false;
         if let Some(p) = &prior {
-            evidence =
-                evidence.max(reported.compare(context, (p.schema_type, &p.schema, &p.references)));
+            let against_slot = reported.compare(context, (p.schema_type, &p.schema, &p.references));
+            slot_unresolved = against_slot == Disclosure::Unverified;
+            evidence = evidence.max(against_slot);
         }
-        if cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
+        let guid_conflict = cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
             || prior
                 .as_ref()
                 .and_then(|p| p.guid)
                 .zip(guid)
-                .is_some_and(|(a, b)| a != b)
-        {
+                .is_some_and(|(a, b)| a != b);
+        if guid_conflict {
             evidence = Disclosure::Conflict;
         }
         let detached = self.cancelled.load(Ordering::Acquire);
         if evidence == Disclosure::Conflict {
-            known.invalidate_numeric(&key);
+            if guid_conflict {
+                known.invalidate_numeric(&key);
+            } else {
+                // A contradiction with a mere file spelling is not a dispute.
+                let revision = known.revision(&key);
+                known.dispute_numeric(&key, revision);
+            }
         } else if detached && evidence != Disclosure::Compatible {
             known.expire_numeric(&key);
-        } else if evidence == Disclosure::Unverified {
-            self.pending.arm(&key, known.revision(&key));
+        } else if !detached {
+            *lock(&self.pending.response) = Some(PendingPost {
+                revision: known.revision(&key),
+                unresolved: (numeric == Disclosure::Unverified).then(|| key.clone()),
+                slot: slot
+                    .filter(|_| slot_unresolved)
+                    .zip(number)
+                    .map(|(entry, n)| (self.request.clone(), n, Arc::downgrade(&entry.claim))),
+            });
+        }
+        if evidence != Disclosure::Conflict {
+            known.note_post(&key, guid.or(cached_guid), &reported, numeric);
         }
         drop(known);
         if !detached {
             // The caller can still compile compatible aliases. Do not publish
             // a new version after a conclusive dispute against another slot.
-            if evidence == Disclosure::Conflict
-                || (evidence == Disclosure::Unverified && document.is_none() && prior.is_none())
-            {
+            if evidence == Disclosure::Conflict {
                 let mut target = self.subject.qualified();
                 if let Some(n) = number {
                     target = format!("{target}@{n}");
@@ -478,20 +557,21 @@ impl Registration {
             }
             return Ok(());
         }
-        if let Some((versions, n)) = active.zip(number) {
+        // The receipt still counts for its ID, but can neither evict nor
+        // enrich a replacement version, even if the subject stayed attached.
+        if let Some((versions, n)) = active.zip(number)
+            && self.request.current(versions, n)
+        {
             if invalid_guid || evidence != Disclosure::Compatible || prior.is_none() {
                 // Fence cold plans and pending reads too. A fresh GET, never
                 // this unverified response, must establish the active writer.
                 versions.invalidate(n, VersionChange::ConflictingGets);
-            } else if self.request.attached.strong_count() != 0
-                && let Some(identity) = versions.entries.get_mut(&n)
-            {
-                // Only the generation this request was issued for can take its
-                // GUID. After a whole-subject delete the slot is a fresh
-                // refill, whose owner entry must not be replaced by a token
-                // of the dead generation.
-                identity.learn_guid(guid);
-                identity.observe_guid(&self.request.attached, context, &self.protected_inputs);
+            } else if let Some(identity) = versions.entries.get_mut(&n) {
+                // Only a disclosed GUID can renew a claim.
+                if guid.is_some() {
+                    identity.learn_guid(guid);
+                    identity.observe_guid(&self.request.attached, context, &self.protected_inputs);
+                }
                 versions.published(n);
             }
         }

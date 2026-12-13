@@ -29,23 +29,29 @@ async fn finished<T>(task: tokio::task::JoinHandle<T>) -> T {
         .unwrap()
 }
 
-/// A POST that reports its version as deleted is a stale absence once a newer
-/// registration has published the same version: it retires nothing, including
-/// the owner lists refilled since (cached or still being read). Without a newer
-/// registration it applies and retires them.
+/// A late deleted reply must not retire owner lists refreshed after a newer
+/// registration, even when that registration returned only an ID or a sibling
+/// version. Only a registration of the same version refreshes its numbered slot.
+/// Without a newer registration the deleted reply retires the owner lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_deleted_post_keeps_newer_owner_lookups() {
-    // (newer registration, owner list still being read, owner kept)
-    for (newer, pending, kept) in [
-        (true, false, true),
-        (true, true, true),
-        (false, false, false),
-    ] {
+    let same = json!({"id":7,"version":3,"schemaType":"JSON","schema":"{}"});
+    let id_only = json!({"id":8});
+    let sibling = json!({"id":8,"version":4,"schemaType":"JSON","schema":"{}"});
+    // (newer registration's reply, owner list still being read, owner kept)
+    let mut cases = vec![(None, false, false)];
+    for newer in [same, id_only, sibling] {
+        for pending in [false, true] {
+            cases.push((Some(newer.clone()), pending, true));
+        }
+    }
+    for (newer, pending, kept) in cases {
         let (g1, hold1) = response_gate();
         let (g2, hold2) = response_gate();
         let arm = Arc::new(AtomicBool::new(false));
         let posts = Arc::new(AtomicUsize::new(0));
         let (armed, count) = (arm.clone(), posts.clone());
+        let second = newer.clone().unwrap_or(Value::Null);
         let server = serve_with(move |method, path, _, _| match (method, path) {
             ("GET", "/schemas/ids/55") => ok(json!({"schema":"\"int\""})),
             ("GET", "/schemas/ids/55/versions") => {
@@ -55,12 +61,12 @@ async fn a_stale_deleted_post_keeps_newer_owner_lookups() {
                 ok(json!([{"subject":"orders","version":3}]))
             }
             ("POST", REGISTER) => {
-                let mut reply = json!({"id":7,"version":3,"schemaType":"JSON","schema":"{}"});
                 if count.fetch_add(1, Ordering::SeqCst) == 0 {
                     hold1();
-                    reply["deleted"] = json!(true);
+                    ok(json!({"id":7,"version":3,"deleted":true,"schemaType":"JSON","schema":"{}"}))
+                } else {
+                    ok(second.clone())
                 }
-                ok(reply)
             }
             _ => (403, "{}".into(), vec![]),
         })
@@ -72,7 +78,7 @@ async fn a_stale_deleted_post_keeps_newer_owner_lookups() {
             tokio::spawn(async move { reg.register(&Subject::new("orders"), &schema, false).await })
         };
         g1.started().await;
-        if newer {
+        if newer.is_some() {
             reg.register(&Subject::new("orders"), &schema, false)
                 .await
                 .unwrap();
@@ -100,7 +106,7 @@ async fn a_stale_deleted_post_keeps_newer_owner_lookups() {
         assert_eq!(
             owner(&decoder).is_some(),
             kept,
-            "newer={newer} pending={pending}"
+            "newer={newer:?} pending={pending}"
         );
     }
 }

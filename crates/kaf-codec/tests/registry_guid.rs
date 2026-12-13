@@ -83,10 +83,10 @@ fn assert_int(enc: &Encoder, writer: &EncodeSchema, id: Option<i32>, header: &'s
     assert_eq!(frame.header, Some((header, wire::header_value(guid))));
 }
 
-fn assert_order(enc: &Encoder, writer: &EncodeSchema) {
-    assert_eq!(writer.info.id, Some(7));
+fn assert_order(enc: &Encoder, writer: &EncodeSchema, id: Option<i32>, field: &str) {
+    assert_eq!(writer.info.id, id);
     assert_eq!(writer.info.guid.as_deref(), Some(GUID));
-    let frame = enc.encode(writer, &json!({"price":{"n":42}})).unwrap();
+    let frame = enc.encode(writer, &json!({(field):{"n":42}})).unwrap();
     assert_eq!(frame.bytes, [0x54]);
     let guid = wire::SchemaId::Guid(GUID.parse().unwrap());
     assert_eq!(
@@ -458,7 +458,7 @@ async fn a_late_guid_reply_interprets_relative_imports_in_the_verified_owner() {
         } else {
             assert_guid_conflict(&late.unwrap_err());
         }
-        assert_order(&enc, &writer);
+        assert_order(&enc, &writer, Some(7), "price");
         assert_gets(&server, &[version, id, &path, dependency, &path]);
     }
 }
@@ -516,7 +516,7 @@ async fn a_guid_get_can_win_after_denial_but_before_numeric_certification() {
         assert_eq!(winner.schema, expected["schema"]);
         assert_eq!(json!(winner.references), expected["references"]);
         if agrees {
-            assert_order(&enc, &result.unwrap());
+            assert_order(&enc, &result.unwrap(), Some(7), "price");
         } else {
             assert_guid_conflict(result.unwrap_err().registry().unwrap());
         }
@@ -620,4 +620,102 @@ async fn a_third_numeric_miss_cannot_repopulate_a_disputed_revision() {
     let hit = reg.schema_by_id(".", 7).await.unwrap();
     assert!(Arc::ptr_eq(&fresh, &hit));
     assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 4);
+}
+
+/// A later global GET may spell the certified writer differently: it publishes,
+/// is cached once, and leaves the numeric writer's encoding unchanged.
+#[tokio::test]
+async fn a_late_guid_get_may_spell_the_certified_writer_differently() {
+    let path = format!("/schemas/guids/{GUID}");
+    for (spelling, agrees) in [(r#"{"type":"int"}"#, true), (STRING, false)] {
+        let mut replies = route("GET", &path, 403, DENIED);
+        replies
+            .responses
+            .push_back((200, global(spelling).to_string(), vec![]));
+        let server = serve(vec![
+            replies,
+            route("GET", "/schemas/ids/7", 200, &local("a", None, INT)),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = encoder(&reg);
+        let key = enc
+            .resolve("t", &SchemaSelector::Id(7), true, None)
+            .await
+            .unwrap();
+        let guid = GUID.parse().unwrap();
+        if agrees {
+            let cached = reg.schema_by_guid(guid).await.unwrap();
+            assert!(Arc::ptr_eq(
+                &cached,
+                &reg.schema_by_guid(guid).await.unwrap()
+            ));
+            assert_eq!(server.recorded.count("GET", &path), 2);
+        } else {
+            assert_conflict(&reg.schema_by_guid(guid).await.unwrap_err());
+        }
+        // An equivalent late spelling leaves the numeric encoding unchanged.
+        if agrees {
+            assert_int(&enc, &key, Some(7), wire::KEY_SCHEMA_ID_HEADER);
+        }
+    }
+}
+
+/// The ID and GUID routes spell an imported Avro type differently (short and
+/// qualified, in one namespace). Resolved cold in either order, the selectors
+/// agree only after compiling both against the pinned import.
+#[tokio::test]
+async fn direct_id_and_guid_selectors_compare_imported_avro_names_typed() {
+    let order = |ty: &str, field: &str| {
+        let schema = json!({"type":"record","name":"Order","namespace":"shop",
+            "fields":[{"name":field,"type":ty}]});
+        let mut doc = global(&schema.to_string());
+        doc["references"] = json!([{"name":"shop.Amount","subject":"amount","version":1}]);
+        doc
+    };
+    let amount = json!({"subject":"amount","id":2,"version":1,"schemaType":"AVRO",
+        "schema":json!({"type":"record","name":"Amount","namespace":"shop",
+            "fields":[{"name":"n","type":"int"}]}).to_string()});
+    let guid_path = format!("/schemas/guids/{GUID}");
+    for changed in [false, true] {
+        for id_first in [true, false] {
+            let field = if changed { "cost" } else { "price" };
+            let by_guid = order("shop.Amount", field);
+            let by_id = order("Amount", "price");
+            let server = serve(vec![
+                route("GET", &guid_path, 200, &by_guid.to_string()),
+                route("GET", "/schemas/ids/7", 200, &by_id.to_string()),
+                route(
+                    "GET",
+                    "/subjects/amount/versions/1",
+                    200,
+                    &amount.to_string(),
+                ),
+            ])
+            .await;
+            let reg = client(&server);
+            let enc = encoder(&reg);
+            let id = SchemaSelector::Id(7);
+            let guid = SchemaSelector::Guid(GUID.parse().unwrap());
+            let numeric = enc.resolve("t", &id, false, None);
+            let global = enc.resolve("t", &guid, false, None);
+            let (numeric, global) = if id_first {
+                (numeric.await, global.await)
+            } else {
+                let global = global.await;
+                (numeric.await, global)
+            };
+            // The GUID-only writer stands on its own, even after an ID dispute.
+            assert_order(&enc, &global.unwrap(), None, field);
+            if changed {
+                let err = numeric.unwrap_err();
+                assert!(
+                    err.to_string().contains("conflicting writer schemas"),
+                    "id_first={id_first}: {err}"
+                );
+            } else {
+                assert_order(&enc, &numeric.unwrap(), Some(7), "price");
+            }
+        }
+    }
 }

@@ -1476,6 +1476,13 @@ async fn selective_masks_recheck_direct_and_transitive_pinned_documents() {
     }
 }
 
+fn assert_owner_conflict(err: kaf_codec::RegistryError) {
+    assert!(
+        matches!(&err, kaf_codec::RegistryError::WriterConflict(pin) if pin == "schema GUID"),
+        "{err:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
     let other = "03030303-0303-0303-0303-030303030303";
@@ -1543,7 +1550,12 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
         if matches!(case, "verified alias" | "verified alias, same text") {
             // No numeric GUID. Even for identical text the two active owners
             // disagree on the import's GUID before either alias is verified.
-            assert_eq!(client.schema_by_id(".", 8).await.unwrap().guid, None);
+            let result = client.schema_by_id(".", 8).await;
+            if disputed_text {
+                assert_owner_conflict(result.unwrap_err());
+            } else {
+                assert_eq!(result.unwrap().guid, None);
+            }
             client
                 .version(&Subject::new("alias"), kaf_codec::Version::Latest, false)
                 .await
@@ -1556,6 +1568,8 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
                 .await
                 .unwrap();
             assert_eq!(alias.info.guid.as_deref(), Some(other));
+        } else if matches!(case, "cached numeric" | "same text") {
+            assert_owner_conflict(client.schema_by_id(".", 8).await.unwrap_err());
         } else {
             client.schema_by_id(".", 8).await.unwrap();
         }
@@ -1660,6 +1674,9 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
             if path == "/schemas/ids/8" {
                 return numeric_leaf(if hold() { late } else { first });
             }
+            if method == "DELETE" && path == "/subjects/leaf/versions/1" {
+                return (200, "1".into(), vec![]);
+            }
             if let Some(guid) = path.strip_prefix("/schemas/guids/")
                 && LEAF_GUIDS.contains(&guid)
             {
@@ -1678,10 +1695,12 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
         let reader = client.clone();
         let delayed = tokio::spawn(async move { reader.schema_by_id(".", 8).await });
         gate.started().await;
-        assert_eq!(
-            client.schema_by_id(".", 8).await.unwrap().guid.as_deref(),
-            first
-        );
+        let initial = client.schema_by_id(".", 8).await;
+        if first == b {
+            assert_owner_conflict(initial.unwrap_err());
+        } else {
+            assert_eq!(initial.unwrap().guid.as_deref(), first);
+        }
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&warm, header, first == b, "first publication");
         }
@@ -1695,6 +1714,8 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
                     .to_string()
                     .contains("conflicting writers")
             );
+        } else if first.or(late) == b {
+            assert_owner_conflict(result.unwrap_err());
         } else {
             assert_eq!(result.unwrap().guid.as_deref(), late);
         }
@@ -1702,8 +1723,19 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
         for header in [GUID_HEADER, ID_HEADER] {
             assert_cached_mask(&warm, header, whole, "late publication");
         }
-        let retry = cached_leaf_after_race(&client, &server, disputed).await;
-        assert_eq!(retry.guid.as_deref(), first.or(late));
+        let winner = first.or(late);
+        if winner == b {
+            // The version still disagrees. Only two conflicting ID replies
+            // (not a provisional owner's claim) should require a third GET.
+            assert_eq!(leaf_lookups(&server), 2);
+            for _ in 0..2 {
+                assert_owner_conflict(client.schema_by_id(".", 8).await.unwrap_err());
+                assert_eq!(leaf_lookups(&server), 2 + usize::from(disputed));
+            }
+        } else {
+            let retry = cached_leaf_after_race(&client, &server, disputed).await;
+            assert_eq!(retry.guid.as_deref(), winner);
+        }
         let fresh = parent_decoder(&client);
         check_leaf_frames(&warm, false, disputed).await;
         check_leaf_frames(&fresh, true, disputed).await;
@@ -1711,6 +1743,19 @@ async fn concurrent_numeric_misses_cannot_undo_a_disputed_parent_mask() {
             assert_cached_mask(&warm, header, whole, "after retry");
             decode_frame(&fresh, header).await;
             assert_cached_mask(&fresh, header, whole, "fresh after retry");
+        }
+        if winner == b {
+            client
+                .delete_version(&Subject::new("leaf"), kaf_codec::Version::Number(1), false)
+                .await
+                .unwrap();
+            let retry = client.schema_by_id(".", 8).await.unwrap();
+            assert_eq!(retry.guid.as_deref(), winner);
+            assert!(Arc::ptr_eq(
+                &retry,
+                &client.schema_by_id(".", 8).await.unwrap()
+            ));
+            assert_eq!(leaf_lookups(&server), 2 + usize::from(disputed));
         }
     }
 }
@@ -1811,10 +1856,7 @@ async fn numeric_publication_and_version_alias_certification_check_each_other() 
             assert!(err.to_string().contains("conflicting writers"), "{err}");
         } else {
             numeric_gate.release();
-            assert_eq!(
-                numeric.await.unwrap().unwrap().guid.as_deref(),
-                Some(OTHER_GUID)
-            );
+            assert_owner_conflict(numeric.await.unwrap().unwrap_err());
             assert_cached_mask(&warm, ID_HEADER, true, "before stale certification");
             global_gate.release();
             let err = alias.await.unwrap().unwrap_err();
@@ -2945,7 +2987,7 @@ async fn a_guid_only_writer_honors_metadata_without_rules_in_either_order() {
                 .await
                 .unwrap();
             if contradicted {
-                client.schema_by_id(".", 7).await.unwrap();
+                assert_owner_conflict(client.schema_by_id(".", 7).await.unwrap_err());
             }
             let after = decode_frame(&dec, GUID_HEADER).await;
             assert_eq!(after.schema.unwrap().id, None);

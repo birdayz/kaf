@@ -27,11 +27,27 @@ async fn gated(
 }
 
 async fn cancel_and_complete(reg: &Arc<RegistryClient>, gate: ResponseGate, schema: &NewSchema) {
-    let subject = Subject::new("orders");
+    cancel_for(reg, gate, &Subject::new("orders"), schema).await;
+}
+
+async fn cancel_for(
+    reg: &Arc<RegistryClient>,
+    gate: ResponseGate,
+    subject: &Subject,
+    schema: &NewSchema,
+) {
+    cancel(reg, &gate, subject, schema).await;
+    complete(reg, gate).await;
+}
+
+async fn cancel(reg: &RegistryClient, gate: &ResponseGate, subject: &Subject, schema: &NewSchema) {
     tokio::select! {
-        result = reg.register(&subject, schema, false) => panic!("expected a held POST: {result:?}"),
+        result = reg.register(subject, schema, false) => panic!("expected a held POST: {result:?}"),
         () = gate.started() => (),
     }
+}
+
+async fn complete(reg: &Arc<RegistryClient>, gate: ResponseGate) {
     // Cache an unrelated owner *after* the immediate cancellation fence.
     // Its retirement signals completion of the detached attempt, not just
     // the server writing a response to the socket.
@@ -56,6 +72,156 @@ async fn cancel_and_complete(reg: &Arc<RegistryClient>, gate: ResponseGate, sche
     })
     .await
     .expect("detached registration did not finish");
+}
+
+async fn delete_during_registration(
+    receipt: Value,
+    live_guid: Option<&str>,
+    whole_subject: bool,
+) -> (Mock, Arc<RegistryClient>, ResponseGate) {
+    let mut writer = order();
+    if let Some(guid) = live_guid {
+        writer["guid"] = json!(guid);
+    }
+    let (server, gate) = gated(move |method, path| match (method, path) {
+        ("POST", REGISTER) => ok(receipt.clone()),
+        ("DELETE", NUMBERED) => ok(json!(3)),
+        ("DELETE", LOOKUP) => ok(json!([3])),
+        ("GET", NUMBERED) => ok(writer.clone()),
+        ("GET", "/schemas/ids/7") => ok(json!({"schemaType":"JSON", "schema":"{}", "guid":B})),
+        ("GET", "/schemas/ids/9") => {
+            let parent = importing("orders", 3);
+            ok(json!({"schemaType":"JSON", "schema":parent.schema, "references":parent.references}))
+        }
+        _ => (403, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = client(&server.url);
+    let subject = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    cancel(&reg, &gate, &subject, &schema).await;
+    if whole_subject {
+        reg.delete_subject(&subject, false).await.unwrap();
+    } else {
+        reg.delete_version(&subject, PIN, false).await.unwrap();
+    }
+    (server, reg, gate)
+}
+
+/// An old receipt for another ID cannot remove the refill's GUID. Nor can
+/// one for the same ID add its GUID to a refill that never disclosed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_receipt_cannot_evict_or_enrich_a_replacement_version() {
+    for whole_subject in [false, true] {
+        for (receipt, live_guid) in [
+            (json!({"id":7, "version":3, "guid":A}), None),
+            (json!({"id":8, "version":3}), Some(A)),
+        ] {
+            let case = format!("whole_subject={whole_subject}, receipt={receipt}");
+            let (server, reg, gate) =
+                delete_during_registration(receipt, live_guid, whole_subject).await;
+            // Pin the replacement as an import without certifying ID 7.
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let held = enc
+                .resolve("t", &SchemaSelector::Id(9), false, None)
+                .await
+                .unwrap();
+            let row = json!({"value":42});
+            let frame = enc.encode(&held, &row).unwrap();
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 0);
+            complete(&reg, gate).await;
+
+            assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            let id = reg.schema_by_id(".", 7).await;
+            if live_guid.is_some() {
+                assert!(
+                    matches!(&id, Err(RegistryError::WriterConflict(name)) if name == "schema GUID"),
+                    "{case}: {id:?}"
+                );
+            } else {
+                assert_eq!(id.unwrap().guid.as_deref(), Some(B));
+                assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            }
+            assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+        }
+    }
+}
+
+/// The slot is newer than the registration. Its numeric ID still has to
+/// answer the receipt's contradictory GUID and retain its protection rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_receipt_still_disputes_and_protects_the_disclosed_id() {
+    let receipt = json!({
+        "id":7, "version":3, "guid":A,
+        "ruleSet":{"domainRules":[{"name":"private", "type":"ENCRYPT_PAYLOAD"}]}
+    });
+    let (server, reg, gate) = delete_during_registration(receipt, Some(B), false).await;
+    let subject = Subject::new("orders");
+    let replacement = reg.version(&subject, PIN, false).await.unwrap();
+    let dec = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+    let frame = b"\0\0\0\0\x07{}";
+    dec.prepare::<&str, &[u8]>(&[], frame, false).await;
+    let decode = || {
+        dec.decode_prepared::<&str, &[u8]>("orders", &[], frame, false)
+            .unwrap()
+            .unwrap()
+            .value
+    };
+    assert_eq!(decode(), json!({}));
+    complete(&reg, gate).await;
+
+    assert_eq!(decode(), ENCRYPTED);
+    reg.schema_by_id(".", 7).await.unwrap();
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+    assert!(Arc::ptr_eq(
+        &replacement,
+        &reg.version(&subject, PIN, false).await.unwrap()
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_explicit_detached_guid_can_restore_a_withdrawn_claim() {
+    for disclosed in [false, true] {
+        let (server, gate) = gated(move |method, path| match (method, path) {
+            ("GET", NUMBERED) => {
+                let mut writer = order();
+                writer["guid"] = json!(A);
+                ok(writer)
+            }
+            ("GET", "/schemas/ids/7") => ok(json!({"schemaType":"JSON", "schema":"{}", "guid":B})),
+            ("POST", REGISTER) => {
+                let mut receipt = json!({"id":7, "version":3});
+                if disclosed {
+                    receipt["guid"] = json!(A);
+                }
+                ok(receipt)
+            }
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let selector = SchemaSelector::parse("orders@3", None).unwrap();
+        let err = enc
+            .resolve("orders", &selector, false, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+
+        cancel_and_complete(&reg, gate, &NewSchema::new(SchemaType::Json, "{}")).await;
+        let result = reg.schema_by_id(".", 7).await;
+        if disclosed {
+            assert!(
+                matches!(&result, Err(RegistryError::WriterConflict(name)) if name == "schema GUID"),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap().guid.as_deref(), Some(B));
+        }
+        assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,55 +729,87 @@ async fn an_unverifiable_late_spelling_expires_the_old_proof_without_a_dispute()
     }
 }
 
-/// A file registered with only an ID (and no readable ID endpoint) proves just
-/// a digest of its writer. Another subject disclosing a different writer for
-/// that ID is refused; the identical writer is accepted.
-#[tokio::test]
-async fn a_digest_only_file_proof_refuses_a_different_writer_for_its_id() {
-    for (disclosed, refused) in [("false", true), ("{}", false)] {
-        let server = serve_with(move |method, path, _, _| match (method, path) {
-            ("POST", REGISTER) => ok(json!({"id":7})),
-            ("POST", "/subjects/other/versions") => ok(json!({
-                "id":7, "version":1, "schemaType":"JSON", "schema":disclosed, "references":[],
-            })),
-            _ => (403, "{}".into(), vec![]),
-        })
-        .await;
-        let reg = client(&server.url);
-        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-        let file = NewSchema::new(SchemaType::Json, "{}");
-        let held = enc
-            .from_file(
-                "orders",
-                &file,
-                Some(Subject::new("orders")),
-                true,
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-        let row = json!({});
-        let frame = enc.encode(&held, &row).unwrap();
-        let receipt = reg
-            .register(
-                &Subject::new("other"),
-                &NewSchema::new(SchemaType::Json, disclosed),
-                false,
-            )
+/// A file registered with only an ID (and no readable ID endpoint) proves its
+/// writer only through the typed file it was registered from. A POST on a
+/// different subject can contradict that file even if it omits references or
+/// finishes after cancellation. That expires the encoder, but doesn't make
+/// the ID a permanent dispute. Equivalent spellings keep the encoder usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_only_proof_compares_later_disclosures_with_its_typed_writer() {
+    const OTHER: &str = "/subjects/other/versions";
+    // A reply that agrees with the second request can still contradict the
+    // first file. Exercise that independently of a request/reply mismatch.
+    for (submitted, disclosed, references, contradicts) in [
+        ("{}", "{}", true, false),
+        ("{}", "{ }", true, false),
+        ("{}", "{ }", false, false),
+        ("false", "false", true, true),
+        ("false", "false", false, true),
+        ("{}", "false", true, true),
+        ("{}", "false", false, true),
+    ] {
+        for cancel in [false, true] {
+            let (gate, hold) = response_gate();
+            let server = serve_with(move |method, path, _, _| match (method, path) {
+                ("GET", "/schemas/ids/55") => ok(json!({"schema":"\"int\""})),
+                ("GET", "/schemas/ids/55/versions") => {
+                    ok(json!([{"subject":"marker-value","version":1}]))
+                }
+                ("POST", OTHER) => {
+                    if cancel {
+                        hold();
+                    }
+                    let mut receipt = json!({
+                        "id":7, "version":1, "schemaType":"JSON", "schema":disclosed,
+                    });
+                    if references {
+                        receipt["references"] = json!([]);
+                    }
+                    ok(receipt)
+                }
+                ("POST", REGISTER) => ok(json!({"id":7})),
+                _ => (403, "{}".into(), vec![]),
+            })
             .await;
-        let case = format!("disclosed {disclosed}");
-        if refused {
-            assert!(receipt.unwrap_err().is_writer_error(), "{case}");
-        } else {
-            assert_eq!(receipt.unwrap().id, 7, "{case}");
-            assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            let reg = client(&server.url);
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let file = NewSchema::new(SchemaType::Json, "{}");
+            let register = || {
+                enc.from_file(
+                    "orders",
+                    &file,
+                    Some(Subject::new("orders")),
+                    true,
+                    false,
+                    None,
+                )
+            };
+            let held = register().await.unwrap();
+            let row = json!({});
+            let frame = enc.encode(&held, &row).unwrap();
+            let case =
+                format!("{submitted} -> {disclosed}, references {references}, cancel {cancel}");
+            let other = Subject::new("other");
+            let second = NewSchema::new(SchemaType::Json, submitted);
+            if cancel {
+                cancel_for(&reg, gate, &other, &second).await;
+            } else {
+                let receipt = reg.register(&other, &second, false).await;
+                if contradicts {
+                    assert!(receipt.unwrap_err().is_writer_error(), "{case}");
+                } else {
+                    assert_eq!(receipt.unwrap().id, 7, "{case}");
+                }
+            }
+            if contradicts {
+                assert!(enc.encode(&held, &row).is_err(), "{case}");
+            } else {
+                assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            }
+            let fresh = register().await.unwrap();
+            assert_eq!(enc.encode(&fresh, &row).unwrap(), frame, "{case}");
+            assert_eq!(server.recorded.count("POST", REGISTER), 2, "{case}");
+            assert_eq!(server.recorded.count("POST", OTHER), 1, "{case}");
         }
-        assert_eq!(server.recorded.count("POST", REGISTER), 1, "{case}");
-        assert_eq!(
-            server.recorded.count("POST", "/subjects/other/versions"),
-            1,
-            "{case}"
-        );
     }
 }

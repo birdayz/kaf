@@ -125,6 +125,41 @@ async fn a_retryable_registration_reply_after_cancellation_is_not_retried() {
     assert_eq!(notices.load(Ordering::SeqCst), 0, "retried after cancel");
 }
 
+/// The cancellation fence belongs to this attempt. A later registration's
+/// fence doesn't, even when it didn't publish a numbered slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_deleted_receipt_retires_only_its_own_owner_revision() {
+    const POST: &str = "/subjects/orders/versions";
+    for newer in [false, true] {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("POST", POST) if hold() => {
+                (200, r#"{"id":7,"version":3,"deleted":true}"#.into(), vec![])
+            }
+            ("POST", POST) => (200, r#"{"id":8}"#.into(), vec![]),
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        let subject = Subject::new("orders");
+        let schema = NewSchema::new(SchemaType::Avro, AVRO);
+        tokio::select! {
+            result = client.register(&subject, &schema, false) => panic!("expected a held POST: {result:?}"),
+            () = gate.started() => (),
+        }
+        assert_eq!(client.subjects_revision("."), 1);
+        if newer {
+            let receipt = client.register(&subject, &schema, false).await.unwrap();
+            assert_eq!(receipt.id, 8);
+            assert_eq!(client.subjects_revision("."), 2);
+        }
+        gate.release();
+        exchange_finished(&client).await;
+        assert_eq!(client.subjects_revision("."), 2, "newer={newer}");
+        assert_eq!(server.recorded.count("POST", POST), 1 + usize::from(newer));
+    }
+}
+
 fn throttled() -> impl Fn(&str, &str, &str, &str) -> kaf_testkit::registry::Response {
     |_, _, _, _| {
         (
@@ -549,24 +584,35 @@ async fn a_stalled_retry_does_not_report_the_previous_refusal() {
 }
 
 /// The caller's deadline ends the wait before a retry is dispatched, in
-/// backoff after a 429 or on the token lock after a 401: the attempt was not
-/// sent, and the refusal that caused the wait is not its status.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// backoff after a 429 or during token refresh after a 401: the attempt was
+/// not sent, and the refusal that caused the wait is not its status.
+#[tokio::test(start_paused = true)]
 async fn a_deadline_while_waiting_to_retry_does_not_report_the_refusal() {
+    kaf_testkit::registry::with_manual_time(retry_deadlines()).await;
+}
+
+async fn retry_deadlines() {
+    use tokio::{sync::Notify, time};
+
     for oauth in [false, true] {
-        let (gate, hold) = response_gate();
+        let waiting = Arc::new(Notify::new());
+        let refreshing = waiting.clone();
+        let cached = AtomicBool::new(false);
         let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("POST", "/token") if cached.swap(true, Ordering::SeqCst) => {
+                refreshing.notify_one();
+                kaf_testkit::registry::stall_reply()
+            }
             ("POST", "/token") => (
                 200,
                 r#"{"access_token":"old","expires_in":3600}"#.into(),
                 vec![],
             ),
             ("GET", "/contexts") => (200, r#"["."]"#.into(), vec![]),
-            ("DELETE", _) if oauth => {
-                hold();
-                (401, "{}".into(), vec![])
+            ("DELETE", "/subjects/orders") if oauth => (401, "{}".into(), vec![]),
+            ("DELETE", "/subjects/orders") => {
+                (429, "{}".into(), vec![("Retry-After".into(), "4".into())])
             }
-            ("DELETE", _) => (429, "{}".into(), vec![("Retry-After".into(), "4".into())]),
             _ => (400, "{}".into(), vec![]),
         })
         .await;
@@ -580,29 +626,27 @@ async fn a_deadline_while_waiting_to_retry_does_not_report_the_refusal() {
                 logical_cluster: None,
                 identity_pool: None,
             });
-        }
-        let client = Arc::new(RegistryClient::new(config).unwrap());
-        if oauth {
-            client.contexts().await.unwrap(); // caches the token
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let caller = client.clone();
-        let task = tokio::spawn(async move {
-            caller
-                .delete_subject_detailed_within(&Subject::new("orders"), false, deadline)
-                .await
-        });
-        let refreshing = if oauth {
-            gate.started().await;
-            // Another request holds the token lock when the 401 arrives.
-            let held = client.token.lock().await;
-            gate.release();
-            Some(held)
         } else {
-            None
-        };
-        let err = task.await.unwrap().unwrap_err();
-        drop(refreshing);
+            let backoff = waiting.clone();
+            config.on_retry = Some(RetryNotice(Arc::new(move |_| backoff.notify_one())));
+        }
+        let client = RegistryClient::new(config).unwrap();
+        let start = time::Instant::now();
+        let budget = Duration::from_secs(2);
+        let subject = Subject::new("orders");
+        let (result, ()) = tokio::join!(
+            client.delete_subject_detailed_within(&subject, false, start + budget),
+            async {
+                waiting.notified().await;
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                time::advance(budget + Duration::from_millis(1)).await;
+            }
+        );
+        assert_eq!(
+            server.recorded.count("POST", "/token"),
+            if oauth { 2 } else { 0 }
+        );
+        let err = result.unwrap_err();
         assert_eq!(
             err.disposition,
             DeleteDisposition::NotSent,

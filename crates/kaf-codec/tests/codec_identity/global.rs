@@ -6,6 +6,61 @@ fn get(path: &str, body: Value) -> Route {
     route("GET", path, 200, &body.to_string())
 }
 
+#[tokio::test]
+async fn a_disproved_version_retains_protection_learned_only_from_its_global_guid() {
+    let global = format!("/schemas/guids/{GUID_A}");
+    let local = "/schemas/ids/7";
+    for protected in [false, true] {
+        let mut reply = json!({"guid":GUID_A,"schema":"\"int\""});
+        let mut version = reply.clone();
+        version["subject"] = json!("v");
+        version["version"] = json!(1);
+        version["id"] = json!(7);
+        if protected {
+            reply["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        }
+        let server = serve(vec![
+            get("/subjects/v/versions/1", version),
+            get(local, json!({"guid":GUID_B,"schema":"\"int\""})),
+            get(&global, reply),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let pin = SchemaSelector::parse("v@1", None).unwrap();
+        let err = enc.resolve("t", &pin, false, None).await.unwrap_err();
+        assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+        // B can be read again; the only rule was on A's successful global
+        // response, not on the disproved version or on either numeric read.
+        let schema = reg.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(schema.guid.as_deref(), Some(GUID_B));
+        assert!(schema.rule_set.is_none());
+        let dec = Decoder::new(
+            Some(reg),
+            DecoderOptions {
+                value: DecodeAs::Avro,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let frame = [0, 0, 0, 0, 7, 10];
+        let decoded = dec
+            .decode::<&str, &[u8]>("t", &[], &frame, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if protected {
+            json!("<encrypted>")
+        } else {
+            json!(5)
+        };
+        assert_eq!(decoded.value, expected);
+        assert_eq!(server.recorded.count("GET", local), 2);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+    }
+}
+
 fn independent_writer(agrees: bool) -> Value {
     let schema = if agrees { DEP } else { r#""string""# };
     json!({"schema":schema,"guid":GUID_A})
@@ -367,6 +422,276 @@ async fn a_guidless_numeric_root_observes_late_global_conflicts() {
                 }
             }
         }
+    }
+}
+
+fn context_codecs(
+    server: &Mock,
+    placement: IdPlacement,
+) -> (Arc<RegistryClient>, Encoder, Decoder) {
+    let mut config = kaf_codec::RegistryConfig::new(&server.url);
+    config.context = ".b".into();
+    let reg = Arc::new(RegistryClient::new(config).unwrap());
+    let enc = Encoder::new(
+        reg.clone(),
+        EncoderOptions {
+            placement,
+            ..Default::default()
+        },
+    );
+    let dec = Decoder::new(
+        Some(reg.clone()),
+        DecoderOptions {
+            value: DecodeAs::Avro,
+            resolve_subjects: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (reg, enc, dec)
+}
+
+/// The same GUID was verified in .a. A numeric writer in .b can use the
+/// same binding explicitly, including with a normalized Avro name. A local
+/// reference in .b is not the same binding, even with identical schema text.
+#[tokio::test]
+async fn codecs_compare_the_global_alias_in_its_verified_context() {
+    let order = |ty, subject| {
+        let schema = json!({"type":"record","name":"Order","namespace":"shop",
+            "fields":[{"name":"price","type":ty}]});
+        json!({"guid":GUID_A,"schema":schema.to_string(),"references":[
+            {"name":"shop.Amount","subject":subject,"version":1}
+        ]})
+    };
+    let amount = |subject| {
+        let schema = json!({"type":"record","name":"shop.Amount",
+            "fields":[{"name":"n","type":"int"}]});
+        json!({"subject":subject,"version":1,"id":2,"schema":schema.to_string()})
+    };
+    let global = format!("/schemas/guids/{GUID_A}");
+    let local = "/contexts/.b/schemas/ids/7";
+    let dep = "/subjects/:.a:amount/versions/1";
+    let wrong = "/subjects/:.b:amount/versions/1";
+    for (ty, subject) in [
+        ("shop.Amount", ":.a:amount"),
+        ("Amount", ":.a:amount"),
+        ("shop.Amount", "amount"),
+        ("Amount", "amount"),
+    ] {
+        let mut verified = order("shop.Amount", "amount");
+        verified["id"] = json!(7);
+        let mut version = order(ty, subject);
+        version["id"] = json!(7);
+        version["subject"] = json!(":.b:orders");
+        version["version"] = json!(1);
+        let server = serve(vec![
+            get(&global, verified.clone()),
+            get("/contexts/.a/schemas/ids/7", verified),
+            get(local, order(ty, subject)),
+            get("/subjects/:.b:orders/versions/1", version),
+            get(dep, amount(":.a:amount")),
+            get(wrong, amount(":.b:amount")),
+        ])
+        .await;
+        let (reg, enc, dec) = context_codecs(&server, IdPlacement::Prefix);
+        let guid = GUID_A.parse().unwrap();
+        assert_eq!(reg.inspect_guid(guid, ".a").await.unwrap().id(), Some(7));
+        let frame = [0, 0, 0, 0, 7, 84];
+        let input = json!({"price":{"n":42}});
+        let writer = enc.resolve("t", &SchemaSelector::Id(7), false, None).await;
+        let decoded = dec.decode::<&str, &[u8]>("t", &[], &frame, false).await;
+        if subject == "amount" {
+            for err in [writer.unwrap_err(), decoded.unwrap_err()] {
+                assert!(
+                    err.to_string()
+                        .contains("conflicting writers for the same schema GUID"),
+                    "{err}"
+                );
+            }
+            assert_eq!(server.recorded.count("GET", local), 2);
+            assert_eq!(server.recorded.count("GET", dep), 0);
+        } else {
+            let held = writer.unwrap();
+            assert_eq!(enc.encode(&held, &input).unwrap().bytes, frame);
+            assert_eq!(decoded.unwrap().unwrap().value, input);
+            let pin = SchemaSelector::parse(":.b:orders@1", None).unwrap();
+            let pinned = enc.resolve("t", &pin, false, None).await.unwrap();
+            assert_eq!(enc.encode(&pinned, &input).unwrap().bytes, frame);
+            // A GUID selector would resolve relative imports in .b. Refusing
+            // that selection must not dispute the explicitly bound numeric ID.
+            let direct = SchemaSelector::Guid(guid);
+            assert_conflict(&enc.resolve("t", &direct, false, None).await.unwrap_err());
+            assert_eq!(enc.encode(&held, &input).unwrap().bytes, frame);
+            let cached = dec.decode_prepared::<&str, &[u8]>("t", &[], &frame, false);
+            assert_eq!(cached.unwrap().unwrap().value, input);
+            assert_eq!(server.recorded.count("GET", local), 1);
+            assert_eq!(server.recorded.count("GET", dep), 1);
+        }
+        assert_eq!(server.recorded.count("GET", wrong), 0);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+    }
+}
+
+/// Confluent normally omits the local ID from the global response. A bare
+/// inspection doesn't certify a context, but resolving s@1 in default does.
+#[tokio::test]
+async fn direct_guid_reads_cannot_rebind_a_verified_import() {
+    let global = format!("/schemas/guids/{GUID_A}");
+    let local = "/contexts/.b/schemas/ids/7";
+    let dep = "/subjects/dep/versions/1";
+    let wrong = "/subjects/:.b:dep/versions/1";
+    let missing = r#"{"error_code":40403,"message":"missing"}"#;
+    let denied = r#"{"error_code":40301,"message":"denied"}"#;
+    let child = |subject, schema| json!({"subject":subject,"version":1,"id":3,"schema":schema});
+    for (subject, status) in [
+        ("dep", None),
+        (":.:dep", None),
+        ("dep", Some(403)),
+        (":.:dep", Some(403)),
+        ("dep", Some(404)),
+    ] {
+        let mut writer = json!({"guid":GUID_A,"schema":ROOT,"references":[
+            {"name":"D","subject":subject,"version":1}
+        ]});
+        let numeric = writer.clone();
+        if status.is_some() {
+            writer["id"] = json!(7);
+        }
+        let response = get(&global, writer.clone());
+        writer["id"] = json!(7);
+        writer["subject"] = json!("s");
+        writer["version"] = json!(1);
+        let server = serve(vec![
+            response,
+            get("/subjects/s/versions/1", writer),
+            get("/schemas/ids/7", numeric),
+            if status == Some(404) {
+                route("GET", local, 404, missing)
+            } else {
+                route("GET", local, 403, denied)
+            },
+            get(dep, child("dep", DEP)),
+            get(wrong, child(":.b:dep", DEP_OTHER)),
+        ])
+        .await;
+        let (reg, enc, dec) = context_codecs(&server, IdPlacement::PrefixGuid);
+        let guid = GUID_A.parse().unwrap();
+        if status.is_none() {
+            let first = reg.inspect_guid(guid, ".b").await.unwrap();
+            assert_eq!((first.context(), first.id()), (".b", None));
+        }
+        let pin = SchemaSelector::parse("s@1", None).unwrap();
+        let held = enc.resolve("t", &pin, false, None).await.unwrap();
+        let frame = enc.encode(&held, &record()).unwrap().bytes;
+        let inspection = reg.inspect_guid(guid, ".b").await;
+        let selector = SchemaSelector::Guid(guid);
+        let direct = enc.resolve("t", &selector, false, None).await;
+        let decoded = dec.decode::<&str, &[u8]>("t", &[], &frame, false).await;
+        if subject == "dep" && status != Some(404) {
+            let error = inspection.err().expect("accepted a relative import in .b");
+            for err in [error, direct.unwrap_err(), decoded.unwrap_err()] {
+                if status.is_none() {
+                    assert_conflict(&err);
+                } else {
+                    assert!(err.to_string().contains("HTTP 403"), "{err}");
+                }
+            }
+        } else {
+            // A definite miss selects default before checking the binding.
+            let expected = if status == Some(404) {
+                (".", Some(7))
+            } else {
+                (".b", None)
+            };
+            let inspected = inspection.unwrap();
+            assert_eq!((inspected.context(), inspected.id()), expected);
+            let writer = direct.unwrap();
+            assert_eq!(writer.info.id, expected.1);
+            assert_eq!(enc.encode(&writer, &record()).unwrap().bytes, frame);
+            assert_eq!(decoded.unwrap().unwrap().value, record());
+        }
+        assert_eq!(enc.encode(&held, &record()).unwrap().bytes, frame);
+        assert_eq!(server.recorded.count("GET", wrong), 0);
+        assert_eq!(server.recorded.count("GET", dep), 1);
+        assert_eq!(
+            server.recorded.count("GET", local),
+            if status.is_some() { 3 } else { 0 }
+        );
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+    }
+}
+
+/// The unqualified global reply initially disagrees with the import's
+/// explicit default-context binding. Certification resolves that ambiguity,
+/// but cannot make a rooted JSON reference portable to dir/mid.json.
+#[tokio::test]
+async fn a_verified_context_can_clear_an_imports_tentative_global_conflict() {
+    let mid = |path, prefix| {
+        json!({"schemaType":"JSON","guid":GUID_A,"schema":json!({"$ref":path}).to_string(),
+        "references":[
+            {"name":"/dir/leaf.json","subject":format!("{prefix}integer"),"version":1},
+            {"name":"/leaf.json","subject":format!("{prefix}string"),"version":1}
+        ]})
+    };
+    let global = format!("/schemas/guids/{GUID_A}");
+    for leaf in ["leaf.json", "/leaf.json"] {
+        let mut imported = mid("leaf.json", ":.:");
+        imported["subject"] = json!(":.other:mid");
+        imported["version"] = json!(1);
+        imported["id"] = json!(3);
+        let server = serve(vec![
+            get(&global, mid(leaf, "")),
+            get("/schemas/ids/2", mid("leaf.json", "")),
+            get(
+                "/schemas/ids/5",
+                json!({"schemaType":"JSON","schema":r#"{"$ref":"dir/mid.json"}"#,
+                    "references":[{"name":"dir/mid.json","subject":":.other:mid","version":1}]}),
+            ),
+            get("/subjects/:.other:mid/versions/1", imported),
+            get(
+                "/subjects/integer/versions/1",
+                json!({"subject":"integer","version":1,"id":4,"schemaType":"JSON",
+                    "schema":r#"{"type":"integer"}"#}),
+            ),
+            get(
+                "/subjects/string/versions/1",
+                json!({"subject":"string","version":1,"id":6,"schemaType":"JSON",
+                    "schema":r#"{"type":"string"}"#}),
+            ),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                validate: true,
+                ..Default::default()
+            },
+        );
+        let held = enc
+            .resolve("t", &SchemaSelector::Id(5), false, None)
+            .await
+            .unwrap();
+        let before = enc.encode(&held, &json!(42)).unwrap();
+        reg.schema_by_guid(GUID_A.parse().unwrap()).await.unwrap();
+        assert_conflict(&enc.encode(&held, &json!(42)).unwrap_err());
+        enc.resolve("t", &SchemaSelector::Id(2), false, None)
+            .await
+            .unwrap();
+        let after = enc.encode(&held, &json!(42));
+        if leaf == "leaf.json" {
+            assert_eq!(after.unwrap(), before);
+        } else {
+            assert_conflict(&after.unwrap_err());
+        }
+        assert_eq!(server.recorded.count("GET", &global), 1);
+        assert_eq!(
+            server
+                .recorded
+                .count("GET", "/subjects/:.other:mid/versions/1"),
+            1
+        );
     }
 }
 
