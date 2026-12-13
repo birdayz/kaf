@@ -130,12 +130,17 @@ impl ReferenceWalk {
         depth: usize,
     ) -> Result<(), RegistryError> {
         self.budget.edges(refs, context)?;
+        self.queue(refs, context, depth);
+        Ok(())
+    }
+
+    // Only queue an edge list already charged to this walk.
+    fn queue(&mut self, refs: &[Reference], context: &str, depth: usize) {
         self.stack.extend(
             refs.iter()
                 .rev()
                 .map(|r| (r.clone(), context.to_owned(), depth, None)),
         );
-        Ok(())
     }
 
     // Called on entry, never on a postorder step. Close finished subtrees
@@ -4894,6 +4899,10 @@ impl RegistryClient {
         // must not suppress the first explicitly numbered lookup (or vice versa).
         let mut seen = HashMap::<_, (Arc<SubjectVersionInfo>, bool)>::new();
         let mut pending = PendingVersions::new();
+        // Preflight can expand a pin without collecting compiler documents.
+        // Retain the exact list charged on that first visit until a pending
+        // comparison needs the documents from the same subtree.
+        let mut skipped = HashMap::new();
         let mut bindings = HashSet::new();
         let mut walk = ReferenceWalk::default();
         let context = parse_context(context).map_err(RegistryError::Config)?;
@@ -4909,22 +4918,22 @@ impl RegistryClient {
                 r.version
             };
             let key = (subject.qualified(), version);
-            if fetched.is_none() && version > 0 {
-                walk.enter(&key, depth)?;
-            }
+            let first = fetched.is_none() && (version <= 0 || walk.enter(&key, depth)?);
             // During import preflight, traverse pins already verified in this
             // plan without reading back an entire known subtree. A pending
             // normalization check still needs real documents for compilation.
-            if let Some(plan) = preflight
+            if fetched.is_none()
+                && let Some(plan) = preflight
                 && pending.is_empty()
                 && let Some(writer) = plan.known_import(&subject, version, &mut proof)?
             {
                 imports
                     .bind(&r.name, &subject, version)
                     .map_err(RegistryError::Config)?;
-                if bindings.insert((key, None)) {
+                if first {
                     let (_, _, children) = writer.binding();
                     walk.expand(children, &subject.context, depth + 1)?;
+                    skipped.insert(key, writer);
                 }
                 continue;
             }
@@ -5027,6 +5036,12 @@ impl RegistryClient {
                         // fetch_version checked the bindings. Reuse the subtree
                         // only while its original generation is still pinned.
                         proof.check()?;
+                    } else if let Some(prior) = skipped.remove(&resolved) {
+                        // fetch_version verified the bindings against the pin.
+                        // Collect children in postorder without counting the
+                        // same edges twice or treating a POST as a cached GET.
+                        proof.check()?;
+                        walk.queue(prior.binding().2, &subject.context, depth + 1);
                     } else {
                         walk.expand(&info.references, &subject.context, depth + 1)?;
                         if let Some(progress) = recovery {

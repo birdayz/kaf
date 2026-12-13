@@ -366,7 +366,12 @@ enum DuringComparison {
     Refresh,
     DeleteDependency,
     DisputeDependencyId,
+    DiscloseDependencyId { agrees: bool },
     DiscloseDependencyGuid,
+    EnrichDependencyGuid,
+    DiscloseVersionGuid,
+    DiscloseGlobal { agrees: bool },
+    DisputeTargetGuid,
     ReplaceTarget,
 }
 
@@ -387,16 +392,42 @@ async fn cancelled_lookup_rechecks_the_winning_numeric_lease_after_comparison() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lookup_checks_first_dependency_guid_at_slot_relock() {
-    winner_check_race(WinnerCheck::Slot, DuringComparison::DiscloseDependencyGuid).await;
+    dependency_guid_races(WinnerCheck::Slot).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lookup_checks_first_dependency_guid_at_id_relock() {
-    winner_check_race(
-        WinnerCheck::Numeric,
+    dependency_guid_races(WinnerCheck::Numeric).await;
+}
+
+async fn dependency_guid_races(checkpoint: WinnerCheck) {
+    for during in [
         DuringComparison::DiscloseDependencyGuid,
-    )
-    .await;
+        DuringComparison::EnrichDependencyGuid,
+        DuringComparison::DiscloseVersionGuid,
+    ] {
+        winner_check_race(checkpoint, during).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_first_dependency_document_at_slot_relock() {
+    dependency_document_races(WinnerCheck::Slot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_first_dependency_document_at_id_relock() {
+    dependency_document_races(WinnerCheck::Numeric).await;
+}
+
+async fn dependency_document_races(checkpoint: WinnerCheck) {
+    for agrees in [false, true] {
+        winner_check_race(
+            checkpoint,
+            DuringComparison::DiscloseDependencyId { agrees },
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -413,15 +444,33 @@ async fn cancelled_lookup_keeps_replacements_of_the_compared_target() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_the_first_global_reply_for_a_known_dependency_guid() {
+    for checkpoint in [WinnerCheck::Slot, WinnerCheck::Numeric] {
+        for agrees in [false, true] {
+            winner_check_race(checkpoint, DuringComparison::DiscloseGlobal { agrees }).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_disputes_a_late_conflicting_target_guid() {
+    winner_check_race(WinnerCheck::Numeric, DuringComparison::DisputeTargetGuid).await;
+}
+
 async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     use DuringComparison::*;
     use std::sync::atomic::AtomicBool;
 
     const NUMBERED: &str = "/subjects/orders/versions/3";
     const PRICE: &str = "/subjects/price/versions/1";
+    const PRICE_LATEST: &str = "/subjects/price/versions/latest";
     const ID: &str = "/schemas/ids/7";
+    const PRICE_ID: &str = "/schemas/ids/8";
     const PRICE_WRITER: &str =
         r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"string"}]}"#;
+    const CHANGED_PRICE: &str =
+        r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"long"}]}"#;
     const A: &str = "01010101-0101-0101-0101-010101010101";
     const B: &str = "02020202-0202-0202-0202-020202020202";
     // At most one comparison needs proof: keep the other identity exact
@@ -436,9 +485,10 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     let schema = handoff_schema();
     let references = schema.references.clone();
     let first_id = AtomicBool::new(true);
+    let (guid_gate, hold_guid) = response_gate();
     let server = serve_with(move |method, path, _, _| {
         let value = match (method, path) {
-            ("POST", "/subjects/orders/versions") => json!({"id":7}),
+            ("POST", "/subjects/orders/versions" | "/subjects/other/versions") => json!({"id":7}),
             ("POST", "/subjects/orders") => json!({"subject":"orders", "version":3, "id":7,
                 "schema":SHORT, "references":references, "guid":old_guid}),
             ("GET", NUMBERED) => json!({"subject":"orders", "version":3, "id":7,
@@ -449,12 +499,30 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
             ("GET", ID) if replaces_id && !first_id.swap(false, Ordering::Relaxed) => {
                 json!({"schema":r#""boolean""#})
             }
-            ("GET", ID) => json!({"schema":numeric_text, "references":references}),
-            ("GET", PRICE) => {
-                json!({"subject":"price", "version":1, "id":8, "schema":PRICE_WRITER})
+            ("GET", ID) => json!({"schema":numeric_text, "references":references,
+                "guid":(during == DisputeTargetGuid && hold_guid()).then_some(B)}),
+            ("GET", PRICE | PRICE_LATEST) => json!({
+                "subject":"price", "version":1, "id":8, "schema":PRICE_WRITER,
+                "guid":(path == PRICE_LATEST || matches!(during, DiscloseGlobal { .. })).then_some(B)}),
+            ("GET", path) if path == format!("/schemas/guids/{B}") => {
+                let text = if during == (DiscloseGlobal { agrees: true }) {
+                    PRICE_WRITER
+                } else {
+                    CHANGED_PRICE
+                };
+                json!({"schema":text, "guid":B})
             }
-            ("GET", "/schemas/ids/8") => json!({"schema":PRICE_WRITER,
-                "guid":(during == DiscloseDependencyGuid).then_some(B)}),
+            ("GET", PRICE_ID) => {
+                let guid = (during == DiscloseDependencyGuid
+                    || (during == EnrichDependencyGuid && hold_guid()))
+                .then_some(B);
+                let text = if during == (DiscloseDependencyId { agrees: false }) {
+                    CHANGED_PRICE
+                } else {
+                    PRICE_WRITER
+                };
+                json!({"schema":text, "guid":guid})
+            }
             ("DELETE", PRICE) => json!(1),
             _ => return (400, "{}".into(), vec![]),
         };
@@ -465,10 +533,33 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     let orders = Subject::new("orders");
     let receipt = reg.register(&orders, &schema, false).await.unwrap();
     assert_eq!(receipt.version, None);
+    // Start the GUID-bearing read with a cold cache, but let a second,
+    // GUID-less read publish first. Only the GUID may change at relock.
+    let delayed = match during {
+        EnrichDependencyGuid => Some(8),
+        DisputeTargetGuid => Some(7),
+        _ => None,
+    };
+    let delayed = if let Some(id) = delayed {
+        let reg = reg.clone();
+        let pending = tokio::spawn(async move { reg.schema_by_id(DEFAULT_CONTEXT, id).await });
+        guid_gate.started().await;
+        Some(pending)
+    } else {
+        None
+    };
     let numeric = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
-    if during == DisputeDependencyId {
-        reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
-    }
+    let warmed_price = if matches!(
+        during,
+        DisputeDependencyId | EnrichDependencyGuid | DiscloseVersionGuid
+    ) {
+        let price = reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
+        assert_eq!(price.schema, PRICE_WRITER);
+        assert_eq!(price.guid, None);
+        Some(price)
+    } else {
+        None
+    };
     let (binding, proof) = reg.registration_pins(&orders, &receipt).unwrap();
     let progress = proof.progress.get_or_init(Default::default);
     let mut slow = reg.writer_checks();
@@ -477,7 +568,12 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     // it runs the same cleanup as cancelling during verification.
     let id_read = reg.numeric_read(DEFAULT_CONTEXT, 7).unwrap();
     let mut pin = Pin::new(7, SchemaType::Avro, LONG, &schema.references);
-    pin.guid(old_guid, "orders").unwrap();
+    let lookup_guid = if during == DisputeTargetGuid {
+        Some(A)
+    } else {
+        old_guid
+    };
+    pin.guid(lookup_guid, "orders").unwrap();
     let pending = LiveComparison::arm(
         &slow,
         &binding,
@@ -553,9 +649,50 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
                             .any(|p| p.id == 8 && p.lease.strong_count() == 0)
                     );
                 }
-                DiscloseDependencyGuid => {
+                DiscloseDependencyId { agrees } => {
                     let doc = reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
-                    assert_eq!(doc.guid.as_deref(), Some(B));
+                    assert_eq!(
+                        doc.schema,
+                        if agrees { PRICE_WRITER } else { CHANGED_PRICE }
+                    );
+                    assert_eq!(doc.guid, None);
+                    winner.pins.check().unwrap();
+                    let result = winner.check(&reg);
+                    if agrees {
+                        result.unwrap();
+                    } else {
+                        assert!(
+                            matches!(&result, Err(RegistryError::WriterReference(source))
+                            if matches!(&**source, RegistryError::WriterConflict(name)
+                                if name == "schema ID 8")),
+                            "{result:?}"
+                        );
+                    }
+                }
+                DiscloseDependencyGuid | EnrichDependencyGuid | DiscloseVersionGuid => {
+                    let price = Subject::new("price");
+                    if during == DiscloseVersionGuid {
+                        let doc = reg.version(&price, Version::Latest, false).await.unwrap();
+                        assert_eq!(doc.guid.as_deref(), Some(B));
+                        let numeric = reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
+                        assert!(Arc::ptr_eq(warmed_price.as_ref().unwrap(), &numeric));
+                    } else {
+                        let numeric = if let Some(delayed) = delayed {
+                            guid_gate.release();
+                            delayed.await.unwrap().unwrap()
+                        } else {
+                            reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap()
+                        };
+                        assert_eq!(numeric.guid.as_deref(), Some(B));
+                        assert_eq!(numeric.schema, PRICE_WRITER);
+                        assert_eq!(
+                            reg.version(&price, Version::Number(1), false)
+                                .await
+                                .unwrap()
+                                .guid,
+                            None
+                        );
+                    }
                     winner.pins.check().unwrap();
                     let err = winner.check(&reg).unwrap_err();
                     assert!(
@@ -564,6 +701,38 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
                             if url.ends_with(PRICE) && message == VERSION_CONFLICT)),
                         "{err:?}"
                     );
+                }
+                DiscloseGlobal { agrees } => {
+                    // The numbered writer already named B. No ID or version
+                    // request enriches the dependency during this comparison.
+                    winner.check(&reg).unwrap();
+                    let doc = reg
+                        .schema_by_guid(Uuid::parse_str(B).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        doc.schema,
+                        if agrees { PRICE_WRITER } else { CHANGED_PRICE }
+                    );
+                    winner.pins.check().unwrap();
+                    let result = winner.check(&reg);
+                    if agrees {
+                        result.unwrap();
+                    } else {
+                        assert!(
+                            matches!(&result, Err(RegistryError::WriterReference(source))
+                            if matches!(&**source, RegistryError::WriterConflict(name)
+                                if name == "schema GUID")),
+                            "{result:?}"
+                        );
+                    }
+                }
+                DisputeTargetGuid => {
+                    guid_gate.release();
+                    let enriched = delayed.unwrap().await.unwrap().unwrap();
+                    assert_eq!(enriched.guid.as_deref(), Some(B));
+                    assert_eq!(enriched.schema, numeric_text);
+                    winner.pins.check().unwrap();
                 }
                 ReplaceTarget if replaces_slot => {
                     let old = VersionProof {
@@ -609,16 +778,29 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
         "never reached {checkpoint:?}"
     );
     let (updated_slot, updated_id, slot, claim) = peer.await.unwrap();
-    if during == Refresh {
-        assert_eq!(recover().await.unwrap(), Some(3));
-    }
-    let proof_retired = matches!(
+    let case = format!("{checkpoint:?}: {during:?}");
+    let proof_retired = !matches!(
         during,
-        DeleteDependency | DisputeDependencyId | DiscloseDependencyGuid
+        Refresh
+            | DiscloseDependencyId { agrees: true }
+            | DiscloseGlobal { agrees: true }
+            | ReplaceTarget
+    );
+    if !proof_retired && during != ReplaceTarget {
+        assert_eq!(recover().await.expect(&case), Some(3));
+    }
+    let price_reads = match during {
+        DeleteDependency | Refresh | ReplaceTarget | DiscloseGlobal { .. } | DisputeTargetGuid => 0,
+        DisputeDependencyId | EnrichDependencyGuid => 2,
+        _ => 1,
+    };
+    assert_eq!(
+        server.recorded.count("GET", PRICE_ID),
+        price_reads,
+        "{case}"
     );
     let slot_retired = proof_retired && checkpoint == WinnerCheck::Slot;
     let id_retired = proof_retired && checkpoint == WinnerCheck::Numeric;
-    let case = format!("{checkpoint:?}: {during:?}");
     assert_eq!(claim.strong_count() == 0, slot_retired, "{case}");
     assert_eq!(slot.strong_count() == 0, slot_retired, "{case}");
     if replaces_slot {
@@ -639,6 +821,20 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
         1 + usize::from(slot_retired),
         "{case}"
     );
+    if during == DisputeTargetGuid {
+        // Expiry also evicts the cache. Only a dispute prevents reporting
+        // the ID from another POST before an authoritative GET.
+        let other = Subject::new("other");
+        let err = reg.register(&other, &schema, false).await.unwrap_err();
+        assert!(
+            matches!(&err, RegistryError::WriterReference(source)
+            if matches!(&**source, RegistryError::WriterConflict(name)
+                if name == "schema ID 7")),
+            "{err:?}"
+        );
+        assert_eq!(server.recorded.count("POST", "/subjects/other/versions"), 1);
+        assert_eq!(server.recorded.count("GET", ID), 2);
+    }
     let after = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
     assert_eq!(
         Arc::ptr_eq(&updated_id.unwrap_or(numeric), &after),
@@ -647,7 +843,7 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     );
     assert_eq!(
         server.recorded.count("GET", ID),
-        1 + usize::from(id_retired || replaces_id),
+        1 + usize::from(id_retired || replaces_id) + usize::from(during == DisputeTargetGuid),
         "{case}"
     );
 }

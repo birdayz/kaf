@@ -155,7 +155,7 @@ impl RecoveryProgress {
             // comparing the alias and verifying the winner's dependencies.
             drop(known);
             drop(progress);
-            let fence = deferred
+            let mut fence = deferred
                 .agrees(&key.0, &winner.writer)
                 .then(|| winner.checked_fence(reg))
                 .flatten();
@@ -163,15 +163,27 @@ impl RecoveryProgress {
             if fence.is_some() {
                 reply_tests::after_winner_check(reply_tests::WinnerCheck::Numeric);
             }
-            let mut known = lock(inputs);
-            if known.revision(key) == revision {
+            loop {
+                let mut known = lock(inputs);
+                if known.revision(key) != revision {
+                    return;
+                }
                 if guid_conflict(&known) {
                     known.invalidate_numeric(key);
-                } else if !fence.is_some_and(|f| f.current(&known)) {
-                    known.expire_numeric(key);
+                    return;
+                }
+                match fence.as_ref().map(|f| f.status(&known)) {
+                    Some(FenceStatus::Current) => return,
+                    Some(FenceStatus::Changed) => {
+                        drop(known);
+                        fence = winner.checked_fence(reg);
+                    }
+                    _ => {
+                        known.expire_numeric(key);
+                        return;
+                    }
                 }
             }
-            return;
         }
         deferred.revision = known.expire_numeric(key).revision;
         progress.deferred = Some(Arc::new(deferred));
@@ -260,18 +272,15 @@ impl Receipt {
     fn checked_fence(&self, reg: &RegistryClient) -> Option<ReceiptFence<'_>> {
         let mut fence = ReceiptFence {
             receipt: self,
-            numeric: Vec::with_capacity(self.pins.numeric.len()),
             watches: Vec::with_capacity(self.incomplete.len() + usize::from(self.owner.is_some())),
         };
         {
             // Capture before checking: any new disclosure during the
             // unlocked proof must also be considered at the locked decision.
             let known = lock(&reg.protected_inputs);
-            for pin in &self.pins.numeric {
-                if let Some(stamp) = numeric_stamp(pin) {
-                    fence.numeric.push((pin, stamp));
-                }
-            }
+            // Receipt proof pins fence leases; typed import evidence is on
+            // the pending numeric pin of each dependency watch.
+            debug_assert!(self.pins.numeric.iter().all(|pin| pin.import.is_none()));
             for watch in self.incomplete.values().chain(&self.owner) {
                 fence.watches.push((watch, watch_stamp(watch, &known)?));
             }
@@ -359,23 +368,36 @@ fn watch_stamp(watch: &DependencyWatch, known: &ProtectedInputs) -> Option<Watch
 
 struct ReceiptFence<'a> {
     receipt: &'a Receipt,
-    numeric: Vec<(&'a NumericPin, NumericStamp)>,
     watches: Vec<(&'a DependencyWatch, WatchStamp)>,
+}
+
+enum FenceStatus {
+    Current,
+    Changed,
+    Stale,
 }
 
 impl ReceiptFence<'_> {
     // Only atomic reads and lookups of evidence for this receipt. Do not
     // resolve GUID owners or compare writer documents under the cache locks.
-    fn current(&self, known: &ProtectedInputs) -> bool {
-        self.receipt.leases_live()
-            && self
-                .numeric
-                .iter()
-                .all(|(pin, stamp)| numeric_stamp(pin) == Some(*stamp))
-            && self
-                .watches
-                .iter()
-                .all(|(watch, stamp)| watch_stamp(watch, known).as_ref() == Some(stamp))
+    fn status(&self, known: &ProtectedInputs) -> FenceStatus {
+        if !self.receipt.leases_live() {
+            return FenceStatus::Stale;
+        }
+        let mut changed = false;
+        for (watch, stamp) in &self.watches {
+            let Some(current) = watch_stamp(watch, known) else {
+                return FenceStatus::Stale;
+            };
+            changed |= current != *stamp;
+        }
+        // Retry only on progress: GUID/document cells fill once, spelling
+        // revisions are bounded, and replacement retires the original lease.
+        if changed {
+            FenceStatus::Changed
+        } else {
+            FenceStatus::Current
+        }
     }
 }
 
@@ -847,8 +869,24 @@ impl WriterChecks<'_> {
         // Charge aliases from this walk's first observation, not an earlier
         // row's submission or a compiler fallback saved on its pin.
         let mut aliases = HashMap::<_, (usize, HashSet<String>)>::new();
+        // Check a writer when the DFS returns to its siblings. A numeric
+        // alias may need compilation, and every descendant must already
+        // carry this walk's document rather than a prior row's submission.
+        let mut checks = Vec::<(usize, Subject, i32, Pin, DependencyEvidence)>::new();
         walk.expand(&schema.references, &subject.context, 0)?;
-        while let Some((r, context, depth, _)) = walk.stack.pop() {
+        loop {
+            if let Some((resume, ..)) = checks.last()
+                && *resume == walk.stack.len()
+            {
+                let (_, child, version, pin, evidence) = checks.pop().unwrap();
+                if !self.check_dependency(&child, version, pin, evidence, None)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let Some((r, context, depth, _)) = walk.stack.pop() else {
+                break;
+            };
             let child = Subject::parse(&r.subject, Some(&context));
             let key = (child.clone(), r.version);
             if !walk.enter(&(child.qualified(), r.version), depth)? {
@@ -916,6 +954,7 @@ impl WriterChecks<'_> {
             }
             // Qualified targets can agree while their literal bindings cost
             // different amounts. Always descend through the captured writer.
+            let resume = walk.stack.len();
             walk.expand(refs, &child.context, depth + 1)?;
             let pin = if let Some(previous) = previous {
                 previous
@@ -940,9 +979,7 @@ impl WriterChecks<'_> {
             } else {
                 Pin::new(evidence.id, kind, text, refs)
             };
-            if !self.check_dependency(&child, r.version, pin, evidence, None)? {
-                return Ok(false);
-            }
+            checks.push((resume, child, r.version, pin, evidence));
         }
         let (docs, _) = self.pinned_references(&schema.references, &subject.context)?;
         self.imports = docs.into();
@@ -1982,19 +2019,21 @@ impl WriterChecks<'_> {
             .transpose()?
             .flatten();
         if !earlier.is_empty() || alias.is_some() {
+            // The pin keeps the submission for identity checks. Compilation
+            // follows the verified document, which may coalesce duplicates.
+            let (_, _, children) = evidence.writer.binding();
             let refs = match resolved {
                 Some((dep, prior)) => closure(dep, prior),
                 // A newly discovered external alias needs its actual subtree,
                 // not just POSTs preflight skipped for a different version.
                 None if !earlier.is_empty()
-                    && !pin.references.is_empty()
+                    && !children.is_empty()
                     && !self.pins.contains_key(&(subject.clone(), version)) =>
                 {
                     return Ok(false);
                 }
                 None => {
-                    let (docs, true) = self.pinned_references(&pin.references, &subject.context)?
-                    else {
+                    let (docs, true) = self.pinned_references(children, &subject.context)? else {
                         return Ok(false);
                     };
                     docs
@@ -2210,62 +2249,76 @@ impl Drop for LiveComparison<'_> {
         let winner = progress.as_ref().and_then(|p| p.winner.clone());
         let mut versions = self.version.map(|_| lock(&self.request.versions));
         let mut compared = None;
-        let (number, mut slot, changed_id) = loop {
-            let number = self.version.filter(|&n| {
-                versions
-                    .as_ref()
-                    .is_some_and(|store| self.current(store, n))
-            });
-            let Some(entry) = number.and_then(|n| versions.as_mut()?.entries.get_mut(&n)) else {
-                break (number, Disclosure::Compatible, false);
-            };
-            if entry.id != self.key.1 {
-                break (number, Disclosure::Compatible, true);
-            }
-            if !entry.agrees(self.key.1, self.guid) {
-                break (number, Disclosure::Conflict, false);
-            }
-            let prior = entry.observed();
-            let mut slot = self
-                .reported
-                .compare(&self.key.0, Self::slot_binding(&prior));
-            if slot == Disclosure::Unverified {
-                slot = self.slot_alias.unwrap_or(slot);
-            }
-            if slot == Disclosure::Unverified
-                && compared.is_none()
-                && let Some(winner) = &winner
-            {
-                self.claim = Some(Arc::downgrade(&entry.claim));
-                drop(versions);
-                drop(progress.take());
-                let fence = self.prove_winner_alias(&prior, winner);
-                #[cfg(test)]
-                if fence.is_some() {
-                    reply_tests::after_winner_check(reply_tests::WinnerCheck::Slot);
-                }
-                // Changes under the same Avro claim already proved writer
-                // equivalence. Keep either verdict across those changes;
-                // current() excludes a replaced claim on the next pass.
-                compared = Some(fence);
-                versions = Some(lock(&self.request.versions));
-                continue;
-            }
-            if slot == Disclosure::StandaloneOnly {
-                entry.set_scope(JsonScope::StandaloneOnly);
-            }
-            break (number, slot, false);
-        };
         let inputs = &self.reg.protected_inputs;
-        let mut known = lock(inputs);
-        if slot == Disclosure::Unverified
-            && compared
-                .as_ref()
-                .and_then(Option::as_ref)
-                .is_some_and(|f| f.current(&known))
-        {
-            slot = Disclosure::Compatible;
-        }
+        let (number, slot, changed_id, mut known) = 'compare: loop {
+            let (number, mut slot, changed_id) = 'slot: {
+                let number = self.version.filter(|&n| {
+                    versions
+                        .as_ref()
+                        .is_some_and(|store| self.current(store, n))
+                });
+                let Some(entry) = number.and_then(|n| versions.as_mut()?.entries.get_mut(&n))
+                else {
+                    break 'slot (number, Disclosure::Compatible, false);
+                };
+                if entry.id != self.key.1 {
+                    break 'slot (number, Disclosure::Compatible, true);
+                }
+                if !entry.agrees(self.key.1, self.guid) {
+                    break 'slot (number, Disclosure::Conflict, false);
+                }
+                let prior = entry.observed();
+                let mut slot = self
+                    .reported
+                    .compare(&self.key.0, Self::slot_binding(&prior));
+                if slot == Disclosure::Unverified {
+                    slot = self.slot_alias.unwrap_or(slot);
+                }
+                if slot == Disclosure::Unverified
+                    && compared.is_none()
+                    && let Some(winner) = &winner
+                {
+                    self.claim = Some(Arc::downgrade(&entry.claim));
+                    drop(versions);
+                    drop(progress.take());
+                    let fence = self.prove_winner_alias(&prior, winner);
+                    #[cfg(test)]
+                    if fence.is_some() {
+                        reply_tests::after_winner_check(reply_tests::WinnerCheck::Slot);
+                    }
+                    // Changes under the same Avro claim already proved writer
+                    // equivalence. Keep either verdict across those changes;
+                    // current() excludes a replaced claim on the next pass.
+                    compared = Some(fence);
+                    versions = Some(lock(&self.request.versions));
+                    continue 'compare;
+                }
+                if slot == Disclosure::StandaloneOnly {
+                    entry.set_scope(JsonScope::StandaloneOnly);
+                }
+                (number, slot, false)
+            };
+            let known = lock(inputs);
+            if slot == Disclosure::Unverified
+                && let Some(fence) = compared.as_ref().and_then(Option::as_ref)
+            {
+                match fence.status(&known) {
+                    FenceStatus::Current => slot = Disclosure::Compatible,
+                    FenceStatus::Changed => {
+                        // The comparison still applies to this claim, but
+                        // its dependencies must be checked on the new evidence.
+                        let receipt = fence.receipt;
+                        drop(known);
+                        drop(versions);
+                        compared = Some(receipt.checked_fence(self.reg));
+                        versions = Some(lock(&self.request.versions));
+                        continue 'compare;
+                    }
+                    FenceStatus::Stale => {}
+                }
+            }
+            break (number, slot, changed_id, known);
+        };
         let mut id = Disclosure::Compatible;
         if let Some(revision) = self.revision
             && known.revision(&self.key) == revision

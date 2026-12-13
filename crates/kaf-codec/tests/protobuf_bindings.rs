@@ -365,3 +365,200 @@ async fn assert_stored_protobuf_budget(cached_get: bool) {
         }
     }
 }
+
+fn layer(name: &str, child: &str, child_type: &str, edges: usize) -> NewSchema {
+    let import = format!("{child}.proto");
+    proto(
+        &format!(r#"syntax="proto3"; import "{import}"; message {name} {{ {child_type} v=1; }}"#),
+        vec![pin(&import, child, 1); edges],
+    )
+}
+
+fn register(subject: &str, id: i32, schema: &NewSchema) -> Route {
+    route(
+        "POST",
+        &format!("/subjects/{subject}/versions"),
+        200,
+        &version_reply(subject, id, schema),
+    )
+}
+
+async fn assert_root_budget(
+    mut plan: kaf_codec::registry::WriterChecks<'_>,
+    mock: &Mock,
+    root: &NewSchema,
+    allowed: bool,
+    case: &str,
+) {
+    use kaf_codec::RegistryError;
+    let result = plan.register(&Subject::new("root"), root, false).await;
+    if allowed {
+        assert_eq!(result.unwrap_or_else(|e| panic!("{case}: {e:?}")).id, 4);
+    } else {
+        assert!(
+            matches!(&result, Err(RegistryError::WriterReference(source))
+            if matches!(source.as_ref(), RegistryError::ReferenceLimit)),
+            "{case}: {result:?}"
+        );
+    }
+    assert_eq!(
+        mock.recorded.count("POST", "/subjects/root/versions"),
+        usize::from(allowed),
+        "{case}"
+    );
+}
+
+#[tokio::test]
+async fn shared_subtree_budget_with_a_known_sibling_first() {
+    assert_shared_subtree_budget(false).await;
+}
+
+#[tokio::test]
+async fn shared_subtree_budget_with_a_normalized_sibling_first() {
+    assert_shared_subtree_budget(true).await;
+}
+
+async fn assert_shared_subtree_budget(wrapper_first: bool) {
+    let mut parent = proto(
+        r#"syntax="proto3"; import "middle.proto"; import "wrapper.proto";
+           message Root { Middle mid=1; Wrapper wrapped=2; }"#,
+        vec![
+            pin("middle.proto", "middle", 1),
+            pin("wrapper.proto", "wrapper", 1),
+        ],
+    );
+    if wrapper_first {
+        parent.references.reverse();
+    }
+    // Two root edges, one wrapper edge, and one shared list of leaf edges.
+    for extra in [1, 0] {
+        let stored_edges = 1024 - 3 + extra;
+        let submitted = layer("Middle", "left", "Left", 1);
+        let stored = layer("Middle", "left", "Left", stored_edges);
+        let latest = layer("Wrapper", "middle", "Middle", 1);
+        let mut numbered = latest.clone();
+        numbered.schema.push('\n');
+        let mock = serve(vec![
+            get("left", 1, &proto(LEFT, vec![])),
+            register("middle", 2, &submitted),
+            get("middle", 2, &stored),
+            route(
+                "GET",
+                "/subjects/wrapper/versions/latest",
+                200,
+                &version_reply("wrapper", 3, &latest),
+            ),
+            get("wrapper", 3, &numbered),
+            register("root", 4, &parent),
+        ])
+        .await;
+        let reg = client(&mock);
+        let mut plan = reg.writer_checks();
+        let middle = Subject::new("middle");
+        plan.register(&middle, &submitted, false).await.unwrap();
+        assert_eq!(
+            reg.version(&middle, Version::Number(1), false)
+                .await
+                .unwrap()
+                .references
+                .len(),
+            stored_edges
+        );
+        reg.version(&Subject::new("wrapper"), Version::Latest, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.recorded.count("GET", "/subjects/wrapper/versions/1"),
+            0
+        );
+        let case = format!("wrapper_first={wrapper_first} stored_edges={stored_edges}");
+        assert_root_budget(plan, &mock, &parent, extra == 0, &case).await;
+        assert_eq!(
+            mock.recorded.count("GET", "/subjects/wrapper/versions/1"),
+            1,
+            "{case}"
+        );
+        for subject in ["left", "middle"] {
+            assert_eq!(
+                mock.recorded
+                    .count("GET", &format!("/subjects/{subject}/versions/1")),
+                1,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn numeric_alias_budget_uses_disclosed_edges_and_the_refreshed_child() {
+    let (lower, middle) = (Subject::new("lower"), Subject::new("middle"));
+    let parent = proto(
+        r#"syntax="proto3"; import "lower.proto"; import "middle.proto";
+           message Root { Lower lower=1; Middle mid=2; }"#,
+        vec![
+            pin("lower.proto", "lower", 1),
+            pin("middle.proto", "middle", 1),
+        ],
+    );
+    // At submission the two lists have exactly 1,024 edges. A later
+    // numeric spelling forces compilation. Shrink the lower list too:
+    // even when Middle comes first it needs the refreshed descendant.
+    for (initial, stored_edges, allowed) in [
+        (1, 1021, false),
+        (1, 1020, true),
+        (1, 1, true),
+        (1023, 1020, true),
+    ] {
+        let mut parent = parent.clone();
+        if initial > 1 {
+            parent.references.reverse();
+        }
+        let initial_child = layer("Lower", "left", "Left", initial);
+        let refreshed_child = layer("Lower", "left", "Left", 2);
+        let submitted = layer("Middle", "lower", "Lower", 1024 - initial);
+        let stored = layer("Middle", "lower", "Lower", stored_edges);
+        let mut numeric = stored.clone();
+        numeric.schema.push('\n');
+        let mock = serve(vec![
+            get("left", 1, &proto(LEFT, vec![])),
+            register("lower", 2, &initial_child),
+            get("lower", 2, &refreshed_child),
+            register("middle", 3, &stored),
+            route(
+                "GET",
+                "/schemas/ids/3",
+                200,
+                &version_reply("middle", 3, &numeric),
+            ),
+            register("root", 4, &parent),
+        ])
+        .await;
+        let reg = client(&mock);
+        let mut plan = reg.writer_checks();
+        plan.register(&lower, &initial_child, false).await.unwrap();
+        plan.register(&middle, &submitted, false).await.unwrap();
+        assert_eq!(
+            reg.version(&lower, Version::Number(1), false)
+                .await
+                .unwrap()
+                .references
+                .len(),
+            2
+        );
+        assert_eq!(
+            reg.schema_by_id(".", 3).await.unwrap().schema,
+            numeric.schema
+        );
+        assert_root_budget(
+            plan,
+            &mock,
+            &parent,
+            allowed,
+            &format!("initial={initial} stored_edges={stored_edges}"),
+        )
+        .await;
+        assert_eq!(mock.recorded.count("GET", "/subjects/lower/versions/1"), 1);
+        assert_eq!(mock.recorded.count("GET", "/subjects/middle/versions/1"), 0);
+        assert_eq!(mock.recorded.count("GET", "/schemas/ids/3"), 1);
+    }
+}
