@@ -215,3 +215,95 @@ async fn check_unvisited_sibling(lookup_alias: bool, replace: bool) {
     }
     assert_requests(&mock, &calls, &body);
 }
+
+// Cancel a lookup that still needs Price only after its peer has finished
+// comparing both Avro spellings and published the receipt's import proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias() {
+    let orders = Subject::new("orders");
+    let (schema, numeric) = avro_order("shop.Price", "price");
+    let body = avro_body(&schema);
+    for field in ["price", "cost"] {
+        let numeric = numeric.to_string();
+        let slow_reply = order_replies(&avro_order("Price", field).1).1.to_string();
+        let winning_reply = order_replies(&avro_order("Price", "price").1).1.to_string();
+        let (price, currency) = avro_imports();
+        let (lookup_gate, hold_lookup) = response_gate();
+        let (price_gate, hold_price) = response_gate();
+        let mock = serve_with(move |method, path, _, _| match (method, path) {
+            ("POST", REGISTER) => (200, r#"{"id":7}"#.into(), vec![]),
+            ("POST", LOOKUP) => {
+                let reply = if hold_lookup() {
+                    &slow_reply
+                } else {
+                    &winning_reply
+                };
+                (200, reply.clone(), vec![])
+            }
+            ("GET", ORDER_ID) => (200, numeric.clone(), vec![]),
+            ("GET", PRICE) => {
+                hold_price();
+                (200, price.to_string(), vec![])
+            }
+            ("GET", CURRENCY) => (200, currency.to_string(), vec![]),
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&mock.url);
+        let receipt = reg.register(&orders, &schema, false).await.unwrap();
+        assert_eq!((receipt.id, receipt.version), (7, None));
+        let copy = receipt.clone();
+        let mut slow = Box::pin(reg.registration_version(&orders, &schema, false, &receipt));
+        tokio::select! {
+            result = &mut slow => panic!("lookup ended before the ID read: {result:?}"),
+            () = lookup_gate.started() => {}
+        }
+        assert_eq!(
+            reg.schema_by_id(".", 7).await.unwrap().schema,
+            schema.schema
+        );
+        lookup_gate.release();
+        tokio::select! {
+            result = &mut slow => panic!("lookup ended before waiting for Price: {result:?}"),
+            () = price_gate.started() => {}
+        }
+        assert_eq!(
+            reg.registration_version(&orders, &schema, false, &copy)
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        let mut calls = vec![
+            ("POST", REGISTER),
+            ("POST", LOOKUP),
+            ("GET", ORDER_ID),
+            ("GET", PRICE),
+            ("POST", LOOKUP),
+            ("GET", PRICE),
+            ("GET", CURRENCY),
+        ];
+        assert_requests(&mock, &calls, &body);
+        drop(slow);
+        price_gate.release();
+
+        let after = reg
+            .registration_version(&orders, &schema, false, &copy)
+            .await;
+        if field == "price" {
+            assert_eq!(after.unwrap(), Some(3));
+            calls.push(("POST", LOOKUP));
+        } else {
+            // The contradiction can also retire the numbered slot. Check
+            // numeric expiry separately, by requiring another ID GET.
+            let err = after.unwrap_err();
+            assert!(err.is_writer_error() && !err.is_lookup_miss(), "{err:?}");
+            assert_requests(&mock, &calls, &body);
+            calls.push(("GET", ORDER_ID));
+        }
+        assert_eq!(
+            reg.schema_by_id(".", 7).await.unwrap().schema,
+            schema.schema
+        );
+        assert_requests(&mock, &calls, &body);
+    }
+}

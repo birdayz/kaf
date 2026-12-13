@@ -1049,60 +1049,13 @@ struct NumericPin {
     import: Option<Arc<NumericImport>>,
 }
 
-// A POST can be the first document for an ID or GUID. Keep its actual
-// spelling only for import checks: it neither satisfies a GET nor certifies
-// the caller's (possibly different) writer.
-struct JsonDisclosure {
-    context: Arc<str>,
-    text: Arc<str>,
-    references: Option<Arc<[Reference]>>,
-}
-
-impl fmt::Debug for JsonDisclosure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JsonDisclosure").finish_non_exhaustive()
-    }
-}
-
-impl JsonDisclosure {
-    fn restricts(
-        &self,
-        context: &str,
-        (kind, text, refs): (SchemaType, &str, &[Reference]),
-    ) -> bool {
-        kind == SchemaType::Json && self.restricts_json(context, text, Some(refs))
-    }
-
-    fn restricts_post(&self, other: &Self) -> bool {
-        self.restricts_json(&other.context, &other.text, other.references.as_deref())
-    }
-
-    // Only compare bindings that both replies supplied. Never substitute
-    // a caller's references for an omission in a registration receipt.
-    fn restricts_json(&self, context: &str, text: &str, refs: Option<&[Reference]>) -> bool {
-        self.text.as_ref() != text
-            && self
-                .references
-                .as_deref()
-                .zip(refs)
-                .is_none_or(|(a, b)| identity::same_imports(&self.context, a, context, b))
-            && WriterEvidence {
-                kind: Some(SchemaType::Json),
-                text: Some(&self.text),
-                references: None,
-            }
-            .compare(context, (SchemaType::Json, text, &[]))
-                == mutation::Disclosure::StandaloneOnly
-    }
-}
-
 // Accepted spellings already agree as standalone writers. Only JSON can
 // distinguish that from import equivalence. Keep a single immutable witness
 // and record if any spelling in this revision requires the standalone base.
 #[derive(Default, Debug)]
 struct NumericDocuments {
     first: OnceLock<NumericWriter>,
-    post: OnceLock<Arc<JsonDisclosure>>,
+    posts: identity::JsonSpellings,
     standalone_only: AtomicBool,
 }
 
@@ -1111,7 +1064,7 @@ struct NumericImport {
     context: Arc<str>,
     expected: TypedWriter,
     matches: OnceLock<bool>,
-    post_restricts: OnceLock<bool>,
+    post_revision: AtomicU64,
 }
 
 impl NumericPin {
@@ -1120,7 +1073,7 @@ impl NumericPin {
             context: context.clone(),
             expected: expected.clone(),
             matches: Default::default(),
-            post_restricts: Default::default(),
+            post_revision: Default::default(),
         }));
     }
 
@@ -1136,11 +1089,11 @@ impl NumericPin {
                         .matches
                         .get_or_init(|| import.expected.matches(&import.context, first.binding()))
                 })
-                || self.documents.post.get().is_some_and(|post| {
-                    *import
-                        .post_restricts
-                        .get_or_init(|| post.restricts(&import.context, import.expected.binding()))
-                }))
+                || self.documents.posts.restricts(
+                    &import.context,
+                    import.expected.binding(),
+                    &import.post_revision,
+                ))
         {
             return Err(conflict());
         }
@@ -1873,6 +1826,45 @@ impl NumericWriter {
 }
 
 impl ProtectedInputs {
+    // Every accepted ID GET and certification, including a losing concurrent
+    // reply, must carry the same spelling evidence to the verified GUID. A
+    // GUID-less reply cannot retract an earlier successful verification.
+    fn publish_writer(
+        &mut self,
+        key: &LocalId,
+        guid: Option<Uuid>,
+        writer: Fingerprint,
+        document: NumericWriter,
+    ) -> &mut NumericAuthority {
+        let guid = guid.or_else(|| self.cached_guid(key));
+        let state = self.numeric.entry(key.clone()).or_default();
+        let initial = state.writer.get_or_insert(writer);
+        let docs = state.documents.get_or_insert_default();
+        let binding = document.binding();
+        if binding.0 == SchemaType::Json {
+            let restricted = match docs.first.get() {
+                Some(first) => {
+                    *initial != writer
+                        && JsonScope::from_spelling(binding.0, first.binding().1, binding.1)
+                            == JsonScope::StandaloneOnly
+                }
+                None => docs.posts.restricts(&key.0, binding, &Default::default()),
+            };
+            if restricted {
+                docs.standalone_only.store(true, Ordering::Release);
+            }
+            if let Some(global) = guid.or(state.verified).and_then(|g| self.global.get(&g)) {
+                global.observe_numeric(
+                    &key.0,
+                    binding,
+                    docs.standalone_only.load(Ordering::Acquire),
+                );
+            }
+        }
+        docs.first.get_or_init(|| document);
+        state
+    }
+
     // The retained typed file writer of a registration, as a spelling to
     // compare against when no numeric document is readable. Unlike
     // `numeric_writer` it is not independent evidence, so a contradiction
@@ -2538,29 +2530,6 @@ impl NumericAuthority {
             let _ = watch.value.set(guid);
         }
         watch
-    }
-
-    // Called under the publication lock for every accepted GET or
-    // certification, not just the reply selected for the by-ID cache.
-    fn publish_writer(&mut self, writer: Fingerprint, document: NumericWriter) {
-        let initial = self.writer.get_or_insert(writer);
-        let docs = self.documents.get_or_insert_default();
-        if let Some(first) = docs.first.get() {
-            let (kind, prior, _) = first.binding();
-            if *initial != writer
-                && JsonScope::from_spelling(kind, prior, document.binding().1)
-                    == JsonScope::StandaloneOnly
-            {
-                docs.standalone_only.store(true, Ordering::Release);
-            }
-        } else {
-            if let Some(post) = docs.post.get()
-                && post.restricts(&post.context, document.binding())
-            {
-                docs.standalone_only.store(true, Ordering::Release);
-            }
-            let _ = docs.first.set(document);
-        }
     }
 
     fn standalone_only(&self) -> bool {
@@ -3598,13 +3567,13 @@ impl RegistryClient {
             return Err(self.guid_conflict(g));
         }
         let denied = !known.by_id.contains_key(&key);
-        let state = known.numeric.entry(key.clone()).or_default();
+        let state =
+            known.publish_writer(&key, guid, writer, NumericWriter::Certified(typed.clone()));
         if let Some(proof) = proof {
             state
                 .typed
                 .get_or_insert_with(|| proof.root().typed.clone());
         }
-        state.publish_writer(writer, NumericWriter::Certified(typed.clone()));
         if denied
             && let Some(cached) = identity.as_ref().and_then(|v| v.cached.as_ref())
             && cached.info.schema_type == schema.schema_type
@@ -4217,19 +4186,13 @@ impl RegistryClient {
         if known.numeric_conflict(&key, guid, writer, &schema, None) {
             return Err(self.numeric_conflict(id));
         }
-        if schema.schema_type == SchemaType::Json
-            && let Some(global) = guid.and_then(|g| known.global.get(&g))
-        {
-            global.observe_numeric(&key.0, &schema);
-        }
         // An omitted GUID cannot retract one already published by a peer.
         // Even a reply that cannot replace the cache supplies a spelling.
         let replace = known
             .by_id
             .get(&key)
             .is_none_or(|s| s.guid.is_none() && guid.is_some());
-        let state = known.numeric.entry(key.clone()).or_default();
-        state.publish_writer(writer, NumericWriter::Id(schema.clone()));
+        let state = known.publish_writer(&key, guid, writer, NumericWriter::Id(schema.clone()));
         if replace {
             #[cfg(test)]
             before_insert();

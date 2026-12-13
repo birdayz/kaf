@@ -370,19 +370,14 @@ impl ProtectedInputs {
         comparison: Disclosure,
     ) {
         let Some(text) = reported.text else { return };
-        let kind = reported
-            .kind
-            .or_else(|| {
-                let docs = self.numeric.get(key)?.documents.as_ref()?;
-                docs.first
-                    .get()
-                    .map(|writer| writer.binding().0)
-                    .or_else(|| docs.post.get().map(|_| SchemaType::Json))
-            })
-            .or_else(|| self.global.get(&guid?)?.kind());
-        if kind != Some(SchemaType::Json) && comparison != Disclosure::StandaloneOnly {
+        // Omitted kind is not evidence against a JSON import. The actual
+        // text may be our only observation until the first numeric GET.
+        if reported.kind.is_some_and(|kind| kind != SchemaType::Json) {
             return;
         }
+        let Some(spelling) = identity::JsonSpelling::new(&key.0, text, reported.references) else {
+            return;
+        };
         let docs = self
             .numeric
             .entry(key.clone())
@@ -392,20 +387,10 @@ impl ProtectedInputs {
         if comparison == Disclosure::StandaloneOnly {
             docs.standalone_only.store(true, Ordering::Release);
         }
-        if docs.first.get().is_some() && guid.is_none() {
-            return;
+        docs.posts.record(spelling);
+        if let Some(guid) = guid {
+            self.global.entry(guid).or_default().posts.record(spelling);
         }
-        let json = Arc::new(JsonDisclosure {
-            context: key.0.as_str().into(),
-            text: text.into(),
-            references: reported.references.map(Arc::from),
-        });
-        if docs.first.get().is_none()
-            && docs.post.get_or_init(|| json.clone()).restricts_post(&json)
-        {
-            docs.standalone_only.store(true, Ordering::Release);
-        }
-        self.note_guid_spelling(guid, &json);
     }
 }
 

@@ -2,6 +2,203 @@
 //! because the registry assigned both writers to the same subject.
 use super::*;
 
+const ID: &str = "/schemas/ids/7";
+
+/// The lookup can contradict the numeric GET before it agrees with the
+/// receipt. It cannot revoke a replacement read after a separate dispute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_checks_the_disclosed_guid_even_when_the_receipt_rejects_it() {
+    #[derive(Debug, PartialEq)]
+    enum Race {
+        None,
+        RefillId,
+        CompetingVersion,
+        RefillVersion,
+    }
+    for (guid, race) in [
+        (A, Race::None),
+        (B, Race::None),
+        (B, Race::RefillId),
+        (B, Race::CompetingVersion),
+        (B, Race::RefillVersion),
+    ] {
+        let refill = race == Race::RefillId;
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("GET", ID) => json!({"schemaType":"JSON", "schema":"{}", "guid":A}),
+                ("GET", NUMBERED) => {
+                    let mut other = order();
+                    other["id"] = json!(9);
+                    other
+                }
+                ("GET", "/schemas/ids/9") => json!({"schemaType":"JSON", "schema":"{}"}),
+                ("GET", REGISTER) => json!([2]),
+                ("POST", REGISTER) => json!({"id":7, "guid":A}),
+                ("POST", LOOKUP) => {
+                    hold();
+                    let mut found = order();
+                    found["guid"] = json!(guid);
+                    found
+                }
+                ("POST", "/subjects/conflict/versions") => json!({"id":7, "guid":B}),
+                ("POST", "/subjects/probe/versions") => json!({"id":7}),
+                _ => return (403, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let selector = SchemaSelector::Id(7);
+        let read = || enc.resolve("orders", &selector, false, None);
+        let mut held = read().await.unwrap();
+        assert_eq!(held.info.guid.as_deref(), Some(A));
+        let frame = enc.encode(&held, &json!({})).unwrap();
+        let orders = Subject::new("orders");
+        let file = NewSchema::new(SchemaType::Json, "{}");
+        let receipt = reg.register(&orders, &file, false).await.unwrap();
+        let (result, slot) = tokio::join!(
+            reg.registration_version(&orders, &file, false, &receipt),
+            async {
+                gate.started().await;
+                if refill {
+                    reg.register(&Subject::new("conflict"), &file, false)
+                        .await
+                        .unwrap_err();
+                    held.validate_writer().unwrap_err();
+                    held = read().await.unwrap();
+                }
+                let mut slot = None;
+                if matches!(race, Race::CompetingVersion | Race::RefillVersion) {
+                    let selector = SchemaSelector::parse("orders@3", None).unwrap();
+                    let read = || enc.resolve("orders", &selector, false, None);
+                    let mut other = read().await.unwrap();
+                    if race == Race::RefillVersion {
+                        assert_eq!(reg.versions(&orders, false).await.unwrap(), [2]);
+                        other.validate_writer().unwrap_err();
+                        other = read().await.unwrap();
+                    }
+                    other.validate_writer().unwrap();
+                    slot = Some(other);
+                }
+                assert_eq!(enc.encode(&held, &json!({})).unwrap(), frame);
+                gate.release();
+                slot
+            }
+        );
+        let why = format!("lookup={guid}, race={race:?}");
+        if let Some(slot) = slot {
+            assert_eq!(
+                slot.validate_writer().is_ok(),
+                race == Race::RefillVersion,
+                "{why}"
+            );
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/9"), 1);
+        }
+        if guid == A {
+            assert_eq!(result.unwrap(), Some(3));
+        } else {
+            assert!(result.unwrap_err().is_writer_error(), "{why}");
+        }
+        let survives = refill || guid == A;
+        assert_eq!(held.validate_writer().is_ok(), survives, "{why}");
+        // A disagreement is stronger than eviction: an unrelated ID-only
+        // response must not reauthorize this ID without a new numeric GET.
+        let probe = reg.register(&Subject::new("probe"), &file, false).await;
+        if survives {
+            assert_eq!(probe.unwrap().id, 7);
+        } else {
+            assert!(
+                matches!(&probe, Err(RegistryError::WriterReference(source))
+                if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == "schema ID 7")),
+                "{why}: {probe:?}"
+            );
+        }
+        assert_eq!(server.recorded.count("GET", ID), 1 + usize::from(refill));
+        let fresh = read().await.unwrap();
+        assert_eq!(enc.encode(&fresh, &json!({})).unwrap(), frame);
+        assert_eq!(held.validate_writer().is_ok(), survives, "{why}");
+        assert_eq!(server.recorded.count("GET", ID), 1 + usize::from(guid != A));
+        assert_eq!(server.recorded.count("POST", LOOKUP), 1);
+    }
+}
+
+/// Removing Price invalidates the plan, not the independent observation of
+/// the root writer. The lookup must still retire precisely a conflicting ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_dependency_does_not_hide_the_lookup_writer() {
+    const PRICE: &str = "/subjects/price/versions/1";
+    const TEXT: &str = r#"{"$ref":"price.json"}"#;
+    for recovery in [false, true] {
+        for changed in [false, true] {
+            let (gate, hold) = response_gate();
+            let mut file = NewSchema::new(SchemaType::Json, TEXT);
+            file.references.push(Reference {
+                name: "price.json".into(),
+                subject: "price".into(),
+                version: 1,
+            });
+            let numeric = json!({"schemaType":"JSON", "schema":TEXT, "references":file.references});
+            let server = serve_with(move |method, path, _, _| {
+                let reply = match (method, path) {
+                    ("GET", ID) => numeric.clone(),
+                    ("GET", PRICE) => json!({"subject":"price", "id":4, "version":1, "schemaType":"JSON", "schema":"{}"}),
+                    ("GET", "/subjects/price/versions") => json!([2]),
+                    ("POST", REGISTER) => json!({"id":7}),
+                    ("POST", LOOKUP) => {
+                        hold();
+                        let mut found = order();
+                        if !changed {
+                            found["schema"] = json!(TEXT);
+                            found["references"] = numeric["references"].clone();
+                        }
+                        found
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, reply.to_string(), vec![])
+            })
+            .await;
+            let reg = client(&server.url);
+            let orders = Subject::new("orders");
+            let price = Subject::new("price");
+            let before = reg.schema_by_id(".", 7).await.unwrap();
+            reg.version(&price, Version::Number(1), false)
+                .await
+                .unwrap();
+            let lookup = async {
+                if recovery {
+                    let receipt = reg.register(&orders, &file, false).await.unwrap();
+                    reg.registration_version(&orders, &file, false, &receipt)
+                        .await
+                } else {
+                    reg.lookup(&orders, &file, false)
+                        .await
+                        .map(|row| Some(row.version))
+                }
+            };
+            let (result, ()) = tokio::join!(lookup, async {
+                gate.started().await;
+                assert_eq!(reg.versions(&price, false).await.unwrap(), [2]);
+                gate.release();
+            });
+            let why = format!("recovery={recovery}, changed={changed}");
+            assert!(
+                matches!(&result, Err(RegistryError::WriterReference(source))
+                if matches!(source.as_ref(), RegistryError::InvalidResponse { url, .. } if url.ends_with(PRICE))),
+                "{why}: {result:?}"
+            );
+            assert_eq!(server.recorded.count("GET", ID), 1);
+            let after = reg.schema_by_id(".", 7).await.unwrap();
+            assert_eq!(Arc::ptr_eq(&before, &after), !changed, "{why}");
+            assert_eq!(server.recorded.count("GET", ID), 1 + usize::from(changed));
+            assert_eq!(server.recorded.count("GET", PRICE), 1);
+            assert_eq!(server.recorded.count("POST", LOOKUP), 1);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_empty_list_retires_only_the_earlier_id_only_writer() {
     const INT: &str = r#""int""#;

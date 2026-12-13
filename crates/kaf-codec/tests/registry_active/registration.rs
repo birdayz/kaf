@@ -1227,6 +1227,16 @@ impl AliasSource {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RetryBoundary {
+    Grandchild,
+    FirstChild,
+    NewNumericRevision,
+    IncompatibleGuid(usize),
+}
+
+const DISPUTING_LOOKUP: &str = "/subjects/other";
+
 /// Price is known before Currency is denied or the recovery is dropped.
 /// Its publication isn't a removal, but the client must retain both fences.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1242,7 +1252,7 @@ async fn a_cold_avro_receipt_retries_an_interrupted_graph_without_losing_pins() 
     ] {
         for cancel in [false, true] {
             for removed in [None, Some(("price", PRICE)), Some(("currency", CURRENCY))] {
-                check_interrupted_graph(source, cancel, removed).await;
+                check_interrupted_graph(source, cancel, removed, RetryBoundary::Grandchild).await;
             }
         }
     }
@@ -1265,11 +1275,59 @@ async fn a_cold_avro_receipt_rechecks_the_interrupted_numeric_alias() {
                 lookup,
                 refill,
             };
-            check_interrupted_graph(source, cancel, None).await;
+            check_interrupted_graph(source, cancel, None, RetryBoundary::Grandchild).await;
         }
     }
     for cancel in [false, true] {
-        check_interrupted_graph(AliasSource::ChangedLookupGuid, cancel, None).await;
+        check_interrupted_graph(
+            AliasSource::ChangedLookupGuid,
+            cancel,
+            None,
+            RetryBoundary::Grandchild,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_avro_receipt_checks_the_first_interrupted_child() {
+    for field in ["price", "cost"] {
+        let source = AliasSource::LateNumeric {
+            field,
+            lookup: "price",
+            refill: None,
+        };
+        for cancel in [false, true] {
+            check_interrupted_graph(source, cancel, None, RetryBoundary::FirstChild).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_avro_receipt_cannot_cross_a_second_numeric_revision() {
+    let source = AliasSource::LateNumeric {
+        field: "price",
+        lookup: "price",
+        refill: Some("price"),
+    };
+    check_interrupted_graph(source, false, None, RetryBoundary::NewNumericRevision).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_avro_receipt_rechecks_a_guid_learned_by_the_interrupted_lookup() {
+    let source = AliasSource::LateNumeric {
+        field: "price",
+        lookup: "price",
+        refill: None,
+    };
+    for variant in [0, 1] {
+        check_interrupted_graph(
+            source,
+            false,
+            None,
+            RetryBoundary::IncompatibleGuid(variant),
+        )
+        .await;
     }
 }
 
@@ -1278,6 +1336,7 @@ async fn interrupted_graph_registry(
     writer: &Value,
     alias: &Value,
     refill: Option<&Value>,
+    boundary: RetryBoundary,
 ) -> (Mock, ResponseGate, ResponseGate) {
     let lookup_alias = source == AliasSource::Lookup;
     let found = order_replies(if lookup_alias { alias } else { writer }).1;
@@ -1286,6 +1345,14 @@ async fn interrupted_graph_registry(
     let (gate, hold) = response_gate();
     let numeric = std::sync::Mutex::new(Some(alias.to_string()));
     let next = refill.unwrap_or(alias).to_string();
+    let guid_path = format!("/schemas/guids/{A}");
+    let global = match boundary {
+        RetryBoundary::IncompatibleGuid(variant) => {
+            incompatible_order_bindings(writer)[variant].to_string()
+        }
+        _ => String::new(),
+    };
+    let child = interrupted_child(boundary);
     let mock = serve_with(move |method, path, _, _| match (method, path) {
         ("POST", REGISTER) => (200, r#"{"id":7}"#.into(), vec![]),
         ("POST", LOOKUP) => {
@@ -1300,12 +1367,17 @@ async fn interrupted_graph_registry(
             let initial = numeric.lock().unwrap().take();
             (200, initial.unwrap_or_else(|| next.clone()), vec![])
         }
-        ("GET", PRICE) => (200, price.to_string(), vec![]),
-        ("GET", CURRENCY) if hold() => (
-            403,
-            r#"{"error_code":40301,"message":"Not authorized: private-currency-contract"}"#.into(),
+        ("POST", DISPUTING_LOOKUP) => (200,
+            r#"{"subject":"other","id":7,"version":1,"schemaType":"AVRO","schema":"\"long\"","references":[]}"#.into(),
             vec![],
         ),
+        ("GET", path) if path == guid_path && !global.is_empty() => (200, global.clone(), vec![]),
+        ("GET", path) if path == child && hold() => (
+            403,
+            r#"{"error_code":40301,"message":"Not authorized: private-import-contract"}"#.into(),
+            vec![],
+        ),
+        ("GET", PRICE) => (200, price.to_string(), vec![]),
         ("GET", CURRENCY) => (200, currency.to_string(), vec![]),
         ("GET", "/subjects/price/versions" | "/subjects/currency/versions") => {
             (200, "[2]".into(), vec![])
@@ -1316,7 +1388,20 @@ async fn interrupted_graph_registry(
     (mock, lookup, gate)
 }
 
-async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Option<(&str, &str)>) {
+fn interrupted_child(boundary: RetryBoundary) -> &'static str {
+    if matches!(boundary, RetryBoundary::FirstChild) {
+        PRICE
+    } else {
+        CURRENCY
+    }
+}
+
+async fn check_interrupted_graph(
+    source: AliasSource,
+    cancel: bool,
+    removed: Option<(&str, &str)>,
+    boundary: RetryBoundary,
+) {
     let orders = Subject::new("orders");
     let schema = avro_order("shop.Price", "price").0;
     let body = avro_body(&schema);
@@ -1332,7 +1417,7 @@ async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Opt
     let alias = avro_order("Price", field).1;
     let next = refill.map(|name| avro_order("Price", name).1);
     let (mock, lookup, gate) =
-        interrupted_graph_registry(source, &writer, &alias, next.as_ref()).await;
+        interrupted_graph_registry(source, &writer, &alias, next.as_ref(), boundary).await;
     let reg = client(&mock.url);
     let receipt = reg.register(&orders, &schema, false).await.unwrap();
     let copy = receipt.clone();
@@ -1343,7 +1428,7 @@ async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Opt
     } else {
         calls.push(("POST", LOOKUP));
     }
-    let case = format!("source={source:?}, cancel={cancel}, removed={removed:?}");
+    let case = format!("source={source:?}, cancel={cancel}, removed={removed:?}, {boundary:?}");
     let mut pending = Box::pin(reg.registration_version(&orders, &schema, false, &receipt));
     if source.during_lookup() {
         // Force two real registry spellings into the interrupted comparison.
@@ -1361,7 +1446,11 @@ async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Opt
         result = &mut pending => panic!("{case}: finished early: {result:?}"),
         () = gate.started() => {}
     }
-    calls.extend([("GET", PRICE), ("GET", CURRENCY)]);
+    let child = interrupted_child(boundary);
+    calls.push(("GET", PRICE));
+    if child == CURRENCY {
+        calls.push(("GET", CURRENCY));
+    }
     assert_requests(&mock, &calls, &body);
     // Observe an external removal either while the GET is outstanding or
     // between attempts, after the registry denied the request.
@@ -1377,11 +1466,7 @@ async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Opt
         gate.release();
     } else {
         gate.release();
-        assert_denied_reference(
-            pending.await.unwrap_err(),
-            CURRENCY,
-            "private-currency-contract",
-        );
+        assert_denied_reference(pending.await.unwrap_err(), child, "private-import-contract");
         omit.await;
     }
     if let Some(next) = next {
@@ -1391,15 +1476,55 @@ async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Opt
         calls.push(("GET", ORDER_ID));
         assert_requests(&mock, &calls, &body);
     }
+    let guid_path = format!("/schemas/guids/{A}");
+    let other = NewSchema::new(SchemaType::Avro, r#""long""#);
+    let other_body = json!({"schema":other.schema});
+    match boundary {
+        RetryBoundary::IncompatibleGuid(variant) => {
+            let global = reg.schema_by_guid(A.parse().unwrap()).await.unwrap();
+            assert_eq!(
+                global.schema,
+                incompatible_order_bindings(&writer)[variant]["schema"]
+            );
+            calls.push(("GET", &guid_path));
+        }
+        RetryBoundary::NewNumericRevision => {
+            let error = reg
+                .lookup(&Subject::new("other"), &other, false)
+                .await
+                .unwrap_err();
+            assert!(error.is_writer_error(), "{error:?}");
+            calls.push(("POST", DISPUTING_LOOKUP));
+            let refreshed = reg.schema_by_id(".", 7).await.unwrap();
+            assert_eq!(refreshed.schema, alias["schema"]);
+            calls.push(("GET", ORDER_ID));
+        }
+        _ => {}
+    }
     let retry = reg
         .registration_version(&orders, &schema, false, &copy)
         .await;
     if let Some((_, path)) = removed {
         assert_stale(retry.expect_err(&case), path);
-    } else if field == "cost" || reported == "cost" || refill == Some("cost") {
+    } else if matches!(boundary, RetryBoundary::NewNumericRevision) {
         assert_receipt_conflict(retry.expect_err(&case), "schema ID 7");
-        calls.push(("GET", CURRENCY));
+        // Retry must not evict the replacement or make the cache refill it again.
+        assert_eq!(
+            reg.schema_by_id(".", 7).await.unwrap().schema,
+            alias["schema"]
+        );
+    } else if matches!(boundary, RetryBoundary::IncompatibleGuid(_)) {
+        assert_receipt_conflict(retry.expect_err(&case), "schema GUID");
     } else {
+        if child == PRICE {
+            calls.push(("GET", PRICE));
+        }
+        calls.push(("GET", CURRENCY));
+        if field == "cost" || reported == "cost" || refill == Some("cost") {
+            assert_receipt_conflict(retry.expect_err(&case), "schema ID 7");
+            assert_requests(&mock, &calls, &body);
+            return;
+        }
         if source == AliasSource::ChangedLookupGuid {
             assert!(
                 matches!(&retry, Err(RegistryError::WriterConflict(pin)) if pin == "orders@3"),
@@ -1410,9 +1535,15 @@ async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Opt
         }
         // Retry the missing leaf before another POST, even when the first
         // lookup was what disclosed the normalized spelling.
-        calls.extend([("GET", CURRENCY), ("POST", LOOKUP)]);
+        calls.push(("POST", LOOKUP));
     }
-    assert_requests(&mock, &calls, &body);
+    assert_bodies(&mock, &calls, |path| {
+        if path == DISPUTING_LOOKUP {
+            &other_body
+        } else {
+            &body
+        }
+    });
 }
 
 async fn held_order_lookup(

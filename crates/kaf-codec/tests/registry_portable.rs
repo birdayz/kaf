@@ -877,6 +877,92 @@ async fn numeric_disclosure_live_post_ignores_caller_only_rewrites() {
     }
 }
 
+async fn numeric_disclosure_early_aliases(posts: Vec<(NewSchema, Value, bool)>) {
+    let (files, replies): (Vec<_>, Vec<_>) = posts
+        .into_iter()
+        .map(|(file, mut reply, restricts)| {
+            reply["id"] = json!(11);
+            ((file, restricts), reply)
+        })
+        .unzip();
+    let replies = std::sync::Mutex::new(replies.into_iter());
+    let (server, enc) = numeric_server(Some(RELATIVE), move |method, path| {
+        if (method, path) == ("POST", ALIAS_REGISTER) {
+            replies.lock().unwrap().next()
+        } else {
+            None
+        }
+    })
+    .await;
+    let reg = enc.registry();
+    let parent = enc
+        .resolve("t", &SchemaSelector::Id(12), false, None)
+        .await
+        .unwrap();
+    check_numeric_parents(&enc, &parent, false).await;
+    let alias = Subject::in_context("alias", "dst");
+    let mut restricted = false;
+    for (file, restricts) in &files {
+        let registered = reg.register(&alias, file, false).await.unwrap();
+        assert_eq!((registered.id, registered.version), (11, None));
+        restricted |= restricts;
+        check_numeric_parents(&enc, &parent, restricted).await;
+    }
+    assert_eq!(server.recorded.count("POST", ALIAS_REGISTER), files.len());
+    assert_eq!(server.recorded.count("GET", MID_ID), 0);
+    assert_eq!(
+        reg.schema_by_id(".dst", 11).await.unwrap_err().status(),
+        Some(403)
+    );
+    assert_eq!(reg.schema_by_id(".dst", 11).await.unwrap().schema, RELATIVE);
+    let selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+    let root = enc.resolve("t", &selector, false, None).await.unwrap();
+    enc.encode(&root, &json!("ok")).unwrap();
+    check_numeric_parents(&enc, &parent, restricted).await;
+    assert_eq!(server.recorded.count("GET", MID_ID), 2);
+    assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+}
+
+#[tokio::test]
+async fn numeric_disclosure_partial_post_before_id_without_kind() {
+    for text in [FORMATTED, ROOTED] {
+        let mut reply = numeric_document(text);
+        reply.as_object_mut().unwrap().remove("schemaType");
+        numeric_disclosure_early_aliases(vec![(mid(), reply, text == ROOTED)]).await;
+    }
+}
+
+#[tokio::test]
+async fn numeric_disclosure_partial_post_before_id_distinguishes_bindings() {
+    for (text, omit) in [(FORMATTED, true), (ROOTED, false), (ROOTED, true)] {
+        let mut file = mid();
+        // Both bindings still resolve the standalone writer. The submitted
+        // import binding differs from mid@5 and is not registry evidence.
+        file.references[0].name = "/else/leaf.json".into();
+        let mut reply = numeric_document(text);
+        if omit {
+            reply.as_object_mut().unwrap().remove("references");
+        } else {
+            reply["references"] = json!(file.references);
+        }
+        numeric_disclosure_early_aliases(vec![(file, reply, omit && text == ROOTED)]).await;
+    }
+}
+
+#[tokio::test]
+async fn numeric_disclosure_unrelated_post_does_not_hide_later_aliases() {
+    for text in [FORMATTED, ROOTED] {
+        let mut unrelated = mid();
+        unrelated.schema = OTHER_TITLE.into();
+        numeric_disclosure_early_aliases(vec![
+            (unrelated, numeric_document(OTHER_TITLE), false),
+            (mid(), numeric_document(RELATIVE), false),
+            (mid(), numeric_document(text), text == ROOTED),
+        ])
+        .await;
+    }
+}
+
 // The only nonportable spelling comes from another subject. ID reads
 // stay denied, and a later agreeing selector cannot erase the disclosure.
 async fn denied_id_selectors(file_first: bool) {
@@ -996,11 +1082,16 @@ async fn guid_server(
             ("GET", p) if p.ends_with("/schemas/ids/12/versions") => {
                 ok(json!([{"subject":"parent","version":1}]))
             }
-            ("GET", p) if p == format!("/schemas/guids/{GUID}") => (
-                403,
-                r#"{"error_code":40301,"message":"denied"}"#.into(),
-                vec![],
-            ),
+            ("GET", p)
+                if p == format!("/schemas/guids/{GUID}")
+                    || p == "/contexts/.dst/schemas/ids/14" =>
+            {
+                (
+                    403,
+                    r#"{"error_code":40301,"message":"denied"}"#.into(),
+                    vec![],
+                )
+            }
             ("GET", "/subjects/:.dst:integer/versions/1") => ok(
                 json!({"subject":":.dst:integer","version":1,"id":2,"schemaType":"JSON",
                     "schema":r#"{"type":"integer"}"#}),
@@ -1244,17 +1335,21 @@ async fn guid_disclosure_overlapping_gets_keep_both_spellings() {
 
 #[tokio::test]
 async fn guid_disclosure_second_certification_under_another_id() {
-    for (first, late) in [
-        (RELATIVE, ROOTED),
-        (ROOTED, RELATIVE),
-        (RELATIVE, FORMATTED),
+    for (first, numbered, numeric) in [
+        (RELATIVE, ROOTED, ROOTED),
+        (ROOTED, RELATIVE, RELATIVE),
+        (RELATIVE, FORMATTED, FORMATTED),
+        // Only the GUID-less ID replies reveal this rewrite.
+        (RELATIVE, RELATIVE, ROOTED),
+        (ROOTED, ROOTED, RELATIVE),
+        (RELATIVE, RELATIVE, FORMATTED),
     ] {
         let server = guid_server(first, first, move |method, path| {
             // Only the selector names G. The ID GET alone cannot reveal it.
             match (method, path) {
-                ("GET", "/contexts/.dst/schemas/ids/14") => Some(numeric_document(late)),
+                ("GET", "/contexts/.dst/schemas/ids/14") => Some(numeric_document(numeric)),
                 ("GET", "/subjects/:.dst:alias/versions/5") => {
-                    let mut doc = guided(late);
+                    let mut doc = guided(numbered);
                     doc["subject"] = json!(":.dst:alias");
                     doc["id"] = json!(14);
                     Some(doc)
@@ -1268,7 +1363,7 @@ async fn guid_disclosure_second_certification_under_another_id() {
             .resolve("t", &SchemaSelector::Id(11), false, None)
             .await
             .unwrap();
-        check_guid_disclosure(&enc, first, late != FORMATTED, async {
+        check_guid_disclosure(&enc, first, numeric != FORMATTED, async {
             let selector = SchemaSelector::parse(":.dst:alias@5", None).unwrap();
             let alias = enc.resolve("t", &selector, false, None).await.unwrap();
             enc.encode(&alias, &json!("ok")).unwrap();
@@ -1323,9 +1418,52 @@ async fn guid_disclosure_inspection_of_another_id_uses_the_verified_guid() {
     }
 }
 
-// Only the GUID links the two POSTs and the import. The first POST is
-// deliberately an agreeing spelling; neither it nor the later alias is a
-// certification. Exercise a confirmed GUID with no GET and the reverse order.
+// The selector certified both the writer and its GUID while the ID
+// endpoint was unavailable. The ID's first document omits that GUID.
+#[tokio::test]
+async fn guid_disclosure_late_guidless_id_after_certification() {
+    const ID: &str = "/contexts/.dst/schemas/ids/14";
+    for numeric in [ROOTED, FORMATTED] {
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let server = guid_server(RELATIVE, RELATIVE, move |method, path| {
+            match (method, path) {
+                ("GET", ID) if !first.swap(false, std::sync::atomic::Ordering::Relaxed) => {
+                    Some(numeric_document(numeric))
+                }
+                ("GET", "/subjects/:.dst:alias/versions/5") => {
+                    let mut doc = guided(RELATIVE);
+                    doc["subject"] = json!(":.dst:alias");
+                    doc["id"] = json!(14);
+                    Some(doc)
+                }
+                _ => None,
+            }
+        })
+        .await;
+        let enc = guid_encoder(&server);
+        let selector = SchemaSelector::parse(":.dst:alias@5", None).unwrap();
+        let root = enc.resolve("t", &selector, false, None).await.unwrap();
+        assert_eq!(root.info.guid.as_deref(), Some(GUID));
+        assert_eq!(server.recorded.count("GET", ID), 1);
+        check_guid_disclosure(&enc, RELATIVE, numeric == ROOTED, async {
+            let reply = enc.registry().schema_by_id(".dst", 14).await.unwrap();
+            assert_eq!(reply.guid, None);
+            assert_eq!(reply.schema, numeric);
+        })
+        .await;
+        enc.encode(&root, &json!("ok")).unwrap();
+        assert_eq!(server.recorded.count("GET", ID), 2);
+        assert_eq!(
+            server
+                .recorded
+                .count("GET", &format!("/schemas/guids/{GUID}")),
+            1
+        );
+    }
+}
+
+// Only the GUID links the two POSTs and the import. An unrelated first
+// POST must neither restrict this writer nor hide its later disclosures.
 #[tokio::test]
 async fn guid_disclosure_live_post_before_or_after_certification() {
     const PRIOR: &str = "/subjects/:.dst:prior/versions";
@@ -1336,16 +1474,20 @@ async fn guid_disclosure_live_post_before_or_after_certification() {
         (ALIAS_LOOKUP, FORMATTED, RELATIVE),
         (ALIAS_REGISTER, OTHER_TITLE, RELATIVE),
     ] {
-        for (certified, earlier_post, version) in [
-            (true, false, RELATIVE),
-            (false, true, RELATIVE),
-            (false, false, RELATIVE),
+        for (certified, earlier_post, version, defer_certification) in [
+            (true, None, RELATIVE, false),
+            (false, Some(RELATIVE), RELATIVE, false),
+            (false, Some(OTHER_TITLE), RELATIVE, false),
+            (false, Some(OTHER_TITLE), RELATIVE, true),
+            (false, None, RELATIVE, false),
             // Unverified aliases cannot restrict an unrelated writer.
-            (false, true, OTHER_TITLE),
+            (false, Some(RELATIVE), OTHER_TITLE, false),
         ] {
             let server = guid_server(version, version, move |m, p| {
-                if (m, p) == ("POST", PRIOR) {
-                    let mut doc = numeric_document(RELATIVE);
+                if (m, p) == ("POST", PRIOR)
+                    && let Some(spelling) = earlier_post
+                {
+                    let mut doc = numeric_document(spelling);
                     doc["id"] = json!(15);
                     doc["guid"] = GUID.into();
                     return Some(doc);
@@ -1364,9 +1506,11 @@ async fn guid_disclosure_live_post_before_or_after_certification() {
             let root = if certified {
                 Some(select().await.unwrap())
             } else {
-                if earlier_post {
+                if let Some(spelling) = earlier_post {
                     let prior = Subject::in_context("prior", "dst");
-                    assert_eq!(reg.register(&prior, &mid(), false).await.unwrap().id, 15);
+                    let mut file = mid();
+                    file.schema = spelling.into();
+                    assert_eq!(reg.register(&prior, &file, false).await.unwrap().id, 15);
                 }
                 None
             };
@@ -1388,13 +1532,17 @@ async fn guid_disclosure_live_post_before_or_after_certification() {
                 } else {
                     assert_eq!(result.unwrap(), 14);
                 }
-                if !certified {
+                if !certified && !defer_certification {
                     enc.encode(&select().await.unwrap(), &json!("ok")).unwrap();
                 }
             })
             .await;
             if let Some(root) = root {
                 enc.encode(&root, &json!("ok")).unwrap();
+            }
+            if defer_certification {
+                assert_eq!(server.recorded.count("GET", MID_ID), 0);
+                enc.encode(&select().await.unwrap(), &json!("ok")).unwrap();
             }
             assert_eq!(server.recorded.count("POST", path), 1);
             assert_eq!(
@@ -1671,6 +1819,138 @@ async fn a_portable_numbered_receipt_checks_a_later_post_without_a_numeric_read(
                 2 + usize::from(portable && !disclosed)
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_numbered_receipt_must_prove_its_stored_spelling_on_a_stricter_plan() {
+    let subject = Subject::in_context("mid", "dst");
+    let file = mid();
+    for disclosed in [false, true] {
+        for text in [ROOTED, FORMATTED, RELATIVE] {
+            let post = if disclosed {
+                stored(text)
+            } else {
+                json!({"id":11,"version":5})
+            };
+            let (mock, reg) = registry_with_posts(text, text, post).await;
+            let receipt = reg.register(&subject, &file, false).await.unwrap();
+            assert_eq!(receipt.version, Some(5));
+            assert_eq!(mock.recorded.count("GET", NUMBERED), 0);
+            let mut other = reg.writer_checks();
+            other.require_portable(&subject);
+            let result = other
+                .registration_version(&subject, &file, false, &receipt)
+                .await;
+            if text == ROOTED {
+                conflict(result.unwrap_err());
+            } else {
+                assert_eq!(result.unwrap(), 5);
+            }
+            // A standalone plan may still use the same receipt. A verified
+            // document need not be fetched again, even after a failed upgrade.
+            assert_eq!(
+                reg.registration_version(&subject, &file, false, &receipt)
+                    .await
+                    .unwrap(),
+                Some(5)
+            );
+            assert_eq!(
+                mock.recorded.count("GET", NUMBERED),
+                usize::from(!disclosed)
+            );
+            assert_eq!(
+                mock.recorded.requests.lock().unwrap().len(),
+                1 + usize::from(!disclosed)
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numbered_receipt_rechecks_the_id_during_portable_readback() {
+    let subject = Subject::in_context("mid", "dst");
+    let file = mid();
+    for late in [ROOTED, FORMATTED] {
+        let (gate, hold) = response_gate();
+        let (mock, enc) = numeric_server(Some(late), move |method, path| match (method, path) {
+            ("POST", REGISTER) => Some(json!({"id":11,"version":5})),
+            ("GET", NUMBERED) => {
+                hold();
+                Some(stored(RELATIVE))
+            }
+            _ => None,
+        })
+        .await;
+        let reg = enc.registry();
+        let receipt = reg.register(&subject, &file, false).await.unwrap();
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let mut rewritten = mid();
+        rewritten.schema = ROOTED.into();
+        // A caller-only alias must not become the portable submission.
+        conflict(
+            plan.registration_version(&subject, &rewritten, false, &receipt)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 0);
+        let (result, ()) = tokio::join!(
+            plan.registration_version(&subject, &file, false, &receipt),
+            async {
+                gate.started().await;
+                assert!(reg.schema_by_id(".dst", 11).await.is_err());
+                assert_eq!(reg.schema_by_id(".dst", 11).await.unwrap().schema, late);
+                gate.release();
+            }
+        );
+        if late == ROOTED {
+            receipt_id_conflict(result.unwrap_err());
+        } else {
+            assert_eq!(result.unwrap(), 5);
+        }
+        assert_eq!(
+            reg.registration_version(&subject, &file, false, &receipt)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(mock.recorded.requests.lock().unwrap().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_direct_parent_cannot_use_an_unverified_submitted_reference() {
+    let subject = Subject::in_context("mid", "dst");
+    for text in [ROOTED, FORMATTED] {
+        let (mock, enc) = numeric_server(None, move |method, path| match (method, path) {
+            ("POST", REGISTER) => Some(json!({"id":11,"version":5})),
+            ("GET", NUMBERED) => Some(guided(text)),
+            _ => None,
+        })
+        .await;
+        let reg = enc.registry();
+        let receipt = reg.register(&subject, &mid(), false).await.unwrap();
+        let result = reg
+            .register(&Subject::new("parent"), &parent_file(), false)
+            .await;
+        if text == ROOTED {
+            conflict(result.unwrap_err());
+        } else {
+            assert_eq!(result.unwrap().id, 12);
+        }
+        assert_eq!(
+            reg.registration_version(&subject, &mid(), false, &receipt)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(
+            mock.recorded.count("POST", PARENT_REGISTER),
+            usize::from(text != ROOTED)
+        );
     }
 }
 

@@ -13,10 +13,7 @@ use jsonschema::{Retrieve, Uri, Validator};
 use referencing::{Draft, Registry, uri};
 use serde_json::Value as Json;
 
-/// Redpanda returns e.g. `address.json` as `/address.json` even without
-/// normalize=true. At the writer root (json-schema:///) they resolve to
-/// the same URI. Never apply this to instance data or under another base.
-pub(crate) fn same_writer(a: &Json, b: &Json) -> bool {
+fn root_references(schema: &Json) -> Option<HashSet<*const Json>> {
     // Mark only actual reference values, not other occurrences of the same
     // string (e.g. const, examples or the name of a property).
     fn collect(
@@ -41,14 +38,27 @@ pub(crate) fn same_writer(a: &Json, b: &Json) -> bool {
         Ok(())
     }
 
+    let draft = Draft::default().detect(schema).ok()?;
+    let mut refs = HashSet::new();
+    collect(schema, draft, &mut refs, &mut ReferenceBudget::default()).ok()?;
+    (!refs.is_empty()).then_some(refs)
+}
+
+fn rootable(relative: &str) -> bool {
+    referencing::UriRef::parse(relative).is_ok_and(|uri| {
+        !uri.has_scheme()
+            && uri.authority().is_none()
+            && !uri.path().as_str().is_empty()
+            && !uri.path().as_str().starts_with('/')
+    })
+}
+
+/// Redpanda returns e.g. `address.json` as `/address.json` even without
+/// normalize=true. At the writer root (json-schema:///) they resolve to
+/// the same URI. Never apply this to instance data or under another base.
+pub(crate) fn same_writer(a: &Json, b: &Json) -> bool {
     fn rooted(relative: &str, absolute: &str) -> bool {
-        absolute.strip_prefix('/') == Some(relative)
-            && referencing::UriRef::parse(relative).is_ok_and(|uri| {
-                !uri.has_scheme()
-                    && uri.authority().is_none()
-                    && !uri.path().as_str().is_empty()
-                    && !uri.path().as_str().starts_with('/')
-            })
+        absolute.strip_prefix('/') == Some(relative) && rootable(relative)
     }
 
     fn equal(a: &Json, b: &Json, refs: &HashSet<*const Json>) -> bool {
@@ -68,16 +78,44 @@ pub(crate) fn same_writer(a: &Json, b: &Json) -> bool {
         }
     }
 
-    if a == b {
-        return true;
+    a == b || root_references(a).is_some_and(|refs| equal(a, b, &refs))
+}
+
+/// Canonical standalone writer and, separately, the original slash choices
+/// in sorted schema order. Use exactly the reference sites of same_writer.
+pub(crate) fn root_spelling(schema: &mut Json) -> Option<Vec<u8>> {
+    fn visit(node: &mut Json, refs: &HashSet<*const Json>, spelling: &mut Vec<u8>) {
+        let reference = refs.contains(&std::ptr::from_ref(node));
+        match node {
+            Json::String(path) if reference => {
+                if rootable(path) {
+                    path.insert(0, '/');
+                    spelling.push(0);
+                } else if path.strip_prefix('/').is_some_and(rootable) {
+                    spelling.push(1);
+                }
+            }
+            Json::Array(items) => {
+                for item in items {
+                    visit(item, refs, spelling);
+                }
+            }
+            Json::Object(map) => {
+                for item in map.values_mut() {
+                    visit(item, refs, spelling);
+                }
+            }
+            // Value compares -0.0 and 0.0 equal, but serializes them differently.
+            Json::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => *node = Json::from(0.0),
+            _ => {}
+        }
     }
-    let Ok(draft) = Draft::default().detect(a) else {
-        return false;
-    };
-    let mut refs = HashSet::new();
-    collect(a, draft, &mut refs, &mut ReferenceBudget::default()).is_ok()
-        && !refs.is_empty()
-        && equal(a, b, &refs)
+
+    schema.sort_all_objects();
+    let refs = root_references(schema)?;
+    let mut spelling = Vec::new();
+    visit(schema, &refs, &mut spelling);
+    (!spelling.is_empty()).then_some(spelling)
 }
 
 /// A parsed registry JSON Schema with its references.
@@ -589,20 +627,32 @@ mod tests {
                 json!({"properties":{"$ref":{"default":node}}}),
             ]
         };
+        let canonical = |mut schema: Json| {
+            let spelling = root_spelling(&mut schema);
+            (schema.to_string(), spelling)
+        };
         for (x, y) in pairs(&a).into_iter().zip(pairs(&b)) {
             assert!(!same_writer(&x, &y), "{x}");
+            assert_ne!(canonical(x).0, canonical(y).0);
         }
         for path in [
             "", "#anchor", "?query", "/host", "//host", "urn:x", "bad path",
         ] {
-            assert!(!same_writer(
-                &json!({"$ref":path}),
-                &json!({"$ref":format!("/{path}")})
-            ));
+            let relative = json!({"$ref":path});
+            let rooted = json!({"$ref":format!("/{path}")});
+            assert!(!same_writer(&relative, &rooted));
+            assert_ne!(canonical(relative).0, canonical(rooted).0);
         }
         let doc = |node| json!({"properties":{"$ref":{"allOf":[node]}},"const":a});
         assert!(same_writer(&doc(&a), &doc(&b)));
         assert!(same_writer(&doc(&b), &doc(&a)));
+        // Object order is immaterial, but each reference has its own spelling.
+        let first = canonical(json!({"properties":{"x":a, "y":b}, "minimum":-0.0}));
+        let reordered = canonical(json!({"minimum":0.0, "properties":{"y":b, "x":a}}));
+        let swapped = canonical(json!({"properties":{"x":b, "y":a}, "minimum":0.0}));
+        assert_eq!(first, reordered);
+        assert_eq!(first.0, swapped.0);
+        assert_ne!(first.1, swapped.1);
     }
 
     #[test]

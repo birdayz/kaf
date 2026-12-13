@@ -302,14 +302,21 @@ async fn racing_registry(
     let mut reply = full("orders", 7, order("int"));
     let mut doc = json!({"schema":numeric, "references":price_ref()});
     let id_path = format!("/schemas/ids/{}", numbered["id"]);
-    let global = guid.map(|guid| {
+    if guid.is_some() || numbered["guid"].is_string() {
         reply["guid"] = json!(A);
+    }
+    let global = guid.map(|guid| {
         doc["guid"] = json!(guid);
         format!("/schemas/guids/{guid}")
     });
     let server = serve_with(move |method, path, _, _| match (method, path) {
         ("GET", p) if p == id_path || Some(p) == global.as_deref() => ok(doc.clone()),
         ("GET", FIRST) => ok(numbered.clone()),
+        ("GET", "/schemas/ids/10") => ok(json!({
+            "schema": r#"{"type":"record","name":"Batch","fields":[{"name":"order","type":"shop.Order"}]}"#,
+            "references": [{"name":"shop.Order","subject":"orders","version":1}]
+        })),
+        ("POST", FRESH) => ok(json!({"id":7})),
         ("GET", ORDERS_NEW) => ok(json!([2])),
         ("GET", PRICE) => {
             hold();
@@ -487,10 +494,35 @@ async fn check_late_id(
             }
         }
         let reads = || server.recorded.count("GET", ID);
+        // The probe on a different subject claims no GUID or numbered slot.
+        // Eviction alone would allow it to return ID 7 before any fresh GET.
+        let subject = Subject::new("fresh");
+        let submitted = submission("int");
+        if guid.is_some() {
+            let result = reg.register(&subject, &submitted, false).await;
+            if survives {
+                assert_eq!(result.unwrap().id, 7, "{why}");
+            } else {
+                assert!(
+                    matches!(&result, Err(RegistryError::WriterReference(source))
+                    if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == "schema ID 7")),
+                    "{why}: {result:?}"
+                );
+            }
+            assert_eq!(server.recorded.count("POST", FRESH), 1, "{why}");
+        }
         assert_eq!(reads(), 1, "{why}");
         let expected = if survives { 1 } else { 2 };
         reg.schema_by_id(".", 7).await.unwrap();
         assert_eq!(reads(), expected, "{why}");
+        if guid.is_some() && !survives {
+            assert_eq!(
+                reg.register(&subject, &submitted, false).await.unwrap().id,
+                7,
+                "{why}"
+            );
+            assert_eq!(server.recorded.count("POST", FRESH), 2, "{why}");
+        }
         let fresh = read().await.unwrap();
         assert_eq!(fresh.info.guid.as_deref(), guid, "{why}");
         enc.encode(&fresh, &row).unwrap();
@@ -507,6 +539,49 @@ async fn check_late_id(
         }
         // One held child GET and one from the racing encoder.
         assert_eq!(server.recorded.count("GET", PRICE), 2, "{why}");
+    }
+}
+
+/// Only the numbered GET discloses a second GUID: the parent loads its
+/// dependency directly by subject/version, with no child ID or GUID GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_numbered_guid_can_disprove_the_post_on_its_own() {
+    for register in [false, true] {
+        for finish in [Finish::Reject, Finish::Cancel] {
+            for guid in [A, B] {
+                let why = format!("register={register} {finish:?} guid={guid}");
+                let text = order("int");
+                let mut numbered = full("orders", 7, text.clone());
+                numbered["guid"] = json!(guid);
+                let (server, enc, gate) = racing_registry(numbered, &text, None).await;
+                let selector = SchemaSelector::Id(10);
+                let read = || enc.resolve("batch", &selector, false, None);
+                let row = json!({"order": row_for(&text)});
+                let held = while_verifying(
+                    enc.registry(),
+                    gate,
+                    register,
+                    Some("string"),
+                    finish,
+                    async {
+                        let held = read().await.unwrap();
+                        enc.encode(&held, &row).unwrap();
+                        held
+                    },
+                )
+                .await;
+                assert_eq!(enc.encode(&held, &row).is_ok(), guid == A, "{why}");
+                let fresh = read().await.unwrap();
+                enc.encode(&fresh, &row).unwrap();
+                assert_eq!(held.validate_writer().is_ok(), guid == A, "{why}");
+                let gets = |path: &str| server.recorded.count("GET", path);
+                assert_eq!(gets(ID), 0, "{why}");
+                assert_eq!(gets(&format!("/schemas/guids/{A}")), 0, "{why}");
+                assert_eq!(gets(&format!("/schemas/guids/{B}")), 0, "{why}");
+                assert_eq!(gets(FIRST), 1, "{why}");
+                assert_eq!(gets(PRICE), 2, "{why}");
+            }
+        }
     }
 }
 

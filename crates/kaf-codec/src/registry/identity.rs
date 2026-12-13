@@ -3,7 +3,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
@@ -40,6 +40,100 @@ impl Fingerprint {
 }
 
 type Binding<'a> = (SchemaType, &'a str, &'a [Reference]);
+
+// A disclosure without references constrains every binding of this writer;
+// an explicit empty list, like any supplied list, constrains just that one.
+type JsonKey = (Fingerprint, Option<Fingerprint>);
+
+#[derive(Clone, Copy)]
+pub(super) struct JsonSpelling {
+    key: JsonKey,
+    slashes: Fingerprint,
+}
+
+impl JsonSpelling {
+    pub(super) fn new(context: &str, text: &str, refs: Option<&[Reference]>) -> Option<Self> {
+        // Most schemas contain no references. A key can also be spelled
+        // with JSON Unicode escapes, so never require the literal '$ref'.
+        if !text.contains("$ref") && !text.contains(r"\u") {
+            return None;
+        }
+        let mut schema = serde_json::from_str(text).ok()?;
+        let slashes = crate::json_schema::root_spelling(&mut schema)?;
+        let writer = Fingerprint(Sha256::digest(serde_json::to_vec(&schema).ok()?).into());
+        let bindings = refs
+            .map(|rs| Fingerprint::new(context, SchemaType::Json, "", rs))
+            .transpose()
+            .ok()?;
+        Some(Self {
+            key: (writer, bindings),
+            slashes: Fingerprint(Sha256::digest(slashes).into()),
+        })
+    }
+}
+
+// An unverified POST cannot certify a writer or fill a GET cache. Retain
+// only digests, independently for each standalone writer and binding. None
+// means two distinct spellings: neither can be trusted under a parent URI.
+#[derive(Default, Debug)]
+pub(super) struct JsonSpellings {
+    revision: AtomicU64,
+    writers: Mutex<HashMap<JsonKey, Option<Fingerprint>>>,
+}
+
+impl JsonSpellings {
+    pub(super) fn record(&self, spelling: JsonSpelling) {
+        let mut writers = lock(&self.writers);
+        // Bound contradictory reports per identity. One extra key marks
+        // overflow: refuse imports with rewritable references, never roots.
+        if writers.len() > MAX_REFERENCES {
+            return;
+        }
+        match writers.get_mut(&spelling.key) {
+            Some(known) if known.is_none() || *known == Some(spelling.slashes) => return,
+            Some(known) => *known = None,
+            None => {
+                writers.insert(spelling.key, Some(spelling.slashes));
+            }
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    // Each import is immutable. Recheck only after a new observation;
+    // ordinary codec reuse needs no hashing, allocation or lock.
+    pub(super) fn restricts(
+        &self,
+        context: &str,
+        (kind, text, refs): Binding<'_>,
+        checked: &AtomicU64,
+    ) -> bool {
+        let revision = self.revision.load(Ordering::Acquire);
+        let previous = checked.load(Ordering::Relaxed);
+        if kind != SchemaType::Json || previous == revision {
+            return false;
+        }
+        // Spellings accumulate for the life of this pin. A conflict cannot
+        // be undone by another POST, and revisions are bounded above.
+        if previous == u64::MAX {
+            return true;
+        }
+        if let Some(import) = JsonSpelling::new(context, text, Some(refs)) {
+            let writers = lock(&self.writers);
+            if writers.len() > MAX_REFERENCES
+                || [import.key, (import.key.0, None)].iter().any(|key| {
+                    writers
+                        .get(key)
+                        .is_some_and(|known| *known != Some(import.slashes))
+                })
+            {
+                checked.store(u64::MAX, Ordering::Relaxed);
+                return true;
+            }
+        }
+        checked.store(revision, Ordering::Relaxed);
+        false
+    }
+}
 
 // A digest miss is not proof of a dispute. Retain the checked document and
 // share the bounded import graph, never a client or a way to refetch it.
@@ -99,6 +193,13 @@ impl TypedWriter {
             source,
             imports: documents.clone(),
             standalone: false,
+        }
+    }
+
+    pub(super) fn as_import(&self) -> Self {
+        Self {
+            standalone: false,
+            ..self.clone()
         }
     }
 
@@ -175,12 +276,7 @@ impl TypedWriter {
     }
 }
 
-pub(super) fn same_imports(
-    context: &str,
-    refs: &[Reference],
-    owner: &str,
-    other: &[Reference],
-) -> bool {
+fn same_imports(context: &str, refs: &[Reference], owner: &str, other: &[Reference]) -> bool {
     if context == owner {
         return same_bindings(context, refs, other);
     }
@@ -201,9 +297,7 @@ pub(super) struct GuidAuthority {
     // Importing codecs retain read-only access to the first documents.
     pub(super) response: OnceLock<Arc<Schema>>,
     verified: OnceLock<(String, Fingerprint, TypedWriter)>,
-    // Before certification keep at most a pair of root-only aliases.
-    // Their GUID claims alone cannot restrict unrelated writers forever.
-    posts: [OnceLock<Arc<JsonDisclosure>>; 2],
+    pub(super) posts: JsonSpellings,
     standalone_only: AtomicBool,
 }
 
@@ -214,7 +308,7 @@ pub(super) struct GuidMatches {
     provisional: OnceLock<bool>,
     verified: OnceLock<bool>,
     response: OnceLock<bool>,
-    post_restricts: [OnceLock<bool>; 2],
+    post_revision: AtomicU64,
 }
 
 // Never include the registry's raw schema or metadata in a codec's Debug.
@@ -225,14 +319,6 @@ impl fmt::Debug for GuidAuthority {
 }
 
 impl GuidAuthority {
-    pub(super) fn kind(&self) -> Option<SchemaType> {
-        self.verified
-            .get()
-            .map(|(_, _, typed)| typed.binding().0)
-            .or_else(|| self.response.get().map(|schema| schema.schema_type))
-            .or_else(|| self.posts[0].get().map(|_| SchemaType::Json))
-    }
-
     pub(super) fn bindings_match(&self, context: &str, schema: &Schema) -> bool {
         self.bindings_match_writer(context, schema.binding())
     }
@@ -276,13 +362,18 @@ impl GuidAuthority {
         }
     }
 
-    // A numeric GET naming this GUID need not lead to a certification
-    // (e.g. inspection). Compare only against an already verified owner.
-    pub(super) fn observe_numeric(&self, context: &str, schema: &Schema) {
+    // A numeric GET need not lead to a certification (e.g. inspection).
+    // Do not transfer a restriction from an unrelated or provisional claim.
+    pub(super) fn observe_numeric(&self, context: &str, binding: Binding<'_>, restricted: bool) {
         if let Some((owner, _, first)) = self.verified.get()
-            && first.matches_across(owner, context, schema.binding())
+            && (restricted || first.binding().1 != binding.1)
+            && first.matches_across(owner, context, binding)
         {
-            self.accept_spelling(schema.binding());
+            if restricted {
+                self.standalone_only.store(true, Ordering::Release);
+            } else {
+                self.accept_spelling(binding);
+            }
         }
     }
 
@@ -306,13 +397,7 @@ impl GuidAuthority {
             && (self.standalone_only.load(Ordering::Acquire)
                 || self
                     .posts
-                    .iter()
-                    .zip(&matches.post_restricts)
-                    .any(|(slot, cached)| {
-                        slot.get().is_some_and(|post| {
-                            *cached.get_or_init(|| post.restricts(context, import.binding()))
-                        })
-                    }))
+                    .restricts(context, import.binding(), &matches.post_revision))
         {
             return false;
         }
@@ -394,21 +479,6 @@ impl ProtectedInputs {
         self.global.entry(guid).or_default().clone()
     }
 
-    pub(super) fn note_guid_spelling(&mut self, guid: Option<Uuid>, json: &Arc<JsonDisclosure>) {
-        let Some(guid) = guid else { return };
-        let global = self.global.entry(guid).or_default();
-        let Some((owner, _, verified)) = global.verified.get() else {
-            let first = global.posts[0].get_or_init(|| json.clone());
-            if first.restricts_post(json) {
-                global.posts[1].get_or_init(|| json.clone());
-            }
-            return;
-        };
-        if json.restricts(owner, verified.binding()) {
-            global.standalone_only.store(true, Ordering::Release);
-        }
-    }
-
     // Both publishing a numeric GET and certifying a selector must check the
     // exact same prior observation. Callers handle stale revisions separately.
     pub(super) fn numeric_conflict(
@@ -443,5 +513,34 @@ impl ProtectedInputs {
             self.dispute_guids(key.clone(), a, b, schema.schema_type);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_spelling_overflow_is_bounded_and_only_blocks_rewritable_imports() {
+        let posts = JsonSpellings::default();
+        let record = |index| {
+            let schema = format!(r#"{{"$ref":"other-{index}.json"}}"#);
+            let spelling = JsonSpelling::new(".", &schema, None).unwrap();
+            posts.record(spelling);
+            posts.record(spelling);
+        };
+        let import = (SchemaType::Json, r#"{"\u0024ref":"leaf.json"}"#, &[][..]);
+        let checked = AtomicU64::default();
+        for index in 0..MAX_REFERENCES {
+            record(index);
+        }
+        assert!(!posts.restricts(".", import, &checked));
+        record(MAX_REFERENCES);
+        assert!(posts.restricts(".", import, &checked));
+        record(MAX_REFERENCES + 1);
+        assert_eq!(lock(&posts.writers).len(), MAX_REFERENCES + 1);
+        assert!(posts.restricts(".", import, &checked));
+        let literal = r#"{"const":{"$ref":"leaf.json"}}"#;
+        assert!(!posts.restricts(".", (SchemaType::Json, literal, &[]), &Default::default()));
     }
 }

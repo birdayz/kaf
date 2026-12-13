@@ -6,6 +6,61 @@ fn get(path: &str, body: Value) -> Route {
     route("GET", path, 200, &body.to_string())
 }
 
+#[tokio::test]
+async fn a_disproved_version_retains_protection_learned_only_from_its_global_guid() {
+    let global = format!("/schemas/guids/{GUID_A}");
+    let local = "/schemas/ids/7";
+    for protected in [false, true] {
+        let mut reply = json!({"guid":GUID_A,"schema":"\"int\""});
+        let mut version = reply.clone();
+        version["subject"] = json!("v");
+        version["version"] = json!(1);
+        version["id"] = json!(7);
+        if protected {
+            reply["ruleSet"] = json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        }
+        let server = serve(vec![
+            get("/subjects/v/versions/1", version),
+            get(local, json!({"guid":GUID_B,"schema":"\"int\""})),
+            get(&global, reply),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let pin = SchemaSelector::parse("v@1", None).unwrap();
+        let err = enc.resolve("t", &pin, false, None).await.unwrap_err();
+        assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+        // B can be read again; the only rule was on A's successful global
+        // response, not on the disproved version or on either numeric read.
+        let schema = reg.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(schema.guid.as_deref(), Some(GUID_B));
+        assert!(schema.rule_set.is_none());
+        let dec = Decoder::new(
+            Some(reg),
+            DecoderOptions {
+                value: DecodeAs::Avro,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let frame = [0, 0, 0, 0, 7, 10];
+        let decoded = dec
+            .decode::<&str, &[u8]>("t", &[], &frame, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if protected {
+            json!("<encrypted>")
+        } else {
+            json!(5)
+        };
+        assert_eq!(decoded.value, expected);
+        assert_eq!(server.recorded.count("GET", local), 2);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+    }
+}
+
 fn independent_writer(agrees: bool) -> Value {
     let schema = if agrees { DEP } else { r#""string""# };
     json!({"schema":schema,"guid":GUID_A})
