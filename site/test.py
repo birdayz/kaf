@@ -13,7 +13,16 @@ from build import OUT as OUTPUT, ROOT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
 INSTALL = "sh kaf-installer.sh --version v1.0.0"
-WINDOWS_INSTALL = r".\kaf-installer.ps1 -Version v1.0.0"
+WINDOWS_INSTALL = r"""& {
+    $ErrorActionPreference = 'Stop'
+    $zip = 'kaf_v1.0.0_windows_amd64.zip'
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    if ((Get-Content .\SHA256SUMS) -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
+    if (Test-Path .\kaf) { throw 'Choose a directory without a kaf folder' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory("$PWD\$zip", "$PWD\kaf")
+    .\kaf\kaf.exe --version
+}"""
 DEV_INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
 DESKTOP_INSTALL = INSTALL + " --desktop"
 DESKTOP_DEMO = "kaf desktop --synthetic --cluster staging --open orders"

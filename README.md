@@ -38,11 +38,27 @@ sh kaf-installer.sh --version v1.0.0
 Add `~/.local/bin` to your `PATH` if needed. To install both the CLI and the desktop app,
 add `--desktop` on Linux x86_64 or macOS.
 
-On Windows x86_64, download `kaf-installer.ps1` from the same release and run it in PowerShell:
+On Windows x86_64, if your PowerShell execution policy allows unsigned scripts from the web,
+download `kaf-installer.ps1` from the same release and run `.\kaf-installer.ps1 -Version v1.0.0`.
+
+Otherwise, download `kaf_v1.0.0_windows_amd64.zip` and `SHA256SUMS` from the same release.
+In that directory, paste this block into PowerShell to verify and extract the ZIP without
+running a script or changing your policy:
 
 ```powershell
-.\kaf-installer.ps1 -Version v1.0.0
+& {
+    $ErrorActionPreference = 'Stop'
+    $zip = 'kaf_v1.0.0_windows_amd64.zip'
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    if ((Get-Content .\SHA256SUMS) -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
+    if (Test-Path .\kaf) { throw 'Choose a directory without a kaf folder' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory("$PWD\$zip", "$PWD\kaf")
+    .\kaf\kaf.exe --version
+}
 ```
+
+Run `.\kaf\kaf.exe` or add the extracted folder to your `PATH`.
 
 Both installers check SHA-256 checksums. See [Verifying a download](docs/releasing.md#verifying-a-download)
 for signature and provenance checks.

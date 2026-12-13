@@ -149,7 +149,7 @@ the first push for unclaimed names. The publishing account must maintain any exi
      cd "$pkg"
      case $pkg in
        kaf-git) curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/$tag/packaging/aur/kaf-git/PKGBUILD -o PKGBUILD ;;
-       *)       gh release download $tag --repo birdayz/kaf --pattern "$pkg.PKGBUILD" --output PKGBUILD ;;
+       *)       gh release download $tag --repo birdayz/kaf --pattern "$pkg.PKGBUILD" --output PKGBUILD --clobber ;;
      esac
      makepkg --printsrcinfo > .SRCINFO
      namcap PKGBUILD                      # no E: lines

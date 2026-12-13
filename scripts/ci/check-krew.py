@@ -56,14 +56,14 @@ for p in spec["platforms"]:
     seen[(sel["os"], sel["arch"])] = p
     if not p["uri"].startswith("https://github.com/birdayz/kaf/releases/download/"):
         errors.append(f"{sel}: uri is not a release asset: {p['uri']}")
-    if len(p["sha256"]) != 64:
-        errors.append(f"{sel}: sha256 missing")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(p.get("sha256", ""))):
+        errors.append(f"{sel}: sha256 missing or invalid")
     exe = "kaf.exe" if sel["os"] == "windows" else "kaf"
     if p["bin"] != exe:
         errors.append(f"{sel}: bin should be {exe}")
-    files = {f["from"] for f in p["files"]}
-    if files != {exe, "LICENSE"}:
-        errors.append(f"{sel}: files should be {exe} and LICENSE, got {files}")
+    files = [(f.get("from"), f.get("to")) for f in p["files"]]
+    if len(files) != 2 or set(files) != {(exe, "."), ("LICENSE", ".")}:
+        errors.append(f"{sel}: files should map {exe} and LICENSE to ., got {files}")
 if len(spec["platforms"]) != len(want):
     errors.append("expected one entry for each supported platform")
 for key, name in want.items():
@@ -72,7 +72,7 @@ for key, name in want.items():
         errors.append(f"no platform entry for {key}")
     elif p["uri"] != f"https://github.com/birdayz/kaf/releases/download/{tag}/{name}":
         errors.append(f"{key}: expected archive {name} under {tag}, got {p['uri']}")
-    elif args.release and p["sha256"] != hashes.get(name):
+    elif args.release and (name not in hashes or p.get("sha256") != hashes[name]):
         errors.append(f"{key}: checksum for {name} does not match SHA256SUMS")
 
 if errors:
