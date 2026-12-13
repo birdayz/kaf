@@ -220,7 +220,6 @@ fn narrow_subject_wraps_actions_instead_of_clipping_them(cx: &mut TestAppContext
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn incoming_references_follow_the_selected_writer_and_snapshot(cx: &mut TestAppContext) {
-    use kaf_core::codec::{RegistryClient, RegistryConfig};
     use serde_json::json;
 
     const ONE: &str = "References 1  ·  Referenced by 1";
@@ -257,50 +256,18 @@ fn incoming_references_follow_the_selected_writer_and_snapshot(cx: &mut TestAppC
         };
         (200, data.to_string(), vec![])
     }));
-    let registry = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
-    let (mut worker, mut replies) = crate::it::ctx_for(None, Some(Ok(registry.into())), false);
-    worker.cluster = 1;
-    let mut run = |cmd| {
-        match cmd {
-            Cmd::SubjectDetail(1, req, name, false, pin) => {
-                rt.block_on(crate::admin::subject_detail(
-                    worker.clone(),
-                    req,
-                    name,
-                    false,
-                    pin,
-                ));
-            }
-            Cmd::ReferencedBy(1, req, name, version) => {
-                rt.block_on(crate::admin::referenced_by(
-                    worker.clone(),
-                    req,
-                    name,
-                    version,
-                ));
-            }
-            _ => panic!("unexpected worker command: {cmd:?}"),
-        }
-        replies.try_recv().unwrap()
-    };
+    let mut run = schema_worker(&rt, &mock.url);
     let (mut rig, cx) = setup(cx, "dev");
     rig.drain();
     rig.view.update_in(cx, |app, w, cx| {
         app.synthetic = false;
         app.open_subject(SUBJECT, Some(1), w, cx);
     });
-    let view = rig.view.clone();
-    let deliver = |cx: &mut gpui::VisualTestContext, msg| {
-        view.update_in(cx, |app, _, cx| {
-            app.handle(msg, cx);
-            cx.notify();
-        });
-        cx.run_until_parked();
-    };
     let [Cmd::ListSubjects(..), first]: [Cmd; 2] = rig.drain_raw().try_into().unwrap() else {
         panic!("missing initial detail");
     };
-    deliver(cx, run(first));
+    assert!(matches!(&first, Cmd::SubjectDetail(1, _, name, false, Some(1)) if name == SUBJECT));
+    rig.deliver(cx, run(first));
     assert!(cx.debug_bounds(ONE).is_some());
     assert!(cx.debug_bounds(PARENT).is_some());
 
@@ -319,10 +286,19 @@ fn incoming_references_follow_the_selected_writer_and_snapshot(cx: &mut TestAppC
         result: Err(failure),
         ..
     } if failure.kind == FailureKind::Auth));
-    deliver(cx, denied);
-    deliver(cx, empty);
+    rig.deliver(cx, denied);
+    rig.deliver(cx, empty);
     assert!(cx.debug_bounds(FAILED).is_some());
     assert!(cx.debug_bounds(NONE).is_none());
+    // The error does not replace the writer's outgoing import. Left wraps
+    // to the final diagnostic, which is not an actionable reference.
+    cx.simulate_keystrokes("left enter");
+    assert!(cx.debug_bounds("ref:Press R to refresh.").is_some());
+    cx.simulate_keystrokes("right");
+    assert!(
+        cx.debug_bounds("ref:money.proto → :.billing:money v5")
+            .is_some()
+    );
     cx.simulate_keystrokes("down");
     assert!(cx.debug_bounds(NONE).is_some());
     assert!(rig.drain_raw().is_empty());
@@ -332,9 +308,10 @@ fn incoming_references_follow_the_selected_writer_and_snapshot(cx: &mut TestAppC
     let mut refresh = |rig: &mut Rig, cx: &mut gpui::VisualTestContext| {
         cx.simulate_keystrokes("r");
         let [read]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&read, Cmd::SubjectDetail(1, _, name, false, Some(2)) if name == SUBJECT));
         let detail = run(read);
         cx.simulate_keystrokes("down");
-        deliver(cx, detail);
+        rig.deliver(cx, detail);
         let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
         assert!(matches!(&lookup, Cmd::ReferencedBy(1, _, name, 1) if name == SUBJECT));
         run(lookup)
@@ -343,10 +320,10 @@ fn incoming_references_follow_the_selected_writer_and_snapshot(cx: &mut TestAppC
     cx.simulate_keystrokes("up");
     let current = refresh(&mut rig, cx);
     cx.simulate_keystrokes("right");
-    deliver(cx, stale);
+    rig.deliver(cx, stale);
     assert!(cx.debug_bounds(PENDING).is_some());
     assert!(cx.debug_bounds(PARENT).is_none());
-    deliver(cx, current);
+    rig.deliver(cx, current);
     assert!(cx.debug_bounds(ONE).is_some());
     assert!(cx.debug_bounds(PARENT).is_some());
     let requests = mock.recorded.requests.lock().unwrap();

@@ -323,8 +323,8 @@ fn intra_line(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     (dr, ir)
 }
 
-/// Every continuation still points to the exact registry target, never a
-/// subject parsed back out of display text. Reverse references are IDs only.
+/// Wrapped imports keep the exact registry target. Incoming IDs and error
+/// details scroll with the other lines but are never links.
 struct ReferenceRow {
     target: Option<usize>,
     continuation: bool,
@@ -340,39 +340,50 @@ struct ReferenceList {
 
 impl ReferenceList {
     fn new(layout: &mut CodeLayout, writer: &SchemaVersion) -> Self {
-        let mut rows = Vec::new();
+        let mut list = Self::default();
         for (i, (name, subject, version)) in writer.references.iter().enumerate() {
-            let label = format!("{name} → {subject} v{version}").replace(['\n', '\r'], " ");
-            let mut start = 0;
-            for end in layout
-                .breaks(&label, false)
-                .into_iter()
-                .chain(std::iter::once(label.len()))
-            {
-                rows.push(ReferenceRow {
-                    target: Some(i),
-                    continuation: start > 0,
-                    text: label[start..end].to_owned(),
-                });
-                start = end;
-            }
+            list.append_line(layout, Some(i), &format!("{name} → {subject} v{version}"));
         }
-        let mut list = Self {
-            rows,
-            ..Self::default()
-        };
-        if let ReverseReferences::Loaded(Ok(ids)) = &writer.referenced_by {
-            list.append_incoming(ids);
+        if let ReverseReferences::Loaded(result) = &writer.referenced_by {
+            list.append_incoming(layout, result);
         }
         list
     }
 
-    fn append_incoming(&mut self, ids: &[i32]) {
-        self.rows.extend(ids.iter().map(|id| ReferenceRow {
-            target: None,
-            continuation: false,
-            text: format!("Referenced by schema #{id}"),
-        }));
+    fn append_line(&mut self, layout: &mut CodeLayout, target: Option<usize>, text: &str) {
+        let label = text.replace(['\n', '\r'], " ");
+        let mut start = 0;
+        for end in layout
+            .breaks(&label, false)
+            .into_iter()
+            .chain(std::iter::once(label.len()))
+        {
+            self.rows.push(ReferenceRow {
+                target,
+                continuation: start > 0,
+                text: label[start..end].to_owned(),
+            });
+            start = end;
+        }
+    }
+
+    fn append_incoming(&mut self, layout: &mut CodeLayout, result: &Result<Vec<i32>, Failure>) {
+        match result {
+            Ok(ids) => self.rows.extend(ids.iter().map(|id| ReferenceRow {
+                target: None,
+                continuation: false,
+                text: format!("Referenced by schema #{id}"),
+            })),
+            Err(failure) => {
+                // Keep the registry's sanitized explanation and recovery steps
+                // in the same bounded, keyboard-scrollable pane as the IDs.
+                self.append_line(layout, None, &failure.message);
+                for hint in &failure.hints {
+                    self.append_line(layout, None, hint);
+                }
+                self.append_line(layout, None, "Press R to refresh.");
+            }
+        }
     }
 
     fn render_row(&self, row: usize, t: &Theme, cx: &mut Context<KafApp>) -> Option<AnyElement> {
@@ -1250,11 +1261,9 @@ impl KafApp {
         }) else {
             return;
         };
-        if i == s.sel
-            && let Ok(ids) = &result
-        {
+        if i == s.sel {
             // Preserve text scroll and the selected outgoing reference.
-            s.refs.append_incoming(ids);
+            s.refs.append_incoming(&mut s.layout, &result);
         }
         writer.referenced_by = ReverseReferences::Loaded(result);
     }
@@ -2461,6 +2470,13 @@ impl KafApp {
                                 div()
                                     .flex_1()
                                     .truncate()
+                                    .when(
+                                        matches!(
+                                            writer.referenced_by,
+                                            ReverseReferences::Loaded(Err(_))
+                                        ),
+                                        |el| el.text_color(t.warning),
+                                    )
                                     .debug_selector(|| title.clone())
                                     .child(title),
                             )
@@ -2643,6 +2659,182 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
+    fn assert_reference_text_visible(cx: &mut gpui::VisualTestContext, piece: &str) {
+        assert!(!piece.is_empty());
+        let panel = cx.debug_bounds("subject-refs").unwrap();
+        // GPUI takes a static selector. Measure the non-shrinking text
+        // child itself, not just its fixed-width row.
+        let selector = Box::leak(format!("ref:{piece}").into_boxed_str());
+        let text = cx.debug_bounds(selector).expect("visible reference text");
+        let row = cx.debug_bounds("selected-reference").unwrap();
+        assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+        assert!(text.size.width > px(0.));
+        assert!(text.top() >= row.top() && text.bottom() <= row.bottom());
+        assert!(
+            text.left() >= panel.left() && text.right() <= panel.right(),
+            "{piece:?}: {text:?} outside {panel:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn leaf_incoming_failures_explain_and_retry_at_minimum_size(cx: &mut gpui::TestAppContext) {
+        use crate::app::tests::{schema_worker, setup};
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let healthy = Arc::new(AtomicBool::new(false));
+        let recovered = healthy.clone();
+        let mock = rt.block_on(kaf_testkit::registry::serve_with(
+            move |method, path, _, body| {
+                assert_eq!(method, "GET");
+                assert!(body.is_empty());
+                let data = match path {
+                    "/subjects/leaf/versions" => json!([1, 2, 3]),
+                    "/config/leaf" => json!({"compatibilityLevel":"BACKWARD"}),
+                    "/mode/leaf?defaultToGlobal=true" => json!({"mode":"READWRITE"}),
+                    "/subjects/leaf/versions/3/referencedby" => json!([]),
+                    "/subjects/leaf/versions/2/referencedby" => {
+                        return (
+                            403,
+                            json!({"error_code":403,"message":"private-canary"}).to_string(),
+                            vec![],
+                        );
+                    }
+                    "/subjects/leaf/versions/1/referencedby"
+                        if recovered.load(Ordering::Acquire) =>
+                    {
+                        json!([])
+                    }
+                    "/subjects/leaf/versions/1/referencedby" => {
+                        return (
+                            500,
+                            json!({"error_code":50001,"message":"private-canary"}).to_string(),
+                            vec![],
+                        );
+                    }
+                    _ => {
+                        let n = path
+                            .strip_prefix("/subjects/leaf/versions/")
+                            .unwrap()
+                            .parse::<i32>()
+                            .unwrap();
+                        assert!(matches!(n, 1..=3));
+                        json!({"subject":"leaf","version":n,"id":100+n,"schemaType":"JSON",
+                        "schema":json!({"type":"object","title":format!("leaf-{n}")}).to_string()})
+                    }
+                };
+                (200, data.to_string(), vec![])
+            },
+        ));
+        let mut run = schema_worker(&rt, &mock.url);
+        let (mut rig, cx) = setup(cx, "dev");
+        let window = gpui::size(px(900.), px(560.));
+        cx.simulate_resize(window);
+        rig.drain_raw();
+        rig.view.update_in(cx, |app, w, cx| {
+            app.synthetic = false;
+            app.open_subject("leaf", None, w, cx);
+        });
+        let [Cmd::ListSubjects(..), read]: [Cmd; 2] = rig.drain_raw().try_into().unwrap() else {
+            panic!("missing initial detail");
+        };
+        rig.deliver(cx, run(read));
+        assert!(cx.debug_bounds("subject-refs").is_none());
+
+        for (pin, kind, reason, hint) in [
+            (
+                2,
+                FailureKind::Auth,
+                "HTTP 403",
+                "Check schema-registry-credentials",
+            ),
+            (
+                1,
+                FailureKind::Server,
+                "HTTP 500, error 50001",
+                "try again in a moment",
+            ),
+        ] {
+            cx.simulate_keystrokes("down");
+            let pending = cx
+                .debug_bounds("References 0  ·  Loading incoming references…")
+                .unwrap();
+            assert!(pending.bottom() <= window.height && pending.right() <= window.width);
+            let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+            assert!(
+                matches!(&lookup, Cmd::ReferencedBy(1, _, name, n) if name == "leaf" && *n == pin)
+            );
+            let reply = run(lookup);
+            assert!(matches!(&reply, Msg::ReferencedBy {result: Err(f), ..} if f.kind == kind));
+            rig.deliver(cx, reply);
+            let header = cx
+                .debug_bounds("References 0  ·  Incoming references unavailable")
+                .unwrap();
+            let panel = cx.debug_bounds("subject-refs").unwrap();
+            assert!(panel.bottom() <= window.height && panel.right() <= window.width);
+            assert!(header.top() >= panel.top() && header.bottom() <= panel.bottom());
+            let count = rig.view.update_in(cx, |app, _, _| {
+                let st = app.subject.as_ref().unwrap();
+                let viewport = st.scroll.0.borrow().base_handle.bounds();
+                assert!(viewport.size.height >= px(40.) && viewport.bottom() <= panel.top());
+                st.refs.rows.len()
+            });
+            assert!(count > 3 && panel.size.height <= px(27. + 3. * CODE_LINE_H));
+            let mut shown = String::new();
+            for i in 0..count {
+                cx.simulate_keystrokes("right");
+                let piece = rig.view.update_in(cx, |app, _, _| {
+                    let refs = &app.subject.as_ref().unwrap().refs;
+                    assert_eq!(refs.selected, Some(i));
+                    assert!(refs.rows[i].target.is_none());
+                    refs.rows[i].text.clone()
+                });
+                assert_reference_text_visible(cx, &piece);
+                shown.push_str(&piece);
+            }
+            assert!(shown.contains(reason) && shown.contains(hint), "{shown}");
+            assert!(shown.ends_with("Press R to refresh."));
+            assert!(!shown.contains("private-canary"));
+            cx.simulate_keystrokes("enter");
+            assert!(rig.drain_raw().is_empty());
+        }
+        // Reselecting a failed writer rebuilds the same diagnostics without
+        // fetching again. Refresh must retry the selected numbered writer.
+        cx.simulate_keystrokes("up down left");
+        assert!(cx.debug_bounds("ref:Press R to refresh.").is_some());
+        assert!(rig.drain_raw().is_empty());
+        healthy.store(true, Ordering::Release);
+        cx.simulate_keystrokes("r");
+        let [retry]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&retry, Cmd::SubjectDetail(1, _, name, false, Some(1)) if name == "leaf"));
+        rig.deliver(cx, run(retry));
+        assert!(cx.debug_bounds("subject-refs").is_none());
+        rig.view.read_with(cx, |app, _| {
+            let writer = app.subject.as_ref().unwrap().version().unwrap();
+            assert_eq!(writer.version, 1);
+            assert_eq!(writer.referenced_by, ReverseReferences::Loaded(Ok(vec![])));
+        });
+        // A successful empty lazy reply also removes the loading panel.
+        cx.simulate_keystrokes("g");
+        assert!(
+            cx.debug_bounds("References 0  ·  Loading incoming references…")
+                .is_some()
+        );
+        let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&lookup, Cmd::ReferencedBy(1, _, name, 3) if name == "leaf"));
+        rig.deliver(cx, run(lookup));
+        assert!(cx.debug_bounds("subject-refs").is_none());
+    }
+
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn wrapped_reference_text_preserves_the_full_pin_after_resize(cx: &mut gpui::TestAppContext) {
         let (rig, cx) = crate::app::tests::setup(cx, "dev");
@@ -2678,20 +2870,8 @@ mod tests {
                     assert_eq!(row.continuation, i != 0);
                     row.text.clone()
                 });
-                assert!(!piece.is_empty());
+                assert_reference_text_visible(cx, &piece);
                 shown.push_str(&piece);
-                // GPUI takes a static selector. Measure the non-shrinking text
-                // child itself, not just its fixed-width row.
-                let selector = Box::leak(format!("ref:{piece}").into_boxed_str());
-                let text = cx.debug_bounds(selector).expect("visible reference text");
-                let row = cx.debug_bounds("selected-reference").unwrap();
-                assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
-                assert!(text.size.width > px(0.));
-                assert!(text.top() >= row.top() && text.bottom() <= row.bottom());
-                assert!(
-                    text.left() >= panel.left() && text.right() <= panel.right(),
-                    "{piece:?}: {text:?} outside {panel:?}"
-                );
             }
             assert_eq!(shown, label);
         }

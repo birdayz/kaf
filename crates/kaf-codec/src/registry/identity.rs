@@ -1,5 +1,5 @@
-//! Writer authority is separate from the conservative, raw evidence used
-//! for masking. Only the binding set is canonicalized, never the source text.
+//! Writer verification and masking both compare exact schema text and a set
+//! of qualified bindings. Protection evidence alone cannot certify an alias.
 
 use super::*;
 
@@ -8,14 +8,28 @@ pub(super) struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
     pub(super) fn of(context: &str, schema: &Schema) -> Result<Self, RegistryError> {
+        Self::new(
+            context,
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
+        )
+    }
+
+    pub(super) fn new(
+        context: &str,
+        format: SchemaType,
+        text: &str,
+        references: &[Reference],
+    ) -> Result<Self, RegistryError> {
         let mut hash = Sha256::new();
         let mut field = |value: &str| {
             hash.update(value.len().to_be_bytes());
             hash.update(value);
         };
-        field(schema.schema_type.registry_name());
-        field(&schema.schema);
-        for (name, subject, version) in writer::bindings(context, &schema.references)? {
+        field(format.registry_name());
+        field(text);
+        for (name, subject, version) in writer::bindings(context, references)? {
             field(name);
             field(&subject.context);
             field(&subject.name);
@@ -51,16 +65,23 @@ impl GuidAuthority {
         Some(self.response.get_or_insert(schema).clone())
     }
 
-    pub(super) fn confirm(&mut self, context: &str, writer: Fingerprint) -> bool {
+    /// Inspecting a local claim is not enough to assign a context to a
+    /// global response. Only a successful verification can do that.
+    pub(super) fn agrees(&self, context: &str, writer: Fingerprint) -> bool {
         if let Some((_, previous)) = self.verified {
             return previous == writer;
         }
-        if let Some(reply) = &self.response
-            && Fingerprint::of(context, reply).ok() != Some(writer)
-        {
+        self.response
+            .as_ref()
+            .is_none_or(|reply| Fingerprint::of(context, reply).ok() == Some(writer))
+    }
+
+    pub(super) fn confirm(&mut self, context: &str, writer: Fingerprint) -> bool {
+        if !self.agrees(context, writer) {
             return false;
         }
-        self.verified = Some((context.to_owned(), writer));
+        self.verified
+            .get_or_insert_with(|| (context.to_owned(), writer));
         true
     }
 }

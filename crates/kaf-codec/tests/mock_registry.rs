@@ -615,6 +615,90 @@ async fn retries_5xx_and_429_then_succeeds() {
 }
 
 #[tokio::test]
+async fn numbered_deletes_cannot_accidentally_target_latest() {
+    use kaf_codec::{Subject, Version};
+    let server = serve(vec![]).await;
+    let reg = client(&server.url);
+    for n in [-1, 0] {
+        assert!(matches!(
+            reg.delete_version(&Subject::new("orders"), Version::Number(n), false)
+                .await,
+            Err(RegistryError::Config(_))
+        ));
+    }
+    assert!(server.recorded.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_latest_retries_a_rate_limit_but_not_an_ambiguous_server_error() {
+    use kaf_codec::{Subject, Version};
+    let subject = Subject::new("orders");
+    for status in [429, 503] {
+        let server = serve(vec![Route {
+            method: "DELETE",
+            path: "/subjects/orders/versions/latest".into(),
+            responses: VecDeque::from([
+                (
+                    status,
+                    "{}".into(),
+                    vec![("Retry-After".into(), "0".into())],
+                ),
+                (200, "1".into(), vec![]),
+            ]),
+        }])
+        .await;
+        let result = client(&server.url)
+            .delete_version(&subject, Version::Latest, false)
+            .await;
+        let requests = server.recorded.requests.lock().unwrap();
+        if status == 429 {
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(requests.len(), 2);
+        } else {
+            assert_eq!(result.unwrap_err().status(), Some(503));
+            assert_eq!(requests.len(), 1);
+        }
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.starts_with("DELETE /subjects/orders/versions/latest "))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lost_delete_response_must_not_remove_the_next_version() {
+    use kaf_codec::{Subject, Version};
+    use tokio::io::AsyncBufReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = RegistryConfig::new(&format!("http://{}", listener.local_addr().unwrap()));
+    config.timeout = Duration::from_millis(500);
+    config.retries = 1;
+    let reg = RegistryClient::new(config).unwrap();
+    let mut delete = tokio::spawn(async move {
+        reg.delete_version(&Subject::new("orders"), Version::Latest, false)
+            .await
+    });
+    let mut lines = tokio::select! {
+        incoming = listener.accept() => tokio::io::BufReader::new(incoming.unwrap().0).lines(),
+        result = &mut delete => panic!("expected a DELETE, got {result:?}"),
+    };
+    let first = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+        .await
+        .unwrap();
+    assert_eq!(
+        first.unwrap().as_deref(),
+        Some("DELETE /subjects/orders/versions/latest HTTP/1.1")
+    );
+    // Leave the connection open after receiving the request. The server
+    // could have applied the deletion before the client timed out.
+    tokio::select! {
+        _ = listener.accept() => panic!("retried DELETE after a timeout"),
+        result = delete => assert!(matches!(result.unwrap(), Err(RegistryError::Transport { .. }))),
+    }
+}
+
+#[tokio::test]
 async fn auth_headers_and_failover() {
     let m = serve(vec![route("GET", "/contexts", 200, r#"["."]"#)]).await;
     // First URL refuses connections; the client fails over to the second.

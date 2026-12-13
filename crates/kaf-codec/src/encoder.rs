@@ -371,6 +371,7 @@ impl Encoder {
         };
         let mut checks = self.registry.writer_checks();
         checks.proof.extend(dependencies);
+        let mut fallback_aliases = None;
         let (read, version, effective, unreadable) = if register {
             let r = checks
                 .register(&subject, schema, self.opts.normalize)
@@ -378,6 +379,8 @@ impl Encoder {
             // Registration may return only an ID. Check the effective rules,
             // including server defaults, and withhold error details if unreadable.
             let (read, local) = self.local_writer(&subject.context, r.id).await?;
+            let numeric_fallback =
+                local.is_some() && (r.schema.is_none() || r.references.is_none());
             let mut effective = Schema {
                 id: Some(r.id),
                 guid: r.guid,
@@ -394,8 +397,16 @@ impl Encoder {
                 metadata: r.metadata,
                 rule_set: r.rule_set,
             };
-            Compiled::verify_version(&self.registry, &read, &mut effective, local.as_deref())
-                .await?;
+            let aliases =
+                Compiled::verify_version(&self.registry, &read, &mut effective, local.as_deref())
+                    .await;
+            if numeric_fallback {
+                // A metadata error can hide a second, independent dispute:
+                // fields copied from the ID reply may not match the file.
+                fallback_aliases = Some(aliases);
+            } else {
+                aliases?;
+            }
             (read, r.version, effective, local.is_none())
         } else {
             match checks.lookup(&subject, schema, self.opts.normalize).await {
@@ -411,33 +422,21 @@ impl Encoder {
                 Err(e) => return Err(e.into()),
             }
         };
-        let conflict = || {
-            CodecError::Usage("schema file and registry returned conflicting writer schemas or references; check the subject and registry context".into())
-        };
-        if effective.schema_type != schema.schema_type
-            || !crate::registry::same_bindings(
-                &subject.context,
-                &effective.references,
-                &schema.references,
-            )
-        {
-            return Err(conflict());
-        }
-        if effective.schema != schema.schema {
-            let (registered, dependencies) = Compiled::from_registry_tracked(
-                &self.registry,
-                effective.schema_type,
-                &effective.schema,
-                &effective.references,
-                &subject.context,
-                "registered writer",
-            )
-            .await?;
-            checks.proof.extend(dependencies);
-            if !compiled.same_writer(&registered) {
-                return Err(conflict());
+        let compared = self
+            .compare_file(&subject.context, schema, &compiled, &effective)
+            .await;
+        if let Some(aliases) = fallback_aliases {
+            // A mismatch or invalid writer disproves this numeric revision.
+            // A failed dependency read or a metadata-only conflict does not.
+            if matches!(
+                compared,
+                Err(CodecError::Usage(_) | CodecError::Schema { .. })
+            ) {
+                self.registry.reject_writer(&read, true);
             }
+            aliases?;
         }
+        checks.proof.extend(compared?);
         self.registry
             .confirm_writer(&read, Some(&checks.proof), &effective)?;
         let id = read.id;
@@ -456,6 +455,39 @@ impl Encoder {
                 || Contract::enabled(schema.rule_set.as_ref())
                 || Contract::enabled(effective.rule_set.as_ref()),
         )
+    }
+
+    async fn compare_file(
+        &self,
+        context: &str,
+        file: &NewSchema,
+        compiled: &Compiled,
+        effective: &Schema,
+    ) -> Result<VersionProof, CodecError> {
+        let conflict = || {
+            CodecError::Usage("schema file and registry returned conflicting writer schemas or references; check the subject and registry context".into())
+        };
+        if effective.schema_type != file.schema_type
+            || !crate::registry::same_bindings(context, &effective.references, &file.references)
+        {
+            return Err(conflict());
+        }
+        if effective.schema == file.schema {
+            return Ok(VersionProof::default());
+        }
+        let (registered, dependencies) = Compiled::from_registry_tracked(
+            &self.registry,
+            effective.schema_type,
+            &effective.schema,
+            &effective.references,
+            context,
+            "registered writer",
+        )
+        .await?;
+        if !compiled.same_writer(&registered) {
+            return Err(conflict());
+        }
+        Ok(dependencies)
     }
 
     // Some registries do not allow ID reads. A contradictory successful

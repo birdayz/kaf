@@ -1297,6 +1297,72 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
     }
 }
 
+/// get_schema gives recovery advice only for the code that denotes the
+/// missing resource of the route that was called.
+#[tokio::test]
+async fn get_schema_hints_match_the_route_and_registry_code() {
+    use kaf_testkit::registry::{route, serve};
+    const ID: &str = "no such schema ID";
+    const SUBJECT: &str = "no such subject";
+    const VERSION: &str = "no such version";
+    const LOCAL: &str = "/contexts/.billing/schemas/ids/7";
+    const DEFAULT: &str = "/schemas/ids/7";
+    const VERSIONS: &str = "/subjects/orders/versions";
+    for (path, args, hints) in [
+        (LOCAL, json!({"id": 7}), [None, None, Some(ID), None]),
+        (
+            "/subjects/orders/versions/latest",
+            json!({"subject": ":.:orders"}),
+            [Some(SUBJECT), None, None, None],
+        ),
+        (
+            "/subjects/orders/versions/3",
+            json!({"subject": ":.:orders", "version": "3"}),
+            [Some(SUBJECT), Some(VERSION), None, None],
+        ),
+    ] {
+        let codes = [Some(40401), Some(40402), Some(40403), None];
+        for (code, want) in codes.into_iter().zip(hints) {
+            let reply = match code {
+                Some(c) => json!({"error_code":c,"message":"missing"}).to_string(),
+                None => "<html>proxy</html>".into(),
+            };
+            let mut routes = vec![route("GET", path, 404, &reply)];
+            if path != LOCAL {
+                routes.push(route("GET", VERSIONS, 200, "[1,2]"));
+            } else if code == Some(40403) {
+                routes.push(route("GET", DEFAULT, 404, &reply));
+            }
+            let mut expected: Vec<_> = routes
+                .iter()
+                .map(|r| format!("GET {} HTTP/1.1", r.path))
+                .collect();
+            let m = serve(routes).await;
+            let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Read).await;
+            let r = call(&c, "get_schema", args.clone()).await;
+            let t = text(&r);
+            let why = format!("{path} {code:?}: {t}");
+            let mut actual = first_lines(&m);
+            if path != LOCAL {
+                // The versions list and version detail are fetched concurrently.
+                expected.sort();
+                actual.sort();
+            }
+            assert_eq!(actual, expected, "{why}");
+            assert_eq!(r.is_error, Some(true), "{why}");
+            match want {
+                Some(advice) => assert!(t.contains(advice), "{why}"),
+                None => {
+                    assert!(!t.contains("hint:"), "{why}");
+                    for advice in [ID, SUBJECT, VERSION, "list_schemas"] {
+                        assert!(!t.contains(advice), "{why}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// list_schemas validates its context argument before any registry request,
 /// and an omitted context differs from an explicit default.
 #[tokio::test]

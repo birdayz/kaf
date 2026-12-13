@@ -139,6 +139,52 @@ async fn check_pinned_history(worker: &mut Backend, registry: &RegistryClient, n
     }
 }
 
+async fn check_incoming_references(
+    worker: &mut Backend,
+    registry: &RegistryClient,
+    name: &str,
+    envelope: &str,
+) {
+    // Select v8, not the current pin (v4) or latest (v67). Only v8 is
+    // referenced, by a writer added after the detail was loaded.
+    let mut schema = NewSchema::new(
+        SchemaType::Avro,
+        r#"{"type":"record","name":"Envelope","fields":[{"name":"body","type":"gpui.A"}]}"#,
+    );
+    schema.references.push(Reference {
+        name: "gpui.A".into(),
+        subject: name.into(),
+        version: 8,
+    });
+    let parent = registry
+        .register(&Subject::new(envelope), &schema, false)
+        .await
+        .unwrap();
+    for (req, selected, expected) in [(18, 8, vec![parent.id]), (19, 67, vec![])] {
+        worker
+            .tx
+            .send(Cmd::ReferencedBy(0, req, name.into(), selected))
+            .unwrap();
+        let Msg::ReferencedBy {
+            cluster,
+            req: echoed,
+            name: subject,
+            version,
+            result,
+        } = next_msg(&mut worker.rx).await
+        else {
+            panic!("expected incoming references for request {req}")
+        };
+        assert_eq!((cluster, echoed, version), (0, req, selected));
+        assert_eq!(subject, name);
+        assert_eq!(
+            result.unwrap(),
+            expected,
+            "incoming IDs for {name}@{selected}"
+        );
+    }
+}
+
 async fn produce(
     worker: &mut Backend,
     req: u64,
@@ -274,6 +320,8 @@ async fn registration_and_framed_key_partitioning() {
     };
     let guard = Cleanup::new(&brokers).with_registry(&url);
     let topic = guard.topic(unique("gpui-it-partition"));
+    // Cleanup runs in registration order. Delete Envelope before its dependency.
+    let envelope = guard.subject(format!("{topic}-envelope"));
     let name = guard.subject(format!("{topic}-writer"));
     let e = env(&brokers).await;
     create_ready_topic(&e.client, &topic, PARTITIONS).await;
@@ -348,4 +396,11 @@ async fn registration_and_framed_key_partitioning() {
     assert!(expected.is_empty(), "missing records: {expected:?}");
 
     check_pinned_history(&mut worker, &registry, &name).await;
+    check_incoming_references(&mut worker, &registry, &name, &envelope).await;
+
+    drop(guard);
+    let remaining = registry.subjects(None, true).await.unwrap();
+    for subject in [envelope, name] {
+        assert!(!remaining.contains(&subject), "cleanup left {subject}");
+    }
 }

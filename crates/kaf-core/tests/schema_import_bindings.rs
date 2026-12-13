@@ -1,13 +1,16 @@
 //! Different destination subjects and versions can still claim the same
 //! context-local ID or global GUID. Exercise the whole import, not just pins.
 
-use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kaf_codec::{RegistryClient, RegistryConfig, RegistryError};
 use kaf_core::schema_transfer::{Imported, TransferError, import};
-use kaf_testkit::registry::{Route, serve};
+use kaf_testkit::registry::{Mock, serve_with};
 use serde_json::{Value, json};
+
+#[path = "schema_import_bindings/races.rs"]
+mod races;
 
 const GUID: &str = "face0000-0000-0000-0000-000000000001";
 const SAME_GUID: &str = "FACE0000000000000000000000000001";
@@ -71,19 +74,9 @@ fn get(target: &str, reply: Value) -> Call {
     }
 }
 
-// Always append an independent row ordered after the disputed pair. Only a
-// successful import may reach its POST. Check every request, including the
-// exact writer and remapped bindings submitted on lookup and registration.
-async fn run(
-    rows: &[(&str, &Value)],
-    context: Option<&str>,
-    dry_run: bool,
-    mut calls: Vec<Call>,
-    conflict: Option<&str>,
-) -> Vec<Imported> {
+fn backup(rows: &[(&str, &Value)]) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
-    let last = avro(r#""boolean""#);
-    for (i, (name, body)) in rows.iter().copied().chain([("z", &last)]).enumerate() {
+    for (i, (name, body)) in rows.iter().copied().enumerate() {
         let row = json!({
             "subject":name, "version":1, "id":100+i, "schema":body["schema"],
             "schema_type":body["schemaType"].as_str().unwrap_or("AVRO"),
@@ -93,37 +86,39 @@ async fn run(
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("v1.json"), row.to_string()).unwrap();
     }
-    if conflict.is_none() {
-        let subject = context.map_or_else(|| "z".into(), |ctx| format!(":{ctx}:z"));
-        calls.push(post(&subject, &last, found(&subject, 1, 42, &last)));
-    }
-    let mut routes = HashMap::new();
-    for call in &calls {
-        let route = routes
-            .entry((call.method, &call.path))
-            .or_insert_with(|| Route {
-                method: call.method,
-                path: call.path.clone(),
-                responses: Default::default(),
-            });
-        route
-            .responses
-            .push_back((call.status, call.reply.to_string(), vec![]));
-    }
-    let server = serve(routes.into_values().collect()).await;
-    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
-    let result = import(&reg, context, tmp.path(), dry_run).await;
+    tmp
+}
+
+async fn scripted(calls: &[Call], before_reply: impl Fn(usize) + Send + Sync + 'static) -> Mock {
+    let replies: Vec<_> = calls
+        .iter()
+        .map(|c| (c.status, c.reply.to_string(), vec![]))
+        .collect();
+    let next = AtomicUsize::new(0);
+    serve_with(move |_, _, _, _| {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        before_reply(index);
+        replies
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| (400, "{}".into(), vec![]))
+    })
+    .await
+}
+
+// Check every request, including the exact writer and remapped bindings.
+fn assert_requests(server: &Mock, calls: &[Call]) {
     let requests = server.recorded.requests.lock().unwrap();
-    assert_eq!(requests.len(), calls.len(), "{result:?}: {requests:?}");
+    assert_eq!(requests.len(), calls.len(), "{requests:?}");
     for (request, call) in requests.iter().zip(calls) {
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
         assert_eq!(
             head.split_once(" HTTP/").unwrap().0,
             format!("{} {}", call.method, call.path)
         );
-        if let Some(expected) = call.body {
+        if let Some(expected) = &call.body {
             assert_eq!(
-                serde_json::from_str::<Value>(body).unwrap(),
+                &serde_json::from_str::<Value>(body).unwrap(),
                 expected,
                 "{}",
                 call.path
@@ -132,6 +127,43 @@ async fn run(
             assert!(body.is_empty());
         }
     }
+}
+
+// For independent rows append a sentinel after the disputed pair. Only a
+// successful import may reach its POST.
+async fn run(
+    rows: &[(&str, &Value)],
+    context: Option<&str>,
+    dry_run: bool,
+    mut calls: Vec<Call>,
+    conflict: Option<&str>,
+) -> Vec<Imported> {
+    let last = avro(r#""boolean""#);
+    let mut rows = rows.to_vec();
+    rows.push(("z", &last));
+    if conflict.is_none() {
+        let subject = context.map_or_else(|| "z".into(), |ctx| format!(":{ctx}:z"));
+        calls.push(post(&subject, &last, found(&subject, 1, 42, &last)));
+    }
+    let imported = run_rows(&rows, context, dry_run, calls, conflict).await;
+    if conflict.is_none() {
+        assert_eq!(imported.last().unwrap().id, Some(42));
+    }
+    imported
+}
+
+async fn run_rows(
+    rows: &[(&str, &Value)],
+    context: Option<&str>,
+    dry_run: bool,
+    calls: Vec<Call>,
+    conflict: Option<&str>,
+) -> Vec<Imported> {
+    let tmp = backup(rows);
+    let server = scripted(&calls, |_| {}).await;
+    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let result = import(&reg, context, tmp.path(), dry_run).await;
+    assert_requests(&server, &calls);
     if let Some(expected) = conflict {
         let err = result.unwrap_err();
         assert!(
@@ -143,8 +175,7 @@ async fn run(
         return vec![];
     }
     let imported = result.unwrap();
-    assert_eq!(imported.len(), rows.len() + 1);
-    assert_eq!(imported.last().unwrap().id, Some(42));
+    assert_eq!(imported.len(), rows.len());
     imported
 }
 
@@ -418,6 +449,77 @@ async fn plan_protobuf_preflight_checks_an_external_id_before_posting_the_parent
             (tag != 1).then_some(":.dst:external@3"),
         )
         .await;
+    }
+}
+
+#[tokio::test]
+async fn plan_protobuf_preflight_reopens_known_children_for_a_normalized_external_alias() {
+    let leaf = json!({
+        "schemaType":"PROTOBUF",
+        "schema":r#"syntax="proto3"; message Leaf { string city=1; }"#,
+    });
+    let parent = |tag: &str, version| {
+        json!({
+            "schemaType":"PROTOBUF",
+            "schema": format!(r#"syntax="proto3"; import "leaf.proto"; message Parent {{ Leaf address{tag}; }}"#),
+            "references":refs("leaf.proto", ":.dst:leaf", version),
+        })
+    };
+    let submitted = parent("=1", 1);
+    let bound = parent("=1", 5);
+    // Both rows depend on leaf@1. The alias is processed first, so preflight
+    // knows its destination ID and the leaf's remapped version without a GET.
+    for (external, id) in [(":.dst:external", 8), (":.west:external", 11)] {
+        let root = |version| {
+            json!({
+                "schemaType":"PROTOBUF",
+                "schema":r#"syntax="proto3"; import "leaf.proto"; import "parent.proto"; message Root { Leaf leaf=1; Parent parent=2; }"#,
+                "references":[
+                    {"name":"leaf.proto", "subject":":.dst:leaf", "version":version},
+                    {"name":"parent.proto", "subject":external, "version":3}
+                ]
+            })
+        };
+        for (tag, agrees) in [("=1", true), (" = 1", true), (" = 2", false)] {
+            let mut alias = found(":.dst:alias", 6, 8, &bound);
+            let mut read = found(external, 3, id, &parent(tag, 5));
+            if id != 8 {
+                // A GUID, not a local ID, connects these two subjects.
+                alias["guid"] = json!(GUID);
+                read["guid"] = json!(SAME_GUID);
+            }
+            let first = found(":.dst:leaf", 5, 7, &leaf);
+            let mut calls = vec![
+                post(":.dst:leaf", &leaf, first.clone()),
+                post(":.dst:alias", &bound, alias),
+                get(&format!("{external}/versions/3"), read),
+            ];
+            if tag != "=1" {
+                // The first pass can skip leaf. To compare changed spellings
+                // it must reopen that subtree, reusing the external GET.
+                calls.push(get(":.dst:leaf/versions/5", first));
+            }
+            if agrees {
+                calls.push(post(
+                    ":.dst:root",
+                    &root(5),
+                    found(":.dst:root", 7, 9, &root(5)),
+                ));
+            }
+            let conflict = format!("{external}@3");
+            run_rows(
+                &[
+                    (":.dst:leaf", &leaf),
+                    (":.dst:alias", &submitted),
+                    (":.dst:root", &root(1)),
+                ],
+                None,
+                false,
+                calls,
+                (!agrees).then_some(conflict.as_str()),
+            )
+            .await;
+        }
     }
 }
 

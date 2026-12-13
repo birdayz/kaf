@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kaf_codec::registry::{NewSchema, Reference};
 use kaf_codec::{
-    AvroJson, CodecError, EncodeSchema, Encoder, EncoderOptions, IdPlacement, RegistryClient,
-    RegistryConfig, RegistryError, SchemaSelector, SchemaType, Subject, Version,
+    AvroJson, CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
+    IdPlacement, RegistryClient, RegistryConfig, RegistryError, SchemaSelector, SchemaType,
+    Subject, Version,
 };
 use kaf_testkit::registry::{Mock, Response, route, serve, serve_with};
 use serde_json::{Value, json};
@@ -512,4 +513,575 @@ async fn normalizing_version_get_must_recheck_a_concurrent_registration_guid() {
         &reg.version(&subject, PIN, false).await.unwrap()
     ));
     assert_eq!(reads(&server, NUMBERED), 2);
+}
+
+#[tokio::test]
+async fn delete_results_distinguish_rejection_from_an_absent_or_deleted_target() {
+    const SECOND: &str = "/subjects/orders/versions/2";
+    const LONG: &str = r#""long""#;
+    // Number of pins that must be revoked: neither, only v2 or the subject.
+    // The response contains a deleted version (200) or an API error code.
+    for (path, status, result, lost) in [
+        (LOOKUP, 403, 40301, 0),
+        (LOOKUP, 404, 40405, 0),
+        (SECOND, 422, 42206, 0),
+        (SECOND, 404, 40407, 0),
+        (SECOND, 404, 40402, 1),
+        (SECOND, 404, 40406, 1),
+        (SECOND, 408, 40801, 1),
+        (SECOND, 500, 50001, 1),
+        (LATEST, 200, 2, 1),
+        (SECOND, 200, 2, 1),
+        (SECOND, 200, 0, 1),
+        (SECOND, 200, 1, 2),
+        (LATEST, 200, -1, 2),
+        // An ambiguous latest deletion could have removed either pin.
+        (LATEST, 408, 40801, 2),
+        (LATEST, 500, 50001, 2),
+        (SECOND, 404, 40401, 2),
+        (LOOKUP, 404, 40404, 2),
+    ] {
+        let reply = if status == 200 {
+            json!(result)
+        } else {
+            json!({"error_code":result,"message":"rejected"})
+        };
+        let path_with_query = if matches!(result, 40405 | 40407) {
+            format!("{path}?permanent=true")
+        } else {
+            path.to_owned()
+        };
+        let server = serve(vec![
+            route("GET", NUMBERED, 200, &order(INT).to_string()),
+            route(
+                "GET",
+                SECOND,
+                200,
+                &json!({"subject":"orders","version":2,"id":8,"schema":LONG}).to_string(),
+            ),
+            route("GET", ID, 200, &json!({"schema":INT}).to_string()),
+            route(
+                "GET",
+                "/schemas/ids/8",
+                200,
+                &json!({"schema":LONG}).to_string(),
+            ),
+            route("DELETE", path, status, &reply.to_string()),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let schema = NewSchema::new(SchemaType::Avro, INT);
+        let first = select(&enc, "orders@1", &schema).await.unwrap();
+        let second = select(&enc, "orders@2", &schema).await.unwrap();
+        let subject = Subject::new("orders");
+        let error = if path == LOOKUP {
+            reg.delete_subject(&subject, result == 40405).await.err()
+        } else {
+            let version = if path == LATEST {
+                Version::Latest
+            } else {
+                Version::Number(2)
+            };
+            reg.delete_version(&subject, version, result == 40407)
+                .await
+                .err()
+        };
+        match (status, result) {
+            (200, 2) => assert!(error.is_none(), "{error:?}"),
+            (200, _) => assert!(matches!(error, Some(RegistryError::InvalidResponse { .. }))),
+            _ => assert_eq!(
+                error.as_ref().and_then(RegistryError::error_code),
+                Some(result),
+                "{status} {path_with_query}"
+            ),
+        }
+        // A retry after a lost 'latest' response could delete another version.
+        let deletes: Vec<_> = server
+            .recorded
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                r.strip_prefix("DELETE ")?
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(deletes, [path_with_query]);
+        for (writer, target, id, revoked) in [
+            (&first, NUMBERED, 7, lost == 2),
+            (&second, SECOND, 8, lost >= 1),
+        ] {
+            let result = enc.encode(writer, &json!(5));
+            if revoked {
+                assert_stale(result, target, path);
+            } else {
+                assert_eq!(result.unwrap().bytes, [0, 0, 0, 0, id, 10]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_lookup_revokes_a_get_only_if_the_registry_itself_disagrees() {
+    for conflict in [false, true] {
+        let response = order(if conflict { STRING } else { INT });
+        let server = serve(vec![
+            route("GET", NUMBERED, 200, &order(INT).to_string()),
+            route("GET", ID, 403, r#"{"error_code":40301,"message":"denied"}"#),
+            route("POST", LOOKUP, 200, &response.to_string()),
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let file = NewSchema::new(SchemaType::Avro, STRING);
+        let held = select(&enc, "orders@1", &file).await.unwrap();
+        let frame = enc.encode(&held, &json!(5)).unwrap();
+        let err = reg
+            .lookup(&Subject::new("orders"), &file, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RegistryError::WriterConflict(_)), "{err}");
+        if conflict {
+            assert_stale(enc.encode(&held, &json!(5)), NUMBERED, "contradictory POST");
+        } else {
+            // Rejection of the string file isn't evidence against the int
+            // writer independently returned by both registry endpoints.
+            assert_eq!(enc.encode(&held, &json!(5)).unwrap(), frame);
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_import_comparison_revokes_only_a_contradicted_submission() {
+    for conflict in [false, true] {
+        let mut reply = normalized();
+        if conflict {
+            reply["schema"] = json!(NORMALIZED.replace("ship", "bill"));
+        }
+        let mut versions = route(
+            "GET",
+            NUMBERED,
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        );
+        versions.responses.push_back(ok(reply));
+        versions.responses.push_back(ok(normalized()));
+        let server = serve(vec![
+            route("GET", ADDRESS, 200, &address().to_string()),
+            route("POST", REGISTER, 200, r#"{"id":7,"version":1}"#),
+            route("GET", ID, 403, r#"{"error_code":40301,"message":"denied"}"#),
+            versions,
+        ])
+        .await;
+        let reg = client(&server);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let held = select(&enc, "register", &submission()).await.unwrap();
+        let row = json!({"ship":{"city":"LA"}});
+        let frame = enc.encode(&held, &row).unwrap();
+        let imports = [dependency("shop.Order", "orders")];
+        // A denied import request is not evidence against the registered writer.
+        assert_eq!(
+            reg.resolve_references(&imports, ".")
+                .await
+                .unwrap_err()
+                .status(),
+            Some(403)
+        );
+        assert_eq!(enc.encode(&held, &row).unwrap(), frame);
+        let result = reg.resolve_references(&imports, ".").await;
+        if conflict {
+            assert!(
+                matches!(result, Err(RegistryError::WriterConflict(ref name)) if name == "orders@1")
+            );
+            assert_stale(
+                enc.encode(&held, &row),
+                NUMBERED,
+                "after deferred comparison",
+            );
+            reg.resolve_references(&imports, ".").await.unwrap();
+            assert_stale(enc.encode(&held, &row), NUMBERED, "after corrected import");
+        } else {
+            result.unwrap();
+            assert_eq!(enc.encode(&held, &row).unwrap(), frame);
+        }
+        let fresh = select(&enc, "register", &submission()).await.unwrap();
+        assert_eq!(enc.encode(&fresh, &row).unwrap(), frame);
+        assert_eq!(reads(&server, NUMBERED), if conflict { 3 } else { 2 });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dispute_does_not_fence_another_version_of_the_subject() {
+    let (gate, hold) = response_gate();
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", NUMBERED) => {
+            hold();
+            ok(order(INT))
+        }
+        ("GET", "/subjects/orders/versions/2" | LATEST) => ok(json!({
+            "subject":"orders", "version":2, "id":8,
+            "schema":if path == LATEST { STRING } else { INT }
+        })),
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = client(&server);
+    let subject = Subject::new("orders");
+    reg.version(&subject, Version::Number(2), false)
+        .await
+        .unwrap();
+    let (first, ()) = tokio::join!(reg.version(&subject, PIN, false), async {
+        gate.started().await;
+        dispute(&reg, &subject).await;
+        gate.release();
+    });
+    let first = first.unwrap();
+    assert_eq!(first.schema, INT);
+    assert!(Arc::ptr_eq(
+        &first,
+        &reg.version(&subject, PIN, false).await.unwrap()
+    ));
+    assert_eq!(reads(&server, NUMBERED), 1);
+}
+
+fn conflicting<T: std::fmt::Debug>(result: Result<T, CodecError>, case: &str) {
+    let err = result.expect_err(case);
+    assert!(
+        err.to_string().contains("conflicting writers"),
+        "{case}: {err}"
+    );
+}
+
+fn strict(reg: &Arc<RegistryClient>) -> Decoder {
+    Decoder::new(
+        Some(reg.clone()),
+        DecoderOptions {
+            value: DecodeAs::Avro,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+const NO_HEADERS: [(&str, Option<&[u8]>); 0] = [];
+
+#[tokio::test]
+async fn a_get_that_contradicts_a_post_only_version_revokes_retained_file_encoders() {
+    for source in ["register", "lookup"] {
+        for change in ["different id", "same id, different writer"] {
+            let mut conflicting_reply = order(INT);
+            match change {
+                "different id" => conflicting_reply["id"] = json!(8),
+                _ => conflicting_reply = order(STRING),
+            }
+            let mut numbered = route("GET", NUMBERED, 200, &conflicting_reply.to_string());
+            numbered.responses.push_back(ok(order(INT)));
+            let server = serve(vec![
+                route("POST", REGISTER, 200, r#"{"id":7,"version":1}"#),
+                route("POST", LOOKUP, 200, &order(INT).to_string()),
+                route("GET", ID, 403, r#"{"error_code":40301,"message":"denied"}"#),
+                numbered,
+            ])
+            .await;
+            let reg = client(&server);
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let file = NewSchema::new(SchemaType::Avro, INT);
+            let case = format!("{source}, {change}");
+            let held = select(&enc, source, &file).await.unwrap();
+            assert_eq!(
+                enc.encode(&held, &json!(5)).unwrap().bytes,
+                b"\0\0\0\0\x07\x0a"
+            );
+
+            let subject = Subject::new("orders");
+            let err = reg.version(&subject, PIN, false).await.unwrap_err();
+            assert!(
+                matches!(err, RegistryError::WriterConflict(_)),
+                "{case}: {err}"
+            );
+            conflicting(enc.encode(&held, &json!(5)), &case);
+
+            // The corrected read agrees with the registration, but cannot
+            // restore the proof of the codec that was already contradicted.
+            let corrected = reg.version(&subject, PIN, false).await.unwrap();
+            assert_eq!(corrected.schema, INT);
+            conflicting(enc.encode(&held, &json!(5)), &format!("{case}, corrected"));
+            let fresh = select(&enc, source, &file).await.unwrap();
+            assert_eq!(
+                enc.encode(&fresh, &json!(5)).unwrap().bytes,
+                b"\0\0\0\0\x07\x0a",
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_latest_reply_cannot_republish_a_version_disputed_in_flight() {
+    let (gate, hold) = response_gate();
+    let latest = std::sync::atomic::AtomicUsize::new(0);
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", NUMBERED) => ok(order(if latest.load(Ordering::SeqCst) == 0 {
+            INT
+        } else {
+            STRING
+        })),
+        ("GET", ID) => denied(),
+        ("GET", LATEST) => {
+            if latest.fetch_add(1, Ordering::SeqCst) == 0 {
+                hold();
+                ok(order(INT))
+            } else {
+                ok(order(STRING))
+            }
+        }
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = client(&server);
+    let subject = Subject::new("orders");
+    assert_eq!(reg.version(&subject, PIN, false).await.unwrap().schema, INT);
+    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+    let selector = SchemaSelector::parse("orders", None).unwrap();
+    let (late, ()) = tokio::join!(enc.resolve("orders", &selector, false, None), async {
+        gate.started().await;
+        dispute(&reg, &subject).await;
+        gate.release();
+    });
+    // The outdated reply arrives after the dispute and before any retry.
+    conflicting(late, "delayed latest");
+    let retry = enc.resolve("orders", &selector, false, None).await.unwrap();
+    assert_eq!(
+        enc.encode(&retry, &json!("ok")).unwrap().bytes,
+        b"\0\0\0\0\x07\x04ok"
+    );
+    assert_eq!(
+        reg.version(&subject, PIN, false).await.unwrap().schema,
+        STRING
+    );
+}
+
+const PRICE_PATH: &str = "/subjects/price/versions/1";
+const PRICE_TWO: &str = "/subjects/price/versions/2";
+const PRICE_TEXT: &str =
+    r#"{"type":"record","name":"Price","fields":[{"name":"amount","type":"string"}]}"#;
+const WITH_PRICE: &str =
+    r#"{"type":"record","name":"Order","fields":[{"name":"price","type":"Price"}]}"#;
+const FRAME: &[u8] = b"\0\0\0\0\x07\x04ok";
+
+#[tokio::test]
+async fn failed_or_unrelated_deletes_keep_verified_dependency_pins() {
+    let server = serve(vec![
+        route(
+            "GET",
+            ID,
+            200,
+            &json!({"schema":WITH_PRICE,"references":[dependency("Price","price")]}).to_string(),
+        ),
+        route(
+            "GET",
+            PRICE_PATH,
+            200,
+            &json!({"subject":"price","version":1,"id":8,"schema":PRICE_TEXT}).to_string(),
+        ),
+        route(
+            "DELETE",
+            PRICE_TWO,
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        ),
+        route("DELETE", PRICE_PATH, 200, "1"),
+    ])
+    .await;
+    let reg = client(&server);
+    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+    let selector = SchemaSelector::parse("id:7", None).unwrap();
+    let row = json!({"price":{"amount":"ok"}});
+    let held = enc.resolve("orders", &selector, false, None).await.unwrap();
+    let dec = strict(&reg);
+    assert!(
+        dec.decode("t", &NO_HEADERS, FRAME, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
+    let price = Subject::new("price");
+
+    // A refused deletion of another version changes nothing.
+    assert!(
+        reg.delete_version(&price, Version::Number(2), false)
+            .await
+            .is_err()
+    );
+    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
+    assert!(
+        dec.decode_prepared("t", &NO_HEADERS, FRAME, false)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(reads(&server, PRICE_PATH), 1);
+
+    // Deleting the pinned version itself must invalidate both retained codecs.
+    assert_eq!(reg.delete_version(&price, PIN, false).await.unwrap(), 1);
+    conflicting(enc.encode(&held, &row), "deleted pin");
+    assert!(dec.decode_prepared("t", &NO_HEADERS, FRAME, false).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disputed_leaf_invalidates_retained_codecs_of_a_three_level_graph() {
+    const MID: &str = r#"{"type":"record","name":"Mid","fields":[{"name":"leaf","type":"Leaf"}]}"#;
+    const ROOT: &str = r#"{"type":"record","name":"Root","fields":[{"name":"mid","type":"Mid"}]}"#;
+    const LEAF: &str = r#"{"type":"record","name":"Leaf","fields":[{"name":"v","type":"string"}]}"#;
+    const OTHER: &str = r#"{"type":"record","name":"Leaf","fields":[{"name":"v","type":"int"}]}"#;
+    let server = serve(vec![
+        route(
+            "GET",
+            ID,
+            200,
+            &json!({"schema":ROOT,"references":[dependency("Mid","mid")]}).to_string(),
+        ),
+        route(
+            "GET",
+            "/subjects/mid/versions/1",
+            200,
+            &json!({"subject":"mid","version":1,"id":9,"schema":MID,
+                "references":[dependency("Leaf","leaf")]})
+            .to_string(),
+        ),
+        route(
+            "GET",
+            "/subjects/leaf/versions/1",
+            200,
+            &json!({"subject":"leaf","version":1,"id":8,"schema":LEAF}).to_string(),
+        ),
+        route(
+            "GET",
+            "/subjects/leaf/versions/latest",
+            200,
+            &json!({"subject":"leaf","version":1,"id":8,"schema":OTHER}).to_string(),
+        ),
+    ])
+    .await;
+    let reg = client(&server);
+    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+    let selector = SchemaSelector::parse("id:7", None).unwrap();
+    let row = json!({"mid":{"leaf":{"v":"ok"}}});
+    let held = enc.resolve("orders", &selector, false, None).await.unwrap();
+    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
+    let dec = strict(&reg);
+    assert!(
+        dec.decode("t", &NO_HEADERS, FRAME, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Only the grandchild is disputed, then its number is refilled correctly.
+    let leaf = Subject::new("leaf");
+    dispute(&reg, &leaf).await;
+    assert_eq!(reg.version(&leaf, PIN, false).await.unwrap().schema, LEAF);
+    conflicting(enc.encode(&held, &row), "retained encoder");
+    assert!(dec.decode_prepared("t", &NO_HEADERS, FRAME, false).is_err());
+
+    // Fresh resolutions prove the refilled graph again.
+    let fresh = enc.resolve("orders", &selector, false, None).await.unwrap();
+    assert_eq!(enc.encode(&fresh, &row).unwrap().bytes, FRAME);
+    assert!(
+        strict(&reg)
+            .decode("t", &NO_HEADERS, FRAME, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_numbered_reply_cannot_republish_a_version_disputed_in_flight() {
+    let (gate, hold) = response_gate();
+    let latest = std::sync::atomic::AtomicUsize::new(0);
+    let numbered = std::sync::atomic::AtomicUsize::new(0);
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", NUMBERED) => {
+            if numbered.fetch_add(1, Ordering::SeqCst) == 0 {
+                hold();
+            }
+            ok(order(INT))
+        }
+        ("GET", LATEST) => ok(order(if latest.fetch_add(1, Ordering::SeqCst) == 0 {
+            INT
+        } else {
+            STRING
+        })),
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = client(&server);
+    let subject = Subject::new("orders");
+    let (late, ()) = tokio::join!(reg.version(&subject, PIN, false), async {
+        gate.started().await;
+        // A competing read caches the same writer, then another disputes it.
+        assert_eq!(
+            reg.version(&subject, Version::Latest, false)
+                .await
+                .unwrap()
+                .schema,
+            INT
+        );
+        dispute(&reg, &subject).await;
+        gate.release();
+    });
+    let err = late.unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+    // Once the dispute is settled, the next read can publish the version again.
+    assert_eq!(reg.version(&subject, PIN, false).await.unwrap().schema, INT);
+}
+
+#[tokio::test]
+async fn a_successful_delete_of_an_unrelated_version_keeps_verified_dependency_pins() {
+    let server = serve(vec![
+        route(
+            "GET",
+            ID,
+            200,
+            &json!({"schema":WITH_PRICE,"references":[dependency("Price","price")]}).to_string(),
+        ),
+        route(
+            "GET",
+            PRICE_PATH,
+            200,
+            &json!({"subject":"price","version":1,"id":8,"schema":PRICE_TEXT}).to_string(),
+        ),
+        route("DELETE", PRICE_TWO, 200, "2"),
+    ])
+    .await;
+    let reg = client(&server);
+    let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+    let selector = SchemaSelector::parse("id:7", None).unwrap();
+    let row = json!({"price":{"amount":"ok"}});
+    let held = enc.resolve("orders", &selector, false, None).await.unwrap();
+    let dec = strict(&reg);
+    assert!(
+        dec.decode("t", &NO_HEADERS, FRAME, false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let price = Subject::new("price");
+    assert_eq!(
+        reg.delete_version(&price, Version::Number(2), false)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(enc.encode(&held, &row).unwrap().bytes, FRAME);
+    assert!(
+        dec.decode_prepared("t", &NO_HEADERS, FRAME, false)
+            .unwrap()
+            .is_some()
+    );
 }

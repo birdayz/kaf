@@ -1071,6 +1071,139 @@ async fn direct_writer_reads_and_submissions_recheck_the_mask_without_an_encoder
 }
 
 #[tokio::test]
+async fn selective_masks_preserve_equivalent_named_context_bindings_and_aliases() {
+    let schema = json!({"type":"object","properties":{
+        "city":{"type":"string","confluent:tags":["PII"]},
+        "ssn":{"$ref":"ssn.json"},"state":{"$ref":"state.json"}
+    }})
+    .to_string();
+    let bare = json!([{"name":"ssn.json","subject":"ssn","version":1},
+        {"name":"state.json","subject":"state","version":1}]);
+    let qualified = json!([{"name":"state.json","subject":":.sales:state","version":1},
+        {"name":"ssn.json","subject":":.sales:ssn","version":1}]);
+    let repeated = json!([qualified[0], qualified[1], qualified[0]]);
+    let writer = |refs: &Value| {
+        json!({"schemaType":"JSON","schema":schema,"guid":G,
+        "references":refs,"ruleSet":rules()})
+    };
+    let check = |record: kaf_codec::Decoded| {
+        assert_eq!(record.value, json!({"city":"<encrypted>","ssn":"example"}));
+        let info = record.schema.unwrap();
+        assert_eq!(info.id, Some(7));
+        assert_eq!(info.guid.as_deref(), Some(G));
+        assert_eq!(info.context.as_deref(), Some(".sales"));
+        assert_eq!(info.subject.as_deref(), Some(":.sales:t-value"));
+        assert_eq!(info.version, Some(1));
+    };
+    for (numeric_refs, global_refs) in [(&bare, &repeated), (&repeated, &bare)] {
+        for headers in [[ID_HEADER, GUID_HEADER], [GUID_HEADER, ID_HEADER]] {
+            let mut global = writer(global_refs);
+            global["id"] = json!(7);
+            // A raw version read supplies no rules and mixes both spellings.
+            let owner = Subject::in_context("t-value", ".sales");
+            let mut version = json!({"subject":owner.qualified(),"version":1,"id":7,"guid":G,
+                "schemaType":"JSON","schema":schema,"references":[bare[0],qualified[0],qualified[1]]});
+            let mut inspect = route(
+                "GET",
+                "/subjects/:.sales:t-value/versions/latest",
+                200,
+                &version.to_string(),
+            );
+            // The same subject name in the default context really is a different target.
+            version["version"] = json!(2);
+            version["references"][1]["subject"] = json!(":.:state");
+            inspect
+                .responses
+                .push_back((200, version.to_string(), vec![]));
+            let dep = |name: &str, id: i32| {
+                let subject = format!(":.sales:{name}");
+                let body = json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON",
+                    "schema":r#"{"type":"string"}"#});
+                route(
+                    "GET",
+                    &format!("/subjects/{subject}/versions/1"),
+                    200,
+                    &body.to_string(),
+                )
+            };
+            let m = serve(vec![
+                route(
+                    "GET",
+                    "/contexts/.sales/schemas/ids/7",
+                    200,
+                    &writer(numeric_refs).to_string(),
+                ),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{G}"),
+                    200,
+                    &global.to_string(),
+                ),
+                route(
+                    "GET",
+                    "/contexts/.sales/schemas/ids/7/versions",
+                    200,
+                    r#"[{"subject":"t-value","version":1}]"#,
+                ),
+                dep("ssn", 8),
+                dep("state", 9),
+                inspect,
+            ])
+            .await;
+            let mut config = RegistryConfig::new(&m.url);
+            config.context = ".sales".into();
+            let client = Arc::new(RegistryClient::new(config).unwrap());
+            let decoder = Decoder::new(
+                Some(client.clone()),
+                DecoderOptions {
+                    value: DecodeAs::JsonSchema,
+                    validate: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for header in headers {
+                check(decode_frame(&decoder, header).await);
+            }
+            for changed in [false, true] {
+                client
+                    .version(&owner, kaf_codec::Version::Latest, false)
+                    .await
+                    .unwrap();
+                for header in headers {
+                    let record = decoder
+                        .decode_prepared(
+                            "t",
+                            &[(wire::VALUE_SCHEMA_ID_HEADER, Some(header))],
+                            PAYLOAD,
+                            false,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    if changed {
+                        assert_eq!(record.value, kaf_codec::ENCRYPTED);
+                        let info = record.schema.unwrap();
+                        assert_eq!(info.encrypted, ["$"]);
+                        assert_eq!(info.id, (header == ID_HEADER).then_some(7));
+                        assert_eq!(info.guid.as_deref(), (header == GUID_HEADER).then_some(G));
+                        // Inspection contradicts the mask, not the verified numeric
+                        // revision. Only the wire ID still identifies these subjects.
+                        let wire_id = header == ID_HEADER;
+                        assert_eq!(
+                            info.subject.as_deref(),
+                            wire_id.then_some(":.sales:t-value")
+                        );
+                        assert_eq!(info.version, wire_id.then_some(1));
+                    } else {
+                        check(record);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_guid_mask_requires_the_same_reference_bindings_even_on_ruleless_inspection() {
     let schema =
         json!({"properties":{"city":{"confluent:tags":["PII"]},"ssn":{"$ref":"dep.json"}}});
@@ -1869,6 +2002,278 @@ async fn numeric_disputes_invalidate_decoders_during_verification_compilation_an
             );
         }
     }
+}
+
+const DISPUTE_PATH: &str = "/subjects/dispute/versions/latest";
+const DISPUTE: &str = r#"{"subject":"dispute","version":1,"id":7,"schema":"\"string\""}"#;
+
+async fn serve_dispute(numeric: Route, global: &Value) -> Mock {
+    serve(vec![
+        numeric,
+        route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &global.to_string(),
+        ),
+        route("GET", DISPUTE_PATH, 200, DISPUTE),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"t-value","version":3}]"#,
+        ),
+    ])
+    .await
+}
+
+async fn dispute_numeric_writer(client: &Arc<RegistryClient>) {
+    let err = encoder(client, IdPlacement::Prefix)
+        .resolve("t", &sel("dispute"), false, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("conflicting"), "{err}");
+}
+
+#[tokio::test]
+async fn disputed_protected_protobuf_drops_public_indexes_and_derived_identity() {
+    let writer = json!({
+        "id":7, "guid":G, "schemaType":"PROTOBUF",
+        "schema":r#"syntax="proto3"; package p; message A {} message B { string name = 1; }"#,
+        "ruleSet":{"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}
+    });
+    let numeric = route("GET", "/schemas/ids/7", 200, &writer.to_string());
+    let server = serve_dispute(numeric, &writer).await;
+    let client = reg(&server.url);
+    let decoder = Decoder::new(
+        Some(client.clone()),
+        DecoderOptions {
+            value: DecodeAs::Protobuf,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Zig-zag count 1, index 1. The encrypted payload has no indexes of its own.
+    let headers = [ID_HEADER, GUID_HEADER]
+        .map(|id| [(wire::VALUE_SCHEMA_ID_HEADER, Some([id, &[2, 2]].concat()))]);
+    for header in &headers {
+        let before = decoder
+            .decode("t", header, b"ciphertext", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.value, kaf_codec::ENCRYPTED);
+        let info = before.schema.unwrap();
+        assert_eq!(info.encrypted, ["$"]);
+        assert_eq!(info.message_type.as_deref(), Some("p.B"));
+        assert_eq!(info.id, Some(7));
+        assert_eq!(info.guid.as_deref(), Some(G));
+        assert_eq!(info.subject.as_deref(), Some("t-value"));
+        assert_eq!(info.version, Some(3));
+    }
+    dispute_numeric_writer(&client).await;
+    for (header, numeric) in headers.iter().zip([true, false]) {
+        let after = decoder
+            .decode_prepared("t", header, b"ciphertext", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.value, kaf_codec::ENCRYPTED);
+        let info = after.schema.unwrap();
+        assert_eq!(info.encrypted, ["$"]);
+        assert_eq!(info.id, numeric.then_some(7));
+        assert_eq!(info.guid.as_deref(), (!numeric).then_some(G));
+        assert_eq!(
+            (info.message_type, info.subject, info.version),
+            (None, None, None)
+        );
+    }
+    assert_eq!(subject_lookups(&server), 1);
+}
+
+fn subject_lookups(server: &Mock) -> usize {
+    server
+        .recorded
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with("GET /schemas/ids/7/versions "))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrected_guid_uses_its_own_numeric_subject_revision() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (pending, denied) in [(false, false), (false, true), (true, false)] {
+        let (gate, hold) = response_gate();
+        let first = AtomicBool::new(true);
+        let server = serve_with(move |method, path, _, _| {
+            let corrected = json!({"id":7, "guid":G, "schema":r#""string""#});
+            let body = match (method, path) {
+                ("GET", "/schemas/ids/7") if first.swap(false, Ordering::Relaxed) => {
+                    json!({"schema":r#""int""#})
+                }
+                ("GET", "/schemas/ids/7") => corrected,
+                ("GET", p) if p == format!("/schemas/guids/{G}") => corrected,
+                ("GET", DISPUTE_PATH) => return (200, DISPUTE.into(), vec![]),
+                ("GET", "/schemas/ids/7/versions") if hold() => {
+                    if denied {
+                        return (
+                            403,
+                            r#"{"error_code":40301,"message":"denied"}"#.into(),
+                            vec![],
+                        );
+                    }
+                    json!([{"subject":"old-value", "version":3}])
+                }
+                ("GET", "/schemas/ids/7/versions") => json!([{"subject":"new-value", "version":9}]),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, body.to_string(), vec![])
+        })
+        .await;
+        let client = reg(&server.url);
+        let decoder = Arc::new(strict_avro(&client));
+        let old = [(wire::VALUE_SCHEMA_ID_HEADER, Some(ID_HEADER))];
+        let fresh = [(wire::VALUE_SCHEMA_ID_HEADER, Some(GUID_HEADER))];
+        let reader = decoder.clone();
+        let mut original = tokio::spawn(async move { reader.decode("t", &old, &[0], false).await });
+        gate.started().await;
+        let mut gate = Some(gate);
+        if !pending {
+            gate.take().unwrap().release();
+            let record = (&mut original).await.unwrap().unwrap().unwrap();
+            assert_eq!(record.value, 0);
+            let info = record.schema.unwrap();
+            assert_eq!(info.subject.as_deref(), (!denied).then_some("old-value"));
+            assert_eq!(info.version, (!denied).then_some(3));
+        }
+        dispute_numeric_writer(&client).await;
+        // A new revision must not wait on the old OnceCell, even if its
+        // response has not yet arrived. A cached denial is revision-local too.
+        for _ in 0..2 {
+            let corrected = decoder
+                .decode("t", &fresh, &[0], false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(corrected.value, "");
+            let info = corrected.schema.unwrap();
+            assert_eq!(info.id, Some(7));
+            assert_eq!(info.guid.as_deref(), Some(G));
+            assert_eq!(info.subject.as_deref(), Some("new-value"));
+            assert_eq!(info.version, Some(9));
+            if let Some(gate) = gate.take() {
+                gate.release();
+                let err = (&mut original).await.unwrap().unwrap_err();
+                assert!(err.to_string().contains("conflicting writers"), "{err}");
+            }
+        }
+        assert_eq!(subject_lookups(&server), 2);
+    }
+}
+
+#[tokio::test]
+async fn masked_numeric_frames_lose_their_subject_when_the_verifying_read_expires() {
+    // Both failures retain a verified numeric read: one from the successful
+    // GUID frame, the other from before compilation failed on the ID frame.
+    for denied in [true, false] {
+        let mut writer = json!({"schema":"invalid Avro",
+            "ruleSet":{"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}});
+        if denied {
+            writer["id"] = json!(7);
+            writer["guid"] = json!(G);
+            writer["schema"] = json!(r#""int""#);
+        }
+        let mut numeric = route("GET", "/schemas/ids/7", 200, &writer.to_string());
+        if denied {
+            numeric.responses.push_front((
+                403,
+                r#"{"error_code":40301,"message":"denied"}"#.into(),
+                vec![],
+            ));
+        }
+        let server = serve_dispute(numeric, &writer).await;
+        let client = reg(&server.url);
+        let decoder = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+        let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(ID_HEADER))];
+        decoder.prepare(&headers, &[0], false).await;
+        if denied {
+            assert!(
+                decoder
+                    .decode_prepared("t", &headers, &[0], false)
+                    .unwrap()
+                    .is_none()
+            );
+            decoder
+                .prepare(
+                    &[(wire::VALUE_SCHEMA_ID_HEADER, Some(GUID_HEADER))],
+                    &[0],
+                    false,
+                )
+                .await;
+        }
+        let masked = || {
+            let record = decoder
+                .decode_prepared("t", &headers, &[0], false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.value, kaf_codec::ENCRYPTED);
+            let info = record.schema.unwrap();
+            assert_eq!(info.encrypted, ["$"]);
+            assert_eq!((info.id, info.guid), (Some(7), None));
+            (info.subject, info.version)
+        };
+        assert_eq!(masked(), (Some("t-value".into()), Some(3)));
+        dispute_numeric_writer(&client).await;
+        assert_eq!(masked(), (None, None));
+        assert_eq!(subject_lookups(&server), 1);
+    }
+}
+
+#[tokio::test]
+async fn unverified_numeric_error_cannot_read_the_prior_guid_subject() {
+    let first = json!({"id":7,"guid":G,"schema":r#""int""#});
+    let mut numeric = route("GET", "/schemas/ids/7", 200, &first.to_string());
+    // Same GUID, conflicting text. The new ID reply carries a rule but
+    // cannot be reconciled with the global writer.
+    numeric.responses.push_back((
+        200,
+        json!({"guid":G,"schema":r#""string""#,
+            "ruleSet":{"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}})
+        .to_string(),
+        vec![],
+    ));
+    let server = serve_dispute(numeric, &first).await;
+    let client = reg(&server.url);
+    let decoder = strict_avro(&client);
+    let before = decoder
+        .decode(
+            "t",
+            &[(wire::VALUE_SCHEMA_ID_HEADER, Some(GUID_HEADER))],
+            &[0],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.schema.unwrap().subject.as_deref(), Some("t-value"));
+    dispute_numeric_writer(&client).await;
+    let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(ID_HEADER))];
+    let err = decoder
+        .decode("t", &headers, &[0], false)
+        .await
+        .unwrap_err();
+    let CodecError::EncryptedFrame { masked, .. } = err else {
+        panic!("{err}")
+    };
+    assert_eq!(masked.value, kaf_codec::ENCRYPTED);
+    let info = masked.schema.unwrap();
+    assert_eq!(info.encrypted, ["$"]);
+    assert_eq!(info.id, Some(7));
+    assert_eq!((info.guid, info.subject, info.version), (None, None, None));
+    assert_eq!(subject_lookups(&server), 1);
 }
 
 #[tokio::test]

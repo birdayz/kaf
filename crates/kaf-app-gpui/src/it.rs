@@ -839,10 +839,30 @@ async fn registry_deleted_history_handles_an_entirely_soft_deleted_subject() {
     assert_eq!(d.version_count, 1);
     assert!(d.versions[0].deleted);
     assert_eq!(d.versions[0].id, 7);
-    assert!(matches!(
-        d.versions[0].referenced_by,
-        ReverseReferences::Loaded(Err(_))
-    ));
+    let ReverseReferences::Loaded(Err(failure)) = &d.versions[0].referenced_by else {
+        panic!("expected incoming IDs for a deleted writer to be unavailable");
+    };
+    assert_eq!(failure.kind, FailureKind::Error);
+    assert!(
+        failure.message.contains("HTTP 404, error 40401"),
+        "{failure:?}"
+    );
+    assert!(
+        failure
+            .hints
+            .iter()
+            .any(|hint| hint.contains("subject and context"))
+    );
+    let requests = mock.recorded.requests.lock().unwrap();
+    let incoming: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.lines().next())
+        .filter(|line| line.contains("/referencedby"))
+        .collect();
+    assert_eq!(
+        incoming,
+        ["GET /subjects/:.billing:orders/versions/1/referencedby HTTP/1.1"]
+    );
     assert_eq!(d.compatibility.as_deref(), Some("FULL"));
     assert!(!d.compatibility_own);
     assert_eq!(d.mode.as_deref(), Some("READONLY"));

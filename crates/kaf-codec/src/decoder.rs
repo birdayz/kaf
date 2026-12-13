@@ -26,7 +26,7 @@ use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
 use crate::registry::{
     MaskDependencies, NumericRead, RegistryClient, RegistryError, Schema, SchemaType,
-    SubjectVersionRef, VersionProof, same_bindings,
+    SubjectVersionRef, VersionProof,
 };
 use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
@@ -100,7 +100,7 @@ pub struct DecoderOptions {
     pub key_proto_type: Option<String>,
     /// `--proto-type`.
     pub value_proto_type: Option<String>,
-    /// Look up subject and version of schema IDs (one request per ID, cached).
+    /// Look up subject and version once per verified context, ID and cache revision.
     pub resolve_subjects: bool,
 }
 
@@ -188,10 +188,18 @@ struct Writer {
     context: String,
     protected: bool,
     conflict: bool,
+    // Only a successful GUID preparation can independently verify a denied ID.
+    guid_codec: Option<Arc<VerifiedCodec>>,
 }
 
 impl Aliases {
-    fn observe(&mut self, id: SchemaId, schema: &Arc<Schema>, context: &str, verified: bool) {
+    fn observe(
+        &mut self,
+        id: SchemaId,
+        schema: &Arc<Schema>,
+        context: &str,
+        verified: Option<&Arc<VerifiedCodec>>,
+    ) {
         let guid = match id {
             SchemaId::Id(n) => {
                 let Some(g) = schema.guid.as_deref().and_then(|s| Uuid::parse_str(s).ok()) else {
@@ -213,19 +221,21 @@ impl Aliases {
             context: context.into(),
             protected: false,
             conflict: false,
+            guid_codec: None,
         });
+        if matches!(id, SchemaId::Guid(_)) {
+            writer.guid_codec = verified.cloned();
+        }
         writer.protected |= Contract::enabled(schema.rule_set.as_ref());
         let prior = &writer.first;
-        writer.conflict |= !verified
+        writer.conflict |= verified.is_none()
             || (writer.context != context
                 && prior
                     .references
                     .iter()
                     .chain(&schema.references)
                     .any(|r| Subject::split_qualified(&r.subject).is_none()))
-            || prior.schema_type != schema.schema_type
-            || prior.schema != schema.schema
-            || !same_bindings(context, &prior.references, &schema.references)
+            || !prior.same_writer_in(context, schema)
             || prior.metadata != schema.metadata
             || prior.rule_set != schema.rule_set;
     }
@@ -271,8 +281,16 @@ impl Aliases {
             format: entry.map_or(format, |e| e.format),
             compiled: if stale {
                 Prepared::Disputed
+            } else if let Some(entry) = entry {
+                entry.compiled.clone()
+            } else if let Some(codec) = writer
+                .filter(|w| !w.conflict)
+                .and_then(|w| w.guid_codec.as_ref())
+                && id.is_some()
+            {
+                Prepared::MaskedAlias(codec.clone())
             } else {
-                entry.map_or(Prepared::Unverified, |e| e.compiled.clone())
+                Prepared::Unverified
             },
             contract: Some(Contract::whole()),
             has_metadata: false,
@@ -303,7 +321,10 @@ struct VerifiedCodec {
 enum Prepared {
     Ready(Arc<VerifiedCodec>),
     Unverified,
-    PreparationFailed,
+    // A denied numeric frame can use a verified alias for subjects, never for decoding.
+    MaskedAlias(Arc<VerifiedCodec>),
+    // A verified numeric ID can outlive failure to compile the schema itself.
+    PreparationFailed(Option<NumericRead>),
     // Only the whole-side mask survives a dispute. Even public Protobuf
     // indexes and subject names cannot be interpreted with the old writer.
     Disputed,
@@ -325,14 +346,27 @@ struct Entry {
 }
 
 impl Entry {
+    fn numeric(&self) -> Option<&NumericRead> {
+        match &self.compiled {
+            Prepared::Ready(writer) | Prepared::MaskedAlias(writer) => writer.numeric.as_ref(),
+            Prepared::PreparationFailed(read) => read.as_ref(),
+            Prepared::Unverified | Prepared::Disputed => None,
+        }
+    }
+
     fn check(&self, reg: &RegistryClient) -> Result<(), RegistryError> {
-        if let Prepared::Ready(writer) = &self.compiled {
-            if let Some(read) = &writer.numeric {
-                reg.check_numeric(read)?;
-            }
+        if let Some(read) = self.numeric() {
+            reg.check_numeric(read)?;
+        }
+        if let Prepared::Ready(writer) | Prepared::MaskedAlias(writer) = &self.compiled {
             writer.pins.check()?;
         }
         Ok(())
+    }
+
+    fn subject_read(&self) -> Option<&NumericRead> {
+        self.numeric()
+            .filter(|read| self.id == Some(read.id) && self.context == read.context)
     }
 }
 
@@ -349,7 +383,7 @@ pub struct Decoder {
     value_proto: Option<MessageDescriptor>,
     entries: Mutex<HashMap<SchemaId, EntryCell>>,
     aliases: Mutex<Aliases>,
-    subjects: Mutex<HashMap<(String, i32), SubjectLookup>>,
+    subjects: Mutex<HashMap<(String, i32, u64), SubjectLookup>>,
     warned: Mutex<HashSet<String>>,
     warnings: Mutex<Vec<String>>,
 }
@@ -747,7 +781,7 @@ impl Decoder {
                         .as_ref()
                         .and_then(|reg| lock(&self.aliases).fallback(id, None, reg, false))
                         .ok_or_else(|| RegistryError::ReferenceLimit.to_string())?;
-                    mask.compiled = Prepared::PreparationFailed;
+                    mask.compiled = Prepared::PreparationFailed(None);
                     Ok(Arc::new(mask))
                 }
                 Err(e) => Err(e.to_string()),
@@ -787,7 +821,7 @@ impl Decoder {
             if let Some(read) = &numeric {
                 reg.check_numeric(read)?;
             }
-            failure = Prepared::PreparationFailed;
+            failure = Prepared::PreparationFailed(numeric.clone());
             let (refs, pins) = reg.resolve_tracked(&schema.references, &context).await?;
             let compiled =
                 Compiled::compile(schema.schema_type, &schema.schema, &refs, &id.to_string())?;
@@ -820,13 +854,18 @@ impl Decoder {
                 numeric,
                 pins,
             };
-            Ok::<_, CodecError>((writer, contract, dependencies))
+            Ok::<_, CodecError>((Arc::new(writer), contract, dependencies))
         }
         .await;
-        lock(&self.aliases).observe(id, &schema, &context, prepared.is_ok());
+        lock(&self.aliases).observe(
+            id,
+            &schema,
+            &context,
+            prepared.as_ref().ok().map(|(writer, _, _)| writer),
+        );
         let (num, guid) = frame_identity(id, prepared.is_ok().then_some(&schema));
         let (compiled, contract, dependencies) = match prepared {
-            Ok((writer, contract, deps)) => (Prepared::Ready(Arc::new(writer)), contract, deps),
+            Ok((writer, contract, deps)) => (Prepared::Ready(writer), contract, deps),
             Err(_) if protected => (
                 failure,
                 Some(Contract::whole()),
@@ -849,8 +888,8 @@ impl Decoder {
     fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
         let compiled = match &entry.compiled {
             Prepared::Ready(writer) => &writer.compiled,
-            Prepared::Unverified => return Err(VERIFY_FAILURE.into()),
-            Prepared::PreparationFailed => return Err("cannot prepare protected writer schema; check schema syntax and access to its references".into()),
+            Prepared::Unverified | Prepared::MaskedAlias(_) => return Err(VERIFY_FAILURE.into()),
+            Prepared::PreparationFailed(_) => return Err("cannot prepare protected writer schema; check schema syntax and access to its references".into()),
             Prepared::Disputed => return Ok((Json::String(ENCRYPTED.into()), None, vec!["$".into()])),
         };
         let payload = frame.payload;
@@ -918,16 +957,23 @@ impl Decoder {
     }
 
     async fn load_subjects(&self, entry: &Entry) {
-        if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
-            && !matches!(entry.compiled, Prepared::Unverified)
-        {
-            let key = (entry.context.clone(), id);
-            let cell = lock(&self.subjects).entry(key).or_default().clone();
-            cell.get_or_init(|| async {
-                entry.check(reg).ok()?;
-                reg.subjects_for_id(&entry.context, id).await.ok()
-            })
-            .await;
+        if let (true, Some(read), Some(reg)) = (
+            self.opts.resolve_subjects,
+            entry.subject_read(),
+            &self.registry,
+        ) {
+            let cell = lock(&self.subjects)
+                .entry(read.subject_key())
+                .or_default()
+                .clone();
+            // A stale dependency proof is not a failed subject request. Let
+            // another frame with current pins initialize the same revision.
+            let _ = cell
+                .get_or_try_init(|| async {
+                    entry.check(reg)?;
+                    Ok::<_, RegistryError>(reg.subjects_for_id(&read.context, read.id).await.ok())
+                })
+                .await;
         }
     }
 
@@ -951,17 +997,15 @@ impl Decoder {
             message_type,
             encrypted,
         };
-        if matches!(entry.compiled, Prepared::Disputed) {
-            return r;
-        }
-        let refs = entry.id.and_then(|id| {
-            lock(&self.subjects)
-                .get(&(entry.context.clone(), id))
-                .and_then(|cell| cell.get())
-                .cloned()
-                .flatten()
-        });
-        if let Some(refs) = refs {
+        // A conflict can arrive while a lookup is running or after the
+        // cell was filled. Never borrow another revision's result or failure.
+        let cell = entry
+            .subject_read()
+            .and_then(|read| lock(&self.subjects).get(&read.subject_key()).cloned());
+        if let Some(Some(refs)) = cell.as_ref().and_then(|cell| cell.get())
+            && let Some(reg) = &self.registry
+            && entry.check(reg).is_ok()
+        {
             let want = format!("{topic}-{}", if is_key { "key" } else { "value" });
             let pick = refs
                 .iter()

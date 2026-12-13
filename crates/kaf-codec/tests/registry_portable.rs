@@ -1,9 +1,12 @@
 //! A writer at the retrieval root and the same document at dir/mid.json
 //! have different bases for resolving a relative JSON Schema reference.
 
+use std::sync::Arc;
+
 use kaf_codec::registry::{NewSchema, Reference};
 use kaf_codec::{
-    Compiled, RegistryClient, RegistryConfig, RegistryError, SchemaType, Subject, Version,
+    Compiled, DecodeAs, Decoder, DecoderOptions, Encoder, EncoderOptions, RegistryClient,
+    RegistryConfig, RegistryError, SchemaSelector, SchemaType, Subject, Version,
 };
 use kaf_testkit::registry::{Mock, route, serve};
 use serde_json::{Value, json};
@@ -55,6 +58,21 @@ async fn registry(text: &str) -> (Mock, RegistryClient) {
         route("POST", "/subjects/:.dst:mid", 200, &reply),
         route("GET", NUMBERED, 200, &reply),
         route("GET", LATEST, 200, &reply),
+        route(
+            "GET",
+            "/contexts/.dst/schemas/ids/11",
+            200,
+            &json!({"schemaType":"JSON", "schema":text, "references":stored(text)["references"]})
+                .to_string(),
+        ),
+        route(
+            "GET",
+            "/schemas/ids/12",
+            200,
+            &json!({"schemaType":"JSON", "schema":r#"{"$ref":"dir/mid.json"}"#,
+                "references":[reference("dir/mid.json", ":.dst:mid", 5)]})
+            .to_string(),
+        ),
         leaf("integer", 2),
         leaf("string", 3),
     ])
@@ -68,6 +86,138 @@ fn conflict(err: RegistryError) {
         matches!(err, RegistryError::WriterConflict(ref name) if name == ":.dst:mid@5"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn discovering_a_standalone_rewrite_expires_prepared_parents_but_not_the_root() {
+    for (text, value) in [(ROOTED, json!("ok")), (FORMATTED, json!(42))] {
+        let (mock, client) = registry(text).await;
+        let reg = Arc::new(client);
+        let enc = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                validate: true,
+                ..Default::default()
+            },
+        );
+        let dec = Decoder::new(
+            Some(reg.clone()),
+            DecoderOptions {
+                value: DecodeAs::JsonSchema,
+                validate: true,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let selector = SchemaSelector::Id(12);
+        let parent = enc.resolve("t", &selector, false, None).await.unwrap();
+        let frame = enc.encode(&parent, &value).unwrap().bytes;
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        assert_eq!(
+            dec.decode("t", headers, &frame, false)
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            value
+        );
+        let root = enc
+            .resolve(
+                "t",
+                &SchemaSelector::parse(":.dst:mid@5", None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let at_root = enc.encode(&root, &json!("ok")).unwrap();
+
+        // Only this standalone comparison reveals whether the numbered
+        // document was normalized in a way that changes a nested base URI.
+        reg.lookup(&Subject::in_context("mid", "dst"), &mid(), false)
+            .await
+            .unwrap();
+        let before = mock.recorded.requests.lock().unwrap().len();
+        assert_eq!(enc.encode(&root, &json!("ok")).unwrap(), at_root);
+        let encoded = enc.encode(&parent, &value);
+        let decoded = dec.decode_prepared("t", headers, &frame, false);
+        assert_eq!(mock.recorded.requests.lock().unwrap().len(), before);
+        let fresh = enc.resolve("t", &selector, false, None).await;
+        if text == ROOTED {
+            for err in [encoded.unwrap_err(), decoded.unwrap_err()] {
+                let message = err.to_string();
+                assert!(
+                    message.contains("conflicting writers") && message.contains(NUMBERED),
+                    "{message}"
+                );
+            }
+            let err = fresh.unwrap_err();
+            assert!(
+                matches!(err.registry(), Some(RegistryError::WriterConflict(pin)) if pin == ":.dst:mid@5"),
+                "{err}"
+            );
+        } else {
+            assert_eq!(encoded.unwrap().bytes, frame);
+            assert_eq!(decoded.unwrap().unwrap().value, value);
+            assert_eq!(enc.encode(&fresh.unwrap(), &value).unwrap().bytes, frame);
+        }
+    }
+}
+
+#[tokio::test]
+async fn portable_registration_reuses_a_verified_lookup_but_not_an_earlier_submission() {
+    for verified in [true, false] {
+        let mock = serve(vec![
+            route(
+                "POST",
+                "/subjects/:.dst:mid",
+                200,
+                &stored(FORMATTED).to_string(),
+            ),
+            route("POST", REGISTER, 200, r#"{"id":11,"version":5}"#),
+            if verified {
+                route(
+                    "GET",
+                    NUMBERED,
+                    403,
+                    r#"{"error_code":40301,"message":"Forbidden"}"#,
+                )
+            } else {
+                route("GET", NUMBERED, 200, &stored(ROOTED).to_string())
+            },
+        ])
+        .await;
+        let reg = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+        let subject = Subject::in_context("mid", "dst");
+        let first = if verified {
+            reg.lookup(&subject, &mid(), false).await.unwrap();
+            "/subjects/:.dst:mid"
+        } else {
+            reg.register(&subject, &mid(), false).await.unwrap();
+            REGISTER
+        };
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let registered = plan.register(&subject, &mid(), false).await;
+        let requests = mock.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), if verified { 2 } else { 3 }, "{requests:?}");
+        for (request, path) in requests.iter().zip([first, REGISTER]) {
+            assert!(request.starts_with(&format!("POST {path} ")));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(
+                body,
+                json!({"schemaType":"JSON","schema":RELATIVE,"references":mid().references})
+            );
+        }
+        if verified {
+            assert_eq!(registered.unwrap().version, Some(5));
+        } else {
+            conflict(registered.unwrap_err());
+            assert!(requests[2].starts_with(&format!("GET {NUMBERED} ")));
+        }
+    }
 }
 
 #[tokio::test]

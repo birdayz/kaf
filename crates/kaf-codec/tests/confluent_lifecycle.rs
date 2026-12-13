@@ -150,7 +150,12 @@ async fn exercise_overrides(
     );
 }
 
-async fn exercise_deletion(client: &RegistryClient, invoice: &Subject, address: &Subject) {
+async fn exercise_deletion(
+    client: &RegistryClient,
+    fresh: &RegistryClient,
+    invoice: &Subject,
+    address: &Subject,
+) {
     let first = Number(1);
     // Both kinds of delete must respect the reference to the old version.
     api_error(client.delete_version(address, first, false).await, 42206);
@@ -186,12 +191,14 @@ async fn exercise_deletion(client: &RegistryClient, invoice: &Subject, address: 
     api_error(client.version(invoice, first, true).await, 40401);
 
     // Unlike deleting the entire subject, deleting a version leaves v2 live.
-    // Warm the cache before deletion. The delete must evict the live entry,
-    // and a subsequent deleted=true read must not repopulate it.
+    // A definite rejection preserves the live entry. Compare the cache hit
+    // with an independent GET before the successful delete evicts it.
     assert_eq!(client.versions(address, false).await.unwrap(), [1, 2]);
     api_error(client.delete_version(address, first, true).await, 40407);
     let live = client.version(address, first, false).await.unwrap();
+    let observed = fresh.version(address, first, false).await.unwrap();
     assert!(!live.deleted);
+    assert_eq!(json!(live.as_ref()), json!(observed.as_ref()));
     assert_eq!(
         client.delete_version(address, first, false).await.unwrap(),
         1
@@ -227,6 +234,7 @@ async fn confluent_lifecycle_client_contract() {
     let server = replay(RECORDING).await;
     let mut config = RegistryConfig::new(&server.url);
     config.context = CONTEXT.into();
+    let fresh = RegistryClient::new(config.clone()).unwrap();
     let client = RegistryClient::new(config).unwrap();
     let address = Subject::in_context(ADDRESS, CONTEXT);
     let invoice = Subject::in_context(INVOICE, CONTEXT);
@@ -353,7 +361,7 @@ async fn confluent_lifecycle_client_contract() {
             .unwrap()
             .is_empty()
     );
-    exercise_deletion(&client, &invoice, &address).await;
+    exercise_deletion(&client, &fresh, &invoice, &address).await;
     server.assert_complete();
 }
 

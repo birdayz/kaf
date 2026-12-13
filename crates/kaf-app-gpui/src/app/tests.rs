@@ -71,6 +71,15 @@ pub(super) fn setup_with(
 }
 
 impl Rig {
+    #[cfg(debug_assertions)]
+    pub(super) fn deliver(&self, cx: &mut gpui::VisualTestContext, msg: Msg) {
+        self.view.update_in(cx, |app, _, cx| {
+            app.handle(msg, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
     fn drain(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(c) = self.cmds.try_recv() {
@@ -1067,9 +1076,48 @@ async fn schema_history_fetches_the_writer_and_real_predecessors_outside_the_win
     }
 }
 
+/// Run one real registry operation, leaving reply delivery and ordering to the test.
+pub(super) fn schema_worker<'a>(
+    rt: &'a tokio::runtime::Runtime,
+    url: &str,
+) -> impl FnMut(Cmd) -> Msg + 'a {
+    use kaf_core::codec::{RegistryClient, RegistryConfig};
+
+    let registry = RegistryClient::new(RegistryConfig::new(url)).unwrap();
+    let (mut worker, mut replies) = crate::it::ctx_for(None, Some(Ok(registry.into())), false);
+    worker.cluster = 1;
+    move |cmd| {
+        match cmd {
+            Cmd::SubjectDetail(1, req, name, deleted, pin) => {
+                rt.block_on(crate::admin::subject_detail(
+                    worker.clone(),
+                    req,
+                    name,
+                    deleted,
+                    pin,
+                ));
+            }
+            Cmd::ReferencedBy(1, req, name, version) => {
+                rt.block_on(crate::admin::referenced_by(
+                    worker.clone(),
+                    req,
+                    name,
+                    version,
+                ));
+            }
+            Cmd::SchemaAction(1, req, action) => {
+                rt.block_on(crate::admin::schema_action(worker.clone(), req, action));
+            }
+            _ => panic!("unexpected worker command: {cmd:?}"),
+        }
+        let msg = replies.try_recv().expect("missing worker reply");
+        assert!(replies.is_empty(), "expected a single reply");
+        msg
+    }
+}
+
 #[gpui::test]
 fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAppContext) {
-    use kaf_core::codec::{RegistryClient, RegistryConfig};
     use kaf_core::schema_admin::ActionKind::{Delete, Purge};
     use serde_json::json;
 
@@ -1113,35 +1161,7 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
         };
         (200, data.to_string(), vec![])
     }));
-    let registry = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
-    let (mut worker, mut replies) = crate::it::ctx_for(None, Some(Ok(registry.into())), false);
-    worker.cluster = 1;
-    let mut run = |cmd| {
-        match cmd {
-            Cmd::SubjectDetail(1, req, name, deleted, pin) => {
-                rt.block_on(crate::admin::subject_detail(
-                    worker.clone(),
-                    req,
-                    name,
-                    deleted,
-                    pin,
-                ));
-            }
-            Cmd::ReferencedBy(1, req, name, version) => {
-                rt.block_on(crate::admin::referenced_by(
-                    worker.clone(),
-                    req,
-                    name,
-                    version,
-                ));
-            }
-            Cmd::SchemaAction(1, req, action) => {
-                rt.block_on(crate::admin::schema_action(worker.clone(), req, action));
-            }
-            _ => panic!("unexpected worker command: {cmd:?}"),
-        }
-        replies.try_recv().unwrap()
-    };
+    let mut run = schema_worker(&rt, &mock.url);
     let list = |req, n| Msg::Subjects {
         cluster: 1,
         req,

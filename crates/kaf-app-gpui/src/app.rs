@@ -3714,14 +3714,14 @@ impl KafApp {
                         .text_size(px(size::SM))
                         .child(
                             div()
-                                .debug_selector(|| format!("detail-header-key-{i}={}", h.key))
+                                .debug_selector(|| format!("detail-header-key-{i}"))
                                 .text_color(t.syn_key)
                                 .truncate()
                                 .child(h.key.clone()),
                         )
                         .child(
                             div()
-                                .debug_selector(|| format!("detail-header-value-{i}={v}"))
+                                .debug_selector(|| format!("detail-header-value-{i}"))
                                 .min_w_0()
                                 .truncate()
                                 .text_color(t.text_muted)

@@ -130,27 +130,73 @@ fn record_detail_renders_each_header_value_distinctly(cx: &mut TestAppContext) {
         app.handle(Msg::Loaded { session }, cx);
     });
     cx.run_until_parked();
-    // debug_bounds wants a 'static selector; leaking a few test strings is fine.
-    let mut shows = |label: &str| {
-        cx.debug_bounds(Box::leak(label.to_string().into_boxed_str()))
-            .is_some()
+    // The rendered text child sizes its wrapper, so the wrapper's measured width
+    // is the width of the text actually shown: compare it with the width of the
+    // literal expected string shaped in the same font (and with other strings).
+    let mut rendered = |sel: &'static str| -> f32 {
+        cx.debug_bounds(sel)
+            .unwrap_or_else(|| panic!("{sel} not rendered"))
+            .size
+            .width
+            .as_f32()
     };
-    for want in [
-        "detail-header-key-0=n",
-        "detail-header-value-0=∅ null",
-        "detail-header-key-1=e",
-        "detail-header-value-1=",
-        "detail-header-key-2=t",
-        "detail-header-value-2=a b",
-        "detail-header-key-3=__value_schema_id",
-        "detail-header-value-3=5 bytes · schema ID",
-    ] {
-        assert!(shows(want), "{want}");
+    let widths = [
+        "detail-header-value-0",
+        "detail-header-value-1",
+        "detail-header-value-2",
+        "detail-header-value-3",
+    ]
+    .map(&mut rendered);
+    let keys = [
+        "detail-header-key-0",
+        "detail-header-key-1",
+        "detail-header-key-2",
+        "detail-header-key-3",
+    ]
+    .map(rendered);
+    let mut shaped = |text: &str, family: &'static str| -> f32 {
+        cx.update(|w, _| {
+            let run = gpui::TextRun {
+                len: text.len(),
+                font: gpui::font(family),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            w.text_system()
+                .layout_line(text, px(size::SM), &[run], None)
+                .width
+                .as_f32()
+        })
+    };
+    // Layout rounds text boxes up to whole pixels; one glyph is several pixels.
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    let expected = ["∅ null", "", "a b", "5 bytes · schema ID"];
+    let raw = String::from_utf8_lossy(&raw_id).into_owned();
+    for (i, text) in expected.iter().enumerate() {
+        assert!(
+            near(widths[i], shaped(text, MONO_FONT)),
+            "value {i} renders {text:?}: {} vs {}",
+            widths[i],
+            shaped(text, MONO_FONT)
+        );
     }
-    // Negative controls: null is not shown as empty, the ID is not shown raw.
-    assert!(!shows("detail-header-value-0="));
-    let raw = String::from_utf8_lossy(&raw_id);
-    assert!(!shows(&format!("detail-header-value-3={raw}")));
+    for (i, key) in ["n", "e", "t", "__value_schema_id"].iter().enumerate() {
+        assert!(
+            near(keys[i], shaped(key, MONO_FONT)),
+            "key {i} renders {key:?}"
+        );
+    }
+    // Negative controls: the text is distinguishable by width, so a placeholder,
+    // a null drawn as empty, or the raw schema-ID bytes would not match.
+    assert!(widths[1] < 0.5, "empty value draws nothing");
+    assert!(widths[0] > widths[2], "null label is not the text value");
+    assert!(
+        !near(widths[3], shaped(&raw, MONO_FONT)),
+        "raw ID not shown"
+    );
+    assert!(!near(widths[2], shaped("missing", MONO_FONT)));
 }
 
 #[cfg(debug_assertions)]

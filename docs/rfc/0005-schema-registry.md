@@ -157,14 +157,21 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   missing from later lookups. kaf compares the available registry responses
   together. It refuses to attach an ID or GUID to a conflicting writer or
   different references. Reference order and duplicate copies of a binding
-  do not matter. The import name, qualified subject and version must agree.
+  do not matter, including for field masks. The import name, qualified
+  subject and version must agree. Only local file selectors can request
+  the latest dependency. kaf pins those selectors before use and rejects
+  nonpositive reference versions anywhere in a registry response.
   A GUID identifies one writer even across contexts, including when a
   registry permits ID reads but denies the global lookup. A concurrent
-  response cannot replace a cached GUID writer. A disputed numeric reply
-  requires a fresh read. Compiled codecs check the versions they used,
-  including transitive dependencies, before reusing them after a conflict
-  or deletion observed by this client. These checks do not poll the registry
-  for external changes.
+  response cannot replace a cached GUID writer. Numeric inspection checks
+  known GUID bindings without assigning an owner to a global response.
+  A disputed numeric reply requires a fresh read. Compiled codecs check
+  their dependencies, including transitive imports, before reuse after a
+  conflict or deletion observed by this client. These checks do not poll the
+  registry for external changes. A failed deletion with an uncertain outcome
+  invalidates the affected pins. Do not retry DELETE after a timeout waiting
+  for the server or an HTTP 5xx: the first request may have removed the
+  selected version, and `latest` may now name another one.
 
   When the registry normalizes schema file text, kaf checks the parsed
   writer before adopting its ID or GUID. For example,

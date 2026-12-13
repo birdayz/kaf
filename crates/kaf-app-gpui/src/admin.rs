@@ -1103,8 +1103,8 @@ async fn subject_detail_inner(
         all = r.versions(&subject, true).await.map_err(fail)?;
         all.sort_unstable();
     }
-    // Resolve only the requested writer. Other versions load on selection,
-    // not in a fan-out across the entire history window.
+    // Resolve incoming IDs only for the requested writer. Other versions'
+    // incoming IDs load on selection, not for the entire history window.
     let selected = want.or_else(|| all.last().copied());
     let skip = all.len().saturating_sub(MAX_VERSIONS);
     // Resolve Previous against the full sorted list, not version - 1 (deleted

@@ -87,7 +87,8 @@ for the newest / oldest loaded version.
 Use ← / → to move through reference lines independently of the schema. Long names wrap.
 Press Enter on any line of an outgoing reference to open its exact subject and version.
 Referenced by lists the schema IDs that use the selected version. If the registry
-can’t return that list, the panel shows “Incoming references unavailable”.
+can’t return that list, use ← / → to read the error and suggested fix. Press `r`
+to retry.
 
 The version list shows the 60 most recent versions plus any older writer you opened
 directly. For example, `kaf desktop --subject orders-value@2` pins version 2. Previous

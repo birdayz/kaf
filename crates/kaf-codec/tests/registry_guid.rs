@@ -23,14 +23,29 @@ fn global(schema: &str) -> Value {
     json!({"guid":GUID, "schemaType":"AVRO", "schema":schema, "ts":1797097219242_i64, "deleted":false})
 }
 
-fn local(name: &str, id: Option<i32>, schema: &str) -> String {
-    let mut doc = global(schema);
+fn at_subject(mut doc: Value, name: &str, id: Option<i32>) -> Value {
     doc["subject"] = json!(name);
     doc["version"] = json!(1);
     if let Some(id) = id {
         doc["id"] = json!(id);
     }
-    doc.to_string()
+    doc
+}
+
+fn local(name: &str, id: Option<i32>, schema: &str) -> String {
+    at_subject(global(schema), name, id).to_string()
+}
+
+fn order(dependency: &str) -> Value {
+    let mut doc =
+        global(r#"{"type":"record","name":"Order","fields":[{"name":"price","type":"Amount"}]}"#);
+    doc["references"] = json!([{"name":"Amount", "subject":dependency, "version":1}]);
+    doc
+}
+
+fn amount(subject: &str, ty: &str) -> Value {
+    let schema = json!({"type":"record", "name":"Amount", "fields":[{"name":"n", "type":ty}]});
+    json!({"subject":subject, "id":2, "version":1, "schemaType":"AVRO", "schema":schema.to_string()})
 }
 
 fn client(server: &Mock) -> Arc<RegistryClient> {
@@ -59,9 +74,30 @@ fn gets(server: &Mock, path: &str) -> usize {
         .count()
 }
 
+fn assert_gets(server: &Mock, paths: &[&str]) {
+    let requests = server.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), paths.len(), "{requests:?}");
+    for (request, path) in requests.iter().zip(paths) {
+        assert!(
+            request.starts_with(&format!("GET {path} HTTP/")),
+            "{request}"
+        );
+        assert!(request.ends_with("\r\n\r\n"));
+    }
+}
+
 fn assert_conflict(err: &RegistryError) {
     assert!(
         matches!(err, RegistryError::InvalidResponse { message, .. } if message.contains("conflicting writers")),
+        "{err}"
+    );
+}
+
+fn assert_guid_conflict(err: &RegistryError) {
+    assert_conflict(err);
+    assert!(
+        matches!(err, RegistryError::InvalidResponse { url, .. }
+        if url.ends_with(&format!("/schemas/guids/{GUID}"))),
         "{err}"
     );
 }
@@ -73,6 +109,18 @@ fn assert_int(enc: &Encoder, writer: &EncodeSchema, id: Option<i32>, header: &'s
     assert_eq!(frame.bytes, [0x54]);
     let guid = wire::SchemaId::Guid(GUID.parse().unwrap());
     assert_eq!(frame.header, Some((header, wire::header_value(guid))));
+}
+
+fn assert_order(enc: &Encoder, writer: &EncodeSchema) {
+    assert_eq!(writer.info.id, Some(7));
+    assert_eq!(writer.info.guid.as_deref(), Some(GUID));
+    let frame = enc.encode(writer, &json!({"price":{"n":42}})).unwrap();
+    assert_eq!(frame.bytes, [0x54]);
+    let guid = wire::SchemaId::Guid(GUID.parse().unwrap());
+    assert_eq!(
+        frame.header,
+        Some((wire::VALUE_SCHEMA_ID_HEADER, wire::header_value(guid)))
+    );
 }
 
 #[tokio::test]
@@ -141,23 +189,17 @@ async fn a_guid_only_writer_keeps_its_qualified_reference_identity() {
     // The global and local writers have byte-for-byte identical root schemas
     // and references. A relative subject nevertheless identifies two different
     // dependencies when the second selector targets another context.
-    let amount = |subject: &str, ty: &str| {
-        let schema = json!({"type":"record", "name":"Amount", "fields":[{"name":"n", "type":ty}]});
+    let amount_route = |subject: &str, ty: &str| {
         route(
             "GET",
             &format!("/subjects/{subject}/versions/1"),
             200,
-            &json!({"subject":subject, "id":2, "version":1, "schemaType":"AVRO",
-                "schema":schema.to_string()})
-            .to_string(),
+            &amount(subject, ty).to_string(),
         )
     };
     for (dependency, missing_default) in [("amount", false), (":.:amount", false), ("amount", true)]
     {
-        let mut doc = global(
-            r#"{"type":"record","name":"Order","fields":[{"name":"price","type":"Amount"}]}"#,
-        );
-        doc["references"] = json!([{"name":"Amount", "subject":dependency, "version":1}]);
+        let mut doc = order(dependency);
         let global = route(
             "GET",
             &format!("/schemas/guids/{GUID}"),
@@ -190,9 +232,9 @@ async fn a_guid_only_writer_keeps_its_qualified_reference_identity() {
                     r#"{"error_code":40401,"message":"Subject not found"}"#,
                 )
             } else {
-                amount("amount", "int")
+                amount_route("amount", "int")
             },
-            amount(":.sales:amount", "string"),
+            amount_route(":.sales:amount", "string"),
         ])
         .await;
         let enc = encoder(&client(&server));
@@ -306,6 +348,65 @@ async fn malformed_global_bindings_cannot_poison_a_retry() {
 }
 
 #[tokio::test]
+async fn oversized_verifiers_are_not_unavailable_aliases() {
+    let version = "/subjects/a/versions/1";
+    let id = "/schemas/ids/7";
+    let guid = format!("/schemas/guids/{GUID}");
+    for (selector, first, verifier) in [("a@1", version, id), ("id:7", id, guid.as_str())] {
+        for protected in [false, true] {
+            let mut numeric = route("GET", id, 200, &local("a", None, INT));
+            let mut alias = route("GET", &guid, 200, &global(INT).to_string());
+            // Only the verifier is oversized. Falling back to the first,
+            // valid response would otherwise produce a usable codec.
+            let (endpoint, mut excessive) = if verifier == id {
+                (&mut numeric, at_subject(global(INT), "a", None))
+            } else {
+                (&mut alias, global(INT))
+            };
+            excessive["references"] = Value::Array(
+                (0..1025)
+                    .map(|n| {
+                        json!({"name":format!("Amount{n}"), "subject":format!("amount-{n}"), "version":1})
+                    })
+                    .collect(),
+            );
+            if protected {
+                excessive["ruleSet"] = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD",
+                    "name":"enc", "kind":"TRANSFORM", "mode":"WRITEREAD"}]});
+            }
+            endpoint
+                .responses
+                .push_front((200, excessive.to_string(), vec![]));
+            let server = serve(vec![
+                route("GET", version, 200, &local("a", Some(7), INT)),
+                numeric,
+                alias,
+            ])
+            .await;
+            let enc = encoder(&client(&server));
+            let selector = SchemaSelector::parse(selector, None).unwrap();
+            let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+            assert!(
+                matches!(err.registry(), Some(RegistryError::ReferenceLimit)),
+                "{err}"
+            );
+            assert_gets(&server, &[first, verifier]);
+
+            // Corrected replies have no rules, but earlier protection survives.
+            let retry = enc.resolve("t", &selector, false, None).await.unwrap();
+            assert_int(&enc, &retry, Some(7), wire::VALUE_SCHEMA_ID_HEADER);
+            let error = enc
+                .encode(&retry, &json!("private-123"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error.contains("protected input"), protected, "{error}");
+            assert_eq!(error.contains("private-123"), !protected, "{error}");
+            assert_gets(&server, &[first, verifier, id, &guid]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_later_guid_only_get_must_honor_the_writer_certified_during_denial() {
     let path = format!("/schemas/guids/{GUID}");
     let mut replies = route("GET", &path, 403, DENIED);
@@ -335,6 +436,124 @@ async fn a_later_guid_only_get_must_honor_the_writer_certified_during_denial() {
         .unwrap();
     assert_int(&enc, &corrected, None, wire::VALUE_SCHEMA_ID_HEADER);
     assert_eq!(gets(&server, &path), 3);
+}
+
+#[tokio::test]
+async fn a_late_guid_reply_interprets_relative_imports_in_the_verified_owner() {
+    let subject = ":.sales:orders";
+    let pin = SchemaSelector::parse(":.sales:orders@1", None).unwrap();
+    let version = "/subjects/:.sales:orders/versions/1";
+    let id = "/contexts/.sales/schemas/ids/7";
+    let dependency = "/subjects/:.sales:amount/versions/1";
+    let path = format!("/schemas/guids/{GUID}");
+    for (binding, agrees) in [
+        ("amount", true),
+        (":.sales:amount", true),
+        (":.:amount", false),
+    ] {
+        let mut replies = route("GET", &path, 403, DENIED);
+        replies
+            .responses
+            .push_back((200, order(binding).to_string(), vec![]));
+        let version_doc = at_subject(order("amount"), subject, Some(7));
+        let numeric = at_subject(order("amount"), subject, None);
+        let dep = amount(":.sales:amount", "int");
+        let server = serve(vec![
+            route("GET", version, 200, &version_doc.to_string()),
+            route("GET", id, 200, &numeric.to_string()),
+            replies,
+            route("GET", dependency, 200, &dep.to_string()),
+        ])
+        .await;
+        let reg = client(&server);
+        assert_eq!(reg.context(), ".");
+        let enc = encoder(&reg);
+        let writer = enc.resolve("t", &pin, false, None).await.unwrap();
+        assert_eq!(writer.info.context.as_deref(), Some(".sales"));
+        assert_gets(&server, &[version, id, &path, dependency]);
+
+        // The global response carries no subject, so the client's default
+        // must not replace the context used for the successful compilation.
+        let guid = GUID.parse().unwrap();
+        let late = reg.schema_by_guid(guid).await;
+        if agrees {
+            let cached = late.unwrap();
+            assert_eq!(cached.references[0].subject, binding);
+            assert!(Arc::ptr_eq(
+                &cached,
+                &reg.schema_by_guid(guid).await.unwrap()
+            ));
+        } else {
+            assert_guid_conflict(&late.unwrap_err());
+        }
+        assert_order(&enc, &writer);
+        assert_gets(&server, &[version, id, &path, dependency, &path]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guid_get_can_win_after_denial_but_before_numeric_certification() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let id = "/schemas/ids/7";
+    let dependency = "/subjects/amount/versions/1";
+    let path = format!("/schemas/guids/{GUID}");
+    let mut changed = order("amount");
+    changed["schema"] =
+        json!(r#"{"type":"record","name":"Order","fields":[{"name":"cost","type":"Amount"}]}"#);
+    for (reply, agrees) in [
+        (order(":.:amount"), true),
+        (order(":.other:amount"), false),
+        (changed, false),
+    ] {
+        let expected = reply.clone();
+        let (gate, hold) = response_gate();
+        let deny = AtomicBool::new(true);
+        let server = serve_with(move |method, target, _, body| {
+            assert_eq!((method, body), ("GET", ""));
+            let doc = if target == id {
+                at_subject(order("amount"), "orders", None)
+            } else if target == dependency {
+                hold();
+                amount("amount", "int")
+            } else {
+                assert_eq!(target, format!("/schemas/guids/{GUID}"));
+                if deny.swap(false, Ordering::SeqCst) {
+                    return (403, DENIED.into(), vec![]);
+                }
+                reply.clone()
+            };
+            (200, doc.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server);
+        let enc = encoder(&reg);
+        let guid = GUID.parse().unwrap();
+        let (result, winner) = tokio::join!(
+            enc.resolve("t", &SchemaSelector::Id(7), false, None),
+            async {
+                gate.started().await;
+                assert_gets(&server, &[id, &path, dependency]);
+                // Publish a plain GET, not a second selector: no codec has
+                // certified this GUID when the pending numeric read resumes.
+                let first = reg.schema_by_guid(guid).await.unwrap();
+                gate.release();
+                first
+            }
+        );
+        assert_eq!(winner.schema, expected["schema"]);
+        assert_eq!(json!(winner.references), expected["references"]);
+        if agrees {
+            assert_order(&enc, &result.unwrap());
+        } else {
+            assert_guid_conflict(result.unwrap_err().registry().unwrap());
+        }
+        assert!(Arc::ptr_eq(
+            &winner,
+            &reg.schema_by_guid(guid).await.unwrap()
+        ));
+        assert_gets(&server, &[id, &path, dependency, &path]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
