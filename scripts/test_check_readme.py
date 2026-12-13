@@ -143,14 +143,14 @@ printf '%s %s %s %s\\n' "${0##*/}" "${KAF_KUBECTL_PLUGIN-unset}" "${KAF_BROKERS-
             stub.write_text(r'''#!/bin/sh
 case "$1 $2" in
     "config add-cluster")
-        [ "$*" = "config add-cluster local -b test:29094" ] || exit 1
+        [ "$#" = 5 ] && [ "$3" = local ] && [ "$4" = -b ] && [ "$5" = "$TARGETS" ] || exit 1
         echo 'Added cluster "local" and made it current.'
         echo '✓ Connected in 1ms: 1 broker, 2 topics' ;;
     "config get-clusters")
         echo 'CURRENT NAME BROKERS AUTH PROVIDER'
-        echo '* local test:29094 - -' ;;
+        echo "* local $TARGETS - -" ;;
     "-c local")
-        [ "$3" = doctor ] && [ "$KAF_BROKERS" = test:29094 ] || exit 1
+        [ "$3" = doctor ] && [ "$KAF_BROKERS" = "$TARGETS" ] || exit 1
         cat "$DOCTOR" ;;
     "mcp install")
         [ "$*" = "mcp install claude-code --print" ] && [ -z "$KAF_BROKERS" ] || exit 1
@@ -162,11 +162,26 @@ esac
             printed.write_text(mcp.split("\n", 1)[1].replace("…", "/bin/kaf"))
             doc = "".join("<!-- check -->\n```console\n" + block + "```\n" for block in (setup, mcp))
             doctor = Path(d) / "doctor"
-            output = setup.split("$ kaf -c local doctor\n")[1].replace("localhost:9092", "test:29094")
-            output = output.replace("reachable: test:29094", "reachable: kafka:29094").replace("…", "1")
-            for broker, expected in [("test:29094", 0), ("other:9092", 1)]:
-                doctor.write_text(output.replace("test:29094", broker))
-                p = self.run_script(doc, KAF_TEST_BROKERS="test:29094", KAF=str(stub),
+            first, second = "test:29094", "127.0.0.1:29094"
+            # Include a literal shell metacharacter and a space in a stub-only
+            # target so removing the quotes around the override fails the test.
+            unusual = "$USER test:29094"
+            for targets, probes, expected in [([first], [first], 0), ([unusual], [unusual], 0),
+                                              ([first, second], [first, second], 0),
+                                              ([first, second], [first], 1),
+                                              ([first, second], [first, "other:9092"], 1)]:
+                rows = ["STATUS CHECK TARGET MS SUMMARY HINT", "ok config - 1 PLAINTEXT · no authentication -"]
+                for target in probes:
+                    rows.extend([f"ok dns {target} 0 127.0.0.1 -", f"ok tcp {target} 1 connected to 127.0.0.1 -",
+                                 f"skip tls {target} - not used (PLAINTEXT) -", f"ok api_versions {target} 1 Kafka -",
+                                 f"skip sasl_handshake {target} - not used (PLAINTEXT) -"])
+                rows.extend(["ok metadata - 1 1 broker · controller 1 · cluster ABC -",
+                             "ok advertised_listeners - 1 1 of 1 reachable: kafka:29094 -",
+                             "ok client - 1 connected; DescribeCluster lists 1 broker -",
+                             "ok describe_topics - 1 2 topics visible -", "ok list_groups - 1 1 consumer group visible -"])
+                doctor.write_text("\n".join(rows) + "\n")
+                brokers = ",".join(targets)
+                p = self.run_script(doc, KAF_TEST_BROKERS=brokers, TARGETS=brokers, KAF=str(stub),
                                     DOCTOR=str(doctor), MCP=str(printed))
                 self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
                 if expected:
@@ -219,20 +234,24 @@ case "$1" in
     topics) printf '[{"name":"%s","partitions":3}]\n' "$(cat copy)" ;;
     consume)
         if [ "$2" = "$(cat copy)" ] && [ "$MODE" = empty ]; then exit 0; fi
-        for i in 0 1; do printf '{"topic":"%s","partition":0,"offset":%s,"value":"YQ=="}\n' "$2" "$i"; done
+        value=YQ==
+        if [ "$2" = "$(cat copy)" ] && [ "$MODE" = changed ]; then value=Yg==; fi
+        for i in 0 1; do printf '{"topic":"%s","partition":0,"offset":%s,"value":"%s"}\n' "$2" "$i" "$value"; done
         if [ "$2" = "$(cat copy)" ] && [ "$MODE" = failed ]; then exit 37; fi ;;
     produce) cat > /dev/null ;;
 esac
 ''')
             kaf.chmod(0o755)
             doc = "<!-- check replay -->\n```console\n" + replay + "```\n"
-            for mode in ["ok", "empty", "failed"]:
+            for mode in ["ok", "empty", "failed", "changed"]:
                 p = self.run_script(doc, KAF=str(kaf), MODE=mode)
                 self.assertEqual(p.returncode, int(mode != "ok"), p.stdout + p.stderr)
                 if mode == "empty":
                     self.assertRegex(p.stdout, r"FAIL: exact replay: expected two records from docs-readme-\d+-orders-copy")
                 if mode == "failed":
                     self.assertRegex(p.stdout, r"FAIL: exact replay: .*orders-copy.*exit status 37")
+                if mode == "changed":
+                    self.assertRegex(p.stdout, r"FAIL: exact replay: records in (docs-readme-\d+-orders)-copy differ from \1\n")
                 if mode != "ok":
                     self.assertIn("1 failed", p.stdout)
 

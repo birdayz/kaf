@@ -176,28 +176,40 @@ def check_replay(env, source, destination) -> int:
     return 0
 
 
+def connection_example(cmd, expected, brokers):
+    """Adapt the single-broker guide to the test cluster's bootstrap addresses."""
+    if cmd == "kaf config add-cluster local -b localhost:9092":
+        # The explicit address overrides the environment. Keep it a single argument.
+        cmd = 'kaf config add-cluster local -b "$KAF_BROKERS"'
+    elif cmd == "kaf config get-clusters":
+        expected = [line.replace("localhost:9092", brokers) for line in expected]
+    elif cmd == "kaf -c local doctor":
+        # doctor repeats the bootstrap checks per address. The broker may
+        # advertise a different address from any of its bootstrap aliases.
+        rows = [i for i, line in enumerate(expected) if line.split()[2:3] == ["localhost:9092"]]
+        if rows:
+            start, end = rows[0], rows[-1] + 1
+            probes = [line.replace("localhost:9092", address)
+                      for address in brokers.split(",") for line in expected[start:end]]
+            expected = expected[:start] + probes + expected[end:]
+        expected = [line.replace("reachable: localhost:9092", "reachable: …") for line in expected]
+    return cmd, expected
+
+
 def run_console(body, flag, env, rename) -> int:
     cmds = []  # (command, expected lines)
     for line in body.splitlines():
         if line.startswith("$ "):
-            cmd = rename(line[2:])
-            # This example saves and probes an explicit bootstrap address, which
-            # takes precedence over KAF_BROKERS. Never interpolate it as shell code.
-            if "KAF_BROKERS" in env and cmd == "kaf config add-cluster local -b localhost:9092":
-                cmd = 'kaf config add-cluster local -b "$KAF_BROKERS"'
-            cmds.append((cmd, []))
+            cmds.append((rename(line[2:]), []))
         elif cmds:
-            expected = rename(line)
-            if "KAF_BROKERS" in env:
-                # The broker can advertise a different address from its bootstrap alias.
-                target = "…" if "advertised_listeners" in line else env["KAF_BROKERS"]
-                expected = expected.replace("localhost:9092", target)
-            cmds[-1][1].append(expected)
+            cmds[-1][1].append(rename(line))
     if not cmds:
         print("FAIL: no '$ ' command in a marked console block", file=sys.stderr)
         return 1
     bad = 0
     for cmd, expected in cmds:
+        if "KAF_BROKERS" in env:
+            cmd, expected = connection_example(cmd, expected, env["KAF_BROKERS"])
         # This offline example prints the client's launch arguments. A test-only
         # broker override would add -b to the example's generated config.
         run_env = env
