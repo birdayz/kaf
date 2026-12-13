@@ -1,6 +1,6 @@
 # Working on kaf
 
-kaf 2 is a from-scratch Rust rewrite of kaf. Read these before changing anything:
+kaf 1.0 is a from-scratch Rust rewrite of kaf. Read these before changing anything:
 
 - `docs/README.md` and the RFCs in `docs/rfc/`: the specification. Code follows the
   RFCs; if you must deviate, amend the RFC in the same change and say why.

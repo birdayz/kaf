@@ -74,7 +74,7 @@ pub struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     /// Confluent keeps the indexes with the ID, not with the message (audit C10).
-    /// Early kaf 2 builds wrote ID-only headers and left indexes in the payload.
+    /// Early Rust builds wrote ID-only headers and left indexes in the payload.
     pub fn protobuf_parts(&self) -> Result<(Vec<i32>, &'a [u8]), WireError> {
         if self.header_indexes.is_empty() {
             return read_message_indexes(self.payload);

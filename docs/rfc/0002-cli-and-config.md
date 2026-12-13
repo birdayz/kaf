@@ -71,7 +71,7 @@ suite `crates/kaf-cli/tests/compat_0_2.rs`; the tables below summarize the areas
 
 ### Topics
 
-| kaf 0.2 | kaf 2 | | Notes |
+| kaf 0.2 | kaf 1.0 | | Notes |
 |---------|-------|-|-------|
 | `topics`, `topic ls\|list` | same | = | adds `-o`, `--internal`, name filter arg (glob) |
 | `topic describe T` | same | Δ | adds size (DescribeLogDirs), low watermarks, approximate record count, consumer groups with lag; `--all-configs` shows defaults (audit T6) |
@@ -87,7 +87,7 @@ suite `crates/kaf-cli/tests/compat_0_2.rs`; the tables below summarize the areas
 
 ### Consume / produce / query
 
-| kaf 0.2 | kaf 2 | | Notes |
+| kaf 0.2 | kaf 1.0 | | Notes |
 |---------|-------|-|-------|
 | `consume T` | same | = | default `--offset oldest`, exits at end unless `-f` |
 | `--offset oldest\|newest\|N` | same | + | also `earliest`/`latest`, RFC 3339 timestamps, relative times (`-1h`, `-15m`) |
@@ -124,7 +124,7 @@ Implementation notes (records, amended with the implementation):
 
 ### Groups
 
-| kaf 0.2 | kaf 2 | | Notes |
+| kaf 0.2 | kaf 1.0 | | Notes |
 |---------|-------|-|-------|
 | `groups`, `group ls` | same | Δ | queries all brokers (failed brokers are reported, exit 5: partial failure); columns NAME, STATE, TYPE, MEMBERS (kaf 0.2: CONSUMERS), + LAG with `--lag`; `-o wide` adds PROTOCOL, COORDINATOR |
 | `group describe G [-t T] [--no-members]` | same | Δ | adds protocol type `consumer` (KIP-848) groups; an unknown group is an error naming `kaf groups` (0.2 printed an empty group) |
@@ -135,7 +135,7 @@ Implementation notes (records, amended with the implementation):
 
 ### Cluster and config
 
-| kaf 0.2 | kaf 2 | | Notes |
+| kaf 0.2 | kaf 1.0 | | Notes |
 |---------|-------|-|-------|
 | `nodes`, `node ls` | same | = | adds rack, `-o` |
 | | `node describe ID [--all-configs]` | + | broker configs (non-default ones unless `--all-configs`); implemented in the 2026-12 review |
@@ -166,7 +166,7 @@ plugin mode rather than silently ignoring a connection setting.
 
 ## Configuration file
 
-kaf 2 reads every valid kaf 0.2 config unchanged, and writes files that kaf 0.2 can
+kaf 1.0 reads every valid kaf 0.2 config unchanged, and writes files that kaf 0.2 can
 still read as long as no new-only features are used for that cluster. Unknown keys are
 preserved on write.
 
@@ -399,7 +399,7 @@ Amended 2026-12 (implementation):
 ## Open questions
 
 1. Cloud API logins (Confluent, Redpanda) for picking clusters and minting
-   credentials: in scope for 2.0, or 2.1? Static credentials + import cover the
+   credentials: in scope for 1.0, or 1.1? Static credentials + import cover the
    basic flow without any cloud API code.
 2. Should mutating commands confirm on a TTY by default (proposed), or keep 0.2's
    no-prompt behavior for `topic delete` / `group delete`?

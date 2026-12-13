@@ -236,8 +236,8 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
 
 ## Open questions
 
-1. stdio only for 2.0 (RFC 0007 dropped server components). Revisit HTTP later.
+1. stdio only for 1.0 (RFC 0007 dropped server components). Revisit HTTP later.
 2. Should `consume` support a server-side session (cursor kept by the server) or
    only stateless positions as proposed?
 3. Do we want an MCP "watch" capability (resource subscriptions for lag/topic
-   changes) in 2.0?
+   changes) in 1.0?

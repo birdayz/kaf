@@ -122,8 +122,8 @@ fn executable() -> anyhow::Result<PathBuf> {
         }
     }
     bail!(
-        "desktop app not found; kaf-desktop is missing from {}\n\
-         hint: from a kaf 2 checkout, run `cargo build --locked --release -p kaf -p kaf-app-gpui`, then `./target/release/kaf desktop`",
+        "desktop app not found next to kaf in {}\n\
+         hint: install the CLI and desktop app together: https://nerden.de/kaf/desktop.html#run-it",
         dir.display()
     )
 }

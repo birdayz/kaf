@@ -2,7 +2,7 @@
 # Installs kaf (and optionally the kaf desktop app) from a GitHub release.
 #
 #   curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh
-#   curl -fsSL .../kaf-installer.sh | sh -s -- --version v2.0.0 --desktop
+#   curl -fsSL .../kaf-installer.sh | sh -s -- --version v1.0.0 --desktop
 #
 # kaf is one static binary (Linux: musl, no libc needed; macOS: universal).
 # Every download is verified against the release's SHA256SUMS; if cosign is
@@ -22,7 +22,7 @@ Install kaf from a GitHub release.
 Usage: kaf-installer.sh [options]
 
 Options:
-  -v, --version TAG        Release to install, e.g. v2.0.0 (default: the latest release)
+  -v, --version TAG        Release to install, e.g. v1.0.0 (default: the latest release)
   -d, --install-dir DIR    Where to put kaf (default: ~/.local/bin, or /usr/local/bin as root)
       --desktop            Also install the desktop app (Linux x86_64: AppImage, menu entry and
                            icon; macOS: Kaf.app in ~/Applications)
@@ -141,7 +141,7 @@ fi
 
 [ -n "$version" ] || version=$(latest_tag)
 tag="$version"
-case "$tag" in v[0-9]*) ;; [0-9]*) tag="v$tag" ;; *) die "bad release tag '$tag' (expected e.g. v2.0.0)" ;; esac
+case "$tag" in v[0-9]*) ;; [0-9]*) tag="v$tag" ;; *) die "bad release tag '$tag' (expected e.g. v1.0.0)" ;; esac
 
 base="${KAF_BASE_URL:-https://github.com/$REPO/releases/download/$tag}"
 tmp=$(mktemp -d) || die "cannot create a temporary directory"

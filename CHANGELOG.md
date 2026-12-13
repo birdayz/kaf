@@ -9,15 +9,13 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 ### Changed
 
 - README rewritten; its examples are run against a broker by `scripts/check-readme.py`. The kaf 0.2
-  recording (`asciicinema.gif`) is replaced by a recording of kaf 2 (`docs/img/kaf-demo.gif`).
+  recording (`asciicinema.gif`) is replaced by a recording of kaf 1.0 (`docs/img/kaf-demo.gif`).
 
-## [2.0.0] - UNRELEASED
+## [1.0.0] - UNRELEASED
 
-kaf 2 is a from-scratch rewrite in Rust (the Go code is gone; the last Go release is
-[v0.2.14](https://github.com/birdayz/kaf/releases/tag/v0.2.14)). Your `~/.kaf/config` and your
-commands keep working. **Read [Migrating from kaf 0.2](docs/migrating-from-0.2.md)**: a few
-behaviors changed on purpose because they were wrong. The reasons are in the
-[kaf 0.2 audit](docs/kaf-0.2-audit.md).
+kaf 1.0 is the first release written in Rust. It reads your existing `~/.kaf/config` and
+accepts the commands from [0.2.14](https://github.com/birdayz/kaf/releases/tag/v0.2.14), the last Go release.
+See [Migrating from kaf 0.2](docs/migrating-from-0.2.md) for changes to partitioning, pipelines and scripts.
 
 ### Added
 
@@ -26,7 +24,7 @@ behaviors changed on purpose because they were wrong. The reasons are in the
   themes and icon sets. `kaf ui --demo` needs no cluster.
 - **Desktop app**: `kaf desktop` opens the native GPUI app. Browse messages, produce records,
   compare schema versions and inspect consumer lag. `kaf desktop --synthetic` needs no cluster.
-  Install the optional companion with the kaf 2 installer’s `--desktop` flag on Linux x86_64
+  Install the optional companion with the 1.0 installer’s `--desktop` flag on Linux x86_64
   (AppImage) or macOS (universal DMG). The CLI works without it.
 - **MCP server**: `kaf mcp` for Claude, Cursor, VS Code and other agents; read-only by
   default, write and admin tiers, dry-runs, audit log, `kaf mcp install <client>`.
@@ -90,5 +88,5 @@ Everything in the [audit](docs/kaf-0.2-audit.md), among others:
 - The Go implementation, `godownloader.sh` and Go templates. `--broker-version` and `version:` in the
   config are accepted and ignored (the protocol version is negotiated).
 
-[Unreleased]: https://github.com/birdayz/kaf/compare/v2.0.0...HEAD
-[2.0.0]: https://github.com/birdayz/kaf/releases/tag/v2.0.0
+[Unreleased]: https://github.com/birdayz/kaf/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/birdayz/kaf/releases/tag/v1.0.0

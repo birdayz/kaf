@@ -1,8 +1,8 @@
-# Migrating from kaf 0.2 to kaf 2
+# Migrating from kaf 0.2 to kaf 1.0
 
-kaf 2 is a rewrite in Rust. The goal: **your config, your commands and your pipelines keep
-working**, and the places where kaf 0.2 did something wrong are fixed on purpose. This page
-lists every intentional behavior change with the reason; the IDs (P1, T1, ...) refer to the
+kaf 1.0 is the first Rust version. It reads your existing config and accepts the 0.2 commands.
+Check the [script checklist](#checklist-for-scripts) before switching, especially if you rely
+on partitioning, templates or non-interactive writes. The IDs below (P1, T1, ...) refer to the
 [kaf 0.2 audit](kaf-0.2-audit.md), which has the details and the Kafka protocol background.
 The commands and flags are specified in [RFC 0002](rfc/0002-cli-and-config.md) (Δ rows),
 output in [RFC 0009](rfc/0009-output-and-pipelines.md).
@@ -19,7 +19,7 @@ installable if you need it.
   `name`, `brokers`, `SASL`, `TLS`, `security-protocol`, `schema-registry-url`,
   `schema-registry-credentials`, `version` (ignored, see below). Unknown keys survive a rewrite.
   New keys (`provider`, `read-only`, `aws`, `partitioner`, `via`, ...) are additive; kaf 0.2 can still
-  read files kaf 2 writes as long as a cluster does not use features only kaf 2 has.
+  read files written by kaf 1.0 if the cluster doesn’t use new features.
 - **Zero config.** Without a config, kaf talks to `localhost:9092`.
 - **The commands.** `topics`, `topic ls|describe|create|delete|add-config|rm-config|set-config|update|lag`,
   `groups`, `group ls|describe|delete|delete-offsets|commit|peek`, `nodes`, `consume`, `produce`,
@@ -32,8 +32,8 @@ installable if you need it.
   `kaf consume t | jq` works; `-o json-each-row` and `produce --input json-each-row` keep the exact kaf 0.2
   schema (now also carrying partition and timestamp, see P4).
 - `-l/--limit-messages` is still *per partition*; `consume` still exits at the end unless `-f`; `kaf query` still exists.
-- **One static binary.** Plus `kaf ui`, `kaf mcp`, `kaf doctor`, `kaf schema ...`, `kaf k8s`, `kaf config add`
-  and `-o json|yaml|jsonl|tsv|name|wide` everywhere, which are new.
+- **One CLI binary.** It now includes `kaf ui`, `kaf mcp`, `kaf doctor`, `kaf schema`, `kaf k8s`
+  and `kaf config add`. The [desktop app](gui-spikes/gpui.md#run-it) is a separate executable.
 
 ## Changes you may notice
 

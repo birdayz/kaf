@@ -7,7 +7,7 @@ Installs kaf from a GitHub release (Windows x86_64).
 
 With options, run it as a script block:
 
-  & ([scriptblock]::Create((irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1))) -Version v2.0.0
+  & ([scriptblock]::Create((irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1))) -Version v1.0.0
 
 Every download is verified against the release's SHA256SUMS; if cosign is installed the
 signature of SHA256SUMS is verified too. The options can also be set with the environment
@@ -15,7 +15,7 @@ variables KAF_VERSION, KAF_INSTALL_DIR and KAF_BASE_URL (where the release files
 mirrors and tests).
 
 .PARAMETER Version
-Release to install, e.g. v2.0.0 (default: the latest release).
+Release to install, e.g. v1.0.0 (default: the latest release).
 
 .PARAMETER InstallDir
 Where to put kaf.exe (default: %LOCALAPPDATA%\Programs\kaf, which is added to your user PATH).
@@ -87,7 +87,7 @@ if (-not $Version) {
     $Version = ($location -split '/')[-1]
 }
 $tag = if ($Version -match '^\d') { "v$Version" } else { $Version }
-if ($tag -cnotmatch '^v[0-9][0-9A-Za-z.+-]*$') { Fail "bad release tag '$tag' (expected e.g. v2.0.0)" }
+if ($tag -cnotmatch '^v[0-9][0-9A-Za-z.+-]*$') { Fail "bad release tag '$tag' (expected e.g. v1.0.0)" }
 
 $base = if ($env:KAF_BASE_URL) { $env:KAF_BASE_URL } else { "https://github.com/$repo/releases/download/$tag" }
 $name = "kaf_${tag}_windows_amd64.zip"

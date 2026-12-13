@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 printf '#!/bin/sh\necho kaf-desktop\n' > "$work/bin"
 chmod +x "$work/bin"
 
-BIN="$work/bin" TAG=v2.0.0-rc.1 OUT="$work/out" "$root/packaging/desktop/macos/build-app.sh"
+BIN="$work/bin" TAG=v1.0.0-rc.1 OUT="$work/out" "$root/packaging/desktop/macos/build-app.sh"
 
 app="$work/out/Kaf.app"
 [ -x "$app/Contents/MacOS/kaf-desktop" ] || { echo "no executable" >&2; exit 1; }
@@ -20,8 +20,8 @@ import plistlib, sys
 p = plistlib.load(open(sys.argv[1], "rb"))
 assert p["CFBundleExecutable"] == "kaf-desktop", p
 assert p["CFBundleIdentifier"] == "io.github.birdayz.kaf", p
-assert p["CFBundleShortVersionString"] == "2.0.0-rc.1", p
-assert p["CFBundleVersion"] == "2.0.0", p  # numeric only
+assert p["CFBundleShortVersionString"] == "1.0.0-rc.1", p
+assert p["CFBundleVersion"] == "1.0.0", p  # numeric only
 assert p["CFBundleIconFile"] == "kaf", p
 assert p["LSMinimumSystemVersion"], p
 print("Info.plist ok:", p["CFBundleShortVersionString"], p["CFBundleVersion"])
@@ -30,7 +30,7 @@ if command -v plutil > /dev/null; then plutil -lint "$app/Contents/Info.plist"; 
 
 if command -v hdiutil > /dev/null; then
   [ -s "$app/Contents/Resources/kaf.icns" ] || { echo "no kaf.icns" >&2; exit 1; }
-  dmg="$work/out/kaf-desktop_v2.0.0-rc.1_darwin_universal.dmg"
+  dmg="$work/out/kaf-desktop_v1.0.0-rc.1_darwin_universal.dmg"
   [ -s "$dmg" ] || { echo "no dmg" >&2; exit 1; }
   mnt="$work/mnt"
   trap 'hdiutil detach -quiet "$mnt" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT

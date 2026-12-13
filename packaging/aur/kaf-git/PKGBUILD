@@ -3,7 +3,7 @@
 # (prebuilt release) and kaf-desktop-bin (the desktop app).
 # CI (.github/workflows/packaging.yml) lints this file and test-builds it from the checkout.
 pkgname=kaf-git
-pkgver=2.0.0.r0.g0000000
+pkgver=1.0.0.r0.g0000000
 pkgrel=1
 pkgdesc='Kafka CLI, terminal UI and MCP server, inspired by kubectl and docker (git version)'
 arch=('x86_64' 'aarch64')
@@ -19,7 +19,7 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd kaf
-  # 2.0.0.r12.gabcdef0 from the latest tag; without tags: version of the crate + commit count.
+  # 1.0.0.r12.gabcdef0 from the latest tag; without tags: version of the crate + commit count.
   if tag=$(git describe --long --tags --abbrev=7 2> /dev/null); then
     printf '%s' "$tag" | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else

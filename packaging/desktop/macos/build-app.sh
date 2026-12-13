@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kaf.app and the dmg around it, from a (universal) desktop binary.
 #
-#   BIN=target/universal-apple-darwin/release/kaf-app-gpui TAG=v2.0.0 OUT=dist \
+#   BIN=target/universal-apple-darwin/release/kaf-app-gpui TAG=v1.0.0 OUT=dist \
 #     packaging/desktop/macos/build-app.sh
 #
 # Output: $OUT/Kaf.app and, where hdiutil exists (macOS), $OUT/kaf-desktop_$TAG_darwin_universal.dmg.
@@ -25,7 +25,7 @@ dmg="$OUT/kaf-desktop_${TAG}_darwin_universal.dmg"
 rm -rf "${app:?}" "$dmg"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$BIN" "$app/Contents/MacOS/kaf-desktop"
-# CFBundleVersion must be numeric dot-separated: 2.0.0-rc.1 becomes 2.0.0.
+# CFBundleVersion must be numeric dot-separated: 1.0.0-rc.1 becomes 1.0.0.
 build=${version%%-*}
 sed -e "s|@VERSION@|$version|" -e "s|@BUILD@|$build|" "$here/Info.plist.in" > "$app/Contents/Info.plist"
 install -m 644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"

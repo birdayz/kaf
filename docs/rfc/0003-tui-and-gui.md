@@ -6,7 +6,7 @@
 
 ## Summary
 
-The interactive front ends are where kaf 2 wins or loses. `kaf ui` (full-screen
+The interactive front ends are where kaf 1.0 wins or loses. `kaf ui` (full-screen
 terminal UI) and `kaf desktop` (native desktop app) must feel **best in class**: fast, smooth,
 beautiful, and coherent with each other. This RFC defines:
 
