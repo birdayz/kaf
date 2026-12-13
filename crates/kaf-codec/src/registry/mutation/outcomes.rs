@@ -547,3 +547,76 @@ async fn a_stalled_retry_does_not_report_the_previous_refusal() {
         "{err:?}"
     );
 }
+
+/// The caller's deadline ends the wait before a retry is dispatched, in
+/// backoff after a 429 or on the token lock after a 401: the attempt was not
+/// sent, and the refusal that caused the wait is not its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_while_waiting_to_retry_does_not_report_the_refusal() {
+    for oauth in [false, true] {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("POST", "/token") => (
+                200,
+                r#"{"access_token":"old","expires_in":3600}"#.into(),
+                vec![],
+            ),
+            ("GET", "/contexts") => (200, r#"["."]"#.into(), vec![]),
+            ("DELETE", _) if oauth => {
+                hold();
+                (401, "{}".into(), vec![])
+            }
+            ("DELETE", _) => (429, "{}".into(), vec![("Retry-After".into(), "4".into())]),
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let mut config = RegistryConfig::new(&server.url);
+        if oauth {
+            config.auth = RegistryAuth::OAuth(OAuthConfig {
+                token_url: format!("{}/token", server.url),
+                client_id: "client".into(),
+                client_secret: "test".into(),
+                scope: None,
+                logical_cluster: None,
+                identity_pool: None,
+            });
+        }
+        let client = Arc::new(RegistryClient::new(config).unwrap());
+        if oauth {
+            client.contexts().await.unwrap(); // caches the token
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let caller = client.clone();
+        let task = tokio::spawn(async move {
+            caller
+                .delete_subject_detailed_within(&Subject::new("orders"), false, deadline)
+                .await
+        });
+        let refreshing = if oauth {
+            gate.started().await;
+            // Another request holds the token lock when the 401 arrives.
+            let held = client.token.lock().await;
+            gate.release();
+            Some(held)
+        } else {
+            None
+        };
+        let err = task.await.unwrap().unwrap_err();
+        drop(refreshing);
+        assert_eq!(
+            err.disposition,
+            DeleteDisposition::NotSent,
+            "oauth {oauth}: {err:?}"
+        );
+        assert_eq!(err.source.status(), None, "oauth {oauth}: {err:?}");
+        assert!(
+            matches!(err.source, RegistryError::Transport { .. }),
+            "oauth {oauth}: {err:?}"
+        );
+        assert_eq!(
+            server.recorded.count("DELETE", "/subjects/orders"),
+            1,
+            "oauth {oauth}"
+        );
+    }
+}

@@ -74,14 +74,14 @@ async fn a_disclosure_for_an_unseen_subject_cannot_discard_the_numeric_writer() 
 }
 
 async fn disclose(
-    reg: &RegistryClient,
     enc: &Encoder,
     file: &NewSchema,
     route: &str,
 ) -> Result<(), kaf_codec::CodecError> {
     let subject = Subject::new("orders");
     if route == LATEST {
-        reg.version(&subject, Version::Latest, false).await?;
+        let selector = SchemaSelector::parse("orders@latest", None).unwrap();
+        enc.resolve("orders", &selector, false, None).await?;
     } else {
         enc.from_file(
             "orders",
@@ -128,7 +128,7 @@ async fn a_contradictory_json_reply_revokes_the_version_and_its_id() {
             assert_usable(&enc, &held, &row, true, "warm");
             let file = NewSchema::new(SchemaType::Json, "{}");
             let case = format!("{patch} {source}");
-            let result = disclose(&reg, &enc, &file, source).await;
+            let result = disclose(&enc, &file, source).await;
             assert_eq!(result.is_err(), conflict, "{case}: {:?}", result.err());
             assert_usable(&enc, &held, &row, !conflict, &case);
         }
@@ -171,10 +171,82 @@ async fn a_compiled_disclosure_revokes_both_held_selectors_only_when_changed() {
                 let held = held(&enc, "orders@1").await;
                 assert_usable(&enc, &held, &row, true, "warm");
                 let file = NewSchema::new(kind, known.clone());
-                let result = disclose(&reg, &enc, &file, source).await;
+                let result = disclose(&enc, &file, source).await;
                 let case = format!("{name} {disclosed} {source}");
                 assert_eq!(result.is_err(), conflict, "{case}: {:?}", result.err());
                 assert_usable(&enc, &held, &row, !conflict, &case);
+            }
+        }
+    }
+}
+
+/// The submission and the POST echo are spelled alike, the numeric and version
+/// documents differently: only compiling both against the pinned import shows
+/// they are one writer (equivalent) or two (a renamed field).
+#[tokio::test]
+async fn an_imported_respelling_is_accepted_and_a_changed_writer_is_not() {
+    const ORDER: &str = r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"ship","type":"shop.Address"}]}"#;
+    const RESPELT: &str = r#"{ "name": "Order", "namespace": "shop", "type": "record", "fields": [ { "type": "Address", "name": "ship" } ] }"#;
+    const ADDRESS: &str = "/subjects/address/versions/1";
+    let references = json!([{"name":"shop.Address","subject":"address","version":1}]);
+    let mut file = NewSchema::new(SchemaType::Avro, ORDER);
+    file.references = serde_json::from_value(references.clone()).unwrap();
+    for (changed, cold) in [(false, false), (true, false), (false, true), (true, true)] {
+        for source in [LOOKUP, REGISTER] {
+            let held_text = if changed {
+                RESPELT.replace("ship", "bill")
+            } else {
+                RESPELT.to_string()
+            };
+            let refs = references.clone();
+            let doc = move |text: &str| json!({"subject":"orders","version":1,"id":7,"guid":A,"schema":text,"references":refs});
+            let echo = doc(ORDER);
+            let held_doc = doc(&held_text);
+            let server = serve_with(move |method, path, _, _| match (method, path) {
+                ("GET", FIRST | "/schemas/ids/7" | "/schemas/guids/01010101-0101-0101-0101-010101010101") => {
+                    ok(held_doc.clone())
+                }
+                ("GET", ADDRESS) => ok(json!({"subject":"address","version":1,"id":8,
+                    "schema":r#"{"type":"record","name":"shop.Address","fields":[{"name":"city","type":"string"}]}"#})),
+                ("POST", LOOKUP | REGISTER) => ok(echo.clone()),
+                _ => (403, "{}".into(), vec![]),
+            })
+            .await;
+            let enc = Encoder::new(client(&server.url), EncoderOptions::default());
+            let case = format!("changed={changed} cold={cold} {source}");
+            let field = if changed { "bill" } else { "ship" };
+            let row = json!({ field: {"city":"LA"} });
+            if cold {
+                // Nothing numeric is cached before the POST echo is compiled.
+                let result = disclose(&enc, &file, source).await;
+                let numeric = enc
+                    .resolve("orders", &SchemaSelector::Id(7), false, None)
+                    .await;
+                assert_eq!(result.is_err(), changed, "{case}: {:?}", result.err());
+                if !changed {
+                    assert!(enc.encode(&numeric.unwrap(), &row).is_ok(), "{case}");
+                }
+                continue;
+            }
+            let held = held(&enc, "orders@1").await;
+            assert_usable(&enc, &held, &row, true, &case);
+            let before = enc.encode(&held[1], &row).unwrap();
+            let result = disclose(&enc, &file, source).await;
+            assert_eq!(result.is_err(), changed, "{case}: {:?}", result.err());
+            assert_usable(&enc, &held, &row, !changed, &case);
+            if !changed {
+                let fresh = enc
+                    .from_file(
+                        "orders",
+                        &file,
+                        Some(Subject::new("orders")),
+                        source == REGISTER,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(enc.encode(&fresh, &row).unwrap(), before, "{case}");
             }
         }
     }

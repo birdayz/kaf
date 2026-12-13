@@ -913,7 +913,7 @@ impl Decoder {
             // compilation. Failed lookups still contribute masking evidence.
             failure = Prepared::Unverified;
             let pins = reg
-                .confirm_codec(&context, numeric.as_ref(), pins, &schema)
+                .confirm_codec(&context, numeric.as_ref(), pins, &schema, refs)
                 .inspect_err(|error| {
                     // A disputed import invalidates the field selection just
                     // as it would on reuse. Do not retain even a masked alias.

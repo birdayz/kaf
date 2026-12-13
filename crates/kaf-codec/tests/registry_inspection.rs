@@ -194,87 +194,119 @@ async fn browsing_a_local_writer_does_not_assign_a_global_imports_owner() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    const LIST: &str = "/schemas/ids/7/versions";
-    // The numeric dispute also runs with a finite owner budget that expires while
-    // the list is still held: the writer must still be rejected after expiry.
-    let finite = Some(std::time::Duration::from_millis(400));
-    for (deletion, budget) in [(false, None), (true, None), (false, finite)] {
-        let (gate, hold) = response_gate();
-        let changed = AtomicBool::new(false);
-        let server = serve_with(move |method, path, _, _| {
-            let response = match (method, path) {
-                ("GET", LOCAL) => {
-                    let ty = if changed.load(Ordering::SeqCst) {
-                        "string"
-                    } else {
-                        "int"
-                    };
-                    json!({"guid":G,"schema":format!(r#""{ty}""#)})
-                }
-                ("GET", GLOBAL) => {
-                    changed.store(!deletion, Ordering::SeqCst);
-                    let ty = if deletion { "int" } else { "string" };
-                    json!({"id":7,"guid":G,"schema":format!(r#""{ty}""#)})
-                }
-                ("GET", LIST) if hold() => json!([{"subject":"old","version":1}]),
-                ("GET", LIST) => json!([{"subject":"new","version":2}]),
-                ("DELETE", "/subjects/old") => json!([1]),
-                _ => return (400, "{}".into(), vec![]),
-            };
-            (200, response.to_string(), vec![])
-        })
-        .await;
-        let reg = client(&server);
-        let guid = G.parse().unwrap();
-        let pending = if deletion {
-            reg.inspect_guid(guid, ".").await.unwrap()
-        } else {
-            reg.inspect_id_with_fallback(".", 7).await.unwrap()
-        };
-        let (stale, ()) = tokio::join!(pending.details_within(budget), async {
-            gate.started().await;
-            if deletion {
-                reg.delete_subject(&Subject::new("old"), false)
-                    .await
-                    .unwrap();
-            } else {
-                assert!(reg.inspect_guid(guid, ".").await.is_err());
-                assert_eq!(
-                    reg.schema_by_id(".", 7).await.unwrap().schema,
-                    r#""string""#
-                );
-            }
-            // With a budget the list stays blocked until it has expired.
-            if let Some(budget) = budget {
-                tokio::time::sleep(budget * 2).await;
-            }
-            gate.release();
-        });
-        let expected = if deletion {
-            "subjects may have changed"
-        } else {
-            "conflicting writers"
-        };
-        assert!(
-            matches!(stale,Err(RegistryError::InvalidResponse { ref message, .. }) if message.contains(expected))
-        );
-        let fresh = reg
-            .inspect_id(".", 7)
-            .await
-            .unwrap()
-            .details()
-            .await
-            .unwrap();
-        let owners = fresh.subjects.unwrap();
-        assert_eq!(owners.len(), 1);
-        assert_eq!((owners[0].subject.as_str(), owners[0].version), ("new", 2));
-        assert_eq!(server.recorded.count("GET", LIST), 2);
-        assert_eq!(
-            server.recorded.count("GET", LOCAL),
-            if deletion { 1 } else { 2 }
-        );
+    for deletion in [false, true] {
+        check_inspection_revision(deletion, None).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn inspection_rechecks_the_numeric_writer_when_the_owner_budget_expires() {
+    use tokio::time::Duration;
+
+    // A blocking task inhibits Tokio's auto-advance during real loopback I/O.
+    // The wall-clock timeout is only a deadlock guard, not the owner budget.
+    let (done, wait) = std::sync::mpsc::channel();
+    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(10)));
+    let check = check_inspection_revision(false, Some(Duration::from_secs(1)));
+    tokio::time::timeout(Duration::from_secs(2), check)
+        .await
+        .unwrap();
+    done.send(()).unwrap();
+    guard.await.unwrap().unwrap();
+}
+
+async fn check_inspection_revision(deletion: bool, budget: Option<std::time::Duration>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::time::{self, Duration, Instant};
+
+    const LIST: &str = "/schemas/ids/7/versions";
+    let (gate, hold) = response_gate();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let changed = AtomicBool::new(false);
+    let server = serve_with(move |method, path, _, _| {
+        let response = match (method, path) {
+            ("GET", LOCAL) => {
+                let ty = if changed.load(Ordering::SeqCst) {
+                    "string"
+                } else {
+                    "int"
+                };
+                json!({"guid":G,"schema":format!(r#""{ty}""#)})
+            }
+            ("GET", GLOBAL) => {
+                changed.store(!deletion, Ordering::SeqCst);
+                let ty = if deletion { "int" } else { "string" };
+                json!({"id":7,"guid":G,"schema":format!(r#""{ty}""#)})
+            }
+            ("GET", LIST) if budget.is_some() && !changed.load(Ordering::SeqCst) => {
+                signal.notify_one();
+                return kaf_testkit::registry::stall_reply();
+            }
+            ("GET", LIST) if budget.is_none() && hold() => json!([{"subject":"old","version":1}]),
+            ("GET", LIST) => json!([{"subject":"new","version":2}]),
+            ("DELETE", "/subjects/old") => json!([1]),
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, response.to_string(), vec![])
+    })
+    .await;
+    let reg = client(&server);
+    let guid = G.parse().unwrap();
+    let pending = if deletion {
+        reg.inspect_guid(guid, ".").await.unwrap()
+    } else {
+        reg.inspect_id_with_fallback(".", 7).await.unwrap()
+    };
+    let start = Instant::now();
+    let (stale, ()) = tokio::join!(pending.details_within(budget), async {
+        if budget.is_some() {
+            started.notified().await;
+        } else {
+            gate.started().await;
+        }
+        if deletion {
+            reg.delete_subject(&Subject::new("old"), false)
+                .await
+                .unwrap();
+        } else {
+            assert!(reg.inspect_guid(guid, ".").await.is_err());
+            assert_eq!(
+                reg.schema_by_id(".", 7).await.unwrap().schema,
+                r#""string""#
+            );
+        }
+        if let Some(budget) = budget {
+            // No list reply: only expiry can end this request.
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            time::advance(budget + Duration::from_millis(1)).await;
+        } else {
+            gate.release();
+        }
+    });
+    let expected = if deletion {
+        "subjects may have changed"
+    } else {
+        "conflicting writers"
+    };
+    assert!(
+        matches!(stale, Err(RegistryError::InvalidResponse { ref message, .. }) if message.contains(expected))
+    );
+    let fresh = reg
+        .inspect_id(".", 7)
+        .await
+        .unwrap()
+        .details()
+        .await
+        .unwrap();
+    let owners = fresh.subjects.unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!((owners[0].subject.as_str(), owners[0].version), ("new", 2));
+    assert_eq!(server.recorded.count("GET", LIST), 2);
+    assert_eq!(
+        server.recorded.count("GET", LOCAL),
+        if deletion { 1 } else { 2 }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

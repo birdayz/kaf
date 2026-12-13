@@ -67,6 +67,12 @@ struct Dep {
     numeric: Guid,
     numeric_text: Arc<Mutex<&'static str>>,
     other: Other,
+    /// A GUID shown by owner `s`'s subject reads only; its numeric read never has it.
+    version_only: Guid,
+    /// The spelling of `s`'s subject reads (its numeric read stays ROOT).
+    owner_text: Arc<Mutex<&'static str>>,
+    /// A subject `x` of the dependency's own ID and writer, absent until it has a GUID.
+    x_guid: Guid,
 }
 
 /// Owner subject `t`: absent until it has a GUID.
@@ -81,6 +87,9 @@ fn dep(guid_now: Option<&'static str>) -> Dep {
         guid: guid(guid_now),
         numeric: guid(None),
         numeric_text: Arc::new(Mutex::new(DEP)),
+        version_only: guid(None),
+        owner_text: Arc::new(Mutex::new(ROOT)),
+        x_guid: guid(None),
         other: Other {
             guid: guid(None),
             text: Arc::new(Mutex::new(ROOT)),
@@ -130,8 +139,8 @@ async fn serve_world_late(owner: Owner, dep: &Dep, dep_subject: &'static str, la
         let ok = |v: Value| (200, v.to_string(), vec![]);
         let owner_doc = |guid: Option<&'static str>| {
             with_guid(
-                json!({"subject":"s","version":1,"id":owner.id,"schema":ROOT,"references":refs}),
-                guid.or(read(&late)),
+                json!({"subject":"s","version":1,"id":owner.id,"schema":*dep.owner_text.lock().unwrap(),"references":refs}),
+                guid.or(read(&late)).or(read(&dep.version_only)),
             )
         };
         match (method, path) {
@@ -163,9 +172,18 @@ async fn serve_world_late(owner: Owner, dep: &Dep, dep_subject: &'static str, la
                     read(&dep.other.guid),
                 ))
             }
+            ("GET", "/subjects/x/versions/latest" | "/subjects/x/versions/1")
+                if read(&dep.x_guid).is_some() =>
+            {
+                ok(with_guid(
+                    json!({"subject":"x","version":1,"id":DEP_ID,"schema":DEP}),
+                    read(&dep.x_guid),
+                ))
+            }
             ("DELETE", "/subjects/s/versions/1" | "/subjects/t/versions/1") => {
                 (200, "1".into(), vec![])
             }
+            ("DELETE", "/subjects/s") => (200, "[1]".into(), vec![]),
             ("GET", p) if owner.global && Some(p) == owner_guids.as_deref() => ok(with_guid(
                 // Like Confluent's GUID lookup: the writer, without an ID.
                 json!({"schema":ROOT,"references":refs}),

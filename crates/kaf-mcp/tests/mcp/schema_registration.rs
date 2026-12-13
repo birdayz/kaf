@@ -42,6 +42,16 @@ fn miss() -> (u16, String, Vec<(String, String)>) {
 /// decides; their first lookup misses, later ones are the follow-up. `t` also
 /// registers as ID 12, but reports another GUID. `dep` and `other` exist.
 async fn registry(followup: Followup) -> Mock {
+    registry_with(followup, None, (SCHEMA, Some(GUID_A))).await
+}
+
+/// `post_hold` holds the registration POST of `s` itself; `id12` is what
+/// reading ID 12 returns (writer text and GUID).
+async fn registry_with(
+    followup: Followup,
+    post_hold: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    id12: (&'static str, Option<&'static str>),
+) -> Mock {
     let lookups = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
     serve_with(move |method, target, _, _| {
         let path = target.split('?').next().unwrap_or_default();
@@ -91,12 +101,23 @@ async fn registry(followup: Followup) -> Mock {
             }
             ("POST", ["subjects", "t"]) => miss(),
             ("POST", ["subjects", name, "versions"]) => match *name {
-                "s" => reply(json!({"id":12})),
+                "s" => {
+                    if let Some(hold) = &post_hold {
+                        hold();
+                    }
+                    reply(json!({"id":12}))
+                }
                 "p" => reply(json!({"id":13})),
                 "t" => reply(json!({"id":12,"guid":GUID_B})),
                 _ => reply(json!({"id":14})),
             },
-            ("GET", ["schemas", "ids", "12"]) => reply(json!({"schema":SCHEMA,"guid":GUID_A})),
+            ("GET", ["schemas", "ids", "12"]) => {
+                let mut body = json!({"schema":id12.0});
+                if let Some(guid) = id12.1 {
+                    body["guid"] = json!(guid);
+                }
+                reply(body)
+            }
             // What reading and deleting the existing subjects goes through.
             ("GET", ["subjects", "s", "versions"]) => reply(json!([2])),
             ("GET", ["subjects", "s", "versions", "2"]) => found("s", 12, SCHEMA),
@@ -174,6 +195,7 @@ async fn a_contradicting_follow_up_fails_the_call() {
 }
 
 /// What happens through the same session while the follow-up is held.
+#[derive(Clone, Copy)]
 enum Disturbance {
     /// The registered subject is deleted.
     RetireRegistration,
@@ -183,6 +205,21 @@ enum Disturbance {
     Unrelated,
     /// Another subject reports the registered ID with a different GUID.
     DisputeId,
+    /// The registered ID is read, without any GUID, as a different writer.
+    ReadsOtherWriter,
+    /// Control: the registered ID is read, without any GUID, as the writer.
+    ReadsSameWriter,
+}
+
+impl Disturbance {
+    /// What reading ID 12 returns while this happens.
+    fn id12(&self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::ReadsOtherWriter => (OTHER, None),
+            Self::ReadsSameWriter => (SCHEMA, None),
+            _ => (SCHEMA, Some(GUID_A)),
+        }
+    }
 }
 
 /// Registers (subject `s`, or `p` importing `dep`) with the follow-up held,
@@ -191,7 +228,12 @@ enum Disturbance {
 /// answered with `status` right after the disturbance.
 async fn held(disturbance: Disturbance, timeout: bool, status: u16) -> rmcp::model::CallToolResult {
     let (gate, hold) = response_gate();
-    let server = registry(Followup::Stalled(Box::new(hold), status)).await;
+    let server = registry_with(
+        Followup::Stalled(Box::new(hold), status),
+        None,
+        disturbance.id12(),
+    )
+    .await;
     let c = registry_session(&server).await;
     let imports = matches!(disturbance, Disturbance::RetireImport);
     let args = if imports {
@@ -236,6 +278,9 @@ async fn held(disturbance: Disturbance, timeout: bool, status: u16) -> rmcp::mod
                 let args = json!({"subject":"t","schema":SCHEMA,"dry_run":false});
                 call(&c, "register_schema", args).await
             }
+            Disturbance::ReadsOtherWriter | Disturbance::ReadsSameWriter => {
+                call(&c, "get_schema", json!({"id":12})).await
+            }
         };
         // Registering the disputing subject is itself refused; it still
         // leaves the session's knowledge of ID 12 contradicted.
@@ -266,29 +311,35 @@ fn assert_stale(reply: &rmcp::model::CallToolResult, what: &str) {
     );
 }
 
-fn assert_accepted(reply: &rmcp::model::CallToolResult, id: i64) {
+fn assert_accepted(reply: &rmcp::model::CallToolResult, id: i64, version: Option<i64>) {
     let o = ok(reply);
     assert_eq!(
-        (o["registered"].clone(), o["id"].clone()),
-        (json!(true), json!(id)),
+        (
+            o["registered"].clone(),
+            o["id"].clone(),
+            o["version"].clone()
+        ),
+        (json!(true), json!(id), json!(version)),
         "{o}"
     );
-    assert!(o["version"].is_null(), "{o}");
 }
 
-// Each disturbance twice: the lookup times out (held until the call returned)
-// and the lookup is answered as unavailable right after the disturbance.
+/// How the held follow-up ends: (kept until the call returned, i.e. a real
+/// timeout, reply status). A late 200 is the successful lookup of the
+/// registered writer arriving after the disturbance.
+const OUTCOMES: [(bool, u16); 3] = [(true, 200), (false, 403), (false, 200)];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retired_registration_is_an_error_on_timeout_and_unavailable() {
-    for (timeout, status) in [(true, 200), (false, 403)] {
+async fn a_retired_registration_is_an_error_whatever_the_lookup_does() {
+    for (timeout, status) in OUTCOMES {
         let reply = held(Disturbance::RetireRegistration, timeout, status).await;
         assert_stale(&reply, "destination s");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retired_import_is_an_error_on_timeout_and_unavailable() {
-    for (timeout, status) in [(true, 200), (false, 403)] {
+async fn a_retired_import_is_an_error_whatever_the_lookup_does() {
+    for (timeout, status) in OUTCOMES {
         let reply = held(Disturbance::RetireImport, timeout, status).await;
         assert_stale(&reply, "/subjects/dep/versions/1"); // via the reference it was read through
     }
@@ -296,16 +347,65 @@ async fn a_retired_import_is_an_error_on_timeout_and_unavailable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_id_disputed_by_another_subject_is_an_error_even_for_a_leaf() {
-    for (timeout, status) in [(true, 200), (false, 403)] {
+    for (timeout, status) in OUTCOMES {
         let reply = held(Disturbance::DisputeId, timeout, status).await;
         assert_stale(&reply, "schema ID 12");
     }
 }
 
+/// A later read of the accepted ID as another writer contradicts the receipt
+/// even though that receipt carried no document and the read no GUID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unrelated_changes_leave_the_accepted_id_standing() {
+async fn a_later_read_of_another_writer_contradicts_an_id_only_receipt() {
+    for (timeout, status) in OUTCOMES {
+        let reply = held(Disturbance::ReadsOtherWriter, timeout, status).await;
+        assert_stale(&reply, "schema ID 12");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_changes_and_matching_reads_leave_the_accepted_id_standing() {
+    for disturbance in [Disturbance::Unrelated, Disturbance::ReadsSameWriter] {
+        for (timeout, status) in OUTCOMES {
+            let reply = held(disturbance, timeout, status).await;
+            // A late 200 is the lookup of the very writer, so it finds the
+            // version; otherwise the version stays unknown.
+            assert_accepted(&reply, 12, (!timeout && status == 200).then_some(2));
+        }
+    }
+}
+
+/// The dispute arrives while the registration POST itself is held, before any
+/// receipt or lease exists: the ID can no longer be reported as accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_disputed_before_the_registration_reply_is_an_error() {
     for (timeout, status) in [(true, 200), (false, 403)] {
-        let reply = held(Disturbance::Unrelated, timeout, status).await;
-        assert_accepted(&reply, 12);
+        let (post, hold_post) = response_gate();
+        let (follow, hold_follow) = response_gate();
+        let server = registry_with(
+            Followup::Stalled(Box::new(hold_follow), status),
+            Some(Box::new(hold_post)),
+            (SCHEMA, Some(GUID_A)),
+        )
+        .await;
+        let c = registry_session(&server).await;
+        let read = call(&c, "get_schema", json!({"id":12})).await;
+        assert_ne!(read.is_error, Some(true), "{}", text(&read));
+        let register = json!({"subject":"s","schema":SCHEMA,"dry_run":false});
+        let (registered, follow) = tokio::join!(call(&c, "register_schema", register), async {
+            post.started().await;
+            let args = json!({"subject":"t","schema":SCHEMA,"dry_run":false});
+            let disputing = call(&c, "register_schema", args).await;
+            assert_eq!(disputing.is_error, Some(true), "{}", text(&disputing));
+            post.release();
+            // The lookup may never happen (the dispute is already known), so
+            // do not wait for it: if it does, it stays held until the call
+            // has returned.
+            timeout.then_some(follow)
+        });
+        if let Some(follow) = follow {
+            follow.release();
+        }
+        assert_stale(&registered, "schema ID 12");
     }
 }

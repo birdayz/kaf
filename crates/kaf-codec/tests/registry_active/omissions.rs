@@ -802,6 +802,58 @@ async fn an_older_negative_reply_cannot_discard_a_same_writer_refresh_of_the_hea
     }
 }
 
+/// A history read of `latest` that misses says nothing about the active head
+/// (40402/40406 are alias misses), so a compatibility check following the head
+/// stays valid; only a missing subject (40401) retires it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_history_latest_alias_does_not_retire_a_head_compatibility_check() {
+    for kind in [SchemaType::Avro, SchemaType::Json] {
+        for (code, retires) in [(40402, false), (40406, false), (40401, true)] {
+            let why = format!("{kind:?} {code}");
+            let (gate, hold) = response_gate();
+            let hold = std::sync::Mutex::new(Some(hold));
+            let server = serve_with(move |method, path, _, _| {
+                let ok = |v: Value| (200, v.to_string(), vec![]);
+                match (method, path) {
+                    ("GET", DEP_1 | "/subjects/dep/versions/latest") => ok(doc(kind, "dep", 1, 5)),
+                    ("GET", "/subjects/dep/versions/latest?deleted=true") => missing(code),
+                    ("POST", p) if p.starts_with("/compatibility/") => {
+                        if let Some(hold) = hold.lock().unwrap().take() {
+                            hold();
+                        }
+                        ok(json!({"is_compatible":true}))
+                    }
+                    _ => (400, "{}".into(), vec![]),
+                }
+            })
+            .await;
+            let reg = client(&server.url);
+            let dep = Subject::new("dep");
+            let schema = dependency(kind, "dep");
+            assert_eq!(
+                reg.version(&dep, Version::Latest, false).await.unwrap().id,
+                5
+            );
+            let check = reg.check_compatibility(&dep, Version::Latest, &schema, false);
+            let (verdict, ()) = tokio::join!(check, async {
+                gate.started().await;
+                let miss = reg.version(&dep, Version::Latest, true).await.unwrap_err();
+                assert_eq!(miss.error_code(), Some(i64::from(code)), "{why}");
+                gate.release();
+            });
+            if retires {
+                let err = verdict.unwrap_err();
+                assert!(
+                    matches!(err, RegistryError::WriterConflict(_)),
+                    "{why}: {err:?}"
+                );
+            } else {
+                assert!(verdict.unwrap().is_compatible, "{why}");
+            }
+        }
+    }
+}
+
 /// A producer resolving the head must not certify a latest reply that a list
 /// read meanwhile showed to be superseded, even though its version is still
 /// active. A browse may show such a snapshot; a producer would send its ID.

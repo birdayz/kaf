@@ -109,15 +109,7 @@ async fn registration_proof_binds_the_client_subject_id_and_guid() {
     }
 }
 
-#[tokio::test]
-async fn offline_registration_version_requires_the_original_dependency_pin() {
-    const OTHER: &str = "/subjects/other/versions/1";
-    let price = |subject| {
-        json!({"subject":subject, "id":4, "guid":B, "version":1,
-        "schemaType":"PROTOBUF", "schema":r#"syntax="proto3"; message Price { int32 n=1; }"#})
-        .to_string()
-    };
-    let orders = Subject::new("orders");
+fn proto_order_with_price() -> (NewSchema, Value) {
     let mut parent = NewSchema::new(
         SchemaType::Protobuf,
         r#"syntax="proto3"; import "price.proto"; message Order { Price price=1; }"#,
@@ -129,6 +121,19 @@ async fn offline_registration_version_requires_the_original_dependency_pin() {
     });
     let writer =
         json!({"schemaType":"PROTOBUF", "schema":parent.schema, "references":parent.references});
+    (parent, writer)
+}
+
+#[tokio::test]
+async fn offline_registration_version_requires_the_original_dependency_pin() {
+    const OTHER: &str = "/subjects/other/versions/1";
+    let price = |subject| {
+        json!({"subject":subject, "id":4, "guid":B, "version":1,
+        "schemaType":"PROTOBUF", "schema":r#"syntax="proto3"; message Price { int32 n=1; }"#})
+        .to_string()
+    };
+    let orders = Subject::new("orders");
+    let (parent, writer) = proto_order_with_price();
     let (reply, _) = order_replies(&writer);
     for (changed, path) in [("price", PRICE), ("other", OTHER)] {
         let mock = serve(vec![
@@ -316,14 +321,40 @@ fn numeric(writer: &Value, guid: &str) -> Value {
         "schema":writer["schema"], "references":writer["references"]})
 }
 
-/// A lookup, not a version GET, supplied the only document for price@1.
+const CURRENCY: &str = "/subjects/currency/versions/1";
+
+fn currency() -> String {
+    json!({"subject":"currency", "version":1, "id":2, "schemaType":"PROTOBUF",
+        "schema":r#"syntax="proto3"; message Currency { string code=1; }"#})
+    .to_string()
+}
+
+// Both spellings must compile. A different field number changes the wire format.
+fn proto_price(imported: bool, tag: &str) -> (NewSchema, Value) {
+    let (import, kind) = if imported {
+        (r#"import "common/currency.proto"; "#, "Currency")
+    } else {
+        ("", "string")
+    };
+    let mut price = NewSchema::new(
+        SchemaType::Protobuf,
+        format!(r#"syntax="proto3"; {import}message Price {{ {kind} currency{tag}; }}"#),
+    );
+    let mut writer = json!({"schemaType":"PROTOBUF", "schema":price.schema});
+    if imported {
+        price.references.push(Reference {
+            name: "common/currency.proto".into(),
+            subject: "currency".into(),
+            version: 1,
+        });
+        writer["references"] = json!(price.references);
+    }
+    (price, writer)
+}
+
 /// Neither endpoint returns a GUID, so compare the writer and its pins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_only_dependency_must_agree_with_the_numeric_writer() {
-    const LOOKUP_PRICE: &str = "/subjects/price";
-    const ID: &str = "/schemas/ids/4";
-    let orders = Subject::new("orders");
-    let (schema, writer) = order_with_price();
     let found = json_price(1);
     let mut price = NewSchema::new(SchemaType::Json, found["schema"].as_str().unwrap());
     price.references = serde_json::from_value(found["references"].clone()).unwrap();
@@ -334,18 +365,57 @@ async fn post_only_dependency_must_agree_with_the_numeric_writer() {
     changed["schema"] = json!("false");
     let mut redirected = child.clone();
     redirected["references"][0]["version"] = json!(2);
-    for (inspected, agrees) in [
-        (&child, true),
-        (&normalized, true),
-        (&changed, false),
-        (&redirected, false),
-    ] {
+    let cases = [
+        (child.clone(), true),
+        (normalized, true),
+        (changed, false),
+        (redirected, false),
+    ];
+    check_post_only_dependency(price, child, &cases).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_plan_compiles_a_post_only_price_against_its_numeric_spelling() {
+    for imported in [false, true] {
+        let (price, child) = proto_price(imported, "=1");
+        let cases = [
+            (proto_price(imported, " = 1").1, true),
+            (proto_price(imported, " = 2").1, false),
+        ];
+        check_post_only_dependency(price, child, &cases).await;
+    }
+}
+
+// A lookup, not a version GET, supplied the only document for price@1.
+async fn check_post_only_dependency(price: NewSchema, child: Value, cases: &[(Value, bool)]) {
+    const LOOKUP_PRICE: &str = "/subjects/price";
+    const ID: &str = "/schemas/ids/4";
+    let orders = Subject::new("orders");
+    let protobuf = price.schema_type == SchemaType::Protobuf;
+    let (schema, writer) = if protobuf {
+        proto_order_with_price()
+    } else {
+        order_with_price()
+    };
+    let mut found = child.clone();
+    found["subject"] = json!("price");
+    found["version"] = json!(1);
+    found["id"] = json!(4);
+    if protobuf {
+        found["guid"] = json!(B);
+    }
+    for (inspected, agrees) in cases {
+        let mut read = inspected.clone();
+        if protobuf {
+            read["guid"] = json!(B);
+        }
         for during in [false, true] {
             let (gate, hold) = response_gate();
-            let read = inspected.to_string();
+            let read = read.to_string();
             let reply = found.to_string();
             let registered = order_replies(&writer).0.to_string();
             let mock = serve_with(move |method, path, _, _| match (method, path) {
+                ("GET", CURRENCY) => (200, currency(), vec![]),
                 ("POST", LOOKUP_PRICE) => (200, reply.clone(), vec![]),
                 ("GET", ID) => (200, read.clone(), vec![]),
                 ("POST", REGISTER) => {
@@ -358,31 +428,49 @@ async fn post_only_dependency_must_agree_with_the_numeric_writer() {
             })
             .await;
             let reg = client(&mock.url);
-            let pin = reg
+            let mut plan = reg.writer_checks();
+            let pin = plan
                 .lookup(&Subject::new("price"), &price, false)
                 .await
                 .unwrap();
-            assert_eq!((pin.id, pin.version, pin.guid), (4, 1, None));
-            let mut calls = vec![("POST", LOOKUP_PRICE)];
-            let submit = reg.register(&orders, &schema, false);
+            assert_eq!(
+                (pin.id, pin.version, pin.guid.as_deref()),
+                (4, 1, protobuf.then_some(B))
+            );
+            let mut calls = Vec::new();
+            if !protobuf {
+                // JSON starts a fresh plan. Protobuf reuses the already pinned
+                // writer with the same GUID, even when it has its own import.
+                plan = reg.writer_checks();
+            } else if !price.references.is_empty() {
+                calls.push(("GET", CURRENCY));
+            }
+            calls.push(("POST", LOOKUP_PRICE));
+            let inspect = async {
+                let observed = reg.schema_by_id(".", 4).await.unwrap();
+                assert_eq!(observed.guid, pin.guid);
+                assert_eq!(observed.schema, inspected["schema"].as_str().unwrap());
+            };
+            let submit = plan.register(&orders, &schema, false);
             let result = if during {
                 calls.extend([("POST", REGISTER), ("GET", ID)]);
                 let (result, ()) = tokio::join!(submit, async {
                     gate.started().await;
-                    reg.schema_by_id(".", 4).await.unwrap();
+                    inspect.await;
                     gate.release();
                 });
                 result
             } else {
-                reg.schema_by_id(".", 4).await.unwrap();
+                inspect.await;
                 calls.push(("GET", ID));
-                if agrees {
+                if *agrees {
                     calls.push(("POST", REGISTER));
                 }
                 submit.await
             };
-            if agrees {
-                let receipt = result.unwrap();
+            let case = format!("during={during}: {inspected}");
+            if *agrees {
+                let receipt = result.expect(&case);
                 assert_eq!(
                     reg.registration_version(&orders, &schema, false, &receipt)
                         .await
@@ -390,9 +478,10 @@ async fn post_only_dependency_must_agree_with_the_numeric_writer() {
                     Some(3)
                 );
             } else {
+                let expected = if protobuf { "price@1" } else { "schema ID 4" };
                 assert!(
-                    matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == "schema ID 4"),
-                    "{result:?}"
+                    matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == expected),
+                    "{case}: {result:?}"
                 );
             }
             assert_bodies(&mock, &calls, |path| {
@@ -667,8 +756,6 @@ async fn receipt_checks_owner_evidence_learned_after_registration() {
 
 #[tokio::test]
 async fn a_leaf_receipt_checks_the_first_numeric_owner_writer_and_guid() {
-    const ID: &str = "/schemas/ids/7";
-    let orders = Subject::new("orders");
     let schema = NewSchema::new(SchemaType::Json, "{}");
     let writer = json!({"schemaType":"JSON", "schema":"{}"});
     for (guid, text, conflict) in [
@@ -677,40 +764,73 @@ async fn a_leaf_receipt_checks_the_first_numeric_owner_writer_and_guid() {
         (None, "{ }", None),
         (None, "false", Some("schema ID 7")),
     ] {
-        let mut registered = order_replies(&writer).0;
         let mut read = json!({"schemaType":"JSON", "schema":text});
         if let Some(guid) = guid {
             read["guid"] = json!(guid);
-        } else {
-            registered.as_object_mut().unwrap().remove("guid");
         }
-        let mock = serve(vec![
-            route("POST", REGISTER, 200, &registered.to_string()),
-            route("GET", ID, 200, &read.to_string()),
-        ])
-        .await;
-        let reg = client(&mock.url);
-        let receipt = reg.register(&orders, &schema, false).await.unwrap();
-        assert_eq!(
-            (receipt.version, receipt.guid.as_deref()),
-            (Some(3), guid.map(|_| A))
-        );
-        let observed = reg.schema_by_id(".", 7).await.unwrap();
-        assert_eq!(observed.guid.as_deref(), guid);
-        let result = reg
-            .registration_version(&orders, &schema, false, &receipt)
-            .await;
-        if let Some(expected) = conflict {
-            assert!(
-                matches!(&result, Err(RegistryError::WriterReference(source))
-                if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == expected)),
-                "{text} {guid:?}: {result:?}"
-            );
-        } else {
-            assert_eq!(result.unwrap(), Some(3));
-        }
-        assert_requests(&mock, &[("POST", REGISTER), ("GET", ID)], &writer);
+        check_numeric_owner(&schema, &writer, read, conflict).await;
     }
+}
+
+#[tokio::test]
+async fn late_numeric_spelling_uses_the_imports_pinned_by_registration() {
+    for imported in [false, true] {
+        let (price, writer) = proto_price(imported, "=1");
+        for (tag, conflict) in [(" = 1", None), (" = 2", Some("schema ID 7"))] {
+            let (_, mut read) = proto_price(imported, tag);
+            read["guid"] = json!(A);
+            check_numeric_owner(&price, &writer, read, conflict).await;
+        }
+    }
+}
+
+async fn check_numeric_owner(
+    schema: &NewSchema,
+    writer: &Value,
+    read: Value,
+    conflict: Option<&str>,
+) {
+    const ID: &str = "/schemas/ids/7";
+    let orders = Subject::new("orders");
+    let guid = read["guid"].as_str();
+    let mut registered = order_replies(writer).0;
+    if guid.is_none() {
+        registered.as_object_mut().unwrap().remove("guid");
+    }
+    let mock = serve(vec![
+        route("GET", CURRENCY, 200, &currency()),
+        route("POST", REGISTER, 200, &registered.to_string()),
+        route("GET", ID, 200, &read.to_string()),
+    ])
+    .await;
+    let reg = client(&mock.url);
+    // Preflight resolves any imports, but that plan is gone by recovery.
+    let receipt = reg.register(&orders, schema, false).await.unwrap();
+    assert_eq!(
+        (receipt.id, receipt.version, receipt.guid.as_deref()),
+        (7, Some(3), guid.map(|_| A))
+    );
+    let observed = reg.schema_by_id(".", 7).await.unwrap();
+    assert_eq!(observed.guid.as_deref(), guid);
+    assert_eq!(observed.schema, read["schema"].as_str().unwrap());
+    let result = reg
+        .registration_version(&orders, schema, false, &receipt)
+        .await;
+    if let Some(expected) = conflict {
+        assert!(
+            matches!(&result, Err(RegistryError::WriterReference(source))
+            if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == expected)),
+            "{read}: {result:?}"
+        );
+    } else {
+        assert_eq!(result.unwrap(), Some(3));
+    }
+    let mut calls = Vec::new();
+    if !schema.references.is_empty() {
+        calls.push(("GET", CURRENCY));
+    }
+    calls.extend([("POST", REGISTER), ("GET", ID)]);
+    assert_requests(&mock, &calls, writer);
 }
 
 #[tokio::test]

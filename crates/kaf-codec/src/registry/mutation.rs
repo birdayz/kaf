@@ -155,9 +155,13 @@ impl Operation<'_> {
         }
     }
 
+    /// Entering a retry (backoff or token refresh): nothing of the next
+    /// attempt is sent yet, and the refusal of the last one is no longer its
+    /// state, whichever way the wait ends.
     pub(super) fn retrying(&self) {
         if let Self::Delete(guard) = self {
             *lock(&guard.disposition) = DeleteDisposition::NotSent;
+            *lock(&guard.refusal) = None;
         }
     }
 
@@ -182,7 +186,7 @@ impl Operation<'_> {
             Self::Writer(post) => {
                 post.plan.check(post.binding, post.number)?;
                 let subject = post.binding.subject;
-                post.registration.map(|schema| {
+                post.registration.as_ref().map(|(schema, pending)| {
                     // Absence evidence belongs to this attempt, not to the
                     // start of preflight or an earlier rate-limited attempt.
                     let mut request = post.binding.request.clone();
@@ -198,7 +202,8 @@ impl Operation<'_> {
                         revision: client.subjects_revision_handle(&subject.context),
                         protected_inputs: client.protected_inputs.clone(),
                         subject: subject.clone(),
-                        submitted: schema.clone(),
+                        submitted: (*schema).clone(),
+                        pending: pending.clone(),
                         cancelled: AtomicBool::new(false),
                         #[cfg(test)]
                         exited: client.detached_exit.clone(),
@@ -229,9 +234,53 @@ struct Registration {
     protected_inputs: Arc<Mutex<ProtectedInputs>>,
     subject: Subject,
     submitted: NewSchema,
+    pending: Arc<PendingNumeric>,
     cancelled: AtomicBool,
     #[cfg(test)]
     exited: Arc<tokio::sync::Notify>,
+}
+
+// The HTTP observer may hand an unresolved comparison to a live writer
+// plan. Keep the guard through early errors and cancellation of that plan.
+pub(super) struct PendingNumeric {
+    inputs: Arc<Mutex<ProtectedInputs>>,
+    unresolved: Mutex<Option<(LocalId, u64)>>,
+}
+
+impl PendingNumeric {
+    pub(super) fn new(client: &RegistryClient) -> Self {
+        Self {
+            inputs: client.protected_inputs.clone(),
+            unresolved: Mutex::default(),
+        }
+    }
+
+    pub(super) fn arm(&self, key: &LocalId, revision: u64) {
+        lock(&self.unresolved).get_or_insert_with(|| (key.clone(), revision));
+    }
+
+    pub(super) fn current(&self, revision: u64) -> bool {
+        lock(&self.unresolved)
+            .as_ref()
+            .is_none_or(|(_, prior)| *prior == revision)
+    }
+
+    pub(super) fn resolved(&self) {
+        lock(&self.unresolved).take();
+    }
+}
+
+impl Drop for PendingNumeric {
+    fn drop(&mut self) {
+        let unresolved = lock(&self.unresolved).take();
+        if let Some((key, revision)) = unresolved {
+            let mut known = lock(&self.inputs);
+            // Uncertainty requires a refresh, not a sticky contradiction.
+            if known.revision(&key) == revision {
+                known.expire_numeric(&key);
+            }
+        }
+    }
 }
 
 // A spelling change can require the live plan's compiler and imports.
@@ -239,6 +288,8 @@ struct Registration {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Disclosure {
     Compatible,
+    // Same standalone writer. Only a live plan can restrict its portability.
+    StandaloneOnly,
     Unverified,
     Conflict,
 }
@@ -270,8 +321,12 @@ impl WriterEvidence<'_> {
             if a == b {
                 return Disclosure::Compatible;
             }
-            if kind == SchemaType::Json && !crate::json_schema::same_writer(&a, &b) {
-                return Disclosure::Conflict;
+            if kind == SchemaType::Json {
+                return if crate::json_schema::same_writer(&a, &b) {
+                    Disclosure::StandaloneOnly
+                } else {
+                    Disclosure::Conflict
+                };
             }
         }
         Disclosure::Unverified
@@ -315,10 +370,13 @@ impl Registration {
                 && let Some(n) = r.version.filter(|n| *n > 0)
             {
                 // A history reply is not a new registration. Retire only
-                // publications visible to this request, not a later refill.
-                if !self
+                // publications visible to this request, not a later refill:
+                // a stale or detached absence applies to nothing, so it must
+                // not discard newer owner lookups either.
+                if self
                     .request
                     .record_missing_number(&mut lock(&self.request.versions), n)
+                    == Some(false)
                 {
                     self.revision.fetch_add(1, Ordering::Release);
                 }
@@ -395,8 +453,10 @@ impl Registration {
         let detached = self.cancelled.load(Ordering::Acquire);
         if evidence == Disclosure::Conflict {
             known.invalidate_numeric(&key);
-        } else if evidence == Disclosure::Unverified && detached {
+        } else if detached && evidence != Disclosure::Compatible {
             known.expire_numeric(&key);
+        } else if evidence == Disclosure::Unverified {
+            self.pending.arm(&key, known.revision(&key));
         }
         drop(known);
         if !detached {
@@ -423,7 +483,13 @@ impl Registration {
                 // Fence cold plans and pending reads too. A fresh GET, never
                 // this unverified response, must establish the active writer.
                 versions.invalidate(n, VersionChange::ConflictingGets);
-            } else if let Some(identity) = versions.entries.get_mut(&n) {
+            } else if self.request.attached.strong_count() != 0
+                && let Some(identity) = versions.entries.get_mut(&n)
+            {
+                // Only the generation this request was issued for can take its
+                // GUID. After a whole-subject delete the slot is a fresh
+                // refill, whose owner entry must not be replaced by a token
+                // of the dead generation.
                 identity.learn_guid(guid);
                 identity.observe_guid(&self.request.attached, context, &self.protected_inputs);
                 versions.published(n);
@@ -484,7 +550,6 @@ impl Mutation {
             // One state per attempt: a refusal of an earlier attempt (429,
             // 401 before an OAuth resend) says nothing about this one.
             *lock(&guard.disposition) = DeleteDisposition::Uncertain;
-            *lock(&guard.refusal) = None;
         }
         let mut resp = req.send().await?;
         let status = resp.status();

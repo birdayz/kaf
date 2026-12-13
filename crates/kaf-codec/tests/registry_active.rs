@@ -17,12 +17,18 @@ use kaf_testkit::registry::response_gate;
 mod detached;
 #[path = "registry_active/disclosures.rs"]
 mod disclosures;
+#[path = "registry_active/mixed.rs"]
+mod mixed;
 #[path = "registry_active/omissions.rs"]
 mod omissions;
+#[path = "registry_active/owner_age.rs"]
+mod owner_age;
 #[path = "registry_active/registration.rs"]
 mod registration;
 #[path = "registry_active/unnumbered.rs"]
 mod unnumbered;
+#[path = "registry_active/verification.rs"]
+mod verification;
 
 const A: &str = "01010101-0101-0101-0101-010101010101";
 const B: &str = "02020202-0202-0202-0202-020202020202";

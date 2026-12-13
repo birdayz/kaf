@@ -1541,15 +1541,15 @@ async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
             .unwrap();
         assert_cached_mask(&warm, GUID_HEADER, disputed_text, "after global lookup");
         if matches!(case, "verified alias" | "verified alias, same text") {
-            // No numeric GUID. The identical-text case isolates the verified
-            // alias check: even the bare subject claim cannot mask the parent.
+            // No numeric GUID. Even for identical text the two active owners
+            // disagree on the import's GUID before either alias is verified.
             assert_eq!(client.schema_by_id(".", 8).await.unwrap().guid, None);
             client
                 .version(&Subject::new("alias"), kaf_codec::Version::Latest, false)
                 .await
                 .unwrap();
             for header in [GUID_HEADER, ID_HEADER] {
-                assert_cached_mask(&warm, header, disputed_text, "before verification");
+                assert_cached_mask(&warm, header, true, "before verification");
             }
             let alias = encoder(&client, IdPlacement::Prefix)
                 .resolve("t", &sel("alias"), false, None)
@@ -2803,6 +2803,7 @@ async fn a_version_claim_carries_guid_protection_to_numeric_frames_and_errors() 
             }
             let m = serve(vec![
                 route("GET", "/subjects/s/versions/latest", 200, &link.to_string()),
+                route("DELETE", "/subjects/s/versions/1", 200, "1"),
                 route("GET", "/schemas/ids/7", 200, &numeric.to_string()),
                 route(
                     "GET",
@@ -2819,14 +2820,18 @@ async fn a_version_claim_carries_guid_protection_to_numeric_frames_and_errors() 
             ])
             .await;
             let client = reg(&m.url);
-            let dec = Decoder::new(
-                Some(client.clone()),
-                DecoderOptions {
-                    resolve_subjects: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let decoder = || {
+                Decoder::new(
+                    Some(client.clone()),
+                    DecoderOptions {
+                        value: DecodeAs::JsonSchema,
+                        resolve_subjects: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let dec = decoder();
             let enc = encoder(&client, IdPlacement::Prefix);
             let cached = if order != "fresh" {
                 assert_eq!(decode_frame(&dec, ID_HEADER).await.value["ssn"], "example");
@@ -2853,8 +2858,41 @@ async fn a_version_claim_carries_guid_protection_to_numeric_frames_and_errors() 
             assert_eq!(key.value, "<encrypted>");
             assert_eq!(key.schema.unwrap().id, None);
             if contradicted {
-                let visible = dec
+                // Reject the ambiguous ID while the conflicting owner is live.
+                // Its rule belongs to G, not to the unrelated numeric GUID.
+                let err = dec
                     .decode_prepared("t", &headers, PAYLOAD, false)
+                    .unwrap_err();
+                assert!(err.to_string().contains("conflicting writers"), "{err}");
+                let err = enc
+                    .resolve("t", &sel("id:7"), false, None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err.registry(),
+                        Some(kaf_codec::RegistryError::WriterConflict(_))
+                    ),
+                    "{err}"
+                );
+                if let Some(writer) = &cached {
+                    let err = writer.validate_writer().unwrap_err();
+                    assert!(
+                        matches!(
+                            err.registry(),
+                            Some(kaf_codec::RegistryError::WriterConflict(_))
+                        ),
+                        "{err}"
+                    );
+                    check(&enc, writer, false);
+                }
+                client
+                    .delete_version(&Subject::new("s"), kaf_codec::Version::Number(1), false)
+                    .await
+                    .unwrap();
+                let visible = decoder()
+                    .decode("t", &headers, PAYLOAD, false)
+                    .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(visible.value["ssn"], "example");

@@ -507,6 +507,11 @@ async fn an_unverifiable_late_spelling_expires_the_old_proof_without_a_dispute()
                     "subject":"orders", "version":3, "id":7,
                     "schemaType":kind.as_str(), "schema":text,
                 })),
+                // Another subject holding the same ID and writer.
+                ("GET", "/subjects/other/versions/1") => ok(json!({
+                    "subject":"other", "version":1, "id":7,
+                    "schemaType":kind.as_str(), "schema":text,
+                })),
                 ("POST", REGISTER) => ok(json!({
                     "id":7, "version":3, "schemaType":kind.as_str(), "schema":reply,
                 })),
@@ -518,21 +523,95 @@ async fn an_unverifiable_late_spelling_expires_the_old_proof_without_a_dispute()
             let selector = SchemaSelector::parse("orders@3", None).unwrap();
             let old = enc.resolve("orders", &selector, false, None).await.unwrap();
             let frame = enc.encode(&old, &row).unwrap();
+            let other_selector = SchemaSelector::parse("other@1", None).unwrap();
+            let other = enc
+                .resolve("orders", &other_selector, false, None)
+                .await
+                .unwrap();
+            assert_eq!(enc.encode(&other, &row).unwrap(), frame);
             cancel_and_complete(&reg, gate, &NewSchema::new(kind, &late)).await;
             let case = format!("{kind:?}, expired: {expired}");
+            // The numeric proof of the ID expires for every holder of it, not
+            // only for the subject version that was being registered.
             assert_eq!(enc.encode(&old, &row).is_err(), expired, "{case}");
+            assert_eq!(enc.encode(&other, &row).is_err(), expired, "{case}");
             if expired {
                 // Never revived, and not a sticky dispute either.
                 assert!(enc.encode(&old, &row).is_err(), "{case}");
+                assert!(enc.encode(&other, &row).is_err(), "{case}");
                 let fresh = enc.resolve("orders", &selector, false, None).await.unwrap();
                 assert_eq!(enc.encode(&fresh, &row).unwrap(), frame, "{case}");
+                let again = enc
+                    .resolve("orders", &other_selector, false, None)
+                    .await
+                    .unwrap();
+                assert_eq!(enc.encode(&again, &row).unwrap(), frame, "{case}");
             }
             assert_eq!(
                 server.recorded.count("GET", NUMBERED),
                 1 + usize::from(expired),
                 "{case}"
             );
+            // Only the numeric proof expired: the cached version is read once.
+            assert_eq!(
+                server.recorded.count("GET", "/subjects/other/versions/1"),
+                1,
+                "{case}"
+            );
             assert_eq!(server.recorded.count("POST", REGISTER), 1, "{case}");
         }
+    }
+}
+
+/// A file registered with only an ID (and no readable ID endpoint) proves just
+/// a digest of its writer. Another subject disclosing a different writer for
+/// that ID is refused; the identical writer is accepted.
+#[tokio::test]
+async fn a_digest_only_file_proof_refuses_a_different_writer_for_its_id() {
+    for (disclosed, refused) in [("false", true), ("{}", false)] {
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("POST", REGISTER) => ok(json!({"id":7})),
+            ("POST", "/subjects/other/versions") => ok(json!({
+                "id":7, "version":1, "schemaType":"JSON", "schema":disclosed, "references":[],
+            })),
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let file = NewSchema::new(SchemaType::Json, "{}");
+        let held = enc
+            .from_file(
+                "orders",
+                &file,
+                Some(Subject::new("orders")),
+                true,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let row = json!({});
+        let frame = enc.encode(&held, &row).unwrap();
+        let receipt = reg
+            .register(
+                &Subject::new("other"),
+                &NewSchema::new(SchemaType::Json, disclosed),
+                false,
+            )
+            .await;
+        let case = format!("disclosed {disclosed}");
+        if refused {
+            assert!(receipt.unwrap_err().is_writer_error(), "{case}");
+        } else {
+            assert_eq!(receipt.unwrap().id, 7, "{case}");
+            assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+        }
+        assert_eq!(server.recorded.count("POST", REGISTER), 1, "{case}");
+        assert_eq!(
+            server.recorded.count("POST", "/subjects/other/versions"),
+            1,
+            "{case}"
+        );
     }
 }

@@ -20,6 +20,8 @@ pub struct WriterChecks<'a> {
     incomplete: HashMap<(Subject, i32), DependencyWatch>,
     owner: Option<DependencyWatch>,
     started: bool,
+    // One postorder graph for this row and all its retained comparisons.
+    imports: Arc<[ResolvedReference]>,
     pins: HashMap<(Subject, i32), Arc<Pin>>,
     ids: HashMap<LocalId, Arc<Pin>>,
     guids: HashMap<Uuid, (String, Arc<Pin>)>,
@@ -28,15 +30,14 @@ pub struct WriterChecks<'a> {
     after_enrichment: Option<fn(&VersionBinding<'_>)>,
 }
 
-// A registration can outlive its plan. Keep the original owner generation
-// and pre-POST revision even for ID-only replies with no version number.
+// A registration can outlive its plan. Its root pin retains the published
+// slot or, for an ID-only receipt, the still-possible version numbers.
 pub(super) struct RegistrationProof {
-    revision: u64,
     id: i32,
     guid: Option<String>,
-    // The receipt already retains the document. Only remember its digest
-    // if there was no numeric spelling to compare during verification.
-    pending: Option<(Fingerprint, JsonScope)>,
+    // Even an ID-only receipt must agree with the submitted writer. Keep
+    // that comparison target private: it never certifies a numeric GET.
+    writer: TypedWriter,
     pins: VersionProof,
     // A follow-up lookup can itself resolve a cold writer during normalization.
     incomplete: HashMap<(Subject, i32), DependencyWatch>,
@@ -47,27 +48,19 @@ pub(super) struct RegistrationProof {
 // is harmless only if it cannot alias a pinned descendant. New import
 // evidence still needs the original plan's comparisons against all siblings.
 fn check_watches(
+    reg: &RegistryClient,
     imports: &HashMap<(Subject, i32), DependencyWatch>,
     owner: Option<&DependencyWatch>,
 ) -> Result<(), RegistryError> {
     for dependency in imports.values() {
-        dependency.check()?;
+        dependency.check(reg, |_| false)?;
     }
     if let Some(owner) = owner {
-        if let DependencyWatch::Writer {
-            checked: None,
-            evidence,
-            ..
-        } = owner
-            && let Some(late) = evidence.value()?
-            && !imports.values().any(|dep| {
-                matches!(dep,
-                DependencyWatch::Writer { checked: Some(id), .. } if *id == late)
+        owner.check(reg, |late| {
+            !imports.values().any(|dep| {
+                matches!(dep, DependencyWatch::Writer { checked: Some(id), .. } if *id == late)
             })
-        {
-            return Ok(());
-        }
-        owner.check()?;
+        })?;
     }
     Ok(())
 }
@@ -83,6 +76,8 @@ struct Pin {
     kind: SchemaType,
     text: String,
     references: Vec<Reference>,
+    // Compiler input only. Share each document across aliases and receipts.
+    document: OnceLock<Arc<SubjectVersionInfo>>,
     // Don't repeatedly compile a normalized spelling returned on each lookup.
     normalized: Option<Box<str>>,
 }
@@ -99,6 +94,7 @@ impl RegistryClient {
             incomplete: HashMap::new(),
             owner: None,
             started: false,
+            imports: Arc::default(),
             pins: HashMap::new(),
             ids: HashMap::new(),
             guids: HashMap::new(),
@@ -134,41 +130,38 @@ impl RegistryClient {
 
     fn check_receipt_writer(
         &self,
-        subject: &Subject,
-        receipt: &Registered,
-        pending: Option<(Fingerprint, JsonScope)>,
+        key: &LocalId,
+        writer: &TypedWriter,
+        require_undisputed: bool,
     ) -> Result<(), RegistryError> {
-        let Some((expected, scope)) = pending else {
-            return Ok(());
-        };
-        let key = (subject.context.clone(), receipt.id);
-        let numeric = {
+        let conflict = || RegistryError::WriterConflict(format!("schema ID {}", key.1));
+        let (actual, numeric) = {
             let known = lock(&self.protected_inputs);
-            if known
-                .numeric
-                .get(&key)
-                .and_then(|state| state.writer)
-                .is_none_or(|writer| writer == expected)
-            {
+            let Some(state) = known.numeric.get(key) else {
                 return Ok(());
+            };
+            // File encoders can refresh a disputed ID after registration.
+            // Reporting the ID as accepted has no such verification step.
+            if require_undisputed && state.disputed {
+                return Err(conflict());
             }
-            known
-                .numeric_writer(&key)
-                .ok_or_else(|| RegistryError::WriterConflict(format!("schema ID {}", receipt.id)))?
+            let Some(actual) = state.writer else {
+                return Ok(());
+            };
+            let numeric = known
+                .numeric_writer(key)
+                .or_else(|| state.typed.clone().map(NumericWriter::Certified));
+            (actual, numeric)
         };
-        // A different spelling needs the same typed comparison as a POST
-        // used as an import. Recovery cannot fetch missing dependencies.
-        let mut pin = Pin::new(
-            receipt.id,
-            receipt.schema_type.unwrap_or_default(),
-            receipt.schema.as_deref().expect("disclosed writer"),
-            receipt.references.as_deref().unwrap_or_default(),
-        );
-        pin.standalone = scope != JsonScope::Portable;
-        if let Some(text) = pin.numeric_alias(&subject.context, &numeric)? {
-            pin.compile(&[], [text], &format!("schema ID {}", pin.id))?;
+        // Compare aliases against the original imports outside the lock,
+        // including on the timeout path where no further GET is possible.
+        if actual == writer.fingerprint(&key.0)?
+            || numeric.is_some_and(|other| writer.matches(&key.0, other.binding()))
+        {
+            Ok(())
+        } else {
+            Err(conflict())
         }
-        Ok(())
     }
 
     // Version reporting must still prove the registration, even when the
@@ -179,31 +172,37 @@ impl RegistryClient {
         registered: &'a Registered,
     ) -> Result<(VersionBinding<'a>, &'a RegistrationProof), RegistryError> {
         let mut binding = self.version_binding(subject)?;
+        let conflict = || RegistryError::WriterConflict(subject.qualified());
         let publication = registered
             .publication
             .as_ref()
-            .filter(|p| {
-                p.id == registered.id
-                    && p.guid == registered.guid
-                    && p.pins.root.as_ref().is_some_and(|pin| {
-                        pin.number == registered.version
-                            && Weak::ptr_eq(&pin.attached, &binding.request.attached)
-                    })
+            .filter(|p| p.id == registered.id && p.guid == registered.guid)
+            .ok_or_else(conflict)?;
+        let root = publication
+            .pins
+            .root
+            .as_ref()
+            .filter(|pin| {
+                pin.number == registered.version
+                    && Weak::ptr_eq(&pin.attached, &binding.request.attached)
             })
-            .ok_or_else(|| RegistryError::WriterConflict(subject.qualified()))?;
-        // Keep the original numbered fence. For an ID-only receipt, the
-        // lease distinguishes real deletions from older reads retiring a
-        // previous writer on the same subject.
-        binding.request.revision = publication.revision;
-        if registered.version.is_none() {
-            binding.request.unversioned =
-                publication.pins.root.as_ref().map(|pin| pin.slot.clone());
+            .ok_or_else(conflict)?;
+        if let Some(number) = root.number {
+            // Check the actual publication, not the pre-POST revision: an
+            // older read may have retired a previous slot for this number.
+            root.check()
+                .map_err(|_| RegistryError::WriterConflict(format!("{subject}@{number}")))?;
+        } else {
+            binding.request.unversioned = Some(root.slot.clone());
+            binding.request.unknown.clone_from(&root.unknown);
+            binding.check(None)?;
         }
-        binding.check(registered.version)?;
-        self.check_receipt_writer(subject, registered, publication.pending)
+        let key = (subject.context.clone(), publication.id);
+        self.check_receipt_writer(&key, &publication.writer, true)
             .map_err(stale_pin)?;
         publication.pins.check().map_err(stale_pin)?;
-        check_watches(&publication.incomplete, publication.owner.as_ref()).map_err(stale_pin)?;
+        check_watches(self, &publication.incomplete, publication.owner.as_ref())
+            .map_err(stale_pin)?;
         Ok((binding, publication))
     }
 
@@ -267,7 +266,7 @@ impl WriterChecks<'_> {
     // during ID-only recovery cannot hide that the plan is now invalid.
     fn check_proof(&self) -> Result<(), RegistryError> {
         self.proof.check().map_err(stale_pin)?;
-        check_watches(&self.incomplete, self.owner.as_ref()).map_err(stale_pin)
+        check_watches(self.reg, &self.incomplete, self.owner.as_ref()).map_err(stale_pin)
     }
 
     pub(super) fn check(
@@ -293,6 +292,7 @@ impl WriterChecks<'_> {
         if self.started {
             self.proof = VersionProof::default();
             self.incomplete.clear();
+            self.imports = Arc::default();
             self.owner = None;
         }
         self.started = true;
@@ -412,6 +412,9 @@ impl WriterChecks<'_> {
                 return Ok(false);
             }
         }
+        let (docs, _) = self.pinned_references(&schema.references, &subject.context)?;
+        self.imports = docs.into();
+        self.attach_imports()?;
         Ok(true)
     }
 
@@ -427,7 +430,7 @@ impl WriterChecks<'_> {
         self.proof.check().map_err(stale_pin)?;
         let mut enriched = Vec::new();
         for (key, pending) in &self.incomplete {
-            if let Err(stale) = pending.check() {
+            if let Err(stale) = pending.check(self.reg, |_| false) {
                 let Some(pin) = self.pins.get(key) else {
                     return Err(stale_pin(stale));
                 };
@@ -446,6 +449,7 @@ impl WriterChecks<'_> {
                     return Err(conflict());
                 }
             }
+            self.attach_imports()?;
             #[cfg(test)]
             if let Some(after) = self.after_enrichment.take() {
                 after(binding);
@@ -544,11 +548,12 @@ impl WriterChecks<'_> {
         self.preflight(subject, schema).await?;
         let unversioned = binding.begin_registration()?;
         self.check(&binding, None)?;
+        let comparison = Arc::new(mutation::PendingNumeric::new(self.reg));
         let post = WriterPost {
             plan: self,
             binding: &binding,
             number: None,
-            registration: Some(schema),
+            registration: Some((schema, comparison.clone())),
         };
         let reply = self.reg.register_response(post, schema, normalize).await;
         // A deleted reply can itself revoke the pins. Keep that diagnosis.
@@ -567,20 +572,18 @@ impl WriterChecks<'_> {
             .version
             .map_or_else(|| subject.qualified(), |v| format!("{subject}@{v}"));
         pin.guid(r.guid.as_deref(), &destination)?;
-        let pending = self
+        let writer = self
             .verify(
                 &binding,
                 r.version,
                 pin,
-                r.writer_evidence(),
-                schema,
+                (r.writer_evidence(), schema),
+                &comparison,
                 &destination,
             )
             .await?;
-        self.reg.check_receipt_writer(subject, &r, pending)?;
         r.publication = Some(Arc::new(RegistrationProof {
-            pending,
-            revision: binding.request.revision,
+            writer,
             id: r.id,
             guid: r.guid.clone(),
             pins: self.proof.clone(),
@@ -673,19 +676,32 @@ impl WriterChecks<'_> {
             pin.guid(r.guid.as_deref(), &destination)?;
         }
         pin.guid(found.guid.as_deref(), &destination)?;
-        self.verify(
-            &binding,
-            Some(found.version),
-            pin,
-            WriterEvidence {
-                kind: Some(found.schema_type),
-                text: Some(&found.schema),
-                references: Some(&found.references),
-            },
-            schema,
-            &destination,
-        )
-        .await?;
+        let verified = self
+            .verify(
+                &binding,
+                Some(found.version),
+                pin,
+                (
+                    WriterEvidence {
+                        kind: Some(found.schema_type),
+                        text: Some(&found.schema),
+                        references: Some(&found.references),
+                    },
+                    schema,
+                ),
+                &mutation::PendingNumeric::new(self.reg),
+                &destination,
+            )
+            .await;
+        // Let verify retire a contradiction between actual registry replies
+        // before reporting a conflict with the original submitted writer.
+        if let Some(r) = registered {
+            let key = (subject.context.clone(), r.id);
+            self.reg
+                .check_receipt_writer(&key, &r.writer, true)
+                .map_err(stale_pin)?;
+        }
+        verified?;
         Ok(found)
     }
 
@@ -694,10 +710,10 @@ impl WriterChecks<'_> {
         binding: &VersionBinding<'_>,
         version: Option<i32>,
         mut pin: Pin,
-        reported: WriterEvidence<'_>,
-        schema: &NewSchema,
+        (reported, schema): (WriterEvidence<'_>, &NewSchema),
+        comparison: &mutation::PendingNumeric,
         destination: &str,
-    ) -> Result<Option<(Fingerprint, JsonScope)>, RegistryError> {
+    ) -> Result<TypedWriter, RegistryError> {
         let subject = binding.subject;
         pin.standalone = !self.dependencies.contains(subject);
         if let Some(previous) = version.and_then(|v| self.pins.get(&(subject.clone(), v)))
@@ -720,17 +736,25 @@ impl WriterChecks<'_> {
                 .or_else(|| known.numeric.get(&key)?.verified);
             (known.numeric_writer(&key), known.revision(&key), guid)
         };
+        // A refill between HTTP completion and this comparison is not the
+        // writer that the receipt disputed. Never revoke the new generation.
+        if !comparison.current(revision) {
+            return Err(RegistryError::WriterConflict(destination.into()));
+        }
         let dispute = || {
             lock(&self.reg.protected_inputs).dispute_numeric(&key, revision);
             if let Some(number) = version {
                 binding.dispute(number);
             }
         };
+        let disclosure = numeric
+            .as_ref()
+            .map(|writer| reported.compare(&subject.context, writer.binding()));
+        if disclosure == Some(mutation::Disclosure::Unverified) {
+            comparison.arm(&key, revision);
+        }
         if guid.zip(pin.guid).is_some_and(|(a, b)| a != b)
-            || numeric.as_ref().is_some_and(|writer| {
-                reported.compare(&subject.context, writer.binding())
-                    == mutation::Disclosure::Conflict
-            })
+            || disclosure == Some(mutation::Disclosure::Conflict)
         {
             dispute();
             return Err(RegistryError::WriterConflict(destination.into()));
@@ -813,22 +837,49 @@ impl WriterChecks<'_> {
                 RegistryError::WriterConflict(_) | RegistryError::WriterCompilation(_)
             ) && let Some(text) = reported.text
             {
+                let mut compared = false;
+                let mut incomplete = false;
                 for (kind, old, bindings) in known.into_iter().flatten() {
-                    if kind != SchemaType::Json
-                        && old != text
-                        && let Ok((refs, proof)) =
-                            self.reg.resolve_tracked(bindings, &subject.context).await
+                    if kind == SchemaType::Json || old == text {
+                        continue;
+                    }
+                    if let Ok((refs, proof)) =
+                        self.reg.resolve_tracked(bindings, &subject.context).await
                         && let Ok(before) = Compiled::compile(kind, old, &refs, "writer")
                         && let Ok(after) = Compiled::compile(kind, text, &refs, "writer")
-                        && !before.same_writer(&after)
                         && proof.check().is_ok()
                     {
-                        dispute();
-                        break;
+                        if !before.same_writer(&after) {
+                            dispute();
+                            return Err(err);
+                        }
+                        compared = true;
+                    } else {
+                        // Another held spelling can still prove a conflict.
+                        incomplete = true;
                     }
+                }
+                if compared && !incomplete {
+                    comparison.resolved();
                 }
             }
             return Err(err);
+        }
+        self.check(binding, version)?;
+        let typed = TypedWriter::new(
+            (pin.kind, &pin.text, &pin.references),
+            self.imports.clone(),
+            pin.standalone,
+        );
+        // Resolving imports can race the first ID GET. That fills an empty
+        // numeric slot without changing its lease. Check the new document
+        // before publishing a version, using the same imports as the POST.
+        self.reg.check_receipt_writer(&key, &typed, false)?;
+        comparison.resolved();
+        // A POST can be the first claim for this GUID, including a partial
+        // receipt. Compare the validated submission without certifying it.
+        if let Some(owner) = &mut self.owner {
+            owner.attach_global(&subject.context, typed.clone())?;
         }
         self.check(binding, version)?;
         let writer = (reported.text.is_some()
@@ -897,12 +948,13 @@ impl WriterChecks<'_> {
                         pin.compile(&refs, extra.iter().map(|p| p.text.as_str()), destination)?;
                 }
             }
+            if read_back || pin.guid != checked_guid {
+                self.reg.check_receipt_writer(&key, &typed, false)?;
+            }
         }
         self.check(binding, version)?;
         self.remember(subject, version, pin);
-        Ok(writer
-            .filter(|_| numeric.is_none())
-            .map(|writer| (writer, scope)))
+        Ok(typed)
     }
 
     // Validate the effective response and the submission against every known
@@ -1021,6 +1073,85 @@ impl WriterChecks<'_> {
         self.ids.insert((subject.context.clone(), pin.id), pin);
     }
 
+    // Attach once per actual version, even if it has several import names.
+    // Compatible late evidence replaces the watch but not its pinned graph.
+    fn attach_imports(&mut self) -> Result<(), RegistryError> {
+        for dep in self.imports.iter() {
+            let key = (dep.subject.clone(), dep.info.version);
+            if let Some(watch @ DependencyWatch::Writer { global: None, .. }) =
+                self.incomplete.get_mut(&key)
+            {
+                let typed = TypedWriter::dependency(dep, &self.imports);
+                watch.attach_global(&dep.subject.context, typed)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Reconstruct the compiler's postorder using this plan's documents,
+    // including verified POSTs that must not satisfy a GET. A cold child
+    // leaves no complete closure; only a caller allowed to read can fill it.
+    fn pinned_references(
+        &self,
+        refs: &[Reference],
+        context: &str,
+    ) -> Result<(Vec<ResolvedReference>, bool), RegistryError> {
+        let mut walk = ReferenceWalk::default();
+        // Existing plan pins already paid for their documents. Separately
+        // bound the text used to compile this row (including filename aliases).
+        let mut text = ReferenceBudget::default();
+        let mut complete = true;
+        let mut seen = HashSet::new();
+        let mut docs = Vec::new();
+        walk.expand(refs, context, 0)?;
+        while let Some((r, owner, depth, document)) = walk.stack.pop() {
+            let subject = Subject::parse(&r.subject, Some(&owner));
+            if let Some(info) = document {
+                docs.push(ResolvedReference {
+                    name: r.name,
+                    subject,
+                    info,
+                });
+                continue;
+            }
+            let key = (subject.qualified(), r.version);
+            let first = walk.enter(&key, depth)?;
+            let Some(pin) = self.pins.get(&(subject.clone(), r.version)) else {
+                complete = false;
+                continue;
+            };
+            pin.publication
+                .as_ref()
+                .expect("verified version")
+                .check()
+                .map_err(stale_pin)?;
+            let alias = (pin.kind != SchemaType::Avro).then(|| r.name.clone());
+            if !seen.insert((key, alias)) {
+                continue;
+            }
+            text.charge(0, pin.text.len())?;
+            let info = pin.document.get_or_init(|| {
+                Arc::new(SubjectVersionInfo {
+                    subject: subject.qualified(),
+                    version: r.version,
+                    id: pin.id,
+                    guid: pin.guid.map(|guid| guid.to_string()),
+                    schema_type: pin.kind,
+                    schema: pin.text.clone(),
+                    references: pin.references.clone(),
+                    metadata: None,
+                    rule_set: None,
+                    deleted: false,
+                })
+            });
+            walk.stack.push((r, owner, depth, Some(info.clone())));
+            if first {
+                walk.expand(&pin.references, &subject.context, depth + 1)?;
+            }
+        }
+        Ok((docs, complete))
+    }
+
     async fn resolve(
         &mut self,
         refs: &[Reference],
@@ -1080,6 +1211,10 @@ impl WriterChecks<'_> {
                 return Ok(false);
             }
         }
+        if !preflight {
+            self.imports = docs.into();
+            self.attach_imports()?;
+        }
         Ok(true)
     }
 
@@ -1102,6 +1237,9 @@ impl WriterChecks<'_> {
         // a normalized numeric alias must now work under its parent's URI.
         pin.standalone = false;
         pin.publication = Some(evidence.publication);
+        if let DependencyWriter::Get(info) = &evidence.writer {
+            let _ = pin.document.set(info.clone());
+        }
         let earlier = self.compare_plan(subject, Some(version), &mut pin, &name)?;
         let alias = evidence
             .numeric_alias
@@ -1110,12 +1248,24 @@ impl WriterChecks<'_> {
             .transpose()?
             .flatten();
         if !earlier.is_empty() || alias.is_some() {
-            if resolved.is_none() && !pin.references.is_empty() {
-                return Ok(false);
-            }
-            let refs = resolved
-                .map(|(dep, prior)| closure(dep, prior))
-                .unwrap_or_default();
+            let refs = match resolved {
+                Some((dep, prior)) => closure(dep, prior),
+                // A newly discovered external alias needs its actual subtree,
+                // not just POSTs preflight skipped for a different version.
+                None if !earlier.is_empty()
+                    && !pin.references.is_empty()
+                    && !self.pins.contains_key(&(subject.clone(), version)) =>
+                {
+                    return Ok(false);
+                }
+                None => {
+                    let (docs, true) = self.pinned_references(&pin.references, &subject.context)?
+                    else {
+                        return Ok(false);
+                    };
+                    docs
+                }
+            };
             let texts = earlier.iter().map(|p| p.text.as_str()).chain(alias);
             pin.normalized = pin.compile(&refs, texts, &name)?;
         }
@@ -1139,6 +1289,7 @@ impl Pin {
             kind,
             text: text.into(),
             references: references.to_vec(),
+            document: OnceLock::new(),
             normalized: None,
         }
     }
@@ -1322,7 +1473,10 @@ pub(super) fn same_dependency(
 
 // A differently spelled dependency must compile against its own subtree,
 // never against unrelated siblings or another round of registry reads.
-fn closure(dep: &ResolvedReference, preceding: &[ResolvedReference]) -> Vec<ResolvedReference> {
+pub(super) fn closure(
+    dep: &ResolvedReference,
+    preceding: &[ResolvedReference],
+) -> Vec<ResolvedReference> {
     let protobuf = dep.info.schema_type == SchemaType::Protobuf;
     let children = |node: &ResolvedReference| {
         node.info

@@ -168,8 +168,13 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   Check IDs and GUIDs across the whole reference graph, including between
   imports. An ID is local to a context. Multiple references to the same
   writer are valid. A version and its numeric lookup must agree, even
-  when a later read supplies a missing GUID. A new, nonconflicting GUID alone
-  does not invalidate a compiled writer. A disputed numeric reply
+  when a later read supplies a missing GUID. For an ID-only codec or one
+  of its imports, conflicting GUIDs from active versions observed for the
+  same ID and writer in that context make the ID ambiguous. A selector
+  pinned to a subject version checks that version against its numeric and
+  global lookups. If verification disproves the version’s claim, discard
+  that claim but retain any protection rules. A new, nonconflicting GUID
+  alone does not invalidate a compiled writer. A disputed numeric reply
   requires a fresh read. After a conflict or deletion observed by this
   client, compiled codecs check their dependencies, including transitive
   imports, before reuse. File-based checks and
