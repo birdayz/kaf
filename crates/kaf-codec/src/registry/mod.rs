@@ -111,6 +111,14 @@ impl ReferenceBudget {
 // Edge, owner context, depth, and a document for postorder processing.
 type ReferenceStep = (Reference, String, usize, Option<Arc<SubjectVersionInfo>>);
 
+struct SeenReference {
+    info: Arc<SubjectVersionInfo>,
+    numbered: bool,
+    // During preflight a GET can finish with some descendants still on
+    // their POST-only pins. Only a complete subtree can feed the compiler.
+    materialized: bool,
+}
+
 // Both the local preflight and the provider walk visit edges in DFS order.
 // Fetch/compile each binding only once, but check the *longest* path through
 // a shared subgraph even when its first visit was via a shortcut.
@@ -4897,13 +4905,14 @@ impl RegistryClient {
         let mut imports = ProtobufImports::default();
         // A node expanded via latest can satisfy another latest alias, but
         // must not suppress the first explicitly numbered lookup (or vice versa).
-        let mut seen = HashMap::<_, (Arc<SubjectVersionInfo>, bool)>::new();
+        let mut seen = HashMap::<_, SeenReference>::new();
         let mut pending = PendingVersions::new();
         // Preflight can expand a pin without collecting compiler documents.
         // Retain the exact list charged on that first visit until a pending
         // comparison needs the documents from the same subtree.
         let mut skipped = HashMap::new();
-        let mut bindings = HashSet::new();
+        // Each alias is charged once, even if it is emitted on a later visit.
+        let mut bindings = HashMap::new();
         let mut walk = ReferenceWalk::default();
         let context = parse_context(context).map_err(RegistryError::Config)?;
         walk.expand(references, &context, 0)?;
@@ -4937,10 +4946,22 @@ impl RegistryClient {
                 }
                 continue;
             }
-            match fetched.or_else(|| {
-                let (info, numbered) = seen.get(&key)?;
-                (r.version <= 0 || *numbered).then(|| info.clone())
-            }) {
+            let collect = preflight.is_none() || !pending.is_empty();
+            let cached = seen.get(&key).filter(|v| r.version <= 0 || v.numbered);
+            if fetched.is_none()
+                && collect
+                && let Some(previous) = cached
+                && !previous.materialized
+            {
+                // Replay the paid edges once, not the GET. Revisit this
+                // binding in postorder after collecting any skipped pins.
+                proof.check()?;
+                walk.stack
+                    .push((r, ctx, depth, Some(previous.info.clone())));
+                walk.queue(&previous.info.references, &subject.context, depth + 1);
+                continue;
+            }
+            match fetched.or_else(|| cached.map(|v| v.info.clone())) {
                 Some(info) => {
                     if info.schema_type == SchemaType::Protobuf {
                         imports
@@ -4992,18 +5013,28 @@ impl RegistryClient {
                     }
                     let alias =
                         (dep.info.schema_type != SchemaType::Avro).then(|| dep.name.clone());
-                    let new_binding = bindings.insert((key.clone(), alias));
-                    if let Some((previous, numbered)) = seen.get_mut(&key) {
-                        *numbered |= r.version > 0;
-                        if new_binding {
+                    let binding = bindings.entry((key.clone(), alias));
+                    if let Some(previous) = seen.get_mut(&key) {
+                        previous.numbered |= r.version > 0;
+                        previous.materialized |= collect;
+                        if matches!(binding, std::collections::hash_map::Entry::Vacant(_)) {
                             // First use was charged as a complete HTTP response.
-                            walk.budget.charge(0, previous.schema.len())?;
-                            dep.info = previous.clone();
+                            walk.budget.charge(0, previous.info.schema.len())?;
+                            dep.info = previous.info.clone();
                         }
                     } else {
-                        seen.insert(key, (dep.info.clone(), r.version > 0));
+                        seen.insert(
+                            key,
+                            SeenReference {
+                                info: dep.info.clone(),
+                                numbered: r.version > 0,
+                                materialized: collect,
+                            },
+                        );
                     }
-                    if new_binding {
+                    let emitted = binding.or_insert(false);
+                    if collect && !*emitted {
+                        *emitted = true;
                         out.push(dep);
                     }
                 }

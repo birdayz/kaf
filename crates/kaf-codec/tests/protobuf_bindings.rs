@@ -425,11 +425,21 @@ async fn shared_subtree_budget_materializes_an_unread_numbered_sibling() {
     }
 }
 
+#[tokio::test]
+async fn shared_subtree_budget_materializes_a_skipped_descendant_of_a_fetched_sibling() {
+    for wrapper_first in [false, true] {
+        assert_shared_subtree_budget(wrapper_first, MiddleRead::External).await;
+        assert_shared_subtree_budget(wrapper_first, MiddleRead::ExternalChangedLeaf).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MiddleRead {
     Cached,
     Matching,
     Changed,
+    External,
+    ExternalChangedLeaf,
 }
 
 async fn assert_shared_subtree_budget(wrapper_first: bool, mode: MiddleRead) {
@@ -446,10 +456,18 @@ async fn assert_shared_subtree_budget(wrapper_first: bool, mode: MiddleRead) {
     }
     // Two root edges, one wrapper edge, and one shared list of leaf edges.
     let cases: &[(usize, bool)] = match mode {
-        MiddleRead::Cached => &[(1024 - 3 + 1, false), (1024 - 3, true)],
-        MiddleRead::Matching | MiddleRead::Changed => &[(1, true)],
+        MiddleRead::Cached | MiddleRead::External => &[(1024 - 3 + 1, false), (1024 - 3, true)],
+        MiddleRead::Matching | MiddleRead::Changed | MiddleRead::ExternalChangedLeaf => {
+            &[(1, true)]
+        }
     };
     for &(stored_edges, within_budget) in cases {
+        let external = matches!(mode, MiddleRead::External | MiddleRead::ExternalChangedLeaf);
+        let leaf = proto(LEFT, vec![]);
+        let mut stored_leaf = leaf.clone();
+        if mode == MiddleRead::ExternalChangedLeaf {
+            stored_leaf.schema = LEFT.replace("n=1", "n=2");
+        }
         let submitted = layer("Middle", "left", "Left", 1);
         let mut stored = layer("Middle", "left", "Left", stored_edges);
         if mode == MiddleRead::Changed {
@@ -459,7 +477,8 @@ async fn assert_shared_subtree_budget(wrapper_first: bool, mode: MiddleRead) {
         let mut numbered = latest.clone();
         numbered.schema.push('\n');
         let mock = serve(vec![
-            get("left", 1, &proto(LEFT, vec![])),
+            register("left", 1, &leaf),
+            get("left", 1, &stored_leaf),
             register("middle", 2, &submitted),
             get("middle", 2, &stored),
             route(
@@ -475,7 +494,17 @@ async fn assert_shared_subtree_budget(wrapper_first: bool, mode: MiddleRead) {
         let reg = client(&mock);
         let mut plan = reg.writer_checks();
         let middle = Subject::new("middle");
-        plan.register(&middle, &submitted, false).await.unwrap();
+        const LEFT_GET: &str = "/subjects/left/versions/1";
+        if external {
+            // Preflight must GET Middle, but may skip its POST-only child
+            // until Wrapper's two spellings require the complete subtree.
+            plan.register(&Subject::new("left"), &leaf, false)
+                .await
+                .unwrap();
+            assert_eq!(mock.recorded.count("GET", LEFT_GET), 0);
+        } else {
+            plan.register(&middle, &submitted, false).await.unwrap();
+        }
         const MIDDLE_GET: &str = "/subjects/middle/versions/1";
         if mode == MiddleRead::Cached {
             assert_eq!(
@@ -499,10 +528,11 @@ async fn assert_shared_subtree_budget(wrapper_first: bool, mode: MiddleRead) {
             0
         );
         let case = format!("wrapper_first={wrapper_first} stored_edges={stored_edges} {mode:?}");
-        if mode == MiddleRead::Changed {
+        if matches!(mode, MiddleRead::Changed | MiddleRead::ExternalChangedLeaf) {
+            let conflict = if external { "left@1" } else { "middle@1" };
             let result = plan.register(&Subject::new("root"), &parent, false).await;
             assert!(
-                matches!(&result, Err(kaf_codec::RegistryError::WriterConflict(name)) if name == "middle@1"),
+                matches!(&result, Err(kaf_codec::RegistryError::WriterConflict(name)) if name == conflict),
                 "{case}: {result:?}"
             );
             assert_eq!(
@@ -518,14 +548,12 @@ async fn assert_shared_subtree_budget(wrapper_first: bool, mode: MiddleRead) {
             1,
             "{case}"
         );
-        for subject in ["left", "middle"] {
-            assert_eq!(
-                mock.recorded
-                    .count("GET", &format!("/subjects/{subject}/versions/1")),
-                1,
-                "{case}"
-            );
-        }
+        assert_eq!(mock.recorded.count("GET", MIDDLE_GET), 1, "{case}");
+        assert_eq!(
+            mock.recorded.count("GET", LEFT_GET),
+            usize::from(!external || within_budget),
+            "{case}"
+        );
     }
 }
 
