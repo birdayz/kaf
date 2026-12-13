@@ -547,6 +547,127 @@ async fn parent_budget_counts_the_disclosed_post_text_for_every_alias() {
     }
 }
 
+#[tokio::test]
+async fn parent_compiler_uses_the_smaller_refreshed_json_document() {
+    use kaf_codec::{SchemaType, Subject, Version, registry::NewSchema};
+    let leaf = Subject::new("a");
+    let parent = Subject::new("parent");
+    let file = NewSchema::new(SchemaType::Json, "{}");
+    // One copy plus two three-byte bindings fits exactly; two copies do not.
+    let document = |padding| {
+        json!({"subject":"a","version":1,"id":1,"schemaType":"JSON",
+        "schema":format!("{{}}{}", " ".repeat(padding)),"references":[]})
+        .to_string()
+    };
+    let large = document(LIMIT - 8);
+    let small = document(0);
+    for refresh_by_get in [true, false] {
+        let mut post = route("POST", "/subjects/a/versions", 200, &large);
+        post.responses.push_back((200, small.clone(), vec![]));
+        let server = serve(vec![
+            post,
+            route("GET", "/subjects/a/versions/1", 200, &small),
+            route(
+                "POST",
+                "/subjects/primer/versions",
+                200,
+                r#"{"id":2,"version":1}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/parent/versions",
+                200,
+                r#"{"id":3,"version":1}"#,
+            ),
+        ])
+        .await;
+        let reg = client(&server.url);
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&leaf);
+        plan.register(&leaf, &file, false).await.unwrap();
+        // Prime the retained compiler document. Duplicate names count as
+        // edges, but they must not charge a second copy of the large schema.
+        let mut schema = NewSchema::new(SchemaType::Json, r#"{"$ref":"a"}"#);
+        schema.references = vec![dep("a"); 2];
+        plan.register(&Subject::new("primer"), &schema, false)
+            .await
+            .unwrap();
+        assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 0);
+        schema.schema = r#"{"allOf":[{"$ref":"a"},{"$ref":"b"}]}"#.into();
+        schema.references[1].name = "b".into();
+        assert_writer_limit(plan.register(&parent, &schema, false).await.unwrap_err());
+
+        // Use another plan to refresh the slot without replacing the reused pin.
+        if refresh_by_get {
+            let reply = reg.version(&leaf, Version::Number(1), false).await.unwrap();
+            assert_eq!(reply.schema, "{}");
+        } else {
+            reg.register(&leaf, &file, false).await.unwrap();
+        }
+        assert_parent_budget(&reg, plan, &schema, 0).await;
+        assert_eq!(
+            server.recorded.count("GET", "/subjects/a/versions/1"),
+            usize::from(refresh_by_get)
+        );
+        assert_eq!(
+            server.recorded.count("POST", "/subjects/a/versions"),
+            2 - usize::from(refresh_by_get)
+        );
+        assert_eq!(
+            server.recorded.count("POST", "/subjects/parent/versions"),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn parent_compiler_uses_the_disclosed_nested_edge_count() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    let subject = Subject::new("b");
+    let mut parent = NewSchema::new(SchemaType::Json, r#"{"$ref":"b"}"#);
+    parent.references.push(dep("b"));
+    for readback in [false, true] {
+        for (submitted, stored) in [(1024, 1), (1, 1024)] {
+            let mut middle = NewSchema::new(SchemaType::Json, r#"{"$ref":"a"}"#);
+            middle.references = vec![dep("a"); submitted];
+            let doc = json!({"subject":"b","version":1,"id":2,"schemaType":"JSON",
+                "schema":middle.schema,"references":vec![dep("a");stored]})
+            .to_string();
+            let reply = if readback {
+                r#"{"id":2,"version":1}"#
+            } else {
+                &doc
+            };
+            let server = serve(vec![
+                route("POST", "/subjects/b/versions", 200, reply),
+                route("GET", "/subjects/b/versions/1", 200, &doc),
+                route(
+                    "POST",
+                    "/subjects/parent/versions",
+                    200,
+                    r#"{"id":3,"version":1}"#,
+                ),
+            ])
+            .await;
+            let reg = client(&server.url);
+            let mut plan = reg.writer_checks();
+            plan.require_portable(&subject);
+            plan.register(&subject, &middle, false).await.unwrap();
+            // Every stored edge counts, even when all names are identical.
+            assert_parent_budget(&reg, plan, &parent, usize::from(stored > 1)).await;
+            assert_eq!(
+                server.recorded.count("GET", "/subjects/b/versions/1"),
+                usize::from(readback)
+            );
+            assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 0);
+            assert_eq!(
+                server.recorded.count("POST", "/subjects/parent/versions"),
+                if stored == 1 { 2 } else { 0 }
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_pays_for_the_browse_that_won_the_readback_race() {
     use kaf_codec::{SchemaType, Subject, Version, registry::NewSchema};

@@ -82,6 +82,10 @@ pub(super) struct JsonSpellings {
 }
 
 impl JsonSpellings {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub(super) fn record(&self, spelling: JsonSpelling) {
         self.insert(spelling.key, Some(spelling.slashes));
     }
@@ -305,6 +309,16 @@ pub(super) struct GuidAuthority {
     standalone_only: AtomicBool,
 }
 
+// The GUID's first documents are immutable. Their presence and spelling
+// revision suffice to fence an already checked comparison without compiling.
+#[derive(Default, Eq, PartialEq)]
+pub(super) struct GuidDisclosure {
+    response: bool,
+    verified: bool,
+    standalone_only: bool,
+    spellings: u64,
+}
+
 // A pin compares two immutable documents. Before certification the GET's
 // relative bindings are provisional, so that comparison has its own cell.
 #[derive(Default, Debug)]
@@ -323,6 +337,15 @@ impl fmt::Debug for GuidAuthority {
 }
 
 impl GuidAuthority {
+    pub(super) fn disclosure(&self) -> GuidDisclosure {
+        GuidDisclosure {
+            response: self.response.get().is_some(),
+            verified: self.verified.get().is_some(),
+            standalone_only: self.standalone_only.load(Ordering::Acquire),
+            spellings: self.spellings.revision(),
+        }
+    }
+
     pub(super) fn bindings_match(&self, context: &str, schema: &Schema) -> bool {
         self.bindings_match_writer(context, schema.binding())
     }

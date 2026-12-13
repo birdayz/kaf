@@ -31,14 +31,18 @@ fn proto(text: &str, references: Vec<Reference>) -> NewSchema {
     }
 }
 
+fn version_reply(subject: &str, id: i32, schema: &NewSchema) -> String {
+    json!({"subject":subject,"version":1,"id":id,"schemaType":"PROTOBUF",
+        "schema":schema.schema,"references":schema.references})
+    .to_string()
+}
+
 fn get(subject: &str, id: i32, schema: &NewSchema) -> Route {
     route(
         "GET",
         &format!("/subjects/{subject}/versions/1"),
         200,
-        &json!({"subject":subject,"version":1,"id":id,"schemaType":"PROTOBUF",
-            "schema":schema.schema,"references":schema.references})
-        .to_string(),
+        &version_reply(subject, id, schema),
     )
 }
 
@@ -267,6 +271,97 @@ async fn common_grandchild_names_are_checked_across_imports_before_post() {
                     .any(|r| r.starts_with("POST /subjects/root/")),
                 shared
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn parent_preflight_uses_verified_post_bindings() {
+    assert_stored_protobuf_budget(false).await;
+}
+
+#[tokio::test]
+async fn parent_preflight_uses_numbered_get_bindings() {
+    assert_stored_protobuf_budget(true).await;
+}
+
+async fn assert_stored_protobuf_budget(cached_get: bool) {
+    const ROOT_POST: &str = "/subjects/root/versions";
+    const EDGE_LIMIT: usize = 1024;
+    let (middle, root) = (Subject::new("middle"), Subject::new("root"));
+    let parent = proto(
+        r#"syntax="proto3"; import "middle.proto"; message Root { Middle mid=1; }"#,
+        vec![pin("middle.proto", "middle", 1)],
+    );
+    for (submitted_edges, stored_edges) in [(1, EDGE_LIMIT), (EDGE_LIMIT, 1)] {
+        let middle_file = |edges| {
+            proto(
+                r#"syntax="proto3"; import "left.proto"; message Middle { Left leaf=1; }"#,
+                vec![pin("left.proto", "left", 1); edges],
+            )
+        };
+        let submitted = middle_file(submitted_edges);
+        let stored = middle_file(stored_edges);
+        // Either the registration itself discloses the stored binding list,
+        // or a numbered GET supersedes an echo of the submission.
+        let post = if cached_get { &submitted } else { &stored };
+        let mock = serve(vec![
+            get("left", 1, &proto(LEFT, vec![])),
+            get("middle", 2, &stored),
+            route(
+                "POST",
+                "/subjects/middle/versions",
+                200,
+                &version_reply("middle", 2, post),
+            ),
+            route("POST", ROOT_POST, 200, r#"{"id":3,"version":1}"#),
+        ])
+        .await;
+        let reg = client(&mock);
+        let mut plan = reg.writer_checks();
+        assert_eq!(
+            plan.register(&middle, &submitted, false).await.unwrap().id,
+            2
+        );
+        if cached_get {
+            let get = reg
+                .version(&middle, Version::Number(1), false)
+                .await
+                .unwrap();
+            assert_eq!(get.references.len(), stored_edges);
+        }
+        let count_gets = || {
+            mock.recorded
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with("GET "))
+                .count()
+        };
+        assert_eq!(count_gets(), 1 + usize::from(cached_get));
+        let fresh = client(&mock);
+        for (reused, mut plan) in [(false, fresh.writer_checks()), (true, plan)] {
+            let why = format!(
+                "reused={reused} cached_get={cached_get} {submitted_edges}->{stored_edges}"
+            );
+            let before = count_gets();
+            let posts = mock.recorded.count("POST", ROOT_POST);
+            let result = plan.register(&root, &parent, false).await;
+            if stored_edges == 1 {
+                assert_eq!(result.unwrap_or_else(|e| panic!("{why}: {e:?}")).id, 3);
+                assert_eq!(mock.recorded.count("POST", ROOT_POST), posts + 1, "{why}");
+            } else {
+                assert!(
+                    matches!(&result, Err(kaf_codec::RegistryError::WriterReference(source))
+                    if matches!(source.as_ref(), kaf_codec::RegistryError::ReferenceLimit)),
+                    "{why}: {result:?}"
+                );
+                assert_eq!(mock.recorded.count("POST", ROOT_POST), posts, "{why}");
+            }
+            if reused {
+                assert_eq!(count_gets(), before, "{why}");
+            }
         }
     }
 }

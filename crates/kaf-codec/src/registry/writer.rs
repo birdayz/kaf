@@ -108,22 +108,28 @@ impl DeferredNumeric {
 }
 
 impl RecoveryProgress {
-    pub(super) fn expire(
-        &mut self,
-        inputs: &Mutex<ProtectedInputs>,
+    fn expire(
+        progress: &Mutex<Self>,
+        reg: &RegistryClient,
         key: &LocalId,
         revision: u64,
         reported: &WriterEvidence<'_>,
         guid: Option<Uuid>,
     ) {
+        let mut progress = lock(progress);
+        let inputs = &reg.protected_inputs;
         let mut known = lock(inputs);
         if known.revision(key) != revision {
             return;
         }
-        let current = known
-            .cached_guid(key)
-            .or_else(|| known.numeric.get(key)?.verified);
-        if current.zip(guid).is_some_and(|(a, b)| a != b) {
+        let guid_conflict = |known: &ProtectedInputs| {
+            known
+                .cached_guid(key)
+                .or_else(|| known.numeric.get(key)?.verified)
+                .zip(guid)
+                .is_some_and(|(a, b)| a != b)
+        };
+        if guid_conflict(&known) {
             known.invalidate_numeric(key);
             return;
         }
@@ -144,23 +150,31 @@ impl RecoveryProgress {
             lookup: text.into(),
             guid,
         };
-        if let Some(winner) = &self.winner {
-            // A peer may already have verified this alias. Never compile
-            // under the numeric lock or revoke a replacement generation.
+        if let Some(winner) = progress.winner.clone() {
+            // The winning receipt is immutable. Release both locks while
+            // comparing the alias and verifying the winner's dependencies.
             drop(known);
-            let agreed = deferred.agrees(&key.0, &winner.writer) && winner.pins.check().is_ok();
+            drop(progress);
+            let fence = deferred
+                .agrees(&key.0, &winner.writer)
+                .then(|| winner.checked_fence(reg))
+                .flatten();
             #[cfg(test)]
-            if agreed {
+            if fence.is_some() {
                 reply_tests::after_winner_check(reply_tests::WinnerCheck::Numeric);
             }
             let mut known = lock(inputs);
-            if known.revision(key) == revision && !(agreed && winner.leases_live()) {
-                known.expire_numeric(key);
+            if known.revision(key) == revision {
+                if guid_conflict(&known) {
+                    known.invalidate_numeric(key);
+                } else if !fence.is_some_and(|f| f.current(&known)) {
+                    known.expire_numeric(key);
+                }
             }
             return;
         }
         deferred.revision = known.expire_numeric(key).revision;
-        self.deferred = Some(Arc::new(deferred));
+        progress.deferred = Some(Arc::new(deferred));
     }
 
     pub(super) fn observe(
@@ -243,8 +257,28 @@ impl Receipt {
         check_watches(reg, &self.incomplete, self.owner.as_ref()).map_err(stale_pin)
     }
 
-    // Recheck the structural fences after reacquiring cache locks, without
-    // recompiling any import comparisons under those locks.
+    fn checked_fence(&self, reg: &RegistryClient) -> Option<ReceiptFence<'_>> {
+        let mut fence = ReceiptFence {
+            receipt: self,
+            numeric: Vec::with_capacity(self.pins.numeric.len()),
+            watches: Vec::with_capacity(self.incomplete.len() + usize::from(self.owner.is_some())),
+        };
+        {
+            // Capture before checking: any new disclosure during the
+            // unlocked proof must also be considered at the locked decision.
+            let known = lock(&reg.protected_inputs);
+            for pin in &self.pins.numeric {
+                if let Some(stamp) = numeric_stamp(pin) {
+                    fence.numeric.push((pin, stamp));
+                }
+            }
+            for watch in self.incomplete.values().chain(&self.owner) {
+                fence.watches.push((watch, watch_stamp(watch, &known)?));
+            }
+        }
+        self.check(reg).is_ok().then_some(fence)
+    }
+
     fn leases_live(&self) -> bool {
         self.pins
             .root
@@ -256,6 +290,92 @@ impl Receipt {
                 .numeric
                 .iter()
                 .all(|pin| pin.lease.strong_count() != 0)
+    }
+}
+
+// A checked lease can gain writer evidence without being retired. Keep
+// those monotonic inputs alongside the leases, not just a successful verdict.
+type NumericStamp = (bool, bool, u64);
+
+fn numeric_stamp(pin: &NumericPin) -> Option<NumericStamp> {
+    pin.import.as_ref()?;
+    Some((
+        pin.documents.first.get().is_some(),
+        pin.documents.standalone_only.load(Ordering::Acquire),
+        pin.documents.posts.revision(),
+    ))
+}
+
+#[derive(Default, Eq, PartialEq)]
+struct WatchStamp {
+    version_guid: Option<Uuid>,
+    numeric_guid: Option<Uuid>,
+    numeric_writer: Option<NumericStamp>,
+    global: identity::GuidDisclosure,
+}
+
+fn watch_stamp(watch: &DependencyWatch, known: &ProtectedInputs) -> Option<WatchStamp> {
+    match watch {
+        DependencyWatch::Cold(pin) => pin.check().ok().map(|()| WatchStamp::default()),
+        DependencyWatch::Writer {
+            evidence,
+            pending_writer,
+            global,
+            ..
+        } => {
+            // Provisional owner sets belong to codecs, not receipts. They
+            // cannot be rechecked by just reading the receipt's GUID cells.
+            if evidence.observed.is_some()
+                || pending_writer
+                    .as_ref()
+                    .is_some_and(|pin| pin.lease.strong_count() == 0)
+            {
+                return None;
+            }
+            let version_guid = evidence
+                .version
+                .as_ref()
+                .and_then(|cell| cell.get())
+                .copied();
+            let numeric_guid = evidence
+                .numeric
+                .as_ref()
+                .and_then(|cell| cell.get())
+                .copied();
+            let global = global
+                .as_ref()
+                .and(evidence.known.or(version_guid).or(numeric_guid))
+                .and_then(|guid| known.global.get(&guid))
+                .map_or_else(Default::default, |authority| authority.disclosure());
+            Some(WatchStamp {
+                version_guid,
+                numeric_guid,
+                numeric_writer: pending_writer.as_ref().and_then(numeric_stamp),
+                global,
+            })
+        }
+    }
+}
+
+struct ReceiptFence<'a> {
+    receipt: &'a Receipt,
+    numeric: Vec<(&'a NumericPin, NumericStamp)>,
+    watches: Vec<(&'a DependencyWatch, WatchStamp)>,
+}
+
+impl ReceiptFence<'_> {
+    // Only atomic reads and lookups of evidence for this receipt. Do not
+    // resolve GUID owners or compare writer documents under the cache locks.
+    fn current(&self, known: &ProtectedInputs) -> bool {
+        self.receipt.leases_live()
+            && self
+                .numeric
+                .iter()
+                .all(|(pin, stamp)| numeric_stamp(pin) == Some(*stamp))
+            && self
+                .watches
+                .iter()
+                .all(|(watch, stamp)| watch_stamp(watch, known).as_ref() == Some(stamp))
     }
 }
 
@@ -878,7 +998,7 @@ impl WriterChecks<'_> {
         subject: &Subject,
         version: i32,
         proof: &mut VersionProof,
-    ) -> Result<Option<&[Reference]>, RegistryError> {
+    ) -> Result<Option<DependencyWriter>, RegistryError> {
         let Some(pin) = self.pins.get(&(subject.clone(), version)) else {
             return Ok(None);
         };
@@ -891,10 +1011,14 @@ impl WriterChecks<'_> {
         // eligibility. A replacement could have exactly the same ID and text.
         let original = pin.publication.as_ref().expect("verified version");
         original.check().map_err(stale_pin)?;
-        let dependency = self.reg.version_binding(subject)?.dependency_pin(version)?;
+        // A stored writer can coalesce repeated bindings from the submission.
+        let (dependency, writer) = self
+            .reg
+            .version_binding(subject)?
+            .dependency_snapshot(version)?;
         original.check().map_err(stale_pin)?;
         proof.dependencies.push(dependency);
-        Ok(Some(&pin.references))
+        Ok(Some(writer))
     }
 
     /// Check compatibility without discarding the prepared dependency proof.
@@ -2001,20 +2125,27 @@ impl<'a> LiveComparison<'a> {
         (prior.schema_type, &prior.schema, &prior.references)
     }
 
-    fn prove_winner_alias(&self, prior: &VersionObservation, winner: &Receipt) -> bool {
+    fn prove_winner_alias<'r>(
+        &self,
+        prior: &VersionObservation,
+        winner: &'r Receipt,
+    ) -> Option<ReceiptFence<'r>> {
         let (Some(kind), Some(text), Some(references)) = (
             self.reported.kind,
             self.reported.text,
             self.reported.references,
         ) else {
-            return false;
+            return None;
         };
         // Both disclosed spellings must agree under the winner's pinned
         // imports. Do not fetch imports or hold cache locks while compiling.
         let context = &self.key.0;
-        winner.writer.matches(context, Self::slot_binding(prior))
-            && winner.writer.matches(context, (kind, text, references))
-            && winner.check(self.reg).is_ok()
+        if !winner.writer.matches(context, Self::slot_binding(prior))
+            || !winner.writer.matches(context, (kind, text, references))
+        {
+            return None;
+        }
+        winner.checked_fence(self.reg)
     }
 
     async fn rejected(
@@ -2108,15 +2239,15 @@ impl Drop for LiveComparison<'_> {
                 self.claim = Some(Arc::downgrade(&entry.claim));
                 drop(versions);
                 drop(progress.take());
-                let agreed = self.prove_winner_alias(&prior, winner);
+                let fence = self.prove_winner_alias(&prior, winner);
                 #[cfg(test)]
-                if agreed {
+                if fence.is_some() {
                     reply_tests::after_winner_check(reply_tests::WinnerCheck::Slot);
                 }
                 // Changes under the same Avro claim already proved writer
                 // equivalence. Keep either verdict across those changes;
                 // current() excludes a replaced claim on the next pass.
-                compared = Some(agreed);
+                compared = Some(fence);
                 versions = Some(lock(&self.request.versions));
                 continue;
             }
@@ -2128,8 +2259,10 @@ impl Drop for LiveComparison<'_> {
         let inputs = &self.reg.protected_inputs;
         let mut known = lock(inputs);
         if slot == Disclosure::Unverified
-            && compared == Some(true)
-            && winner.is_some_and(|w| w.leases_live())
+            && compared
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|f| f.current(&known))
         {
             slot = Disclosure::Compatible;
         }
@@ -2173,7 +2306,14 @@ impl Drop for LiveComparison<'_> {
         if id == Disclosure::Unverified
             && let (Some(progress), Some(revision)) = (&self.recovery, self.revision)
         {
-            lock(progress).expire(inputs, &self.key, revision, &self.reported, self.guid);
+            RecoveryProgress::expire(
+                progress,
+                self.reg,
+                &self.key,
+                revision,
+                &self.reported,
+                self.guid,
+            );
         }
     }
 }
@@ -2234,7 +2374,7 @@ fn compiler_document(
 }
 
 impl DependencyWriter {
-    fn binding(&self) -> Binding<'_> {
+    pub(super) fn binding(&self) -> Binding<'_> {
         match self {
             Self::Get(info, _) => (info.schema_type, &info.schema, &info.references),
             Self::Post(post) => (post.schema_type, &post.schema, &post.references),

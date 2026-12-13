@@ -1945,6 +1945,13 @@ struct GuidWatch {
 }
 
 impl VersionIdentity {
+    fn dependency_writer(&self) -> DependencyWriter {
+        match &self.cached {
+            Some(cached) => DependencyWriter::Get(cached.info.clone(), cached.response_bytes),
+            None => DependencyWriter::Post(self.post.clone().expect("a verified GET or POST")),
+        }
+    }
+
     fn writer(&self) -> Option<Fingerprint> {
         self.cached
             .as_ref()
@@ -2229,6 +2236,14 @@ impl VersionBinding<'_> {
     }
 
     fn dependency_pin(&self, version: i32) -> Result<VersionPin, RegistryError> {
+        self.dependency_snapshot(version).map(|(pin, _)| pin)
+    }
+
+    // Bind the import walk to the document that owns this dependency token.
+    fn dependency_snapshot(
+        &self,
+        version: i32,
+    ) -> Result<(VersionPin, DependencyWriter), RegistryError> {
         let versions = lock(&self.request.versions);
         let identity = versions
             .entries
@@ -2236,7 +2251,10 @@ impl VersionBinding<'_> {
             .filter(|_| self.request.current(&versions, version))
             .ok_or_else(|| RegistryError::WriterConflict(format!("{}@{version}", self.subject)))?;
         identity.check_usage(true, self.subject, version)?;
-        Ok(self.pin(version, identity.token(true)))
+        Ok((
+            self.pin(version, identity.token(true)),
+            identity.dependency_writer(),
+        ))
     }
 
     // A prior GET can save the read-back, but cannot bypass its size limit.
@@ -2301,17 +2319,11 @@ impl VersionBinding<'_> {
                     url: publication.url.clone(),
                 },
             );
-            let writer = match &identity.cached {
-                Some(cached) => DependencyWriter::Get(cached.info.clone(), cached.response_bytes),
-                None => {
-                    DependencyWriter::Post(identity.post.clone().expect("a verified GET or POST"))
-                }
-            };
             return Ok(Some(DependencyEvidence {
                 publication,
                 id: identity.id,
                 guid: checked,
-                writer,
+                writer: identity.dependency_writer(),
                 numeric_alias,
             }));
         }
@@ -4905,12 +4917,13 @@ impl RegistryClient {
             // normalization check still needs real documents for compilation.
             if let Some(plan) = preflight
                 && pending.is_empty()
-                && let Some(children) = plan.known_import(&subject, version, &mut proof)?
+                && let Some(writer) = plan.known_import(&subject, version, &mut proof)?
             {
                 imports
                     .bind(&r.name, &subject, version)
                     .map_err(RegistryError::Config)?;
                 if bindings.insert((key, None)) {
+                    let (_, _, children) = writer.binding();
                     walk.expand(children, &subject.context, depth + 1)?;
                 }
                 continue;

@@ -245,6 +245,7 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
         ("price", false, Stored("price")),
         ("price", false, Stored("cost")),
         ("price", true, CurrencyGuid),
+        ("price", false, CurrencyGuid),
     ] {
         let (numeric, slow_reply) = if same_version {
             // The late reply targets orders@3 itself, with either an
@@ -370,6 +371,18 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
             if field == "cost" {
                 calls.push(("GET", STORED));
             }
+            assert_requests(&mock, &calls, &body);
+            continue;
+        }
+
+        if !same_version && matches!(before, CurrencyGuid) {
+            // No orders@4 slot exists to expire the winner's lease. Check
+            // numeric eviction immediately, before any recovery can recheck it.
+            assert_eq!(
+                reg.schema_by_id(".", 7).await.unwrap().schema,
+                numeric["schema"]
+            );
+            calls.push(("GET", ORDER_ID));
             assert_requests(&mock, &calls, &body);
             continue;
         }

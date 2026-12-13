@@ -361,118 +361,242 @@ pub(super) fn after_winner_check(check: WinnerCheck) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DuringComparison {
+    Refresh,
+    DeleteDependency,
+    DisputeDependencyId,
+    DiscloseDependencyGuid,
+    ReplaceTarget,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lookup_preserves_a_compatible_refresh_during_winner_check() {
-    winner_check_race(None).await;
+    winner_check_race(WinnerCheck::Slot, DuringComparison::Refresh).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lookup_rechecks_the_winning_slot_lease_after_comparison() {
-    winner_check_race(Some(WinnerCheck::Slot)).await;
+    winner_check_race(WinnerCheck::Slot, DuringComparison::DeleteDependency).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lookup_rechecks_the_winning_numeric_lease_after_comparison() {
-    winner_check_race(Some(WinnerCheck::Numeric)).await;
+    winner_check_race(WinnerCheck::Numeric, DuringComparison::DeleteDependency).await;
 }
 
-async fn winner_check_race(retire_at: Option<WinnerCheck>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_first_dependency_guid_at_slot_relock() {
+    winner_check_race(WinnerCheck::Slot, DuringComparison::DiscloseDependencyGuid).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_first_dependency_guid_at_id_relock() {
+    winner_check_race(
+        WinnerCheck::Numeric,
+        DuringComparison::DiscloseDependencyGuid,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_dependency_id_only_retirement_at_relock() {
+    for checkpoint in [WinnerCheck::Slot, WinnerCheck::Numeric] {
+        winner_check_race(checkpoint, DuringComparison::DisputeDependencyId).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_keeps_replacements_of_the_compared_target() {
+    for checkpoint in [WinnerCheck::Slot, WinnerCheck::Numeric] {
+        winner_check_race(checkpoint, DuringComparison::ReplaceTarget).await;
+    }
+}
+
+async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
+    use DuringComparison::*;
+    use std::sync::atomic::AtomicBool;
+
     const NUMBERED: &str = "/subjects/orders/versions/3";
     const PRICE: &str = "/subjects/price/versions/1";
     const ID: &str = "/schemas/ids/7";
-    let checkpoint = retire_at.unwrap_or(WinnerCheck::Slot);
+    const PRICE_WRITER: &str =
+        r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"string"}]}"#;
+    const A: &str = "01010101-0101-0101-0101-010101010101";
+    const B: &str = "02020202-0202-0202-0202-020202020202";
     // At most one comparison needs proof: keep the other identity exact
     // (slot case), or target an unpublished version (numeric case).
     let (version, numeric_text) = match checkpoint {
         WinnerCheck::Slot => (3, LONG),
         WinnerCheck::Numeric => (4, SHORT),
     };
+    let replaces_slot = during == ReplaceTarget && checkpoint == WinnerCheck::Slot;
+    let replaces_id = during == ReplaceTarget && checkpoint == WinnerCheck::Numeric;
+    let old_guid = replaces_slot.then_some(A);
     let schema = handoff_schema();
     let references = schema.references.clone();
+    let first_id = AtomicBool::new(true);
     let server = serve_with(move |method, path, _, _| {
         let value = match (method, path) {
             ("POST", "/subjects/orders/versions") => json!({"id":7}),
             ("POST", "/subjects/orders") => json!({"subject":"orders", "version":3, "id":7,
-                "schema":SHORT, "references":references}),
+                "schema":SHORT, "references":references, "guid":old_guid}),
             ("GET", NUMBERED) => json!({"subject":"orders", "version":3, "id":7,
-                "schema":format!("{SHORT}\n"), "references":references}),
+                "schema":format!("{SHORT}\n"), "references":references, "guid":old_guid}),
+            ("GET", "/subjects/orders/versions/latest") if replaces_slot => json!({
+                "subject":"orders", "version":3, "id":7, "schema":SHORT,
+                "references":references, "guid":B}),
+            ("GET", ID) if replaces_id && !first_id.swap(false, Ordering::Relaxed) => {
+                json!({"schema":r#""boolean""#})
+            }
             ("GET", ID) => json!({"schema":numeric_text, "references":references}),
-            ("GET", PRICE) => json!({"subject":"price", "version":1, "id":8,
-                "schema":r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"string"}]}"#}),
+            ("GET", PRICE) => {
+                json!({"subject":"price", "version":1, "id":8, "schema":PRICE_WRITER})
+            }
+            ("GET", "/schemas/ids/8") => json!({"schema":PRICE_WRITER,
+                "guid":(during == DiscloseDependencyGuid).then_some(B)}),
             ("DELETE", PRICE) => json!(1),
             _ => return (400, "{}".into(), vec![]),
         };
         (200, value.to_string(), vec![])
-    }).await;
+    })
+    .await;
     let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
     let orders = Subject::new("orders");
     let receipt = reg.register(&orders, &schema, false).await.unwrap();
     assert_eq!(receipt.version, None);
     let numeric = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
+    if during == DisputeDependencyId {
+        reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
+    }
     let (binding, proof) = reg.registration_pins(&orders, &receipt).unwrap();
+    let progress = proof.progress.get_or_init(Default::default);
     let mut slow = reg.writer_checks();
-    slow.recovery = Some(proof.progress.get_or_init(Default::default).clone());
+    slow.recovery = Some(progress.clone());
     // Arm the guard for the slow lookup before its peer publishes. Dropping
     // it runs the same cleanup as cancelling during verification.
+    let id_read = reg.numeric_read(DEFAULT_CONTEXT, 7).unwrap();
+    let mut pin = Pin::new(7, SchemaType::Avro, LONG, &schema.references);
+    pin.guid(old_guid, "orders").unwrap();
     let pending = LiveComparison::arm(
         &slow,
         &binding,
         Some(version),
-        &Pin::new(7, SchemaType::Avro, LONG, &schema.references),
+        &pin,
         WriterEvidence {
             kind: Some(SchemaType::Avro),
             text: Some(LONG),
             references: Some(&schema.references),
         },
-        ReplyFence::Lookup(Some(reg.numeric_read(DEFAULT_CONTEXT, 7).unwrap().revision)),
+        ReplyFence::Lookup(Some(id_read.revision)),
         "orders",
     )
     .unwrap();
     assert!(pending.observed.is_none());
     let recover = || reg.registration_version(&orders, &schema, false, &receipt);
     assert_eq!(recover().await.unwrap(), Some(3));
-    let cached = if retire_at.is_some() {
+    let cached = if during == Refresh {
+        None
+    } else {
         Some(
             reg.version(&orders, Version::Number(3), false)
                 .await
                 .unwrap(),
         )
-    } else {
-        None
     };
-    let (_, claim) = binding.observed(3).unwrap().unwrap();
+    let tokens = lock(&binding.request.versions).entries[&3].tokens(false);
+    let winner = lock(progress).winner.clone().unwrap();
     let (gate, hold) = response_gate();
     let peer = {
         let reg = reg.clone();
         let orders = orders.clone();
-        let claim = claim.clone();
         tokio::spawn(async move {
             gate.started().await;
-            let publication = if retire_at.is_some() {
-                let price = Subject::new("price");
-                let version = Version::Number(1);
-                reg.delete_version(&price, version, false).await.unwrap();
-                // The same bytes return, but this is no longer the winner's lease.
-                assert_eq!(reg.version(&price, version, false).await.unwrap().id, 8);
-                None
-            } else {
-                let doc = reg
-                    .version(&orders, Version::Number(3), false)
-                    .await
-                    .unwrap();
-                assert_eq!(doc.schema, format!("{SHORT}\n"));
-                let (stored, current) = reg
-                    .version_binding(&orders)
-                    .unwrap()
-                    .observed(3)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(&*stored.schema, doc.schema);
-                assert!(claim.ptr_eq(&current));
-                Some(doc)
-            };
+            let binding = reg.version_binding(&orders).unwrap();
+            let mut slot = None;
+            let mut id = None;
+            match during {
+                Refresh => {
+                    let doc = reg
+                        .version(&orders, Version::Number(3), false)
+                        .await
+                        .unwrap();
+                    assert_eq!(doc.schema, format!("{SHORT}\n"));
+                    slot = Some(doc);
+                }
+                DeleteDependency => {
+                    let price = Subject::new("price");
+                    let version = Version::Number(1);
+                    reg.delete_version(&price, version, false).await.unwrap();
+                    assert_eq!(reg.version(&price, version, false).await.unwrap().id, 8);
+                }
+                DisputeDependencyId => {
+                    let read = reg.numeric_read(DEFAULT_CONTEXT, 8).unwrap();
+                    reg.reject_writer(&read, true, None);
+                    assert_eq!(
+                        reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap().schema,
+                        PRICE_WRITER
+                    );
+                    assert!(
+                        winner
+                            .pins
+                            .root
+                            .iter()
+                            .chain(&winner.pins.dependencies)
+                            .all(|p| p.check().is_ok())
+                    );
+                    assert!(
+                        winner
+                            .pins
+                            .numeric
+                            .iter()
+                            .any(|p| p.id == 8 && p.lease.strong_count() == 0)
+                    );
+                }
+                DiscloseDependencyGuid => {
+                    let doc = reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
+                    assert_eq!(doc.guid.as_deref(), Some(B));
+                    winner.pins.check().unwrap();
+                    let err = winner.check(&reg).unwrap_err();
+                    assert!(
+                        matches!(&err, RegistryError::WriterReference(source)
+                        if matches!(&**source, RegistryError::InvalidResponse { url, message }
+                            if url.ends_with(PRICE) && message == VERSION_CONFLICT)),
+                        "{err:?}"
+                    );
+                }
+                ReplaceTarget if replaces_slot => {
+                    let old = VersionProof {
+                        root: Some(binding.numbered_pin(3, tokens.clone())),
+                        ..Default::default()
+                    };
+                    reg.reject_writer(&id_read, false, Some(&old));
+                    let renewed = reg.version(&orders, Version::Latest, false).await.unwrap();
+                    assert_eq!(renewed.guid.as_deref(), Some(B));
+                    slot = Some(
+                        reg.version(&orders, Version::Number(3), false)
+                            .await
+                            .unwrap(),
+                    );
+                    winner.pins.check().unwrap();
+                }
+                ReplaceTarget => {
+                    reg.reject_writer(&id_read, true, None);
+                    let refill = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
+                    assert_eq!(refill.schema, r#""boolean""#);
+                    id = Some(refill);
+                }
+            }
+            let (current_slot, current_claim) =
+                lock(&binding.request.versions).entries[&3].tokens(false);
+            assert!(tokens.0.ptr_eq(&current_slot));
+            assert_eq!(tokens.1.ptr_eq(&current_claim), !replaces_slot);
+            assert_eq!(
+                reg.numeric_read(DEFAULT_CONTEXT, 7).unwrap().revision,
+                id_read.revision + u64::from(replaces_id)
+            );
             gate.release();
-            publication
+            (slot, id, current_slot, current_claim)
         })
     };
     AFTER_WINNER_CHECK.set(Some(Box::new(move |actual| {
@@ -484,27 +608,46 @@ async fn winner_check_race(retire_at: Option<WinnerCheck>) {
         AFTER_WINNER_CHECK.take().is_none(),
         "never reached {checkpoint:?}"
     );
-    let cached = cached.or(peer.await.unwrap());
-    if retire_at.is_none() {
+    let (updated_slot, updated_id, slot, claim) = peer.await.unwrap();
+    if during == Refresh {
         assert_eq!(recover().await.unwrap(), Some(3));
     }
-
-    let slot_retired = retire_at == Some(WinnerCheck::Slot);
-    assert_eq!(claim.strong_count() == 0, slot_retired);
+    let proof_retired = matches!(
+        during,
+        DeleteDependency | DisputeDependencyId | DiscloseDependencyGuid
+    );
+    let slot_retired = proof_retired && checkpoint == WinnerCheck::Slot;
+    let id_retired = proof_retired && checkpoint == WinnerCheck::Numeric;
+    let case = format!("{checkpoint:?}: {during:?}");
+    assert_eq!(claim.strong_count() == 0, slot_retired, "{case}");
+    assert_eq!(slot.strong_count() == 0, slot_retired, "{case}");
+    if replaces_slot {
+        let renewed = binding.observed(3).unwrap().unwrap().0;
+        assert_eq!(renewed.guid, Uuid::parse_str(B).ok());
+    }
     let after = reg
         .version(&orders, Version::Number(3), false)
         .await
         .unwrap();
-    assert_eq!(Arc::ptr_eq(&cached.unwrap(), &after), !slot_retired);
+    assert_eq!(
+        Arc::ptr_eq(&updated_slot.or(cached).unwrap(), &after),
+        !slot_retired,
+        "{case}"
+    );
     assert_eq!(
         server.recorded.count("GET", NUMBERED),
-        1 + usize::from(slot_retired)
+        1 + usize::from(slot_retired),
+        "{case}"
     );
-    let id_retired = retire_at == Some(WinnerCheck::Numeric);
     let after = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
-    assert_eq!(Arc::ptr_eq(&numeric, &after), !id_retired);
+    assert_eq!(
+        Arc::ptr_eq(&updated_id.unwrap_or(numeric), &after),
+        !id_retired,
+        "{case}"
+    );
     assert_eq!(
         server.recorded.count("GET", ID),
-        1 + usize::from(id_retired)
+        1 + usize::from(id_retired || replaces_id),
+        "{case}"
     );
 }
