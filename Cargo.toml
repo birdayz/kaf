@@ -25,7 +25,7 @@ kaf-testkit = { path = "crates/kaf-testkit" }
 anyhow = "1"
 apache-avro = "0.23"
 base64 = "0.22"
-jsonschema = { version = "0.33", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.10"
