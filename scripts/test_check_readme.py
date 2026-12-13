@@ -84,14 +84,14 @@ class ReplayTest(unittest.TestCase):
 
 
 class ScriptTest(unittest.TestCase):
-    def run_script(self, text, **env):
+    def run_script(self, text, script=HERE / "check-readme.py", **env):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "R.md"
             f.write_text(text)
             e = {k: v for k, v in os.environ.items() if not k.startswith("KAF") and k != "CI"}
             e.update(KAF_TEST_BROKERS="localhost:1", KAF="/bin/true")
             e.update(env)
-            return subprocess.run([sys.executable, str(HERE / "check-readme.py"), str(f)],
+            return subprocess.run([sys.executable, str(script), str(f)],
                                   env=e, capture_output=True, text=True)
 
     def test_invalid_override_aborts_before_running_examples(self):
@@ -118,9 +118,13 @@ printf '%s %s %s %s\\n' "${0##*/}" "${KAF_KUBECTL_PLUGIN-unset}" "${KAF_BROKERS-
             setup = root / "startup"
             setup.write_text("export KAF_BROKERS=wrong:9092\n")
             calls = root / "calls"
+            tmp = root / "ci:1"
+            tmp.mkdir()
+            (root / "kaf").symlink_to("/bin/false")
             for target, want in [("localhost:9092", "unset"), ("test:9092", "test:9092")]:
                 calls.write_text("")
                 p = self.run_script(GOOD, KAF=str(root / "current/../bin/kubectl-kaf"), CALLS=str(calls),
+                                    TMPDIR=str(tmp), PATH=f"{root}:{os.environ['PATH']}",
                                     KAF_TEST_BROKERS=target, BASH_ENV=str(setup), KAF_KUBECTL_PLUGIN="1",
                                     KAF_BROKERS="inherited:9092", **{"BASH_FUNC_kaf%%": "() { exit 1; }"})
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -129,6 +133,55 @@ printf '%s %s %s %s\\n' "${0##*/}" "${KAF_KUBECTL_PLUGIN-unset}" "${KAF_BROKERS-
                 self.assertEqual(lines[0], f"kaf unset {want} nodes")
                 for line, cmd in zip(lines[1:], ["--config", "topic delete", "groups -o name"]):
                     self.assertTrue(line.startswith(f"kaf unset {want} {cmd}"), line)
+
+    def test_config_example_uses_the_test_broker_for_setup_and_doctor(self):
+        blocks, _ = cr.parse_blocks((HERE.parent / "docs/user-guide.md").read_text())
+        setup, = [body for _, _, body in blocks if "$ kaf config add-cluster" in body]
+        mcp, = [body for _, _, body in blocks if "$ kaf mcp install" in body]
+        with tempfile.TemporaryDirectory() as d:
+            stub = Path(d) / "stub"
+            stub.write_text(r'''#!/bin/sh
+case "$1 $2" in
+    "config add-cluster")
+        [ "$*" = "config add-cluster local -b test:29094" ] || exit 1
+        echo 'Added cluster "local" and made it current.'
+        echo '✓ Connected in 1ms: 1 broker, 2 topics' ;;
+    "config get-clusters")
+        echo 'CURRENT NAME BROKERS AUTH PROVIDER'
+        echo '* local test:29094 - -' ;;
+    "-c local")
+        [ "$3" = doctor ] && [ "$KAF_BROKERS" = test:29094 ] || exit 1
+        cat "$DOCTOR" ;;
+    "mcp install")
+        [ "$*" = "mcp install claude-code --print" ] && [ -z "$KAF_BROKERS" ] || exit 1
+        cat "$MCP" ;;
+esac
+''')
+            stub.chmod(0o755)
+            printed = Path(d) / "mcp"
+            printed.write_text(mcp.split("\n", 1)[1].replace("…", "/bin/kaf"))
+            doc = "".join("<!-- check -->\n```console\n" + block + "```\n" for block in (setup, mcp))
+            doctor = Path(d) / "doctor"
+            output = setup.split("$ kaf -c local doctor\n")[1].replace("localhost:9092", "test:29094")
+            output = output.replace("reachable: test:29094", "reachable: kafka:29094").replace("…", "1")
+            for broker, expected in [("test:29094", 0), ("other:9092", 1)]:
+                doctor.write_text(output.replace("test:29094", broker))
+                p = self.run_script(doc, KAF_TEST_BROKERS="test:29094", KAF=str(stub),
+                                    DOCTOR=str(doctor), MCP=str(printed))
+                self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
+                if expected:
+                    self.assertIn("FAIL (output differs): kaf -c local doctor", p.stdout)
+
+    def test_cleanup_launch_failure_still_removes_home(self):
+        with tempfile.TemporaryDirectory() as d:
+            stub = Path(d) / "stub"
+            log = Path(d) / "home"
+            stub.write_text('#!/bin/sh\necho "$HOME" > "$LOG"\nrm "$HOME/bin/kaf"\n')
+            stub.chmod(0o755)
+            p = self.run_script(GOOD.split("<!-- check yaml")[0], KAF=str(stub), LOG=str(log))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("FileNotFoundError", p.stderr)
+            self.assertFalse(Path(log.read_text().strip()).exists())
 
     def test_installed_binary_precedes_executable_builds_when_kaf_is_unset(self):
         with tempfile.TemporaryDirectory() as d:
@@ -145,17 +198,17 @@ printf '%s %s %s %s\\n' "${0##*/}" "${KAF_KUBECTL_PLUGIN-unset}" "${KAF_BROKERS-
                 path = root / binary
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f'#!/bin/sh\necho "{binary} $*" >> "$CALLS"\n')
-                path.chmod(0o644 if "debug" in binary else 0o755)
-            for expected in ["kaf", "target/release/kaf"]:
+                path.chmod(0o755)
+            for expected in ["kaf", "target/debug/kaf", "target/release/kaf"]:
                 log.write_text("")
                 p = subprocess.run([sys.executable, str(script), str(guide)], env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 calls = log.read_text().splitlines()
                 self.assertEqual(len(calls), 4, calls)
                 self.assertTrue(all(call.startswith(expected + " ") for call in calls), calls)
-                (root / expected).unlink()
+                (root / expected).chmod(0o644)
 
-    def test_empty_replay_fails_the_checked_guide_even_when_both_commands_succeed(self):
+    def test_guide_replay_requires_two_records_and_successful_verification(self):
         blocks, _ = cr.parse_blocks((HERE.parent / "docs/user-guide.md").read_text())
         replay, = [body for flag, lang, body in blocks if flag.strip() == "replay" and lang == "console"]
         with tempfile.TemporaryDirectory() as d:
@@ -164,17 +217,24 @@ printf '%s %s %s %s\\n' "${0##*/}" "${KAF_KUBECTL_PLUGIN-unset}" "${KAF_BROKERS-
 case "$1" in
     topic) if [ "$2" = create ]; then echo "$3" > copy; fi ;;
     topics) printf '[{"name":"%s","partitions":3}]\n' "$(cat copy)" ;;
-    consume) if [ "$2" != "$(cat copy)" ]; then
+    consume)
+        if [ "$2" = "$(cat copy)" ] && [ "$MODE" = empty ]; then exit 0; fi
         for i in 0 1; do printf '{"topic":"%s","partition":0,"offset":%s,"value":"YQ=="}\n' "$2" "$i"; done
-    fi ;;
+        if [ "$2" = "$(cat copy)" ] && [ "$MODE" = failed ]; then exit 37; fi ;;
     produce) cat > /dev/null ;;
 esac
 ''')
             kaf.chmod(0o755)
-            p = self.run_script("<!-- check replay -->\n```console\n" + replay + "```\n", KAF=str(kaf))
-            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertRegex(p.stdout, r"FAIL: exact replay: expected two records from docs-readme-\d+-orders-copy")
-            self.assertIn("1 failed", p.stdout)
+            doc = "<!-- check replay -->\n```console\n" + replay + "```\n"
+            for mode in ["ok", "empty", "failed"]:
+                p = self.run_script(doc, KAF=str(kaf), MODE=mode)
+                self.assertEqual(p.returncode, int(mode != "ok"), p.stdout + p.stderr)
+                if mode == "empty":
+                    self.assertRegex(p.stdout, r"FAIL: exact replay: expected two records from docs-readme-\d+-orders-copy")
+                if mode == "failed":
+                    self.assertRegex(p.stdout, r"FAIL: exact replay: .*orders-copy.*exit status 37")
+                if mode != "ok":
+                    self.assertIn("1 failed", p.stdout)
 
     def test_pipeline_failure_is_not_hidden_by_a_successful_producer(self):
         p = self.run_script("<!-- check -->\n```console\n$ false | kaf produce orders\n```\n")
@@ -188,11 +248,25 @@ esac
                                (setup.replace(" customer.json", ""), 1),
                                (setup.replace("localhost:18081", "wrong:8081"), 1)]:
             doc = ("<!-- check sr -->\n```sh\n" + body + "```\n<!-- check sr -->\n```console\n"
-                   "$ test -s refund.proto && test -s payment.avsc && test -s customer.json\n```\n")
+                   "$ for file in refund.proto payment.avsc customer.json; do cmp \"$FIXTURES/$file\" \"$file\" || exit 1; done\n```\n")
             with tempfile.TemporaryDirectory() as d:
-                startup = Path(d) / "startup"
+                root = Path(d)
+                (root / "scripts").mkdir()
+                script = root / "scripts/check-readme.py"
+                shutil.copyfile(HERE / script.name, script)
+                fixtures = root / "examples/schemas"
+                fixtures.mkdir(parents=True)
+                for name in ["refund.proto", "payment.avsc", "customer.json"]:
+                    (fixtures / name).write_text(f"local fixture: {name}")
+                curl = root / "curl"
+                curl.write_text('#!/bin/sh\ntouch "$CONTACTED"\nexit 1\n')
+                curl.chmod(0o755)
+                contacted = root / "contacted"
+                startup = root / "startup"
                 startup.write_text("exit 42\n")
-                p = self.run_script(doc, KAF_TEST_SCHEMA_REGISTRY="http://localhost:1", BASH_ENV=str(startup))
+                p = self.run_script(doc, script, KAF_TEST_SCHEMA_REGISTRY="http://localhost:1", BASH_ENV=str(startup),
+                                    PATH=f"{root}:{os.environ['PATH']}", FIXTURES=str(fixtures), CONTACTED=str(contacted))
+                self.assertFalse(contacted.exists())
             self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
             if "wrong:8081" in body:
                 self.assertIn("FAIL: schema downloads or registry setup", p.stdout)

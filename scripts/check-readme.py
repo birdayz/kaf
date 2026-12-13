@@ -80,7 +80,8 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
     link = bindir / "kaf"
     link.symlink_to(kaf)
     kaf = str(link)
-    env = dict(os.environ, HOME=home, PATH=f"{bindir}:{os.environ['PATH']}", NO_COLOR="1", TERM="dumb")
+    # All checks run in home. Its absolute path can contain a PATH separator.
+    env = dict(os.environ, HOME=home, PATH=f"./bin:{os.environ['PATH']}", NO_COLOR="1", TERM="dumb")
     for var in ("KAF_CONFIG", "KAF_CLUSTER", "KAF_BROKERS", "KAF_SCHEMA_REGISTRY", "KAF_VIA", "KAF_KUBECTL_PLUGIN"):
         env.pop(var, None)
     if brokers != "localhost:9092":  # zero config means localhost:9092; anything else is passed in
@@ -179,16 +180,31 @@ def run_console(body, flag, env, rename) -> int:
     cmds = []  # (command, expected lines)
     for line in body.splitlines():
         if line.startswith("$ "):
-            cmds.append((rename(line[2:]), []))
+            cmd = rename(line[2:])
+            # This example saves and probes an explicit bootstrap address, which
+            # takes precedence over KAF_BROKERS. Never interpolate it as shell code.
+            if "KAF_BROKERS" in env and cmd == "kaf config add-cluster local -b localhost:9092":
+                cmd = 'kaf config add-cluster local -b "$KAF_BROKERS"'
+            cmds.append((cmd, []))
         elif cmds:
-            cmds[-1][1].append(rename(line))
+            expected = rename(line)
+            if "KAF_BROKERS" in env:
+                # The broker can advertise a different address from its bootstrap alias.
+                target = "…" if "advertised_listeners" in line else env["KAF_BROKERS"]
+                expected = expected.replace("localhost:9092", target)
+            cmds[-1][1].append(expected)
     if not cmds:
         print("FAIL: no '$ ' command in a marked console block", file=sys.stderr)
         return 1
     bad = 0
     for cmd, expected in cmds:
+        # This offline example prints the client's launch arguments. A test-only
+        # broker override would add -b to the example's generated config.
+        run_env = env
+        if cmd == "kaf mcp install claude-code --print":
+            run_env = {k: v for k, v in env.items() if k != "KAF_BROKERS"}
         # -p ignores BASH_ENV and inherited functions that could change the broker.
-        p = subprocess.run(["bash", "-p", "-o", "pipefail", "-c", cmd], env=env, capture_output=True, text=True,
+        p = subprocess.run(["bash", "-p", "-o", "pipefail", "-c", cmd], env=run_env, capture_output=True, text=True,
                            cwd=env["HOME"], stdin=subprocess.DEVNULL)
         actual = (p.stdout + p.stderr).splitlines()
         if p.returncode != 0:
