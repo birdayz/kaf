@@ -451,29 +451,26 @@ impl Registration {
         let slot = number
             .and_then(|n| active.as_ref()?.entries.get(&n))
             .filter(|p| p.id == receipt.id);
-        let slot_token = slot.map(|p| Arc::downgrade(&p.slot));
+        // A replacement may have arrived while this POST was in flight.
+        // Its writer is evidence for the ID, but not ours to evict.
+        let slot_token = slot.and_then(|p| {
+            self.request
+                .current(active.as_ref()?, number?)
+                .then(|| p.token(false))
+        });
         let prior = slot.map(VersionIdentity::observed);
         // A changed owner alone does not contradict the old numeric ID. A
         // different writer for this ID invalidates even an ID-only selector.
         let key = (context.clone(), receipt.id);
         let mut known = lock(&self.protected_inputs);
-        let numeric = known.numeric.get(&key);
-        let cached_guid = known.cached_guid(&key).or_else(|| numeric?.verified);
-        let document = known.comparison_writer(&key);
-        let mut evidence = if let Some(writer) = &document {
-            reported.compare(context, writer.binding())
-        } else if let (Some(writer), Some(kind), Some(text), Some(refs)) = (
-            numeric.and_then(|state| state.writer),
-            reported.kind,
-            reported.text,
-            reported.references,
-        ) && Fingerprint::new(context, kind, text, refs).is_ok_and(|new| writer != new)
-        {
-            // An exact digest can disprove a byte match, not a normalized alias.
-            Disclosure::Unverified
-        } else {
-            Disclosure::Compatible
-        };
+        let cached_guid = known
+            .cached_guid(&key)
+            .or_else(|| known.numeric.get(&key)?.verified);
+        let mut evidence = known
+            .comparison_writer(&key)
+            .map_or(Disclosure::Compatible, |writer| {
+                reported.compare(context, writer.binding())
+            });
         let mut slot_unresolved = false;
         if let Some(p) = &prior {
             let against_slot = reported.compare(context, (p.schema_type, &p.schema, &p.references));
@@ -510,9 +507,7 @@ impl Registration {
         if !detached {
             // The caller can still compile compatible aliases. Do not publish
             // a new version after a conclusive dispute against another slot.
-            if evidence == Disclosure::Conflict
-                || (evidence == Disclosure::Unverified && document.is_none() && prior.is_none())
-            {
+            if evidence == Disclosure::Conflict {
                 let mut target = self.subject.qualified();
                 if let Some(n) = number {
                     target = format!("{target}@{n}");

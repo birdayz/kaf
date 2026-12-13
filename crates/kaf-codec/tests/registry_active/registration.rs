@@ -810,9 +810,19 @@ async fn check_numeric_owner(
         (receipt.id, receipt.version, receipt.guid.as_deref()),
         (7, Some(3), guid.map(|_| A))
     );
-    let observed = reg.schema_by_id(".", 7).await.unwrap();
-    assert_eq!(observed.guid.as_deref(), guid);
-    assert_eq!(observed.schema, read["schema"].as_str().unwrap());
+    let inspected = reg.schema_by_id(".", 7).await;
+    if conflict == Some("schema GUID") {
+        // The numeric writer matches the active version, but contradicts
+        // its GUID. Reject both inspection and the subsequent receipt.
+        assert!(
+            matches!(&inspected, Err(RegistryError::WriterConflict(pin)) if pin == "schema GUID"),
+            "{inspected:?}"
+        );
+    } else {
+        let observed = inspected.unwrap();
+        assert_eq!(observed.guid.as_deref(), guid);
+        assert_eq!(observed.schema, read["schema"].as_str().unwrap());
+    }
     let result = reg
         .registration_version(&orders, schema, false, &receipt)
         .await;
@@ -911,12 +921,16 @@ fn avro_order(field_type: &str, field: &str) -> (NewSchema, Value) {
     (schema, writer)
 }
 
-fn targets(mock: &Mock) -> Vec<String> {
-    let requests = mock.recorded.requests.lock().unwrap();
-    requests
-        .iter()
-        .map(|r| r.split_once(" HTTP/").unwrap().0.to_string())
-        .collect()
+const ORDER_ID: &str = "/schemas/ids/7";
+
+// Avro requests omit the default schemaType, even when the response includes it.
+fn avro_body(schema: &NewSchema) -> Value {
+    json!({"schema":schema.schema,"references":schema.references})
+}
+
+fn avro_price() -> Value {
+    json!({"subject":"price", "version":1, "id":5, "schemaType":"AVRO",
+        "schema":json!({"type":"record", "name":"Price", "namespace":"shop", "fields":[]}).to_string()})
 }
 
 /// The price child is never read while registering a cold Avro writer. A
@@ -925,15 +939,11 @@ fn targets(mock: &Mock) -> Vec<String> {
 /// inputs are never a contradiction.
 #[tokio::test]
 async fn a_cold_avro_receipt_compares_a_later_numeric_spelling_with_its_imports() {
-    const ID: &str = "/schemas/ids/7";
     let orders = Subject::new("orders");
     let (schema, writer) = avro_order("shop.Price", "price");
-    let price = json!({"subject":"price", "version":1, "id":5, "schemaType":"AVRO",
-        "schema":json!({"type":"record", "name":"Price", "namespace":"shop", "fields":[]}).to_string()});
-    // (POST reply, later numeric spelling, same writer)
+    let body = avro_body(&schema);
     let ids = json!({"id":7});
-    let mut exact = order_replies(&writer).0;
-    exact["subject"] = json!("orders");
+    let exact = order_replies(&writer).1;
     let mut omitted = exact.clone();
     omitted.as_object_mut().unwrap().remove("schema");
     omitted.as_object_mut().unwrap().remove("references");
@@ -943,61 +953,194 @@ async fn a_cold_avro_receipt_compares_a_later_numeric_spelling_with_its_imports(
         ("numbered omitted", omitted),
     ] {
         for (read, same) in [
-            (avro_order("Price", "price").0, true),
-            (avro_order("shop.Price", "price").0, true),
-            (avro_order("Price", "cost").0, false),
+            (avro_order("Price", "price").1, true),
+            (writer.clone(), true),
+            (avro_order("Price", "cost").1, false),
         ] {
             let numbered = reply.get("version").is_some();
-            let (reply, price, read_doc, found) = (
-                reply.clone(),
-                price.clone(),
-                json!({"schemaType":"AVRO", "schema":read.schema, "references":read.references}),
-                order_replies(&writer).1,
-            );
-            let mock = serve_with(move |method, path, _, _| {
-                let reply = match (method, path) {
-                    ("POST", REGISTER) => reply.clone(),
-                    ("POST", LOOKUP) => found.clone(),
-                    ("GET", ID) => read_doc.clone(),
-                    ("GET", PRICE) => price.clone(),
-                    _ => return (400, "{}".into(), vec![]),
-                };
-                (200, reply.to_string(), vec![])
-            })
+            let mock = serve(vec![
+                route("POST", REGISTER, 200, &reply.to_string()),
+                route("POST", LOOKUP, 200, &order_replies(&writer).1.to_string()),
+                route("GET", ORDER_ID, 200, &read.to_string()),
+                route("GET", PRICE, 200, &avro_price().to_string()),
+            ])
             .await;
             let reg = client(&mock.url);
             let receipt = reg.register(&orders, &schema, false).await.unwrap();
-            assert_eq!(receipt.version.is_some(), numbered, "{case}");
+            assert_eq!(receipt.version, numbered.then_some(3), "{case}");
             reg.schema_by_id(".", 7).await.unwrap();
             let result = reg
                 .registration_version(&orders, &schema, false, &receipt)
                 .await;
-            let case = format!("{case}, same={same}, read={}", read.schema);
-            let seen = targets(&mock);
-            let count = |t: &str| seen.iter().filter(|s| s.as_str() == t).count();
-            assert_eq!(
-                count("POST /subjects/orders/versions"),
-                1,
-                "{case}: {seen:?}"
-            );
-            assert_eq!(count("GET /schemas/ids/7"), 1, "{case}: {seen:?}");
-            // At most one read of the child, never a second numeric read.
-            assert!(
-                count("GET /subjects/price/versions/1") <= 1,
-                "{case}: {seen:?}"
-            );
-            if same {
-                assert_eq!(result.expect(&case), Some(3), "{case}: {seen:?}");
-                assert_eq!(
-                    count("POST /subjects/orders"),
-                    usize::from(!numbered),
-                    "{case}"
-                );
-            } else {
-                let error = result.expect_err(&case);
-                assert!(error.is_writer_error(), "{case}: {error:?}");
+            let case = format!("{case}, read={read}");
+            let mut calls = vec![("POST", REGISTER), ("GET", ORDER_ID)];
+            if read != writer {
+                calls.push(("GET", PRICE));
             }
+            if same {
+                assert_eq!(result.expect(&case), Some(3), "{case}");
+                if !numbered {
+                    calls.push(("POST", LOOKUP));
+                }
+            } else {
+                assert!(
+                    matches!(&result, Err(RegistryError::WriterReference(source))
+                    if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == "schema ID 7")),
+                    "{case}: {result:?}"
+                );
+            }
+            assert_requests(&mock, &calls, &body);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_cold_avro_receipt_preserves_a_denied_reference_and_can_retry() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let body = avro_body(&schema);
+    let alias = avro_order("Price", "price").1;
+    let denied = json!({"error_code":40301, "message":"Not authorized: private-price-contract"});
+    let mut child = route("GET", PRICE, 403, &denied.to_string());
+    child
+        .responses
+        .push_back((200, avro_price().to_string(), vec![]));
+    let mock = serve(vec![
+        route("POST", REGISTER, 200, r#"{"id":7}"#),
+        route("POST", LOOKUP, 200, &order_replies(&writer).1.to_string()),
+        route("GET", ORDER_ID, 200, &alias.to_string()),
+        child,
+    ])
+    .await;
+    let reg = client(&mock.url);
+    let receipt = reg.register(&orders, &schema, false).await.unwrap();
+    reg.schema_by_id(".", 7).await.unwrap();
+    let mut calls = vec![("POST", REGISTER), ("GET", ORDER_ID)];
+    // The alias would normally need Price. Reject a different submission
+    // before contacting the child or attempting the optional lookup.
+    let changed = avro_order("shop.Price", "cost").0;
+    let wrong = reg
+        .registration_version(&orders, &changed, false, &receipt)
+        .await;
+    assert!(
+        matches!(&wrong, Err(RegistryError::WriterConflict(pin)) if pin == "orders"),
+        "{wrong:?}"
+    );
+    assert_requests(&mock, &calls, &body);
+    let error = reg
+        .registration_version(&orders, &schema, false, &receipt)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RegistryError::WriterReference(source)
+        if matches!(source.as_ref(), RegistryError::Api { status: 403, code: Some(40301), url, .. }
+            if url.ends_with(PRICE))),
+        "{error:?}"
+    );
+    assert!(error.is_auth() && !error.is_lookup_miss());
+    assert!(!format!("{error} {error:?}").contains("private-price-contract"));
+    calls.push(("GET", PRICE));
+    assert_requests(&mock, &calls, &body);
+    assert_eq!(
+        reg.registration_version(&orders, &schema, false, &receipt)
+            .await
+            .unwrap(),
+        Some(3)
+    );
+    calls.extend([("GET", PRICE), ("POST", LOOKUP)]);
+    assert_requests(&mock, &calls, &body);
+}
+
+fn avro_imports() -> (Value, Value) {
+    let price = json!({"subject":"price", "id":5, "version":1, "schemaType":"AVRO",
+        "references":[{"name":"shop.Currency", "subject":"currency", "version":1}],
+        "schema":json!({"type":"record", "name":"Price", "namespace":"shop",
+            "fields":[{"name":"currency", "type":"shop.Currency"}]}).to_string()});
+    let currency = json!({"subject":"currency", "id":4, "version":1, "schemaType":"AVRO",
+        "schema":json!({"type":"record", "name":"Currency", "namespace":"shop", "fields":[]}).to_string()});
+    (price, currency)
+}
+
+/// The first short spelling can arrive on the ID endpoint while recovery
+/// waits, or in the lookup itself with no numeric read at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_avro_receipt_reconciles_evidence_during_lookup() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let body = avro_body(&schema);
+    for (status, numeric_field) in [
+        (200, Some("price")),
+        (200, Some("cost")),
+        (404, Some("price")),
+        (404, Some("cost")),
+        (200, None),
+    ] {
+        let (price, currency) = avro_imports();
+        let alias = avro_order("Price", numeric_field.unwrap_or("price")).1;
+        let found = if status == 404 {
+            json!({"error_code":40403, "message":"Schema not found"})
+        } else if numeric_field.is_some() {
+            order_replies(&writer).1
+        } else {
+            order_replies(&alias).1
+        };
+        let (gate, hold) = response_gate();
+        let mock = serve_with(move |method, path, _, _| match (method, path) {
+            ("POST", REGISTER) => (200, r#"{"id":7}"#.into(), vec![]),
+            ("POST", LOOKUP) => {
+                hold();
+                (status, found.to_string(), vec![])
+            }
+            ("GET", ORDER_ID) => (200, alias.to_string(), vec![]),
+            ("GET", PRICE) => (200, price.to_string(), vec![]),
+            ("GET", CURRENCY) => (200, currency.to_string(), vec![]),
+            ("DELETE", CURRENCY) => (200, "1".into(), vec![]),
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&mock.url);
+        let receipt = reg.register(&orders, &schema, false).await.unwrap();
+        assert_eq!((receipt.id, receipt.version), (7, None));
+        let copy = receipt.clone();
+        let mut calls = vec![("POST", REGISTER), ("POST", LOOKUP)];
+        let pending = reg.registration_version(&orders, &schema, false, &receipt);
+        let (result, ()) = tokio::join!(pending, async {
+            gate.started().await;
+            if let Some(field) = numeric_field {
+                let observed = reg.schema_by_id(".", 7).await.unwrap();
+                assert_eq!(observed.schema, avro_order("Price", field).0.schema);
+                calls.push(("GET", ORDER_ID));
+            }
+            assert_requests(&mock, &calls, &body);
+            gate.release();
+        });
+        calls.extend([("GET", PRICE), ("GET", CURRENCY)]);
+        assert_requests(&mock, &calls, &body);
+        let case = format!("lookup={status}, numeric field={numeric_field:?}");
+        if numeric_field == Some("cost") {
+            let error = result.expect_err(&case);
+            let cause = match &error {
+                RegistryError::WriterReference(source) => source.as_ref(),
+                e => e,
+            };
+            assert!(
+                matches!(cause, RegistryError::WriterConflict(pin) if pin == "schema ID 7" || pin == "orders@3"),
+                "{case}: {error:?}"
+            );
+            continue;
+        }
+        assert_eq!(result.expect(&case), (status == 200).then_some(3), "{case}");
+        // Even when the version was unavailable, the clone must check the
+        // exact transitive lease before it can make another request.
+        reg.delete_version(&Subject::new("currency"), Version::Number(1), false)
+            .await
+            .unwrap();
+        let stale = reg
+            .registration_version(&orders, &schema, false, &copy)
+            .await;
+        assert_stale(stale.expect_err(&case), CURRENCY);
+        calls.push(("DELETE", CURRENCY));
+        assert_requests(&mock, &calls, &body);
     }
 }
 
@@ -1005,21 +1148,15 @@ async fn a_cold_avro_receipt_compares_a_later_numeric_spelling_with_its_imports(
 /// checked on a fresh plan. Both must retain the transitive version tokens.
 #[tokio::test]
 async fn a_cold_avro_receipt_pins_late_imports_across_plans() {
-    const ID: &str = "/schemas/ids/7";
     let orders = Subject::new("orders");
     let (schema, writer) = avro_order("shop.Price", "price");
     let reply = order_replies(&writer).0;
-    let writer = json!({"schema":schema.schema,"references":schema.references});
+    let writer = avro_body(&schema);
     let alias = avro_order("Price", "price").1;
-    let price = json!({"subject":"price", "id":5, "version":1, "schemaType":"AVRO",
-        "references":[{"name":"shop.Currency", "subject":"currency", "version":1}],
-        "schema":json!({"type":"record", "name":"Price", "namespace":"shop",
-            "fields":[{"name":"currency", "type":"shop.Currency"}]}).to_string()});
-    let currency = json!({"subject":"currency", "id":4, "version":1, "schemaType":"AVRO",
-        "schema":json!({"type":"record", "name":"Currency", "namespace":"shop", "fields":[]}).to_string()});
+    let (price, currency) = avro_imports();
     let mock = serve(vec![
         route("POST", REGISTER, 200, &reply.to_string()),
-        route("GET", ID, 200, &alias.to_string()),
+        route("GET", ORDER_ID, 200, &alias.to_string()),
         route("GET", PRICE, 200, &price.to_string()),
         route("GET", CURRENCY, 200, &currency.to_string()),
         route("DELETE", CURRENCY, 200, "1"),
@@ -1034,7 +1171,7 @@ async fn a_cold_avro_receipt_pins_late_imports_across_plans() {
         .registration_version(&Subject::new("other"), &schema, false, &copy)
         .await;
     assert!(wrong.unwrap_err().is_writer_error());
-    let mut calls = vec![("POST", REGISTER), ("GET", ID)];
+    let mut calls = vec![("POST", REGISTER), ("GET", ORDER_ID)];
     assert_requests(&mock, &calls, &writer);
     assert_eq!(
         plan.registration_version(&orders, &schema, false, &receipt)
@@ -1061,6 +1198,73 @@ async fn a_cold_avro_receipt_pins_late_imports_across_plans() {
     assert_requests(&mock, &calls, &writer);
 }
 
+/// The earlier registration has no version or numeric GET. Only the reused
+/// plan knows that its ID or GUID would give Currency two different writers.
+#[tokio::test]
+async fn a_cold_avro_receipt_checks_late_imports_against_earlier_transfer_rows() {
+    const CUSTOMERS: &str = "/subjects/customers/versions";
+    const C: &str = "03030303-0303-0303-0303-030303030303";
+    let customer = NewSchema::new(
+        SchemaType::Avro,
+        r#"{"type":"record","name":"shop.Customer","fields":[]}"#,
+    );
+    let customer_body = json!({"schema":customer.schema});
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let body = avro_body(&schema);
+    let mut alias = avro_order("Price", "price").1;
+    alias["guid"] = json!(A);
+    let (price, mut currency) = avro_imports();
+    currency["guid"] = json!(B);
+    for (prior, collision) in [
+        (json!({"id":6}), false),
+        (json!({"id":4}), true),
+        (json!({"id":6,"guid":C}), false),
+        (json!({"id":6,"guid":B}), true),
+    ] {
+        let mock = serve(vec![
+            route("POST", CUSTOMERS, 200, &prior.to_string()),
+            route("POST", REGISTER, 200, &order_replies(&writer).0.to_string()),
+            route("GET", ORDER_ID, 200, &alias.to_string()),
+            route("GET", PRICE, 200, &price.to_string()),
+            route("GET", CURRENCY, 200, &currency.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let mut plan = reg.writer_checks();
+        let earlier = plan
+            .register(&Subject::new("customers"), &customer, false)
+            .await
+            .unwrap();
+        assert_eq!(earlier.version, None);
+        let receipt = plan.register(&orders, &schema, false).await.unwrap();
+        assert_eq!(receipt.version, Some(3));
+        reg.schema_by_id(".", 7).await.unwrap();
+        let mut calls = vec![("POST", CUSTOMERS), ("POST", REGISTER), ("GET", ORDER_ID)];
+        let posted = |path: &str| {
+            if path == CUSTOMERS {
+                &customer_body
+            } else {
+                &body
+            }
+        };
+        assert_bodies(&mock, &calls, posted);
+        let result = plan
+            .registration_version(&orders, &schema, false, &receipt)
+            .await;
+        if collision {
+            assert!(
+                matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == "currency@1"),
+                "customers={prior}: {result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), 3);
+        }
+        calls.extend([("GET", PRICE), ("GET", CURRENCY)]);
+        assert_bodies(&mock, &calls, posted);
+    }
+}
+
 /// Recovery compares the schema it is given with the one that was
 /// registered: another text or other references under the same ID are not
 /// the registered writer, even when nothing numeric was read.
@@ -1069,43 +1273,25 @@ async fn recovery_rejects_a_changed_submission_without_a_numeric_read() {
     let orders = Subject::new("orders");
     let (schema, writer) = order_with_price();
     let mut other_text = schema.clone();
-    other_text.schema = r#"{"type":"string"}"#.into();
-    other_text.references.clear();
+    other_text.schema = r#"{"type":"object","properties":{"price":{"$ref":"price.json"}}}"#.into();
+    let no_refs = NewSchema::new(SchemaType::Json, r#"{"type":"string"}"#);
     let mut other_ref = schema.clone();
     other_ref.references[0].version = 2;
     let mut renamed = schema.clone();
     renamed.references[0].name = "other.json".into();
-    let (full, _) = order_replies(&writer);
+    let (full, mut found) = order_replies(&writer);
+    found["version"] = json!(4);
     for (numbered, reply) in [(false, json!({"id":7})), (true, full)] {
-        let mock = serve_with(move |method, path, _, body| {
-            let reply = match (method, path) {
-                ("POST", REGISTER) if numbered => reply.clone(),
-                ("POST", REGISTER) => json!({"id":7}),
-                // A lookup echoes whatever it was asked about, under the same ID.
-                ("POST", LOOKUP) => {
-                    let mut echo: Value = serde_json::from_str(body).unwrap();
-                    echo["subject"] = json!("orders");
-                    echo["version"] = json!(4);
-                    echo["id"] = json!(7);
-                    echo
-                }
-                ("GET", PRICE) => json_price(1),
-                ("GET", OTHER_PRICE) => json_price(2),
-                ("GET", "/subjects/currency/versions/1") => {
-                    serde_json::from_str(&currency()).unwrap()
-                }
-                ("GET", "/subjects/currency/versions/2") => {
-                    serde_json::from_str(&currency()).unwrap()
-                }
-                _ => return (400, "{}".into(), vec![]),
-            };
-            (200, reply.to_string(), vec![])
-        })
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, &reply.to_string()),
+            route("POST", LOOKUP, 200, &found.to_string()),
+        ])
         .await;
         let reg = client(&mock.url);
         let receipt = reg.register(&orders, &schema, false).await.unwrap();
         for (case, changed) in [
             ("text", &other_text),
+            ("no references", &no_refs),
             ("version", &other_ref),
             ("name", &renamed),
         ] {
@@ -1113,20 +1299,21 @@ async fn recovery_rejects_a_changed_submission_without_a_numeric_read() {
                 .registration_version(&orders, changed, false, &receipt)
                 .await;
             assert!(
-                matches!(&result, Err(e) if e.is_writer_error()),
+                matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == "orders"),
                 "numbered={numbered} {case}: {result:?}"
             );
         }
+        let mut calls = vec![("POST", REGISTER)];
+        assert_requests(&mock, &calls, &writer);
         // Control: the registered schema recovers a version.
         let version = reg
             .registration_version(&orders, &schema, false, &receipt)
             .await
             .unwrap();
-        assert!(version.is_some(), "numbered={numbered}");
-        let seen = targets(&mock);
-        assert!(
-            !seen.iter().any(|t| t.starts_with("GET /schemas/ids/")),
-            "{seen:?}"
-        );
+        assert_eq!(version, Some(if numbered { 3 } else { 4 }));
+        if !numbered {
+            calls.push(("POST", LOOKUP));
+        }
+        assert_requests(&mock, &calls, &writer);
     }
 }

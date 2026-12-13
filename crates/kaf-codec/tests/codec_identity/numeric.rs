@@ -4,9 +4,9 @@
 //! reach a codec that only knows its ID. Fresh and held, both orders, with a
 //! retired version as the control. Every control uses valid writers.
 use super::*;
-use kaf_codec::{Encoder, EncoderOptions};
+use kaf_codec::{Encoder, EncoderOptions, RegistryError};
 
-/// An ID-only encoder (no GUID on the wire) and decoder for owner ID 5.
+/// An ID-only encoder (no GUID on the wire) and decoder.
 fn id_codecs(reg: &Arc<RegistryClient>) -> (Encoder, Decoder) {
     let enc = Encoder::new(reg.clone(), EncoderOptions::default());
     let dec = Decoder::new(
@@ -19,6 +19,63 @@ fn id_codecs(reg: &Arc<RegistryClient>) -> (Encoder, Decoder) {
     )
     .unwrap();
     (enc, dec)
+}
+
+/// Keep both prepared proofs through each transition. Resolving again on the
+/// same encoder would create a new proof and miss a stale owner binding.
+struct HeldId {
+    enc: Encoder,
+    writer: EncodeSchema,
+    dec: Decoder,
+    value: Value,
+    frame: Vec<u8>,
+}
+
+const NO_HEADERS: &[(&str, Option<&[u8]>)] = &[];
+
+impl HeldId {
+    async fn prepare(reg: &Arc<RegistryClient>, id: i32, value: Value) -> Self {
+        let (enc, dec) = id_codecs(reg);
+        let writer = enc
+            .resolve("t", &SchemaSelector::Id(id), false, None)
+            .await
+            .unwrap();
+        let frame = enc.encode(&writer, &value).unwrap().bytes;
+        let decoded = dec.decode("t", NO_HEADERS, &frame, false).await.unwrap();
+        assert_eq!(decoded.unwrap().value, value);
+        Self {
+            enc,
+            writer,
+            dec,
+            value,
+            frame,
+        }
+    }
+
+    async fn check(&self, conflict: bool) {
+        let held = self.enc.encode(&self.writer, &self.value);
+        let read = self
+            .dec
+            .decode_prepared("t", NO_HEADERS, &self.frame, false);
+        let (enc, dec) = id_codecs(self.enc.registry());
+        let selector = SchemaSelector::Id(self.writer.info.id.unwrap());
+        let fresh = enc
+            .resolve("t", &selector, false, None)
+            .await
+            .and_then(|writer| enc.encode(&writer, &self.value));
+        let decoded = dec.decode("t", NO_HEADERS, &self.frame, false).await;
+        for (encoded, decoded) in [(held, read), (fresh, decoded)] {
+            if conflict {
+                for err in [encoded.unwrap_err(), decoded.unwrap_err()] {
+                    assert_conflict(&err);
+                    assert!(err.to_string().contains("schema GUID"), "{err}");
+                }
+            } else {
+                assert_eq!(encoded.unwrap().bytes, self.frame);
+                assert_eq!(decoded.unwrap().unwrap().value, self.value);
+            }
+        }
+    }
 }
 
 async fn encode_by_id(enc: &Encoder, id: i32) -> Result<Vec<u8>, CodecError> {
@@ -291,18 +348,20 @@ type Hold = Arc<dyn Fn() -> bool + Send + Sync>;
 /// GUID A, whose global GUID endpoint is denied. `armed` makes the next read
 /// of any `latest` wait in `hold`.
 struct Leaf {
-    numeric: Option<&'static str>,
+    numeric: Guid,
     owners: Vec<(&'static str, Guid)>,
-    post_id: Option<i32>,
+    protected: Option<&'static str>,
+    post_id: Arc<Mutex<i32>>,
     armed: Arc<std::sync::atomic::AtomicBool>,
     hold: Hold,
 }
 
 fn leaf(numeric: Option<&'static str>, owners: &[&'static str]) -> Leaf {
     Leaf {
-        numeric,
+        numeric: guid(numeric),
         owners: owners.iter().map(|n| (*n, guid(None))).collect(),
-        post_id: None,
+        protected: None,
+        post_id: Arc::new(Mutex::new(LEAF_ID)),
         armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         hold: no_hold(),
     }
@@ -315,7 +374,8 @@ impl Leaf {
 
     async fn serve(&self) -> Mock {
         use std::sync::atomic::Ordering;
-        let (numeric, owners, post_id) = (self.numeric, self.owners.clone(), self.post_id);
+        let (numeric, owners) = (self.numeric.clone(), self.owners.clone());
+        let (protected, post_id) = (self.protected, self.post_id.clone());
         let (armed, hold) = (self.armed.clone(), self.hold.clone());
         serve_with(move |method, path, _, _| {
             let ok = |v: Value| (200, v.to_string(), vec![]);
@@ -324,13 +384,17 @@ impl Leaf {
                 .map(|rest| rest.split('/').next().unwrap_or_default());
             let owner = subject.and_then(|s| owners.iter().find(|(n, _)| *n == s));
             let doc = |name: &str, id: i32, guid: Option<&str>| {
-                with_guid(
-                    json!({"subject":name,"version":1,"id":id,"schema":"\"int\""}),
-                    guid,
-                )
+                let mut doc = json!({"subject":name,"version":1,"id":id,"schema":"\"int\""});
+                if protected == Some(name) {
+                    doc["ruleSet"] = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD",
+                        "name":"enc","kind":"TRANSFORM","mode":"WRITEREAD"}]});
+                }
+                with_guid(doc, guid)
             };
             match (method, path, owner) {
-                ("GET", "/schemas/ids/7", _) => ok(with_guid(json!({"schema":"\"int\""}), numeric)),
+                ("GET", "/schemas/ids/7", _) => {
+                    ok(with_guid(json!({"schema":"\"int\""}), read(&numeric)))
+                }
                 ("GET", "/schemas/ids/2", _) => ok(json!({"schema":"\"string\"","guid":GUID_A})),
                 ("GET", p, _) if p.starts_with("/schemas/guids/") => (
                     403,
@@ -345,8 +409,8 @@ impl Leaf {
                     }
                     ok(doc(name, LEAF_ID, read(g)))
                 }
-                ("POST", _, Some((name, g))) if post_id.is_some() => {
-                    ok(doc(name, post_id.unwrap(), read(g)))
+                ("POST", p, Some((name, g))) if p == format!("/subjects/{name}") => {
+                    ok(doc(name, *post_id.lock().unwrap(), read(g)))
                 }
                 ("DELETE", p, Some(_)) if p.ends_with("/versions/1") => (200, "1".into(), vec![]),
                 ("DELETE", _, Some(_)) => (200, "[1]".into(), vec![]),
@@ -391,35 +455,18 @@ async fn a_second_owner_of_a_leaf_id_must_agree_on_its_guid() {
         let u = world.owner("u").clone();
         let server = world.serve().await;
         let reg = client(&server);
-        let (held_enc, held_dec) = id_codecs(&reg);
-        let first = leaf_encode(&held_enc).await.unwrap();
-        assert_eq!(leaf_decode(&held_dec).await.unwrap(), json!(5));
+        let held = HeldId::prepare(&reg, LEAF_ID, json!(5)).await;
         *u.lock().unwrap() = Some(second);
         reg.version(&Subject::new("u"), Version::Latest, false)
             .await
             .unwrap();
-        let (fresh_enc, fresh_dec) = id_codecs(&reg);
-        for (name, enc, dec) in [
-            ("held", &held_enc, &held_dec),
-            ("fresh", &fresh_enc, &fresh_dec),
-        ] {
-            let (e, d) = (leaf_encode(enc).await, leaf_decode(dec).await);
-            if fails {
-                assert_conflict(&e.unwrap_err());
-                assert_conflict(&d.unwrap_err());
-            } else {
-                assert_eq!(e.unwrap(), first, "{name}");
-                assert_eq!(d.unwrap(), json!(5), "{name}");
-            }
-        }
+        held.check(fails).await;
         if fails {
             reg.delete_version(&Subject::new("u"), Version::Number(1), false)
                 .await
                 .unwrap();
             *u.lock().unwrap() = None;
-            let (enc, dec) = id_codecs(&reg);
-            assert_eq!(leaf_encode(&enc).await.unwrap(), first, "after retirement");
-            assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
+            held.check(false).await;
         }
     }
 }
@@ -502,37 +549,54 @@ async fn retiring_a_provisional_owner_restores_the_codecs() {
         let world = leaf(None, &["u", "v"]);
         let server = world.serve().await;
         let reg = client(&server);
-        let (held_enc, held_dec) = id_codecs(&reg);
-        let first = leaf_encode(&held_enc).await.unwrap();
+        let held = HeldId::prepare(&reg, LEAF_ID, json!(5)).await;
         *world.owner("u").lock().unwrap() = Some(GUID_B);
         reg.version(&Subject::new("u"), Version::Latest, false)
             .await
             .unwrap();
-        assert_eq!(leaf_encode(&held_enc).await.unwrap(), first);
+        held.check(false).await;
         *world.owner("v").lock().unwrap() = Some(GUID_C);
         reg.version(&Subject::new("v"), Version::Latest, false)
             .await
             .unwrap();
-        assert_conflict(&leaf_encode(&held_enc).await.unwrap_err());
-        assert_conflict(&leaf_decode(&held_dec).await.unwrap_err());
-        let (fresh, _) = id_codecs(&reg);
-        assert_conflict(&leaf_encode(&fresh).await.unwrap_err());
+        held.check(true).await;
         reg.delete_version(&Subject::new(retire_first), Version::Number(1), false)
             .await
             .unwrap();
         *world.owner(retire_first).lock().unwrap() = None;
-        assert_eq!(
-            leaf_encode(&held_enc).await.unwrap(),
-            first,
-            "held {retire_first}"
-        );
-        let (fresh_enc, fresh_dec) = id_codecs(&reg);
-        assert_eq!(
-            leaf_encode(&fresh_enc).await.unwrap(),
-            first,
-            "fresh {retire_first}"
-        );
-        assert_eq!(leaf_decode(&fresh_dec).await.unwrap(), json!(5));
+        held.check(false).await;
+    }
+}
+
+/// Neither ID 5 nor dep@1 has a GUID. Only the unrelated subjects t and x
+/// associate the two different writers with these GUIDs.
+#[tokio::test]
+async fn provisional_guids_for_parent_and_import_must_not_collide() {
+    for (child, retire) in [(GUID_A, "t"), (GUID_A, "x"), (GUID_B, "x")] {
+        let d = dep(None);
+        let server = serve_world(owner(5, None, None), &d, "dep").await;
+        let reg = client(&server);
+        let held = HeldId::prepare(&reg, 5, record()).await;
+        *d.other.guid.lock().unwrap() = Some(GUID_A);
+        reg.version(&Subject::new("t"), Version::Latest, false)
+            .await
+            .unwrap();
+        held.check(false).await;
+        *d.x_guid.lock().unwrap() = Some(child);
+        reg.version(&Subject::new("x"), Version::Latest, false)
+            .await
+            .unwrap();
+        held.check(child == GUID_A).await;
+        reg.delete_version(&Subject::new(retire), Version::Number(1), false)
+            .await
+            .unwrap();
+        let removed = if retire == "t" {
+            &d.other.guid
+        } else {
+            &d.x_guid
+        };
+        *removed.lock().unwrap() = None;
+        held.check(false).await;
     }
 }
 
@@ -562,53 +626,135 @@ async fn retiring_the_only_source_of_an_imports_guid_restores_the_parent() {
     assert_eq!(enc.encode(&fresh, &record()).unwrap().bytes, first, "fresh");
 }
 
-/// A lookup whose reply names another ID is rejected, but the cached version
-/// keeps its owner GUID: a fresh ID codec whose numeric document says B still
-/// conflicts with A until the version itself is retired.
+/// The ID endpoint for the import is denied. Disproving x@1 via the global
+/// document withdraws its claim without expiring the parent's numeric proof.
+#[tokio::test]
+async fn a_held_import_forgets_a_withdrawn_owner() {
+    use kaf_testkit::registry::{route, serve};
+
+    let get = |path: &str, doc: Value| route("GET", path, 200, &doc.to_string());
+    let global = format!("/schemas/guids/{GUID_A}");
+    let server = serve(vec![
+        get(
+            "/schemas/ids/5",
+            json!({"schema":ROOT,"references":[{"name":"D","subject":"dep","version":1}]}),
+        ),
+        get(
+            "/subjects/dep/versions/1",
+            json!({"subject":"dep","version":1,"id":DEP_ID,"schema":DEP}),
+        ),
+        get(
+            "/subjects/x/versions/1",
+            json!({"subject":"x","version":1,"id":DEP_ID,"schema":DEP,"guid":GUID_A}),
+        ),
+        route(
+            "GET",
+            "/schemas/ids/3",
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        ),
+        get(&global, json!({"schema":DEP_OTHER,"guid":GUID_A})),
+    ])
+    .await;
+    let reg = client(&server);
+    reg.version(&Subject::new("x"), Version::Number(1), false)
+        .await
+        .unwrap();
+    let held = HeldId::prepare(&reg, 5, record()).await;
+    reg.schema_by_guid(GUID_A.parse().unwrap()).await.unwrap();
+    held.check(true).await;
+    let selector = SchemaSelector::parse("x@1", None).unwrap();
+    let err = held
+        .enc
+        .resolve("t", &selector, false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting writer schemas"),
+        "{err}"
+    );
+    assert_eq!(server.recorded.count("GET", "/subjects/x/versions/1"), 1);
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/3"), 1);
+    held.check(false).await;
+}
+
+/// A rejected lookup naming ID 8 retires POST-only evidence, but not a
+/// numbered GET. That claim lasts until deletion or explicit disproof.
 #[tokio::test]
 async fn a_rejected_lookup_keeps_the_cached_owner_guid() {
-    for rejected in [false, true] {
-        let mut world = leaf(Some(GUID_B), &["s"]);
-        world.post_id = Some(if rejected { 8 } else { LEAF_ID });
+    for (cached, rejected, disprove) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let world = leaf(Some(GUID_B), &["s"]);
         *world.owner("s").lock().unwrap() = Some(GUID_A);
         let server = world.serve().await;
         let reg = client(&server);
         let s = Subject::new("s");
-        reg.version(&s, Version::Number(1), false).await.unwrap();
-        let mut schema = NewSchema::new(SchemaType::Avro, "\"int\"");
-        schema.references.clear();
+        let schema = NewSchema::new(SchemaType::Avro, "\"int\"");
+        if cached {
+            reg.version(&s, Version::Number(1), false).await.unwrap();
+        } else {
+            let post = reg.lookup(&s, &schema, false).await.unwrap();
+            assert_eq!(post.id, LEAF_ID);
+            assert_eq!(post.guid.as_deref(), Some(GUID_A));
+        }
+        if rejected {
+            *world.post_id.lock().unwrap() = 8;
+        }
         let looked = reg.lookup(&s, &schema, false).await;
-        assert_eq!(looked.is_err(), rejected, "{looked:?}");
+        if rejected {
+            assert!(
+                matches!(&looked, Err(RegistryError::WriterConflict(slot)) if slot == "s@1"),
+                "{looked:?}"
+            );
+        } else {
+            assert_eq!(looked.unwrap().id, LEAF_ID);
+        }
+        if cached || !rejected {
+            let (enc, dec) = id_codecs(&reg);
+            assert_conflict(&leaf_encode(&enc).await.unwrap_err());
+            assert_conflict(&leaf_decode(&dec).await.unwrap_err());
+            if disprove {
+                let selector = SchemaSelector::parse("s@1", None).unwrap();
+                let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+                assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+            } else {
+                reg.delete_version(&s, Version::Number(1), false)
+                    .await
+                    .unwrap();
+                *world.owner("s").lock().unwrap() = None;
+            }
+        }
         let (enc, dec) = id_codecs(&reg);
-        let (e, d) = (leaf_encode(&enc).await, leaf_decode(&dec).await);
-        assert!(
-            e.is_err() && d.is_err(),
-            "rejected={rejected}: {e:?} / {d:?}"
-        );
-        assert_conflict(&e.unwrap_err());
-        assert_conflict(&d.unwrap_err());
-        reg.delete_version(&s, Version::Number(1), false)
-            .await
-            .unwrap();
-        *world.owner("s").lock().unwrap() = None;
-        let (enc, dec) = id_codecs(&reg);
-        assert!(
-            leaf_encode(&enc).await.is_ok(),
-            "retired, rejected={rejected}"
-        );
+        leaf_encode(&enc).await.unwrap();
         assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
+        assert_eq!(
+            server.recorded.count("GET", "/subjects/s/versions/1"),
+            usize::from(cached)
+        );
+        if disprove {
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+        }
     }
 }
 
-/// A globally disproved version claim stops vetoing ID reads (with the GUID
-/// endpoint denied), and rejecting one claim keeps the peer's: with a second
-/// live owner the numeric document must still agree with it until that peer
-/// alone is retired.
+/// Rejecting v keeps its peer u's veto and any protection reported only by v.
+/// A GUID-less ID lets v reach the global comparison even with a peer present.
 #[tokio::test]
 async fn a_disproved_claim_is_withdrawn_alone() {
-    for (peer, numeric) in [(false, None), (true, Some(GUID_C))] {
+    for (peer, numeric, protected) in [
+        (false, None, false),
+        (true, Some(GUID_C), false),
+        (true, None, false),
+        (true, None, true),
+    ] {
         let owners: &[&'static str] = if peer { &["v", "u"] } else { &["v"] };
-        let world = leaf(numeric, owners);
+        let mut world = leaf(numeric, owners);
+        world.protected = protected.then_some("v");
         // Owner v claims A for the int; ID 2 certifies A as a string.
         *world.owner("v").lock().unwrap() = Some(GUID_A);
         if peer {
@@ -617,8 +763,9 @@ async fn a_disproved_claim_is_withdrawn_alone() {
         let server = world.serve().await;
         let reg = client(&server);
         let (enc, _) = id_codecs(&reg);
-        let string = SchemaSelector::parse("id:2", None).unwrap();
-        enc.resolve("t", &string, false, None).await.unwrap();
+        enc.resolve("t", &SchemaSelector::Id(2), false, None)
+            .await
+            .unwrap();
         if peer {
             reg.version(&Subject::new("u"), Version::Latest, false)
                 .await
@@ -626,24 +773,61 @@ async fn a_disproved_claim_is_withdrawn_alone() {
         }
         let rejected = enc
             .resolve("t", &SchemaSelector::parse("v", None).unwrap(), false, None)
-            .await;
-        assert!(rejected.is_err(), "the global writer disproves v@1");
-        let (fresh, dec) = id_codecs(&reg);
-        let result = leaf_encode(&fresh).await;
+            .await
+            .unwrap_err();
+        if numeric.is_some() {
+            assert!(
+                rejected.to_string().contains("mismatched schema GUIDs"),
+                "{rejected}"
+            );
+        } else {
+            assert!(
+                matches!(rejected.registry(), Some(RegistryError::InvalidResponse { url, message })
+                    if url.ends_with(&format!("/schemas/guids/{GUID_A}"))
+                    && message.contains("conflicting writers for the same schema GUID")),
+                "{rejected}"
+            );
+        }
         if peer {
-            // u still claims B while the numeric document says C.
-            assert_conflict(&result.unwrap_err());
-            assert_conflict(&leaf_decode(&dec).await.unwrap_err());
+            // u still claims B while the refilled numeric document says C.
+            *world.numeric.lock().unwrap() = Some(GUID_C);
+            let (fresh, dec) = id_codecs(&reg);
+            assert_conflict(&leaf_encode(&fresh).await.unwrap_err());
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+            if protected {
+                let err = leaf_decode(&dec).await.unwrap_err();
+                assert!(
+                    matches!(&err, CodecError::EncryptedFrame { message, masked }
+                        if message.contains("cannot verify protected writer schema")
+                        && masked.value == "<encrypted>"),
+                    "{err}"
+                );
+            } else {
+                assert_conflict(&leaf_decode(&dec).await.unwrap_err());
+            }
             reg.delete_version(&Subject::new("u"), Version::Number(1), false)
                 .await
                 .unwrap();
             *world.owner("u").lock().unwrap() = None;
-            let (fresh, dec) = id_codecs(&reg);
-            assert!(leaf_encode(&fresh).await.is_ok(), "peer retired");
-            assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
-        } else {
-            assert!(result.is_ok(), "{result:?}");
-            assert_eq!(leaf_decode(&dec).await.unwrap(), json!(5));
         }
+        let (fresh, dec) = id_codecs(&reg);
+        let writer = fresh
+            .resolve("t", &SchemaSelector::Id(LEAF_ID), false, None)
+            .await
+            .unwrap();
+        assert_eq!(writer.info.guid.as_deref(), peer.then_some(GUID_C));
+        fresh.encode(&writer, &json!(5)).unwrap();
+        let error = fresh
+            .encode(&writer, &json!("private-123"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.contains("protected input"), protected, "{error}");
+        assert_eq!(error.contains("private-123"), !protected, "{error}");
+        let expected = if protected {
+            json!("<encrypted>")
+        } else {
+            json!(5)
+        };
+        assert_eq!(leaf_decode(&dec).await.unwrap(), expected);
     }
 }

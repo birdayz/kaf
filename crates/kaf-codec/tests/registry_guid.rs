@@ -83,10 +83,10 @@ fn assert_int(enc: &Encoder, writer: &EncodeSchema, id: Option<i32>, header: &'s
     assert_eq!(frame.header, Some((header, wire::header_value(guid))));
 }
 
-fn assert_order(enc: &Encoder, writer: &EncodeSchema) {
-    assert_eq!(writer.info.id, Some(7));
+fn assert_order(enc: &Encoder, writer: &EncodeSchema, id: Option<i32>, field: &str) {
+    assert_eq!(writer.info.id, id);
     assert_eq!(writer.info.guid.as_deref(), Some(GUID));
-    let frame = enc.encode(writer, &json!({"price":{"n":42}})).unwrap();
+    let frame = enc.encode(writer, &json!({(field):{"n":42}})).unwrap();
     assert_eq!(frame.bytes, [0x54]);
     let guid = wire::SchemaId::Guid(GUID.parse().unwrap());
     assert_eq!(
@@ -458,7 +458,7 @@ async fn a_late_guid_reply_interprets_relative_imports_in_the_verified_owner() {
         } else {
             assert_guid_conflict(&late.unwrap_err());
         }
-        assert_order(&enc, &writer);
+        assert_order(&enc, &writer, Some(7), "price");
         assert_gets(&server, &[version, id, &path, dependency, &path]);
     }
 }
@@ -516,7 +516,7 @@ async fn a_guid_get_can_win_after_denial_but_before_numeric_certification() {
         assert_eq!(winner.schema, expected["schema"]);
         assert_eq!(json!(winner.references), expected["references"]);
         if agrees {
-            assert_order(&enc, &result.unwrap());
+            assert_order(&enc, &result.unwrap(), Some(7), "price");
         } else {
             assert_guid_conflict(result.unwrap_err().registry().unwrap());
         }
@@ -679,7 +679,8 @@ async fn direct_id_and_guid_selectors_compare_imported_avro_names_typed() {
     let guid_path = format!("/schemas/guids/{GUID}");
     for changed in [false, true] {
         for id_first in [true, false] {
-            let by_guid = order("shop.Amount", if changed { "cost" } else { "price" });
+            let field = if changed { "cost" } else { "price" };
+            let by_guid = order("shop.Amount", field);
             let by_id = order("Amount", "price");
             let server = serve(vec![
                 route("GET", &guid_path, 200, &by_guid.to_string()),
@@ -694,25 +695,26 @@ async fn direct_id_and_guid_selectors_compare_imported_avro_names_typed() {
             .await;
             let reg = client(&server);
             let enc = encoder(&reg);
-            let guid = GUID.parse().unwrap();
-            let selectors = [SchemaSelector::Id(7), SchemaSelector::Guid(guid)];
-            let mut order_of = vec![0, 1];
-            if !id_first {
-                order_of.reverse();
-            }
-            let mut writers = Vec::new();
-            for i in order_of {
-                writers.push(enc.resolve("t", &selectors[i], false, None).await);
-            }
-            let case = format!("changed={changed} id_first={id_first}");
+            let id = SchemaSelector::Id(7);
+            let guid = SchemaSelector::Guid(GUID.parse().unwrap());
+            let numeric = enc.resolve("t", &id, false, None);
+            let global = enc.resolve("t", &guid, false, None);
+            let (numeric, global) = if id_first {
+                (numeric.await, global.await)
+            } else {
+                let global = global.await;
+                (numeric.await, global)
+            };
+            // The GUID-only writer stands on its own, even after an ID dispute.
+            assert_order(&enc, &global.unwrap(), None, field);
             if changed {
-                assert!(writers.iter().any(Result::is_err), "{case}");
-                continue;
-            }
-            let row = json!({"price":{"n":42}});
-            for writer in writers {
-                let writer = writer.unwrap_or_else(|e| panic!("{case}: {e}"));
-                assert_eq!(enc.encode(&writer, &row).unwrap().bytes, [0x54], "{case}");
+                let err = numeric.unwrap_err();
+                assert!(
+                    err.to_string().contains("conflicting writer schemas"),
+                    "id_first={id_first}: {err}"
+                );
+            } else {
+                assert_order(&enc, &numeric.unwrap(), Some(7), "price");
             }
         }
     }

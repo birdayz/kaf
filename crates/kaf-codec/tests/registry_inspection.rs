@@ -818,6 +818,21 @@ async fn an_unpinned_post_reply_is_not_a_usable_registration_or_lookup() {
     assert_eq!(server.recorded.requests.lock().unwrap().len(), 3);
 }
 
+const OWNERS: &str = "/schemas/ids/7/versions";
+const OWNER_LIST: &str = r#"[{"subject":"orders","version":2}]"#;
+
+async fn check_details(inspection: kaf_codec::registry::SchemaInspection<'_>, subject: &str) {
+    assert_eq!(inspection.id(), Some(7));
+    let details = inspection.details().await.unwrap();
+    assert_eq!(details.id, Some(7));
+    let owners = details.subjects.unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(
+        (owners[0].subject.as_str(), owners[0].version),
+        (subject, 2)
+    );
+}
+
 /// The GUID and ID endpoints may spell one writer differently. Inspecting
 /// either way, cold or after a codec used the ID, accepts the equivalent
 /// spelling and keeps the held encoder; a changed writer is refused.
@@ -825,57 +840,350 @@ async fn an_unpinned_post_reply_is_not_a_usable_registration_or_lookup() {
 async fn inspection_accepts_an_equivalent_spelling_across_id_and_guid() {
     let guid = G.parse().unwrap();
     for (global_text, agrees) in [("{ }", true), ("false", false)] {
-        for step in ["guid", "warm_guid", "id_after_guid"] {
+        for (by_id, warm) in [(false, false), (false, true), (true, false), (true, true)] {
             let global = json!({"guid":G,"id":7,"schemaType":"JSON","schema":global_text});
             let local = json!({"guid":G,"schemaType":"JSON","schema":"{}"});
             let server = serve(vec![
                 route("GET", GLOBAL, 200, &global.to_string()),
                 route("GET", LOCAL, 200, &local.to_string()),
-                route("GET", "/schemas/ids/7/versions", 200, "[]"),
+                route("GET", OWNERS, 200, OWNER_LIST),
             ])
             .await;
             let reg = client(&server);
             let enc = encoder(&reg);
-            let case = format!("{global_text} {step}");
-            let held = if step == "warm_guid" {
-                Some(
-                    enc.resolve("t", &SchemaSelector::Id(7), false, None)
-                        .await
-                        .map_err(|e| e.to_string()),
-                )
+            let held = if warm {
+                let result = enc.resolve("t", &SchemaSelector::Id(7), false, None).await;
+                if agrees {
+                    Some(result.unwrap())
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("conflicting writer schemas")
+                    );
+                    None
+                }
             } else {
                 None
             };
-            let inspected = match step {
-                "id_after_guid" => {
-                    let first = reg.schema_by_guid(guid).await;
-                    assert!(first.is_ok(), "{case}");
-                    reg.inspect_id(".", 7)
-                        .await
-                        .map(|i| i.id())
-                        .map_err(|e| e.to_string())
-                }
-                _ => reg
-                    .inspect_guid(guid, ".")
+            let inspected = if by_id {
+                reg.schema_by_guid(guid).await.unwrap();
+                reg.inspect_id(".", 7)
                     .await
-                    .map(|i| i.id())
-                    .map_err(|e| e.to_string()),
+                    .map_err(kaf_codec::CodecError::from)
+            } else {
+                reg.inspect_guid(guid, ".").await
             };
             if agrees {
-                assert_eq!(inspected, Ok(Some(7)), "{case}");
-                if let Some(held) = held {
-                    let writer = held.unwrap();
-                    assert!(enc.encode(&writer, &json!({"a":1})).is_ok(), "{case}");
+                check_details(inspected.unwrap(), "orders").await;
+                assert_eq!(reg.schema_by_id(".", 7).await.unwrap().schema, "{}");
+                if let Some(writer) = held {
+                    enc.encode(&writer, &json!({"a":1})).unwrap();
                 }
-            } else if let Some(Ok(writer)) = held {
-                // A contradiction retires the numeric writer or the inspection.
-                assert!(
-                    inspected.is_err() || enc.encode(&writer, &json!({"a":1})).is_err(),
-                    "{case}"
-                );
+                assert_eq!(server.recorded.count("GET", LOCAL), 1);
             } else {
-                assert!(inspected.is_err() || step == "id_after_guid", "{case}");
+                let err = inspected.err().expect("accepted a different JSON writer");
+                let expected = if by_id {
+                    "conflicting writers for the same schema GUID"
+                } else {
+                    "conflicting writer schemas"
+                };
+                assert!(err.to_string().contains(expected), "{err}");
+                let reads = server.recorded.count("GET", LOCAL);
+                assert!(reg.schema_by_id(".", 7).await.is_err());
+                assert_eq!(server.recorded.count("GET", LOCAL), reads + 1);
+            }
+            assert_eq!(server.recorded.count("GET", GLOBAL), 1);
+            assert_eq!(server.recorded.count("GET", OWNERS), usize::from(agrees));
+        }
+    }
+}
+
+fn order(ty: &str, subject: &str) -> Value {
+    let schema = json!({"type":"record","name":"Order","namespace":"shop",
+        "fields":[{"name":"price","type":ty}]});
+    json!({"guid":G,"schema":schema.to_string(),"references":[
+        {"name":"shop.Amount","subject":subject,"version":1}
+    ]})
+}
+
+fn amount(subject: &str) -> String {
+    json!({"subject":subject,"id":2,"version":1,"schema":avro("shop.Amount","int")}).to_string()
+}
+
+#[tokio::test]
+async fn inspection_resolves_avro_imports_only_to_compare_different_spellings() {
+    const DEP: &str = "/subjects/amount/versions/1";
+    for (exact, warm) in [(true, false), (true, true), (false, false), (false, true)] {
+        for by_id in [false, true] {
+            let local = order("Amount", "amount");
+            let mut global = order(if exact { "Amount" } else { "shop.Amount" }, "amount");
+            global["id"] = json!(7);
+            // A previously compiled subject can certify yet another spelling,
+            // even when the two endpoints being inspected are identical.
+            let mut subject = order("shop.Amount", "amount");
+            subject["id"] = json!(7);
+            subject["subject"] = json!("orders");
+            subject["version"] = json!(2);
+            let dependency = if exact && !warm {
+                route(
+                    "GET",
+                    DEP,
+                    403,
+                    r#"{"error_code":40301,"message":"Forbidden"}"#,
+                )
+            } else {
+                route("GET", DEP, 200, &amount("amount"))
+            };
+            let server = serve(vec![
+                route("GET", GLOBAL, 200, &global.to_string()),
+                route("GET", LOCAL, 200, &local.to_string()),
+                route("GET", OWNERS, 200, OWNER_LIST),
+                route(
+                    "GET",
+                    "/subjects/orders/versions/2",
+                    200,
+                    &subject.to_string(),
+                ),
+                dependency,
+                route("DELETE", DEP, 200, "1"),
+            ])
+            .await;
+            let reg = client(&server);
+            if warm {
+                let selector = SchemaSelector::parse("orders@2", None).unwrap();
+                encoder(&reg)
+                    .resolve("t", &selector, false, None)
+                    .await
+                    .unwrap();
+            }
+            let guid = G.parse().unwrap();
+            let inspection = if by_id {
+                reg.schema_by_guid(guid).await.unwrap();
+                reg.inspect_id(".", 7).await.unwrap()
+            } else {
+                reg.inspect_guid(guid, ".").await.unwrap()
+            };
+            check_details(inspection, "orders").await;
+            assert_eq!(
+                reg.schema_by_id(".", 7).await.unwrap().schema,
+                local["schema"]
+            );
+            if !exact {
+                let pending = if by_id {
+                    reg.inspect_id(".", 7).await.unwrap()
+                } else {
+                    reg.inspect_guid(guid, ".").await.unwrap()
+                };
+                reg.delete_version(&Subject::new("amount"), Version::Number(1), false)
+                    .await
+                    .unwrap();
+                assert!(matches!(pending.details().await,
+                    Err(RegistryError::InvalidResponse { ref message, .. }) if message.contains("subject version")));
+            }
+            for (path, count) in [
+                (DEP, usize::from(!exact || warm)),
+                (GLOBAL, 1),
+                (LOCAL, 1),
+                (OWNERS, 1),
+            ] {
+                assert_eq!(server.recorded.count("GET", path), count, "{path}");
             }
         }
+    }
+}
+
+fn assert_owner_conflict<T>(result: Result<T, RegistryError>) {
+    assert!(matches!(result, Err(RegistryError::WriterConflict(pin)) if pin == "schema GUID"));
+}
+
+/// The second owner appears while a list is in flight. Its differently
+/// spelled Avro writer needs the import to establish that it matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_rechecks_matching_owners_and_recovers_after_retirement() {
+    const OTHER: &str = "02020202-0202-0202-0202-020202020202";
+    const DEP: &str = "/subjects/amount/versions/1";
+    for numeric_guid in [false, true] {
+        for (first, last) in [("u", "v"), ("v", "u")] {
+            let (gate, hold) = response_gate();
+            let server = serve_with(move |method, path, _, _| {
+                let mut doc = order("Amount", "amount");
+                match (method, path) {
+                    ("GET", LOCAL) => {
+                        if !numeric_guid {
+                            doc.as_object_mut().unwrap().remove("guid");
+                        }
+                    }
+                    ("GET", GLOBAL) => doc["id"] = json!(7),
+                    ("GET", "/subjects/u/versions/1" | "/subjects/v/versions/1") => {
+                        if path.contains("/v/") {
+                            doc = order("shop.Amount", "amount");
+                            doc["guid"] = json!(OTHER);
+                            doc["subject"] = json!("v");
+                        } else {
+                            doc["subject"] = json!("u");
+                        }
+                        doc["id"] = json!(7);
+                        doc["version"] = json!(1);
+                    }
+                    ("GET", DEP) => return (200, amount("amount"), vec![]),
+                    ("GET", OWNERS) => {
+                        hold();
+                        return (200, OWNER_LIST.into(), vec![]);
+                    }
+                    ("DELETE", "/subjects/u/versions/1" | "/subjects/v/versions/1") => {
+                        doc = json!(1)
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                }
+                (200, doc.to_string(), vec![])
+            })
+            .await;
+            let reg = client(&server);
+            let guid = G.parse().unwrap();
+            let v1 = Version::Number(1);
+            reg.version(&Subject::new("u"), v1, false).await.unwrap();
+            let pending = if numeric_guid {
+                reg.inspect_guid(guid, ".").await.unwrap()
+            } else {
+                reg.inspect_id(".", 7).await.unwrap()
+            };
+            let before_list = reg.inspect_id_with_fallback(".", 7).await.unwrap();
+            assert_eq!(server.recorded.count("GET", DEP), 0);
+            let (during_list, ()) = tokio::join!(pending.details(), async {
+                gate.started().await;
+                reg.version(&Subject::new("v"), v1, false).await.unwrap();
+                gate.release();
+            });
+            assert_owner_conflict(during_list);
+            assert_owner_conflict(before_list.details().await);
+            assert_owner_conflict(reg.inspect_id(".", 7).await);
+            assert_owner_conflict(reg.schema_by_id_any_context(7).await);
+            if numeric_guid {
+                assert!(matches!(reg.inspect_guid(guid, ".").await,
+                    Err(kaf_codec::CodecError::Registry(RegistryError::WriterConflict(pin))) if pin == "schema GUID"));
+            }
+            assert_eq!(server.recorded.count("GET", OWNERS), 1);
+            reg.delete_version(&Subject::new(first), v1, false)
+                .await
+                .unwrap();
+            let remaining = reg.schema_by_id(".", 7).await;
+            if numeric_guid && last == "v" {
+                assert_owner_conflict(remaining);
+            } else {
+                assert_eq!(
+                    remaining.unwrap().guid.as_deref(),
+                    numeric_guid.then_some(G)
+                );
+            }
+            reg.delete_version(&Subject::new(last), v1, false)
+                .await
+                .unwrap();
+            let restored = if numeric_guid {
+                reg.inspect_guid(guid, ".").await.unwrap()
+            } else {
+                reg.inspect_id(".", 7).await.unwrap()
+            };
+            check_details(restored, "orders").await;
+            for (path, count) in [
+                (LOCAL, 1),
+                (GLOBAL, usize::from(numeric_guid)),
+                (DEP, 1),
+                (OWNERS, 2),
+            ] {
+                assert_eq!(server.recorded.count("GET", path), count, "{path}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn inspection_does_not_dispute_a_numeric_id_for_an_owners_global_conflict() {
+    let server = serve(vec![
+        route("GET", LOCAL, 200, r#"{"schemaType":"JSON","schema":"{}"}"#),
+        route(
+            "GET",
+            GLOBAL,
+            200,
+            r#"{"schemaType":"JSON","schema":"false"}"#,
+        ),
+        route(
+            "GET",
+            "/subjects/u/versions/1",
+            200,
+            &json!({"subject":"u","version":1,"id":7,"guid":G,"schemaType":"JSON","schema":"{ }"})
+                .to_string(),
+        ),
+        route("DELETE", "/subjects/u/versions/1", 200, "1"),
+        route("GET", OWNERS, 200, OWNER_LIST),
+    ])
+    .await;
+    let reg = client(&server);
+    let owner = Subject::new("u");
+    reg.version(&owner, Version::Number(1), false)
+        .await
+        .unwrap();
+    let pending = reg.inspect_id(".", 7).await.unwrap();
+    reg.schema_by_guid(G.parse().unwrap()).await.unwrap();
+    assert_owner_conflict(pending.details().await);
+    assert_owner_conflict(reg.inspect_id(".", 7).await);
+    reg.delete_version(&owner, Version::Number(1), false)
+        .await
+        .unwrap();
+    check_details(reg.inspect_id(".", 7).await.unwrap(), "orders").await;
+    assert_eq!(server.recorded.count("GET", LOCAL), 1);
+    assert_eq!(server.recorded.count("GET", OWNERS), 1);
+}
+
+#[tokio::test]
+async fn numeric_inspection_compares_bindings_in_the_verified_and_local_contexts() {
+    let a = "/contexts/.a/schemas/ids/7";
+    let b = "/contexts/.b/schemas/ids/7";
+    let dep = "/subjects/:.a:amount/versions/1";
+    for binding in [None, Some(":.a:amount"), Some("amount")] {
+        let (mut verified, local) = match binding {
+            None => (
+                json!({"guid":G,"schemaType":"JSON","schema":"{}"}),
+                json!({"guid":G,"schemaType":"JSON","schema":"{ }"}),
+            ),
+            Some(subject) => (order("shop.Amount", "amount"), order("Amount", subject)),
+        };
+        verified["id"] = json!(7);
+        let server = serve(vec![
+            route("GET", GLOBAL, 200, &verified.to_string()),
+            route("GET", a, 200, &verified.to_string()),
+            route("GET", b, 200, &local.to_string()),
+            route("GET", &format!("{b}/versions"), 200, OWNER_LIST),
+            route("GET", dep, 200, &amount(":.a:amount")),
+        ])
+        .await;
+        let reg = client(&server);
+        assert_eq!(
+            reg.inspect_guid(G.parse().unwrap(), ".a")
+                .await
+                .unwrap()
+                .id(),
+            Some(7)
+        );
+        let inspected = reg.inspect_id_with_fallback(".b", 7).await;
+        if binding == Some("amount") {
+            assert!(
+                matches!(inspected, Err(RegistryError::InvalidResponse { ref message, .. }) if message.contains("schema GUID"))
+            );
+        } else {
+            check_details(inspected.unwrap(), ":.b:orders").await;
+        }
+        assert_eq!(
+            server.recorded.count("GET", dep),
+            usize::from(binding == Some(":.a:amount"))
+        );
+        assert_eq!(
+            server
+                .recorded
+                .count("GET", "/subjects/:.b:amount/versions/1"),
+            0
+        );
+        assert_eq!(server.recorded.count("GET", b), 1);
     }
 }

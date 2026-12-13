@@ -10,7 +10,7 @@ pub struct SchemaInspection<'a> {
     context: String,
     read: Option<NumericRead>,
     schema: Arc<Schema>,
-    typed: Option<TypedWriter>,
+    typed: Option<Box<crate::compiled::AliasProof>>,
 }
 
 /// A consistent snapshot. Lack of permission to list subjects need not hide
@@ -49,17 +49,8 @@ impl RegistryClient {
         read: NumericRead,
         schema: Arc<Schema>,
     ) -> Result<SchemaInspection<'_>, RegistryError> {
-        // A differently spelled global document is compared as a typed writer
-        // with its pinned imports, resolved only when the cached pair differs.
-        let typed = if self.numeric_needs_typed(&read, &schema) {
-            let (imports, proof) =
-                Box::pin(self.resolve_tracked(&schema.references, &read.context)).await?;
-            proof.check()?;
-            Some(TypedWriter::new(schema.binding(), imports.into(), true))
-        } else {
-            None
-        };
-        self.inspect_numeric(&read, typed.as_ref())?;
+        let mut typed = None;
+        self.inspect_numeric(&read, &schema, &mut typed).await?;
         Ok(SchemaInspection {
             registry: self,
             context: read.context.clone(),
@@ -77,24 +68,30 @@ impl RegistryClient {
     ) -> Result<SchemaInspection<'_>, CodecError> {
         let mut context = parse_context(context).map_err(CodecError::Usage)?;
         let mut schema = self.schema_by_guid(guid).await?;
-        let read =
-            Compiled::verify_guid(self, guid, Arc::make_mut(&mut schema), false, &mut context)
-                .await?;
+        let (read, mut typed) = Compiled::verify_guid_writer(
+            self,
+            guid,
+            Arc::make_mut(&mut schema),
+            false,
+            &mut context,
+        )
+        .await?;
         if let Some(read) = &read {
-            // The ID and GUID documents may spell one writer differently: carry
-            // the GUID document's typed form (with its pinned imports) so the
-            // numeric comparison accepts equivalents.
-            let (imports, proof) = self.resolve_tracked(&schema.references, &context).await?;
-            proof.check()?;
-            let typed = TypedWriter::new(schema.binding(), imports.into(), true);
-            self.confirm_writer(read, None, Some(&typed), &schema)?;
+            self.inspect_numeric(read, &schema, &mut typed).await?;
+            // Exact bindings need no import access. Only a resolved comparison
+            // can stand in for a later spelling difference during details().
+            let writer = typed
+                .as_ref()
+                .map(|proof| proof.writer.clone())
+                .unwrap_or_else(|| TypedWriter::new(schema.binding(), Arc::default(), true));
+            self.confirm_writer(read, None, &writer, &schema)?;
         }
         Ok(SchemaInspection {
             registry: self,
             context,
             read,
             schema,
-            typed: None,
+            typed,
         })
     }
 }
@@ -124,11 +121,13 @@ impl SchemaInspection<'_> {
     /// only after the same checks as any other outcome: the ID's revision
     /// must be unchanged and the numeric read still current.
     pub async fn details_within(
-        self,
+        mut self,
         budget: Option<std::time::Duration>,
     ) -> Result<SchemaDetails, RegistryError> {
         let subjects = if let Some(read) = &self.read {
-            self.registry.inspect_numeric(read, self.typed.as_ref())?;
+            self.registry
+                .inspect_numeric(read, &self.schema, &mut self.typed)
+                .await?;
             let revision = self.registry.subjects_revision(&read.context);
             let listing = self.registry.subjects_for_id(&read.context, read.id);
             let result = match budget {
@@ -142,7 +141,9 @@ impl SchemaInspection<'_> {
                         })
                     }),
             };
-            self.registry.inspect_numeric(read, self.typed.as_ref())?;
+            self.registry
+                .inspect_numeric(read, &self.schema, &mut self.typed)
+                .await?;
             if revision != self.registry.subjects_revision(&read.context) {
                 return Err(self.registry.invalid(
                     &[

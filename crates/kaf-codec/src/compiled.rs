@@ -10,6 +10,19 @@ use crate::registry::{
     VersionProof,
 };
 
+// Exact bindings need no import reads. Keep the typed witness of a spelling
+// difference for inspections that will recheck the same pair.
+pub(crate) struct AliasProof {
+    pub(crate) writer: TypedWriter,
+    pub(crate) versions: VersionProof,
+}
+
+enum AliasMatch {
+    Exact,
+    Equivalent(Box<AliasProof>),
+    Different,
+}
+
 /// A schema ready to decode/encode.
 #[derive(Debug)]
 pub enum Compiled {
@@ -92,12 +105,24 @@ impl Compiled {
         numeric: bool,
         context: &mut String,
     ) -> Result<Option<NumericRead>, CodecError> {
+        Self::verify_guid_writer(reg, guid, schema, numeric, context)
+            .await
+            .map(|(read, _)| read)
+    }
+
+    pub(crate) async fn verify_guid_writer(
+        reg: &RegistryClient,
+        guid: uuid::Uuid,
+        schema: &mut Schema,
+        numeric: bool,
+        context: &mut String,
+    ) -> Result<(Option<NumericRead>, Option<Box<AliasProof>>), CodecError> {
         let id = schema.id.take();
         let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
         // schema_by_guid already validated and filled the global GUID.
         debug_assert!(matches(schema));
         let Some(id) = id else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let required = numeric
             || schema
@@ -108,7 +133,7 @@ impl Compiled {
             Ok((read, s)) if matches(&s) => (read, s),
             // Without local references, a GUID frame is self-sufficient.
             // Do not attribute another context's subjects to this schema.
-            _ if !required => return Ok(None),
+            _ if !required => return Ok((None, None)),
             Err(e) => return Err(e.into()),
             Ok((read, _)) => {
                 return Err(CodecError::Usage(format!(
@@ -124,14 +149,17 @@ impl Compiled {
         reg.protect_input(context, Some(id), Some(guid), false);
         let aliases = [&*destination];
         let same = Self::aliases_agree(reg, context, schema, &aliases, None).await;
-        let disputed = matches!(same, Ok(false));
+        let disputed = matches!(same, Ok(AliasMatch::Different));
         let result = Self::reconcile(schema, &aliases, disputed);
         if result.is_err() {
             reg.reject_writer(&read, disputed, None);
         }
         result?;
-        same?;
-        Ok(Some(read))
+        let typed = match same? {
+            AliasMatch::Equivalent(writer) => Some(writer),
+            _ => None,
+        };
+        Ok((Some(read), typed))
     }
 
     fn guid(schema: &Schema) -> Result<Option<uuid::Uuid>, CodecError> {
@@ -214,7 +242,7 @@ impl Compiled {
         // establish a new link. Reconcile rules even on an identity error.
         let agreed = Self::agreed_guid(guid, &aliases);
         let same = Self::aliases_agree(reg, context, schema, &aliases, documents).await;
-        let disputed = matches!(same, Ok(false));
+        let disputed = matches!(same, Ok(AliasMatch::Different));
         let result = Self::reconcile(schema, &aliases, disputed);
         let protected = protected || Contract::enabled(schema.rule_set.as_ref());
         let alias = agreed.as_ref().ok().copied().flatten();
@@ -247,18 +275,18 @@ impl Compiled {
         schema: &Schema,
         aliases: &[&Schema],
         documents: Option<&[ResolvedReference]>,
-    ) -> Result<bool, CodecError> {
+    ) -> Result<AliasMatch, CodecError> {
         if aliases
             .iter()
             .all(|other| schema.same_writer_in(context, other))
         {
-            return Ok(true);
+            return Ok(AliasMatch::Exact);
         }
         if aliases.iter().any(|other| {
             schema.schema_type != other.schema_type
                 || !crate::registry::same_bindings(context, &schema.references, &other.references)
         }) {
-            return Ok(false);
+            return Ok(AliasMatch::Different);
         }
         let (imports, proof) = match documents {
             Some(known) => (known.into(), None),
@@ -271,10 +299,13 @@ impl Compiled {
         let same = aliases
             .iter()
             .all(|other| writer.matches(context, other.binding()));
-        if let Some(proof) = proof {
-            proof.check()?;
-        }
-        Ok(same)
+        let versions = proof.unwrap_or_default();
+        versions.check()?;
+        Ok(if same {
+            AliasMatch::Equivalent(Box::new(AliasProof { writer, versions }))
+        } else {
+            AliasMatch::Different
+        })
     }
 
     /// Decide whether the writer is protected *before* checking any pair.

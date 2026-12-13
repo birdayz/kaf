@@ -138,36 +138,72 @@ async fn an_abandoned_live_comparison_expires_the_numeric_writer_it_could_not_ch
     }
 }
 
-/// The same for the numbered document: abandoning a registration that could
-/// not compare the reply with a cached `orders@1` evicts that unchanged slot,
-/// but neither a slot refilled meanwhile nor an unrelated one.
+/// A lookup or registration that cannot compare its numbered reply with a
+/// cached document must evict only that slot on cancellation. Recovery of an
+/// ID-only registration makes the same lookup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abandoned_live_comparison_evicts_only_the_unchanged_numbered_slot() {
+    for op in ["lookup", "recovery", "register"] {
+        check_numbered_comparison(op).await;
+    }
+}
+
+async fn check_numbered_comparison(op: &'static str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const FIRST: &str = "/subjects/orders/versions/1";
+    const SECOND: &str = "/subjects/orders/versions/2";
     const OTHER_1: &str = "/subjects/other/versions/1";
-    for refilled in [false, true] {
-        let why = format!("refilled={refilled}");
+    // Both a changed writer and an equivalent alias are unresolved
+    // until Price arrives. A matching reply needs no such guard even
+    // if comparing it with the caller's spelling also waits for Price.
+    for (field, reply, action) in [
+        ("string", order("string"), "cancel"),
+        ("string", order("string"), "refill"),
+        ("string", order("string"), "finish"),
+        ("int", order("int"), "cancel"),
+        ("int", order("int"), "refill"),
+        ("int", order("int"), "late post"),
+        ("int", order("int"), "finish"),
+        ("int", cached_order(), "cancel"),
+    ] {
+        let changed = reply != cached_order();
+        // A late POST sees the replacement before it can even arm the guard.
+        let late = action == "late post";
+        let refill = action == "refill" || late;
+        let same_refill = refill && field == "int";
+        let why = format!("{op} {action} n:{field} changed={changed}");
         let (gate, hold) = response_gate();
         let reads = AtomicUsize::new(0);
+        let echo = full("orders", 7, reply);
         let server = serve_with(move |method, path, _, _| match (method, path) {
-            // The first read is the old Order{n:int}; later ones a new writer.
-            ("GET", FIRST) if reads.fetch_add(1, Ordering::SeqCst) == 0 => {
+            // Even a refill with the same ID and document is a new slot.
+            ("GET", FIRST) if reads.fetch_add(1, Ordering::SeqCst) == 0 || same_refill => {
                 ok(full("orders", 7, cached_order()))
             }
             ("GET", FIRST) => {
                 ok(json!({"subject":"orders", "version":1, "id":9, "schema":r#""boolean""#}))
             }
+            ("GET", SECOND) => {
+                ok(json!({"subject":"orders", "version":2, "id":10, "schema":r#""string""#}))
+            }
             ("GET", OTHER_1) => {
                 ok(json!({"subject":"other", "version":1, "id":11, "schema":r#""long""#}))
             }
-            ("GET", "/subjects/orders/versions") => ok(json!([2])),
+            ("GET", ORDERS_NEW) => ok(json!([2])),
             ("GET", ID) => ok(json!({"schema":cached_order(), "references":price_ref()})),
             ("GET", PRICE) => {
-                hold();
+                if !late {
+                    hold();
+                }
                 ok(price_doc())
             }
-            ("POST", ORDERS_NEW) => ok(full("orders", 7, order("string"))),
+            ("POST", ORDERS_NEW) if op == "recovery" => ok(json!({"id":7})),
+            ("POST", ORDERS_NEW | ORDERS) => {
+                if late {
+                    hold();
+                }
+                ok(echo.clone())
+            }
             _ => (
                 404,
                 r#"{"error_code":40401,"message":"none"}"#.into(),
@@ -178,31 +214,80 @@ async fn an_abandoned_live_comparison_evicts_only_the_unchanged_numbered_slot() 
         let reg = client(&server.url);
         let (orders, other) = (Subject::new("orders"), Subject::new("other"));
         let first = Version::Number(1);
+        let second = Version::Number(2);
         assert_eq!(reg.version(&orders, first, false).await.unwrap().id, 7);
+        reg.version(&orders, second, false).await.unwrap();
         reg.version(&other, first, false).await.unwrap();
-        let schema = submission("string");
-        let mut registration = Box::pin(reg.register(&orders, &schema, false));
+        let schema = submission(field);
+        let mut run = Box::pin(async {
+            if op == "lookup" {
+                return Ok(Some(reg.lookup(&orders, &schema, false).await?.version));
+            }
+            let receipt = reg.register(&orders, &schema, false).await?;
+            if op == "register" {
+                return Ok(receipt.version);
+            }
+            assert_eq!(receipt.version, None);
+            reg.registration_version(&orders, &schema, false, &receipt)
+                .await
+        });
         tokio::select! {
-            done = &mut registration => panic!("{why}: finished early: {done:?}"),
+            done = &mut run => panic!("{why}: finished early: {done:?}"),
             () = gate.started() => {}
         }
-        if refilled {
+        let posts = |path| server.recorded.count("POST", path);
+        assert_eq!(posts(ORDERS), usize::from(op != "register"), "{why}");
+        assert_eq!(posts(ORDERS_NEW), usize::from(op != "lookup"), "{why}");
+        let fresh = changed && action != "finish";
+        let expected = if fresh && !same_refill { 9 } else { 7 };
+        if refill {
             // An observed removal retires the slot; the next read refills it.
             assert_eq!(reg.versions(&orders, false).await.unwrap(), [2]);
-            assert_eq!(reg.version(&orders, first, false).await.unwrap().id, 9);
+            assert_eq!(
+                reg.version(&orders, first, false).await.unwrap().id,
+                expected,
+                "{why}"
+            );
+            assert_eq!(server.recorded.count("GET", FIRST), 2, "{why}");
         }
-        drop(registration);
-        gate.release();
-        // Unchanged: read again after the abandonment. Refilled: served from
-        // memory, the refill is not evicted.
+        if action == "finish" || late {
+            gate.release();
+            let result = run.await;
+            if field == "int" && !late {
+                assert_eq!(result.unwrap(), Some(1), "{why}");
+            } else {
+                assert!(
+                    matches!(result, Err(RegistryError::WriterConflict(_))),
+                    "{why}: {result:?}"
+                );
+            }
+        } else {
+            drop(run);
+            gate.release();
+        }
+        // A completed comparison preserves the GET, even if it rejects a
+        // conflicting POST. An abandoned comparison must read the slot anew,
+        // unless the new writer has already refilled it.
         assert_eq!(
             reg.version(&orders, first, false).await.unwrap().id,
-            9,
+            expected,
             "{why}"
         );
-        assert_eq!(server.recorded.count("GET", FIRST), 2, "{why}");
+        assert_eq!(
+            server.recorded.count("GET", FIRST),
+            if fresh { 2 } else { 1 },
+            "{why}"
+        );
+        reg.version(&orders, second, false).await.unwrap();
         reg.version(&other, first, false).await.unwrap();
+        assert_eq!(server.recorded.count("GET", SECOND), 1, "{why}");
         assert_eq!(server.recorded.count("GET", OTHER_1), 1, "{why}");
+        assert_eq!(
+            server.recorded.count("GET", PRICE),
+            usize::from(!late),
+            "{why}"
+        );
+        assert_eq!(server.recorded.count("GET", ID), 0, "{why}");
     }
 }
 

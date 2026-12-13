@@ -191,7 +191,16 @@ pub(super) struct GuidAuthority {
     // Publications and confirmations are serialized by ProtectedInputs.
     // Importing codecs retain read-only access to both write-once cells.
     pub(super) response: OnceLock<Arc<Schema>>,
-    verified: OnceLock<(String, Fingerprint, Option<TypedWriter>)>,
+    verified: OnceLock<(String, Fingerprint, TypedWriter)>,
+}
+
+// A pin compares two immutable documents. Before certification the GET's
+// relative bindings are provisional, so that comparison has its own cell.
+#[derive(Default, Debug)]
+pub(super) struct GuidMatches {
+    provisional: OnceLock<bool>,
+    verified: OnceLock<bool>,
+    response: OnceLock<bool>,
 }
 
 // Never include the registry's raw schema or metadata in a codec's Debug.
@@ -202,9 +211,15 @@ impl fmt::Debug for GuidAuthority {
 }
 
 impl GuidAuthority {
-    /// The context whose references the verified spelling was compiled in.
-    pub(super) fn owner(&self) -> Option<&str> {
-        self.verified.get().map(|(owner, ..)| owner.as_str())
+    pub(super) fn bindings_match(&self, context: &str, schema: &Schema) -> bool {
+        let (owner, (kind, _, references)) = if let Some((owner, _, typed)) = self.verified.get() {
+            (owner.as_str(), typed.binding())
+        } else if let Some(reply) = self.response.get() {
+            (context, reply.binding())
+        } else {
+            return true;
+        };
+        kind == schema.schema_type && same_imports(context, &schema.references, owner, references)
     }
 
     // Global replies have no owner. Interpret relative references in the
@@ -212,9 +227,7 @@ impl GuidAuthority {
     pub(super) fn publish(&self, context: &str, schema: Arc<Schema>) -> Option<Arc<Schema>> {
         if let Some((owner, writer, typed)) = self.verified.get() {
             if Fingerprint::of(owner, &schema).ok()? != *writer
-                && !typed
-                    .as_ref()
-                    .is_some_and(|known| known.matches(owner, schema.binding()))
+                && !typed.matches(owner, schema.binding())
             {
                 return None;
             }
@@ -232,57 +245,47 @@ impl GuidAuthority {
         self.agrees_cached(context, writer, &Default::default(), None)
     }
 
-    // Only the context-relative comparison of this immutable response can
-    // be memoized. A later verification fixes its actual reference bindings.
     pub(super) fn agrees_cached(
         &self,
         context: &str,
         writer: Fingerprint,
-        matches_reply: &[OnceLock<bool>; 2],
+        matches: &GuidMatches,
         typed: Option<&TypedWriter>,
     ) -> bool {
-        if let Some((owner, previous, verified)) = self.verified.get() {
-            if *previous == writer {
-                // The digest vouches for the verified spelling only. A rooted
-                // spelling disclosed since is not portable to an import.
-                return typed.is_none_or(|t| t.standalone)
-                    || self.response.get().is_none_or(|reply| {
-                        Fingerprint::of(context, reply).ok() == Some(writer)
-                            || typed.is_some_and(|known| known.matches(context, reply.binding()))
-                    });
-            }
-            return *matches_reply[1].get_or_init(|| {
-                typed.is_some_and(|known| {
-                    verified.as_ref().map_or_else(
-                        || {
-                            self.response.get().is_some_and(|reply| {
-                                known.matches_across(context, owner, reply.binding())
-                            })
-                        },
-                        |other| known.matches_across(context, owner, other.binding()),
-                    )
+        let (owner, response) = if let Some((owner, previous, verified)) = self.verified.get() {
+            if *previous != writer
+                && !*matches.verified.get_or_init(|| {
+                    typed.is_some_and(|known| {
+                        known.matches_across(context, owner, verified.binding())
+                    })
                 })
-            });
-        }
+            {
+                return false;
+            }
+            // Certification allows standalone-only rewrites. An import must
+            // also agree with the GET, even if it arrives after this check.
+            if typed.is_none_or(|known| known.standalone) {
+                return true;
+            }
+            (owner.as_str(), &matches.response)
+        } else {
+            (context, &matches.provisional)
+        };
         self.response.get().is_none_or(|reply| {
-            *matches_reply[0].get_or_init(|| {
-                Fingerprint::of(context, reply).ok() == Some(writer)
-                    || typed.is_some_and(|known| known.matches(context, reply.binding()))
+            *response.get_or_init(|| {
+                Fingerprint::of(owner, reply).ok() == Some(writer)
+                    || typed
+                        .is_some_and(|known| known.matches_across(context, owner, reply.binding()))
             })
         })
     }
 
-    pub(super) fn confirm(
-        &self,
-        context: &str,
-        writer: Fingerprint,
-        typed: Option<&TypedWriter>,
-    ) -> bool {
-        if !self.agrees_cached(context, writer, &Default::default(), typed) {
+    pub(super) fn confirm(&self, context: &str, writer: Fingerprint, typed: &TypedWriter) -> bool {
+        if !self.agrees_cached(context, writer, &Default::default(), Some(typed)) {
             return false;
         }
         self.verified
-            .get_or_init(|| (context.to_owned(), writer, typed.cloned()));
+            .get_or_init(|| (context.to_owned(), writer, typed.clone()));
         true
     }
 }

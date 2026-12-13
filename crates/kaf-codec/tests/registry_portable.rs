@@ -456,6 +456,193 @@ async fn formatting_only_is_portable_and_readback_warms_the_exact_pin() {
     }
 }
 
+const MID_ID: &str = "/contexts/.dst/schemas/ids/11";
+const PARENT_REGISTER: &str = "/subjects/parent/versions";
+const PARENT_LOOKUP: &str = "/subjects/parent";
+
+fn parent_file() -> NewSchema {
+    let mut file = NewSchema::new(SchemaType::Json, PARENT);
+    file.references = vec![reference("dir/mid.json", ":.dst:mid", 5)];
+    file
+}
+
+// Only the ID GET changes: denied during certification, then readable.
+// No GUID or version response can reveal the new spelling.
+async fn numeric_world(
+    late: &'static str,
+    hold_parent: impl Fn() -> bool + Send + Sync + 'static,
+) -> (Mock, Encoder) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let deny = AtomicBool::new(true);
+    let parent =
+        json!({"schemaType":"JSON", "schema":PARENT, "references":parent_file().references});
+    let server = serve_with(move |method, path, _, _| {
+        let reply = match (method, path) {
+            ("POST", REGISTER) => json!({"id":11}),
+            ("GET", NUMBERED) => stored(RELATIVE),
+            ("GET", MID_ID) if deny.swap(false, Ordering::Relaxed) => {
+                return (
+                    403,
+                    r#"{"error_code":40301,"message":"denied"}"#.into(),
+                    vec![],
+                );
+            }
+            ("GET", MID_ID) => json!({"schemaType":"JSON","schema":late,
+                "references":stored(RELATIVE)["references"]}),
+            ("GET", "/subjects/:.dst:integer/versions/1") => json!({"subject":":.dst:integer",
+                "version":1,"id":2,"schemaType":"JSON","schema":r#"{"type":"integer"}"#}),
+            ("GET", "/subjects/:.dst:string/versions/1") => json!({"subject":":.dst:string",
+                "version":1,"id":3,"schemaType":"JSON","schema":r#"{"type":"string"}"#}),
+            ("GET", "/schemas/ids/12") => parent.clone(),
+            ("POST", PARENT_REGISTER | PARENT_LOOKUP) => {
+                hold_parent();
+                let mut reply = parent.clone();
+                reply["id"] = json!(12);
+                reply["version"] = json!(1);
+                reply["subject"] = json!("parent");
+                reply
+            }
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, reply.to_string(), vec![])
+    })
+    .await;
+    let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+    let enc = Encoder::new(
+        reg,
+        EncoderOptions {
+            validate: true,
+            ..Default::default()
+        },
+    );
+    (server, enc)
+}
+
+async fn register_file(
+    enc: &Encoder,
+    subject: Subject,
+    file: &NewSchema,
+) -> kaf_codec::EncodeSchema {
+    enc.from_file("t", file, Some(subject), true, false, None)
+        .await
+        .unwrap()
+}
+
+#[track_caller]
+fn numeric_conflict(error: impl std::fmt::Display) {
+    let expected = RegistryError::WriterConflict("schema ID 11".into());
+    assert!(error.to_string().contains(&expected.to_string()), "{error}");
+}
+
+#[tokio::test]
+async fn numeric_disclosure_rechecks_held_imports_after_file_or_selector_certification() {
+    for late in [ROOTED, FORMATTED] {
+        for selector in [false, true] {
+            let (server, enc) = numeric_world(late, || false).await;
+            let reg = enc.registry();
+            let root = if selector {
+                let mid = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+                enc.resolve("t", &mid, false, None).await.unwrap()
+            } else {
+                register_file(&enc, Subject::in_context("mid", "dst"), &mid()).await
+            };
+            let at_root = enc.encode(&root, &json!("ok")).unwrap();
+            let parent = SchemaSelector::Id(12);
+            let by_id = enc.resolve("t", &parent, false, None).await.unwrap();
+            let file = register_file(&enc, Subject::new("parent"), &parent_file()).await;
+            let frame = enc.encode(&by_id, &json!(42)).unwrap();
+            assert_eq!(enc.encode(&file, &json!(42)).unwrap(), frame);
+            let dec = Decoder::new(
+                Some(reg.clone()),
+                DecoderOptions {
+                    value: DecodeAs::JsonSchema,
+                    validate: true,
+                    resolve_subjects: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let headers: &[(&str, Option<&[u8]>)] = &[];
+            assert_eq!(
+                dec.decode("t", headers, &frame.bytes, false)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value,
+                json!(42)
+            );
+            assert_eq!(server.recorded.count("GET", MID_ID), 1);
+            assert_eq!(reg.schema_by_id(".dst", 11).await.unwrap().schema, late);
+
+            let decoded = dec.decode_prepared("t", headers, &frame.bytes, false);
+            if late == ROOTED {
+                numeric_conflict(enc.encode(&by_id, &json!(42)).unwrap_err());
+                numeric_conflict(enc.encode(&file, &json!(42)).unwrap_err());
+                numeric_conflict(decoded.unwrap_err());
+                numeric_conflict(enc.resolve("t", &parent, false, None).await.unwrap_err());
+            } else {
+                assert_eq!(decoded.unwrap().unwrap().value, json!(42));
+                let fresh = enc.resolve("t", &parent, false, None).await.unwrap();
+                for writer in [&by_id, &file, &fresh] {
+                    assert_eq!(enc.encode(writer, &json!(42)).unwrap(), frame);
+                }
+            }
+            assert_eq!(enc.encode(&root, &json!("ok")).unwrap(), at_root);
+            assert_eq!(server.recorded.count("GET", MID_ID), 2);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_disclosure_checks_the_import_before_and_during_parent_posts() {
+    let subject = Subject::new("parent");
+    let schema = parent_file();
+    for late in [ROOTED, FORMATTED] {
+        for register in [false, true] {
+            let (gate, hold) = response_gate();
+            let (server, enc) = numeric_world(late, hold).await;
+            let reg = enc.registry();
+            let child = Subject::in_context("mid", "dst");
+            let root = register_file(&enc, child.clone(), &mid()).await;
+            reg.version(&child, Version::Number(5), false)
+                .await
+                .unwrap();
+            let post = || async {
+                if register {
+                    reg.register(&subject, &schema, false).await.map(|r| r.id)
+                } else {
+                    reg.lookup(&subject, &schema, false).await.map(|r| r.id)
+                }
+            };
+            let (pending, ()) = tokio::join!(post(), async {
+                gate.started().await;
+                assert_eq!(server.recorded.count("GET", MID_ID), 1);
+                assert_eq!(reg.schema_by_id(".dst", 11).await.unwrap().schema, late);
+                gate.release();
+            });
+            for result in [pending, post().await] {
+                if late == ROOTED {
+                    numeric_conflict(result.unwrap_err());
+                } else {
+                    assert_eq!(result.unwrap(), 12);
+                }
+            }
+            let path = if register {
+                PARENT_REGISTER
+            } else {
+                PARENT_LOOKUP
+            };
+            assert_eq!(
+                server.recorded.count("POST", path),
+                if late == ROOTED { 1 } else { 2 }
+            );
+            assert_eq!(server.recorded.count("GET", MID_ID), 2);
+            enc.encode(&root, &json!("ok")).unwrap();
+        }
+    }
+}
+
 const GUID: &str = "6e505ab6-b6f3-6e9d-c1ad-4114614a3806";
 const PARENT: &str = r#"{"$ref":"dir/mid.json"}"#;
 
@@ -465,19 +652,28 @@ fn guided(text: &str) -> Value {
     doc
 }
 
-/// mid@5 (ID 11, GUID G, relative spelling) and a parent (ID 12) importing it
-/// as dir/mid.json. `global` is what the GUID endpoint says G is.
-async fn guid_world(global: &'static str) -> Mock {
-    let relative = guided(RELATIVE);
+/// ID 11 uses RELATIVE. The numbered writer and the global GET can spell
+/// that writer differently. Both parents import the writer as dir/mid.json.
+async fn guid_world(version: &str, global: &str, deny_first: bool) -> Mock {
+    let deny = std::sync::atomic::AtomicBool::new(deny_first);
+    let numbered = guided(version);
+    let mut other = numbered.clone();
+    other["subject"] = json!(":.other:mid");
+    other["references"] = json!(mid().references);
     let global = json!({"schemaType":"JSON","schema":global,"guid":GUID,
         "references":stored(RELATIVE)["references"]});
     serve_with(move |method, path, _, _| {
         let ok = |v: Value| (200, v.to_string(), vec![]);
         match (method, path) {
-            ("GET", NUMBERED | LATEST) => ok(relative.clone()),
+            ("GET", NUMBERED | LATEST) => ok(numbered.clone()),
+            ("GET", "/subjects/:.other:mid/versions/5") => ok(other.clone()),
+            ("GET", "/contexts/.dst/schemas/ids/13") => {
+                ok(json!({"schemaType":"JSON","schema":PARENT,
+                    "references":[reference("dir/mid.json", ":.other:mid", 5)]}))
+            }
             ("GET", "/contexts/.dst/schemas/ids/11") => {
                 ok(json!({"schemaType":"JSON","schema":RELATIVE,"guid":GUID,
-                    "references":relative["references"]}))
+                    "references":numbered["references"]}))
             }
             ("GET", p) if p.ends_with("/schemas/ids/12") => {
                 ok(json!({"schemaType":"JSON","schema":PARENT,
@@ -489,7 +685,17 @@ async fn guid_world(global: &'static str) -> Mock {
             ("GET", p) if p.ends_with("/schemas/ids/12/versions") => {
                 ok(json!([{"subject":"parent","version":1}]))
             }
-            ("GET", p) if p == format!("/schemas/guids/{GUID}") => ok(global.clone()),
+            ("GET", p) if p == format!("/schemas/guids/{GUID}") => {
+                if deny.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    (
+                        403,
+                        r#"{"error_code":40301,"message":"denied"}"#.into(),
+                        vec![],
+                    )
+                } else {
+                    ok(global.clone())
+                }
+            }
             ("GET", "/subjects/:.dst:integer/versions/1") => ok(
                 json!({"subject":":.dst:integer","version":1,"id":2,"schemaType":"JSON",
                     "schema":r#"{"type":"integer"}"#}),
@@ -521,10 +727,15 @@ async fn a_rooted_disclosure_of_a_standalone_writer_rejects_its_import() {
         &["guid:6e505ab6-b6f3-6e9d-c1ad-4114614a3806", "id:11"],
         &["id:11", "guid:6e505ab6-b6f3-6e9d-c1ad-4114614a3806"],
     ];
-    for (global, changes_meaning) in [(ROOTED, true), (FORMATTED, false)] {
+    for (version, global, changes_meaning) in [
+        (RELATIVE, ROOTED, true),
+        (RELATIVE, FORMATTED, false),
+        (FORMATTED, ROOTED, true),
+        (FORMATTED, RELATIVE, false),
+    ] {
         for reads in orders {
             for parent_first in [false, true] {
-                let server = guid_world(global).await;
+                let server = guid_world(version, global, false).await;
                 let mut config = RegistryConfig::new(&server.url);
                 config.context = ".dst".into();
                 let reg = Arc::new(RegistryClient::new(config).unwrap());
@@ -535,7 +746,7 @@ async fn a_rooted_disclosure_of_a_standalone_writer_rejects_its_import() {
                         ..Default::default()
                     },
                 );
-                let case = format!("{global} {reads:?} parent_first={parent_first}");
+                let case = format!("{version} {global} {reads:?} parent_first={parent_first}");
                 let parent_selector = SchemaSelector::Id(12);
                 let held = if parent_first {
                     Some(
@@ -572,8 +783,8 @@ async fn a_rooted_disclosure_of_a_standalone_writer_rejects_its_import() {
                         Err(err) => {
                             assert!(changes_meaning, "{case}: {what}: {err}");
                             assert!(
-                                err.to_string().contains("conflicting writers"),
-                                "{case}: {err}"
+                                matches!(err.registry(), Some(RegistryError::WriterConflict(pin)) if pin == "schema GUID"),
+                                "{case}: {what}: {err}"
                             );
                             results.push(what.into());
                         }
@@ -588,6 +799,61 @@ async fn a_rooted_disclosure_of_a_standalone_writer_rejects_its_import() {
                 enc.encode(&root, &json!("ok")).unwrap();
             }
         }
+    }
+}
+
+/// The global writer was certified in .dst while its GET was denied. Its
+/// unqualified references still point into .dst when .other:mid explicitly
+/// imports those same leaves. A late GET must agree under that binding.
+#[tokio::test]
+async fn a_late_guid_disclosure_checks_the_import_in_the_certified_context() {
+    for (version, global) in [
+        (RELATIVE, RELATIVE),
+        (RELATIVE, FORMATTED),
+        (FORMATTED, RELATIVE),
+        (FORMATTED, ROOTED),
+    ] {
+        let server = guid_world(version, global, true).await;
+        let mut config = RegistryConfig::new(&server.url);
+        config.context = ".dst".into();
+        let enc = Encoder::new(
+            Arc::new(RegistryClient::new(config).unwrap()),
+            EncoderOptions {
+                validate: true,
+                ..Default::default()
+            },
+        );
+        let root = enc
+            .resolve("t", &SchemaSelector::Id(11), false, None)
+            .await
+            .unwrap();
+        let selector = SchemaSelector::Id(13);
+        let held = enc.resolve("t", &selector, false, None).await.unwrap();
+        let frame = enc.encode(&held, &json!(42)).unwrap();
+        let path = format!("/schemas/guids/{GUID}");
+        assert_eq!(server.recorded.count("GET", &path), 1);
+        let reply = enc
+            .registry()
+            .schema_by_guid(GUID.parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply.schema, global);
+        assert_eq!(server.recorded.count("GET", &path), 2);
+
+        let after = enc.encode(&held, &json!(42));
+        let fresh = enc.resolve("t", &selector, false, None).await;
+        if global == ROOTED {
+            for err in [after.unwrap_err(), fresh.unwrap_err()] {
+                assert!(
+                    matches!(err.registry(), Some(RegistryError::WriterConflict(pin)) if pin == "schema GUID"),
+                    "{err}"
+                );
+            }
+        } else {
+            assert_eq!(after.unwrap(), frame);
+            assert_eq!(enc.encode(&fresh.unwrap(), &json!(42)).unwrap(), frame);
+        }
+        enc.encode(&root, &json!("ok")).unwrap();
     }
 }
 
@@ -661,6 +927,13 @@ async fn an_abandoned_registration_that_returns_a_rooted_spelling_expires_the_pa
         let root_selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
         let root = enc.resolve("t", &root_selector, false, None).await.unwrap();
         let at_root = enc.encode(&root, &json!("ok")).unwrap();
+        let numeric = enc
+            .resolve("t", &SchemaSelector::Id(11), false, None)
+            .await
+            .unwrap();
+        assert_eq!(enc.encode(&numeric, &json!("ok")).unwrap(), at_root);
+        let id_path = "/contexts/.dst/schemas/ids/11";
+        assert_eq!(server.recorded.count("GET", id_path), 1);
 
         let subject = Subject::in_context("mid", "dst");
         let file = mid();
@@ -682,6 +955,7 @@ async fn an_abandoned_registration_that_returns_a_rooted_spelling_expires_the_pa
                 .unwrap()
                 .subject
         };
+        assert!(owner().is_some());
         *current.lock().unwrap() = late;
         gate.release();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -697,14 +971,30 @@ async fn an_abandoned_registration_that_returns_a_rooted_spelling_expires_the_pa
         if expired {
             let err = enc.encode(&parent, &json!(42)).unwrap_err();
             assert!(
-                err.to_string().contains("conflicting writers") || err.registry().is_some(),
+                matches!(err.registry(), Some(RegistryError::InvalidResponse { url, message })
+                    if url.ends_with(NUMBERED) && message.contains("conflicting writers")),
+                "{case}: {err}"
+            );
+            let err = enc.encode(&numeric, &json!("ok")).unwrap_err();
+            assert!(
+                matches!(err.registry(), Some(RegistryError::InvalidResponse { url, message })
+                    if url.ends_with("/schemas/ids/11") && message.contains("conflicting writers")),
                 "{case}: {err}"
             );
         } else {
             assert_eq!(enc.encode(&parent, &json!(42)).unwrap(), frame, "{case}");
+            assert_eq!(
+                enc.encode(&numeric, &json!("ok")).unwrap(),
+                at_root,
+                "{case}"
+            );
         }
         // A fresh standalone retry resolves the writer and frames it as before.
         let fresh = enc.resolve("t", &root_selector, false, None).await.unwrap();
         assert_eq!(enc.encode(&fresh, &json!("ok")).unwrap(), at_root, "{case}");
+        assert_eq!(
+            server.recorded.count("GET", id_path),
+            1 + usize::from(expired)
+        );
     }
 }

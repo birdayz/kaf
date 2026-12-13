@@ -29,11 +29,10 @@ async fn finished<T>(task: tokio::task::JoinHandle<T>) -> T {
         .unwrap()
 }
 
-/// A POST that reports its version as deleted is a stale absence once a newer
-/// registration has been accepted (the same version, only an ID, or a sibling
-/// version): it retires nothing, including the owner lists refilled since
-/// (cached or still being read). Without a newer registration it applies and
-/// retires them.
+/// A late deleted reply must not retire owner lists refreshed after a newer
+/// registration, even when that registration returned only an ID or a sibling
+/// version. Only a registration of the same version refreshes its numbered slot.
+/// Without a newer registration the deleted reply retires the owner lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_deleted_post_keeps_newer_owner_lookups() {
     let same = json!({"id":7,"version":3,"schemaType":"JSON","schema":"{}"});

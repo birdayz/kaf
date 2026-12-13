@@ -579,13 +579,16 @@ async fn an_unverifiable_late_spelling_expires_the_old_proof_without_a_dispute()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_only_proof_compares_later_disclosures_with_its_typed_writer() {
     const OTHER: &str = "/subjects/other/versions";
-    // (disclosed schema, references disclosed, contradicts the file)
-    for (disclosed, references, contradicts) in [
-        ("{}", true, false),
-        ("{ }", true, false),
-        ("{ }", false, false),
-        ("false", true, true),
-        ("false", false, true),
+    // A reply that agrees with the second request can still contradict the
+    // first file. Exercise that independently of a request/reply mismatch.
+    for (submitted, disclosed, references, contradicts) in [
+        ("{}", "{}", true, false),
+        ("{}", "{ }", true, false),
+        ("{}", "{ }", false, false),
+        ("false", "false", true, true),
+        ("false", "false", false, true),
+        ("{}", "false", true, true),
+        ("{}", "false", false, true),
     ] {
         for cancel in [false, true] {
             let (gate, hold) = response_gate();
@@ -626,18 +629,25 @@ async fn a_file_only_proof_compares_later_disclosures_with_its_typed_writer() {
             let held = register().await.unwrap();
             let row = json!({});
             let frame = enc.encode(&held, &row).unwrap();
-            let case = format!("disclosed {disclosed}, references {references}, cancel {cancel}");
+            let case =
+                format!("{submitted} -> {disclosed}, references {references}, cancel {cancel}");
             let other = Subject::new("other");
+            let second = NewSchema::new(SchemaType::Json, submitted);
             if cancel {
-                cancel_for(&reg, gate, &other, &file).await;
+                cancel_for(&reg, gate, &other, &second).await;
             } else {
-                let receipt = reg.register(&other, &file, false).await;
-                assert_eq!(receipt.is_err(), contradicts, "{case}");
+                let receipt = reg.register(&other, &second, false).await;
                 if contradicts {
                     assert!(receipt.unwrap_err().is_writer_error(), "{case}");
+                } else {
+                    assert_eq!(receipt.unwrap().id, 7, "{case}");
                 }
             }
-            assert_eq!(enc.encode(&held, &row).is_err(), contradicts, "{case}");
+            if contradicts {
+                assert!(enc.encode(&held, &row).is_err(), "{case}");
+            } else {
+                assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            }
             let fresh = register().await.unwrap();
             assert_eq!(enc.encode(&fresh, &row).unwrap(), frame, "{case}");
             assert_eq!(server.recorded.count("POST", REGISTER), 2, "{case}");

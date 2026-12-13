@@ -510,8 +510,8 @@ async fn excluded_versions() {
 }
 
 /// A removed sibling revokes an ID-only receipt only if the receipt could
-/// still be that version. Version 3 appears and disappears (by list or by
-/// DELETE) after the active lists narrowed the receipt to another version.
+/// still be that version. Removing a cached candidate revokes the receipt even
+/// when the surviving version is a valid match for a subsequent lookup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_excluded_sibling_does_not_revoke_an_id_only_receipt() {
     #[derive(Clone, Copy, Debug)]
@@ -520,12 +520,14 @@ async fn an_excluded_sibling_does_not_revoke_an_id_only_receipt() {
         Delete,
     }
     use Removal::*;
-    // (first list, removal, the registered version is the one that stays)
-    for (first, removal, survives) in [
-        (&[2][..], List, true),
-        (&[2][..], Delete, true),
-        (&[3][..], List, false),
-        (&[3][..], Delete, false),
+    // (first list, removal of 3, version offered by lookup, receipt survives)
+    for (first, removal, offered, survives) in [
+        (&[2][..], List, 2, true),
+        (&[2][..], Delete, 2, true),
+        (&[3][..], List, 3, false),
+        (&[3][..], Delete, 3, false),
+        (&[2, 3][..], List, 2, false),
+        (&[2, 3][..], Delete, 2, false),
     ] {
         let (gate, hold) = response_gate();
         let lists = std::sync::atomic::AtomicUsize::new(0);
@@ -537,7 +539,7 @@ async fn an_excluded_sibling_does_not_revoke_an_id_only_receipt() {
                 }
                 ("POST", LOOKUP) => {
                     let mut doc = order();
-                    doc["version"] = json!(if survives { 2 } else { 3 });
+                    doc["version"] = json!(offered);
                     doc
                 }
                 ("GET", NUMBERED) => order(),
