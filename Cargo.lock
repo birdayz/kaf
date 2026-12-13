@@ -4531,7 +4531,7 @@ name = "kaf-codec"
 version = "1.0.0-alpha.0"
 dependencies = [
  "apache-avro",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "jsonschema",
  "kaf-testkit",
@@ -4555,7 +4555,7 @@ dependencies = [
 name = "kaf-core"
 version = "1.0.0-alpha.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "crc32fast",
  "criterion 0.5.1",
@@ -4595,7 +4595,7 @@ dependencies = [
 name = "kaf-doctor"
 version = "1.0.0-alpha.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "getrandom 0.3.4",
  "hmac 0.13.0",
@@ -4667,7 +4667,7 @@ name = "kaf-tui"
 version = "1.0.0-alpha.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "crossterm",
  "futures",
  "insta",
