@@ -491,9 +491,7 @@ impl Runner<'_> {
         let Some(version) = negotiate(apis, 36, 0..=2) else {
             self.record(
                 p.fail("the broker does not support SaslAuthenticate (Kafka < 1.0)")
-                    .hint(
-                        "Upgrade to Kafka 2.4 or later. Kafka 2.1–2.3 support only some commands.",
-                    ),
+                    .hint(hints::UPGRADE_BROKER),
             );
             return false;
         };
@@ -546,9 +544,8 @@ impl Runner<'_> {
         let p = self.begin(Check::Metadata, None);
         let Some(version) = negotiate(&session.apis, 3, 1..=12) else {
             self.record(
-                p.fail("the broker does not support Metadata v1+").hint(
-                    "Upgrade to Kafka 2.4 or later. Kafka 2.1–2.3 support only some commands.",
-                ),
+                p.fail("the broker does not support Metadata v1+")
+                    .hint(hints::UPGRADE_BROKER),
             );
             return None;
         };
@@ -1026,10 +1023,10 @@ fn api_versions_step(p: Pending, apis: &BrokerApis) -> Step {
     .collect();
     let too_old = apis.range(1).is_some_and(|f| f.max < 10);
     let step = if too_old {
-        p.warn(summary).hint(
-            "The broker is older than Kafka 2.1 (Fetch < v10). Upgrade to Kafka 2.4 or later. \
-             Kafka 2.1–2.3 support only some commands.",
-        )
+        p.warn(summary).hint(format!(
+            "The broker is older than Kafka 2.1 (Fetch < v10). {}",
+            hints::UPGRADE_BROKER,
+        ))
     } else {
         p.ok(summary)
     };

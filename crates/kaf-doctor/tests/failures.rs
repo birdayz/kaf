@@ -44,6 +44,40 @@ async fn closed_port() {
 }
 
 #[tokio::test]
+async fn old_broker_hints_distinguish_fetch_support_from_the_supported_minimum() {
+    use kafka_protocol::messages::ApiKey;
+
+    let upgrade = "Upgrade to Kafka 2.4 or later. Kafka 2.1–2.3 support only some commands.";
+    let mut old = Fake::plain();
+    old.sasl = Some(vec!["PLAIN"]);
+    old.apis
+        .retain(|(api, ..)| *api != ApiKey::SaslAuthenticate);
+    let addr = old.start().await;
+    let report = diagnose(&format!(
+        "brokers: ['{addr}']\n  security-protocol: SASL_PLAINTEXT\n  SASL: {{mechanism: PLAIN, username: {USER}, password: {PASSWORD}}}"
+    )).await;
+    assert_eq!(hint(failed_at(&report, Check::SaslAuthenticate)), upgrade);
+
+    let mut old = Fake::plain();
+    for (api, min, max) in &mut old.apis {
+        match api {
+            ApiKey::Metadata => (*min, *max) = (0, 0),
+            ApiKey::Fetch => *max = 9,
+            _ => {}
+        }
+    }
+    let addr = old.start().await;
+    let report = diagnose(&format!("brokers: ['{addr}']")).await;
+    let versions = step(&report, Check::ApiVersions);
+    assert_eq!(versions.status, Status::Warn);
+    assert_eq!(
+        hint(versions),
+        format!("The broker is older than Kafka 2.1 (Fetch < v10). {upgrade}")
+    );
+    assert_eq!(hint(failed_at(&report, Check::Metadata)), upgrade);
+}
+
+#[tokio::test]
 async fn wrong_sasl_mechanism() {
     let addr = Fake {
         sasl: Some(vec!["PLAIN"]),

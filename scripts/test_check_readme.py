@@ -38,15 +38,21 @@ class ParseTest(unittest.TestCase):
             with self.subTest(path=path), tempfile.TemporaryDirectory() as d:
                 before_write = path.read_text().split("$ kaf topic create", 1)[0]
                 setup = before_write.rsplit("```sh\n", 1)[1].split("```", 1)[0]
-                env = dict(PATH=os.environ["PATH"], TMPDIR=d, KAF_CONFIG="saved")
+                env = dict(PATH=os.environ["PATH"], TMPDIR=d)
                 env.update(dict.fromkeys(overrides, "other"))
-                variables = subprocess.check_output(["bash", "-ec", setup + "\nprintenv"],
-                                                      cwd=d, env=env, text=True)
-                exported = dict(line.split("=", 1) for line in variables.splitlines() if "=" in line)
-                self.assertFalse(set(overrides).intersection(exported))
-                config = Path(exported["KAF_CONFIG"])
-                self.assertTrue(config.parent.samefile(d))
-                self.assertEqual(config.read_bytes(), b"")
+                for inherited in [env, dict(env, KAF_CONFIG="saved")]:
+                    variables = subprocess.check_output(["bash", "-c", setup + "\nprintenv"],
+                                                        cwd=d, env=inherited, text=True)
+                    exported = dict(line.split("=", 1) for line in variables.splitlines() if "=" in line)
+                    self.assertFalse(set(overrides).intersection(exported))
+                    config = Path(exported["KAF_CONFIG"])
+                    self.assertTrue(config.parent.samefile(d))
+                    self.assertEqual(config.read_bytes(), b"")
+                # No implicit errexit: a failed setup must stop before any writes.
+                failed = subprocess.run(["bash", "-c", "mktemp() { return 1; }\n" + setup + "\necho continued"],
+                                        cwd=d, env=env, capture_output=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(failed.stdout, b"")
 
     def test_exact_replay_is_checked_in_the_guide(self):
         blocks, _ = cr.parse_blocks((HERE.parent / "docs/user-guide.md").read_text())
@@ -98,6 +104,78 @@ class ScriptTest(unittest.TestCase):
                 self.assertNotIn("Checking", p.stdout)
                 path.touch()
 
+    def test_examples_and_cleanup_use_the_same_executable_and_connection(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "tools/build").mkdir(parents=True)
+            (root / "current").symlink_to(root / "tools/build")
+            (root / "tools/bin").mkdir()
+            alias = root / "tools/bin/kubectl-kaf"
+            alias.write_text('''#!/bin/sh
+printf '%s %s %s %s\\n' "${0##*/}" "${KAF_KUBECTL_PLUGIN-unset}" "${KAF_BROKERS-unset}" "$*" >> "$CALLS"
+''')
+            alias.chmod(0o755)
+            setup = root / "startup"
+            setup.write_text("export KAF_BROKERS=wrong:9092\n")
+            calls = root / "calls"
+            for target, want in [("localhost:9092", "unset"), ("test:9092", "test:9092")]:
+                calls.write_text("")
+                p = self.run_script(GOOD, KAF=str(root / "current/../bin/kubectl-kaf"), CALLS=str(calls),
+                                    KAF_TEST_BROKERS=target, BASH_ENV=str(setup), KAF_KUBECTL_PLUGIN="1",
+                                    KAF_BROKERS="inherited:9092", **{"BASH_FUNC_kaf%%": "() { exit 1; }"})
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                lines = calls.read_text().splitlines()
+                self.assertEqual(len(lines), 4, lines)
+                self.assertEqual(lines[0], f"kaf unset {want} nodes")
+                for line, cmd in zip(lines[1:], ["--config", "topic delete", "groups -o name"]):
+                    self.assertTrue(line.startswith(f"kaf unset {want} {cmd}"), line)
+
+    def test_installed_binary_precedes_executable_builds_when_kaf_is_unset(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "scripts").mkdir()
+            script = root / "scripts/check-readme.py"
+            shutil.copyfile(HERE / script.name, script)
+            (root / "bash").symlink_to(shutil.which("bash"))
+            guide = root / "R.md"
+            guide.write_text(GOOD)
+            log = root / "calls"
+            env = dict(PATH=d, KAF_TEST_BROKERS="localhost:1", CALLS=str(log))
+            for binary in ["kaf", "target/debug/kaf", "target/release/kaf"]:
+                path = root / binary
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'#!/bin/sh\necho "{binary} $*" >> "$CALLS"\n')
+                path.chmod(0o644 if "debug" in binary else 0o755)
+            for expected in ["kaf", "target/release/kaf"]:
+                log.write_text("")
+                p = subprocess.run([sys.executable, str(script), str(guide)], env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                calls = log.read_text().splitlines()
+                self.assertEqual(len(calls), 4, calls)
+                self.assertTrue(all(call.startswith(expected + " ") for call in calls), calls)
+                (root / expected).unlink()
+
+    def test_empty_replay_fails_the_checked_guide_even_when_both_commands_succeed(self):
+        blocks, _ = cr.parse_blocks((HERE.parent / "docs/user-guide.md").read_text())
+        replay, = [body for flag, lang, body in blocks if flag.strip() == "replay" and lang == "console"]
+        with tempfile.TemporaryDirectory() as d:
+            kaf = Path(d) / "stub"
+            kaf.write_text(r'''#!/bin/sh
+case "$1" in
+    topic) if [ "$2" = create ]; then echo "$3" > copy; fi ;;
+    topics) printf '[{"name":"%s","partitions":3}]\n' "$(cat copy)" ;;
+    consume) if [ "$2" != "$(cat copy)" ]; then
+        for i in 0 1; do printf '{"topic":"%s","partition":0,"offset":%s,"value":"YQ=="}\n' "$2" "$i"; done
+    fi ;;
+    produce) cat > /dev/null ;;
+esac
+''')
+            kaf.chmod(0o755)
+            p = self.run_script("<!-- check replay -->\n```console\n" + replay + "```\n", KAF=str(kaf))
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertRegex(p.stdout, r"FAIL: exact replay: expected two records from docs-readme-\d+-orders-copy")
+            self.assertIn("1 failed", p.stdout)
+
     def test_pipeline_failure_is_not_hidden_by_a_successful_producer(self):
         p = self.run_script("<!-- check -->\n```console\n$ false | kaf produce orders\n```\n")
         self.assertEqual(p.returncode, 1)
@@ -107,11 +185,18 @@ class ScriptTest(unittest.TestCase):
         blocks, _ = cr.parse_blocks((HERE.parent / "docs/user-guide.md").read_text())
         setup, = [body for flag, lang, body in blocks if flag.strip() == "sr" and lang == "sh"]
         for body, expected in [(setup, 0), (setup.replace("examples/schemas", "schemas"), 1),
-                               (setup.replace(" customer.json", ""), 1)]:
+                               (setup.replace(" customer.json", ""), 1),
+                               (setup.replace("localhost:18081", "wrong:8081"), 1)]:
             doc = ("<!-- check sr -->\n```sh\n" + body + "```\n<!-- check sr -->\n```console\n"
                    "$ test -s refund.proto && test -s payment.avsc && test -s customer.json\n```\n")
-            p = self.run_script(doc, KAF_TEST_SCHEMA_REGISTRY="http://localhost:1")
+            with tempfile.TemporaryDirectory() as d:
+                startup = Path(d) / "startup"
+                startup.write_text("exit 42\n")
+                p = self.run_script(doc, KAF_TEST_SCHEMA_REGISTRY="http://localhost:1", BASH_ENV=str(startup))
             self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
+            if "wrong:8081" in body:
+                self.assertIn("FAIL: schema downloads or registry setup", p.stdout)
+                self.assertIn("1 failed", p.stdout)
 
     def test_default_documents_run_independently_and_either_can_fail(self):
         with tempfile.TemporaryDirectory() as d:
@@ -122,7 +207,12 @@ class ScriptTest(unittest.TestCase):
             shutil.copyfile(HERE / script.name, script)
             log = root / "calls"
             kaf = root / "stub"
-            kaf.write_text('#!/bin/sh\ntest . -ef "$HOME" || exit 1\necho "$HOME $*" >> "$CALLS"\n')
+            kaf.write_text('''#!/bin/sh
+test . -ef "$HOME" || exit 1
+echo "$HOME $*" >> "$CALLS"
+case "$3" in *-demo-orders) echo "${3%-demo-orders}-billing" > group ;; esac
+if [ "$1" = groups ]; then cat group; fi
+''')
             kaf.chmod(0o755)
             env = dict(PATH=f"{root}:{os.environ['PATH']}", KAF_TEST_BROKERS="localhost:1", KAF=kaf.name, CALLS=str(log))
             env["KAF_TEST_SCHEMA_REGISTRY"] = "http://localhost:1"
@@ -156,6 +246,8 @@ class ScriptTest(unittest.TestCase):
                         self.assertIn(f"{home} consume {prefix}-orders --exact -o jsonl", calls)
                         self.assertIn(f"{home} produce {prefix}-orders-copy --input jsonl", calls)
                         self.assertIn(f"{home} topic delete {prefix}-* -y", calls)
+                        self.assertIn(f"{home} groups -o name", calls)
+                        self.assertIn(f"{home} group delete {prefix}-billing -y", calls)
                         for name, file in [("refunds", "refund.proto"), ("customers", "customer.json")]:
                             self.assertIn(f"{home} produce {prefix}-{name} --value-schema-file {file} --register", calls)
                             delete = f"{home} schema delete {prefix}-{name}-value"

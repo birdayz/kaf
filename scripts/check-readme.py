@@ -5,7 +5,8 @@ Marked examples are fenced ```console blocks preceded by an HTML comment:
 
   <!-- check -->        run the commands ("$ cmd" lines) and compare the output
   <!-- check run -->    run the commands, only require exit status 0
-  <!-- check sr -->     registry commands or the schema download loop (KAF_TEST_SCHEMA_REGISTRY)
+  <!-- check sr -->     console: registry commands (KAF_TEST_SCHEMA_REGISTRY)
+                        sh: offline schema download loop without prompts
   <!-- check replay --> compare the exact records in orders and orders-copy after the pipeline
   <!-- check yaml -->   a ```yaml block: must load as a kaf config (kaf config view)
 
@@ -50,7 +51,7 @@ def main() -> int:
     if not kaf:
         print(f"check-readme: no executable {override or 'kaf'} (set KAF=...)", file=sys.stderr)
         return 1
-    kaf = os.path.abspath(kaf)
+    kaf = str(Path(kaf).resolve(strict=True))
 
     # Each document starts with a fresh cluster namespace and empty config.
     files = [Path(sys.argv[1])] if len(sys.argv) > 1 else [ROOT / "README.md", ROOT / "docs/user-guide.md"]
@@ -74,7 +75,11 @@ def check(readme: Path, kaf: str, brokers: str, registry) -> int:
     home = tempfile.mkdtemp(prefix="check-readme-")
     bindir = Path(home) / "bin"
     bindir.mkdir()
-    (bindir / "kaf").symlink_to(kaf)
+    # Even when KAF points to kubectl-kaf, never trigger plugin discovery
+    # via argv[0]. Use this same name for checks and cleanup as for examples.
+    link = bindir / "kaf"
+    link.symlink_to(kaf)
+    kaf = str(link)
     env = dict(os.environ, HOME=home, PATH=f"{bindir}:{os.environ['PATH']}", NO_COLOR="1", TERM="dumb")
     for var in ("KAF_CONFIG", "KAF_CLUSTER", "KAF_BROKERS", "KAF_SCHEMA_REGISTRY", "KAF_VIA", "KAF_KUBECTL_PLUGIN"):
         env.pop(var, None)
@@ -139,7 +144,7 @@ def check_downloads(body, env) -> int:
     }
     '''
     verify = '\n[[ $(printenv KAF_SCHEMA_REGISTRY) == http://localhost:18081 ]]'
-    p = subprocess.run(["bash", "-euc", shim + body + verify], cwd=env["HOME"],
+    p = subprocess.run(["bash", "-p", "-euc", shim + body + verify], cwd=env["HOME"],
                        env=dict(env, SCHEMAS=str(ROOT / "examples/schemas")), stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         print("FAIL: schema downloads or registry setup")
@@ -182,7 +187,8 @@ def run_console(body, flag, env, rename) -> int:
         return 1
     bad = 0
     for cmd, expected in cmds:
-        p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], env=env, capture_output=True, text=True,
+        # -p ignores BASH_ENV and inherited functions that could change the broker.
+        p = subprocess.run(["bash", "-p", "-o", "pipefail", "-c", cmd], env=env, capture_output=True, text=True,
                            cwd=env["HOME"], stdin=subprocess.DEVNULL)
         actual = (p.stdout + p.stderr).splitlines()
         if p.returncode != 0:
