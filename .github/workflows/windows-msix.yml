@@ -1,0 +1,27 @@
+name: Windows desktop package pilot
+on:
+  push:
+    branches: [test/windows-msix]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Build, unpack and verify the desktop package
+        shell: pwsh
+        run: ./scripts/ci/msix/Test-KafMsix.ps1 -RepoRoot $PWD -OutputPath "$env:RUNNER_TEMP\pilot.msix"
+      - name: Test temporary installation, Start activation and CLI alias
+        timeout-minutes: 5
+        shell: powershell
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/ci/msix/Test-KafActivation.ps1 -PackagePath "$env:RUNNER_TEMP\pilot.msix"
