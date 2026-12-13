@@ -72,7 +72,7 @@ impl JsonSpelling {
     }
 }
 
-// An unverified POST cannot certify a writer or fill a GET cache. Retain
+// A spelling observation cannot certify a writer or fill a GET cache. Retain
 // only digests, independently for each standalone writer and binding. None
 // means two distinct spellings: neither can be trusted under a parent URI.
 #[derive(Default, Debug)]
@@ -83,17 +83,21 @@ pub(super) struct JsonSpellings {
 
 impl JsonSpellings {
     pub(super) fn record(&self, spelling: JsonSpelling) {
+        self.insert(spelling.key, Some(spelling.slashes));
+    }
+
+    fn insert(&self, key: JsonKey, slashes: Option<Fingerprint>) {
         let mut writers = lock(&self.writers);
         // Bound contradictory reports per identity. One extra key marks
         // overflow: refuse imports with rewritable references, never roots.
         if writers.len() > MAX_REFERENCES {
             return;
         }
-        match writers.get_mut(&spelling.key) {
-            Some(known) if known.is_none() || *known == Some(spelling.slashes) => return,
+        match writers.get_mut(&key) {
+            Some(known) if known.is_none() || *known == slashes => return,
             Some(known) => *known = None,
             None => {
-                writers.insert(spelling.key, Some(spelling.slashes));
+                writers.insert(key, slashes);
             }
         }
         self.revision.fetch_add(1, Ordering::Release);
@@ -297,7 +301,7 @@ pub(super) struct GuidAuthority {
     // Importing codecs retain read-only access to the first documents.
     pub(super) response: OnceLock<Arc<Schema>>,
     verified: OnceLock<(String, Fingerprint, TypedWriter)>,
-    pub(super) posts: JsonSpellings,
+    pub(super) spellings: JsonSpellings,
     standalone_only: AtomicBool,
 }
 
@@ -308,7 +312,7 @@ pub(super) struct GuidMatches {
     provisional: OnceLock<bool>,
     verified: OnceLock<bool>,
     response: OnceLock<bool>,
-    post_revision: AtomicU64,
+    spelling_revision: AtomicU64,
 }
 
 // Never include the registry's raw schema or metadata in a codec's Debug.
@@ -362,18 +366,18 @@ impl GuidAuthority {
         }
     }
 
-    // A numeric GET need not lead to a certification (e.g. inspection).
-    // Do not transfer a restriction from an unrelated or provisional claim.
-    pub(super) fn observe_numeric(&self, context: &str, binding: Binding<'_>, restricted: bool) {
-        if let Some((owner, _, first)) = self.verified.get()
-            && (restricted || first.binding().1 != binding.1)
-            && first.matches_across(owner, context, binding)
-        {
-            if restricted {
-                self.standalone_only.store(true, Ordering::Release);
-            } else {
-                self.accept_spelling(binding);
-            }
+    // A numeric GET can disclose a GUID before any writer is certified.
+    // Keep its spelling (and any proven local rewrite) scoped to those
+    // bindings; neither an inspection nor a POST establishes a GUID owner.
+    pub(super) fn observe_numeric(
+        &self,
+        context: &str,
+        (_, text, refs): Binding<'_>,
+        restricted: bool,
+    ) {
+        if let Some(spelling) = JsonSpelling::new(context, text, Some(refs)) {
+            self.spellings
+                .insert(spelling.key, (!restricted).then_some(spelling.slashes));
         }
     }
 
@@ -391,13 +395,13 @@ impl GuidAuthority {
         typed: Option<&TypedWriter>,
     ) -> bool {
         // A memoized match applies only to those immutable documents, not
-        // to later disclosures. A POST alone never certifies a GUID owner.
+        // to later disclosures. Spelling evidence never certifies a GUID.
         if let Some(import) = typed.filter(|known| !known.standalone)
             && import.binding().0 == SchemaType::Json
             && (self.standalone_only.load(Ordering::Acquire)
                 || self
-                    .posts
-                    .restricts(context, import.binding(), &matches.post_revision))
+                    .spellings
+                    .restricts(context, import.binding(), &matches.spelling_revision))
         {
             return false;
         }

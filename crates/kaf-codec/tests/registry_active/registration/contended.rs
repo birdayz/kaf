@@ -223,9 +223,13 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
     let orders = Subject::new("orders");
     let (schema, numeric) = avro_order("shop.Price", "price");
     let body = avro_body(&schema);
-    for field in ["price", "cost"] {
+    for (field, replace) in [("price", false), ("cost", false), ("price", true)] {
         let numeric = numeric.to_string();
-        let slow_reply = order_replies(&avro_order("Price", field).1).1.to_string();
+        let mut slow_reply = order_replies(&avro_order("Price", field).1).1;
+        // Cancellation must not invalidate the winner's numbered slot before
+        // comparing its writer with the slow disclosure.
+        slow_reply["version"] = json!(4);
+        let slow_reply = slow_reply.to_string();
         let winning_reply = order_replies(&avro_order("Price", "price").1).1.to_string();
         let (price, currency) = avro_imports();
         let (lookup_gate, hold_lookup) = response_gate();
@@ -246,6 +250,7 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
                 (200, price.to_string(), vec![])
             }
             ("GET", CURRENCY) => (200, currency.to_string(), vec![]),
+            ("DELETE", CURRENCY) => (200, "1".into(), vec![]),
             _ => (400, "{}".into(), vec![]),
         })
         .await;
@@ -283,21 +288,25 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
             ("GET", CURRENCY),
         ];
         assert_requests(&mock, &calls, &body);
+        if replace {
+            replace_currency(&reg, &mut calls).await;
+        }
         drop(slow);
         price_gate.release();
 
         let after = reg
             .registration_version(&orders, &schema, false, &copy)
             .await;
-        if field == "price" {
+        if replace {
+            assert_stale(after.unwrap_err(), CURRENCY);
+        } else if field == "cost" {
+            assert_receipt_conflict(after.unwrap_err(), "schema ID 7");
+        } else {
             assert_eq!(after.unwrap(), Some(3));
             calls.push(("POST", LOOKUP));
-        } else {
-            // The contradiction can also retire the numbered slot. Check
-            // numeric expiry separately, by requiring another ID GET.
-            let err = after.unwrap_err();
-            assert!(err.is_writer_error() && !err.is_lookup_miss(), "{err:?}");
-            assert_requests(&mock, &calls, &body);
+        }
+        assert_requests(&mock, &calls, &body);
+        if field == "cost" || replace {
             calls.push(("GET", ORDER_ID));
         }
         assert_eq!(

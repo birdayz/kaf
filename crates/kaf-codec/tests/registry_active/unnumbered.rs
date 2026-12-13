@@ -787,3 +787,179 @@ async fn an_excluded_sibling_does_not_revoke_an_id_only_receipt() {
         }
     }
 }
+
+/// A stale import rejects the registration, not the receipt's evidence
+/// about the independently verified numbered writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_registration_plan_still_checks_the_numbered_id() {
+    const PRICE: &str = "/subjects/price/versions/1";
+    for slot_id in [7, 9] {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("GET", ID | "/schemas/ids/9") => json!({"schemaType":"JSON", "schema":"{}"}),
+                ("GET", NUMBERED) => {
+                    let mut row = order();
+                    row["id"] = json!(slot_id);
+                    row
+                }
+                ("GET", PRICE) => json!({"subject":"price", "id":4, "version":1, "schemaType":"JSON", "schema":"{}"}),
+                ("GET", "/subjects/price/versions") => json!([2]),
+                ("POST", REGISTER) => {
+                    hold();
+                    json!({"id":7, "version":3})
+                }
+                _ => return (403, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let slot = enc
+            .resolve(
+                "t",
+                &SchemaSelector::parse("orders@3", None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let numeric = enc
+            .resolve("t", &SchemaSelector::Id(slot_id), false, None)
+            .await
+            .unwrap();
+        let returned = reg.schema_by_id(".", 7).await.unwrap();
+        let mut file = NewSchema::new(SchemaType::Json, r#"{"$ref":"price.json"}"#);
+        file.references.push(Reference {
+            name: "price.json".into(),
+            subject: "price".into(),
+            version: 1,
+        });
+        let orders = Subject::new("orders");
+        let price = Subject::new("price");
+        reg.version(&price, Version::Number(1), false)
+            .await
+            .unwrap();
+        let (result, ()) = tokio::join!(reg.register(&orders, &file, false), async {
+            gate.started().await;
+            assert_eq!(reg.versions(&price, false).await.unwrap(), [2]);
+            slot.validate_writer().unwrap();
+            gate.release();
+        });
+        assert!(
+            matches!(&result, Err(RegistryError::WriterReference(source))
+            if matches!(source.as_ref(), RegistryError::InvalidResponse { url, .. } if url.ends_with(PRICE))),
+            "slot_id={slot_id}: {result:?}"
+        );
+        assert_eq!(
+            slot.validate_writer().is_ok(),
+            slot_id == 7,
+            "slot_id={slot_id}"
+        );
+        numeric.validate_writer().unwrap();
+        assert!(Arc::ptr_eq(
+            &returned,
+            &reg.schema_by_id(".", 7).await.unwrap()
+        ));
+        assert_eq!(server.recorded.count("GET", ID), 1);
+        assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(server.recorded.count("GET", PRICE), 1);
+    }
+}
+
+/// Recovery sees one ID revision at dispatch and a different revision at
+/// completion. That race does not decide the fate of the numbered slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_recovery_id_does_not_hide_the_numbered_id() {
+    for (slot_id, refill_slot) in [(7, false), (9, false), (9, true)] {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("GET", ID) => json!({"schemaType":"JSON", "schema":"{}", "guid":A}),
+                ("GET", "/schemas/ids/9") => json!({"schemaType":"JSON", "schema":"{}"}),
+                ("GET", NUMBERED) => {
+                    let mut row = order();
+                    row["id"] = json!(slot_id);
+                    row
+                }
+                ("GET", REGISTER) => json!([2]),
+                ("POST", REGISTER) => json!({"id":7, "guid":A}),
+                ("POST", "/subjects/conflict/versions") => json!({"id":7, "guid":B}),
+                ("POST", LOOKUP) => {
+                    hold();
+                    order()
+                }
+                _ => return (403, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let by_id = async |id| {
+            enc.resolve("t", &SchemaSelector::Id(id), false, None)
+                .await
+                .unwrap()
+        };
+        let selector = SchemaSelector::parse("orders@3", None).unwrap();
+        let by_slot = || async { enc.resolve("t", &selector, false, None).await.unwrap() };
+        let original = by_id(7).await;
+        let orders = Subject::new("orders");
+        let file = NewSchema::new(SchemaType::Json, "{}");
+        let receipt = reg.register(&orders, &file, false).await.unwrap();
+        let (result, (slot, refill, independent)) = tokio::join!(
+            reg.registration_version(&orders, &file, false, &receipt),
+            async {
+                gate.started().await;
+                let other = if slot_id != 7 {
+                    Some(by_slot().await)
+                } else {
+                    None
+                };
+                reg.register(&Subject::new("conflict"), &file, false)
+                    .await
+                    .unwrap_err();
+                original.validate_writer().unwrap_err();
+                let refill = by_id(7).await;
+                let slot = if let Some(other) = other {
+                    if refill_slot {
+                        assert_eq!(reg.versions(&orders, false).await.unwrap(), [2]);
+                        other.validate_writer().unwrap_err();
+                        by_slot().await
+                    } else {
+                        other
+                    }
+                } else {
+                    by_slot().await
+                };
+                slot.validate_writer().unwrap();
+                let independent = by_id(slot_id).await;
+                gate.release();
+                (slot, refill, independent)
+            }
+        );
+        let case = format!("slot_id={slot_id}, refill_slot={refill_slot}");
+        assert!(result.unwrap_err().is_writer_error(), "{case}");
+        assert_eq!(
+            slot.validate_writer().is_ok(),
+            slot_id == 7 || refill_slot,
+            "{case}"
+        );
+        refill.validate_writer().unwrap();
+        independent.validate_writer().unwrap();
+        for id in [7, slot_id] {
+            by_id(id).await.validate_writer().unwrap();
+        }
+        assert_eq!(server.recorded.count("GET", ID), 2);
+        assert_eq!(
+            server.recorded.count("GET", "/schemas/ids/9"),
+            usize::from(slot_id == 9)
+        );
+        assert_eq!(
+            server.recorded.count("GET", NUMBERED),
+            1 + usize::from(refill_slot)
+        );
+        assert_eq!(server.recorded.count("POST", LOOKUP), 1);
+    }
+}

@@ -963,6 +963,81 @@ async fn numeric_disclosure_unrelated_post_does_not_hide_later_aliases() {
     }
 }
 
+#[tokio::test]
+async fn numeric_disclosure_empty_post_bindings_are_not_a_wildcard() {
+    for omitted in [false, true] {
+        let mut reply = numeric_document(ROOTED);
+        reply["id"] = json!(11);
+        if omitted {
+            reply.as_object_mut().unwrap().remove("references");
+        } else {
+            reply["references"] = json!([]);
+        }
+        let (server, enc) = numeric_server(None, move |method, path| {
+            ((method, path) == ("POST", ALIAS_REGISTER)).then(|| reply.clone())
+        })
+        .await;
+        let parent = enc
+            .resolve("t", &SchemaSelector::Id(12), false, None)
+            .await
+            .unwrap();
+        check_numeric_parents(&enc, &parent, false).await;
+        let alias = Subject::in_context("alias", "dst");
+        let registration = enc.registry().register(&alias, &mid(), false).await;
+        if omitted {
+            assert_eq!(registration.unwrap().id, 11);
+        } else {
+            // The empty response disagrees with the submission. It is still
+            // a real spelling, but for a different set of bindings.
+            assert!(matches!(
+                registration,
+                Err(RegistryError::WriterConflict(_))
+            ));
+        }
+        check_numeric_parents(&enc, &parent, omitted).await;
+        assert_eq!(server.recorded.count("POST", ALIAS_REGISTER), 1);
+        assert_eq!(server.recorded.count("GET", MID_ID), 0);
+    }
+}
+
+#[tokio::test]
+async fn numeric_disclosure_final_agreeing_post_does_not_restore_imports() {
+    for first in [FORMATTED, ROOTED] {
+        let replies = std::sync::Mutex::new([first, RELATIVE].into_iter());
+        let (server, enc) = numeric_server(None, move |method, path| {
+            if (method, path) != ("POST", ALIAS_REGISTER) {
+                return None;
+            }
+            let mut reply = numeric_document(replies.lock().unwrap().next()?);
+            reply["id"] = json!(11);
+            Some(reply)
+        })
+        .await;
+        let alias = Subject::in_context("alias", "dst");
+        for _ in 0..2 {
+            let result = enc
+                .registry()
+                .register(&alias, &mid(), false)
+                .await
+                .unwrap();
+            assert_eq!((result.id, result.version), (11, None));
+        }
+        // This import has no earlier rejection of its own to remember.
+        let result = enc.resolve("t", &SchemaSelector::Id(12), false, None).await;
+        if first == ROOTED {
+            numeric_conflict(result.unwrap_err());
+        } else {
+            enc.encode(&result.unwrap(), &json!(42)).unwrap();
+        }
+        assert_eq!(server.recorded.count("POST", ALIAS_REGISTER), 2);
+        assert_eq!(server.recorded.count("GET", MID_ID), 0);
+        let selector = SchemaSelector::parse(":.dst:mid@5", None).unwrap();
+        let root = enc.resolve("t", &selector, false, None).await.unwrap();
+        enc.encode(&root, &json!("ok")).unwrap();
+        assert_eq!(server.recorded.count("GET", MID_ID), 1);
+    }
+}
+
 // The only nonportable spelling comes from another subject. ID reads
 // stay denied, and a later agreeing selector cannot erase the disclosure.
 async fn denied_id_selectors(file_first: bool) {
@@ -1379,42 +1454,175 @@ async fn guid_disclosure_second_certification_under_another_id() {
     }
 }
 
+const GUID_ALIAS_ID: &str = "/contexts/.dst/schemas/ids/14";
+const GUID_ALIAS_VERSION: &str = "/subjects/:.dst:alias/versions/5";
+
+fn guid_alias_version(text: &str) -> Value {
+    let mut doc = stored(text);
+    doc["subject"] = json!(":.dst:alias");
+    doc["id"] = json!(14);
+    doc
+}
+
 #[tokio::test]
 async fn guid_disclosure_inspection_of_another_id_uses_the_verified_guid() {
-    const ID: &str = "/contexts/.dst/schemas/ids/14";
-    for late in [ROOTED, FORMATTED] {
-        let server = guid_server(RELATIVE, RELATIVE, move |method, path| {
-            ((method, path) == ("GET", ID)).then(|| {
-                let mut doc = numeric_document(late);
-                doc["guid"] = GUID.into();
-                doc
+    for (spelling, unrelated) in [(ROOTED, false), (FORMATTED, false), (ROOTED, true)] {
+        for (inspect_first, repeat) in [(false, false), (true, false), (true, true)] {
+            let server = guid_server(RELATIVE, RELATIVE, move |method, path| {
+                ((method, path) == ("GET", GUID_ALIAS_ID)).then(|| {
+                    let mut doc = numeric_document(spelling);
+                    doc["guid"] = GUID.into();
+                    if unrelated {
+                        doc["references"][0]["subject"] = json!("integer");
+                    }
+                    doc
+                })
             })
+            .await;
+            let enc = guid_encoder(&server);
+            let inspect = || enc.registry().schema_by_id(".dst", 14);
+            let certify = || enc.resolve("t", &SchemaSelector::Id(11), false, None);
+            let mut root = if inspect_first {
+                None
+            } else {
+                Some(certify().await.unwrap())
+            };
+            check_guid_disclosure(&enc, RELATIVE, spelling == ROOTED && !unrelated, async {
+                let first = if inspect_first {
+                    let doc = inspect().await.unwrap();
+                    assert_eq!(doc.schema, spelling);
+                    assert_eq!(doc.guid.as_deref(), Some(GUID));
+                    root = Some(certify().await.unwrap());
+                    Some(doc)
+                } else {
+                    None
+                };
+                if !inspect_first || repeat {
+                    let reply = inspect().await;
+                    if unrelated {
+                        assert!(reply.is_err(), "incompatible bindings passed inspection");
+                    } else {
+                        let doc = reply.unwrap();
+                        assert_eq!(doc.schema, spelling);
+                        if let Some(first) = &first {
+                            assert!(Arc::ptr_eq(first, &doc));
+                        }
+                    }
+                }
+            })
+            .await;
+            enc.encode(&root.unwrap(), &json!("ok")).unwrap();
+            assert_eq!(server.recorded.count("GET", GUID_ALIAS_ID), 1);
+            assert_eq!(
+                server
+                    .recorded
+                    .count("GET", &format!("/schemas/guids/{GUID}")),
+                1
+            );
+        }
+    }
+}
+
+// The POST names ID 14 without a GUID. Only the ID GET links its spelling
+// to the GUID already certified on ID 11 and used by the other-context import.
+#[tokio::test]
+async fn guid_disclosure_first_guided_get_carries_an_earlier_guidless_post() {
+    for spelling in [ROOTED, FORMATTED] {
+        let server = guid_server(RELATIVE, RELATIVE, move |method, path| {
+            match (method, path) {
+                ("POST", ALIAS_REGISTER) => {
+                    let mut doc = numeric_document(spelling);
+                    doc["id"] = json!(14);
+                    Some(doc)
+                }
+                ("GET", GUID_ALIAS_ID) => {
+                    let mut doc = numeric_document(RELATIVE);
+                    doc["guid"] = GUID.into();
+                    Some(doc)
+                }
+                _ => None,
+            }
         })
         .await;
         let enc = guid_encoder(&server);
+        let reg = enc.registry();
         let root = enc
             .resolve("t", &SchemaSelector::Id(11), false, None)
             .await
             .unwrap();
-        check_guid_disclosure(&enc, RELATIVE, late == ROOTED, async {
-            assert_eq!(
-                enc.registry()
-                    .schema_by_id(".dst", 14)
-                    .await
-                    .unwrap()
-                    .schema,
-                late
-            );
+        let mut file = mid();
+        file.schema = spelling.into();
+        let post = reg
+            .register(&Subject::in_context("alias", "dst"), &file, false)
+            .await
+            .unwrap();
+        assert_eq!((post.id, post.guid), (14, None));
+        assert_eq!(server.recorded.count("GET", GUID_ALIAS_ID), 0);
+        check_guid_disclosure(&enc, RELATIVE, spelling == ROOTED, async {
+            let doc = reg.schema_by_id(".dst", 14).await.unwrap();
+            assert_eq!(doc.schema, RELATIVE);
+            assert_eq!(doc.guid.as_deref(), Some(GUID));
         })
         .await;
         enc.encode(&root, &json!("ok")).unwrap();
-        assert_eq!(server.recorded.count("GET", ID), 1);
-        assert_eq!(
-            server
-                .recorded
-                .count("GET", &format!("/schemas/guids/{GUID}")),
-            1
-        );
+        assert_eq!(server.recorded.count("GET", GUID_ALIAS_ID), 1);
+    }
+}
+
+// The first successful GET is delayed. Only the winning reply discloses
+// the GUID; a GUID-less selector supplied the typed writer for ID 14.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guid_disclosure_guidless_loser_uses_the_winning_numeric_guid() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for spelling in [ROOTED, FORMATTED] {
+        let (gate, hold) = response_gate();
+        let deny = AtomicBool::new(true);
+        let server = guid_server(RELATIVE, RELATIVE, move |method, path| {
+            match (method, path) {
+                ("GET", GUID_ALIAS_VERSION) => Some(guid_alias_version(RELATIVE)),
+                ("GET", GUID_ALIAS_ID) if !deny.swap(false, Ordering::Relaxed) => {
+                    if hold() {
+                        Some(numeric_document(spelling))
+                    } else {
+                        let mut doc = numeric_document(RELATIVE);
+                        doc["guid"] = GUID.into();
+                        Some(doc)
+                    }
+                }
+                _ => None,
+            }
+        })
+        .await;
+        let enc = guid_encoder(&server);
+        let reg = enc.registry();
+        let root = enc
+            .resolve("t", &SchemaSelector::Id(11), false, None)
+            .await
+            .unwrap();
+        let alias = SchemaSelector::parse(":.dst:alias@5", None).unwrap();
+        let alias = enc.resolve("t", &alias, false, None).await.unwrap();
+        assert_eq!(alias.info.guid, None);
+        assert_eq!(server.recorded.count("GET", GUID_ALIAS_ID), 1);
+        let slow = reg.clone();
+        let pending = tokio::spawn(async move { slow.schema_by_id(".dst", 14).await });
+        gate.started().await;
+        let winner = reg.schema_by_id(".dst", 14).await.unwrap();
+        assert_eq!(winner.schema, RELATIVE);
+        assert_eq!(winner.guid.as_deref(), Some(GUID));
+        check_guid_disclosure(&enc, RELATIVE, spelling == ROOTED, async {
+            gate.release();
+            let late = pending.await.unwrap().unwrap();
+            assert_eq!(late.schema, spelling);
+            assert_eq!(late.guid, None);
+        })
+        .await;
+        assert!(Arc::ptr_eq(
+            &winner,
+            &reg.schema_by_id(".dst", 14).await.unwrap()
+        ));
+        enc.encode(&root, &json!("ok")).unwrap();
+        assert_eq!(server.recorded.count("GET", GUID_ALIAS_ID), 3);
     }
 }
 
@@ -1867,6 +2075,100 @@ async fn a_numbered_receipt_must_prove_its_stored_spelling_on_a_stricter_plan() 
     }
 }
 
+#[tokio::test]
+async fn a_promoted_receipt_rechecks_the_global_spelling_as_an_import() {
+    let subject = Subject::in_context("mid", "dst");
+    let file = mid();
+    let global = format!("/schemas/guids/{GUID}");
+    let guid = GUID.parse().unwrap();
+    for text in [ROOTED, FORMATTED] {
+        let path = global.clone();
+        let (mock, enc) = numeric_server(None, move |method, target| match (method, target) {
+            ("POST", REGISTER) => Some(guided(RELATIVE)),
+            ("GET", target) if target == path => Some(numeric_document(text)),
+            _ => None,
+        })
+        .await;
+        let reg = enc.registry();
+        let receipt = reg.register(&subject, &file, false).await.unwrap();
+        assert_eq!((receipt.id, receipt.version), (11, Some(5)));
+        assert_eq!(reg.schema_by_guid(guid).await.unwrap().schema, text);
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let result = plan
+            .registration_version(&subject, &file, false, &receipt)
+            .await;
+        if text == ROOTED {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, RegistryError::WriterReference(source)
+                    if matches!(&**source, RegistryError::WriterConflict(name) if name == "schema GUID")),
+                "{err:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), 5);
+        }
+        assert_eq!(
+            reg.registration_version(&subject, &file, false, &receipt)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(mock.recorded.count("GET", &global), 1);
+        assert_eq!(mock.recorded.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_promoted_receipt_checks_earlier_and_later_plan_rows() {
+    const OTHER: &str = "/subjects/:.dst:other/versions";
+    let subject = Subject::in_context("mid", "dst");
+    let other = Subject::in_context("other", "dst");
+    let file = mid();
+    let unrelated = NewSchema::new(SchemaType::Json, r#"{"type":"integer"}"#);
+    for (id, earlier) in [(11, true), (11, false), (12, true), (12, false)] {
+        let (mock, enc) = numeric_server(None, move |method, path| match (method, path) {
+            ("POST", REGISTER) => Some(stored(RELATIVE)),
+            ("POST", OTHER) => Some(json!({"id":id})),
+            _ => None,
+        })
+        .await;
+        let reg = enc.registry();
+        let receipt = reg.register(&subject, &file, false).await.unwrap();
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        if earlier {
+            assert_eq!(
+                plan.register(&other, &unrelated, false).await.unwrap().id,
+                id
+            );
+        }
+        let result = plan
+            .registration_version(&subject, &file, false, &receipt)
+            .await;
+        if earlier && id == receipt.id {
+            conflict(result.unwrap_err());
+        } else {
+            assert_eq!(result.unwrap(), 5);
+        }
+        if !earlier {
+            let later = plan.register(&other, &unrelated, false).await;
+            if id == receipt.id {
+                let err = later.unwrap_err();
+                assert!(
+                    matches!(&err, RegistryError::WriterConflict(name) if name == ":.dst:other"),
+                    "{err:?}"
+                );
+            } else {
+                assert_eq!(later.unwrap().id, id);
+            }
+        }
+        assert_eq!(mock.recorded.count("POST", REGISTER), 1);
+        assert_eq!(mock.recorded.count("POST", OTHER), 1);
+        assert_eq!(mock.recorded.requests.lock().unwrap().len(), 2);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_numbered_receipt_rechecks_the_id_during_portable_readback() {
     let subject = Subject::in_context("mid", "dst");
@@ -1955,6 +2257,67 @@ async fn a_direct_parent_cannot_use_an_unverified_submitted_reference() {
 }
 
 #[tokio::test]
+async fn a_json_dependency_with_an_explicit_base_still_needs_its_stored_document() {
+    let subject = Subject::in_context("mid", "dst");
+    let at_base =
+        |text: &str| text.replacen('{', r#"{"$id":"https://example.test/dir/mid.json","#, 1);
+    let mut file = mid();
+    file.schema = at_base(RELATIVE);
+    for text in [ROOTED, FORMATTED] {
+        let (mock, enc) = numeric_server(None, move |m, p| match (m, p) {
+            ("POST", REGISTER) => Some(json!({"id":11,"version":5})),
+            ("GET", NUMBERED) => Some(stored(&at_base(text))),
+            _ => None,
+        })
+        .await;
+        let reg = enc.registry();
+        reg.register(&subject, &file, false).await.unwrap();
+        let result = reg
+            .register(&Subject::new("parent"), &parent_file(), false)
+            .await;
+        if text == ROOTED {
+            conflict(result.unwrap_err());
+        } else {
+            assert_eq!(result.unwrap().id, 12);
+        }
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(
+            mock.recorded.count("POST", PARENT_REGISTER),
+            usize::from(text != ROOTED)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_id_only_receipt_cannot_change_the_submitted_reference_during_promotion() {
+    let subject = Subject::in_context("mid", "dst");
+    for text in [ROOTED, FORMATTED] {
+        let (mock, reg) = registry_with_posts(text, text, json!({"id":11})).await;
+        let receipt = reg.register(&subject, &mid(), false).await.unwrap();
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let mut changed = mid();
+        changed.schema = text.into();
+        let result = plan
+            .registration_version(&subject, &changed, false, &receipt)
+            .await;
+        if text == ROOTED {
+            assert!(
+                matches!(result, Err(RegistryError::WriterConflict(ref name)) if name == ":.dst:mid"),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), 5);
+        }
+        assert_eq!(
+            mock.recorded.count("POST", "/subjects/:.dst:mid"),
+            usize::from(text != ROOTED)
+        );
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 0);
+    }
+}
+
+#[tokio::test]
 async fn an_id_only_receipt_keeps_the_stricter_import_scope_on_a_fresh_plan() {
     let subject = Subject::in_context("mid", "dst");
     let file = mid();
@@ -1999,5 +2362,134 @@ async fn an_id_only_receipt_keeps_the_stricter_import_scope_on_a_fresh_plan() {
             }
             assert_eq!(mock.recorded.count("GET", NUMBERED), 1);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_denied_stored_writer_read_is_redacted_and_can_be_retried() {
+    const CANARY: &str = "private-stored-writer-contract";
+    let subject = Subject::in_context("mid", "dst");
+    let parent = Subject::new("parent");
+    let file = mid();
+    for direct_parent in [false, true] {
+        let mut readback = route(
+            "GET",
+            NUMBERED,
+            403,
+            &json!({"error_code":40301,"message":format!("Not authorized: {CANARY}")}).to_string(),
+        );
+        readback
+            .responses
+            .push_back((200, stored(FORMATTED).to_string(), vec![]));
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, r#"{"id":11,"version":5}"#),
+            route("POST", PARENT_REGISTER, 200, r#"{"id":12,"version":1}"#),
+            readback,
+        ])
+        .await;
+        let reg = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+        let receipt = reg.register(&subject, &file, false).await.unwrap();
+        let attempt = || async {
+            let mut plan = reg.writer_checks();
+            if direct_parent {
+                plan.register(&parent, &parent_file(), false)
+                    .await
+                    .map(|r| r.id)
+            } else {
+                plan.require_portable(&subject);
+                plan.registration_version(&subject, &file, false, &receipt)
+                    .await
+            }
+        };
+        let error = attempt().await.unwrap_err();
+        assert!(
+            matches!(&error, RegistryError::WriterReference(source)
+                if matches!(&**source, RegistryError::Api { status: 403, code: Some(40301), url, .. }
+                    if url.ends_with(NUMBERED))),
+            "{error:?}"
+        );
+        assert!(error.is_auth());
+        assert!(!format!("{error} {error:?}").contains(CANARY));
+        assert_eq!(mock.recorded.count("POST", PARENT_REGISTER), 0);
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(mock.recorded.requests.lock().unwrap().len(), 2);
+
+        assert_eq!(attempt().await.unwrap(), if direct_parent { 12 } else { 5 });
+        assert_eq!(mock.recorded.count("POST", REGISTER), 1);
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 2);
+        assert_eq!(
+            mock.recorded.count("POST", PARENT_REGISTER),
+            usize::from(direct_parent)
+        );
+        assert_eq!(
+            mock.recorded.requests.lock().unwrap().len(),
+            3 + usize::from(direct_parent)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numbered_receipt_keeps_its_original_leaf_during_portable_readback() {
+    const LEAF: &str = "/subjects/:.dst:integer/versions/1";
+    let subject = Subject::in_context("mid", "dst");
+    let leaf = Subject::in_context("integer", "dst");
+    let pin = Version::Number(1);
+    let file = mid();
+    for replace in [false, true] {
+        let (gate, hold) = response_gate();
+        let (mock, enc) = numeric_server(None, move |method, path| match (method, path) {
+            ("POST", REGISTER) => Some(json!({"id":11,"version":5})),
+            ("GET", NUMBERED) => {
+                hold();
+                Some(stored(FORMATTED))
+            }
+            ("DELETE", LEAF) => Some(json!(1)),
+            _ => None,
+        })
+        .await;
+        let reg = enc.registry();
+        let original = reg.version(&leaf, pin, false).await.unwrap();
+        let receipt = reg.register(&subject, &file, false).await.unwrap();
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 0);
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let (result, ()) = tokio::join!(
+            plan.registration_version(&subject, &file, false, &receipt),
+            async {
+                gate.started().await;
+                if replace {
+                    reg.delete_version(&leaf, pin, false).await.unwrap();
+                    let replacement = reg.version(&leaf, pin, false).await.unwrap();
+                    assert_eq!(
+                        (replacement.id, &replacement.schema),
+                        (original.id, &original.schema)
+                    );
+                }
+                gate.release();
+            }
+        );
+        if replace {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, RegistryError::WriterReference(source)
+                    if matches!(&**source, RegistryError::InvalidResponse { url, .. }
+                        if url.ends_with(LEAF))),
+                "{err:?}"
+            );
+            assert!(reg.version(&leaf, pin, false).await.is_ok());
+            assert!(
+                reg.registration_version(&subject, &file, false, &receipt)
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(result.unwrap(), 5);
+        }
+        assert_eq!(mock.recorded.count("GET", NUMBERED), 1);
+        assert_eq!(mock.recorded.count("GET", LEAF), 1 + usize::from(replace));
+        assert_eq!(
+            mock.recorded.requests.lock().unwrap().len(),
+            if replace { 5 } else { 3 }
+        );
     }
 }

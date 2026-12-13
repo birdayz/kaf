@@ -708,3 +708,141 @@ async fn a_stale_comparison_cannot_evict_an_id_refilled_after_a_dispute() {
     );
     assert_eq!(server.recorded.count("GET", ID), 2);
 }
+
+/// A lookup for a receipt cannot establish a version for the wrong ID, but
+/// a valid numbered row is evidence for its own ID, not for the receipt's.
+#[tokio::test]
+async fn recovery_reconciles_the_returned_id_without_replacing_the_receipt() {
+    const ID_9: &str = "/schemas/ids/9";
+    for (subject, version, guid, disputed) in [
+        ("orders", 1, A, false),
+        ("orders", 1, B, true),
+        ("other", 1, B, false),
+        ("orders", 0, B, false),
+    ] {
+        let why = format!("returned {subject}@{version}, guid={guid}");
+        let global = format!("/schemas/guids/{A}");
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", ID) => ok(json!({"schema":r#""long""#})),
+            ("GET", p) if p == ID_9 || p == global => ok(json!({"schema":r#""int""#, "guid":A})),
+            ("POST", ORDERS_NEW | FRESH) => ok(json!({"id":7})),
+            ("POST", ORDERS) => ok(json!({
+                "subject":subject, "version":version, "id":9, "schema":r#""int""#, "guid":guid
+            })),
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let read = async |id| {
+            enc.resolve("orders", &SchemaSelector::Id(id), false, None)
+                .await
+                .unwrap()
+        };
+        let old = read(7).await;
+        let returned = read(9).await;
+        let row = json!(5);
+        enc.encode(&old, &row).unwrap();
+        enc.encode(&returned, &row).unwrap();
+        let orders = Subject::new("orders");
+        let file = NewSchema::new(SchemaType::Avro, r#""long""#);
+        let registered = reg.register(&orders, &file, false).await.unwrap();
+        assert_eq!((registered.id, registered.version), (7, None), "{why}");
+        let result = reg
+            .writer_checks()
+            .registration_version(&orders, &file, false, &registered)
+            .await;
+        assert!(result.is_err(), "{why}: {result:?}");
+        assert_eq!(server.recorded.count("POST", ORDERS), 1, "{why}");
+        enc.encode(&old, &row).unwrap();
+        assert_eq!(enc.encode(&returned, &row).is_err(), disputed, "{why}");
+        assert_eq!(
+            reg.register(&Subject::new("fresh"), &file, false)
+                .await
+                .unwrap()
+                .id,
+            7,
+            "{why}"
+        );
+        enc.encode(&read(7).await, &row).unwrap();
+        assert_eq!(server.recorded.count("GET", ID), 1, "{why}");
+        assert_eq!(server.recorded.count("GET", ID_9), 1, "{why}");
+        enc.encode(&read(9).await, &row).unwrap();
+        assert_eq!(
+            server.recorded.count("GET", ID_9),
+            1 + usize::from(disputed),
+            "{why}"
+        );
+        assert_eq!(returned.validate_writer().is_err(), disputed, "{why}");
+    }
+}
+
+/// The unnumbered registration itself is the only evidence for GUID A:
+/// the file encoder can certify it even when the numeric read is denied.
+#[tokio::test]
+async fn lookup_disputes_a_verified_guid_even_without_a_cached_id_document() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for guid in [A, B] {
+        let readable = Arc::new(AtomicBool::new(false));
+        let permit_get = readable.clone();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("GET", ID) if permit_get.load(Ordering::Acquire) => {
+                ok(json!({"schema":r#""int""#, "guid":A}))
+            }
+            ("POST", ORDERS_NEW) => ok(json!({"id":7, "guid":A})),
+            ("POST", FRESH) => ok(json!({"id":7})),
+            ("POST", "/subjects/other") => ok(json!({
+                "subject":"other", "version":1, "id":7, "schema":r#""int""#, "guid":guid
+            })),
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let file = NewSchema::new(SchemaType::Avro, r#""int""#);
+        let held = enc
+            .from_file(
+                "orders",
+                &file,
+                Some(Subject::new("orders")),
+                true,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held.info.guid.as_deref(), Some(A));
+        assert_eq!(held.info.version, None);
+        enc.encode(&held, &json!(5)).unwrap();
+        let reads = || server.recorded.count("GET", ID);
+        assert_eq!(reads(), 1);
+        let lookup = reg.lookup(&Subject::new("other"), &file, false).await;
+        let fresh = Subject::new("fresh");
+        let probe = reg.register(&fresh, &file, false).await;
+        if guid == A {
+            assert_eq!(lookup.unwrap().id, 7);
+            assert_eq!(probe.unwrap().id, 7);
+            held.validate_writer().unwrap();
+        } else {
+            assert!(
+                lookup.as_ref().is_err_and(RegistryError::is_writer_error),
+                "{lookup:?}"
+            );
+            held.validate_writer().unwrap_err();
+            assert!(
+                matches!(&probe, Err(RegistryError::WriterReference(source))
+                if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == "schema ID 7")),
+                "{probe:?}"
+            );
+        }
+        assert_eq!(reads(), 1, "guid={guid}");
+        readable.store(true, Ordering::Release);
+        assert_eq!(
+            reg.schema_by_id(".", 7).await.unwrap().guid.as_deref(),
+            Some(A)
+        );
+        assert_eq!(reg.register(&fresh, &file, false).await.unwrap().id, 7);
+        assert_eq!(reads(), 2, "guid={guid}");
+    }
+}

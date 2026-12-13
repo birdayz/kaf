@@ -1796,7 +1796,7 @@ struct Unobserved {
 
 // Hold just the shared document until the walk budgets its text and edges.
 enum DependencyWriter {
-    Get(Arc<SubjectVersionInfo>),
+    Get(Arc<SubjectVersionInfo>, usize),
     Post(Arc<VersionObservation>),
 }
 
@@ -1827,8 +1827,8 @@ impl NumericWriter {
 
 impl ProtectedInputs {
     // Every accepted ID GET and certification, including a losing concurrent
-    // reply, must carry the same spelling evidence to the verified GUID. A
-    // GUID-less reply cannot retract an earlier successful verification.
+    // reply, carries its spelling evidence to the known GUID. A GUID-less
+    // reply cannot retract a previous disclosure or verification.
     fn publish_writer(
         &mut self,
         key: &LocalId,
@@ -1853,8 +1853,8 @@ impl ProtectedInputs {
             if restricted {
                 docs.standalone_only.store(true, Ordering::Release);
             }
-            if let Some(global) = guid.or(state.verified).and_then(|g| self.global.get(&g)) {
-                global.observe_numeric(
+            if let Some(guid) = guid.or(state.verified) {
+                self.global.entry(guid).or_default().observe_numeric(
                     &key.0,
                     binding,
                     docs.standalone_only.load(Ordering::Acquire),
@@ -2239,6 +2239,26 @@ impl VersionBinding<'_> {
         Ok(self.pin(version, identity.token(true)))
     }
 
+    // A prior GET can save the read-back, but cannot bypass its size limit.
+    fn needs_readback(&self, version: i32) -> Result<bool, RegistryError> {
+        let versions = lock(&self.request.versions);
+        self.check_locked(&versions, Some(version))?;
+        let identity = versions
+            .entries
+            .get(&version)
+            .ok_or_else(|| RegistryError::WriterConflict(format!("{}@{version}", self.subject)))?;
+        identity.check_usage(true, self.subject, version)?;
+        if let Some(hit) = &identity.cached {
+            ReferenceBudget::default().charge(0, hit.response_bytes)?;
+            return Ok(false);
+        }
+        Ok(identity
+            .post
+            .as_ref()
+            .expect("a verified GET or POST")
+            .submitted)
+    }
+
     // Snapshot the writer identity and both fences under the same lock.
     // The structural proof survives compatible enrichment; the second fence
     // is replaceable only after this plan has checked the new evidence.
@@ -2282,7 +2302,7 @@ impl VersionBinding<'_> {
                 },
             );
             let writer = match &identity.cached {
-                Some(cached) => DependencyWriter::Get(cached.info.clone()),
+                Some(cached) => DependencyWriter::Get(cached.info.clone(), cached.response_bytes),
                 None => {
                     DependencyWriter::Post(identity.post.clone().expect("a verified GET or POST"))
                 }
@@ -2419,6 +2439,9 @@ enum VersionRead<'a> {
     Browse {
         deleted: bool,
     },
+    // Read back a numbered JSON registration under the dependency budget,
+    // comparing the disclosure as a standalone writer before checking scope.
+    Stored(&'a mut ReferenceBudget),
     Dependency(
         &'a mut ReferenceBudget,
         &'a mut PendingVersions,
@@ -3632,6 +3655,7 @@ impl RegistryClient {
             VersionRead::Dependency(budget, pending, proof) => {
                 (Some(budget), Some(pending), Some(proof))
             }
+            VersionRead::Stored(budget) => (Some(budget), None, None),
             VersionRead::Writer(proof) => (None, None, Some(proof)),
             VersionRead::Browse { .. } => (None, None, None),
         };
@@ -4508,16 +4532,24 @@ impl RegistryClient {
                 found.version
             )));
         }
-        // A different ID cannot establish a version or contradict the
-        // registered writer's bindings, even if its own bindings are invalid.
-        if registered_id.is_some_and(|id| id != found.id) {
-            return Err(self.invalid(
-                &["subjects".into(), subject.qualified()],
-                "lookup returned a different schema ID after registration; check the registered version",
-            ));
-        }
-        checked?;
+        // A valid active row is evidence about its own writer even if it
+        // cannot establish the registered version. Ignore invalid different-ID
+        // rows for writer verification, but keep the mismatch diagnosis.
+        checked.map_err(|error| {
+            if registered_id.is_some_and(|id| id != found.id) {
+                self.lookup_id_mismatch(subject)
+            } else {
+                error
+            }
+        })?;
         Ok(found)
+    }
+
+    fn lookup_id_mismatch(&self, subject: &Subject) -> RegistryError {
+        self.invalid(
+            &["subjects".into(), subject.qualified()],
+            "lookup returned a different schema ID after registration; check the registered version",
+        )
     }
 
     /// Checks a schema against a subject version (verbose messages when supported).

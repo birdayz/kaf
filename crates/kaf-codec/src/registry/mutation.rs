@@ -389,7 +389,11 @@ impl ProtectedInputs {
         }
         docs.posts.record(spelling);
         if let Some(guid) = guid {
-            self.global.entry(guid).or_default().posts.record(spelling);
+            self.global
+                .entry(guid)
+                .or_default()
+                .spellings
+                .record(spelling);
         }
     }
 }

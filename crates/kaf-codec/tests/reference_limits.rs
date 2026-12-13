@@ -174,6 +174,153 @@ async fn oversized_chunked_and_truncated_dependencies_are_never_cached() {
     }
 }
 
+fn stored_json(subject: &str, id: i32, bytes: usize) -> String {
+    let mut value = json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON","schema":"{}",
+        "metadata":{"properties":{"note":""}}});
+    value["metadata"]["properties"]["note"] = "x".repeat(bytes - value.to_string().len()).into();
+    value.to_string()
+}
+
+fn assert_writer_limit(error: RegistryError) {
+    assert!(
+        matches!(&error, RegistryError::WriterReference(inner) if matches!(**inner, RegistryError::ReferenceLimit)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn json_readback_bounds_the_document_before_caching_for_registration_and_promotion() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    let subject = Subject::new("a");
+    let file = NewSchema::new(SchemaType::Json, "{}");
+    let path = "/subjects/a/versions/1";
+    for promote in [true, false] {
+        let mut read = route("GET", path, 200, &stored_json("a", 1, LIMIT + 1));
+        read.responses
+            .push_back((200, stored_json("a", 1, 200), vec![]));
+        let server = serve(vec![
+            route(
+                "POST",
+                "/subjects/a/versions",
+                200,
+                r#"{"id":1,"version":1}"#,
+            ),
+            read,
+        ])
+        .await;
+        let reg = client(&server.url);
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let err = if promote {
+            let receipt = reg.register(&subject, &file, false).await.unwrap();
+            plan.registration_version(&subject, &file, false, &receipt)
+                .await
+                .unwrap_err()
+        } else {
+            plan.register(&subject, &file, false).await.unwrap_err()
+        };
+        assert_writer_limit(err);
+        reg.version(&subject, kaf_codec::Version::Number(1), false)
+            .await
+            .unwrap();
+        assert_eq!(server.recorded.count("GET", path), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_cached_browse_cannot_bypass_the_json_readback_limit() {
+    use kaf_codec::{SchemaType, Subject, Version, registry::NewSchema};
+    let subject = Subject::new("a");
+    let file = NewSchema::new(SchemaType::Json, "{}");
+    let path = "/subjects/a/versions/1";
+    for promote in [true, false] {
+        let server = serve(vec![
+            route(
+                "POST",
+                "/subjects/a/versions",
+                200,
+                r#"{"id":1,"version":1}"#,
+            ),
+            route("GET", path, 200, &stored_json("a", 1, LIMIT + 1)),
+        ])
+        .await;
+        let reg = client(&server.url);
+        reg.version(&subject, Version::Number(1), false)
+            .await
+            .unwrap();
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&subject);
+        let err = if promote {
+            let receipt = reg.register(&subject, &file, false).await.unwrap();
+            plan.registration_version(&subject, &file, false, &receipt)
+                .await
+                .unwrap_err()
+        } else {
+            plan.register(&subject, &file, false).await.unwrap_err()
+        };
+        assert_writer_limit(err);
+        assert_eq!(server.recorded.count("GET", path), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_direct_parent_charges_full_stored_json_responses_once_including_cache_hits() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    let leaf = NewSchema::new(SchemaType::Json, "{}");
+    let mut parent = NewSchema::new(SchemaType::Json, r#"{"allOf":[{"$ref":"a"},{"$ref":"b"}]}"#);
+    parent.references = vec![dep("a"), dep("b")];
+    // Each binding adds the name, subject and context (three bytes).
+    for extra in [0, 1] {
+        let mut routes = vec![route(
+            "POST",
+            "/subjects/parent/versions",
+            200,
+            r#"{"id":3,"version":1}"#,
+        )];
+        for (name, id) in [("a", 1), ("b", 2)] {
+            let path = format!("/subjects/{name}/versions");
+            routes.push(route(
+                "POST",
+                &path,
+                200,
+                &json!({"id":id,"version":1}).to_string(),
+            ));
+            let bytes = LIMIT / 2 - 3 + if id == 2 { extra } else { 0 };
+            routes.push(route(
+                "GET",
+                &format!("{path}/1"),
+                200,
+                &stored_json(name, id, bytes),
+            ));
+        }
+        let server = serve(routes).await;
+        let reg = client(&server.url);
+        for name in ["a", "b"] {
+            reg.register(&Subject::new(name), &leaf, false)
+                .await
+                .unwrap();
+        }
+        // Retry on a fresh plan. Both readers must charge the first cached GET.
+        for _ in 0..2 {
+            let result = reg.register(&Subject::new("parent"), &parent, false).await;
+            if extra == 0 {
+                assert_eq!(result.unwrap().id, 3);
+            } else {
+                assert_writer_limit(result.unwrap_err());
+            }
+        }
+        assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 1);
+        assert_eq!(
+            server.recorded.count("GET", "/subjects/b/versions/1"),
+            1 + extra
+        );
+        assert_eq!(
+            server.recorded.count("POST", "/subjects/parent/versions"),
+            if extra == 0 { 2 } else { 0 }
+        );
+    }
+}
+
 #[tokio::test]
 async fn metadata_and_parent_bodies_are_charged_before_caching_or_descending() {
     let parent = json!({"subject":"parent","version":1,"id":2,"schema":"\"long\"",
