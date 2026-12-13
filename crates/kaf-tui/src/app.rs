@@ -4,9 +4,11 @@
 
 mod browser;
 mod mutations;
+mod schemas;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -15,6 +17,7 @@ use crossterm::event::{
 use kaf_core::browse::{DEFAULT_RECORD_CAPACITY, RecordBuffer, RecordOrder};
 use kaf_core::record::StartOffset;
 use kaf_core::record::format::DecodedRecord;
+use kaf_core::schema_admin::ActionKind;
 use kaf_design::motion;
 use ratatui::layout::Rect;
 
@@ -223,6 +226,8 @@ pub enum Action {
     OpenGroup(String),
     Messages(String),
     OpenSubject(String),
+    BrowseContext(String),
+    SchemaAction(ActionKind),
     CreateTopic,
     /// Produce to a topic (`None`: ask which).
     Produce(Option<String>),
@@ -248,6 +253,8 @@ pub struct Command {
 
 #[derive(Clone, Debug, Default)]
 pub struct Palette {
+    pub title: &'static str,
+    pub hint: &'static str,
     pub query: String,
     pub selected: usize,
     pub commands: Vec<Command>,
@@ -257,6 +264,11 @@ pub struct Palette {
 pub enum Overlay {
     Palette(Palette),
     Help,
+    SchemaResult {
+        title: &'static str,
+        text: Arc<str>,
+        scroll: usize,
+    },
     /// A mutation form (produce, create/delete topic, edit config, reset offsets).
     Form(Box<Form>),
     /// The offset reset preview, awaiting confirmation.
@@ -428,9 +440,8 @@ pub struct App {
     pub topic: Option<(String, Loadable<TopicDetail>)>,
     pub group: Option<(String, Loadable<GroupDetail>)>,
     pub schemas: Loadable<SchemasView>,
-    pub subject: Option<(String, Loadable<SubjectDetail>)>,
-    /// Compare the selected schema version with the previous one.
-    pub schema_diff: bool,
+    pub subject: Option<(String, Loadable<Arc<SubjectDetail>>)>,
+    pub registry: schemas::Browser,
     pub messages: Option<Messages>,
     /// Records the message browser keeps (default 100k).
     pub record_capacity: usize,
@@ -490,7 +501,7 @@ impl App {
             group: None,
             schemas: Loadable::new(now),
             subject: None,
-            schema_diff: false,
+            registry: Default::default(),
             messages: None,
             record_capacity: DEFAULT_RECORD_CAPACITY,
             stack: vec![Page::Tab(Tab::Topics)],
@@ -616,14 +627,20 @@ impl App {
                     l.set(r, now);
                 }
             }
-            Update::Schemas(r) => {
-                self.schemas.set(r, now);
+            Update::Schemas(context, r) => {
+                if self.registry.context == context {
+                    if let Ok(view) = &r {
+                        self.registry.contexts.clone_from(&view.contexts);
+                    }
+                    self.schemas.set(r, now);
+                }
             }
-            Update::Subject(name, r) => {
+            Update::Subject(name, pin, r) => {
                 if let Some((n, l)) = &mut self.subject
                     && *n == name
+                    && self.registry.pin == pin
                 {
-                    l.set(r, now);
+                    l.set(r.map(Arc::new), now);
                 }
             }
             Update::Records(topic, r) => self.on_records(&topic, r),
@@ -855,7 +872,7 @@ impl App {
     }
 
     pub fn subject_data(&self) -> Option<&SubjectDetail> {
-        self.subject.as_ref()?.1.data.as_ref()
+        self.subject.as_ref()?.1.data.as_deref()
     }
 
     pub fn topic_data(&self) -> Option<&TopicDetail> {
@@ -1106,12 +1123,12 @@ impl App {
 
     fn focus_effect(&self) -> Effect {
         Effect::Request(Request::Focus(match self.page() {
-            Page::Tab(Tab::Schemas) => Focus::Schemas,
+            Page::Tab(Tab::Schemas) => Focus::Schemas(self.registry.context.clone()),
             Page::Tab(_) => Focus::None,
             Page::Topic(t) => Focus::Topic(t.clone()),
             Page::Group(g) => Focus::Group(g.clone()),
             Page::Messages(t) => Focus::Messages(t.clone()),
-            Page::Subject(s) => Focus::Subject(s.clone()),
+            Page::Subject(s) => Focus::Subject(s.clone(), self.registry.pin),
         }))
     }
 
@@ -1142,13 +1159,8 @@ impl App {
                     self.lists.remove(&ListId::Records);
                 }
             }
-            Page::Subject(name) => {
-                if self.subject.as_ref().is_none_or(|(n, _)| n != name) {
-                    self.subject = Some((name.clone(), Loadable::new(self.now)));
-                    self.schema_diff = false;
-                    self.lists.remove(&ListId::Versions);
-                }
-            }
+            // Prepared by open_subject, including any pinned version.
+            Page::Subject(_) => {}
         }
         if let Page::Tab(_) = page {
             self.stack.push(page);
@@ -1181,6 +1193,7 @@ impl App {
         self.nodes = Loadable::new(now);
         self.groups = Loadable::new(now);
         self.schemas = Loadable::new(now);
+        self.registry = Default::default();
         self.topic = None;
         self.group = None;
         self.subject = None;
@@ -1224,10 +1237,12 @@ impl App {
             }
             Action::OpenSubject(s) => {
                 self.goto(Page::Tab(Tab::Schemas));
-                self.goto(Page::Subject(s))
+                self.open_subject(s, None)
             }
+            Action::BrowseContext(context) => self.browse_context(context),
+            Action::SchemaAction(kind) => self.open_schema_action(kind),
             Action::CreateTopic => self.open_create_topic(),
-            Action::Produce(t) => self.open_produce(t, None),
+            Action::Produce(t) => self.open_produce(t, false),
             Action::DeleteTopic(t) => self.open_delete_topic(&t),
             Action::ResetOffsets => self.open_reset_offsets(),
             Action::Export => self.export_records(),
@@ -1309,13 +1324,10 @@ impl App {
                 Vec::new()
             }
             ListId::Schemas => match self.key(id, i) {
-                Some(s) => self.goto(Page::Subject(s)),
+                Some(s) => self.open_subject(s, None),
                 None => Vec::new(),
             },
-            ListId::Versions => {
-                self.schema_diff = !self.schema_diff;
-                Vec::new()
-            }
+            ListId::Versions => self.toggle_schema_diff(),
             ListId::Nodes | ListId::Configs | ListId::Members => Vec::new(),
         }
     }
@@ -1367,6 +1379,28 @@ impl App {
                     self.overlay = Some(Overlay::Help);
                 }
                 return Vec::new();
+            }
+            Some(Overlay::SchemaResult {
+                title,
+                text,
+                mut scroll,
+            }) => {
+                let mut effects = Vec::new();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return Vec::new(),
+                    KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => scroll = scroll.saturating_add(10),
+                    KeyCode::PageUp => scroll = scroll.saturating_sub(10),
+                    KeyCode::Char('y') => effects.push(Effect::Copy(text.to_string())),
+                    _ => {}
+                }
+                self.overlay = Some(Overlay::SchemaResult {
+                    title,
+                    text,
+                    scroll,
+                });
+                return effects;
             }
             Some(Overlay::Form(f)) => return self.form_key(f, key),
             Some(Overlay::Plan(p)) => return self.plan_key(p, key),
@@ -1462,8 +1496,12 @@ impl App {
             KeyCode::Char('e') if matches!(self.page(), Page::Messages(_)) => {
                 self.run(Action::Export)
             }
-            KeyCode::Char('S') if matches!(self.page(), Page::Messages(_)) => {
-                self.open_record_subject()
+            KeyCode::Char(c @ ('S' | 'K')) if matches!(self.page(), Page::Messages(_)) => {
+                self.open_record_subject(c == 'K')
+            }
+            KeyCode::Char('a') if self.page().tab() == Tab::Schemas => self.schema_actions(),
+            KeyCode::Char('C') if matches!(self.page(), Page::Tab(Tab::Schemas)) => {
+                self.pick_context()
             }
             KeyCode::Char('c') => self.key_create_or_copy(),
             KeyCode::Char('p') => self.key_produce(),
@@ -1473,7 +1511,18 @@ impl App {
                 self.key_delete_topic()
             }
             KeyCode::Char('d') if matches!(self.page(), Page::Subject(_)) => {
-                self.schema_diff = !self.schema_diff;
+                self.toggle_schema_diff()
+            }
+            KeyCode::Char('i') if matches!(self.page(), Page::Subject(_)) => {
+                self.registry.contract = !self.registry.contract;
+                self.registry.scroll = 0;
+                Vec::new()
+            }
+            KeyCode::Char(c @ ('J' | 'K')) if matches!(self.page(), Page::Subject(_)) => {
+                self.registry.scroll =
+                    self.registry
+                        .scroll
+                        .saturating_add_signed(if c == 'J' { 1 } else { -1 });
                 Vec::new()
             }
             KeyCode::Char('x') if matches!(self.page(), Page::Topic(_)) && self.topic_tab == 1 => {
@@ -1788,6 +1837,8 @@ impl App {
             ));
         }
         self.overlay = Some(Overlay::Palette(Palette {
+            title: "Command palette",
+            hint: "Type a command, topic or group",
             query: String::new(),
             selected: 0,
             commands,
@@ -1805,7 +1856,7 @@ impl App {
             m.retain(|m| {
                 matches!(
                     p.commands[m.index].group,
-                    "view" | "action" | "help" | "cluster"
+                    "view" | "action" | "help" | "cluster" | "context"
                 )
             });
         }
@@ -1944,6 +1995,10 @@ impl App {
             }
             return Vec::new();
         }
+        if let Some(Overlay::SchemaResult { scroll, .. }) = &mut self.overlay {
+            *scroll = scroll.saturating_add_signed(delta);
+            return Vec::new();
+        }
         self.scroll(delta)
     }
 
@@ -2024,12 +2079,23 @@ impl App {
                 return if f.busy {
                     vec![("esc", "stop waiting")]
                 } else {
-                    vec![
-                        ("tab", "next field"),
-                        ("ctrl-s", f.submit),
-                        ("esc", "cancel"),
-                    ]
+                    let mut keys = vec![("tab", "next field")];
+                    if f.kind == crate::form::FormKind::Produce {
+                        keys.push((
+                            "ctrl-g",
+                            if f.schema_panel() {
+                                "message"
+                            } else {
+                                "schemas"
+                            },
+                        ));
+                    }
+                    keys.extend([("ctrl-s", f.submit), ("esc", "cancel")]);
+                    keys
                 };
+            }
+            Some(Overlay::SchemaResult { .. }) => {
+                return vec![("↑↓", "scroll"), ("y", "copy"), ("esc", "close")];
             }
             Some(Overlay::Plan(_)) => {
                 return vec![("enter", "apply"), ("↑↓", "scroll"), ("esc", "cancel")];
@@ -2082,7 +2148,13 @@ impl App {
                 ("s", "sort"),
                 ("y", "copy"),
             ],
-            Page::Tab(Tab::Schemas) => vec![("enter", "open"), ("/", "filter"), ("y", "copy")],
+            Page::Tab(Tab::Schemas) => vec![
+                ("enter", "open"),
+                ("a", "actions"),
+                ("C", "context"),
+                ("/", "filter"),
+                ("y", "copy"),
+            ],
             Page::Tab(Tab::Nodes) => vec![("/", "filter"), ("y", "copy address")],
             Page::Tab(Tab::Clusters) => vec![("enter", "switch"), ("/", "filter")],
             Page::Topic(_) => {
@@ -2096,7 +2168,13 @@ impl App {
                 h
             }
             Page::Group(_) => vec![("tab", "next tab"), ("enter", "open topic")],
-            Page::Subject(_) => vec![("d", "diff with previous"), ("y", "copy schema")],
+            Page::Subject(_) => vec![
+                ("d", "diff"),
+                ("i", "contract"),
+                ("a", "actions"),
+                ("J/K", "scroll"),
+                ("y", "copy schema"),
+            ],
             Page::Messages(_) => vec![
                 ("f", "follow"),
                 ("s", "seek"),
@@ -2287,12 +2365,17 @@ mod tests {
         let subjects: Vec<String> = (0..5000).map(|i| format!("subject-{i:05}-value")).collect();
         apply(
             &mut a,
-            Update::Schemas(Ok(SchemasView {
-                url: "http://r".into(),
-                subjects,
-                compatibility: None,
-                mode: None,
-            })),
+            Update::Schemas(
+                None,
+                Ok(SchemasView {
+                    context: ".".into(),
+                    contexts: vec![".".into()],
+                    url: "http://r".into(),
+                    subjects,
+                    compatibility: None,
+                    mode: None,
+                }),
+            ),
         );
         a.stack = vec![Page::Tab(Tab::Schemas)];
         let schemas_ms = frame(&mut a);
@@ -3089,7 +3172,8 @@ mod tests {
         let e = key(&mut a, KeyCode::Char('S'));
         assert_eq!(a.page(), &Page::Subject("orders-value".into()));
         assert!(e.contains(&Effect::Request(Request::Focus(Focus::Subject(
-            "orders-value".into()
+            "orders-value".into(),
+            Some(3)
         )))));
     }
 
@@ -3102,23 +3186,31 @@ mod tests {
         assert_eq!(a.page(), &Page::Tab(Tab::Schemas));
         a.apply(Envelope {
             epoch: 1,
-            update: Update::Schemas(Ok(Demo::new().schemas())),
+            update: Update::Schemas(None, Ok(Demo::new().schemas())),
         });
         assert_eq!(a.len(ListId::Schemas), 5);
         let e = key(&mut a, KeyCode::Enter);
         assert!(matches!(a.page(), Page::Subject(_)));
         assert!(matches!(
             &e[..],
-            [Effect::Request(Request::Focus(Focus::Subject(_)))]
+            [Effect::Request(Request::Focus(Focus::Subject(_, None)))]
         ));
         a.apply(Envelope {
             epoch: 1,
-            update: Update::Subject("orders-value".into(), Demo::new().subject("orders-value")),
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
         });
         a.run(Action::OpenSubject("orders-value".into()));
         a.apply(Envelope {
             epoch: 1,
-            update: Update::Subject("orders-value".into(), Demo::new().subject("orders-value")),
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
         });
         assert_eq!(a.len(ListId::Versions), 3);
         let first = a.selected(ListId::Versions).unwrap();
@@ -3128,7 +3220,360 @@ mod tests {
             "newest first"
         );
         key(&mut a, KeyCode::Char('d'));
-        assert!(a.schema_diff);
+        assert!(a.registry.diff);
+    }
+
+    #[test]
+    fn context_picker_ignores_old_replies_and_prefills_qualified_actions() {
+        let mut a = writable_app();
+        key(&mut a, KeyCode::Char('3'));
+        let mut view = Demo::new().schemas();
+        view.contexts.push(".west".into());
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Schemas(None, Ok(view.clone())),
+        });
+        typed(&mut a, "Cwes");
+        let e = key(&mut a, KeyCode::Enter);
+        assert_eq!(
+            e,
+            vec![Effect::Request(Request::Focus(Focus::Schemas(Some(
+                ".west".into()
+            ))))]
+        );
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Schemas(None, Ok(view.clone())),
+        });
+        assert!(a.schemas.data.is_none());
+        view.context = ".west".into();
+        view.subjects = vec![":.west:orders-value".into()];
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Schemas(Some(".west".into()), Ok(view)),
+        });
+        typed(&mut a, "aregister");
+        key(&mut a, KeyCode::Enter);
+        let Some(Overlay::Form(form)) = &a.overlay else {
+            panic!()
+        };
+        let expected = ActionKind::Register.form(Some(":.west:orders-value"), Some(".west"));
+        assert_eq!(
+            form.validate().unwrap(),
+            crate::form::Submit::Mutate(Mutation::Schema(expected))
+        );
+        key(&mut a, KeyCode::Esc);
+        a.run(Action::SchemaAction(ActionKind::Lookup));
+        typed(&mut a, "id:4");
+        let e = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::Mutate(_, Mutation::Schema(s)))] = &e[..] else {
+            panic!()
+        };
+        assert_eq!(s.values, ["id:4", ".west"]);
+    }
+
+    #[test]
+    fn registry_actions_enforce_read_only_and_preserve_the_selected_version() {
+        let mut a = app();
+        a.run(Action::OpenSubject("orders-value".into()));
+        for &kind in ActionKind::ALL {
+            a.run(Action::SchemaAction(kind));
+            if kind.writes_registry() {
+                assert!(a.overlay.is_none());
+                assert!(a.toasts.last().unwrap().text.contains("read-only"));
+            } else {
+                assert!(matches!(a.overlay, Some(Overlay::Form(_))));
+                key(&mut a, KeyCode::Esc);
+            }
+        }
+        a.cluster = "staging".into();
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
+        });
+        typed(&mut a, "jiaSoft-delete");
+        assert!(a.registry.contract);
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::BackTab);
+        typed(&mut a, "orders-value");
+        let e = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::Mutate(id, Mutation::Schema(action)))] = &e[..] else {
+            panic!("{e:?}")
+        };
+        assert_eq!(action.kind, ActionKind::Delete);
+        assert_eq!(action.values, ["orders-value", "2", "orders-value"]);
+        a.on_paste("ignored while busy");
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                id: *id,
+                verb: "delete".into(),
+                result: Err(Failure::error("Not authorized", vec![])),
+            },
+        });
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert_eq!(
+            f.validate().unwrap(),
+            crate::form::Submit::Mutate(Mutation::Schema(action.clone()))
+        );
+        assert!(!f.busy && f.error.is_some());
+        // The failed attempt also invalidates the detail. Let its refresh
+        // land before retrying so success has a visible version to remove.
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
+        });
+        let e = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::Mutate(id, _))] = &e[..] else {
+            panic!()
+        };
+        let i = a.selected(ListId::Versions).unwrap();
+        assert_eq!(a.subject_data().unwrap().versions[i].version, 2);
+        assert!(a.cache.contains_key(&ListId::Versions));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                id: *id,
+                verb: "delete".into(),
+                result: Ok("Soft-deleted".into()),
+            },
+        });
+        assert!(
+            a.subject_data().is_none(),
+            "do not show the deleted version while refreshing"
+        );
+        assert!(!a.cache.contains_key(&ListId::Versions));
+        assert_eq!(
+            key(&mut a, KeyCode::Char('y')),
+            vec![Effect::Copy("Soft-deleted".into())]
+        );
+        key(&mut a, KeyCode::Esc);
+        assert!(a.overlay.is_none());
+    }
+
+    fn pending_import() -> (App, u64, Mutation) {
+        let mut a = writable_app();
+        let demo = Demo::new();
+        let mut view = demo.schemas();
+        view.contexts.extend([".east".into(), ".west".into()]);
+        key(&mut a, KeyCode::Char('3'));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Schemas(None, Ok(view)),
+        });
+        a.run(Action::OpenSubject("orders-value".into()));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject("orders-value".into(), None, demo.subject("orders-value")),
+        });
+        assert!(!a.items(ListId::Schemas).is_empty());
+        assert!(!a.items(ListId::Versions).is_empty());
+        a.run(Action::SchemaAction(ActionKind::Import));
+        typed(&mut a, "backup");
+        key(&mut a, KeyCode::BackTab);
+        typed(&mut a, "import");
+        let effects = key(&mut a, KeyCode::Enter);
+        let [Effect::Request(Request::Mutate(id, Mutation::Schema(action)))] = &effects[..] else {
+            panic!()
+        };
+        assert_eq!(action.kind, ActionKind::Import);
+        assert_eq!(action.values, ["backup", ".", "import"]);
+        (a, *id, Mutation::Schema(action.clone()))
+    }
+
+    const IMPORT_ERROR: &str = "cannot register parent: HTTP 409";
+
+    fn fail_import(a: &mut App, id: u64) {
+        assert!(a.schemas.data.is_some() && a.subject_data().is_some());
+        assert!(a.cache.contains_key(&ListId::Schemas));
+        assert!(a.cache.contains_key(&ListId::Versions));
+        assert_eq!(a.registry.contexts, [".", ".east", ".west"]);
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                id,
+                verb: "import".into(),
+                result: Err(Failure::error(IMPORT_ERROR, vec![])),
+            },
+        });
+        assert!(a.schemas.data.is_none() && a.subject_data().is_none());
+        assert!(!a.cache.contains_key(&ListId::Schemas));
+        assert!(!a.cache.contains_key(&ListId::Versions));
+        assert!(a.registry.contexts.is_empty());
+    }
+
+    #[test]
+    fn failed_import_clears_cached_lists_and_details_but_keeps_the_error_and_draft() {
+        let (mut a, id, action) = pending_import();
+        fail_import(&mut a, id);
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject(
+                "orders-value".into(),
+                None,
+                Demo::new().subject("orders-value"),
+            ),
+        });
+        let Some(Overlay::Form(f)) = &a.overlay else {
+            panic!()
+        };
+        assert!(!f.busy);
+        assert_eq!(f.error.as_ref().unwrap().0, IMPORT_ERROR);
+        assert_eq!(f.validate().unwrap(), crate::form::Submit::Mutate(action));
+    }
+
+    #[test]
+    fn dismissed_import_invalidates_registry_caches_without_changing_the_new_form() {
+        let (mut a, id, _) = pending_import();
+        key(&mut a, KeyCode::Esc);
+        assert!(a.overlay.is_none());
+        a.run(Action::SchemaAction(ActionKind::Lookup));
+        typed(&mut a, "id:42");
+        key(&mut a, KeyCode::Enter);
+        let Some(Overlay::Form(before)) = a.overlay.clone() else {
+            panic!()
+        };
+        assert!(before.busy && before.req.unwrap() != id);
+        fail_import(&mut a, id);
+        let Some(Overlay::Form(after)) = &a.overlay else {
+            panic!()
+        };
+        assert_eq!(after, &before);
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.page(), &Page::Tab(Tab::Schemas));
+        key(&mut a, KeyCode::Char('C'));
+        assert!(a.overlay.is_none());
+        assert!(a.toasts.last().unwrap().text.contains("No contexts loaded"));
+    }
+
+    #[test]
+    fn schema_chips_pin_each_writer_and_fall_back_to_guid_lookups() {
+        let mut a = app();
+        a.run(Action::Messages("orders".into()));
+        let mut row = Demo::records_at("orders", T0, 60).pop().unwrap();
+        row.key = row.value.clone();
+        let key_schema = row.key.as_mut().unwrap().schema.as_mut().unwrap();
+        key_schema.context = Some(".west".into());
+        key_schema.subject = Some(":.west:orders-key".into());
+        key_schema.version = Some(2);
+        let guid = "0cbb9623-b394-4881-8735-c5689f1fb273";
+        let value_schema = row.value.as_mut().unwrap().schema.as_mut().unwrap();
+        value_schema.context = Some(".east".into());
+        value_schema.subject = None;
+        value_schema.id = None;
+        value_schema.guid = Some(guid.into());
+        a.on_records("orders", Ok(vec![row]));
+        let name = ":.west:orders-key".to_string();
+        assert_eq!(
+            key(&mut a, KeyCode::Char('K')),
+            vec![Effect::Request(Request::Focus(Focus::Subject(
+                name.clone(),
+                Some(2)
+            )))]
+        );
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject(name.clone(), None, Demo::new().subject("orders-value")),
+        });
+        assert!(a.subject_data().is_none(), "late unpinned reply");
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Subject(name, Some(2), Demo::new().subject("orders-value")),
+        });
+        let i = a.selected(ListId::Versions).unwrap();
+        assert_eq!(a.subject_data().unwrap().versions[i].version, 2);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.page(), &Page::Messages("orders".into()));
+        let e = key(&mut a, KeyCode::Char('S'));
+        let [Effect::Request(Request::Mutate(id, Mutation::Schema(action)))] = &e[..] else {
+            panic!("{e:?}")
+        };
+        assert_eq!(action.values, [format!("guid:{guid}"), ".east".into()]);
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Char('S'));
+        a.apply(Envelope {
+            epoch: 1,
+            update: Update::Mutated {
+                id: *id,
+                verb: "lookup".into(),
+                result: Ok("late contract".into()),
+            },
+        });
+        assert!(matches!(a.overlay, Some(Overlay::Form(ref f)) if f.busy));
+        assert!(a.toasts.iter().all(|t| !t.text.contains("late contract")));
+    }
+
+    #[test]
+    fn unresolved_registry_payloads_are_never_previewed_exported_or_copied() {
+        let mut a = writable_app();
+        a.run(Action::Messages("orders".into()));
+        let mut row = Demo::records_at("orders", T0, 60).pop().unwrap();
+        row.value.as_mut().unwrap().schema = None;
+        row.record.headers.push(kaf_core::record::Header::new(
+            kaf_core::codec::wire::VALUE_SCHEMA_ID_HEADER,
+            Some(vec![0, 0, 0, 0, 7].into()),
+        ));
+        a.on_records("orders", Ok(vec![row]));
+        assert_eq!(a.copy_text().as_deref(), Some("<schema unresolved>"));
+        for keycode in ['e', 'c'] {
+            assert!(key(&mut a, KeyCode::Char(keycode)).is_empty());
+            assert!(a.overlay.is_none());
+            assert!(a.toasts.last().unwrap().text.contains("unresolved"));
+        }
+    }
+
+    #[test]
+    fn unresolved_headerless_key_and_value_prefixes_stay_out_of_the_ui() {
+        // Both IDs and payloads are valid UTF-8. A failed registry lookup
+        // must not fall through to plain text, even without an ID header.
+        for prefix in [b"\0\0\0\0\x07".as_slice(), b"\x010123456789abcdef"] {
+            for is_key in [true, false] {
+                let mut a = writable_app();
+                a.run(Action::Messages("orders".into()));
+                let mut row = Demo::records_at("orders", T0, 1).remove(0);
+                row.record.headers.clear();
+                let secret = "private-field";
+                let framed = [prefix, secret.as_bytes()].concat();
+                if is_key {
+                    row.key = None;
+                    row.record.key = Some(framed.into());
+                } else {
+                    row.value = None;
+                    row.record.value = Some(framed.into());
+                }
+                a.on_records("orders", Ok(vec![row]));
+                let shown = a.selected_row().unwrap();
+                let side = if is_key { shown.key } else { shown.value };
+                assert_eq!(side.as_deref(), Some("<schema unresolved>"));
+                let area = Rect::new(0, 0, 160, 48);
+                let mut buf = Buffer::empty(area);
+                crate::ui::render(&mut a, area, &mut buf);
+                assert!(!crate::screens::snapshot_text(&buf).contains(secret));
+                let copy = key(&mut a, KeyCode::Char('y'));
+                assert!(
+                    !copy
+                        .iter()
+                        .any(|e| matches!(e, Effect::Copy(s) if s.contains(secret)))
+                );
+                for c in ['e', 'c'] {
+                    assert!(key(&mut a, KeyCode::Char(c)).is_empty());
+                    assert!(a.overlay.is_none());
+                    assert!(a.toasts.last().unwrap().text.contains("unresolved"));
+                }
+                assert!(a.toasts.iter().all(|t| !t.text.contains(secret)));
+            }
+        }
     }
 
     // ---- mutations ----
@@ -3273,16 +3718,21 @@ mod tests {
             crate::form::FieldKind::Text(crate::form::Editor::new("orders", false))
         );
         assert!(
-            f.note
+            f.produce_note()
                 .as_deref()
                 .is_some_and(|n| n.contains("orders-value v3")),
-            "warns that Avro becomes plain JSON"
+            "shows which writer the copy keeps"
         );
         let crate::form::Submit::Mutate(Mutation::Produce(p)) = f.validate().unwrap() else {
             panic!()
         };
         assert!(p.key.is_some() && p.value.as_deref().is_some_and(|v| v.contains("order_id")));
         assert_eq!(p.headers.len(), 2);
+        assert_eq!(p.encoding.value_info.unwrap().id, Some(42));
+        assert!(
+            p.encoding.value_schema.is_empty(),
+            "replay, not an explicit override"
+        );
     }
 
     #[test]

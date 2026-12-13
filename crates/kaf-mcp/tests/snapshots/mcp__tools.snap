@@ -2057,16 +2057,22 @@ expression: tools
           "description": "Data contract rules, if any (shown, never executed)."
         },
         "versions": {
-          "description": "With subject: all active versions of the subject.",
-          "type": "array",
+          "description": "With subject: all active versions. Null if unavailable or looked up by ID.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "integer",
             "format": "int32"
           }
         },
         "used_by": {
-          "description": "With id: the subject versions using this schema.",
-          "type": "array",
+          "description": "With ID: the subject versions using this schema. Null if unavailable or looked up by subject.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/$defs/SubjectVersionRef"
           }
@@ -3372,7 +3378,7 @@ expression: tools
   {
     "name": "delete_schema",
     "title": "Delete schema",
-    "description": "Delete a subject, or one version of it, from the Schema Registry. Soft by default (recoverable); permanent=true removes it for good and breaks decoding of records written with those schema IDs. dry_run defaults to true and lists the versions that would be deleted.",
+    "description": "Delete a subject, or one version of it, from the Schema Registry. Soft by default (recoverable); permanent=true removes it for good and breaks decoding of records written with those schema IDs. dry_run defaults to true. If truncated is true, the result lists only the first 20 versions. Preview a specific version to check it.",
     "inputSchema": {
       "additionalProperties": false,
       "required": [
@@ -3412,12 +3418,22 @@ expression: tools
           "type": "string"
         },
         "versions": {
-          "description": "The versions deleted (or that would be).",
+          "description": "Versions deleted or selected for deletion, in ascending order. If truncated, only the first 20.",
           "type": "array",
           "items": {
             "type": "integer",
             "format": "int32"
           }
+        },
+        "total": {
+          "description": "Number of distinct versions in the complete receipt or preview.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "truncated": {
+          "description": "True if the full list exceeded the response limit. A missing number then means unknown, not absent.",
+          "type": "boolean"
         },
         "permanent": {
           "type": "boolean"
@@ -3433,6 +3449,8 @@ expression: tools
         "cluster",
         "subject",
         "versions",
+        "total",
+        "truncated",
         "permanent",
         "dry_run",
         "deleted"
@@ -3443,7 +3461,7 @@ expression: tools
       "title": "Delete schema",
       "readOnlyHint": false,
       "destructiveHint": true,
-      "idempotentHint": true,
+      "idempotentHint": false,
       "openWorldHint": false
     }
   }

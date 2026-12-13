@@ -130,14 +130,8 @@ impl ToolError {
     pub fn from_registry(e: RegistryError, cluster: &str) -> Self {
         let msg = format!("cluster {cluster}: {e}");
         match &e {
-            _ if e.is_not_found() => {
-                let hint = match e.error_code() {
-                    Some(40401) => "no such subject; call list_schemas to see the subjects",
-                    Some(40402) => "no such version; call get_schema without a version for the latest",
-                    _ => "not found in the Schema Registry; call list_schemas",
-                };
-                Self::new(ErrorKind::NotFound, msg).hint(hint)
-            }
+            // Only the caller knows which missing resource (if any) a 404
+            // denotes on this route. Never suggest repeating a failed list.
             _ if e.is_auth() => Self::new(ErrorKind::Auth, msg).hint(
                 "the Schema Registry credentials in the kaf config lack permission; ask the user",
             ),

@@ -7,12 +7,81 @@ use kaf_codec::registry::{
     OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryProxy, RegistryTls,
 };
 use kaf_codec::{EncoderOptions, SubjectStrategy};
+use serde_json::{Value, json};
 
 use crate::profile::{Profile, ProfileError};
 use crate::secret;
 use crate::via::Route;
 
+/// Confluent may return decrypted property values to an authorized caller.
+/// Keep values marked sensitive out of the frontend models and output, without
+/// modifying the registry cache or the serialized backup used by import.
+pub fn display_metadata(metadata: &Value) -> Value {
+    let mut out = json!({});
+    if let Some(tags) = metadata.get("tags").and_then(Value::as_object) {
+        out["tags"] = Value::Object(tags.clone());
+    }
+    if let Some(properties) = metadata.get("properties").and_then(Value::as_object) {
+        let sensitive = metadata.get("sensitive");
+        let names = sensitive.and_then(Value::as_array).and_then(|names| {
+            names
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<std::collections::HashSet<_>>>()
+        });
+        let mut visible = json!({});
+        for (key, value) in properties {
+            let private =
+                sensitive.is_some() && names.as_ref().is_none_or(|s| s.contains(key.as_str()));
+            visible[key] = if private || !value.is_string() {
+                json!("<redacted>")
+            } else {
+                value.clone()
+            };
+        }
+        out["properties"] = visible;
+    }
+    out
+}
+
+/// Show what rules apply without copying expressions, parameters, actions or
+/// documentation (which may contain secrets) into UI state or diagnostics.
+pub fn display_rules(rules: &Value) -> Value {
+    let mut out = json!({});
+    for group in ["domainRules", "migrationRules", "encodingRules"] {
+        if let Some(list) = rules.get(group).and_then(Value::as_array) {
+            out[group] = Value::Array(
+                list.iter()
+                    .map(|rule| {
+                        let mut summary = json!({});
+                        for key in ["name", "kind", "type", "mode", "tags", "disabled"] {
+                            if let Some(value) = rule.get(key) {
+                                summary[key] = value.clone();
+                            }
+                        }
+                        summary
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out
+}
+
 impl Profile {
+    fn registry_context(&self) -> Result<Option<String>, ProfileError> {
+        self.cluster
+            .schema_registry
+            .as_ref()
+            .and_then(|block| block.context.as_deref())
+            .map(kaf_codec::subject::parse_context)
+            .transpose()
+            .map_err(|message| ProfileError::Invalid {
+                cluster: self.display_name().to_string(),
+                message: format!("schema-registry.context: {message}"),
+            })
+    }
+
     /// Registry connection settings with secrets resolved, or `None` when the
     /// cluster has no `schema-registry-url`.
     pub fn schema_registry_config(&self) -> Result<Option<RegistryConfig>, ProfileError> {
@@ -58,8 +127,8 @@ impl Profile {
             address: p.address,
             credentials: p.credentials,
         });
-        if let Some(ctx) = &block.context {
-            cfg.context = kaf_codec::subject::normalize_context(ctx);
+        if let Some(ctx) = self.registry_context()? {
+            cfg.context = ctx;
         }
         let creds = c.schema_registry_credentials.as_ref();
         cfg.auth = match block
@@ -193,7 +262,7 @@ impl Profile {
         };
         Ok(EncoderOptions {
             strategy,
-            context: block.context.clone(),
+            context: self.registry_context()?,
             ..Default::default()
         })
     }
@@ -207,6 +276,31 @@ mod tests {
 
     fn profile(yaml: &str, o: &Overrides) -> Profile {
         Profile::select(&Config::parse(yaml).unwrap(), o).unwrap()
+    }
+
+    #[test]
+    fn displays_only_public_contract_data() {
+        use super::{display_metadata, display_rules, json};
+        let mut metadata = json!({"tags":{"record.address":["HOME"]},
+            "sensitive":["api"], "properties":{"api":"private", "owner":"shop"}, "extra":"private"});
+        assert_eq!(
+            display_metadata(&metadata),
+            json!({"tags":{"record.address":["HOME"]},
+            "properties":{"api":"<redacted>", "owner":"shop"}})
+        );
+        assert_eq!(metadata["properties"]["api"], "private");
+        metadata["sensitive"] = json!([true]);
+        assert_eq!(
+            display_metadata(&metadata)["properties"]["owner"],
+            "<redacted>"
+        );
+        let rules = json!({"domainRules":[{"type":"ENCRYPT","tags":["HOME"],"params":{"key":"private"}}],
+            "migrationRules":[{"name":"upgrade","expr":"private"}], "encodingRules":[{"disabled":true,"doc":"private"}]});
+        assert_eq!(
+            display_rules(&rules),
+            json!({"domainRules":[{"type":"ENCRYPT","tags":["HOME"]}],
+            "migrationRules":[{"name":"upgrade"}], "encodingRules":[{"disabled":true}]})
+        );
     }
 
     /// Check all auth paths without accessing a developer's real kubeconfig.
@@ -263,6 +357,34 @@ mod tests {
             matches!(cfg.auth, RegistryAuth::Basic { ref username, ref password } if username == "u" && password == "p")
         );
         assert_eq!(cfg.context, ".");
+    }
+
+    #[test]
+    fn registry_and_encoder_reject_ambiguous_configured_contexts() {
+        for raw in [
+            "",
+            " ",
+            " .billing",
+            ".billing ",
+            ":. :",
+            ":..billing:",
+            ":.billing :",
+            ":billing:",
+        ] {
+            let p = profile(
+                &format!(
+                    "current-cluster: a\nclusters: [{{name: a, brokers: [x], schema-registry-url: 'https://sr', schema-registry: {{context: '{raw}'}}}}]"
+                ),
+                &Overrides::default(),
+            );
+            assert!(
+                p.schema_registry_config()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("schema-registry.context")
+            );
+            assert!(p.encoder_options().is_err());
+        }
     }
 
     #[test]

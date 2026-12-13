@@ -27,6 +27,8 @@ use crate::admin::{self, Ctx};
 use crate::model::*;
 use crate::source::Msg;
 
+mod worker;
+
 struct Env {
     ctx: Ctx,
     rx: mpsc::Receiver<Msg>,
@@ -58,7 +60,7 @@ async fn connect(brokers: &str) -> Arc<Client> {
     )
 }
 
-fn ctx_for(
+pub(crate) fn ctx_for(
     client: Option<Arc<Client>>,
     registry: Option<admin::RegistryHandle>,
     read_only: bool,
@@ -699,7 +701,7 @@ async fn subjects(
     rx: &mut mpsc::Receiver<Msg>,
     context: Option<&str>,
 ) -> Result<SubjectsSnapshot, Failure> {
-    admin::list_subjects(ctx.clone(), context.map(str::to_string)).await;
+    admin::list_subjects(ctx.clone(), 1, context.map(str::to_string)).await;
     match next_msg(rx).await {
         Msg::Subjects { result, .. } => result,
         _ => unreachable!("expected Subjects"),
@@ -712,7 +714,7 @@ async fn subject_detail(
     name: &str,
     deleted: bool,
 ) -> Result<SubjectDetail, Failure> {
-    admin::subject_detail(ctx.clone(), name.into(), deleted).await;
+    admin::subject_detail(ctx.clone(), 2, name.into(), deleted, None).await;
     match next_msg(rx).await {
         Msg::SubjectDetail { result, .. } => result,
         _ => unreachable!("expected SubjectDetail"),
@@ -727,6 +729,289 @@ const JSON_SCHEMA: &str =
     r#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}"#;
 const PROTO_MONEY: &str = "syntax = \"proto3\";\npackage gpui;\nmessage Money {\n  string currency = 1;\n  int64 units = 2;\n}\n";
 
+/// A context root is a pseudo-subject, not a global setting or a settings
+/// endpoint below /contexts. Assert the exact inheritance query as well.
+#[tokio::test]
+async fn registry_list_settings_follow_the_selected_context() {
+    use serde_json::json;
+    let mock = kaf_testkit::registry::serve_with(|method, target, _, body| {
+        assert_eq!(method, "GET");
+        assert!(body.is_empty());
+        let data = match target {
+            "/contexts" => json!([".", ".billing", ".legacy", ".private"]),
+            "/subjects" => json!(["local", ":.billing:orders"]),
+            "/contexts/.billing/subjects" => json!(["orders"]),
+            "/contexts/.legacy/subjects" | "/contexts/.private/subjects" => json!([]),
+            "/config" | "/config?defaultToGlobal=true" => json!({"compatibilityLevel":"BACKWARD"}),
+            "/mode" | "/mode?defaultToGlobal=true" => json!({"mode":"READWRITE"}),
+            "/config/:.billing:?defaultToGlobal=true" => json!({"compatibilityLevel":"FULL"}),
+            "/mode/:.billing:?defaultToGlobal=true" => json!({"mode":"READONLY"}),
+            "/config/:.legacy:?defaultToGlobal=true" | "/mode/:.legacy:?defaultToGlobal=true" => {
+                let code = if target.starts_with("/mode") {
+                    40409
+                } else {
+                    40408
+                };
+                return (
+                    404,
+                    json!({"error_code":code, "message":"not configured"}).to_string(),
+                    vec![],
+                );
+            }
+            "/config/:.private:?defaultToGlobal=true" | "/mode/:.private:?defaultToGlobal=true" => {
+                return (
+                    403,
+                    json!({"error_code":40301, "message":"forbidden"}).to_string(),
+                    vec![],
+                );
+            }
+            _ => panic!("unexpected request {target}"),
+        };
+        (200, data.to_string(), vec![])
+    })
+    .await;
+    let (ctx, mut rx, _) = registry_ctx(&mock.url);
+    for (context, names, compatibility, mode) in [
+        (
+            Some(".billing"),
+            vec![":.billing:orders"],
+            Some("FULL"),
+            Some("READONLY"),
+        ),
+        (
+            None,
+            vec![":.billing:orders", "local"],
+            Some("BACKWARD"),
+            Some("READWRITE"),
+        ),
+        (
+            Some("."),
+            vec!["local"],
+            Some("BACKWARD"),
+            Some("READWRITE"),
+        ),
+        (Some(".legacy"), vec![], Some("BACKWARD"), Some("READWRITE")),
+        (Some(".private"), vec![], None, None),
+    ] {
+        let snap = subjects(&ctx, &mut rx, context).await.unwrap();
+        assert_eq!(snap.subjects, names);
+        assert_eq!(snap.compatibility.as_deref(), compatibility, "{context:?}");
+        assert_eq!(snap.mode.as_deref(), mode, "{context:?}");
+    }
+}
+
+#[tokio::test]
+async fn registry_deleted_history_handles_an_entirely_soft_deleted_subject() {
+    use serde_json::json;
+    let mock = kaf_testkit::registry::serve_with(|method, target, _, _| {
+        assert_eq!(method, "GET");
+        let (status, data) = match target {
+            "/subjects/:.billing:orders/versions"
+            | "/subjects/:.billing:orders/versions/1/referencedby" => (
+                404,
+                json!({"error_code":40401, "message":"Subject not found"}),
+            ),
+            "/subjects/:.billing:orders/versions?deleted=true" => (200, json!([1])),
+            "/subjects/:.billing:orders/versions/1?deleted=true" => (
+                200,
+                json!({
+                    "subject":":.billing:orders", "version":1, "id":7,
+                    "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806", "schemaType":"JSON",
+                    "schema":r#"{"type":"object"}"#, "ts":1797104255136_i64, "deleted":true
+                }),
+            ),
+            "/config/:.billing:orders" => {
+                (404, json!({"error_code":40408, "message":"not configured"}))
+            }
+            "/config/:.billing:orders?defaultToGlobal=true" => {
+                (200, json!({"compatibilityLevel":"FULL"}))
+            }
+            "/mode/:.billing:orders?defaultToGlobal=true" => (200, json!({"mode":"READONLY"})),
+            _ => panic!("unexpected request {target}"),
+        };
+        (status, data.to_string(), vec![])
+    })
+    .await;
+    let (ctx, mut rx, _) = registry_ctx(&mock.url);
+    let d = subject_detail(&ctx, &mut rx, ":.billing:orders", true)
+        .await
+        .unwrap();
+    assert_eq!(d.version_count, 1);
+    assert!(d.versions[0].deleted);
+    assert_eq!(d.versions[0].id, 7);
+    let ReverseReferences::Loaded(Err(failure)) = &d.versions[0].referenced_by else {
+        panic!("expected incoming IDs for a deleted writer to be unavailable");
+    };
+    assert_eq!(failure.kind, FailureKind::Error);
+    assert!(
+        failure.message.contains("HTTP 404, error 40401"),
+        "{failure:?}"
+    );
+    assert!(
+        failure
+            .hints
+            .iter()
+            .any(|hint| hint.contains("subject and context"))
+    );
+    let requests = mock.recorded.requests.lock().unwrap();
+    let incoming: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.lines().next())
+        .filter(|line| line.contains("/referencedby"))
+        .collect();
+    assert_eq!(
+        incoming,
+        ["GET /subjects/:.billing:orders/versions/1/referencedby HTTP/1.1"]
+    );
+    assert_eq!(d.compatibility.as_deref(), Some("FULL"));
+    assert!(!d.compatibility_own);
+    assert_eq!(d.mode.as_deref(), Some("READONLY"));
+}
+
+/// Subject settings are read from their own endpoints and only the endpoint's
+/// own "not configured" code means "inherit". Anything else (another code, a
+/// swapped compat/mode code, a bare 404, denial, a server error) must not turn
+/// into the inherited or global value: the detail shows no setting at all and
+/// issues no second read, while a successful inherited route stays unused.
+#[tokio::test]
+async fn subject_detail_never_invents_settings_from_unrelated_failures() {
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    // (status, compat code, mode code, expected compat, expected mode)
+    type Case = (u16, i32, i32, Option<&'static str>, Option<&'static str>);
+    let cases: [Case; 6] = [
+        // Control: the endpoint-specific codes inherit (global mode read as fallback).
+        (404, 40408, 40409, Some("FULL"), Some("READWRITE")),
+        (404, 40401, 40401, None, None),
+        (404, 404, 404, None, None),
+        // Swapped codes belong to the other endpoint.
+        (404, 40409, 40408, None, None),
+        // Denied or failing, even with the unset code in the body.
+        (403, 40408, 40409, None, None),
+        (500, 40408, 40409, None, None),
+    ];
+    for (status, compat_code, mode_code, want_compat, want_mode) in cases {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let mock = kaf_testkit::registry::serve_with(move |_, target, _, _| {
+            log.lock().unwrap().push(target.to_string());
+            let fail = |code: i32| {
+                (
+                    status,
+                    json!({"error_code": code, "message": "x"}).to_string(),
+                    vec![],
+                )
+            };
+            let ok = |v: serde_json::Value| (200, v.to_string(), vec![]);
+            match target {
+                "/subjects/s/versions" => ok(json!([1])),
+                "/subjects/s/versions/1" => ok(json!({
+                    "subject":"s", "version":1, "id":7,
+                    "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
+                    "schemaType":"JSON", "schema":r#"{"type":"object"}"#
+                })),
+                "/subjects/s/versions/1/referencedby" => ok(json!([])),
+                "/config/s" => fail(compat_code),
+                "/mode/s?defaultToGlobal=true" => fail(mode_code),
+                // Inherited routes: only reachable through a genuine "not configured".
+                "/config/s?defaultToGlobal=true" | "/config" | "/config?defaultToGlobal=true" => {
+                    ok(json!({"compatibilityLevel":"FULL"}))
+                }
+                "/mode" | "/mode?defaultToGlobal=true" => ok(json!({"mode":"READWRITE"})),
+                _ => panic!("unexpected request {target}"),
+            }
+        })
+        .await;
+        let (ctx, mut rx, _) = registry_ctx(&mock.url);
+        let d = subject_detail(&ctx, &mut rx, "s", false).await.unwrap();
+        let case = (status, compat_code, mode_code);
+        assert_eq!(d.compatibility.as_deref(), want_compat, "{case:?}");
+        assert_eq!(d.mode.as_deref(), want_mode, "{case:?}");
+        assert!(!d.compatibility_own, "{case:?}");
+        let seen = seen.lock().unwrap();
+        let count = |t: &str| seen.iter().filter(|s| s.as_str() == t).count();
+        // Server errors are retried by the client; everything else is read once.
+        let reads = |n: usize| if status >= 500 { n >= 1 } else { n == 1 };
+        assert!(reads(count("/config/s")), "{case:?}: own read");
+        assert!(reads(count("/mode/s?defaultToGlobal=true")), "{case:?}");
+        if want_compat.is_none() {
+            for t in [
+                "/config/s?defaultToGlobal=true",
+                "/config",
+                "/config?defaultToGlobal=true",
+            ] {
+                assert_eq!(count(t), 0, "{case:?}: {t} must not be read");
+            }
+        }
+        if want_mode.is_none() {
+            for t in ["/mode", "/mode?defaultToGlobal=true"] {
+                assert_eq!(count(t), 0, "{case:?}: {t} must not be read");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn registry_deleted_history_propagates_listing_failures() {
+    use serde_json::json;
+    for (show_deleted, active, inclusive, kind) in [
+        (false, (404, 40401), None, FailureKind::Error),
+        (true, (404, 40402), None, FailureKind::Error),
+        (true, (404, 404), None, FailureKind::Error),
+        (true, (403, 40301), None, FailureKind::Auth),
+        (true, (503, 50001), None, FailureKind::Server),
+        (true, (404, 40401), Some((401, 40101)), FailureKind::Auth),
+        (true, (404, 40401), Some((404, 40401)), FailureKind::Error),
+    ] {
+        let mock = kaf_testkit::registry::serve_with(move |_, target, _, _| {
+            let (status, code) = match target {
+                "/subjects/orders/versions" => active,
+                "/subjects/orders/versions?deleted=true" => inclusive.unwrap(),
+                _ => panic!("unexpected request {target}"),
+            };
+            (
+                status,
+                json!({"error_code":code,"message":"private-token"}).to_string(),
+                vec![],
+            )
+        })
+        .await;
+        let mut cfg = RegistryConfig::new(&mock.url);
+        cfg.retries = 0;
+        let (ctx, mut rx) = ctx_for(
+            None,
+            Some(Ok(Arc::new(RegistryClient::new(cfg).unwrap()))),
+            false,
+        );
+        let error = subject_detail(&ctx, &mut rx, "orders", show_deleted)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert!(
+            error
+                .message
+                .contains(&inclusive.unwrap_or(active).1.to_string())
+        );
+        assert!(!error.message.contains("private-token"));
+        let missing_subject = inclusive.unwrap_or(active) == (404, 40401);
+        assert_eq!(
+            error.hints.iter().any(|h| h.contains("Show deleted")),
+            missing_subject && !show_deleted
+        );
+        assert_eq!(
+            error
+                .hints
+                .iter()
+                .any(|h| h.contains("permanently deleted")),
+            missing_subject && show_deleted
+        );
+        assert_eq!(
+            mock.recorded.requests.lock().unwrap().len(),
+            if inclusive.is_some() { 2 } else { 1 }
+        );
+    }
+}
+
 /// Avro, JSON Schema and Protobuf with references, soft-deleted versions, compat and mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registry_formats_references_and_deleted_versions() {
@@ -738,8 +1023,9 @@ async fn registry_formats_references_and_deleted_versions() {
     let p = unique("gpui-it-sr");
     let avro = guard.subject(format!("{p}-avro"));
     let json = guard.subject(format!("{p}-json"));
-    let money = guard.subject(format!("{p}-money"));
+    // Cleanup runs in registration order. Delete Order before its Money import.
     let order = guard.subject(format!("{p}-order"));
+    let money = guard.subject(format!("{p}-money"));
     for (s, v) in [(&avro, AVRO_V1), (&avro, AVRO_V2), (&avro, AVRO_V3)] {
         r.register(
             &Subject::new(s.clone()),
@@ -772,6 +1058,15 @@ async fn registry_formats_references_and_deleted_versions() {
     r.register(&Subject::new(order.clone()), &order_schema, false)
         .await
         .expect("register protobuf with reference");
+    // Order remains pinned to Money v1 even when a new writer is registered.
+    let money_v2 = PROTO_MONEY.replace('}', "  int32 nanos = 3;\n}");
+    r.register(
+        &Subject::new(money.clone()),
+        &NewSchema::new(SchemaType::Protobuf, money_v2),
+        false,
+    )
+    .await
+    .expect("register money v2");
     // Soft-delete avro v2.
     r.delete_version(&Subject::new(avro.clone()), Version::Number(2), false)
         .await
@@ -833,6 +1128,7 @@ async fn registry_formats_references_and_deleted_versions() {
         [1, 3]
     );
     assert!(d.versions.iter().all(|v| !v.deleted && v.format == "avro"));
+    assert_eq!(d.previous(1).unwrap().version, 1);
     assert!(d.compatibility.is_some());
     // With deleted versions: v2 shows up flagged and carries its schema.
     let d = subject_detail(&ctx, &mut rx, &avro, true)
@@ -846,6 +1142,7 @@ async fn registry_formats_references_and_deleted_versions() {
         [(1, false), (2, true), (3, false)]
     );
     assert!(d.versions[1].schema.contains("\"b\""));
+    assert_eq!(d.previous(2).unwrap().version, 2);
     // Protobuf with a reference: shown, and the base knows who references it.
     let d = subject_detail(&ctx, &mut rx, &order, false)
         .await
@@ -855,13 +1152,27 @@ async fn registry_formats_references_and_deleted_versions() {
         vec![("money.proto".to_string(), money.clone(), 1)]
     );
     assert!(d.versions[0].schema.contains("import \"money.proto\""));
+    let order_id = d.versions[0].id;
     let d = subject_detail(&ctx, &mut rx, &money, false)
         .await
         .expect("money detail");
-    assert!(
-        !d.referenced_by.is_empty(),
-        "money.proto is referenced by order"
+    assert_eq!(d.versions.len(), 2);
+    assert_eq!(d.versions[0].referenced_by, ReverseReferences::Unrequested);
+    assert_eq!(
+        d.versions[1].referenced_by,
+        ReverseReferences::Loaded(Ok(vec![]))
     );
+    admin::referenced_by(ctx.clone(), 3, money.clone(), 1).await;
+    let Msg::ReferencedBy {
+        req: 3,
+        version: 1,
+        result,
+        ..
+    } = next_msg(&mut rx).await
+    else {
+        panic!("expected incoming IDs for Money v1");
+    };
+    assert_eq!(result.unwrap(), [order_id]);
     // An own compatibility level is reported as such.
     r.set_compatibility_level(Some(&Subject::new(json.clone())), "NONE")
         .await
@@ -871,11 +1182,34 @@ async fn registry_formats_references_and_deleted_versions() {
         .expect("json detail");
     assert_eq!(d.compatibility.as_deref(), Some("NONE"));
     assert!(d.compatibility_own);
+    // Confluent now returns 40401 on the active list, but the subject and
+    // all three writers remain available to a Show deleted refresh.
+    r.delete_subject(&Subject::new(avro.clone()), false)
+        .await
+        .expect("soft-delete all");
+    let history = subject_detail(&ctx, &mut rx, &avro, true)
+        .await
+        .expect("fully deleted history");
+    assert_eq!(
+        history
+            .versions
+            .iter()
+            .map(|v| (v.version, v.deleted))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, true), (3, true)]
+    );
+    assert_eq!(history.previous(2).unwrap().version, 2);
     // Unknown subject: an actionable failure, not a panic.
     let err = subject_detail(&ctx, &mut rx, "gpui-it-sr-does-not-exist", false)
         .await
         .expect_err("404");
     assert!(!err.message.is_empty());
+
+    drop(guard);
+    let remaining = r.subjects(None, true).await.expect("list after cleanup");
+    for subject in [avro, json, order, money] {
+        assert!(!remaining.contains(&subject), "cleanup left {subject}");
+    }
 }
 
 /// Thousands of subjects: listing is one request, enrichment streams in chunks and is complete.
@@ -951,6 +1285,10 @@ async fn registry_down_is_reported_with_hints() {
         .await
         .expect_err("nothing listens on port 1");
     assert_eq!(f.kind, FailureKind::Unreachable);
+    let history = subject_detail(&ctx, &mut rx, "orders", true)
+        .await
+        .unwrap_err();
+    assert_eq!(history.kind, FailureKind::Unreachable);
     assert!(f.message.contains("cannot reach"), "{}", f.message);
     assert!(
         f.hints.iter().any(|h| h.contains("reachable")),
@@ -972,7 +1310,7 @@ async fn registry_401_is_an_auth_failure() {
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf).await;
-                let body = r#"{"error_code":40101,"message":"Unauthorized"}"#;
+                let body = r#"{"error_code":40101,"message":"Unauthorized: private-token"}"#;
                 let resp = format!(
                     "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -987,7 +1325,8 @@ async fn registry_401_is_an_auth_failure() {
     let (ctx, mut rx) = ctx_for(None, Some(Ok(r)), false);
     let f = subjects(&ctx, &mut rx, None).await.expect_err("401");
     assert_eq!(f.kind, FailureKind::Auth, "{f:?}");
-    assert!(f.message.contains("401"), "{}", f.message);
+    assert!(f.message.contains("HTTP 401, error 40101"), "{}", f.message);
+    assert!(!format!("{f:?}").contains("private-token"));
     assert!(
         f.hints.iter().any(|h| h.contains("credentials")),
         "{:?}",
@@ -998,6 +1337,7 @@ async fn registry_401_is_an_auth_failure() {
         .await
         .expect_err("401");
     assert_eq!(f.kind, FailureKind::Auth);
+    assert!(!format!("{f:?}").contains("private-token"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1008,6 +1348,188 @@ async fn no_registry_configured_is_not_an_error_state() {
         .expect_err("not configured");
     assert_eq!(f.kind, FailureKind::NotConfigured);
     assert!(f.hints.iter().any(|h| h.contains("schema-registry-url")));
+}
+
+/// Drive the same dispatcher as the desktop, including its probe, profile,
+/// channel, encoder and background consumer. No window or GPU required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Confluent Schema Registry with GUIDs; run in CI"]
+async fn gpui_confluent_codec_matrix() {
+    use crate::source::Cmd;
+    use kaf_core::client::Header;
+    use kaf_core::record_codec::InteractiveEncoding;
+    use kaf_core::schema_admin::ActionKind;
+
+    let (Some(url), Ok(brokers)) = (registry_url(), std::env::var("KAF_TEST_BROKERS")) else {
+        return eprintln!("KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY required; skipping");
+    };
+    let guard = Cleanup::new(&brokers).with_registry(&url);
+    let topic = guard.topic(unique("gpui-it-csr"));
+    let namespace = topic.replace('-', "_");
+    let context = ".gpui";
+    let e = env(&brokers).await;
+    e.create_topic(&topic, 1).await;
+    let registry = RegistryClient::new(RegistryConfig::new(&url)).unwrap();
+    let mut worker = worker::start(serde_json::json!({
+        "name":"it", "brokers":brokers.split(',').collect::<Vec<_>>(),
+        "schema-registry-url":url, "schema-registry":{"context":context}
+    }))
+    .await;
+    assert_eq!(worker.clusters[0].schema_context.as_deref(), Some(context));
+    let tx = worker.tx;
+    let rx = &mut worker.rx;
+    let mut expected = Vec::new();
+    for format in [SchemaType::Avro, SchemaType::Json, SchemaType::Protobuf] {
+        let mut sides = Vec::new();
+        for side in ["Key", "Value"] {
+            let name = format!("{topic}-{format}-{side}");
+            let subject = Subject::in_context(&name, context);
+            let qualified = guard.subject(subject.qualified());
+            let schema = match format {
+                SchemaType::Avro => {
+                    serde_json::json!({"type":"record","name":side,"namespace":namespace,
+                    "fields":[{"name":"n","type":"int"}]})
+                    .to_string()
+                }
+                SchemaType::Json => serde_json::json!({"type":"object","title":name,
+                    "properties":{"n":{"type":"integer"}},"required":["n"]})
+                .to_string(),
+                // Nonzero message index, also exercised inside GUID headers (audit C10).
+                SchemaType::Protobuf => format!(
+                    r#"syntax = "proto3"; package {namespace}; message First {{}} message {side} {{ int32 n = 1; }}"#
+                ),
+            };
+            let id = registry
+                .register(&subject, &NewSchema::new(format, schema), false)
+                .await
+                .unwrap()
+                .id;
+            let guid = registry
+                .version(&subject, Version::Latest, false)
+                .await
+                .unwrap()
+                .guid
+                .clone()
+                .expect("GUID");
+            let message = if format == SchemaType::Protobuf {
+                format!("{namespace}.{side}")
+            } else {
+                String::new()
+            };
+            sides.push((qualified, id, guid, message));
+        }
+        if format == SchemaType::Avro {
+            let mut action = ActionKind::Lookup.form(None, Some(context));
+            action.values[0] = format!("id:{}", sides[0].1);
+            tx.send(Cmd::SchemaAction(0, 7, action)).unwrap();
+            let Msg::SchemaResult { req: 7, result, .. } = next_msg(rx).await else {
+                panic!("expected schema lookup")
+            };
+            let result = result.unwrap();
+            assert!(
+                result.contains(&sides[0].2) && result.contains(context),
+                "{result}"
+            );
+        }
+        for (placement, source) in [
+            ("prefix", "prefix-v0"),
+            ("header", "header"),
+            ("prefix-guid", "prefix-v1"),
+        ] {
+            let draft = Produce {
+                topic: topic.clone(),
+                record: ProduceRecord {
+                    key: Some(Bytes::from_static(br#"{"n":11}"#)),
+                    value: Some(Bytes::from_static(br#"{"n":22}"#)),
+                    headers: vec![Header::new("trace", None)],
+                    ..Default::default()
+                },
+                encoding: InteractiveEncoding {
+                    key_schema: format!("{}@1", sides[0].0),
+                    value_schema: format!("{topic}-{format}-Value"), // profile context
+                    key_proto_type: sides[0].3.clone(),
+                    value_proto_type: sides[1].3.clone(),
+                    placement: placement.into(),
+                    ..Default::default()
+                },
+            };
+            let seq = expected.len() as u64;
+            tx.send(Cmd::Produce(0, seq, Box::new(draft))).unwrap();
+            let Msg::Produced { req, result, .. } = next_msg(rx).await else {
+                panic!("expected Produce")
+            };
+            assert_eq!(req, seq);
+            assert!(result.unwrap().contains(&format!("offset {seq}")));
+            expected.push((format, source, sides.clone()));
+        }
+    }
+    tx.send(Cmd::Open {
+        session: 11,
+        cluster: 0,
+        topic: topic.clone(),
+        partitions: 1,
+        focus: None,
+    })
+    .unwrap();
+    let mut store = crate::store::Store::default();
+    // Re-encode one complete set through Produce copy. The worker regenerates
+    // both binary schema headers and keeps the selected Protobuf type.
+    let n = expected.len();
+    let mut sent = 0;
+    let mut acked = 0;
+    while store.len() < 2 * n || acked < n {
+        match next_msg(rx).await {
+            Msg::Records { session: 11, batch } => store.append(batch),
+            Msg::Loaded { .. } => (),
+            Msg::Produced { result, .. } => {
+                result.unwrap();
+                acked += 1;
+            }
+            Msg::StreamError { error, .. } => panic!("stream: {error}"),
+            _ => panic!("unexpected worker reply"),
+        }
+        if store.len() >= n && sent == acked && sent < n {
+            let draft = Produce::copy(topic.clone(), store.get(sent).unwrap()).unwrap();
+            assert_eq!(draft.record.headers, [Header::new("trace", None)]);
+            assert_eq!(
+                draft.encoding.schema_headers.len(),
+                if expected[sent].1 == "header" { 2 } else { 0 }
+            );
+            tx.send(Cmd::Produce(0, (n + sent) as u64, Box::new(draft)))
+                .unwrap();
+            sent += 1;
+        }
+    }
+    tx.send(Cmd::Close).unwrap();
+    for ix in 0..2 * n {
+        let r = store.get(ix).unwrap();
+        let (format, source, sides) = &expected[ix % n];
+        assert_eq!(r.meta.offset, ix as i64);
+        assert_eq!(r.key.unwrap(), br#"{"n":11}"#);
+        assert_eq!(r.value.unwrap(), br#"{"n":22}"#);
+        for (chip, (subject, id, guid, message)) in [&r.meta.key_chip, &r.meta.value_chip]
+            .into_iter()
+            .zip(sides)
+        {
+            let chip = chip.as_ref().unwrap();
+            assert_eq!(chip.format, format.as_str());
+            assert_eq!(chip.source.as_deref(), Some(*source));
+            assert_eq!(chip.context.as_deref(), Some(context));
+            assert_eq!(chip.guid.as_ref(), Some(guid));
+            if *source == "prefix-v0" {
+                assert_eq!(chip.id, Some(i64::from(*id)));
+                assert_eq!(chip.subject.as_ref(), Some(subject));
+                assert_eq!(chip.version, Some(1));
+            } else {
+                // Confluent 8.4.1's global GUID endpoint provides no context-local ID.
+                assert_eq!(
+                    (chip.id, chip.subject.as_ref(), chip.version),
+                    (None, None, None)
+                );
+            }
+            assert_eq!(chip.message_type.as_deref().unwrap_or_default(), message);
+        }
+    }
 }
 
 /// Consuming a topic whose values were produced with the registry's wire format shows schema chips.
@@ -1062,14 +1584,18 @@ async fn records_carry_schema_chips() {
         if let Ok(Some(Msg::Records { batch, .. })) =
             tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
         {
-            found = batch.recs.into_iter().find(|r| r.chip.is_some()).map(|r| {
-                (
-                    r.chip.clone().unwrap(),
-                    batch.arena.clone(),
-                    r.val_off,
-                    r.val_len,
-                )
-            });
+            found = batch
+                .recs
+                .into_iter()
+                .find(|r| r.value_chip.is_some())
+                .map(|r| {
+                    (
+                        r.value_chip.clone().unwrap(),
+                        batch.arena.clone(),
+                        r.val_off,
+                        r.val_len,
+                    )
+                });
         }
     }
     task.abort();
@@ -1132,7 +1658,7 @@ async fn registry_503_is_a_server_error_not_unreachable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_garbage_body_is_an_invalid_response() {
-    let url = fake_registry("200 OK", "<html><body>Please log in</body></html>").await;
+    let url = fake_registry("200 OK", "<html><body>Log in: private-token</body></html>").await;
     let mut cfg = RegistryConfig::new(&url);
     cfg.retries = 0;
     let (ctx, mut rx) = ctx_for(
@@ -1142,6 +1668,7 @@ async fn registry_garbage_body_is_an_invalid_response() {
     );
     let f = subjects(&ctx, &mut rx, None).await.expect_err("garbage");
     assert_eq!(f.kind, FailureKind::Invalid, "{f:?}");
+    assert!(!format!("{f:?}").contains("private-token"));
     assert!(
         f.hints.iter().any(|h| h.contains("Schema Registry")),
         "{:?}",

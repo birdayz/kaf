@@ -1,6 +1,6 @@
 [package]
 name = "kaf-design"
-description = "kaf design tokens (RFC 0003) used by the TUI; the desktop preview has its own palette until it depends on this crate"
+description = "kaf design tokens for the TUI (RFC 0003)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

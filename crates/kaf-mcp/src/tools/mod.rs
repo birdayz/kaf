@@ -8,7 +8,7 @@
 mod cluster;
 mod groups;
 mod records;
-mod schemas;
+pub(crate) mod schemas;
 mod topics;
 
 use std::future::Future;
@@ -38,6 +38,11 @@ pub(crate) use topics::{DescribeTopicArgs, ListTopicsArgs, describe_topic, list_
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
 /// Deadline of `consume`.
 pub const CONSUME_DEADLINE: Duration = Duration::from_secs(10);
+/// Budget of one `delete_schema` call, shorter than [`DEFAULT_DEADLINE`]: the
+/// tool ends its own step first so the error can carry the receipt of earlier
+/// steps and say whether a DELETE could have been sent.
+pub const DELETE_BUDGET: Duration = Duration::from_secs(DEFAULT_DEADLINE.as_secs() - 3);
+
 /// Deadline of `diagnose`: several network steps with their own timeouts.
 pub const DIAGNOSE_DEADLINE: Duration = Duration::from_secs(90);
 /// Cap on the serialized structured result of one call.
@@ -99,16 +104,41 @@ pub(crate) struct Ctx {
     /// one and by the Kafka and Schema Registry clients; they live as long
     /// as the server.
     routes: Routes,
+    /// Test-only: divides every call deadline, keeping the reserves between
+    /// them in proportion.
+    #[cfg(test)]
+    time_scale: u32,
 }
 
 impl Ctx {
     pub fn new(scope: Scope) -> Self {
         let n = scope.clusters().len();
         Self {
+            #[cfg(test)]
+            time_scale: 1,
             scope,
             clients: (0..n).map(|_| OnceCell::new()).collect(),
             registries: (0..n).map(|_| OnceLock::new()).collect(),
             routes: Routes::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_time_scale(mut self, scale: u32) -> Self {
+        self.time_scale = scale.max(1);
+        self
+    }
+
+    /// A deadline or budget; shortened only by tests.
+    pub(crate) fn scaled(&self, d: Duration) -> Duration {
+        #[cfg(test)]
+        {
+            d / self.time_scale
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            d
         }
     }
 
@@ -554,14 +584,15 @@ pub(crate) static CATALOG: &[ToolDef] = &[
             output::<groups::DeleteGroupOffsetsOutput>,
         ),
     ),
+    // Not idempotent: repeating a delete of "latest" selects the next version.
     mutating(
         Tier::Admin,
         true,
-        true,
+        false,
         read(
             "delete_schema",
             "Delete schema",
-            "Delete a subject, or one version of it, from the Schema Registry. Soft by default (recoverable); permanent=true removes it for good and breaks decoding of records written with those schema IDs. dry_run defaults to true and lists the versions that would be deleted.",
+            "Delete a subject, or one version of it, from the Schema Registry. Soft by default (recoverable); permanent=true removes it for good and breaks decoding of records written with those schema IDs. dry_run defaults to true. If truncated is true, the result lists only the first 20 versions. Preview a specific version to check it.",
             input::<schemas::DeleteSchemaArgs>,
             output::<schemas::DeleteSchemaOutput>,
         ),

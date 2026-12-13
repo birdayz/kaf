@@ -43,7 +43,8 @@ pub struct SchemasState {
     pub loading: bool,
     pub error: Option<Failure>,
     pub infos: HashMap<String, SubjectInfo>,
-    pub enrich_gen: u64,
+    /// Assigned before dispatch and shared with enrichment of that snapshot.
+    pub req: u64,
     pub filter: Entity<TextInput>,
     pub fmt: FormatFilter,
     pub context: Option<String>,
@@ -58,16 +59,16 @@ pub struct SchemasState {
 }
 
 impl SchemasState {
-    pub fn new(filter: Entity<TextInput>) -> Self {
+    pub fn new(filter: Entity<TextInput>, context: Option<String>) -> Self {
         Self {
             snapshot: None,
             loading: false,
             error: None,
             infos: HashMap::new(),
-            enrich_gen: 0,
+            req: 0,
             filter,
             fmt: FormatFilter::All,
-            context: None,
+            context,
             sort: SubjectSort::Name,
             desc: false,
             view: Vec::new(),
@@ -160,8 +161,15 @@ impl SchemasState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SchemaMode {
     Schema,
+    Contract,
     Unified,
     Split,
+}
+
+impl SchemaMode {
+    fn diff(self) -> bool {
+        matches!(self, Self::Unified | Self::Split)
+    }
 }
 
 #[derive(Clone)]
@@ -180,9 +188,15 @@ pub struct Cell {
 /// Unchanged lines shown around each change in the hunk view.
 const CONTEXT: usize = 3;
 
-/// Soft-wrap width (characters) of the full-width code view and of one diff column.
-const WRAP_FULL: usize = 170;
-const WRAP_HALF: usize = 78;
+const VERSIONS_W: f32 = 250.;
+const LINE_NUMBER_W: f32 = 46.;
+const CHANGE_MARK_W: f32 = 14.;
+
+#[derive(Default)]
+struct CodeLayout {
+    width: gpui::Pixels,
+    wrapper: Option<gpui::LineWrapperHandle>,
+}
 
 /// Structural form for display and diffs (like `kaf schema diff`): Avro and JSON
 /// schemas pretty-printed so a minified one-line schema becomes line-diffable;
@@ -197,39 +211,87 @@ pub fn pretty(format: &str, text: &str) -> String {
     }
 }
 
-/// Splits a long line into fixed-width rows so rows keep a constant height.
-fn wrap(c: &Cell, max: usize) -> Vec<Cell> {
-    if c.text.chars().count() <= max {
-        return vec![c.clone()];
+impl CodeLayout {
+    /// Keep a uniform row height, but wrap by glyph width (including fallback
+    /// fonts), not character count. GPUI gives us byte offsets into the original
+    /// line so token and replacement ranges can be clipped without losing text.
+    fn breaks(&mut self, text: &str, split: bool) -> Vec<usize> {
+        if let Some(wrapper) = &mut self.wrapper {
+            let pane = if split { self.width / 2. } else { self.width };
+            // Leave room for the divider and pixel snapping at fractional scale.
+            let available = (pane - px(LINE_NUMBER_W + CHANGE_MARK_W + 3.)).max(px(1.));
+            wrapper
+                .wrap_line(
+                    &[gpui::LineFragment::text(text)],
+                    available,
+                    gpui::IndentAdjustment::NoIndent,
+                )
+                .map(|b| b.ix)
+                .collect()
+        } else {
+            // Bound row lengths before the first window layout.
+            text.char_indices()
+                .step_by(170)
+                .skip(1)
+                .map(|(i, _)| i)
+                .collect()
+        }
     }
-    let idx: Vec<usize> = c
-        .text
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(c.text.len()))
-        .collect();
-    let mut out = Vec::new();
-    let mut k = 0;
-    while k + 1 < idx.len() {
-        let (s, e) = (idx[k], idx[(k + max).min(idx.len() - 1)]);
-        let clip = |r: &Range<usize>| {
-            (r.start.max(s) < r.end.min(e)).then(|| r.start.max(s) - s..r.end.min(e) - s)
-        };
-        out.push(Cell {
-            no: if k == 0 { c.no } else { 0 },
-            text: c.text[s..e].to_string(),
-            spans: c
-                .spans
-                .iter()
-                .filter_map(|(r, t)| clip(r).map(|r| (r, *t)))
-                .collect(),
-            tag: c.tag,
-            emph: c.emph.iter().filter_map(clip).collect(),
-            fold: false,
-        });
-        k += max;
+
+    fn wrap(&mut self, c: &Cell, split: bool) -> Vec<Cell> {
+        let breaks = self.breaks(&c.text, split);
+        if breaks.is_empty() {
+            return vec![c.clone()];
+        }
+        let mut out = Vec::with_capacity(breaks.len() + 1);
+        // Both lexing and intra_line emit ordered, disjoint ranges. Advance
+        // each slice once, retaining a token that continues on the next row.
+        let mut spans = c.spans.as_slice();
+        let mut emph = c.emph.as_slice();
+        let mut s = 0;
+        for e in breaks.into_iter().chain(std::iter::once(c.text.len())) {
+            while spans.first().is_some_and(|(r, _)| r.end <= s) {
+                spans = &spans[1..];
+            }
+            while emph.first().is_some_and(|r| r.end <= s) {
+                emph = &emph[1..];
+            }
+            let clip = |r: &Range<usize>| r.start.saturating_sub(s)..r.end.min(e) - s;
+            out.push(Cell {
+                no: if s == 0 { c.no } else { 0 },
+                text: c.text[s..e].to_string(),
+                spans: spans
+                    .iter()
+                    .take_while(|(r, _)| r.start < e)
+                    .map(|(r, t)| (clip(r), *t))
+                    .collect(),
+                tag: c.tag,
+                emph: emph.iter().take_while(|r| r.start < e).map(clip).collect(),
+                fold: false,
+            });
+            s = e;
+        }
+        out
     }
-    out
+
+    fn lines(&mut self, format: &str, text: &str) -> Vec<Cell> {
+        text.lines()
+            .enumerate()
+            .flat_map(|(i, l)| {
+                self.wrap(
+                    &Cell {
+                        no: i + 1,
+                        text: l.to_string(),
+                        spans: schema_spans(format, l),
+                        tag: ChangeTag::Equal,
+                        emph: Vec::new(),
+                        fold: false,
+                    },
+                    false,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Character-level changes between two lines, as byte ranges in each.
@@ -261,8 +323,130 @@ fn intra_line(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     (dr, ir)
 }
 
+/// Wrapped imports keep the exact registry target. Incoming IDs and error
+/// details scroll with the other lines but are never links.
+struct ReferenceRow {
+    target: Option<usize>,
+    continuation: bool,
+    text: String,
+}
+
+#[derive(Default)]
+struct ReferenceList {
+    rows: Vec<ReferenceRow>,
+    selected: Option<usize>,
+    scroll: UniformListScrollHandle,
+}
+
+impl ReferenceList {
+    fn new(layout: &mut CodeLayout, writer: &SchemaVersion) -> Self {
+        let mut list = Self::default();
+        for (i, (name, subject, version)) in writer.references.iter().enumerate() {
+            list.append_line(layout, Some(i), &format!("{name} → {subject} v{version}"));
+        }
+        if let ReverseReferences::Loaded(result) = &writer.referenced_by {
+            list.append_incoming(layout, result);
+        }
+        list
+    }
+
+    fn append_line(&mut self, layout: &mut CodeLayout, target: Option<usize>, text: &str) {
+        let label = text.replace(['\n', '\r'], " ");
+        let mut start = 0;
+        for end in layout
+            .breaks(&label, false)
+            .into_iter()
+            .chain(std::iter::once(label.len()))
+        {
+            self.rows.push(ReferenceRow {
+                target,
+                continuation: start > 0,
+                text: label[start..end].to_owned(),
+            });
+            start = end;
+        }
+    }
+
+    fn append_incoming(&mut self, layout: &mut CodeLayout, result: &Result<Vec<i32>, Failure>) {
+        match result {
+            Ok(ids) => self.rows.extend(ids.iter().map(|id| ReferenceRow {
+                target: None,
+                continuation: false,
+                text: format!("Referenced by schema #{id}"),
+            })),
+            Err(failure) => {
+                // Keep the registry's sanitized explanation and recovery steps
+                // in the same bounded, keyboard-scrollable pane as the IDs.
+                self.append_line(layout, None, &failure.message);
+                for hint in &failure.hints {
+                    self.append_line(layout, None, hint);
+                }
+                self.append_line(layout, None, "Press R to refresh.");
+            }
+        }
+    }
+
+    fn render_row(&self, row: usize, t: &Theme, cx: &mut Context<KafApp>) -> Option<AnyElement> {
+        let item = self.rows.get(row)?;
+        let selected = self.selected == Some(row);
+        let number = if item.continuation {
+            "↳".into()
+        } else {
+            item.target
+                .map_or_else(String::new, |i| (i + 1).to_string())
+        };
+        Some(
+            div()
+                .id(("ref", row))
+                .role(Role::ListItem)
+                .aria_selected(selected)
+                .debug_selector(|| {
+                    if selected {
+                        "selected-reference".into()
+                    } else {
+                        format!("ref-{row}")
+                    }
+                })
+                .w_full()
+                .h(px(CODE_LINE_H))
+                .flex()
+                .items_center()
+                .text_size(px(size::SM))
+                .font_family(MONO_FONT)
+                .text_color(t.text_muted)
+                .when(selected, |el| el.bg(t.selection))
+                .when_some(item.target, |el, i| {
+                    el.cursor_pointer()
+                        .when(!selected, |el| el.hover(|s| s.bg(t.hover)))
+                        .text_color(t.accent)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                            this.follow_reference(i, w, cx)
+                        }))
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(LINE_NUMBER_W + CHANGE_MARK_W))
+                        .pr_2()
+                        .text_right()
+                        .text_color(t.text_faint)
+                        .child(number),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .debug_selector(|| format!("ref:{}", item.text))
+                        .child(item.text.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 pub struct SubjectState {
     pub name: String,
+    pub req: u64,
     pub detail: Option<SubjectDetail>,
     pub loading: bool,
     pub error: Option<Failure>,
@@ -273,10 +457,15 @@ pub struct SubjectState {
     pub mode: SchemaMode,
     pub show_deleted: bool,
     pub scroll: UniformListScrollHandle,
+    layout: CodeLayout,
+    refs: ReferenceList,
     pub schema_lines: Vec<Cell>,
+    contract_lines: Vec<Cell>,
     /// What the diff views show: hunks with context, or everything with `diff_full`.
     pub unified: Vec<Cell>,
     pub split: Vec<(Option<Cell>, Option<Cell>)>,
+    /// Unwrapped source lines: resizing must not rerun the diff or cut a
+    /// context line in half when calculating the fold mask.
     unified_full: Vec<Cell>,
     split_full: Vec<(Option<Cell>, Option<Cell>)>,
     pub diff_full: bool,
@@ -286,29 +475,11 @@ pub struct SubjectState {
     pub diff_note: Option<String>,
 }
 
-fn line_cells(format: &str, text: &str, tag: ChangeTag) -> Vec<Cell> {
-    text.lines()
-        .enumerate()
-        .flat_map(|(i, l)| {
-            wrap(
-                &Cell {
-                    no: i + 1,
-                    text: l.to_string(),
-                    spans: schema_spans(format, l),
-                    tag,
-                    emph: Vec::new(),
-                    fold: false,
-                },
-                WRAP_FULL,
-            )
-        })
-        .collect()
-}
-
 impl SubjectState {
     pub fn new(name: String, want_version: Option<i32>) -> Self {
         Self {
             name,
+            req: 0,
             detail: None,
             loading: true,
             error: None,
@@ -318,7 +489,10 @@ impl SubjectState {
             mode: SchemaMode::Schema,
             show_deleted: false,
             scroll: UniformListScrollHandle::new(),
+            layout: CodeLayout::default(),
+            refs: ReferenceList::default(),
             schema_lines: Vec::new(),
+            contract_lines: Vec::new(),
             unified: Vec::new(),
             split: Vec::new(),
             unified_full: Vec::new(),
@@ -334,7 +508,137 @@ impl SubjectState {
         self.detail.as_ref()?.versions.get(self.sel)
     }
 
+    fn empty_versions(&self) -> (&'static str, &'static str) {
+        if self.show_deleted {
+            (
+                "No versions were found, including soft-deleted versions.",
+                "Check the subject and context. Versions may have been permanently deleted.",
+            )
+        } else {
+            (
+                "This subject has no active versions.",
+                "Turn on Show deleted to see soft-deleted versions.",
+            )
+        }
+    }
+
+    fn lines(&self) -> &[Cell] {
+        if self.mode == SchemaMode::Contract {
+            &self.contract_lines
+        } else {
+            &self.schema_lines
+        }
+    }
+
+    fn resize_content(&mut self, window: &Window, cx: &App) {
+        // Both sidebars are fixed-width, non-shrinking siblings of the list.
+        let width = window.viewport_size().width - px(SIDEBAR_W + VERSIONS_W);
+        if self.layout.width == width && self.layout.wrapper.is_some() {
+            return;
+        }
+        self.layout.width = width;
+        self.layout.wrapper.get_or_insert_with(|| {
+            cx.text_system()
+                .line_wrapper(gpui::font(MONO_FONT), px(size::SM))
+        });
+        if let Some(d) = self.detail.as_ref()
+            && let Some(cur) = d.versions.get(self.sel)
+        {
+            self.refs = ReferenceList::new(&mut self.layout, cur);
+            let text = pretty(&cur.format, &cur.schema);
+            self.schema_lines = self.layout.lines(&cur.format, &text);
+            self.contract_lines = self.layout.lines("json", &cur.contract);
+            self.reflow_diff();
+        }
+    }
+
+    pub(super) fn step_reference(&mut self, direction: isize) {
+        let n = self.refs.rows.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let current = self
+            .refs
+            .selected
+            .map_or(if direction > 0 { -1 } else { 0 }, |i| i as isize);
+        let next = (current + direction).rem_euclid(n) as usize;
+        self.refs.selected = Some(next);
+        self.refs
+            .scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+    }
+
+    fn set_mode(&mut self, mode: SchemaMode) {
+        self.mode = mode;
+        self.cur_change = 0;
+        self.refresh_change_starts();
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        if mode.diff() {
+            self.scroll_to_change();
+        }
+    }
+
+    /// Overlap a line, even in a short viewport with a wrapped toolbar. The
+    /// handle tracks pointer scrolling too; don't maintain a second cursor.
+    pub(super) fn page_content(&self, direction: isize) {
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let top = (-base.offset().y / px(CODE_LINE_H)).floor() as usize;
+        let rows = (base.bounds().size.height / px(CODE_LINE_H)).floor() as isize;
+        let target = top.saturating_add_signed(direction * (rows - 1).max(1));
+        self.scroll
+            .scroll_to_item_strict(target, ScrollStrategy::Top);
+    }
+
+    pub(super) fn cycle_mode(&mut self) {
+        self.set_mode(match self.mode {
+            SchemaMode::Schema => SchemaMode::Contract,
+            SchemaMode::Contract => SchemaMode::Unified,
+            SchemaMode::Unified => SchemaMode::Split,
+            SchemaMode::Split => SchemaMode::Schema,
+        });
+    }
+
+    pub(super) fn toggle_contract(&mut self) {
+        self.set_mode(if self.mode == SchemaMode::Contract {
+            SchemaMode::Schema
+        } else {
+            SchemaMode::Contract
+        });
+    }
+
+    pub(super) fn set_baseline(&mut self, latest: bool) {
+        if self.mode.diff() {
+            self.compare_latest = latest;
+            self.recompute();
+        }
+    }
+
+    pub(super) fn toggle_diff_lines(&mut self) {
+        if self.mode.diff() {
+            self.diff_full = !self.diff_full;
+            self.apply_diff_view();
+        }
+    }
+
     pub fn apply(&mut self, d: SubjectDetail) {
+        if let Some(want) = self.want_version
+            && !d.versions.iter().any(|v| v.version == want)
+        {
+            // Never substitute latest for a specific writer version.
+            self.detail = None;
+            self.error = Some(Failure::error(
+                format!(
+                    "{} v{want} was not found. It may have been deleted.",
+                    self.name
+                ),
+                vec![if self.show_deleted {
+                    "Go back to Schemas and open the subject to browse its versions.".into()
+                } else {
+                    "Try Show deleted to include soft-deleted versions.".into()
+                }],
+            ));
+            return;
+        }
         let keep = self.version().map(|v| v.version);
         let want = self.want_version.take().or(keep);
         self.sel = want
@@ -353,10 +657,8 @@ impl SubjectState {
                 .last()
                 .filter(|_| self.sel + 1 < d.versions.len())
                 .cloned()
-        } else if self.sel > 0 {
-            d.versions.get(self.sel - 1).cloned()
         } else {
-            None
+            d.previous(self.sel).cloned()
         };
         self.unified_full.clear();
         self.split_full.clear();
@@ -364,17 +666,24 @@ impl SubjectState {
         self.split.clear();
         self.change_starts.clear();
         self.diff_note = None;
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         let Some(cur) = cur else {
+            self.refs = ReferenceList::default();
             self.schema_lines.clear();
+            self.contract_lines.clear();
             return;
         };
+        self.refs = ReferenceList::new(&mut self.layout, &cur);
         let cur_text = pretty(&cur.format, &cur.schema);
-        self.schema_lines = line_cells(&cur.format, &cur_text, ChangeTag::Equal);
+        self.schema_lines = self.layout.lines(&cur.format, &cur_text);
+        self.contract_lines = self.layout.lines("json", &cur.contract);
         let Some(other) = base else {
-            self.diff_note = Some(if self.sel == 0 {
+            self.diff_note = Some(if self.compare_latest {
+                "This is the latest version.".into()
+            } else if cur.version == 1 {
                 "This is the first version; there is nothing to compare with.".into()
             } else {
-                "This is the latest version.".into()
+                "No earlier version is visible to compare with.".into()
             });
             return;
         };
@@ -411,20 +720,14 @@ impl SubjectState {
                         on += 1;
                         nn += 1;
                         let c = mk(nn, text, &new.format, ChangeTag::Equal);
-                        self.unified_full.extend(wrap(&c, WRAP_FULL));
-                        let (l, r) = (
-                            wrap(
-                                &Cell {
-                                    no: on,
-                                    ..c.clone()
-                                },
-                                WRAP_HALF,
-                            ),
-                            wrap(&c, WRAP_HALF),
-                        );
-                        for i in 0..l.len().max(r.len()) {
-                            self.split_full.push((l.get(i).cloned(), r.get(i).cloned()));
-                        }
+                        self.split_full.push((
+                            Some(Cell {
+                                no: on,
+                                ..c.clone()
+                            }),
+                            Some(c.clone()),
+                        ));
+                        self.unified_full.push(c);
                     }
                     ChangeTag::Delete => {
                         on += 1;
@@ -442,16 +745,12 @@ impl SubjectState {
                 d.emph = dr;
                 i.emph = ir;
             }
-            for c in dels.iter().chain(ins.iter()) {
-                self.unified_full.extend(wrap(c, WRAP_FULL));
-            }
             for k in 0..dels.len().max(ins.len()) {
-                let l = dels.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
-                let r = ins.get(k).map(|c| wrap(c, WRAP_HALF)).unwrap_or_default();
-                for i in 0..l.len().max(r.len()) {
-                    self.split_full.push((l.get(i).cloned(), r.get(i).cloned()));
-                }
+                self.split_full
+                    .push((dels.get(k).cloned(), ins.get(k).cloned()));
             }
+            self.unified_full.extend(dels);
+            self.unified_full.extend(ins);
         }
         if diff.ratio() >= 1.0 {
             self.diff_note = Some(format!(
@@ -465,6 +764,14 @@ impl SubjectState {
     /// Builds what the diff views show (hunks with context unless `diff_full`), the
     /// change positions, and puts the first change in view.
     pub fn apply_diff_view(&mut self) {
+        self.cur_change = 0;
+        self.reflow_diff();
+        if self.mode.diff() {
+            self.scroll_to_change();
+        }
+    }
+
+    fn reflow_diff(&mut self) {
         let fold = |n: usize| Cell {
             no: 0,
             text: format!("⋯ {n} unchanged line{}", if n == 1 { "" } else { "s" }),
@@ -505,7 +812,7 @@ impl SubjectState {
                     unified.push(fold(hidden));
                     hidden = 0;
                 }
-                unified.push(c.clone());
+                unified.extend(self.layout.wrap(c, false));
             } else {
                 hidden += 1;
             }
@@ -530,7 +837,20 @@ impl SubjectState {
                     split.push((Some(fold(hidden)), Some(fold(hidden))));
                     hidden = 0;
                 }
-                split.push(p.clone());
+                // Align source lines, padding the shorter side of a wrapped pair.
+                let mut left =
+                    p.0.as_ref()
+                        .map(|c| self.layout.wrap(c, true))
+                        .unwrap_or_default()
+                        .into_iter();
+                let mut right =
+                    p.1.as_ref()
+                        .map(|c| self.layout.wrap(c, true))
+                        .unwrap_or_default()
+                        .into_iter();
+                for _ in 0..left.len().max(right.len()) {
+                    split.push((left.next(), right.next()));
+                }
             } else {
                 hidden += 1;
             }
@@ -540,9 +860,7 @@ impl SubjectState {
         }
         self.unified = unified;
         self.split = split;
-        self.cur_change = 0;
         self.refresh_change_starts();
-        self.scroll_to_change();
     }
 
     /// Row indexes where a change block starts in the diff mode being shown.
@@ -575,7 +893,7 @@ impl SubjectState {
     pub fn scroll_to_change(&self) {
         if let Some(i) = self.change_starts.get(self.cur_change) {
             self.scroll
-                .scroll_to_item(i.saturating_sub(2), ScrollStrategy::Top);
+                .scroll_to_item_strict(i.saturating_sub(2), ScrollStrategy::Top);
         }
     }
 
@@ -680,23 +998,91 @@ impl KafApp {
     pub(super) fn step_change(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.view == View::Subject
             && let Some(s) = self.subject.as_mut()
-            && s.mode != SchemaMode::Schema
+            && s.mode.diff()
         {
             s.goto_change(delta);
             cx.notify();
         }
     }
 
+    pub(super) fn cycle_context(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Schemas {
+            return;
+        }
+        let Some(s) = &self.schemas.snapshot else {
+            if self.schemas.context.is_some() && self.schemas.error.is_some() {
+                self.switch_context(None, cx);
+            }
+            return;
+        };
+        let next = match &self.schemas.context {
+            None => s.contexts.first(),
+            Some(active) => s
+                .contexts
+                .iter()
+                .position(|c| c == active)
+                .and_then(|i| s.contexts.get(i + 1)),
+        };
+        self.switch_context(next.cloned(), cx);
+    }
+
+    fn switch_context(&mut self, context: Option<String>, cx: &mut Context<Self>) {
+        self.schemas.context = context;
+        self.schemas.snapshot = None;
+        self.schemas.error = None;
+        self.schemas.received = None;
+        self.schemas.infos.clear();
+        self.schemas.view.clear();
+        self.schemas.counts = [0; 4];
+        self.schemas.sel = 0;
+        self.schemas.sel_name = None;
+        self.schemas.scroll = UniformListScrollHandle::new();
+        self.request_subjects();
+        cx.notify();
+    }
+
+    pub(super) fn update_subject(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut SubjectState),
+    ) {
+        if self.view == View::Subject
+            && let Some(s) = self.subject.as_mut()
+            && s.detail.is_some()
+        {
+            update(s);
+            cx.notify();
+        }
+    }
+
+    // Unlike the diff controls, history must also work before the first
+    // successful detail response, e.g. for a deleted writer opened by a chip.
+    pub(super) fn toggle_schema_history(&mut self, cx: &mut Context<Self>) {
+        if self.view == View::Subject
+            && let Some(s) = self.subject.as_mut()
+        {
+            s.show_deleted = !s.show_deleted;
+            self.request_subject();
+            cx.notify();
+        }
+    }
+
     pub(super) fn request_subjects(&mut self) {
+        // Allocate on dispatch, not completion: a refresh also invalidates
+        // enrichment already in flight, even if the new list later fails.
+        self.next_req += 1;
+        self.schemas.req = self.next_req;
         self.schemas.loading = true;
         let _ = self.tx.send(Cmd::ListSubjects(
             self.cluster,
+            self.schemas.req,
             self.schemas.context.clone(),
         ));
     }
 
     pub(super) fn show_schemas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_messages();
+        self.subject = None;
         self.view = View::Schemas;
         if self.schemas.snapshot.is_none() && !self.schemas.loading {
             self.request_subjects();
@@ -713,7 +1099,9 @@ impl KafApp {
         cx: &mut Context<Self>,
     ) {
         self.leave_messages();
-        self.subject = Some(SubjectState::new(name.to_string(), version));
+        let mut subject = SubjectState::new(name.to_string(), version);
+        subject.resize_content(window, cx);
+        self.subject = Some(subject);
         self.view = View::Subject;
         if self.schemas.snapshot.is_none() && !self.schemas.loading {
             self.request_subjects();
@@ -727,22 +1115,31 @@ impl KafApp {
         let Some(s) = self.subject.as_mut() else {
             return;
         };
+        self.next_req += 1;
+        s.req = self.next_req;
         s.loading = true;
         let _ = self.tx.send(Cmd::SubjectDetail(
             self.cluster,
+            s.req,
             s.name.clone(),
             s.show_deleted,
+            s.want_version.or_else(|| s.version().map(|v| v.version)),
         ));
     }
 
     pub(super) fn on_subjects(
         &mut self,
         cluster: usize,
+        req: u64,
         context: Option<String>,
         result: Result<SubjectsSnapshot, Failure>,
         cx: &mut Context<Self>,
     ) {
-        if cluster != self.cluster || context != self.schemas.context {
+        if cluster != self.cluster
+            || context != self.schemas.context
+            || req != self.schemas.req
+            || !self.schemas.loading
+        {
             return;
         }
         self.schemas.loading = false;
@@ -750,14 +1147,12 @@ impl KafApp {
         match result {
             Ok(snap) => {
                 self.schemas.error = None;
-                self.schemas.enrich_gen += 1;
+                self.schemas.infos.clear();
                 let names = snap.subjects.clone();
                 self.schemas.snapshot = Some(snap);
                 let q = self.schemas.filter.read(cx).text().to_string();
                 self.schemas.rebuild(&q);
-                let _ = self
-                    .tx
-                    .send(Cmd::EnrichSubjects(cluster, names, self.schemas.enrich_gen));
+                let _ = self.tx.send(Cmd::EnrichSubjects(cluster, names, req));
             }
             Err(f) => {
                 self.schemas.error = Some(f);
@@ -772,7 +1167,7 @@ impl KafApp {
         infos: Vec<(String, SubjectInfo)>,
         cx: &mut Context<Self>,
     ) {
-        if cluster != self.cluster || generation != self.schemas.enrich_gen {
+        if cluster != self.cluster || generation != self.schemas.req {
             return;
         }
         self.schemas.infos.extend(infos);
@@ -799,13 +1194,18 @@ impl KafApp {
     pub(super) fn on_subject_detail(
         &mut self,
         cluster: usize,
+        req: u64,
         name: String,
         result: Result<SubjectDetail, Failure>,
     ) {
-        if cluster != self.cluster {
+        if cluster != self.cluster || self.view != View::Subject {
             return;
         }
-        let Some(s) = self.subject.as_mut().filter(|s| s.name == name) else {
+        let Some(s) = self
+            .subject
+            .as_mut()
+            .filter(|s| s.name == name && s.req == req && s.loading)
+        else {
             return;
         };
         s.loading = false;
@@ -813,9 +1213,59 @@ impl KafApp {
             Ok(d) => {
                 s.error = None;
                 s.apply(d);
+                // The user may have moved during a refresh, or the selected
+                // writer may have disappeared from the new history.
+                self.request_referenced_by();
             }
             Err(f) => s.error = Some(f),
         }
+    }
+
+    fn request_referenced_by(&mut self) {
+        let Some(s) = &mut self.subject else { return };
+        let Some(v) = s.detail.as_mut().and_then(|d| d.versions.get_mut(s.sel)) else {
+            return;
+        };
+        if v.referenced_by != ReverseReferences::Unrequested {
+            return;
+        }
+        self.next_req += 1;
+        v.referenced_by = ReverseReferences::Loading(self.next_req);
+        let _ = self.tx.send(Cmd::ReferencedBy(
+            self.cluster,
+            self.next_req,
+            s.name.clone(),
+            v.version,
+        ));
+    }
+
+    pub(super) fn on_referenced_by(
+        &mut self,
+        cluster: usize,
+        req: u64,
+        name: String,
+        version: i32,
+        result: Result<Vec<i32>, Failure>,
+    ) {
+        if cluster != self.cluster || self.view != View::Subject {
+            return;
+        }
+        let Some(s) = self.subject.as_mut().filter(|s| s.name == name) else {
+            return;
+        };
+        let Some(d) = &mut s.detail else { return };
+        // Request IDs belong to this snapshot. Cache late replies for other
+        // versions, but never let a previous snapshot populate a new one.
+        let Some((i, writer)) = d.versions.iter_mut().enumerate().find(|(_, v)| {
+            v.version == version && v.referenced_by == ReverseReferences::Loading(req)
+        }) else {
+            return;
+        };
+        if i == s.sel {
+            // Preserve text scroll and the selected outgoing reference.
+            s.refs.append_incoming(&mut s.layout, &result);
+        }
+        writer.referenced_by = ReverseReferences::Loaded(result);
     }
 
     pub(super) fn schemas_move(&mut self, delta: isize) {
@@ -842,6 +1292,7 @@ impl KafApp {
                 }
                 s.sel = (s.sel as isize - delta).clamp(0, n - 1) as usize;
                 s.recompute();
+                self.request_referenced_by();
             }
             _ => {}
         }
@@ -852,6 +1303,24 @@ impl KafApp {
             && let Some(name) = self.schemas.name_at(self.schemas.sel).map(str::to_string)
         {
             self.open_subject(&name, None, window, cx);
+        } else if self.view == View::Subject
+            && let Some(s) = &self.subject
+            && let Some(row) = s.refs.selected
+            && let Some(i) = s.refs.rows.get(row).and_then(|r| r.target)
+        {
+            self.follow_reference(i, window, cx);
+        }
+    }
+
+    fn follow_reference(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, subject, version)) = self
+            .subject
+            .as_ref()
+            .and_then(SubjectState::version)
+            .and_then(|v| v.references.get(index))
+            .cloned()
+        {
+            self.open_subject(&subject, Some(version), window, cx);
         }
     }
 
@@ -884,10 +1353,7 @@ impl KafApp {
                 let (s, v) = (s.clone(), chip.version);
                 self.open_subject(&s, v, window, cx);
             }
-            None => self.show_toast(
-                &format!("Subject of schema #{} is unknown", chip.id.unwrap_or(-1)),
-                cx,
-            ),
+            None => self.lookup_chip(chip, window, cx),
         }
     }
 }
@@ -1030,7 +1496,15 @@ impl KafApp {
             t,
             &self.schemas.filter,
             title.into_any_element(),
-            progress,
+            Some(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .children(progress)
+                    .child(self.registry_button(t, cx))
+                    .into_any_element(),
+            ),
             window,
             cx,
         );
@@ -1071,10 +1545,18 @@ impl KafApp {
             .as_ref()
             .map(|s| s.contexts.clone())
             .unwrap_or_default();
-        let ctx_chips = (ctxs.len() > 1).then(|| {
+        let ctx_chips = (ctxs.len() > 1 || g.context.is_some()).then(|| {
             let mut all = vec!["All".to_string()];
             all.extend(ctxs);
+            if let Some(c) = &g.context
+                && !all.contains(c)
+            {
+                all.push(c.clone());
+            }
             div()
+                .id("schema-contexts")
+                .min_w_0()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -1089,6 +1571,7 @@ impl KafApp {
                     let c2 = c.clone();
                     div()
                         .id(("ctx", i))
+                        .flex_none()
                         .h(px(22.))
                         .px_2()
                         .flex()
@@ -1109,13 +1592,7 @@ impl KafApp {
                                 .hover(|s| s.bg(t.hover))
                         })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.schemas.context =
-                                if c2 == "All" { None } else { Some(c2.clone()) };
-                            this.schemas.snapshot = None;
-                            this.schemas.infos.clear();
-                            this.schemas.view.clear();
-                            this.request_subjects();
-                            cx.notify();
+                            this.switch_context((c2 != "All").then(|| c2.clone()), cx);
                         }))
                         .child(c)
                 }))
@@ -1391,18 +1868,44 @@ impl KafApp {
     pub(super) fn render_subject(
         &mut self,
         t: &Theme,
-        _window: &Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(st) = self.subject.as_mut() {
+            st.resize_content(window, cx);
+        }
         let Some(st) = self.subject.as_ref() else {
             return div().into_any_element();
         };
+        // A missing active writer (including a fully soft-deleted subject)
+        // must not hide the control that can retrieve its history.
+        let deleted_button = button(
+            t,
+            "show-deleted",
+            "Show deleted",
+            None,
+            if st.show_deleted {
+                BtnKind::Primary
+            } else {
+                BtnKind::Default
+            },
+            true,
+        )
+        .debug_selector(|| "show-deleted".into())
+        .role(Role::Button)
+        .aria_label("Show deleted")
+        .aria_selected(st.show_deleted)
+        .child(kbd(t, "H"))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_schema_history(cx)));
         let Some(d) = st.detail.as_ref() else {
             let body = match &st.error {
                 Some(f) => failure_view(t, f),
                 None => skeleton(t, 10).into_any_element(),
             };
             return div()
+                .id("subject-detail")
+                .key_context("Browse SchemaSubject")
+                .track_focus(&self.browse_focus)
                 .flex_1()
                 .min_h_0()
                 .flex()
@@ -1411,14 +1914,23 @@ impl KafApp {
                     div()
                         .px_6()
                         .pt_4()
-                        .text_size(px(size::XL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(st.name.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(size::XL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(st.name.clone()),
+                        )
+                        .child(deleted_button),
                 )
                 .child(body)
                 .into_any_element();
         };
-        let cur = st.version().cloned();
+        let cur = st.version();
         let name = st.name.clone();
         let fmt = cur.as_ref().map(|v| v.format.clone()).unwrap_or_default();
         let latest = d.versions.last().map(|v| v.version);
@@ -1427,16 +1939,23 @@ impl KafApp {
             .px_6()
             .pt_4()
             .pb_2()
+            .flex_none()
             .flex()
+            .flex_wrap()
+            .gap_2()
             .items_center()
             .justify_between()
             .child(
                 div()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(size::XL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name.clone()),
@@ -1467,11 +1986,15 @@ impl KafApp {
                     .child(chip(
                         t,
                         None,
-                        format!(
-                            "{} version{}",
-                            d.versions.len(),
-                            if d.versions.len() == 1 { "" } else { "s" }
-                        ),
+                        if d.versions.len() < d.version_count {
+                            format!("{} of {} versions", d.versions.len(), d.version_count)
+                        } else {
+                            format!(
+                                "{} version{}",
+                                d.versions.len(),
+                                if d.versions.len() == 1 { "" } else { "s" }
+                            )
+                        },
                     )),
             )
             .child(
@@ -1479,29 +2002,10 @@ impl KafApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        button(
-                            t,
-                            "show-deleted",
-                            "Show deleted",
-                            None,
-                            if st.show_deleted {
-                                BtnKind::Primary
-                            } else {
-                                BtnKind::Default
-                            },
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                if let Some(s) = this.subject.as_mut() {
-                                    s.show_deleted = !s.show_deleted;
-                                }
-                                this.request_subject();
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .max_w_full()
+                    .flex_wrap()
+                    .child(self.registry_button(t, cx))
+                    .child(deleted_button)
                     .child(
                         button(
                             t,
@@ -1511,6 +2015,7 @@ impl KafApp {
                             BtnKind::Default,
                             cur.is_some(),
                         )
+                        .debug_selector(|| "copy-schema".into())
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 if let Some(v) = this.subject.as_ref().and_then(|s| s.version()) {
@@ -1527,7 +2032,7 @@ impl KafApp {
         // Versions panel
         let nv = d.versions.len();
         let vers = div()
-            .w(px(250.))
+            .w(px(VERSIONS_W))
             .flex_none()
             .flex()
             .flex_col()
@@ -1560,6 +2065,7 @@ impl KafApp {
                         let is_latest = Some(v.version) == latest;
                         div()
                             .id(("ver", i))
+                            .debug_selector(|| format!("schema-version-{}", v.version))
                             .role(Role::ListItem)
                             .aria_label(format!("Version {}, schema id {}", v.version, v.id))
                             .aria_selected(selected)
@@ -1576,6 +2082,7 @@ impl KafApp {
                                 if let Some(s) = this.subject.as_mut() {
                                     s.sel = i;
                                     s.recompute();
+                                    this.request_referenced_by();
                                 }
                                 cx.notify();
                             }))
@@ -1647,77 +2154,83 @@ impl KafApp {
         let mode = st.mode;
         let modes = [
             (SchemaMode::Schema, "Schema", String::new()),
+            (SchemaMode::Contract, "Contract", String::new()),
             (SchemaMode::Unified, "Diff", String::new()),
             (SchemaMode::Split, "Side by side", String::new()),
         ];
         let mode_chips = segmented(t, "sch-mode", &modes, mode, |v| {
             Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if let Some(s) = this.subject.as_mut() {
-                    s.mode = v;
-                    s.cur_change = 0;
-                    s.refresh_change_starts();
-                    if v == SchemaMode::Schema {
-                        s.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    } else {
-                        s.scroll_to_change();
-                    }
-                }
-                cx.notify();
+                this.update_subject(cx, |s| s.set_mode(v));
             }))
-        });
+        })
+        .child(kbd(t, "M"));
         let cmp = [
-            (false, "Previous", String::new()),
+            (
+                false,
+                "Previous",
+                d.previous(st.sel)
+                    .map(|p| format!("v{}", p.version))
+                    .unwrap_or_default(),
+            ),
             (true, "Latest", String::new()),
         ];
         let cmp_chips = segmented(t, "sch-cmp", &cmp, st.compare_latest, |v| {
             Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if let Some(s) = this.subject.as_mut() {
-                    s.compare_latest = v;
-                    s.recompute();
-                }
-                cx.notify();
+                this.update_subject(cx, |s| s.set_baseline(v));
             }))
-        });
+        })
+        .child(kbd(t, "B"));
         let vlabel = cur
             .as_ref()
             .map(|v| format!("v{}", v.version))
             .unwrap_or_default();
         let content_bar = div()
-            .h(px(40.))
+            .min_h(px(40.))
             .flex_none()
             .px_4()
+            .py_1()
             .flex()
+            .flex_wrap()
+            .gap_1()
             .items_center()
             .justify_between()
-            .child(div().flex().items_center().gap_3().child(mode_chips).when(
-                mode != SchemaMode::Schema,
-                |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .child(format!("{vlabel} vs")),
-                            )
-                            .child(cmp_chips),
-                    )
-                },
-            ))
-            .child(if mode == SchemaMode::Schema {
+            .child(
+                div()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(mode_chips)
+                    .when(mode.diff(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(size::XS))
+                                        .text_color(t.text_faint)
+                                        .child(format!("{vlabel} vs")),
+                                )
+                                .child(cmp_chips),
+                        )
+                    }),
+            )
+            .child(if !mode.diff() {
                 div()
                     .text_size(px(size::XS))
                     .text_color(t.text_faint)
                     .font_features(tnum())
-                    .child(format!("{} lines", st.schema_lines.len()))
+                    .child(format!("{} lines", st.lines().len()))
                     .into_any_element()
             } else {
                 let n = st.change_starts.len();
                 div()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
@@ -1774,13 +2287,11 @@ impl KafApp {
                             BtnKind::Default,
                             true,
                         )
+                        .debug_selector(|| "diff-full".into())
+                        .child(kbd(t, "V"))
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
-                                if let Some(s) = this.subject.as_mut() {
-                                    s.diff_full = !s.diff_full;
-                                    s.apply_diff_view();
-                                }
-                                cx.notify();
+                                this.update_subject(cx, SubjectState::toggle_diff_lines)
                             },
                         )),
                     )
@@ -1788,20 +2299,24 @@ impl KafApp {
             });
 
         let lines_el: AnyElement = match mode {
-            SchemaMode::Schema => {
-                if st.schema_lines.is_empty() {
+            _ if cur.is_none() => {
+                let (body, hint) = st.empty_versions();
+                empty_state(t, Icon::FileJson, "No versions", body, Some(hint)).into_any_element()
+            }
+            SchemaMode::Schema | SchemaMode::Contract => {
+                if st.lines().is_empty() && mode == SchemaMode::Contract {
                     empty_state(
                         t,
                         Icon::FileJson,
-                        "No versions",
-                        "This subject has no (undeleted) versions.",
-                        Some("Turn on Show deleted to see soft-deleted ones."),
+                        "No contract",
+                        "This version has no contract details.",
+                        None,
                     )
                     .into_any_element()
                 } else {
                     uniform_list(
                         "schema-lines",
-                        st.schema_lines.len(),
+                        st.lines().len(),
                         cx.processor(|this, range: Range<usize>, _w, cx| {
                             let t = cx.global::<Theme>().clone();
                             let Some(s) = this.subject.as_ref() else {
@@ -1809,7 +2324,7 @@ impl KafApp {
                             };
                             range
                                 .filter_map(|i| {
-                                    s.schema_lines
+                                    s.lines()
                                         .get(i)
                                         .map(|c| render_code_line(&t, ("sl", i), c, true, None))
                                 })
@@ -1870,6 +2385,7 @@ impl KafApp {
                                                 div()
                                                     .w_1_2()
                                                     .min_w_0()
+                                                    .overflow_hidden()
                                                     .border_r_1()
                                                     .border_color(t.border)
                                                     .child(match l {
@@ -1887,19 +2403,21 @@ impl KafApp {
                                                     }),
                                             )
                                             .child(
-                                                div().w_1_2().min_w_0().child(match r {
-                                                    Some(c) => render_code_line(
-                                                        &t,
-                                                        ("spr", i),
-                                                        c,
-                                                        true,
-                                                        Some(c.tag),
-                                                    ),
-                                                    None => div()
-                                                        .h(px(CODE_LINE_H))
-                                                        .bg(t.surface)
-                                                        .into_any_element(),
-                                                }),
+                                                div().w_1_2().min_w_0().overflow_hidden().child(
+                                                    match r {
+                                                        Some(c) => render_code_line(
+                                                            &t,
+                                                            ("spr", i),
+                                                            c,
+                                                            true,
+                                                            Some(c.tag),
+                                                        ),
+                                                        None => div()
+                                                            .h(px(CODE_LINE_H))
+                                                            .bg(t.surface)
+                                                            .into_any_element(),
+                                                    },
+                                                ),
                                             )
                                             .into_any_element()
                                     })
@@ -1914,95 +2432,80 @@ impl KafApp {
             }
         };
 
-        // References
-        let refs = cur
-            .as_ref()
-            .map(|v| v.references.clone())
-            .unwrap_or_default();
-        let refby = d.referenced_by.clone();
-        let refs_panel = (!refs.is_empty() || !refby.is_empty()).then(|| {
-            div()
-                .flex_none()
-                .px_4()
-                .py_2p5()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .border_t_1()
-                .border_color(t.border)
-                .bg(t.surface)
-                .when(!refs.is_empty(), |el| {
-                    el.child(
+        // Keep the text viewport available even at 900×560. Page keys stay
+        // with the text; the independently scrollable list uses Left/Right.
+        let n = st.refs.rows.len();
+        let refs_panel = cur
+            .filter(|v| n > 0 || !matches!(v.referenced_by, ReverseReferences::Loaded(Ok(_))))
+            .map(|writer| {
+                let count = writer.references.len();
+                let incoming = match &writer.referenced_by {
+                    ReverseReferences::Loaded(Ok(ids)) => format!("Referenced by {}", ids.len()),
+                    ReverseReferences::Loaded(Err(_)) => "Incoming references unavailable".into(),
+                    _ => "Loading incoming references…".into(),
+                };
+                let title = format!("References {count}  ·  {incoming}");
+                div()
+                    .id("subject-refs")
+                    .debug_selector(|| "subject-refs".into())
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.update_subject(cx, |s| s.refs.selected = None);
+                    }))
+                    .child(
                         div()
+                            .h(px(26.))
+                            .px_4()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
+                            .text_size(px(size::XS))
+                            .text_color(t.text_muted)
                             .child(
                                 div()
-                                    .w(px(96.))
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .child("References"),
-                            )
-                            .children(refs.iter().enumerate().map(|(i, (rname, subj, ver))| {
-                                let (s2, v2) = (subj.clone(), *ver);
-                                div()
-                                    .id(("ref", i))
-                                    .h(px(24.))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(t.border_strong)
-                                    .hover(|s| s.bg(t.hover))
-                                    .text_size(px(size::XS))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                                        let s = s2.clone();
-                                        this.open_subject(&s, Some(v2), w, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_color(t.text_muted)
-                                            .child(rname.clone()),
+                                    .flex_1()
+                                    .truncate()
+                                    .when(
+                                        matches!(
+                                            writer.referenced_by,
+                                            ReverseReferences::Loaded(Err(_))
+                                        ),
+                                        |el| el.text_color(t.warning),
                                     )
-                                    .child(icon(Icon::ChevronRight, 11., t.text_faint))
-                                    .child(
-                                        div().text_color(t.accent).child(format!("{subj} v{ver}")),
-                                    )
-                            })),
-                    )
-                })
-                .when(!refby.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .child("Referenced by"),
+                                    .debug_selector(|| title.clone())
+                                    .child(title),
                             )
-                            .children(
-                                refby
-                                    .iter()
-                                    .map(|id| chip(t, None, format!("schema #{id}"))),
-                            ),
+                            .when(n > 0, |el| el.child(kbd(t, "←")).child(kbd(t, "→")))
+                            .when(count > 0, |el| el.child(kbd(t, "Enter"))),
                     )
-                })
-        });
+                    .children((n > 0).then(|| {
+                        uniform_list(
+                            "reference-lines",
+                            n,
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                let t = cx.global::<Theme>().clone();
+                                let Some(st) = &this.subject else {
+                                    return Vec::new();
+                                };
+                                range
+                                    .filter_map(|row| st.refs.render_row(row, &t, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&st.refs.scroll)
+                        .h(px(CODE_LINE_H * n.min(3) as f32))
+                        .flex_none()
+                    }))
+            });
 
         div()
             .id("subject-detail")
-            .key_context("Browse")
+            .key_context("Browse SchemaSubject")
             .track_focus(&self.browse_focus)
             .flex_1()
             .min_h_0()
@@ -2105,6 +2608,7 @@ fn render_code_line(
     };
     div()
         .id(id)
+        .debug_selector(|| format!("{}-{}", id.0, id.1))
         .w_full()
         .h(px(CODE_LINE_H))
         .flex()
@@ -2112,7 +2616,7 @@ fn render_code_line(
         .bg(bg)
         .child(
             div()
-                .w(px(46.))
+                .w(px(LINE_NUMBER_W))
                 .flex_none()
                 .pr_2()
                 .text_right()
@@ -2120,11 +2624,398 @@ fn render_code_line(
                 .font_features(tnum())
                 .child(gutter),
         )
-        .child(div().w(px(14.)).flex_none().text_color(markc).child(mark))
         .child(
             div()
+                .w(px(CHANGE_MARK_W))
+                .flex_none()
+                .text_color(markc)
+                .child(mark),
+        )
+        .child(
+            div()
+                .flex_none()
                 .whitespace_nowrap()
+                .debug_selector(|| format!("{}:{}", id.0, c.text))
                 .child(json_text(t, c.text.clone(), &c.spans, extra)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detail(version: i32, deleted: bool) -> SubjectDetail {
+        SubjectDetail {
+            versions: vec![SchemaVersion {
+                version,
+                deleted,
+                format: "json".into(),
+                schema: "{}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_reference_text_visible(cx: &mut gpui::VisualTestContext, piece: &str) {
+        assert!(!piece.is_empty());
+        let panel = cx.debug_bounds("subject-refs").unwrap();
+        // GPUI takes a static selector. Measure the non-shrinking text
+        // child itself, not just its fixed-width row.
+        let selector = Box::leak(format!("ref:{piece}").into_boxed_str());
+        let text = cx.debug_bounds(selector).expect("visible reference text");
+        let row = cx.debug_bounds("selected-reference").unwrap();
+        assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+        assert!(text.size.width > px(0.));
+        assert!(text.top() >= row.top() && text.bottom() <= row.bottom());
+        assert!(
+            text.left() >= panel.left() && text.right() <= panel.right(),
+            "{piece:?}: {text:?} outside {panel:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn leaf_incoming_failures_explain_and_retry_at_minimum_size(cx: &mut gpui::TestAppContext) {
+        use crate::app::tests::{schema_worker, setup};
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let healthy = Arc::new(AtomicBool::new(false));
+        let recovered = healthy.clone();
+        let mock = rt.block_on(kaf_testkit::registry::serve_with(
+            move |method, path, _, body| {
+                assert_eq!(method, "GET");
+                assert!(body.is_empty());
+                let data = match path {
+                    "/subjects/leaf/versions" => json!([1, 2, 3]),
+                    "/config/leaf" => json!({"compatibilityLevel":"BACKWARD"}),
+                    "/mode/leaf?defaultToGlobal=true" => json!({"mode":"READWRITE"}),
+                    "/subjects/leaf/versions/3/referencedby" => json!([]),
+                    "/subjects/leaf/versions/2/referencedby" => {
+                        return (
+                            403,
+                            json!({"error_code":403,"message":"private-canary"}).to_string(),
+                            vec![],
+                        );
+                    }
+                    "/subjects/leaf/versions/1/referencedby"
+                        if recovered.load(Ordering::Acquire) =>
+                    {
+                        json!([])
+                    }
+                    "/subjects/leaf/versions/1/referencedby" => {
+                        return (
+                            500,
+                            json!({"error_code":50001,"message":"private-canary"}).to_string(),
+                            vec![],
+                        );
+                    }
+                    _ => {
+                        let n = path
+                            .strip_prefix("/subjects/leaf/versions/")
+                            .unwrap()
+                            .parse::<i32>()
+                            .unwrap();
+                        assert!(matches!(n, 1..=3));
+                        json!({"subject":"leaf","version":n,"id":100+n,"schemaType":"JSON",
+                        "schema":json!({"type":"object","title":format!("leaf-{n}")}).to_string()})
+                    }
+                };
+                (200, data.to_string(), vec![])
+            },
+        ));
+        let mut run = schema_worker(&rt, &mock.url);
+        let (mut rig, cx) = setup(cx, "dev");
+        let window = gpui::size(px(900.), px(560.));
+        cx.simulate_resize(window);
+        rig.drain_raw();
+        rig.view.update_in(cx, |app, w, cx| {
+            app.synthetic = false;
+            app.open_subject("leaf", None, w, cx);
+        });
+        let [Cmd::ListSubjects(..), read]: [Cmd; 2] = rig.drain_raw().try_into().unwrap() else {
+            panic!("missing initial detail");
+        };
+        rig.deliver(cx, run(read));
+        assert!(cx.debug_bounds("subject-refs").is_none());
+
+        for (pin, kind, reason, hint) in [
+            (
+                2,
+                FailureKind::Auth,
+                "HTTP 403",
+                "Check schema-registry-credentials",
+            ),
+            (
+                1,
+                FailureKind::Server,
+                "HTTP 500, error 50001",
+                "try again in a moment",
+            ),
+        ] {
+            cx.simulate_keystrokes("down");
+            let pending = cx
+                .debug_bounds("References 0  ·  Loading incoming references…")
+                .unwrap();
+            assert!(pending.bottom() <= window.height && pending.right() <= window.width);
+            let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+            assert!(
+                matches!(&lookup, Cmd::ReferencedBy(1, _, name, n) if name == "leaf" && *n == pin)
+            );
+            let reply = run(lookup);
+            assert!(matches!(&reply, Msg::ReferencedBy {result: Err(f), ..} if f.kind == kind));
+            rig.deliver(cx, reply);
+            let header = cx
+                .debug_bounds("References 0  ·  Incoming references unavailable")
+                .unwrap();
+            let panel = cx.debug_bounds("subject-refs").unwrap();
+            assert!(panel.bottom() <= window.height && panel.right() <= window.width);
+            assert!(header.top() >= panel.top() && header.bottom() <= panel.bottom());
+            let count = rig.view.update_in(cx, |app, _, _| {
+                let st = app.subject.as_ref().unwrap();
+                let viewport = st.scroll.0.borrow().base_handle.bounds();
+                assert!(viewport.size.height >= px(40.) && viewport.bottom() <= panel.top());
+                st.refs.rows.len()
+            });
+            assert!(count > 3 && panel.size.height <= px(27. + 3. * CODE_LINE_H));
+            let mut shown = String::new();
+            for i in 0..count {
+                cx.simulate_keystrokes("right");
+                let piece = rig.view.update_in(cx, |app, _, _| {
+                    let refs = &app.subject.as_ref().unwrap().refs;
+                    assert_eq!(refs.selected, Some(i));
+                    assert!(refs.rows[i].target.is_none());
+                    refs.rows[i].text.clone()
+                });
+                assert_reference_text_visible(cx, &piece);
+                shown.push_str(&piece);
+            }
+            assert!(shown.contains(reason) && shown.contains(hint), "{shown}");
+            assert!(shown.ends_with("Press R to refresh."));
+            assert!(!shown.contains("private-canary"));
+            cx.simulate_keystrokes("enter");
+            assert!(rig.drain_raw().is_empty());
+        }
+        // Reselecting a failed writer rebuilds the same diagnostics without
+        // fetching again. Refresh must retry the selected numbered writer.
+        cx.simulate_keystrokes("up down left");
+        assert!(cx.debug_bounds("ref:Press R to refresh.").is_some());
+        assert!(rig.drain_raw().is_empty());
+        healthy.store(true, Ordering::Release);
+        cx.simulate_keystrokes("r");
+        let [retry]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&retry, Cmd::SubjectDetail(1, _, name, false, Some(1)) if name == "leaf"));
+        rig.deliver(cx, run(retry));
+        assert!(cx.debug_bounds("subject-refs").is_none());
+        rig.view.read_with(cx, |app, _| {
+            let writer = app.subject.as_ref().unwrap().version().unwrap();
+            assert_eq!(writer.version, 1);
+            assert_eq!(writer.referenced_by, ReverseReferences::Loaded(Ok(vec![])));
+        });
+        // A successful empty lazy reply also removes the loading panel.
+        cx.simulate_keystrokes("g");
+        assert!(
+            cx.debug_bounds("References 0  ·  Loading incoming references…")
+                .is_some()
+        );
+        let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&lookup, Cmd::ReferencedBy(1, _, name, 3) if name == "leaf"));
+        rig.deliver(cx, run(lookup));
+        assert!(cx.debug_bounds("subject-refs").is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn wrapped_reference_text_preserves_the_full_pin_after_resize(cx: &mut gpui::TestAppContext) {
+        let (rig, cx) = crate::app::tests::setup(cx, "dev");
+        let path: String = (0..24).map(|i| format!("region{i}/")).collect();
+        let import = format!("{path}tracking.proto");
+        let target = format!(":.shared:{}tracking-value", path.replace('/', "."));
+        let label = format!("{import} → {target} v42");
+        let mut d = detail(1, false);
+        d.versions[0].references.push((import, target, 42));
+        d.versions[0].referenced_by = ReverseReferences::Loaded(Ok(Vec::new()));
+        rig.view.update_in(cx, |app, w, cx| {
+            app.open_subject("orders", None, w, cx);
+            let req = app.subject.as_ref().unwrap().req;
+            app.on_subject_detail(1, req, "orders".into(), Ok(d));
+        });
+        let mut counts = Vec::new();
+        for width in [900., 1480., 900.] {
+            cx.simulate_resize(gpui::size(px(width), px(560.)));
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("subject-refs").unwrap();
+            assert!(panel.right() <= px(width));
+            let rows = rig.view.update_in(cx, |app, _, _| {
+                app.subject.as_ref().unwrap().refs.rows.len()
+            });
+            counts.push(rows);
+            let mut shown = String::new();
+            for i in 0..rows {
+                cx.simulate_keystrokes("right");
+                let piece = rig.view.update_in(cx, |app, _, _| {
+                    let refs = &app.subject.as_ref().unwrap().refs;
+                    assert_eq!(refs.selected, Some(i));
+                    let row = &refs.rows[i];
+                    assert_eq!(row.continuation, i != 0);
+                    row.text.clone()
+                });
+                assert_reference_text_visible(cx, &piece);
+                shown.push_str(&piece);
+            }
+            assert_eq!(shown, label);
+        }
+        assert!(counts[0] > 3 && counts[0] > counts[1]);
+        assert_eq!(counts[0], counts[2]);
+    }
+
+    #[gpui::test]
+    fn wrapping_preserves_multibyte_highlights_and_fits_the_gutters(cx: &mut gpui::TestAppContext) {
+        let system = cx.text_system();
+        let font = gpui::font(MONO_FONT);
+        let id = system.resolve_font(&font);
+        let size = px(size::SM);
+        let mut layout = CodeLayout {
+            width: px(402.),
+            wrapper: Some(system.line_wrapper(font, size)),
+        };
+        let replacement = "é🌐".repeat(65);
+        // One token crossing many rows, followed by many short tokens and
+        // highlight ranges on the same line.
+        let text = format!("[\"start-{replacement}-end\",{}null]", "true,".repeat(500));
+        let emph = std::iter::once(8..8 + replacement.len())
+            .chain(text.match_indices("true").map(|(i, v)| i..i + v.len()))
+            .collect();
+        let cell = Cell {
+            no: 42,
+            spans: schema_spans("json", &text),
+            text,
+            tag: ChangeTag::Insert,
+            emph,
+            fold: false,
+        };
+        for (split, width) in [(false, px(402.)), (true, px(200.))] {
+            let rows = layout.wrap(&cell, split);
+            let mut emphasized = String::new();
+            let mut highlighted = String::new();
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.no, if i == 0 { 42 } else { 0 });
+                assert_eq!(row.tag, ChangeTag::Insert);
+                let mut pixels = px(LINE_NUMBER_W + CHANGE_MARK_W);
+                for c in row.text.chars() {
+                    pixels += system.layout_width(id, size, c);
+                }
+                assert!(pixels <= width, "{pixels:?} > {width:?}");
+                for r in &row.emph {
+                    emphasized.push_str(&row.text[r.clone()]);
+                }
+                for (r, _) in &row.spans {
+                    highlighted.push_str(&row.text[r.clone()]);
+                }
+            }
+            assert_eq!(emphasized, format!("{replacement}{}", "true".repeat(500)));
+            assert_eq!(highlighted, cell.text);
+        }
+    }
+
+    #[test]
+    fn previous_does_not_call_an_oldest_survivor_the_first_version() {
+        let mut st = SubjectState::new("orders".into(), None);
+        st.apply(detail(2, false));
+        assert!(
+            st.diff_note
+                .as_deref()
+                .unwrap()
+                .contains("No earlier version is visible")
+        );
+        st.apply(detail(1, false));
+        assert!(st.diff_note.as_deref().unwrap().contains("first version"));
+        st.compare_latest = true;
+        st.recompute();
+        assert!(st.diff_note.as_deref().unwrap().contains("latest version"));
+    }
+
+    #[test]
+    fn empty_history_does_not_suggest_enabling_history_again() {
+        let mut st = SubjectState::new("orders".into(), None);
+        st.apply(SubjectDetail::default());
+        assert!(st.empty_versions().1.contains("Show deleted"));
+        st.show_deleted = true;
+        st.apply(SubjectDetail::default());
+        let (body, hint) = st.empty_versions();
+        assert!(body.contains("including soft-deleted"));
+        assert!(!hint.contains("Show deleted"));
+        assert!(hint.contains("subject and context"));
+    }
+
+    #[test]
+    fn missing_pin_suggests_history_only_until_history_is_included() {
+        let mut st = SubjectState::new("orders".into(), Some(1));
+        st.apply(detail(2, false));
+        let error = st.error.take().expect("missing active writer");
+        assert!(error.hints.iter().any(|h| h.contains("Show deleted")));
+        st.show_deleted = true;
+        st.apply(detail(2, false));
+        let error = st.error.expect("writer still missing with history");
+        assert!(
+            error
+                .hints
+                .iter()
+                .any(|h| h.contains("browse its versions"))
+        );
+        assert!(!error.hints.iter().any(|h| h.contains("Show deleted")));
+        assert_eq!(st.want_version, Some(1));
+    }
+
+    // GPUI records debug selectors only in debug builds.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn show_deleted_retries_a_missing_pinned_writer(cx: &mut gpui::TestAppContext) {
+        let (mut rig, cx) = crate::app::tests::setup(cx, "dev");
+        for active in [
+            Ok(detail(2, false)),
+            Err(Failure::error("subject not found", vec![])),
+        ] {
+            rig.view.update_in(cx, |app, w, cx| {
+                app.open_subject("orders", Some(1), w, cx);
+                let req = app.subject.as_ref().unwrap().req;
+                let missing_pin = active.is_ok();
+                app.on_subject_detail(1, req, "orders".into(), active);
+                let st = app.subject.as_ref().unwrap();
+                assert!(st.version().is_none());
+                if missing_pin {
+                    let error = st.error.as_ref().unwrap();
+                    assert!(error.hints.iter().any(|h| h.contains("Show deleted")));
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            rig.drain_raw();
+            let bounds = cx.debug_bounds("show-deleted").expect("history control");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            let [Cmd::SubjectDetail(1, req, name, true, Some(1))]: [Cmd; 1] =
+                rig.drain_raw().try_into().unwrap()
+            else {
+                panic!("expected a deleted-inclusive retry for the same pin");
+            };
+            assert_eq!(name, "orders");
+            rig.view.update_in(cx, |app, _, _| {
+                app.on_subject_detail(1, req, name, Ok(detail(1, true)));
+                let st = app.subject.as_ref().unwrap();
+                assert!(st.error.is_none() && st.show_deleted);
+                assert!(st.version().unwrap().deleted);
+                assert_eq!(st.version().unwrap().version, 1);
+            });
+        }
+    }
 }

@@ -295,7 +295,9 @@ impl<'a> RecordWriter<'a> {
                 };
                 writeln!(w, "{}", self.paint(marker, Style::Warn))?;
             }
-            Some([]) => writeln!(w, "{}", self.paint("(empty)", Style::Muted))?,
+            Some([]) if d.value.is_none() => {
+                writeln!(w, "{}", self.paint("(empty)", Style::Muted))?
+            }
             Some(v) => match (&d.value, std::str::from_utf8(v)) {
                 (Some(dec), _) => self.pretty_json(w, dec.json.get())?,
                 // Control characters (other than whitespace) could drive the
@@ -492,6 +494,37 @@ mod tests {
         assert_eq!(render(RecordFormat::Hex, &d), "deadbeef\n");
         assert_eq!(render(RecordFormat::Base64, &d), "3q2+7w==\n");
         assert_eq!(render(RecordFormat::Value, &rec(None)), "\n");
+    }
+
+    #[test]
+    fn pretty_shows_decoded_header_framed_values_even_without_body_bytes() {
+        for (format, value, expected) in [
+            ("protobuf", serde_json::json!({"n":0}), r#""n": 0"#),
+            ("avro", serde_json::json!(""), r#""""#),
+            ("avro", serde_json::Value::Null, "null"),
+        ] {
+            let mut d = rec(Some(b""));
+            let id = if format == "protobuf" {
+                &[0, 0, 0, 0, 7, 0][..]
+            } else {
+                &[0, 0, 0, 0, 7]
+            };
+            d.record.headers = vec![Header::new(
+                "__value_schema_id",
+                Some(Bytes::copy_from_slice(id)),
+            )];
+            d.value = Some(Decoded::from_value(
+                &value,
+                Some(kaf_core::record::decode::SchemaInfo {
+                    format: format.into(),
+                    id: Some(7),
+                    source: Some("header".into()),
+                    ..Default::default()
+                }),
+            ));
+            let s = render(RecordFormat::Pretty, &d);
+            assert!(s.contains(expected) && !s.contains("(empty)"), "{s}");
+        }
     }
 
     #[test]

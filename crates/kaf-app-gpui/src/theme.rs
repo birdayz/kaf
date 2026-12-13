@@ -1,6 +1,5 @@
-//! Color tokens of the desktop preview (RFC 0003 "Design system"). The semantic roles
-//! follow the same structure as the `kaf-design` tokens, but the values are the preview's
-//! own palette. The app does not depend on that crate and tests contrast separately.
+//! Desktop color tokens (RFC 0003 "Design system"). The roles follow `kaf-design`,
+//! but the desktop app has its own palette and contrast tests.
 
 use gpui::{HighlightStyle, Hsla, Rgba, rgb, rgba};
 

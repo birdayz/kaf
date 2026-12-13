@@ -21,6 +21,9 @@ use super::json;
 pub struct SchemaInfo {
     /// `avro`, `protobuf`, `json`, `msgpack`, ...
     pub format: String,
+    /// Logical types use physical Avro JSON values, not human-readable strings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub avro_json: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -9,5 +9,4 @@ Icon=kaf-desktop
 Terminal=false
 Categories=Development;
 Keywords=kafka;redpanda;streaming;topics;schema registry;
-# The window's app_id (kaf-app-gpui is the spike's); keep in sync with the app.
-StartupWMClass=kaf-app-gpui
+StartupWMClass=kaf-desktop

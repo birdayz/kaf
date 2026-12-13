@@ -60,7 +60,11 @@ fn version_info(subject: &str, version: i32) -> String {
 }
 
 fn kaf(dir: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_kaf"));
+    sandbox_command(dir, env!("CARGO_BIN_EXE_kaf"))
+}
+
+fn sandbox_command(dir: &Path, program: &str) -> Command {
+    let mut c = Command::new(program);
     c.env("KAF_CONFIG", dir.join("config"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("HOME", dir)
@@ -217,7 +221,12 @@ fn plugin_keeps_registry_context_after_cache_option() {
     let dir = sandbox();
     let registry = serve(|_, path, _| match path {
         "/contexts/.billing/subjects" => (200, r#"["invoices"]"#.into()),
-        "/subjects/invoices/versions/latest" => (200, version_info("invoices", 1)),
+        // A scoped list can return local names. Enrich the selected subject,
+        // never the same name in the default context (even if it exists).
+        "/subjects/:.billing:invoices/versions/latest" => {
+            (200, version_info(":.billing:invoices", 1))
+        }
+        "/subjects/invoices/versions/latest" => (403, r#"{"error_code":403}"#.into()),
         "/subjects" => (200, "[]".into()),
         _ => (
             404,
@@ -240,7 +249,10 @@ fn plugin_keeps_registry_context_after_cache_option() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "invoices");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        ":.billing:invoices"
+    );
 }
 
 /// Subject `s` with versions 1 (live) and 2 (soft-deleted); the list of
@@ -318,6 +330,554 @@ fn versions_deleted_fails_when_the_active_lookup_fails() {
     assert!(out.status.success(), "{}", stderr(&out));
     let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rows[0]["deleted"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_lists_skip_only_a_vanished_subject() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    for (reply, vanished) in [
+        (
+            r#"{"error_code":40401,"message":"Subject 's' not found."}"#,
+            true,
+        ),
+        (
+            r#"{"error_code":40402,"message":"Version not found."}"#,
+            false,
+        ),
+        (
+            r#"{"error_code":40408,"message":"Subject config not found."}"#,
+            false,
+        ),
+        ("Not Found", false),
+    ] {
+        let server = serve(vec![
+            route("GET", "/subjects", 200, r#"["s","other"]"#),
+            route(
+                "GET",
+                "/subjects/other/versions/latest",
+                200,
+                &version_info("other", 1),
+            ),
+            route("GET", "/subjects/s/versions/latest", 404, reply),
+        ])
+        .await;
+        for args in [
+            &["schemas", "-o", "name"][..],
+            &["schema", "ls", "-o", "name"],
+        ] {
+            let out = run(dir.path(), &server.url, args);
+            if vanished {
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(out.stdout, b"other\n");
+            } else {
+                assert_eq!(out.status.code(), Some(3), "{reply}: {out:?}");
+                assert!(out.stdout.is_empty(), "{out:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_describe_inherits_only_missing_overrides() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    for status in [404, 403] {
+        let server = serve(vec![
+            route(
+                "GET",
+                "/subjects/s/versions/latest",
+                200,
+                &version_info("s", 1),
+            ),
+            route("GET", "/subjects/s/versions", 200, "[1]"),
+            route("GET", "/subjects/s/versions/1/referencedby", 200, "[]"),
+            route("GET", "/config/s", status, r#"{"error_code":40408}"#),
+            route("GET", "/mode/s", status, r#"{"error_code":40409}"#),
+            route("GET", "/config", 200, r#"{"compatibilityLevel":"FULL"}"#),
+            route("GET", "/mode", 200, r#"{"mode":"READONLY"}"#),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &server.url,
+            &["schema", "describe", "s", "-o", "json"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let requests = server.recorded.requests.lock().unwrap();
+        for (endpoint, field, global) in [
+            ("config", "compatibility", "FULL"),
+            ("mode", "mode", "READONLY"),
+        ] {
+            let calls = |target: &str| {
+                requests
+                    .iter()
+                    .filter(|r| r.starts_with(&format!("GET /{target} ")))
+                    .count()
+            };
+            assert_eq!(
+                calls(&format!("{endpoint}/s?defaultToGlobal=true")),
+                1,
+                "{requests:?}"
+            );
+            assert_eq!(calls(endpoint), usize::from(status == 404), "{requests:?}");
+            assert_eq!(
+                info.get(field),
+                Some(&serde_json::json!((status == 404).then_some(global)))
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_get_suggests_context_only_for_a_missing_id_and_rejects_bad_guids() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    for (status, reply, hint) in [
+        (
+            404,
+            r#"{"error_code":40403,"message":"Schema 7 not found."}"#,
+            true,
+        ),
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found."}"#,
+            false,
+        ),
+        (404, "Not Found", false),
+        (200, r#"{"schema":"\"int\"","guid":"bad-guid"}"#, false),
+    ] {
+        let server = serve(vec![route("GET", "/schemas/ids/7", status, reply)]).await;
+        let out = run(
+            dir.path(),
+            &server.url,
+            &["schema", "get", "id:7", "-o", "json"],
+        );
+        assert!(out.stdout.is_empty(), "{out:?}");
+        if status == 404 {
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+        } else {
+            assert!(
+                !out.status.success() && stderr(&out).contains("GUID"),
+                "{out:?}"
+            );
+        }
+        assert_eq!(stderr(&out).contains("--context"), hint, "{reply}: {out:?}");
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /schemas/ids/7 "));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_not_found_cannot_authorize_purge_or_mark_a_live_writer_deleted() {
+    let dir = sandbox();
+    for args in [
+        &["schema", "versions", "s", "--deleted", "-o", "json"][..],
+        &["schema", "delete", "s@1", "--permanent", "-y"],
+    ] {
+        let server = kaf_testkit::registry::serve_with(|method, target, _, _| {
+            let (status, body) = match (method, target) {
+                ("GET", "/subjects/s/versions?deleted=true") => (200, "[1]".to_string()),
+                ("GET", "/subjects/s/versions") => (
+                    404,
+                    r#"{"error_code":40402,"message":"Version not found."}"#.into(),
+                ),
+                ("GET", "/subjects/s/versions/1?deleted=true") => (200, version_info("s", 1)),
+                ("DELETE", "/subjects/s/versions/1?permanent=true") => (200, "1".into()),
+                _ => panic!("unexpected request {method} {target}"),
+            };
+            (status, body, vec![])
+        })
+        .await;
+        let out = run(dir.path(), &server.url, args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(stderr(&out).contains("40402"), "{out:?}");
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.starts_with("GET /subjects/s/versions"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_and_export_status_never_print_private_contract_properties() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    let backup = dir.path().join("backup");
+    let contract = serde_json::json!({"subject":"sales", "version":1, "id":7, "schema":"\"string\"",
+        "metadata":{"properties":{"owner":"shop","key":"private-value"},"sensitive":["key"]},
+        "ruleSet":{"domainRules":[{"type":"ENCRYPT","params":{"key":"private-param"}}]}});
+    let data = contract.to_string();
+    let registry = serve(vec![
+        route("GET", "/subjects", 200, r#"["sales"]"#),
+        route("GET", "/subjects/sales/versions", 200, "[1]"),
+        route("GET", "/subjects/sales/versions/1", 200, &data),
+        route("GET", "/schemas/ids/7", 200, &data),
+        route(
+            "GET",
+            "/schemas/ids/7/versions",
+            200,
+            r#"[{"subject":"sales","version":1}]"#,
+        ),
+    ])
+    .await;
+    for (verb, arg) in [
+        ("describe", "sales@1"),
+        ("get", "id:7"),
+        ("export", backup.to_str().unwrap()),
+    ] {
+        let out = run(
+            dir.path(),
+            &registry.url,
+            &["schema", verb, arg, "-o", "json"],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("private-"));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!row.to_string().contains("private-"));
+        let v = if verb == "export" { &row[0] } else { &row };
+        assert_eq!(v["metadata"]["properties"]["owner"], "shop");
+        assert_eq!(v["metadata"]["properties"]["key"], "<redacted>");
+        assert_eq!(v["rule_set"]["domainRules"][0]["type"], "ENCRYPT");
+    }
+    // The Metadata and Rules rows are terminal-only. In a pipe, schema get
+    // deliberately returns just the schema text (RFC 0009).
+    #[cfg(target_os = "linux")]
+    {
+        let output = sandbox_command(dir.path(), "script")
+            .env("SHELL", "/bin/sh")
+            .env("BIN", env!("CARGO_BIN_EXE_kaf"))
+            .env("REG", &registry.url)
+            .args([
+                "-qec",
+                r#"exec "$BIN" --schema-registry "$REG" --color never schema get id:7"#,
+                "/dev/null",
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text} {}", stderr(&output));
+        for expected in [
+            "Metadata",
+            "owner",
+            "shop",
+            "<redacted>",
+            "Rules",
+            "ENCRYPT",
+            "not executed by kaf",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("private-") && !stderr(&output).contains("private-"));
+    }
+    let original: Value =
+        serde_json::from_slice(&std::fs::read(backup.join("sales/v1.json")).unwrap()).unwrap();
+    assert_eq!(original["metadata"], contract["metadata"]);
+    assert_eq!(original["rule_set"], contract["ruleSet"]);
+}
+
+/// A relative reference belongs to its source context, even when the import
+/// remaps the whole chain to a different context.
+fn import_fixture(root: &Path, subject: &str, dependency: Option<(&str, i32)>) {
+    use serde_json::json;
+    let mut entry = json!({
+        "subject":format!(":.src:{subject}"), "version":1, "id":1,
+        "schema_type":"json", "schema":r#"{"type":"string"}"#
+    });
+    if let Some((name, version)) = dependency {
+        entry["references"] = json!([{"name":"dep.json", "subject":name, "version":version}]);
+        entry["schema"] = json!(r#"{"$ref":"dep.json"}"#);
+    }
+    let sub = root.join(subject);
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("v1.json"), entry.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_plans_transitive_dependencies_but_checks_external_references() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    let root = dir.path().join("export");
+    import_fixture(&root, "top", Some(("middle", 1)));
+    import_fixture(&root, "middle", Some(("leaf", 1)));
+    // leaf@2 is not part of this backup. Its lookup must still reach the server.
+    import_fixture(&root, "leaf", Some((":.:leaf", 2)));
+    let registry = serve(vec![route(
+        "POST",
+        "/subjects/:.src:leaf",
+        404,
+        r#"{"error_code":40401,"message":"Subject not found"}"#,
+    )])
+    .await;
+    let out = run(
+        dir.path(),
+        &registry.url,
+        &[
+            "schema",
+            "import",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, name) in rows.iter().zip(["leaf", "middle", "top"]) {
+        assert_eq!(row["subject"], format!(":.src:{name}"));
+        assert_eq!(row["status"], "would-register");
+        assert!(row["version"].is_null());
+    }
+    let requests = registry.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+    let schema: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(schema["references"][0]["subject"], ":.:leaf");
+    assert_eq!(schema["references"][0]["version"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_retains_authorization_exit_code_during_preflight_and_normalization() {
+    use kaf_testkit::registry::{route, serve};
+    use serde_json::json;
+    let dir = sandbox();
+    let root = dir.path().join("export");
+    std::fs::create_dir_all(root.join("order")).unwrap();
+    for (kind, name, text, normalized) in [
+        (
+            "AVRO",
+            "shop.Dep",
+            r#"{"type":"record","name":"shop.Order","fields":[{"name":"to","type":"shop.Dep"}]}"#,
+            r#"{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"to","type":"shop.Dep"}]}"#,
+        ),
+        (
+            "PROTOBUF",
+            "dep.proto",
+            r#"syntax="proto3"; import "dep.proto"; message Order { Dep to=1; }"#,
+            r#"syntax="proto3"; import "dep.proto"; message Order { Dep to = 1; }"#,
+        ),
+    ] {
+        let refs = json!([{"name":name, "subject":"dep", "version":3}]);
+        let entry = json!({"subject":"order", "id":10, "version":1, "schema_type":kind.to_lowercase(), "schema":text,"references":refs});
+        std::fs::write(root.join("order/v1.json"), entry.to_string()).unwrap();
+        let found = json!({"subject":"order", "id":7, "version":2, "schemaType":kind, "schema":normalized, "references":refs});
+        let registry = serve(vec![
+            route("POST", "/subjects/order", 200, &found.to_string()),
+            route(
+                "GET",
+                "/subjects/dep/versions/3",
+                403,
+                r#"{"error_code":40301,"message":"private-value"}"#,
+            ),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &registry.url,
+            &["schema", "import", root.to_str().unwrap()],
+        );
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(4), "{err}");
+        assert!(
+            err.contains("HTTP 403, error 40301") && err.contains("resolve a reference"),
+            "{err}"
+        );
+        assert!(
+            out.stdout.is_empty()
+                && !err.contains("private-")
+                && !err.contains("conflicting writers")
+        );
+        let requests = registry.recorded.requests.lock().unwrap();
+        // Protobuf must disambiguate import names before even the lookup.
+        if kind == "PROTOBUF" {
+            assert_eq!(requests.len(), 1);
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].starts_with("POST /subjects/order "));
+        }
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .starts_with("GET /subjects/dep/versions/3 ")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_rejects_mismatched_writers_and_disputed_recovered_guids() {
+    use kaf_testkit::registry::{route, serve};
+    use serde_json::json;
+    let dir = sandbox();
+    let file = dir.path().join("orders.avsc");
+    std::fs::write(&file, r#""string""#).unwrap();
+    let guid = "01010101-0101-0101-0101-010101010101";
+    for (stage, schema) in [
+        ("lookup", "int"),
+        ("register", "int"),
+        ("recovery", "int"),
+        ("guid", "string"),
+    ] {
+        let reply = json!({"subject":"orders", "id":7,"version":5,"schema":format!("\"{schema}\""), "guid":guid});
+        let mut lookup = route("POST", "/subjects/orders", 404, r#"{"error_code":40403}"#);
+        let mut registered = json!({"id":7});
+        let n = match stage {
+            "lookup" => {
+                lookup = route("POST", "/subjects/orders", 200, &reply.to_string());
+                1
+            }
+            "register" => {
+                registered = reply;
+                2
+            }
+            _ => {
+                lookup.responses.push_back((200, reply.to_string(), vec![]));
+                if stage == "guid" {
+                    registered["guid"] = json!("02020202-0202-0202-0202-020202020202");
+                }
+                3
+            }
+        };
+        let server = serve(vec![
+            lookup,
+            route(
+                "POST",
+                "/subjects/orders/versions",
+                200,
+                &registered.to_string(),
+            ),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &server.url,
+            &[
+                "schema",
+                "register",
+                "orders",
+                "-f",
+                file.to_str().unwrap(),
+                "-o",
+                "json",
+            ],
+        );
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{stage}: {out:?}"
+        );
+        assert!(
+            stderr(&out).contains("conflicting writers for destination orders@5"),
+            "{out:?}"
+        );
+        let reqs = server.recorded.requests.lock().unwrap();
+        assert_eq!(reqs.len(), n);
+        for (req, suffix) in reqs.iter().zip(["", "/versions", ""]) {
+            assert!(req.starts_with(&format!("POST /subjects/orders{suffix} ")));
+            assert!(req.ends_with(r#"{"schema":"\"string\""}"#));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_never_guesses_a_dependency_version_after_id_only_registration() {
+    use kaf_testkit::registry::{route, serve};
+    let dir = sandbox();
+    let root = dir.path().join("export");
+    import_fixture(&root, "child", Some(("parent", 1)));
+    import_fixture(&root, "parent", None);
+    let version = |subject: &str, id: i32, version: i32| {
+        serde_json::json!({
+        "subject":subject, "id":id, "version":version, "schemaType":"JSON", "schema":r#"{"type":"string"}"#
+    }).to_string()
+    };
+    for (code, response, confirmed) in [
+        (
+            403,
+            r#"{"error_code":40301,"message":"Access denied"}"#.to_owned(),
+            false,
+        ),
+        (200, version(":.dst:parent", 41, 7), false),
+        (200, version(":.src:parent", 42, 7), false),
+        (200, version(":.dst:parent", 42, 0), false),
+        (200, version(":.dst:parent", 42, 7), true),
+    ] {
+        let mut lookup = route(
+            "POST",
+            "/subjects/:.dst:parent",
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#,
+        );
+        lookup.responses.push_back((code, response, vec![]));
+        let registry = serve(vec![
+            lookup,
+            route(
+                "POST",
+                "/subjects/:.dst:parent/versions",
+                200,
+                r#"{"id":42}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/:.dst:child",
+                404,
+                r#"{"error_code":40401,"message":"Subject not found"}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/:.dst:child/versions",
+                200,
+                r#"{"id":43,"version":1}"#,
+            ),
+        ])
+        .await;
+        let out = run(
+            dir.path(),
+            &registry.url,
+            &[
+                "schema",
+                "import",
+                root.to_str().unwrap(),
+                "--context",
+                "dst",
+            ],
+        );
+        let requests = registry.recorded.requests.lock().unwrap();
+        if confirmed {
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert_eq!(requests.len(), 5);
+            for request in &requests[3..] {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let schema: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(schema["references"][0]["subject"], ":.dst:parent");
+                assert_eq!(schema["references"][0]["version"], 7);
+            }
+            continue;
+        }
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("destination version of :.src:parent@1 is unknown"),
+            "{}",
+            stderr(&out)
+        );
+        let paths: Vec<_> = requests
+            .iter()
+            .map(|req| req.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/subjects/:.dst:parent",
+                "/subjects/:.dst:parent/versions",
+                "/subjects/:.dst:parent"
+            ]
+        );
+    }
 }
 
 /// An export is a backup: a failed lookup aborts it before anything is

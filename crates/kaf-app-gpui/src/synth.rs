@@ -428,6 +428,25 @@ pub struct SynthRegistry {
     pub subjects: Vec<SynthSubject>,
 }
 
+// Synthetic reference links use real subjects in the sample registry. Each
+// format can import up to three distinct writers, all at their latest pin.
+const IMPORTS: [(&str, &str, i32, i32); 6] = [
+    ("customer.proto", "protobuf", 2, 120),
+    ("money.avsc", "avro", 5, 130),
+    ("money.proto", "protobuf", 1, 140),
+    ("customer.avsc", "avro", 1, 150),
+    ("address.proto", "protobuf", 1, 160),
+    ("address.avsc", "avro", 1, 170),
+];
+
+fn imports(s: &SynthSubject) -> impl Iterator<Item = (&'static str, i32)> + '_ {
+    IMPORTS
+        .into_iter()
+        .filter(|(_, ty, _, _)| *ty == s.format)
+        .take(s.refs)
+        .map(|(name, _, latest, _)| (name, latest))
+}
+
 pub fn build_registry(n: usize) -> SynthRegistry {
     let mut subjects = Vec::with_capacity(n);
     let ents = [
@@ -500,24 +519,20 @@ pub fn build_registry(n: usize) -> SynthRegistry {
         305,
         vec![],
     );
-    push(
-        &mut subjects,
-        "customer.proto".into(),
-        "protobuf",
-        2,
-        0,
-        120,
-        vec![],
-    );
-    push(
-        &mut subjects,
-        "money.avsc".into(),
-        "avro",
-        5,
-        0,
-        130,
-        vec![],
-    );
+    // Small demo registries may not include every reference target.
+    subjects.truncate(n);
+    let targets = &IMPORTS[..n.saturating_sub(subjects.len()).min(IMPORTS.len())];
+    for s in &mut subjects {
+        s.refs = s.refs.min(
+            targets
+                .iter()
+                .filter(|(_, ty, _, _)| *ty == s.format)
+                .count(),
+        );
+    }
+    for &(name, format, latest, id) in targets {
+        push(&mut subjects, name.into(), format, latest, 0, id, vec![]);
+    }
     let mut i = 0u64;
     while subjects.len() < n {
         i += 1;
@@ -559,7 +574,7 @@ pub fn build_registry(n: usize) -> SynthRegistry {
             format,
             latest,
             refs,
-            1000 + i as i32 * 3,
+            1000 + i as i32 * 10, // reserve distinct IDs for up to eight versions
             dv,
         );
     }
@@ -609,6 +624,18 @@ impl SynthRegistry {
     pub fn detail(&self, name: &str, show_deleted: bool) -> Option<SubjectDetail> {
         let s = self.find(name)?;
         let own = s.idx % 5 == 0;
+        let mut incoming = HashMap::<i32, Vec<i32>>::new();
+        for parent in &self.subjects {
+            for (target, pin) in imports(parent) {
+                if target == name {
+                    incoming.entry(pin).or_default().extend(
+                        (1..=parent.latest)
+                            .filter(|v| !parent.deleted_versions.contains(v))
+                            .map(|v| parent.id - (parent.latest - v)),
+                    );
+                }
+            }
+        }
         let mut versions = Vec::new();
         for v in 1..=s.latest {
             let deleted = s.deleted_versions.contains(&v);
@@ -620,35 +647,23 @@ impl SynthRegistry {
                 id: s.id - (s.latest - v),
                 format: s.format.into(),
                 schema: schema_text(s, v),
-                references: (0..s.refs)
-                    .map(|r| {
-                        (
-                            format!(
-                                "ref{r}.{}",
-                                if s.format == "protobuf" {
-                                    "proto"
-                                } else {
-                                    "avsc"
-                                }
-                            ),
-                            format!("common.type{r}-value"),
-                            1 + r as i32,
-                        )
-                    })
+                references: imports(s)
+                    .map(|(name, pin)| (name.into(), name.into(), pin))
                     .collect(),
+                referenced_by: ReverseReferences::Loaded(Ok(incoming
+                    .remove(&v)
+                    .unwrap_or_default())),
                 deleted,
+                ..Default::default()
             });
         }
         Some(SubjectDetail {
             compatibility: Some(if own { "FULL_TRANSITIVE" } else { "BACKWARD" }.into()),
             compatibility_own: own,
             mode: Some("READWRITE".into()),
+            version_count: versions.len(),
+            extra_previous: Default::default(),
             versions,
-            referenced_by: if s.idx % 11 == 0 {
-                vec![s.id + 1, s.id + 2]
-            } else {
-                Vec::new()
-            },
             elapsed: Duration::from_millis(25),
         })
     }
@@ -719,8 +734,11 @@ pub fn schema_text(s: &SynthSubject, version: i32) -> String {
         }
         "protobuf" => {
             let mut out = String::from("syntax = \"proto3\";\n\npackage com.example.events;\n\n");
+            for (name, _) in imports(s) {
+                out.push_str(&format!("import \"{name}\";\n"));
+            }
             if s.refs > 0 {
-                out.push_str("import \"ref0.proto\";\n\n");
+                out.push('\n');
             }
             out.push_str(&format!("// Version {version}\nmessage {record} {{\n"));
             for (i, (name, ty)) in FIELDS[..n].iter().enumerate() {
@@ -796,6 +814,62 @@ mod tests {
         let b = group_detail(&g, "audit-archiver", 500.0, &Overrides::new()).unwrap();
         assert!(a.is_empty());
         assert!(b.total_lag() > a.total_lag());
+    }
+
+    #[test]
+    fn sample_references_open_the_pinned_writer() {
+        for size in [3, 6, 10, 128] {
+            let reg = build_registry(size);
+            assert_eq!(reg.subjects.len(), size);
+            let mut ids = HashSet::new();
+            let mut incoming = HashMap::<(String, i32), Vec<i32>>::new();
+            let mut generated_edge = false;
+            for s in &reg.subjects {
+                let detail = reg.detail(&s.name, true).unwrap();
+                assert_eq!(detail.versions.len(), s.latest as usize);
+                for writer in &detail.versions {
+                    assert!(ids.insert(writer.id), "duplicate writer ID {}", writer.id);
+                    assert_eq!(writer.references.len(), s.refs);
+                    for (file, subject, pin) in &writer.references {
+                        let dep = reg.detail(subject, false).unwrap();
+                        assert!(dep.versions.iter().any(|v| {
+                            v.version == *pin && v.format == writer.format && !v.deleted
+                        }));
+                        if writer.format == "protobuf" {
+                            assert!(writer.schema.contains(&format!("import \"{file}\";")));
+                        }
+                        if !writer.deleted {
+                            generated_edge |= s.id >= 1000;
+                            incoming
+                                .entry((subject.clone(), *pin))
+                                .or_default()
+                                .push(writer.id);
+                        }
+                    }
+                }
+            }
+            if size == 10 {
+                assert_eq!(incoming[&("money.avsc".into(), 5)], [101, 102, 103]);
+                // payments.settled-value v2 (ID 209) is soft-deleted.
+                assert_eq!(incoming[&("customer.proto".into(), 2)], [208, 210, 211]);
+            }
+            if size == 128 {
+                assert!(generated_edge, "expected generated imports");
+            }
+            for s in &reg.subjects {
+                for writer in reg.detail(&s.name, true).unwrap().versions {
+                    let key = (s.name.clone(), writer.version);
+                    let mut expected = incoming.remove(&key).unwrap_or_default();
+                    let ReverseReferences::Loaded(Ok(mut actual)) = writer.referenced_by else {
+                        panic!("missing incoming references for {key:?}");
+                    };
+                    expected.sort_unstable();
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected, "wrong incoming IDs for {key:?}");
+                }
+            }
+            assert!(incoming.is_empty());
+        }
     }
 
     #[test]

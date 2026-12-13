@@ -13,6 +13,9 @@ use kaf_tui::model::ConnState;
 use kaf_tui::source::{Envelope, Focus, Request, Session, StreamSpec, Target, Update};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+#[path = "live/registry_worker.rs"]
+mod registry_worker;
+
 fn brokers() -> Option<String> {
     match std::env::var("KAF_TEST_BROKERS") {
         Ok(b) if !b.is_empty() => Some(b),
@@ -316,6 +319,7 @@ async fn mutations_against_a_real_broker() {
                 value: Some(format!(r#"{{"n":{i}}}"#)),
                 headers: vec![("h".into(), Some("v".into())), ("null".into(), None)],
                 partition: Some(0),
+                encoding: Default::default(),
             }),
         ));
         let m = mutated(&mut rx, "produce").await.expect("produce");
@@ -329,6 +333,7 @@ async fn mutations_against_a_real_broker() {
             value: None,
             headers: vec![],
             partition: Some(1),
+            encoding: Default::default(),
         }),
     ));
     mutated(&mut rx, "tombstone").await.expect("tombstone");
@@ -581,18 +586,18 @@ async fn schemas_and_schema_chips_from_a_real_registry() {
         tx,
     );
 
-    session.send(Request::Focus(Focus::Schemas));
+    session.send(Request::Focus(Focus::Schemas(None)));
     let view = wait_for(&mut rx, "schemas", |u| match u {
-        Update::Schemas(r) => Some(r),
+        Update::Schemas(None, r) => Some(r),
         _ => None,
     })
     .await
     .expect("schemas");
     assert!(view.subjects.contains(&subject_name));
 
-    session.send(Request::Focus(Focus::Subject(subject_name.clone())));
+    session.send(Request::Focus(Focus::Subject(subject_name.clone(), None)));
     let detail = wait_for(&mut rx, "subject", |u| match u {
-        Update::Subject(n, r) if n == subject_name => Some(r),
+        Update::Subject(n, None, r) if n == subject_name => Some(r),
         _ => None,
     })
     .await
@@ -624,6 +629,237 @@ async fn schemas_and_schema_chips_from_a_real_registry() {
     drop(session);
     let _ = client.delete_topics(&[topic]).await;
     let _ = registry.delete_subject(&subject, false).await;
+}
+
+/// Both halves of the TUI session, not the CLI or a codec-only round trip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Confluent Schema Registry with GUIDs; run in CI"]
+async fn tui_confluent_codec_matrix() {
+    use kaf_core::codec::registry::NewSchema;
+    use kaf_core::codec::{SchemaType, Subject, wire};
+    use kaf_core::record_codec::InteractiveEncoding;
+    use kaf_tui::form::{Form, Submit};
+    use kaf_tui::mutate::{CreateTopicSpec, Mutation, ProduceSpec};
+    use serde_json::json;
+
+    let (Some(b), Ok(url)) = (brokers(), std::env::var("KAF_TEST_SCHEMA_REGISTRY")) else {
+        eprintln!("KAF_TEST_BROKERS or KAF_TEST_SCHEMA_REGISTRY not set; skipping codec matrix");
+        return;
+    };
+    let guard = kaf_testkit::Cleanup::new(&b).with_registry(&url);
+    let topic = guard.topic(kaf_testkit::unique("tui-sr"));
+    let context = format!(".{topic}");
+    let namespace = topic.replace('-', "_");
+    let config = Config::parse(&format!(
+        "current-cluster: t\nclusters:\n  - name: t\n    brokers: [{b}]\n    cache: false\n    schema-registry-url: {url}\n    schema-registry: {{context: {context}}}\n"
+    )).unwrap();
+    let profile = Profile::select(&config, &Overrides::default()).unwrap();
+    let registry = profile.schema_registry().unwrap().unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let session = Session::spawn(
+        &tokio::runtime::Handle::current(),
+        Target::Live(Box::new(profile)),
+        7,
+        tx,
+    );
+    session.send(Request::Mutate(
+        1,
+        Mutation::CreateTopic(CreateTopicSpec {
+            name: topic.clone(),
+            partitions: Some(1),
+            ..Default::default()
+        }),
+    ));
+    mutated(&mut rx, "create").await.unwrap();
+
+    // Unique writer names as well as subjects: globally shared GUIDs can
+    // outlive a permanent deletion in an unrelated test context on CP 8.4.
+    let mut schemas = Vec::new();
+    for ty in [SchemaType::Avro, SchemaType::Protobuf, SchemaType::Json] {
+        for side in ["key", "value"] {
+            let name = if ty == SchemaType::Avro {
+                format!("{topic}-{side}")
+            } else {
+                format!("{topic}-{ty}-{side}")
+            };
+            let subject = Subject::in_context(name, &context);
+            let qualified = guard.subject(subject.qualified());
+            let schema = match ty {
+                SchemaType::Avro => json!({"type":"record","name":side,"namespace":namespace,"fields":[{"name":"n","type":"int"}]}).to_string(),
+                SchemaType::Protobuf => format!(r#"syntax = "proto3"; package {namespace}; message Other {{}} message {side} {{ int32 n = 1; }}"#),
+                SchemaType::Json => json!({"title":format!("{namespace}_{side}"),"type":["object", "null"],"required":["n"],"properties":{"n":{"type":"integer"}}}).to_string(),
+            };
+            let reg = registry
+                .register(&subject, &NewSchema::new(ty, schema), false)
+                .await
+                .unwrap();
+            schemas.push((qualified, reg.id, reg.guid.unwrap()));
+        }
+    }
+    session.send(Request::Focus(Focus::Schemas(None)));
+    let view = wait_for(&mut rx, "context", |u| match u {
+        Update::Schemas(None, r) => Some(r),
+        _ => None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(view.context, context);
+    assert!(view.contexts.contains(&context));
+    assert_eq!(view.subjects.len(), schemas.len());
+    assert!(
+        schemas
+            .iter()
+            .all(|(name, ..)| view.subjects.contains(name))
+    );
+    session.send(Request::Focus(Focus::Subject(
+        schemas[0].0.clone(),
+        Some(1),
+    )));
+    let detail = wait_for(&mut rx, "pinned writer", |u| match u {
+        Update::Subject(_, Some(1), r) => Some(r),
+        _ => None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(detail.versions[0].guid.as_ref(), Some(&schemas[0].2));
+
+    for selector in [
+        format!("id:{}", schemas[0].1),
+        format!("guid:{}", schemas[0].2),
+    ] {
+        let mut action = kaf_core::schema_admin::ActionKind::Lookup.form(None, Some(&context));
+        action.values[0] = selector;
+        session.send(Request::Mutate(5, Mutation::Schema(action)));
+        let result = mutated(&mut rx, "registry lookup").await.unwrap();
+        assert!(result.contains(&schemas[0].2), "{result}");
+        assert!(result.contains(&namespace), "{result}");
+    }
+
+    let draft = |encoding| ProduceSpec {
+        topic: topic.clone(),
+        key: Some(r#"{"n":11}"#.into()),
+        value: Some(r#"{"n":22}"#.into()),
+        headers: vec![
+            ("trace".into(), Some("matrix".into())),
+            ("absent".into(), None),
+        ],
+        partition: Some(0),
+        encoding: Box::new(encoding),
+    };
+    for (i, pair) in schemas.as_chunks::<2>().0.iter().enumerate() {
+        for placement in ["prefix", "prefix-guid", "header"] {
+            let mut encoding = InteractiveEncoding {
+                key_schema: format!("{}@1", pair[0].0),
+                value_schema: format!("id:{}", pair[1].1),
+                placement: placement.into(),
+                ..Default::default()
+            };
+            if i == 0 {
+                encoding.key_schema = "auto".into();
+            }
+            if i == 1 {
+                encoding.key_proto_type = format!("{namespace}.key");
+                encoding.value_proto_type = format!("{namespace}.value");
+            }
+            if placement == "header" {
+                encoding.value_schema = format!("guid:{}", pair[1].2);
+            }
+            session.send(Request::Mutate(2, Mutation::Produce(draft(encoding))));
+            mutated(&mut rx, "produce").await.unwrap();
+        }
+    }
+    // Invalid JSON Schema data cannot enqueue. JSON null survives encoding,
+    // while a Kafka tombstone sends no value bytes or ID header (audit P2).
+    for value in [Some("{}"), Some("null"), None] {
+        let mut p = draft(InteractiveEncoding {
+            key_schema: "auto".into(),
+            value_schema: schemas[5].0.clone(),
+            placement: "header".into(),
+            ..Default::default()
+        });
+        p.value = value.map(str::to_string);
+        session.send(Request::Mutate(3, Mutation::Produce(p)));
+        let r = mutated(&mut rx, "nullability").await;
+        assert_eq!(r.is_err(), value == Some("{}"), "{r:?}");
+    }
+    session.send(Request::Focus(Focus::Messages(topic.clone())));
+    let rows = window(&mut rx, &topic).await.rows;
+    assert_eq!(rows.len(), 11);
+    for (index, d) in rows[..9].iter().enumerate() {
+        let shown = kaf_tui::records::row(d);
+        let headers: Vec<_> = d
+            .record
+            .headers
+            .iter()
+            .map(|h| (h.key.as_str(), h.value.as_deref()))
+            .collect();
+        let source = ["prefix-v0", "prefix-v1", "header"][index % 3];
+        assert_eq!(headers.len(), if source == "header" { 4 } else { 2 });
+        for (is_key, decoded, raw, chip) in [
+            (true, &d.key, &d.record.key, &shown.key_schema),
+            (false, &d.value, &d.record.value, &shown.value_schema),
+        ] {
+            let (subject, id, guid) = &schemas[2 * (index / 3) + usize::from(!is_key)];
+            let value = decoded.as_ref().unwrap();
+            assert_eq!(
+                value.json.get(),
+                if is_key { r#"{"n":11}"# } else { r#"{"n":22}"# }
+            );
+            let meta = value.schema.as_ref().unwrap();
+            assert_eq!(meta.context.as_ref(), Some(&context));
+            assert_eq!(meta.guid.as_ref(), Some(guid));
+            assert_eq!(meta.source.as_deref(), Some(source));
+            assert_eq!(meta.format, ["avro", "protobuf", "json"][index / 3]);
+            let wire::Prefix::Registry(frame) =
+                wire::find_frame(&headers, raw.as_ref().unwrap(), is_key)
+            else {
+                panic!("missing wire frame")
+            };
+            assert_eq!(frame.source.as_str(), source);
+            if source == "prefix-v0" {
+                assert_eq!(frame.id, wire::SchemaId::Id(*id));
+                assert_eq!(meta.subject.as_ref(), Some(subject));
+                let chip = chip.as_ref().unwrap();
+                assert_eq!(chip.subject.as_ref(), Some(subject));
+                assert_eq!(chip.context.as_ref(), Some(&context));
+                assert_eq!(chip.version, Some(1));
+            } else {
+                assert_eq!(frame.id.to_string(), format!("guid {guid}"));
+            }
+            if index / 3 == 1 {
+                // The second Protobuf type, including header indexes (audit C10).
+                assert_eq!(frame.protobuf_parts().unwrap().0, [1]);
+                assert_eq!(
+                    meta.message_type.as_ref().unwrap(),
+                    &format!("{namespace}.{}", if is_key { "key" } else { "value" })
+                );
+            }
+        }
+    }
+    assert_eq!(rows[9].value.as_ref().unwrap().json.get(), "null");
+    assert!(rows[10].record.value.is_none());
+    assert!(
+        !rows[10]
+            .record
+            .headers
+            .iter()
+            .any(|h| h.key == wire::VALUE_SCHEMA_ID_HEADER)
+    );
+
+    // Copy an actual pair of GUID headers. The editable user headers survive,
+    // while the two binary headers are regenerated, never rendered as hex.
+    let form = Form::produce_copy(&topic, &rows[5]).unwrap();
+    let Submit::Mutate(copy) = form.validate().unwrap() else {
+        panic!()
+    };
+    session.send(Request::Mutate(4, copy));
+    mutated(&mut rx, "copy").await.unwrap();
+    session.send(Request::Stream(StreamSpec::default()));
+    let copied = window(&mut rx, &topic).await.rows.pop().unwrap().record;
+    assert_eq!(copied.offset, 11);
+    assert_eq!(copied.key, rows[5].record.key);
+    assert_eq!(copied.value, rows[5].record.value);
+    assert_eq!(copied.headers, rows[5].record.headers);
 }
 
 /// The virtual window against a real topic: edges, jumps, scrollbar, whole

@@ -33,21 +33,15 @@ fn unique(name: &str) -> String {
 
 type Headers = Vec<(String, Option<Vec<u8>>)>;
 
-async fn cleanup(reg: &RegistryClient, subjects: &[Subject]) {
-    // Referencing subjects first: a referenced subject can't be deleted.
-    for s in subjects {
-        let _ = reg.delete_subject(s, false).await;
-        let _ = reg.delete_subject(s, true).await;
-    }
-}
-
 #[tokio::test]
 async fn json_schema_with_references_and_validation() {
     let Some((reg, guard)) = registry(".") else {
         return;
     };
-    let addr = Subject::new(guard.subject(unique("address")));
+    // Cleanup runs in registration order, including on panic. Delete the
+    // referencing writer first, or the registry rejects dependency deletion.
     let user = Subject::new(guard.subject(unique("user-value")));
+    let addr = Subject::new(guard.subject(unique("address")));
     let r = reg
         .register(
             &addr,
@@ -90,6 +84,16 @@ async fn json_schema_with_references_and_validation() {
     let ok = enc
         .encode(&schema, &json!({"name": "ada", "home": {"city": "Berlin"}}))
         .unwrap();
+    // Redpanda roots the $ref in the stored schema but keeps the original
+    // binding name. Both file paths must still identify the same writer.
+    for register in [false, true] {
+        let file = enc
+            .from_file("t", &s, Some(user.clone()), register, false, None)
+            .await
+            .unwrap();
+        let value = json!({"name": "ada", "home": {"city": "Berlin"}});
+        assert_eq!(enc.encode(&file, &value).unwrap(), ok);
+    }
     let bad = enc.encode(&schema, &json!({"name": "ada", "home": {}}));
     assert!(bad.unwrap_err().to_string().contains("city"));
 
@@ -113,7 +117,6 @@ async fn json_schema_with_references_and_validation() {
     let info = got.schema.unwrap();
     assert_eq!(info.format, SchemaType::Json);
     assert_eq!(info.subject.as_deref(), Some(user.name.as_str()));
-    cleanup(&reg, &[user, addr]).await;
 }
 
 #[tokio::test]
@@ -166,7 +169,6 @@ async fn contexts_scope_ids_and_subjects() {
         .unwrap();
     assert_eq!(got.value, json!("hello"));
     assert_eq!(got.schema.unwrap().context.as_deref(), Some(ctx.as_str()));
-    cleanup(&reg, &[subject]).await;
 }
 
 #[tokio::test]
@@ -174,8 +176,8 @@ async fn protobuf_references_nested_messages_and_compat() {
     let Some((reg, guard)) = registry(".") else {
         return;
     };
-    let money = Subject::new(guard.subject(unique("money")));
     let pay = Subject::new(guard.subject(unique("pay-value")));
+    let money = Subject::new(guard.subject(unique("money")));
     reg.register(
         &money,
         &NewSchema::new(
@@ -263,7 +265,6 @@ async fn protobuf_references_nested_messages_and_compat() {
             .len(),
         1
     );
-    cleanup(&reg, &[pay, money]).await;
 }
 
 #[tokio::test]

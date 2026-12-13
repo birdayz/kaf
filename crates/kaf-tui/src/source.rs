@@ -66,8 +66,10 @@ pub enum Focus {
     Topic(String),
     Group(String),
     Messages(String),
-    Schemas,
-    Subject(String),
+    /// None means the context configured for this cluster.
+    Schemas(Option<String>),
+    /// A message chip pins the initial schema version.
+    Subject(String, Option<i32>),
 }
 
 /// A message from a session, tagged with the session's epoch so results from
@@ -86,8 +88,8 @@ pub enum Update {
     Groups(Result<Vec<GroupRow>, Failure>),
     Topic(String, Result<TopicDetail, Failure>),
     Group(String, Result<GroupDetail, Failure>),
-    Schemas(Result<SchemasView, Failure>),
-    Subject(String, Result<SubjectDetail, Failure>),
+    Schemas(Option<String>, Result<SchemasView, Failure>),
+    Subject(String, Option<i32>, Result<SubjectDetail, Failure>),
     /// New records for the message browser (appended).
     Records(String, Result<Vec<DecodedRecord>, Failure>),
     /// New viewport rows for the message browser (virtual window).
@@ -97,7 +99,7 @@ pub enum Update {
     /// The message stream restarted: drop what was shown. Ordered after every
     /// batch of the previous stream.
     RecordsReset(String),
-    /// Result of a [`Mutation`]: a success message for a toast, or why not.
+    /// A mutation's success message, schema result, or error.
     Mutated {
         id: u64,
         verb: String,
@@ -155,6 +157,7 @@ enum Resource {
 #[derive(Clone)]
 pub(crate) struct Live {
     pub(crate) client: Arc<Client>,
+    pub(crate) profile: Arc<Profile>,
     pub(crate) registry: Option<Arc<RegistryClient>>,
     /// Why the registry could not be set up (bad config), shown in Schemas.
     pub(crate) registry_error: Option<String>,
@@ -175,6 +178,37 @@ struct Done {
     resource: Option<Resource>,
     update: Update,
     refresh: bool,
+}
+
+#[derive(Default)]
+struct Fetches {
+    inflight: HashSet<Resource>,
+    last: HashMap<Resource, Instant>,
+}
+
+impl Fetches {
+    fn invalidate_registry(&mut self) {
+        // Include pending lists and details no longer in focus. Neither may
+        // refill the UI cache cleared by the write.
+        for r in &self.inflight {
+            if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..))) {
+                self.last.remove(r);
+            }
+        }
+    }
+
+    fn finish(&mut self, done: Done) -> Option<Done> {
+        if let Some(r) = &done.resource {
+            self.inflight.remove(r);
+            if matches!(r, Resource::Detail(Focus::Schemas(_) | Focus::Subject(..)))
+                && !self.last.contains_key(r)
+            {
+                // This fetch predates the last registry change or focus switch.
+                return None;
+            }
+        }
+        Some(done)
+    }
 }
 
 /// The `cache:` section of the config the UI was started with (so `--config`
@@ -223,8 +257,7 @@ async fn run(
 
     let mut state = Derived::default();
     let (done_tx, mut done_rx) = unbounded_channel::<Done>();
-    let mut inflight: HashSet<Resource> = HashSet::new();
-    let mut last: HashMap<Resource, Instant> = HashMap::new();
+    let mut fetches = Fetches::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut force = true;
@@ -262,6 +295,9 @@ async fn run(
             }
             tailing = want_tail.clone();
         }
+        if force {
+            fetches.invalidate_registry();
+        }
         let mut wanted = vec![Resource::Topics, Resource::Nodes, Resource::Groups];
         if focus != Focus::None && want_tail.is_none() {
             wanted.push(Resource::Detail(focus.clone()));
@@ -269,12 +305,11 @@ async fn run(
         let now = Instant::now();
         for r in wanted {
             let due = force
-                || last.get(&r).is_none_or(|t| {
+                || fetches.last.get(&r).is_none_or(|t| {
                     now.duration_since(*t) >= interval(&backend, &r) * slowdown(&state, &r)
                 });
-            if due && !inflight.contains(&r) {
-                inflight.insert(r.clone());
-                last.insert(r.clone(), now);
+            if due && fetches.inflight.insert(r.clone()) {
+                fetches.last.insert(r.clone(), now);
                 let (b, tx) = (backend.clone(), done_tx.clone());
                 if r == Resource::Topics {
                     fetched_marks = marks.lock().map(|m| m.clone()).unwrap_or_default();
@@ -296,11 +331,10 @@ async fn run(
         tokio::select! {
             _ = tick.tick() => {}
             Some(done) = done_rx.recv() => {
-                if let Some(r) = &done.resource {
-                    inflight.remove(r);
+                if let Some(done) = fetches.finish(done) {
+                    force |= done.refresh;
+                    send(state.enrich(&backend, done.update));
                 }
-                force |= done.refresh;
-                send(state.enrich(&backend, done.update));
             }
             req = rx.recv() => match req {
                 None => return,
@@ -313,7 +347,7 @@ async fn run(
                         && state.topics_total > live::MAX_WATERMARK_TOPICS
                         && !names.is_subset(&fetched_marks)
                     {
-                        last.remove(&Resource::Topics);
+                        fetches.last.remove(&Resource::Topics);
                     }
                     if let Ok(mut m) = marks.lock() {
                         *m = names;
@@ -321,7 +355,7 @@ async fn run(
                 }
                 Some(Request::Focus(f)) => {
                     if f != focus {
-                        last.remove(&Resource::Detail(f.clone()));
+                        fetches.last.remove(&Resource::Detail(f.clone()));
                         if let (Backend::Demo(d), Focus::Messages(t)) = (&backend, &f) {
                             d.reset_cursor(t);
                         }
@@ -358,8 +392,14 @@ async fn run(
                     let (b, tx) = (backend.clone(), done_tx.clone());
                     tokio::spawn(async move {
                         let verb = m.verb();
+                        let registry_write = match &m {
+                            Mutation::Schema(a) => Some(a.kind.writes_registry()),
+                            _ => None,
+                        };
                         let result = mutate(&b, m).await;
-                        let refresh = result.is_ok();
+                        // An import may have registered dependencies before
+                        // failing. Refresh after any registry write attempt.
+                        let refresh = registry_write.unwrap_or(result.is_ok());
                         let _ = tx.send(Done {
                             resource: None,
                             update: Update::Mutated { id, verb, result },
@@ -405,7 +445,7 @@ fn interval(b: &Backend, r: &Resource) -> Duration {
         (Backend::Demo(_), Resource::Detail(Focus::Messages(_))) => 0.4,
         (Backend::Demo(_), Resource::Nodes) => 5.0,
         (Backend::Demo(_), _) => 1.0,
-        (Backend::Live(_), Resource::Detail(Focus::Schemas | Focus::Subject(_))) => 10.0,
+        (Backend::Live(_), Resource::Detail(Focus::Schemas(_) | Focus::Subject(..))) => 10.0,
         (Backend::Live(_), Resource::Detail(_)) => 3.0,
         (Backend::Live(_), Resource::Topics | Resource::Groups) => 5.0,
         (Backend::Live(_), _) => 15.0,
@@ -421,8 +461,8 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
             Ok((Backend::Demo(Arc::new(demo)), brokers))
         }
         Target::Live(profile) => {
-            let profile = profile.clone();
-            let cluster = profile.cluster.clone();
+            let settings = Arc::from(profile.clone());
+            let profile = Arc::<Profile>::clone(&settings);
             // Resolving secrets may run commands (`cmd:` secrets): keep it off
             // the async workers.
             let (spec, registry) = tokio::task::spawn_blocking(move || {
@@ -457,8 +497,9 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
                     Backend::Live(Live {
                         cache: kaf_core::cache::cache_for_cluster(
                             CACHE_CONFIG.get().unwrap_or(&Default::default()),
-                            &cluster,
+                            &settings.cluster,
                         ),
+                        profile: settings,
                         client: Arc::new(c),
                         registry,
                         registry_error,
@@ -528,12 +569,19 @@ async fn fetch_live(l: &Live, r: &Resource, marks: &HashSet<String>) -> Update {
         Resource::Detail(Focus::Group(g)) => {
             Update::Group(g.clone(), live::group(c, g).await.map_err(err))
         }
-        Resource::Detail(Focus::Schemas) => {
-            Update::Schemas(live::schemas(l.registry.as_deref(), l.registry_error.as_deref()).await)
-        }
-        Resource::Detail(Focus::Subject(s)) => Update::Subject(
+        Resource::Detail(Focus::Schemas(ctx)) => Update::Schemas(
+            ctx.clone(),
+            live::schemas(
+                l.registry.as_deref(),
+                l.registry_error.as_deref(),
+                ctx.as_deref(),
+            )
+            .await,
+        ),
+        Resource::Detail(Focus::Subject(s, pin)) => Update::Subject(
             s.clone(),
-            live::subject(l.registry.as_deref(), l.registry_error.as_deref(), s).await,
+            *pin,
+            live::subject(l.registry.as_deref(), l.registry_error.as_deref(), s, *pin).await,
         ),
         // Messages stream through `spawn_tail`, not polling.
         Resource::Detail(Focus::Messages(_) | Focus::None) => Update::Topics(Ok(Vec::new())),
@@ -549,15 +597,15 @@ fn fetch_demo(d: &Demo, r: &Resource) -> Update {
         Resource::Detail(Focus::Topic(n)) => Update::Topic(n.clone(), d.topic_at(n, t)),
         Resource::Detail(Focus::Group(n)) => Update::Group(n.clone(), d.group_at(n, t)),
         Resource::Detail(Focus::Messages(n)) => Update::Records(n.clone(), d.records_until(n, t)),
-        Resource::Detail(Focus::Schemas) => Update::Schemas(Ok(d.schemas())),
-        Resource::Detail(Focus::Subject(s)) => Update::Subject(s.clone(), d.subject(s)),
+        Resource::Detail(Focus::Schemas(ctx)) => Update::Schemas(ctx.clone(), Ok(d.schemas())),
+        Resource::Detail(Focus::Subject(s, pin)) => Update::Subject(s.clone(), *pin, d.subject(s)),
         Resource::Detail(Focus::None) => Update::Topics(Ok(Vec::new())),
     }
 }
 
 async fn mutate(b: &Backend, m: Mutation) -> Result<String, Failure> {
     match b {
-        Backend::Live(l) => live::mutate(l.client.as_ref(), &l.plan, m).await,
+        Backend::Live(l) => live::mutate(l, m).await,
         // Demo data is read-only; confirm what would have happened.
         Backend::Demo(_) => {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -709,6 +757,43 @@ fn short_io_error(e: &std::io::Error) -> String {
                 "unknown host".into()
             } else {
                 s
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_refresh_discards_both_old_replies_in_either_completion_order() {
+        let list = Resource::Detail(Focus::Schemas(None));
+        let detail = Resource::Detail(Focus::Subject("orders-value".into(), None));
+        let demo = Demo::new();
+        let reply = |r: &Resource| Done {
+            resource: Some(r.clone()),
+            update: fetch_demo(&demo, r),
+            refresh: false,
+        };
+        for order in [[&detail, &list], [&list, &detail]] {
+            let mut fetches = Fetches::default();
+            for r in order {
+                fetches.inflight.insert(r.clone());
+                fetches.last.insert(r.clone(), Instant::now());
+            }
+            fetches.invalidate_registry();
+            for r in order {
+                assert!(fetches.finish(reply(r)).is_none(), "stale {r:?}");
+                assert!(!fetches.inflight.contains(r));
+                assert!(!fetches.last.contains_key(r));
+                if r == &list {
+                    // A fresh list may already be visible when the previous
+                    // subject view's reply arrives. It isn't a barrier for it.
+                    fetches.inflight.insert(r.clone());
+                    fetches.last.insert(r.clone(), Instant::now());
+                    assert!(fetches.finish(reply(r)).is_some());
+                }
             }
         }
     }

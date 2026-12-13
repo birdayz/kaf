@@ -9,10 +9,13 @@ from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
-from build import OUT as OUTPUT, render
+from build import OUT as OUTPUT, ROOT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
-INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
+INSTALL = 'curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/v0.2.14/godownloader.sh | sh -s -- -b "$HOME/.local/bin" v0.2.14'
+DEV_INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
+DESKTOP_BUILD = """cargo build --locked --release -p kaf -p kaf-app-gpui
+./target/release/kaf desktop --synthetic --cluster staging --open orders"""
 V2 = re.compile(r"^2\.0\.0(?:\s|$)")
 QUICK_START = """kaf topic create demo-orders
 echo '{"id":42,"total":19.95}' | kaf produce demo-orders -k customer-7
@@ -103,10 +106,23 @@ def check_articles(page, url):
     headers = matrix.locator("th").all_text_contents()
     row = matrix.locator("tr").filter(has_text="topic truncate").locator("td")
     expect(row.nth(headers.index("Redpanda 23.1"))).to_contain_text("❌ 5")
-    page.goto(url + "desktop.html")
-    expect(page.locator("article")).to_contain_text("cargo run --release -p kaf-app-gpui")
+    desktop = page.locator('.directory a[href="desktop.html"]')
+    expect(desktop).to_have_text("Desktop app")
+    desktop.click()
+    page.wait_for_url(url + "desktop.html")
+    expect(page.locator("article h1")).to_have_text("Desktop app")
+    expect(desktop).to_have_attribute("aria-current", "location")
+    expect(page.locator("article")).to_contain_text("kaf desktop --help")
+    copy(page, page.locator(".snippet:has(.language-sh)").first, DESKTOP_BUILD)
+    for image in ("gpui-messages-chips-dark.png", "gpui-producer-dark.png", "gpui-group-detail-light.png"):
+        expect(page.locator(f'article a[href="{image}"] img[src="{image}"]')).to_be_visible()
     expect(page.locator("#current-limits")).to_be_visible()
-    expect(page.locator("article")).not_to_contain_text("Prototype report")
+    expect(page.locator("#screenshots")).to_be_visible()
+    gallery = page.locator("#screenshots ~ table a").evaluate_all("els => els.map(a => a.getAttribute('href'))")
+    sources = {p.name for p in (ROOT / "docs/gui-spikes/img").glob("gpui-*.png")}
+    assert set(gallery) == sources
+    assert {p.name for p in OUTPUT.glob("gpui-*.png")} == sources
+    expect(page.locator("article")).not_to_contain_text("Historical performance and design notes")
     page.goto(url + "migration.html")
     expect(page.locator("td").filter(has_text="--acks leader")).to_contain_text("--acks none (both disable idempotence)")
     page.goto(url + "changelog.html")
@@ -116,6 +132,12 @@ def check_articles(page, url):
     expect(page.locator('h2:has-text("Unreleased") a')).to_have_count(0)
     page.goto(url + "start.html")
     expect(page.locator("article")).to_contain_text(INSTALL)
+    expect(page.locator("article h3").nth(0)).to_have_text("Install script")
+    expect(page.locator("article h3").nth(1)).to_have_text("Package managers")
+    expect(page.locator("article h3").nth(2)).to_have_text("Developers: kaf 2 alpha")
+    assert page.locator("article table code").all_text_contents() == [
+        "yay -S kaf-bin", "brew install kaf", "scoop install kaf"
+    ]
     expect(page.locator('article a[href="https://rustup.rs/"]')).to_be_visible()
     expect(page.locator('article a[href="cli-pipeline.png"]')).to_be_visible()
     page.get_by_role("link", name="kaf config add").click()
@@ -133,8 +155,14 @@ def check_home(page, url):
     for step, name in enumerate(("cli", "tui", "desktop", "cli")):
         if step:
             page.locator(f'[aria-controls="{name}"]').click()
-        expect(page.locator(".preview > div:not(.switcher):visible")).to_have_id(name)
+        expect(page.locator(".interfaces > div:not(.switcher):visible")).to_have_id(name)
         expect(page.locator('.switcher [aria-pressed="true"]')).to_have_attribute("aria-controls", name)
+        if name == "desktop":
+            expect(page.locator('#desktop a[href="desktop.html"] code')).to_have_text("kaf desktop --synthetic")
+            expect(page.locator('#desktop img[src="gpui-messages-chips-dark.png"]')).to_be_visible()
+    expect(page.locator('.install a[href="desktop.html#run-it"]')).to_have_text("Desktop app")
+    expect(page.locator(".install")).to_contain_text("0.2.14 stable")
+    expect(page.locator(".install")).not_to_contain_text("cargo install")
     copy(page, page.locator(".install"), INSTALL)
     check_theme(page, "dark")
     page.locator("#theme").click()
@@ -146,8 +174,9 @@ def check_home(page, url):
     page.reload()
     check_theme(page, "dark")
     copy(page, page.locator(".snippet:has(.language-console)"), QUICK_START)
-    shell = page.locator(".snippet:has(.language-sh)").first
-    copy(page, shell, INSTALL + "\nkaf ui --demo")
+    shell = page.locator(".snippet:has(.language-sh)")
+    copy(page, shell.nth(0), INSTALL)
+    copy(page, shell.nth(1), DEV_INSTALL)
 
 
 def check_theme(page, theme):
@@ -218,6 +247,11 @@ def check_search(page, url):
     expect(results).to_have_count(1)
     expect(results.first).to_have_attribute("href", "guide.html#configuration")
     expect(results.first).to_contain_text("Configuration", use_inner_text=True)
+    query.fill("desktop app")
+    expect(results.first).to_have_attribute("href", "desktop.html#desktop-app")
+    query.fill("--synthetic staging")
+    expect(results.first).to_have_attribute("href", "desktop.html#run-it")
+    expect(results.first.locator("small")).to_have_text("Desktop app")
     query.fill("not-a-search-hit")
     expect(results).to_have_count(0)
     expect(page.locator("#results")).to_contain_text("No matching")

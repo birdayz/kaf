@@ -8,7 +8,7 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
-| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app*/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
+| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
 | `pages.yml` | pull requests, site changes on `master`, manual | build the documentation, test in Chrome and check links; only `master` deploys to [GitHub Pages](https://nerden.de/kaf/) |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
@@ -55,6 +55,69 @@ smoke test and a separate **required** desktop scale test before `kaf-test-sweep
 3,000 partitions at once can delay metadata updates for other topics past their timeouts. The ordinary
 suite uses 32 partitions for the same assertions; the scale variant runs alone on the disposable broker.
 To reproduce on a dedicated broker: `KAF_TEST_BROKERS=localhost:9092 cargo test --locked -p kaf-app-gpui -- --ignored --exact it::huge_group_with_thousands_of_partitions`.
+
+### Schema Registry contracts
+
+Two contracts use recordings from stock Confluent Schema Registry 8.4.1:
+
+- [Codecs](../crates/kaf-codec/tests/confluent_contract.rs): [33 exchanges](../crates/kaf-codec/tests/fixtures/confluent-8.4.1.json)
+  for Avro, Protobuf and JSON Schema with references in a non-default context. The tests
+  compare canonical schemas, IDs, GUIDs, versions and framed records.
+- [Subject lifecycle](../crates/kaf-codec/tests/confluent_lifecycle.rs): [80 exchanges](../crates/kaf-codec/tests/fixtures/confluent-lifecycle-8.4.1.json)
+  for discovery, normalization, compatibility, modes, reference queries, metadata, soft
+  and permanent deletion, including errors 40401–40409, 40901 and 42201–42206. Repeating
+  a compatibility or mode reset returns 40401 even when the subject exists. A read of the
+  unset override returns 40408 or 40409 instead. The stock image accepts a CEL rule set but
+  omits it on reads. This is not a test of rule execution.
+
+Offline, a loopback server checks each request in order, including query strings, media
+types and JSON bodies. Separate fault tests cover authorization, transient errors, retries,
+conflicting metadata and protected fields.
+
+CI sends the same requests to the pinned Confluent container in fresh contexts. It checks
+status, media type and full response bodies, accounting for context names, timestamps,
+context-dependent GUIDs and schema type list order. Global listings exclude unrelated test
+namespaces. The lifecycle test changes settings only on its own subjects. Run provider
+tests only against a disposable registry with default settings. When upgrading the image,
+compare the recordings with real responses before updating expectations.
+
+```sh
+cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle
+KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
+  cargo test --locked -p kaf-codec --test confluent_contract --test confluent_lifecycle \
+    --test writer_identity --test redpanda --test registry_scope -- --include-ignored --nocapture
+```
+
+The cross-client test checks `GET /schemas/types`, then uses Confluent's Python serializers and
+kaf to exchange Avro, Protobuf and JSON Schema keys and values in both directions. It compares
+the actual bytes and headers after JSONL replay for numeric prefixes, GUID prefixes and GUID
+headers. The CLI suite also migrates referenced schemas between contexts, checks a changed
+dependency version and replays GUID headers from several contexts on one topic. To run both
+suites against a disposable Confluent registry with GUID support:
+
+```sh
+KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081 \
+  cargo test --locked -p kaf --test schema --test schema_references --test cross_client -- --include-ignored --nocapture
+```
+
+The same job runs the TUI and GPUI producer and copy paths against the disposable
+Kafka and Confluent pair. Both exercise key and value writers in a named context,
+all three formats and all three ID placements. The worker tests send writes to a
+read-only session, register schemas on a writable one and verify that partitioning
+uses the encoded key. Separate tests cover interactive registry actions, active
+and deleted version migration, and masking in a session that registers an
+encryption rule even though stock Confluent drops it. The MCP test reads a framed key
+and value under a named profile with default-context fallback, then reuses both
+returned subjects in `get_schema`.
+
+```sh
+export KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081
+export KAF_TEST_REGISTRY_URL="$KAF_TEST_SCHEMA_REGISTRY"
+cargo test --locked -p kaf-core --lib --test schema_admin -- --ignored confluent_
+cargo test --locked -p kaf-tui --test live -- --include-ignored tui_confluent_codec_matrix registry_worker::
+cargo test --locked -p kaf-app-gpui -- --include-ignored it::gpui_confluent_codec_matrix it::worker::
+cargo test --locked -p kaf-mcp --test mcp -- --exact record_schema_subjects_round_trip_under_a_named_context_live
+```
 
 ## Kubernetes tests
 
@@ -107,10 +170,15 @@ GPUI's headless `TestAppContext`, so no display or GPU is needed. `CARGO_PROFILE
 keeps the debug build small enough for the hosted runners. macOS needs no extra packages (shaders are compiled
 at run time, feature `runtime_shaders`).
 
+Linux `check` also runs [a process smoke test](../scripts/ci/gpui-smoke.sh) with Xvfb and Mesa
+software rendering. It launches the built CLI and GPUI companion together, checks a successful
+startup, and requires a diagnostic and exit code 1 for an unknown topic and a missing registry.
+Each launch has a 45-second deadline.
+
 `packaging.yml` job `desktop-linux` builds the AppImage in `ubuntu:22.04` and runs `check-appimage.sh` on it;
-it fails if there is no `kaf-app*` crate, and it also runs when `Cargo.toml`, `Cargo.lock` or
-`crates/kaf-app*` change. It uses no cargo cache. The AppImage is checked statically and never started:
-that needs a display and a GPU.
+it requires the `kaf-app-gpui` build and also runs when `Cargo.toml`, `Cargo.lock` or
+`crates/kaf-app-gpui` change. It uses no cargo cache. The static check verifies the packaged binary,
+`kaf-desktop` window class and kaf icons without opening a window.
 
 ## Windows
 

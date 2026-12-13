@@ -8,9 +8,9 @@ expression: snap
 │ Schemas › orders-value                                       avro · BACKWARD │
 │                                                                              │
 │      V  ID  TYPE  REFS                                                       │
-│ ▌ v3 ●  56  avro                                                             │
-│     v2  49  avro                                                             │
-│     v1  42  avro                                                             │
+│ ▌ v3 ●  42  avro                                                             │
+│     v2  35  avro                                                             │
+│     v1  28  avro                                                             │
 │                                                                              │
 │                                                                              │
 │ ╭ Diff  d schema ──────────────────────────────────────────────────────────╮ │
@@ -24,8 +24,8 @@ expression: snap
 │ │ +       "type": "string",                                                │ │
 │ │ +       "default": "EUR"                                                 │ │
 │ │       },                                                                 │ │
-│ ╰──────────────────────────────────────────────────────────… 22 more lines─╯ │
-╰─ d diff with previous · y copy schema · esc back ─────────── ? help · q quit ╯
+│ ╰──────────────────────────────────────────────────J/K scroll · 1–10 of 32─╯ │
+╰─ d diff · i contract · a actions · J/K scroll ────────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-19 #8b94a5 Reset; 20-28 #e8c06f Reset; 29-31 #343a46 Reset; 32-40 #8b94a5 Reset; 41-43 #343a46 Reset; 44-54 #e8c06f Reset REVERSED; 55-63 #343a46 Reset; 64-69 #dce1ea Reset; 70-78 #8b94a5 Reset; 79-79 #343a46 Reset;
  1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-34 #7c9cff Reset UNDERLINED; 35-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-45 #5a6270 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-78 #dce1ea Reset; 79-79 #343a46 Reset;
@@ -49,5 +49,5 @@ expression: snap
 19: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-3 #dce1ea Reset; 4-28 #7ed491 Reset; 29-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
 20: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-3 #dce1ea Reset; 4-27 #7ed491 Reset; 28-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
 21: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-2 #343a46 Reset; 3-3 #dce1ea Reset; 4-11 #8b94a5 Reset; 12-76 #dce1ea Reset; 77-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
-22: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-60 #343a46 Reset; 61-75 #5a6270 Reset; 76-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
-23: 0-2 #343a46 Reset; 3-3 #dce1ea Reset BOLD; 4-22 #8b94a5 Reset; 23-25 #5a6270 Reset; 26-26 #dce1ea Reset BOLD; 27-38 #8b94a5 Reset; 39-41 #5a6270 Reset; 42-44 #dce1ea Reset BOLD; 45-49 #8b94a5 Reset; 50-62 #343a46 Reset; 63-63 #dce1ea Reset BOLD; 64-68 #8b94a5 Reset; 69-71 #5a6270 Reset; 72-72 #dce1ea Reset BOLD; 73-78 #8b94a5 Reset; 79-79 #343a46 Reset;
+22: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-52 #343a46 Reset; 53-75 #5a6270 Reset; 76-77 #343a46 Reset; 78-78 #dce1ea Reset; 79-79 #343a46 Reset;
+23: 0-2 #343a46 Reset; 3-3 #dce1ea Reset BOLD; 4-8 #8b94a5 Reset; 9-11 #5a6270 Reset; 12-12 #dce1ea Reset BOLD; 13-21 #8b94a5 Reset; 22-24 #5a6270 Reset; 25-25 #dce1ea Reset BOLD; 26-33 #8b94a5 Reset; 34-36 #5a6270 Reset; 37-39 #dce1ea Reset BOLD; 40-46 #8b94a5 Reset; 47-62 #343a46 Reset; 63-63 #dce1ea Reset BOLD; 64-68 #8b94a5 Reset; 69-71 #5a6270 Reset; 72-72 #dce1ea Reset BOLD; 73-78 #8b94a5 Reset; 79-79 #343a46 Reset;

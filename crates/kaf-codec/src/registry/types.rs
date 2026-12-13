@@ -194,15 +194,87 @@ impl NewSchema {
     }
 }
 
-/// Result of registering a schema.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Result of registering a schema. Keep the original result for version
+/// recovery: serialized summaries do not carry the local writer proof.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
 pub struct Registered {
+    #[serde(skip)]
+    pub(super) publication: Option<std::sync::Arc<super::writer::RegistrationProof>>,
     pub id: i32,
+    #[serde(skip_serializing)]
+    pub(crate) subject: Option<String>,
     /// Returned by newer registries; looked up otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guid: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(super) deleted: bool,
+    // Newer providers can return a full writer. Do not copy contract data
+    // into the registration summary, but retain it for input protection.
+    #[serde(skip_serializing)]
+    pub(crate) schema_type: Option<SchemaType>,
+    #[serde(skip_serializing)]
+    pub(crate) schema: Option<String>,
+    #[serde(skip_serializing)]
+    pub(crate) references: Option<Vec<Reference>>,
+    #[serde(skip_serializing)]
+    pub(crate) metadata: Option<Value>,
+    #[serde(skip_serializing)]
+    pub(crate) rule_set: Option<Value>,
+}
+
+impl fmt::Debug for Registered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registered")
+            .field("id", &self.id)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Only fields actually reported by the provider can dispute a held writer.
+/// In particular, an explicit empty reference list is not an omission.
+pub(super) struct WriterEvidence<'a> {
+    pub(super) kind: Option<SchemaType>,
+    pub(super) text: Option<&'a str>,
+    pub(super) references: Option<&'a [Reference]>,
+}
+
+impl<'a> WriterEvidence<'a> {
+    pub(super) fn binding(
+        &self,
+        submitted: &'a NewSchema,
+    ) -> (SchemaType, &'a str, &'a [Reference]) {
+        (
+            self.kind.unwrap_or(submitted.schema_type),
+            self.text.unwrap_or(&submitted.schema),
+            self.references.unwrap_or(&submitted.references),
+        )
+    }
+}
+
+impl Registered {
+    pub(super) fn identifies(&self, qualified: &str) -> bool {
+        self.id > 0 && self.subject.as_deref().is_none_or(|s| s == qualified)
+    }
+
+    pub(super) fn writer_evidence(&self) -> WriterEvidence<'_> {
+        WriterEvidence {
+            kind: self.schema_type,
+            text: self.schema.as_deref(),
+            references: self.references.as_deref(),
+        }
+    }
+
+    /// Fill omitted fields for input protection, not as evidence of a match.
+    pub(super) fn writer_binding<'a>(
+        &'a self,
+        submitted: &'a NewSchema,
+    ) -> (SchemaType, &'a str, &'a [Reference]) {
+        self.writer_evidence().binding(submitted)
+    }
 }
 
 /// Result of a compatibility check.

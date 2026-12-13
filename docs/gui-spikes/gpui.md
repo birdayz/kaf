@@ -1,60 +1,161 @@
-# Native desktop preview: GPUI
+# Desktop app
 
-The native kaf app is built with [GPUI](https://gpui.rs), Zed's UI framework
-([framework decision](../rfc/0003-tui-and-gui.md#decision-2026-12-12)). The source is in
-`crates/kaf-app-gpui` (binary `kaf-app-gpui`). It is a preview: it is built from the workspace,
-but no release artifact exists yet. This page has three parts: how to use it, what it cannot do
-today, and, below the line, the report of the prototype it grew from (kept for its measurements and
-design notes; the numbers there describe the prototype, not the current code).
+Run `kaf desktop` to browse topics, inspect records, compare schemas and track consumer lag.
+The native app uses [GPUI](https://gpui.rs) and shares cluster profiles with the CLI and
+[terminal UI](../user-guide.md#terminal-ui).
+
+[![Messages in the orders topic with schema versions and record details](img/gpui-messages-chips-dark.png)](img/gpui-messages-chips-dark.png)
 
 ## Run it
 
-Build dependencies for Linux are in [ci.md](../ci.md#desktop-app-gpui)
-(`scripts/ci/gpui-deps.sh`).
+The desktop app is part of **kaf 2**, which is not yet released. The [stable installer](../../README.md#install)
+installs only the 0.2.14 CLI. To build both executables from a
+checkout, use [Rust](https://rustup.rs/) 1.95 or newer and install the
+[Linux build dependencies](../ci.md#desktop-app-gpui) if applicable. Run from the repository root:
 
 ```sh
-cargo run --release -p kaf-app-gpui                              # clusters from ~/.kaf/config
-cargo run --release -p kaf-app-gpui -- --synthetic               # generated data, no broker needed
-cargo run --release -p kaf-app-gpui -- --synthetic --cluster staging --view groups
-cargo run --release -p kaf-app-gpui -- --synthetic --subject orders-value@3 --diff split --light
-cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, tail
+cargo build --locked --release -p kaf -p kaf-app-gpui
+./target/release/kaf desktop --synthetic --cluster staging --open orders
 ```
 
-- The config file is `--config PATH`, `KAF_CONFIG` or `~/.kaf/config`, as in the CLI. The app starts
-  on `current-cluster`; `--cluster NAME` selects another one.
-- Kafka and Schema Registry connections follow the cluster's `via` route. `--via` or `KAF_VIA`
-  overrides all configured routes (`direct` disables tunnels).
-- Message streams start at the earliest available record, or near the selected group offset.
-  At one million records or a 512 MiB buffer budget the tail stops with a notice. Buffered
-  records stay browsable; newer records are not loaded. This is not a limit on process memory.
-- `--synthetic` generates 10,000 topics, a 1M-record stream at 5k records/s, about 5,200 groups
-  (one with 4,000 partitions, a read-only production cluster, an unreachable DR cluster) and 5,000
-  subjects. `--registry-fault down|401|503|garbage|missing` simulates registry failures.
-- The theme starts dark unless the OS explicitly prefers light; `--dark` and `--light` override, and
-  the toggle (sidebar, Ctrl+Shift+L, palette) stores the choice in `~/.config/kaf/app.json`.
-- `--licenses` prints the licenses of the bundled fonts and icons.
-- Ctrl+K opens the command palette; Ctrl+1/2/3 switch between topics, groups and schemas.
-  Mutations (reset offsets, delete offsets, delete group) always ask for confirmation, show a plan
-  where the CLI does, and are disabled on clusters marked `read-only: true`.
+This opens the sample `orders` topic without a broker. Press `c` on a record to edit a copy.
+You can try the editor on the synthetic `staging` cluster, but sending requires a real cluster.
+
+The launcher looks next to `kaf` for `kaf-desktop` or the Cargo build `kaf-app-gpui`.
+On macOS it also checks for `Kaf.app` there, in `~/Applications` and in `/Applications`.
+Use `./target/release/kaf` in place of `kaf` below unless that build is already on your
+`PATH`. Run `kaf desktop --help` for all options.
+
+### Connect to a cluster
+
+Run `kaf desktop` without `--synthetic` to open the current cluster. If you have no saved
+clusters, the sidebar offers local Kafka (`localhost:9092`) and Redpanda (`localhost:19092`).
+Use [`kaf config add`](../user-guide.md#add-a-cluster) to save another connection.
+
+- `--config PATH` or `KAF_CONFIG` selects a config file instead of `~/.kaf/config`.
+- `--cluster NAME` or `KAF_CLUSTER` selects the initial cluster instead of `current-cluster`.
+  The app checks connectivity to **all** clusters in the sidebar, not just the selected one.
+- Kafka and Schema Registry connections follow each profile's `via` route. `--via` or
+  `KAF_VIA` overrides the route for all clusters (`direct` disables tunnels).
+- `read-only: true` blocks Kafka and registry writes on that cluster.
+
+`kaf desktop` requires a saved profile for custom broker, registry and Kubernetes settings.
+Unset `KAF_BROKERS`, `KAF_SCHEMA_REGISTRY`, `KAF_KUBE_CONTEXT` and `KAF_KUBE_NAMESPACE`
+before launching. For `--synthetic`, also unset `KAF_VIA`.
+
+## Keyboard shortcuts
+
+`Ctrl+K` opens the command palette. `Ctrl+1`, `Ctrl+2` and `Ctrl+3` open Topics, Consumer groups
+and Schemas. Use Cmd instead of Ctrl for these shortcuts on macOS. Press `/` to filter a list,
+Enter to open the selection and Esc to go back.
+
+The app starts dark unless the OS explicitly prefers light. `--dark` and `--light` override
+the theme. Toggle it in the sidebar or with Ctrl+Shift+L (Cmd+Shift+L on macOS) to save
+the preference in `~/.config/kaf/app.json`.
+
+## Messages and schemas
+
+Open a topic to read from the earliest available record. Press `f` to toggle live updates.
+In Messages, `S` opens the value schema and `K` the key schema.
+
+- Press `p` to produce, or `c` in Messages to copy a record. In the editor, `Ctrl-G` jumps
+  to the key and value schema selectors. Each side can use `auto`, a subject and optional
+  version, `id:42` or `guid:UUID`. Enter JSON for schema-backed fields. For Protobuf,
+  specify the full message name when the default is not the one you want.
+- `Ctrl-I` cycles ID placement. On a copy, blank settings preserve the original writers
+  and framing. `Ctrl-E` toggles an empty key; `Ctrl-T` toggles a tombstone. Use Tab to move
+  between fields and Ctrl+Enter (Cmd+Enter on macOS) to send.
+
+[![Record editor with key, value, headers and schema settings](img/gpui-producer-dark.png)](img/gpui-producer-dark.png)
+
+To compare sample versions side by side, run:
+
+```sh
+kaf desktop --synthetic --cluster staging --subject orders-value@3 --diff split --light
+```
+
+In Schemas, `x` cycles contexts. Open a subject and press `h` to show or hide deleted
+versions, even when no active version remains. Press `t` for contract details or `m` to
+cycle through Schema, Contract, Diff and Side by side. In either diff view, `b` switches
+between Previous and Latest, `v` toggles unchanged lines and `n` or `p` moves between changes.
+
+Long lines wrap to fit each pane. Use Page Up / Page Down to scroll the text and Home / End
+to reach its first or last line. These keys keep the selected version. To change versions,
+use ↑ / ↓ or `k` / `j`, Shift+Page Up / Shift+Page Down for a page of versions, or `g` / `G`
+for the newest / oldest loaded version.
+
+Use ← / → to move through reference lines independently of the schema. Long names wrap.
+Press Enter on any line of an outgoing reference to open its exact subject and version.
+Referenced by lists the schema IDs that use the selected version. If the registry
+can’t return that list, use ← / → to read the error and suggested fix. Press `r`
+to retry.
+
+The version list shows the 60 most recent versions plus any older writer you opened
+directly. For example, `kaf desktop --subject orders-value@2` pins version 2. Previous
+can compare against a version outside this list.
+
+Press `a` to open registry actions. Select an action, fill in the fields and
+press Ctrl+Enter (Cmd+Enter on macOS). Registry changes require typed confirmation.
+Export files include sensitive metadata: keep them private.
+
+## Inspect lag and reset offsets
+
+Open **Consumer groups** and select a group to see lag by partition. Press Enter on a
+partition to inspect messages near its committed offset. Press Esc to return to the group.
+
+[![Consumer group detail with a lag chart and offsets by partition](img/gpui-group-detail-light.png)](img/gpui-group-detail-light.png)
+
+To reset offsets, stop the group's consumers first. Press `o`, choose a target and select
+**Preview**. Review the old and new offsets and the partition count before applying.
+The app refuses resets while the group has active members.
 
 ## Current limits
 
-- Exercised on Linux/Wayland only (sway). X11 is built but not tested; Windows and macOS are not
-  exercised. Client-side window decorations (for example on GNOME) are untested.
-- Live tail at 5,000 records/s on top of a 1M-record buffer costs about 19 ms of frame CPU time,
-  above a 60 fps budget; at 100 records/s it is within budget.
+- When a broker stream reaches one million records or a 512 MiB buffer budget, the app stops
+  loading records and shows a notice. Buffered records remain available. This is not a
+  limit on process memory.
+- Interactive testing covers Linux on Wayland (sway). Linux CI checks startup and error exits
+  on X11 with Xvfb. Windows, macOS and client-side window decorations remain untested interactively.
 - Not verified with a screen reader, and input methods (IME) are not tested. The text field is a
   small single-line input: no undo/redo, word movement, or multi-line.
+- The editor accepts up to 16 KiB per field. For larger records use `kaf produce`.
+- Produce copy is for editable records, not raw byte replay. Masked records, unresolved
+  frames and binary data cannot be copied into the editor. For an exact copy use
+  `kaf consume --exact -o jsonl` in the CLI.
 - Table, JSON tree and schema text cannot be selected; use the copy buttons.
-- Pointer-driven paths were not driven in automated checks (the headless display has no pointer).
-- gpui is pinned to a weekly snapshot (`gpui-pre =0.3.14`), so upgrades are manual.
+- Headless tests exercise keyboard actions and simulated clicks. The virtual display
+  tests used a keyboard, not a physical pointer.
+
+## Screenshots
+
+The screenshots use synthetic data in a debug build on a virtual sway display with software
+Vulkan. The full window is 1920×1080. The HiDPI examples are 1920×1200 crops at 2× scale.
+
+| View | Dark | Light |
+|---|---|---|
+| Topics | [10,000 topics](img/gpui-topics-dark.png) | [Topic list](img/gpui-topics-light.png) |
+| Messages | [Schema chips](img/gpui-messages-chips-dark.png) | [Record details](img/gpui-messages-chips-light.png) |
+| Producer | [Record editor](img/gpui-producer-dark.png) | |
+| Consumer groups | [5,200 groups](img/gpui-groups-dark.png) | [Lag trends](img/gpui-groups-light.png) |
+| Group detail | [Lag by partition](img/gpui-group-detail-dark.png) · [4,000 partitions](img/gpui-group-huge-dark.png) | [Lag chart](img/gpui-group-detail-light.png) |
+| Reset offsets | [Plan preview](img/gpui-reset-preview-dark.png) · [Active members](img/gpui-reset-refused-dark.png) | [Plan preview](img/gpui-reset-preview-light.png) |
+| Group actions | [Read-only cluster](img/gpui-group-readonly-dark.png) · [Delete group](img/gpui-delete-group-dark.png) | |
+| Schemas | [5,000 subjects](img/gpui-schemas-dark.png) · [Avro subject](img/gpui-subject-avro-dark.png) | [Subjects](img/gpui-schemas-light.png) |
+| Schema diff | [Unified](img/gpui-subject-diff-dark.png) · [Side by side](img/gpui-subject-diff-split-dark.png) | [Unified](img/gpui-subject-diff-light.png) · [Side by side](img/gpui-subject-diff-split-light.png) |
+| Connection errors | [Cluster unreachable](img/gpui-groups-unreachable-dark.png) · [Registry 503](img/gpui-schemas-503-dark.png) · [Registry 401](img/gpui-schemas-401-dark.png) | |
+| HiDPI | [Schema diff](img/gpui-hidpi-diff-split-dark-2x-crop.png) | [Group detail](img/gpui-hidpi-group-detail-light-2x-crop.png) · [Reset offsets](img/gpui-hidpi-reset-light-2x-crop.png) |
 
 ## Tests
+
+`--synthetic` generates 10,000 topics, a 1M-record stream at 5k records/s, about 5,200 groups
+and 5,000 subjects. `--registry-fault down|401|503|garbage|missing` simulates registry failures.
+Use `kaf desktop --synthetic --bench scroll` (or `startup`, `tail`) for benchmarks.
+`kaf desktop --licenses` prints the licenses of the bundled fonts and icons.
 
 - The desktop palette is separate from the TUI palette. A headless test checks a 4.5:1 minimum
   contrast ratio for text and JSON syntax on the main surfaces and selected rows, search
   hits, status pills and button labels. This is not a full accessibility audit.
-- Unit and view-logic tests run in the normal suite, including gpui's headless
+- Unit and view-logic tests run in the normal suite, including GPUI's headless
   `TestAppContext` (no window, no GPU). They feed messages to the real `KafApp`, inspect the commands
   it sends and render every view through the test platform.
 - A separate group of tests talks to real brokers and registries (`KAF_TEST_BROKERS`, `KAF_TEST_REDPANDA_BROKERS`,
@@ -65,15 +166,13 @@ cargo run --release -p kaf-app-gpui -- --synthetic --bench scroll # or startup, 
 
 ---
 
-# Prototype report (historical)
+## Historical performance and design notes
 
-The rest of this page is the report written when the app was a prototype. It started as the RFC mock
-(cluster sidebar, topics, message browser) and grew into Consumer groups and Schemas views with
-mutations, tested against real Kafka, Redpanda and a Schema Registry and attacked in two rounds of
-QA (see "QA" below). Counts, sizes and timings in it were measured on the prototype and are not kept
-up to date.
+The notes below record the [GPUI decision](../rfc/0003-tui-and-gui.md#decision-2026-12-12).
+The measurements and QA results describe the original build, not the current app or the
+build used for the screenshots above.
 
-## What was built
+### What was built
 
 - **Cluster sidebar**: clusters from the kaf config (`--config PATH` / `KAF_CONFIG` / `~/.kaf/config`,
   same contract as the CLI), probed in the background; status dot, broker count, latency,
@@ -123,32 +222,7 @@ up to date.
   (one with 4,000 partitions, a read-only prod cluster, an unreachable DR cluster) and 5k subjects
   (refs, soft-deleted versions, contexts), with `--registry-fault down|401|503|garbage|missing`.
 
-## Screenshots
-
-1920×1080, scale 1, headless sway on the RX 7900 XTX (RADV, GLES2 compositor), release build,
-synthetic data unless noted; PNGs quantized to 96 colors. Dark first, light where it differs.
-These prototype images predate the contrast adjustments to both desktop themes.
-
-| | |
-|---|---|
-| **Consumer groups**, 5,200 groups, trend sparklines ![](img/gpui-groups-dark.png) | Light ![](img/gpui-groups-light.png) |
-| **Group detail**: lag chart, partitions with lag bars ![](img/gpui-group-detail-dark.png) | Light ![](img/gpui-group-detail-light.png) |
-| Group with **4,000 partitions** ![](img/gpui-group-huge-dark.png) | **Read-only** cluster: actions disabled, banner ![](img/gpui-group-readonly-dark.png) |
-| **Reset offsets** with plan preview (empty group) ![](img/gpui-reset-preview-dark.png) | Light ![](img/gpui-reset-preview-light.png) |
-| Reset of a group with **active members**: refused ![](img/gpui-reset-refused-dark.png) | **Delete group**: type the name ![](img/gpui-delete-group-dark.png) |
-| Cluster unreachable ![](img/gpui-groups-unreachable-dark.png) | **Schemas**, 5,000 subjects ![](img/gpui-schemas-dark.png) |
-| Schemas, light ![](img/gpui-schemas-light.png) | **Subject** (Avro, pretty-printed, references) ![](img/gpui-subject-avro-dark.png) |
-| **Diff**, unified, hunks + intra-line ![](img/gpui-subject-diff-dark.png) | Light ![](img/gpui-subject-diff-light.png) |
-| **Diff**, side by side (Protobuf) ![](img/gpui-subject-diff-split-dark.png) | Light ![](img/gpui-subject-diff-split-light.png) |
-| Registry **503** ![](img/gpui-schemas-503-dark.png) | Registry **401** ![](img/gpui-schemas-401-dark.png) |
-| **Message browser** with schema chips (1M records) ![](img/gpui-messages-chips-dark.png) | Light ![](img/gpui-messages-chips-light.png) |
-| Topic list, 10k topics ![](img/gpui-topics-dark.png) | Light ![](img/gpui-topics-light.png) |
-| **HiDPI** (output scale 2, 1920×1080 crop of 3840×2160), light ![](img/gpui-hidpi-group-detail-light-2x-crop.png) | HiDPI dark, side-by-side diff ![](img/gpui-hidpi-diff-split-dark-2x-crop.png) |
-| HiDPI, reset preview, light ![](img/gpui-hidpi-reset-light-2x-crop.png) | |
-
-No screen recordings.
-
-## Measurements
+### Measurements
 
 Machine: AMD RX 7900 XTX (Vulkan/RADV), release build (`lto = "thin"`, `codegen-units = 1`,
 stripped), run in a headless sway (wlroots GLES2) while other builds were running: treat CPU figures as ±30 %.
@@ -168,7 +242,7 @@ stripped), run in a headless sway (wlroots GLES2) while other builds were runnin
 | Group detail with 3,000 partitions, real Kafka | list+plan+apply 147 ms; describe + lag + render data 116 ms |
 | 1,500 real groups listed (list + describe + lag), local Kafka | 348 ms total (0.23 ms per group); creating them took 11.7 s |
 | 1,200 real subjects: list / enrich (type, latest, id, refs) | 3.5 ms / 175 ms on a local Redpanda registry |
-| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf; an iced prototype with fewer features was 29.5 MB) |
+| Release binary | 36.3 MB stripped (includes all of kaf-core/krafka/kube/AWS/Avro/Protobuf) |
 | Build | clean release ≈ 5 min with `-j 4` (gpui and ~150 more crates); incremental release of this crate ≈ 2 min |
 
 **Frame intervals are not reported.** On the headless compositors available here the frame
@@ -182,7 +256,7 @@ row; scrolling reuses shaped lines from its cache. Shortening the preview (280 �
 by ~20 %. Real fixes are product choices, not framework limits: render follow mode at ≤ 30 fps,
 a less rich row while tailing, or a pre-shaped row cache. Not done.
 
-## Tests
+### Test coverage
 
 - **Unit and view-logic tests** (the count has changed since the prototype), including **gpui's headless `TestAppContext`** (no window, no GPU):
   messages are fed to the real `KafApp` the way the backend would, the commands it sends are
@@ -203,7 +277,7 @@ a less rich row while tailing, or a pre-shaped row cache. Not done.
 - Not testable here: killing a broker (the QA agent did it with toxiproxy), pointer-driven paths
   (the virtual display has no pointer; QA reached keyboard paths only), screen readers.
 
-## QA
+### QA
 
 Two rounds by a separate QA agent against real clusters with chaos injection.
 No critical bug; the majors were: schemas shown minified on one line (fixed: pretty-print + line diff),
@@ -217,11 +291,11 @@ rewrites offsets in one keystroke. **Q10 (upstream, harness only):** gpui 0.3.14
 keyboard created earlier outlives the app instance; QA's harness restarts its keyboard holder. Real
 keyboards are not affected as far as tested. Not fixed (upstream).
 
-## Accessibility
+### Accessibility
 
 - gpui integrates **AccessKit** (the `accesskit` crate, `accesskit_unix` / AT-SPI on Linux); elements take
-  `.role()`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. iced has nothing
-  comparable upstream. The prototype labels rows (cluster, topic, group, partition, subject, version, record),
+  `.role()`, `.aria_label()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. The prototype
+  labels rows (cluster, topic, group, partition, subject, version, record),
   buttons, switches, palette options and nav links.
 - **Not verified with a screen reader** (no Orca run). Open questions: whether a 1M-row virtualized
   list exposes a usable tree (only visible rows exist), whether `StyledText` content is exposed,
@@ -231,21 +305,21 @@ keyboards are not affected as far as tested. Not fixed (upstream).
 - Reduced motion: `with_animation` renders the end state when `App::reduce_motion` is set; whether
   the Linux backend sets it from the OS was not checked. Idle animations were removed (a looping
   "Refreshing…" pulse made a slow refresh repaint every frame: a QA finding).
-- Contrast was not measured for the prototype. The preview has since adjusted the palette and
-  added its own contrast test (see Tests above).
+- Contrast was not measured for the prototype. The desktop app now has its own
+  contrast test (see Tests above).
 
-## IME and text input
+### IME and text input
 
 - gpui has **no text field widget**. The prototype carries a ~600-line single-line input adapted from gpui's
   `input` example (cursor, selection, clipboard, mouse selection, UTF-16 `EntityInputHandler` with
   marked text, i.e. the IME hook). **IME not tested** (no input method here). Missing: undo/redo, word
   movement/deletion, double-click select, horizontal scrolling of long text, multi-line.
   `gpui-component` ships fuller inputs but is a second version-locked dependency; not adopted.
-- Table, JSON tree and schema text are **not selectable** (same as iced); copy is by button.
+- Table, JSON tree and schema text are **not selectable**; copy is by button.
 - Synthetic typing via `wtype` on the virtual display drops the first character unless preceded by a
   modifier tap (harness quirk, not the app).
 
-## Wayland, HiDPI, dark mode
+### Wayland, HiDPI, dark mode
 
 - Native Wayland (X11 also built); `app_id` set; works tiled, floating, fullscreen on sway. gpui asks for
   server-side decorations and falls back to client-side ones; the prototype draws title-bar drag,
@@ -256,7 +330,7 @@ keyboards are not affected as far as tested. Not fixed (upstream).
   user choice persists; both themes designed separately; switching is instant.
 - Not exercised: native menus, file dialogs, notifications, drag and drop, X11, Windows, macOS.
 
-## Friction log
+### Friction log
 
 1. **Which gpui?** crates.io `gpui` 0.2.2 is stale (Oct 2025); current gpui ships as weekly
    `gpui-pre*` snapshots. 0.3.15/0.3.16 failed to compile on stable rustc 1.99 (unstable
@@ -289,7 +363,7 @@ icons are all there, so the look is Zed-class with little code; `uniform_list` +
 1M rows; the Tokio-thread + channel architecture fit; kaf-core/kaf-client/kaf-codec are used
 directly; real Kafka and registries worked first try.
 
-## Open issues / what I'd worry about
+### Open issues / what I'd worry about
 
 - **Accessibility is possible but unproven** (no Orca test; virtualized lists unknown).
 - **Dependency risk:** weekly snapshots, pinned version, already broke on a stable toolchain; Zed's
@@ -302,14 +376,11 @@ directly; real Kafka and registries worked first try.
 - Real-broker outage handling (stale rows, offline marker, backoff) is covered by unit tests and QA's
   toxiproxy runs, not by my own live test (I could not stop a shared broker).
 
-## Verdict (gpui)
+### Verdict (gpui)
 
 gpui produced the closest thing to the "Zed / Linear" look with the least custom drawing, kept the
 whole message table and both new views under ~10 ms per frame at 5k–1M rows, idled at ~0 % CPU,
-reused kaf-core directly, and has the only accessibility and IME hooks upstream among the two
-candidates. The cost is a moving dependency pinned to a weekly snapshot, a thin widget layer we
+reused kaf-core directly, and provides upstream accessibility and IME hooks. The cost is a moving dependency pinned to a weekly snapshot, a thin widget layer we
 must own (text input above all), a larger binary, and accessibility we have not been able to
-verify. Recommendation: **choose gpui for the desktop app**, with two gates in the first weeks:
-(1) an Orca/AT-SPI smoke test of a virtualized list and a dialog, and (2) a decision on a vendored
-or pinned gpui plus a small in-house component crate (input, table, modal, menu). If either fails,
-iced is the predictable fallback.
+verify. [RFC 0003](../rfc/0003-tui-and-gui.md) selects **GPUI** for the desktop app.
+An Orca/AT-SPI smoke test of a virtualized list and an interactive dialog remains outstanding.

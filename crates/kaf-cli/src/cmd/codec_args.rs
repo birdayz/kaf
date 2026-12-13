@@ -215,9 +215,6 @@ impl EncodeArgs {
         if let Some(s) = self.subject_strategy {
             options.strategy = s;
         }
-        if let Some(p) = self.schema_id_in {
-            options.placement = p;
-        }
         options.validate = self.validate;
         let ctx_name = options.context.clone();
         let selector =
@@ -243,6 +240,7 @@ impl EncodeArgs {
             key_schema_file: file(&self.key_schema_file)?,
             value_schema_file: file(&self.value_schema_file)?,
             register: self.register,
+            placement_override: self.schema_id_in,
             options,
             key_proto_type: self.key_proto_type.clone(),
             value_proto_type: self.proto_type.clone(),

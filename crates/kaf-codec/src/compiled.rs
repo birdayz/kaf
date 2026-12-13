@@ -1,10 +1,14 @@
 //! Registry schemas compiled into codecs.
 
 use crate::avro::AvroCodec;
+use crate::contract::Contract;
 use crate::error::CodecError;
 use crate::json_schema::JsonSchemaCodec;
 use crate::protobuf::ProtoSchema;
-use crate::registry::{RegistryClient, ResolvedReference, SchemaType};
+use crate::registry::{
+    NumericRead, RegistryClient, RegistryError, ResolvedReference, Schema, SchemaType, TypedWriter,
+    VersionProof,
+};
 
 /// A schema ready to decode/encode.
 #[derive(Debug)]
@@ -28,6 +32,15 @@ impl Compiled {
             what: what.to_string(),
             message,
         };
+        if let Some(dep) = references
+            .iter()
+            .find(|r| r.info.schema_type != schema_type)
+        {
+            return Err(err(format!(
+                "reference {:?} has type {}, expected {schema_type}; check the registered dependency",
+                dep.name, dep.info.schema_type
+            )));
+        }
         match schema_type {
             SchemaType::Avro => {
                 let refs: Vec<&str> = references.iter().map(|r| r.info.schema.as_str()).collect();
@@ -36,23 +49,311 @@ impl Compiled {
                     .map_err(err)
             }
             SchemaType::Protobuf => {
-                let refs: Vec<(String, String)> = references
-                    .iter()
-                    .map(|r| (r.name.clone(), r.info.schema.clone()))
-                    .collect();
+                let mut imports = crate::registry::ProtobufImports::default();
+                let mut refs = Vec::with_capacity(references.len());
+                for r in references {
+                    imports
+                        .bind(&r.name, &r.subject, r.info.version)
+                        .map_err(err)?;
+                    refs.push((r.name.clone(), r.info.schema.clone()));
+                }
                 ProtoSchema::compile(text, &refs)
                     .map(Compiled::Protobuf)
                     .map_err(err)
             }
-            SchemaType::Json => {
-                let refs: Vec<(String, String)> = references
+            SchemaType::Json => JsonSchemaCodec::parse_refs(
+                text,
+                references
                     .iter()
-                    .map(|r| (r.name.clone(), r.info.schema.clone()))
-                    .collect();
-                JsonSchemaCodec::parse(text, &refs)
-                    .map(Compiled::Json)
-                    .map_err(err)
+                    .map(|r| (r.name.as_str(), r.info.schema.as_str())),
+            )
+            .map(Compiled::Json)
+            .map_err(err),
+        }
+    }
+
+    /// Resolve a global GUID for browsing without attributing another
+    /// context's subjects to it. An unverified numeric ID is never returned.
+    pub async fn guid_in_context(
+        reg: &RegistryClient,
+        guid: uuid::Uuid,
+        context: &str,
+    ) -> Result<(String, std::sync::Arc<Schema>), CodecError> {
+        Ok(reg.inspect_guid(guid, context).await?.into_schema())
+    }
+
+    /// A GUID is global but numeric IDs and unqualified references are not.
+    /// Keep a numeric ID only after verification. Even on error, keep any
+    /// encryption rule learned for this GUID so the decoder can mask the side.
+    pub(crate) async fn verify_guid(
+        reg: &RegistryClient,
+        guid: uuid::Uuid,
+        schema: &mut Schema,
+        numeric: bool,
+        context: &mut String,
+    ) -> Result<Option<NumericRead>, CodecError> {
+        let id = schema.id.take();
+        let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
+        // schema_by_guid already validated and filled the global GUID.
+        debug_assert!(matches(schema));
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let required = numeric
+            || schema
+                .references
+                .iter()
+                .any(|r| crate::subject::Subject::split_qualified(&r.subject).is_none());
+        let (read, destination) = match reg.numeric_in_context(context, id).await {
+            Ok((read, s)) if matches(&s) => (read, s),
+            // Without local references, a GUID frame is self-sufficient.
+            // Do not attribute another context's subjects to this schema.
+            _ if !required => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok((read, _)) => {
+                return Err(CodecError::Usage(format!(
+                    "schema ID {id} in destination context {} does not verify GUID {guid}; check schema-registry.context or select the registered subject explicitly",
+                    read.context
+                )));
             }
+        };
+        // The association is now confirmed for protection even if metadata
+        // disagrees. Public output still requires successful reconciliation.
+        context.clone_from(&read.context);
+        schema.id = Some(id);
+        reg.protect_input(context, Some(id), Some(guid), false);
+        let aliases = [&*destination];
+        let same = Self::aliases_agree(reg, context, schema, &aliases, None).await;
+        let disputed = matches!(same, Ok(false));
+        let result = Self::reconcile(schema, &aliases, disputed);
+        if result.is_err() {
+            reg.reject_writer(&read, disputed, None);
+        }
+        result?;
+        same?;
+        Ok(Some(read))
+    }
+
+    fn guid(schema: &Schema) -> Result<Option<uuid::Uuid>, CodecError> {
+        schema
+            .guid
+            .as_deref()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|_| {
+                CodecError::Usage(
+                    "the registry returned an invalid schema GUID; check the registry context"
+                        .into(),
+                )
+            })
+    }
+
+    /// Verify a direct numeric read against its global alias, if present.
+    pub(crate) async fn verify_numeric(
+        reg: &RegistryClient,
+        read: &NumericRead,
+        schema: &mut Schema,
+    ) -> Result<(), CodecError> {
+        Self::verify_aliases(reg, read, schema, None, None, None).await
+    }
+
+    /// For versions and registration results, keep the context-local ID
+    /// response until the global endpoint has also supplied its evidence.
+    pub(crate) async fn verify_version(
+        reg: &RegistryClient,
+        read: &NumericRead,
+        schema: &mut Schema,
+        local: Option<&Schema>,
+        owner: &VersionProof,
+        documents: Option<&[ResolvedReference]>,
+    ) -> Result<(), CodecError> {
+        Self::verify_aliases(reg, read, schema, local, Some(owner), documents).await
+    }
+
+    async fn verify_aliases(
+        reg: &RegistryClient,
+        read: &NumericRead,
+        schema: &mut Schema,
+        local: Option<&Schema>,
+        owner: Option<&VersionProof>,
+        documents: Option<&[ResolvedReference]>,
+    ) -> Result<(), CodecError> {
+        let observed_numeric = owner.is_none() || local.is_some();
+        let context = &read.context;
+        let id = read.id;
+        // A malformed GUID or a later failed lookup must not discard a rule
+        // learned for the requested ID, even on a previously cached writer.
+        let protected = Contract::enabled(schema.rule_set.as_ref())
+            || local.is_some_and(|s| Contract::enabled(s.rule_set.as_ref()));
+        // A denied ID endpoint leaves no cached writer for a decoder to use.
+        // Keep the format with any protection found through another selector.
+        let format = Some(schema.schema_type);
+        reg.protect(context, Some(id), None, protected, format);
+        let guid = Self::guid(schema)?.or(local.map(Self::guid).transpose()?.flatten());
+        let global = match guid {
+            Some(guid) => match reg.schema_by_guid(guid).await {
+                Ok(schema) => Some(schema),
+                Err(
+                    e @ (RegistryError::InvalidResponse { .. } | RegistryError::ReferenceLimit),
+                ) => {
+                    // A contradictory response is not a missing endpoint. Keep
+                    // any protection it reported without certifying the alias.
+                    if reg.protect_input(context, None, Some(guid), false) {
+                        reg.protect(context, Some(id), None, true, format);
+                    }
+                    reg.reject_writer(read, observed_numeric, None);
+                    return Err(e.into());
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let aliases: Vec<_> = local.into_iter().chain(global.as_deref()).collect();
+        // GUID agreement is independent of writer and metadata agreement.
+        // A metadata conflict still protects aliases, a mismatched GUID cannot
+        // establish a new link. Reconcile rules even on an identity error.
+        let agreed = Self::agreed_guid(guid, &aliases);
+        let same = Self::aliases_agree(reg, context, schema, &aliases, documents).await;
+        let disputed = matches!(same, Ok(false));
+        let result = Self::reconcile(schema, &aliases, disputed);
+        let protected = protected || Contract::enabled(schema.rule_set.as_ref());
+        let alias = agreed.as_ref().ok().copied().flatten();
+        if agreed.is_err() || result.is_err() {
+            // A masking link is not a successful writer verification.
+            reg.protect(context, Some(id), alias, protected, format);
+            let conflict = agreed.is_err() || disputed;
+            reg.reject_writer(
+                read,
+                observed_numeric && conflict,
+                owner.filter(|_| conflict),
+            );
+        } else if protected {
+            // File selectors still have to compare the submitted writer. Keep
+            // protection now, but defer the identity commit until then.
+            reg.protect(context, Some(id), None, true, format);
+        }
+        schema.guid = agreed?.map(|g| g.to_string());
+        result?;
+        same?;
+        Ok(())
+    }
+
+    // A selector, the local ID and its global alias may use different wire
+    // spellings. Only resolve imports on a text miss; a file already has its
+    // pinned documents. Final certification rechecks the completed graph.
+    async fn aliases_agree(
+        reg: &RegistryClient,
+        context: &str,
+        schema: &Schema,
+        aliases: &[&Schema],
+        documents: Option<&[ResolvedReference]>,
+    ) -> Result<bool, CodecError> {
+        if aliases
+            .iter()
+            .all(|other| schema.same_writer_in(context, other))
+        {
+            return Ok(true);
+        }
+        if aliases.iter().any(|other| {
+            schema.schema_type != other.schema_type
+                || !crate::registry::same_bindings(context, &schema.references, &other.references)
+        }) {
+            return Ok(false);
+        }
+        let (imports, proof) = match documents {
+            Some(known) => (known.into(), None),
+            None => {
+                let (refs, proof) = reg.resolve_tracked(&schema.references, context).await?;
+                (refs.into(), Some(proof))
+            }
+        };
+        let writer = TypedWriter::new(schema.binding(), imports, true);
+        let same = aliases
+            .iter()
+            .all(|other| writer.matches(context, other.binding()));
+        if let Some(proof) = proof {
+            proof.check()?;
+        }
+        Ok(same)
+    }
+
+    /// Decide whether the writer is protected *before* checking any pair.
+    /// Keep a learned rule even on a conflict: the decoder must fail closed.
+    fn reconcile(
+        schema: &mut Schema,
+        aliases: &[&Schema],
+        disputed: bool,
+    ) -> Result<(), CodecError> {
+        for alias in aliases {
+            if Contract::enabled(alias.rule_set.as_ref()) {
+                if Contract::enabled(schema.rule_set.as_ref()) && schema.rule_set != alias.rule_set
+                {
+                    return Err(CodecError::Usage("registry responses returned conflicting encryption rules; check the registry context".into()));
+                }
+                schema.rule_set.clone_from(&alias.rule_set);
+            }
+        }
+        let protected = Contract::enabled(schema.rule_set.as_ref());
+        for alias in aliases {
+            if let Some(meta) = &alias.metadata {
+                if protected && schema.metadata.as_ref().is_some_and(|m| m != meta) {
+                    return Err(CodecError::Usage("registry responses returned conflicting protection metadata; check the registry context".into()));
+                }
+                schema.metadata.get_or_insert_with(|| meta.clone());
+            }
+        }
+        if disputed {
+            let kind = if protected {
+                "protected schemas"
+            } else {
+                "writer schemas"
+            };
+            return Err(CodecError::Usage(format!(
+                "registry responses returned conflicting {kind} or references; check the registry context"
+            )));
+        }
+        Ok(())
+    }
+
+    fn agreed_guid(
+        mut guid: Option<uuid::Uuid>,
+        aliases: &[&Schema],
+    ) -> Result<Option<uuid::Uuid>, CodecError> {
+        for alias in aliases {
+            if let Some(other) = Self::guid(alias)? {
+                if guid.is_some_and(|g| g != other) {
+                    return Err(CodecError::Usage(
+                        "the registry returned mismatched schema GUIDs; check the registry context"
+                            .into(),
+                    ));
+                }
+                guid = Some(other);
+            }
+        }
+        Ok(guid)
+    }
+
+    /// A registry may normalize file text. Compare the parsed writer, not
+    /// Avro parsing canonical form (which loses logical types and scales).
+    /// Only the root writer is compared; callers must check reference
+    /// bindings separately and compile both against the same dependencies.
+    pub fn same_writer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Json(a), Self::Json(b)) => {
+                crate::json_schema::same_writer(a.schema(), b.schema())
+            }
+            (Self::Avro(a), Self::Avro(b)) => {
+                matches!((serde_json::to_value(a.schema()), serde_json::to_value(b.schema())), (Ok(a), Ok(b)) if a == b)
+            }
+            (Self::Protobuf(a), Self::Protobuf(b)) => {
+                let descriptor = |schema: &ProtoSchema| {
+                    let mut file = schema.file().file_descriptor_proto().clone();
+                    file.source_code_info = None;
+                    file
+                };
+                descriptor(a) == descriptor(b)
+            }
+            _ => false,
         }
     }
 
@@ -65,8 +366,46 @@ impl Compiled {
         context: &str,
         what: &str,
     ) -> Result<Self, CodecError> {
-        let refs = registry.resolve_references(references, context).await?;
-        Self::compile(schema_type, text, &refs, what)
+        Self::from_registry_tracked(registry, schema_type, text, references, context, what)
+            .await
+            .map(|(compiled, _)| compiled)
+    }
+
+    pub(crate) async fn from_registry_tracked(
+        registry: &RegistryClient,
+        schema_type: SchemaType,
+        text: &str,
+        references: &[crate::registry::Reference],
+        context: &str,
+        what: &str,
+    ) -> Result<(Self, crate::registry::VersionProof), CodecError> {
+        Self::from_registry_resolved(registry, schema_type, text, references, context, what)
+            .await
+            .map(|(compiled, proof, _)| (compiled, proof))
+    }
+
+    /// Like [`from_registry_tracked`](Self::from_registry_tracked), also returning
+    /// the resolved dependency documents, so a writer plan can be seeded with
+    /// their IDs and GUIDs.
+    pub(crate) async fn from_registry_resolved(
+        registry: &RegistryClient,
+        schema_type: SchemaType,
+        text: &str,
+        references: &[crate::registry::Reference],
+        context: &str,
+        what: &str,
+    ) -> Result<
+        (
+            Self,
+            crate::registry::VersionProof,
+            Vec<crate::registry::ResolvedReference>,
+        ),
+        CodecError,
+    > {
+        let (refs, proof) = registry.resolve_tracked(references, context).await?;
+        let compiled = Self::compile(schema_type, text, &refs, what)?;
+        proof.check()?;
+        Ok((compiled, proof, refs))
     }
 
     pub fn schema_type(&self) -> SchemaType {

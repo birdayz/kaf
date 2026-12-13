@@ -5,7 +5,9 @@
 //! decodes; otherwise it falls through, so a text value that happens to start with
 //! `0x00` is shown as text. Lookup failures are reported once per schema ID (see
 //! [`Decoder::take_warnings`]), not per record. Explicit formats turn every
-//! failure into an error.
+//! failure into an error. Once an encryption contract is known, format, framing
+//! and payload failures mask the whole key or value instead of falling through.
+//! Strict errors carry the same mask for callers that display the record.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -14,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use prost_reflect::MessageDescriptor;
 use serde::Serialize;
 use serde_json::Value as Json;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::avro::AvroJson;
@@ -21,8 +24,11 @@ use crate::compiled::Compiled;
 use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
-use crate::registry::{RegistryClient, SchemaType, SubjectVersionRef};
-use crate::subject::{DEFAULT_CONTEXT, Subject};
+use crate::registry::{
+    CodecProof, MaskDependencies, NumericRead, RegistryClient, RegistryError, Schema, SchemaType,
+    SubjectVersionRef,
+};
+use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
 use crate::{json_schema, msgpack};
 
@@ -94,7 +100,8 @@ pub struct DecoderOptions {
     pub key_proto_type: Option<String>,
     /// `--proto-type`.
     pub value_proto_type: Option<String>,
-    /// Look up subject and version of schema IDs (one request per ID, cached).
+    /// Cache each ID's owners until its writer changes or a registration or
+    /// deletion in the same context may have changed the subject list.
     pub resolve_subjects: bool,
 }
 
@@ -160,26 +167,255 @@ pub struct Decoded {
 }
 
 /// Cached `/schemas/ids/{id}/versions` result (`None` when the lookup failed).
-type SubjectLookup = Option<Vec<SubjectVersionRef>>;
+type SubjectLookup = Arc<OnceCell<Option<Arc<Vec<SubjectVersionRef>>>>>;
+
+// Replace a stale cell rather than retaining every revision. A late reply
+// can only fill its own cell, not a new one allocated for the same ID.
+#[derive(Default)]
+struct SubjectCache {
+    cells: HashMap<(String, i32), SubjectCell>,
+}
+
+#[derive(Default)]
+struct SubjectCell {
+    writer: u64,
+    owners: u64,
+    lookup: SubjectLookup,
+}
+
+impl SubjectCache {
+    fn lookup(&mut self, reg: &RegistryClient, read: &NumericRead) -> Option<SubjectLookup> {
+        // A late preparation for an older writer must not displace a newer cell.
+        reg.check_numeric(read).ok()?;
+        let (context, id, writer) = read.subject_key();
+        let owners = reg.subjects_revision(&context);
+        let cell = self.cells.entry((context, id)).or_default();
+        if (cell.writer, cell.owners) != (writer, owners) {
+            *cell = SubjectCell {
+                writer,
+                owners,
+                lookup: SubjectLookup::default(),
+            };
+        }
+        Some(cell.lookup.clone())
+    }
+
+    fn cached(&self, read: &NumericRead) -> Option<(u64, SubjectLookup)> {
+        let (context, id, writer) = read.subject_key();
+        let cell = self.cells.get(&(context, id))?;
+        (cell.writer == writer).then(|| (cell.owners, cell.lookup.clone()))
+    }
+}
 
 /// A decoded payload: JSON, Protobuf message type, paths shown as `<encrypted>`.
 type Decoding = (Json, Option<String>, Vec<String>);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SchemaKey {
-    Id(i32),
-    Guid(Uuid),
+const VERIFY_FAILURE: &str =
+    "cannot verify protected writer schema; check the registry context and schema identity";
+
+/// A decoder has one ID lookup context. A successful lookup can teach us
+/// about another frame even when its own cache cell was filled much earlier.
+/// These links are evidence for masking, not for publishing an identity.
+#[derive(Default)]
+struct Aliases {
+    numeric: HashMap<i32, (Uuid, String)>,
+    writers: HashMap<Uuid, Writer>,
+}
+
+struct Writer {
+    first: Arc<Schema>,
+    context: String,
+    protected: bool,
+    conflict: bool,
+    // Only a successful GUID preparation can independently verify a denied ID.
+    guid_codec: Option<Arc<VerifiedCodec>>,
+}
+
+impl Aliases {
+    fn observe(
+        &mut self,
+        id: SchemaId,
+        schema: &Arc<Schema>,
+        context: &str,
+        verified: Option<&Arc<VerifiedCodec>>,
+    ) {
+        let guid = match id {
+            SchemaId::Id(n) => {
+                let Some(g) = schema.guid.as_deref().and_then(|s| Uuid::parse_str(s).ok()) else {
+                    return;
+                };
+                self.numeric.insert(n, (g, context.into()));
+                g
+            }
+            SchemaId::Guid(g) => {
+                // verify_guid clears any ID that did not match locally.
+                if let Some(n) = schema.id {
+                    self.numeric.entry(n).or_insert_with(|| (g, context.into()));
+                }
+                g
+            }
+        };
+        let writer = self.writers.entry(guid).or_insert_with(|| Writer {
+            first: schema.clone(),
+            context: context.into(),
+            protected: false,
+            conflict: false,
+            guid_codec: None,
+        });
+        if matches!(id, SchemaId::Guid(_)) {
+            writer.guid_codec = verified.cloned();
+        }
+        writer.protected |= Contract::enabled(schema.rule_set.as_ref());
+        let prior = &writer.first;
+        writer.conflict |= verified.is_none()
+            || !prior.same_writer_across(&writer.context, schema, context)
+            || prior.metadata != schema.metadata
+            || prior.rule_set != schema.rule_set;
+    }
+
+    fn fallback(
+        &self,
+        id: SchemaId,
+        entry: Option<&Entry>,
+        failed: Option<&NumericRead>,
+        reg: &RegistryClient,
+        stale: bool,
+    ) -> Option<Entry> {
+        let (writer, alias_context) = match id {
+            SchemaId::Id(n) => match self.numeric.get(&n) {
+                Some((g, ctx)) => (self.writers.get(g), Some(ctx.as_str())),
+                None => (None, None),
+            },
+            SchemaId::Guid(g) => (self.writers.get(&g), None),
+        };
+        let current = entry.filter(|e| e.contract.is_some());
+        let context = entry.map(|e| e.context.as_str()).or(alias_context);
+        let (context, format) = if let Some(old) = current.filter(|_| stale) {
+            (old.context.clone(), old.format)
+        } else if let Some(writer) =
+            writer.filter(|w| w.protected && (current.is_none() || w.conflict))
+        {
+            (
+                context.unwrap_or(reg.context()).to_owned(),
+                writer.first.schema_type,
+            )
+        } else {
+            // Even without a verified alias, another lookup may have learned
+            // protection for this exact frame after its cache cell was filled.
+            reg.protected_format(
+                context,
+                id,
+                entry.and_then(Entry::numeric).or(failed),
+                current.map(|e| (e.has_metadata, &e.dependencies)),
+            )?
+        };
+        // Missing or inconsistent evidence cannot support a selective mask or
+        // a derived identity. Keep only the ID or GUID present on the wire.
+        let (id, guid) = frame_identity(id, None);
+        Some(Entry {
+            format: entry.map_or(format, |e| e.format),
+            compiled: if stale {
+                Prepared::Disputed
+            } else if let Some(entry) = entry {
+                entry.compiled.clone()
+            } else if let Some(codec) = writer
+                .filter(|w| !w.conflict)
+                .and_then(|w| w.guid_codec.as_ref())
+                && id.is_some()
+            {
+                Prepared::MaskedAlias(codec.clone())
+            } else {
+                Prepared::Unverified
+            },
+            contract: Some(Contract::whole()),
+            has_metadata: false,
+            dependencies: MaskDependencies::default(),
+            context,
+            id,
+            guid,
+        })
+    }
+}
+
+/// Only a verified registry reply may supply a second identity.
+fn frame_identity(id: SchemaId, verified: Option<&Schema>) -> (Option<i32>, Option<String>) {
+    match id {
+        SchemaId::Id(i) => (Some(i), verified.and_then(|s| s.guid.clone())),
+        SchemaId::Guid(g) => (verified.and_then(|s| s.id), Some(g.to_string())),
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedCodec {
+    compiled: Compiled,
+    numeric: Option<NumericRead>,
+    pins: CodecProof,
+}
+
+#[derive(Clone, Debug)]
+enum Prepared {
+    Ready(Arc<VerifiedCodec>),
+    Unverified,
+    // A denied numeric frame can use a verified alias for subjects, never for decoding.
+    MaskedAlias(Arc<VerifiedCodec>),
+    // A verified numeric ID can outlive failure to compile the schema itself.
+    PreparationFailed(Option<NumericRead>),
+    // Only the whole-side mask survives a dispute. Even public Protobuf
+    // indexes and subject names cannot be interpreted with the old writer.
+    Disputed,
 }
 
 #[derive(Debug)]
 struct Entry {
-    compiled: Compiled,
+    format: SchemaType,
+    // Protected entries keep their identity and mask even on preparation
+    // failure. Ordinary preparation failures are cached as lookup errors.
+    compiled: Prepared,
     /// Encryption rules of the schema (RFC 0005 "Data contracts").
     contract: Option<Contract>,
+    has_metadata: bool,
+    dependencies: MaskDependencies,
     context: String,
     id: Option<i32>,
     guid: Option<String>,
 }
+
+impl Entry {
+    fn numeric(&self) -> Option<&NumericRead> {
+        match &self.compiled {
+            Prepared::Ready(writer) | Prepared::MaskedAlias(writer) => writer.numeric.as_ref(),
+            Prepared::PreparationFailed(read) => read.as_ref(),
+            Prepared::Unverified | Prepared::Disputed => None,
+        }
+    }
+
+    fn check(&self, reg: &RegistryClient) -> Result<(), RegistryError> {
+        if let Some(read) = self.numeric() {
+            reg.check_numeric(read)?;
+        }
+        if let Prepared::Ready(writer) | Prepared::MaskedAlias(writer) = &self.compiled {
+            writer.pins.check(reg)?;
+        }
+        Ok(())
+    }
+
+    fn subject_read(&self) -> Option<&NumericRead> {
+        self.numeric()
+            .filter(|read| self.id == Some(read.id) && self.context == read.context)
+    }
+}
+
+#[derive(Clone)]
+struct LoadFailure {
+    message: String,
+    // Never use this for decoding or owner discovery. It only records which
+    // preferred miss preceded a failed default lookup or verification.
+    fallback: Option<Arc<NumericRead>>,
+}
+
+/// One in-flight lookup per ID. A late failure cannot overwrite an entry
+/// whose encryption rules are already known to another caller.
+type EntryCell = Arc<OnceCell<Result<Arc<Entry>, LoadFailure>>>;
 
 /// Decodes record keys and values. Share one per consume session: it caches
 /// schemas, compiled codecs and subject lookups.
@@ -188,8 +424,9 @@ pub struct Decoder {
     opts: DecoderOptions,
     key_proto: Option<MessageDescriptor>,
     value_proto: Option<MessageDescriptor>,
-    entries: Mutex<HashMap<SchemaKey, Result<Arc<Entry>, String>>>,
-    subjects: Mutex<HashMap<(String, i32), SubjectLookup>>,
+    entries: Mutex<HashMap<SchemaId, EntryCell>>,
+    aliases: Mutex<Aliases>,
+    subjects: Mutex<SubjectCache>,
     warned: Mutex<HashSet<String>>,
     warnings: Mutex<Vec<String>>,
 }
@@ -219,6 +456,7 @@ impl Decoder {
             key_proto,
             value_proto,
             entries: Mutex::default(),
+            aliases: Mutex::default(),
             subjects: Mutex::default(),
             warned: Mutex::default(),
             warnings: Mutex::default(),
@@ -252,11 +490,11 @@ impl Decoder {
         self.decode_prepared(topic, headers, bytes, is_key)
     }
 
-    /// Fetches and compiles (and caches) what [`decode_prepared`] needs for this
-    /// key/value: the schema of its registry frame and its subject. Failures are
-    /// cached too and reported by `decode_prepared`.
-    ///
-    /// [`decode_prepared`]: Self::decode_prepared
+    /// Caches the frame's writer or its preparation error for
+    /// [`decode_prepared`](Self::decode_prepared). Subject resolution is optional:
+    /// lookup failures leave the subject and version unset without failing the
+    /// record. Invalid owner lists are retried on the next preparation. Other
+    /// misses are cached until the writer or the context's owners change.
     pub async fn prepare<K, V>(&self, headers: &[(K, Option<V>)], bytes: &[u8], is_key: bool)
     where
         K: AsRef<str>,
@@ -317,68 +555,101 @@ impl Decoder {
             _ => {}
         }
 
+        let check_local_header = || {
+            let reserved = if is_key {
+                wire::KEY_SCHEMA_ID_HEADER
+            } else {
+                wire::VALUE_SCHEMA_ID_HEADER
+            };
+            if headers.iter().any(|(name, _)| name.as_ref() == reserved) {
+                return Err(CodecError::Decode(format!(
+                    "{what} of topic {topic} has an invalid {reserved} header; cannot safely decode with a local Protobuf type"
+                )));
+            }
+            Ok(())
+        };
         match wire::find_frame(headers, bytes, is_key) {
             Prefix::Registry(frame) => {
                 match &self.registry {
-                    Some(_) => match self.cached_entry(frame.id) {
-                        Ok(entry) => {
-                            if let Some(want) = mode.expected()
-                                && want != entry.compiled.schema_type()
-                            {
-                                return Err(CodecError::Decode(format!(
-                                    "{what} of topic {topic} uses a {} schema ({}), not {}; use --{what}-format auto",
-                                    entry.compiled.schema_type(),
-                                    frame.id,
-                                    mode.name()
-                                )));
-                            }
-                            match self.decode_with(&entry, frame.payload) {
-                                Ok((value, message_type, encrypted)) => {
-                                    let schema = self.schema_ref(
-                                        &entry,
-                                        &frame,
-                                        topic,
-                                        is_key,
-                                        message_type,
-                                        encrypted,
-                                    );
-                                    return Ok(Some(Decoded {
-                                        value,
-                                        schema: Some(schema),
-                                    }));
-                                }
-                                Err(e) => {
-                                    let msg = format!(
-                                        "{what} of topic {topic}: {} payload does not decode with schema {}: {e}",
-                                        entry.compiled.schema_type(),
-                                        frame.id
-                                    );
-                                    if strict {
-                                        return Err(CodecError::Decode(msg));
+                    Some(_) => {
+                        match self.cached_entry(frame.id) {
+                            Ok(entry) => {
+                                let decoded = if let Some(want) = mode.expected()
+                                    && want != entry.format
+                                {
+                                    Err(format!(
+                                        "expected {}; use --{what}-format auto",
+                                        mode.name()
+                                    ))
+                                } else {
+                                    self.decode_with(&entry, &frame)
+                                };
+                                match decoded {
+                                    Ok((value, message_type, encrypted)) => {
+                                        let schema = self.schema_ref(
+                                            &entry,
+                                            &frame,
+                                            topic,
+                                            is_key,
+                                            message_type,
+                                            encrypted,
+                                        );
+                                        return Ok(Some(Decoded {
+                                            value,
+                                            schema: Some(schema),
+                                        }));
                                     }
-                                    self.warn_once(
-                                        format!("decode {}", frame.id),
-                                        format!("{msg}; showing raw bytes"),
-                                    );
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "{what} of topic {topic}: {} payload does not decode with schema {}: {e}",
+                                            entry.format, frame.id
+                                        );
+                                        if entry.contract.is_some() {
+                                            // Never pass protected data to local or raw rendering.
+                                            let masked = Decoded {
+                                                value: Json::String(ENCRYPTED.into()),
+                                                schema: Some(self.schema_ref(
+                                                    &entry,
+                                                    &frame,
+                                                    topic,
+                                                    is_key,
+                                                    None,
+                                                    vec!["$".into()],
+                                                )),
+                                            };
+                                            if strict {
+                                                return Err(CodecError::EncryptedFrame {
+                                                    message: msg,
+                                                    masked: Box::new(masked),
+                                                });
+                                            }
+                                            self.warn_once(format!("decode {}", frame.id), msg);
+                                            return Ok(Some(masked));
+                                        }
+                                        if strict {
+                                            return Err(CodecError::Decode(msg));
+                                        }
+                                        self.warn_once(format!("decode {}", frame.id), msg);
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            if strict {
-                                return Err(CodecError::Decode(format!(
-                                    "{what} of topic {topic} references schema {}: {e}",
-                                    frame.id
-                                )));
-                            }
-                            self.warn_once(
+                            Err(e) => {
+                                if strict {
+                                    return Err(CodecError::Decode(format!(
+                                        "{what} of topic {topic} references schema {}: {e}",
+                                        frame.id
+                                    )));
+                                }
+                                self.warn_once(
                                 format!("lookup {}", frame.id),
                                 format!(
                                     "{what}s of topic {topic} look Schema Registry framed (schema {}), but the lookup failed: {e}",
                                     frame.id
                                 ),
                             );
+                            }
                         }
-                    },
+                    }
                     None if strict && local.is_none() => {
                         return Err(CodecError::Usage(format!(
                             "{what} of topic {topic} is Schema Registry framed (schema {}), but no schema registry is configured; set schema-registry-url for the cluster or pass --schema-registry URL",
@@ -388,28 +659,42 @@ impl Decoder {
                     None => {}
                 }
                 // Local Protobuf for framed payloads (e.g. registry unreachable).
-                if let Some(desc) = local
-                    && let Ok((_, rest)) = wire::read_message_indexes(frame.payload)
-                    && let Ok(value) = protobuf::decode(desc, rest)
-                {
-                    let id = match frame.id {
-                        SchemaId::Id(i) => (Some(i), None),
-                        SchemaId::Guid(g) => (None, Some(g.to_string())),
-                    };
-                    return Ok(Some(Decoded {
-                        value,
-                        schema: Some(SchemaRef {
-                            format: SchemaType::Protobuf,
-                            id: id.0,
-                            guid: id.1,
-                            subject: None,
-                            version: None,
-                            context: None,
-                            source: SchemaSource::Local,
-                            message_type: Some(desc.full_name().to_string()),
-                            encrypted: Vec::new(),
-                        }),
-                    }));
+                if let Some(desc) = local {
+                    if frame.source != IdSource::Header {
+                        check_local_header()?;
+                    }
+                    let decoded = frame
+                        .protobuf_parts()
+                        .map_err(|e| e.to_string())
+                        .and_then(|(_, rest)| protobuf::decode(desc, rest));
+                    // A payload prefix might be coincidental. A recognized ID
+                    // header must never be downgraded to unframed local data.
+                    if let Err(e) = &decoded
+                        && frame.source == IdSource::Header
+                    {
+                        return Err(CodecError::Decode(format!(
+                            "{what} of topic {topic} with schema header {} is not a framed {}: {e}",
+                            frame.id,
+                            desc.full_name()
+                        )));
+                    }
+                    if let Ok(value) = decoded {
+                        let (id, guid) = frame_identity(frame.id, None);
+                        return Ok(Some(Decoded {
+                            value,
+                            schema: Some(SchemaRef {
+                                format: SchemaType::Protobuf,
+                                id,
+                                guid,
+                                subject: None,
+                                version: None,
+                                context: None,
+                                source: SchemaSource::Local,
+                                message_type: Some(desc.full_name().to_string()),
+                                encrypted: Vec::new(),
+                            }),
+                        }));
+                    }
                 }
                 if self.registry.is_none() {
                     self.warn_once(
@@ -447,6 +732,7 @@ impl Decoder {
         }
 
         if let Some(desc) = local {
+            check_local_header()?;
             return protobuf::decode(desc, bytes)
                 .map(|value| {
                     Some(Decoded {
@@ -475,101 +761,263 @@ impl Decoder {
     }
 
     fn cached_entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
-        lock(&self.entries)
-            .get(&schema_key(id))
+        let cached = lock(&self.entries)
+            .get(&id)
+            .and_then(|cell| cell.get())
             .cloned()
-            .unwrap_or_else(
-                || Err("schema was not loaded (Decoder::prepare was not called)".into()),
-            )
-    }
-
-    async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
-        let key = schema_key(id);
-        if let Some(hit) = lock(&self.entries).get(&key) {
-            return hit.clone();
-        }
-        let result = self.load(id).await.map(Arc::new).map_err(|e| e.to_string());
-        lock(&self.entries).insert(key, result.clone());
-        result
-    }
-
-    async fn load(&self, id: SchemaId) -> Result<Entry, CodecError> {
-        let Some(reg) = &self.registry else {
-            return Err(CodecError::Usage("no schema registry configured".into()));
-        };
-        let (context, schema) = match id {
-            SchemaId::Id(i) => reg.schema_by_id_any_context(i).await?,
-            SchemaId::Guid(g) => (DEFAULT_CONTEXT.to_string(), reg.schema_by_guid(g).await?),
-        };
-        let compiled = Compiled::from_registry(
-            reg,
-            schema.schema_type,
-            &schema.schema,
-            &schema.references,
-            &context,
-            &id.to_string(),
-        )
-        .await?;
-        let (num, guid) = match id {
-            SchemaId::Id(i) => (Some(i), schema.guid.clone()),
-            SchemaId::Guid(g) => (schema.id, Some(g.to_string())),
-        };
-        let contract = if schema.rule_set.is_some() {
-            let refs = reg.resolve_references(&schema.references, &context).await?;
-            let texts: Vec<&str> = refs.iter().map(|r| r.info.schema.as_str()).collect();
-            match &compiled {
-                Compiled::Protobuf(p) => Contract::of_protobuf(&schema, p.file().parent_pool()),
-                _ => Contract::of(&schema, &texts),
+            .unwrap_or_else(|| {
+                Err(LoadFailure {
+                    message: "schema was not loaded (Decoder::prepare was not called)".into(),
+                    fallback: None,
+                })
+            });
+        // A successful preparation can become stale, including during the
+        // subsequent subject lookup. Failure never bypasses protection learned
+        // for an earlier denied, missing or now-disputed entry.
+        let fallback = if let Some(reg) = &self.registry {
+            let entry = cached.as_deref().ok();
+            let failed = cached.as_ref().err().and_then(|e| e.fallback.as_deref());
+            let conflict = entry.and_then(|e| e.check(reg).err());
+            let stale = conflict.is_some() || failed.is_some_and(|r| reg.check_numeric(r).is_err());
+            let mask = lock(&self.aliases).fallback(id, entry, failed, reg, stale);
+            if mask.is_none()
+                && let Some(error) = conflict
+            {
+                return Err(error.to_string());
             }
+            mask
         } else {
             None
         };
-        if let Some(c) = &contract {
-            self.warn_once(
-                format!("encrypted {id}"),
-                format!(
-                    "schema {id} has data-contract encryption rules ({}); {} shown as {ENCRYPTED}, kaf does not decrypt",
-                    if c.payload { "whole payload".to_string() } else { c.fields.join(", ") },
-                    if c.payload { "values are" } else { "those fields are" },
-                ),
-            );
+        let (entry, reason) = match fallback {
+            Some(masked) => (
+                Arc::new(masked),
+                "incomplete or conflicting protection information",
+            ),
+            None => (
+                cached.map_err(|e| e.message)?,
+                "data-contract encryption rules",
+            ),
+        };
+        // References and aliases can invalidate the compiled field selection
+        // even before the first decode. Announce only the effective mask.
+        if let Some(c) = &entry.contract {
+            self.warn_once_with(format!("encrypted {id}"), || {
+                let scope = if c.payload {
+                    "the whole payload".into()
+                } else {
+                    c.fields
+                        .iter()
+                        .map(|p| p.escape_debug().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!("schema {id} has {reason}; kaf masks {scope} as {ENCRYPTED} and does not decrypt")
+            });
         }
+        Ok(entry)
+    }
+
+    async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, LoadFailure> {
+        let cell = lock(&self.entries).entry(id).or_default().clone();
+        cell.get_or_init(|| async {
+            let mut fallback = None;
+            let error = match self.load(id, &mut fallback).await {
+                Ok(entry) => return Ok(Arc::new(entry)),
+                Err(error) => error,
+            };
+            // The root binding set can exceed the reference budget before
+            // compilation. Preserve the same whole-side mask and redacted
+            // diagnostic as exhaustion deeper in the dependency walk.
+            if matches!(error, CodecError::Registry(RegistryError::ReferenceLimit))
+                && let Some(reg) = &self.registry
+                && let Some(mut mask) =
+                    lock(&self.aliases).fallback(id, None, fallback.as_ref(), reg, false)
+            {
+                mask.compiled = Prepared::PreparationFailed(None);
+                return Ok(Arc::new(mask));
+            }
+            Err(LoadFailure {
+                message: error.to_string(),
+                fallback: fallback.map(Arc::new),
+            })
+        })
+        .await
+        .clone()
+    }
+
+    async fn load(
+        &self,
+        id: SchemaId,
+        fallback: &mut Option<NumericRead>,
+    ) -> Result<Entry, CodecError> {
+        let Some(reg) = &self.registry else {
+            return Err(CodecError::Usage("no schema registry configured".into()));
+        };
+        let (context, schema, verified) = match id {
+            SchemaId::Id(i) => {
+                let mut read = reg.numeric_read(reg.context(), i)?;
+                let result = reg.read_with_fallback(&mut read).await;
+                if read.context != reg.context() {
+                    *fallback = Some(read.clone());
+                }
+                let mut schema = result?;
+                let context = read.context.clone();
+                let verified = Compiled::verify_numeric(reg, &read, Arc::make_mut(&mut schema))
+                    .await
+                    .map(|()| Some(read));
+                (context, schema, verified)
+            }
+            SchemaId::Guid(g) => {
+                let mut schema = reg.schema_by_guid(g).await?;
+                let mut ctx = reg.context().to_owned();
+                let verified =
+                    Compiled::verify_guid(reg, g, Arc::make_mut(&mut schema), false, &mut ctx)
+                        .await;
+                (ctx, schema, verified)
+            }
+        };
+        let protected = Contract::enabled(schema.rule_set.as_ref());
+        let mut failure = Prepared::Unverified;
+        let prepared = async {
+            let numeric = verified?;
+            // A global lookup may already have outlived its numeric reply.
+            if let Some(read) = &numeric {
+                reg.check_numeric(read)?;
+            }
+            failure = Prepared::PreparationFailed(numeric.clone());
+            let (refs, pins) = reg.resolve_tracked(&schema.references, &context).await?;
+            let compiled =
+                Compiled::compile(schema.schema_type, &schema.schema, &refs, &id.to_string())?;
+            let contract = if protected {
+                let mask = match &compiled {
+                    Compiled::Protobuf(p) => Contract::of_protobuf(&schema, p.file().parent_pool()),
+                    _ => {
+                        let named: Vec<_> = refs
+                            .iter()
+                            .map(|r| (r.name.as_str(), r.info.schema.as_str()))
+                            .collect();
+                        Contract::of_named(&schema, &named)
+                    }
+                };
+                Some(mask.unwrap_or_else(Contract::whole))
+            } else {
+                None
+            };
+            let dependencies = if contract.as_ref().is_some_and(|mask| !mask.payload) {
+                MaskDependencies::new(&refs)
+            } else {
+                MaskDependencies::default()
+            };
+            // Commit the alias only after the final dependency read and
+            // compilation. Failed lookups still contribute masking evidence.
+            failure = Prepared::Unverified;
+            let pins = reg
+                .confirm_codec(&context, numeric.as_ref(), pins, &schema, refs)
+                .inspect_err(|error| {
+                    // A disputed import invalidates the field selection just
+                    // as it would on reuse. Do not retain even a masked alias.
+                    if matches!(error, RegistryError::WriterConflict(_))
+                        && contract.as_ref().is_some_and(|mask| !mask.payload)
+                    {
+                        failure = Prepared::Disputed;
+                    }
+                })?;
+            let writer = VerifiedCodec {
+                compiled,
+                numeric,
+                pins,
+            };
+            Ok::<_, CodecError>((Arc::new(writer), contract, dependencies))
+        }
+        .await;
+        lock(&self.aliases).observe(
+            id,
+            &schema,
+            &context,
+            prepared.as_ref().ok().map(|(writer, _, _)| writer),
+        );
+        let (num, guid) = frame_identity(id, prepared.is_ok().then_some(&schema));
+        let (compiled, contract, dependencies) = match prepared {
+            Ok((writer, contract, deps)) => (Prepared::Ready(writer), contract, deps),
+            Err(_) if protected => (
+                failure,
+                Some(Contract::whole()),
+                MaskDependencies::default(),
+            ),
+            Err(e) => return Err(e),
+        };
         Ok(Entry {
+            format: schema.schema_type,
             compiled,
             contract,
+            has_metadata: schema.metadata.is_some(),
+            dependencies,
             context,
             id: num,
             guid,
         })
     }
 
-    fn decode_with(&self, entry: &Entry, payload: &[u8]) -> Result<Decoding, String> {
-        if let Some(c) = entry.contract.as_ref().filter(|c| c.payload) {
-            // Ciphertext: nothing to decode.
-            let mut v = Json::Null;
-            let encrypted = c.mask(&mut v);
-            let message_type = match &entry.compiled {
-                Compiled::Protobuf(p) => wire::read_message_indexes(payload)
-                    .ok()
-                    .and_then(|(i, _)| p.message_for_indexes(&i).ok())
-                    .map(|m| m.full_name().to_string()),
-                _ => None,
-            };
-            return Ok((v, message_type, encrypted));
-        }
-        let (mut value, message_type) = match &entry.compiled {
-            Compiled::Avro(a) => a.decode(payload, self.opts.avro_json).map(|v| (v, None))?,
-            Compiled::Protobuf(p) => {
-                let (indexes, rest) =
-                    wire::read_message_indexes(payload).map_err(|e| e.to_string())?;
-                let desc = p.message_for_indexes(&indexes)?;
-                protobuf::decode(&desc, rest).map(|v| (v, Some(desc.full_name().to_string())))?
+    fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
+        let compiled = match &entry.compiled {
+            Prepared::Ready(writer) => &writer.compiled,
+            Prepared::Unverified | Prepared::MaskedAlias(_) => return Err(VERIFY_FAILURE.into()),
+            Prepared::PreparationFailed(_) => return Err("cannot prepare protected writer schema; check schema syntax and access to its references".into()),
+            Prepared::Disputed => return Ok((Json::String(ENCRYPTED.into()), None, vec!["$".into()])),
+        };
+        let payload = frame.payload;
+        let encrypted_payload = entry.contract.as_ref().is_some_and(|c| c.payload);
+        // Validators and decoders may include offending values in errors. Drop
+        // those details before they reach warnings, tracing or strict callers.
+        let payload_error = |error: String| {
+            if entry.contract.is_some() {
+                "protected payload failed decoding or validation; check the writer schema"
+                    .to_string()
+            } else {
+                error
             }
+        };
+        if !frame.header_indexes.is_empty() && !matches!(compiled, Compiled::Protobuf(_)) {
+            return Err("unexpected bytes after a non-Protobuf schema header ID".into());
+        }
+        let (mut value, message_type) = match compiled {
+            Compiled::Protobuf(p) => {
+                let selected = frame
+                    .protobuf_parts()
+                    .map_err(|e| e.to_string())
+                    .and_then(|(indexes, rest)| Ok((p.message_for_indexes(&indexes)?, rest)));
+                if encrypted_payload {
+                    // Validate public indexes. With older ID-only framing, the
+                    // indexes themselves may be inside the encrypted payload.
+                    let message_type = match selected {
+                        Ok((desc, _)) => Some(desc.full_name().to_string()),
+                        Err(e) if !frame.header_indexes.is_empty() => return Err(e),
+                        Err(_) => None,
+                    };
+                    (Json::Null, message_type)
+                } else {
+                    let (desc, rest) = if frame.header_indexes.is_empty() {
+                        selected.map_err(payload_error)?
+                    } else {
+                        selected?
+                    };
+                    let v = protobuf::decode_message(&desc, rest, entry.contract.is_some())
+                        .map_err(payload_error)?;
+                    (v, Some(desc.full_name().to_string()))
+                }
+            }
+            _ if encrypted_payload => (Json::Null, None),
+            Compiled::Avro(a) => (
+                a.decode(payload, self.opts.avro_json)
+                    .map_err(payload_error)?,
+                None,
+            ),
             Compiled::Json(j) => {
-                let v = json_schema::decode(payload)?;
+                let v = json_schema::decode(payload).map_err(payload_error)?;
                 // Validate the ciphertext as written: it is what the schema describes.
                 if self.opts.validate {
-                    j.validate(&v)?;
+                    j.validate(&v).map_err(payload_error)?;
                 }
                 (v, None)
             }
@@ -583,14 +1031,26 @@ impl Decoder {
     }
 
     async fn load_subjects(&self, entry: &Entry) {
-        if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
-        {
-            let key = (entry.context.clone(), id);
-            if lock(&self.subjects).contains_key(&key) {
+        if let (true, Some(read), Some(reg)) = (
+            self.opts.resolve_subjects,
+            entry.subject_read(),
+            &self.registry,
+        ) {
+            let Some(cell) = lock(&self.subjects).lookup(reg, read) else {
                 return;
-            }
-            let fetched = reg.subjects_for_id(&entry.context, id).await.ok();
-            lock(&self.subjects).insert(key, fetched);
+            };
+            // A stale dependency proof is not a failed subject request. Let
+            // another frame with current pins initialize the same revision.
+            let _ = cell
+                .get_or_try_init(|| async {
+                    entry.check(reg)?;
+                    match reg.tracked_owners(&read.context, read.id).await {
+                        // Don't make a malformed list a permanent cache miss.
+                        Err(e @ RegistryError::InvalidResponse { .. }) => Err(e),
+                        result => Ok(result.ok()),
+                    }
+                })
+                .await;
         }
     }
 
@@ -604,7 +1064,7 @@ impl Decoder {
         encrypted: Vec<String>,
     ) -> SchemaRef {
         let mut r = SchemaRef {
-            format: entry.compiled.schema_type(),
+            format: entry.format,
             id: entry.id,
             guid: entry.guid.clone(),
             subject: None,
@@ -614,20 +1074,25 @@ impl Decoder {
             message_type,
             encrypted,
         };
-        let refs = entry.id.and_then(|id| {
-            lock(&self.subjects)
-                .get(&(entry.context.clone(), id))
-                .cloned()
-                .flatten()
-        });
-        if let Some(refs) = refs {
+        // A conflict can arrive while a lookup is running or after the
+        // cell was filled. Never borrow another revision's result or failure.
+        let cell = entry
+            .subject_read()
+            .and_then(|read| lock(&self.subjects).cached(read));
+        if let Some((revision, cell)) = cell
+            && let Some(Some(refs)) = cell.get()
+            && let Some(reg) = &self.registry
+            && entry.check(reg).is_ok()
+        {
             let want = format!("{topic}-{}", if is_key { "key" } else { "value" });
             let pick = refs
                 .iter()
                 .filter(|v| Subject::parse(&v.subject, None).name == want)
                 .max_by_key(|v| v.version)
                 .or_else(|| refs.first());
-            if let Some(p) = pick {
+            if let Some(p) = pick
+                && reg.subjects_revision(&entry.context) == revision
+            {
                 r.subject = Some(p.subject.clone());
                 r.version = Some(p.version);
             }
@@ -642,17 +1107,15 @@ impl Decoder {
     }
 
     fn warn_once(&self, key: String, message: String) {
+        self.warn_once_with(key, || message);
+    }
+
+    fn warn_once_with(&self, key: String, message: impl FnOnce() -> String) {
         if lock(&self.warned).insert(key) {
+            let message = message();
             tracing::warn!("{message}");
             lock(&self.warnings).push(message);
         }
-    }
-}
-
-fn schema_key(id: SchemaId) -> SchemaKey {
-    match id {
-        SchemaId::Id(i) => SchemaKey::Id(i),
-        SchemaId::Guid(g) => SchemaKey::Guid(g),
     }
 }
 

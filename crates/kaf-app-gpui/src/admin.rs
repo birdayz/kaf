@@ -12,6 +12,10 @@ use kaf_core::client::{Client, GroupDescription, LagBasis, OffsetPlan, OffsetTar
 use kaf_core::codec::registry::RegistryError;
 use kaf_core::codec::{RegistryClient, Subject, Version};
 use kaf_core::plans::PlanStore;
+use kaf_core::profile::Profile;
+use kaf_core::record::partitioner::Strategy;
+use kaf_core::schema_admin::SettingKind;
+use kaf_core::schema_registry::{display_metadata, display_rules};
 use tokio::sync::mpsc;
 
 use crate::model::*;
@@ -675,6 +679,76 @@ async fn delete_group_inner(ctx: &Ctx, group: &str) -> Result<String, String> {
     Ok(format!("Deleted group {group}"))
 }
 
+pub async fn produce(ctx: Ctx, profile: Option<Profile>, req: u64, draft: Produce) {
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        send_record(&ctx, profile.as_ref(), draft),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err("Timed out. Check the topic before retrying: delivery is unknown.".into())
+    });
+    let _ = ctx
+        .tx
+        .send(Msg::Produced {
+            cluster: ctx.cluster,
+            req,
+            result,
+        })
+        .await;
+}
+
+async fn send_record(
+    ctx: &Ctx,
+    profile: Option<&Profile>,
+    mut draft: Produce,
+) -> Result<String, String> {
+    if ctx.read_only || profile.is_some_and(|p| p.cluster.read_only) {
+        return Err(read_only_error(ctx));
+    }
+    let profile = profile.ok_or("Choose a real cluster to produce records.")?;
+    let client = ctx.client.as_ref().ok_or_else(not_connected)?;
+    if draft.record.key.is_none() && draft.record.value.is_none() {
+        return Err("A tombstone needs a key.".into());
+    }
+    let (registry, options) = if draft.encoding.uses_registry() {
+        (
+            Some(registry_of(ctx).map_err(|e| e.message)?),
+            profile.encoder_options().map_err(|e| e.to_string())?,
+        )
+    } else {
+        (None, Default::default())
+    };
+    draft
+        .encoding
+        .encode(registry, options, &draft.topic, &mut draft.record)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Partition the encoded key including its wire prefix (RFC 0006).
+    let strategy: Strategy = profile
+        .cluster
+        .partitioner
+        .as_deref()
+        .unwrap_or("java")
+        .parse::<Strategy>()
+        .map_err(|e| e.to_string())?;
+    let producer = client
+        .producer(&kaf_core::client::ProducerOptions {
+            partitioner: strategy.record_partitioner(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let delivered = async { producer.enqueue(&draft.topic, draft.record).await?.await }.await;
+    let _ = producer.close().await;
+    let d = delivered.map_err(|e| e.to_string())?;
+    let mut message = format!("Produced to {} · partition {}", draft.topic, d.partition);
+    if d.offset >= 0 {
+        message.push_str(&format!(" · offset {}", d.offset));
+    }
+    Ok(message)
+}
+
 // ---- schemas -----------------------------------------------------------------
 
 /// What went wrong, in the user's terms: unreachable, auth, server error, not a
@@ -716,6 +790,14 @@ fn registry_failure(e: &RegistryError, r: &RegistryClient) -> Failure {
                 format!("The registry at {url} is up but failing; try again in a moment."),
                 "Check the registry's logs, or its Kafka storage topic.".to_string(),
             ],
+        ),
+        RegistryError::Api {
+            status: 404,
+            code: Some(40401),
+            ..
+        } => (
+            FailureKind::Error,
+            vec!["Check the subject and context.".into()],
         ),
         RegistryError::Api { status: 404, .. } => (
             FailureKind::Error,
@@ -795,7 +877,28 @@ fn registry_of(ctx: &Ctx) -> Result<Arc<RegistryClient>, Failure> {
     }
 }
 
-pub async fn list_subjects(ctx: Ctx, context: Option<String>) {
+pub async fn schema_action(ctx: Ctx, req: u64, action: kaf_core::schema_admin::SchemaAction) {
+    let result = if ctx.synth.is_some() {
+        Err("Choose a real cluster to use schema actions.".into())
+    } else if ctx.read_only && action.kind.writes_registry() {
+        Err(read_only_error(&ctx))
+    } else {
+        match registry_of(&ctx) {
+            Ok(r) => action.execute(&r, ctx.read_only).await,
+            Err(f) => Err(f.message),
+        }
+    };
+    let _ = ctx
+        .tx
+        .send(Msg::SchemaResult {
+            cluster: ctx.cluster,
+            req,
+            result,
+        })
+        .await;
+}
+
+pub async fn list_subjects(ctx: Ctx, req: u64, context: Option<String>) {
     let started = Instant::now();
     let result = list_subjects_inner(&ctx, context.as_deref())
         .await
@@ -807,6 +910,7 @@ pub async fn list_subjects(ctx: Ctx, context: Option<String>) {
         .tx
         .send(Msg::Subjects {
             cluster: ctx.cluster,
+            req,
             context,
             result,
         })
@@ -828,11 +932,19 @@ async fn list_subjects_inner(
     let fail = |e: RegistryError| registry_failure(&e, &r);
     let mut subjects = r.subjects(context, false).await.map_err(fail)?;
     subjects.sort();
+    // Settings for a named context live on its root (:.ctx:). All and the
+    // default context use the global endpoints. Some registries return 404
+    // for an unset root despite defaultToGlobal; never fall back on denial.
+    let root = context
+        .map(Subject::context_root)
+        .filter(|s| !s.is_default_context());
+    let compatibility = SettingKind::Compat.effective(&r, root.as_ref()).await.ok();
+    let mode = SettingKind::Mode.effective(&r, root.as_ref()).await.ok();
     Ok(SubjectsSnapshot {
         url: r.url(),
         subjects,
-        compatibility: r.compatibility_level(None, true).await.ok(),
-        mode: r.mode(None, true).await.ok(),
+        compatibility,
+        mode,
         contexts: r.contexts().await.unwrap_or_default(),
         elapsed: Duration::ZERO,
     })
@@ -892,9 +1004,15 @@ pub async fn enrich_subjects(ctx: Ctx, names: Vec<String>, generation: u64) {
     }
 }
 
-pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool) {
+pub async fn subject_detail(
+    ctx: Ctx,
+    req: u64,
+    name: String,
+    show_deleted: bool,
+    want: Option<i32>,
+) {
     let started = Instant::now();
-    let result = subject_detail_inner(&ctx, &name, show_deleted)
+    let result = subject_detail_inner(&ctx, &name, show_deleted, want)
         .await
         .map(|mut d| {
             d.elapsed = started.elapsed();
@@ -904,19 +1022,49 @@ pub async fn subject_detail(ctx: Ctx, name: String, show_deleted: bool) {
         .tx
         .send(Msg::SubjectDetail {
             cluster: ctx.cluster,
+            req,
             name,
             result,
         })
         .await;
 }
 
-/// Versions loaded per subject (newest); older ones stay in the registry.
+async fn reverse_ids(
+    registry: &RegistryClient,
+    subject: &Subject,
+    version: i32,
+) -> Result<Vec<i32>, Failure> {
+    registry
+        .referenced_by(subject, Version::Number(version))
+        .await
+        .map_err(|e| registry_failure(&e, registry))
+}
+
+pub async fn referenced_by(ctx: Ctx, req: u64, name: String, version: i32) {
+    let result = match registry_of(&ctx) {
+        Ok(r) => reverse_ids(&r, &Subject::parse(&name, None), version).await,
+        Err(f) => Err(f),
+    };
+    let _ = ctx
+        .tx
+        .send(Msg::ReferencedBy {
+            cluster: ctx.cluster,
+            req,
+            name,
+            version,
+            result,
+        })
+        .await;
+}
+
+/// Number of recent versions shown alongside an optional pinned writer.
 const MAX_VERSIONS: usize = 60;
 
 async fn subject_detail_inner(
     ctx: &Ctx,
     name: &str,
     show_deleted: bool,
+    want: Option<i32>,
 ) -> Result<SubjectDetail, Failure> {
     if let Some(s) = &ctx.synth {
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -931,24 +1079,49 @@ async fn subject_detail_inner(
         });
     }
     let r = registry_of(ctx)?;
-    let fail = |e: RegistryError| registry_failure(&e, &r);
+    let fail = |e: RegistryError| {
+        let mut failure = registry_failure(&e, &r);
+        if e.is_subject_not_found() {
+            failure.hints.push(if show_deleted {
+                "The subject may have been permanently deleted.".into()
+            } else {
+                "Use Show deleted to include soft-deleted versions.".into()
+            });
+        }
+        failure
+    };
     let subject = Subject::parse(name, None);
-    let mut live = r.versions(&subject, false).await.map_err(fail)?;
+    let mut live = match r.versions(&subject, false).await {
+        // After the last soft delete Confluent reports subject-not-found on
+        // the active route. The deleted-inclusive read below is authoritative.
+        Err(e) if show_deleted && e.is_subject_not_found() => Vec::new(),
+        result => result.map_err(fail)?,
+    };
     live.sort_unstable();
     let mut all = live.clone();
     if show_deleted {
         all = r.versions(&subject, true).await.map_err(fail)?;
         all.sort_unstable();
     }
+    // Resolve incoming IDs only for the requested writer. Other versions'
+    // incoming IDs load on selection, not for the entire history window.
+    let selected = want.or_else(|| all.last().copied());
     let skip = all.len().saturating_sub(MAX_VERSIONS);
+    // Resolve Previous against the full sorted list, not version - 1 (deleted
+    // versions) or the preceding visible row (a pin may be far older).
+    let visible = |i: usize| i >= skip || want == Some(all[i]);
     let mut versions = Vec::new();
-    for n in &all[skip..] {
-        let deleted = !live.contains(n);
+    let mut extra_previous = HashMap::new();
+    for (i, n) in all.iter().enumerate() {
+        if !visible(i) && !visible(i + 1) {
+            continue;
+        }
+        let deleted = live.binary_search(n).is_err();
         let v = r
             .version(&subject, Version::Number(*n), deleted)
             .await
             .map_err(fail)?;
-        versions.push(SchemaVersion {
+        let row = SchemaVersion {
             version: v.version,
             id: v.id,
             format: v.schema_type.as_str().to_string(),
@@ -956,24 +1129,51 @@ async fn subject_detail_inner(
             references: v
                 .references
                 .iter()
-                .map(|x| (x.name.clone(), x.subject.clone(), x.version))
+                .map(|x| {
+                    (
+                        x.name.clone(),
+                        Subject::parse(&x.subject, Some(&subject.context)).qualified(),
+                        x.version,
+                    )
+                })
                 .collect(),
+            referenced_by: if selected == Some(*n) {
+                ReverseReferences::Loaded(reverse_ids(&r, &subject, *n).await)
+            } else {
+                ReverseReferences::Unrequested
+            },
+            contract: serde_json::to_string_pretty(&serde_json::json!({
+                "subject": subject.qualified(), "version": v.version, "id": v.id, "guid": v.guid,
+                "references": v.references,
+                "metadata": v.metadata.as_ref().map(display_metadata),
+                "ruleSet": v.rule_set.as_ref().map(display_rules),
+            }))
+            .unwrap_or_default()
+            .into(),
             deleted,
-        });
+        };
+        if visible(i) {
+            versions.push(row);
+        } else {
+            extra_previous.insert(all[i + 1], row);
+        }
     }
-    let own = r.compatibility_level(Some(&subject), false).await.ok();
+    let (compatibility, compatibility_own) = match SettingKind::Compat.own(&r, Some(&subject)).await
+    {
+        Ok(Some(own)) => (Some(own), true),
+        Ok(None) => (
+            SettingKind::Compat.effective(&r, Some(&subject)).await.ok(),
+            false,
+        ),
+        Err(_) => (None, false),
+    };
     Ok(SubjectDetail {
-        compatibility: match &own {
-            Some(c) => Some(c.clone()),
-            None => r.compatibility_level(Some(&subject), true).await.ok(),
-        },
-        compatibility_own: own.is_some(),
-        mode: r.mode(Some(&subject), true).await.ok(),
+        compatibility,
+        compatibility_own,
+        mode: SettingKind::Mode.effective(&r, Some(&subject)).await.ok(),
         versions,
-        referenced_by: r
-            .referenced_by(&subject, Version::Latest)
-            .await
-            .unwrap_or_default(),
+        version_count: all.len(),
+        extra_previous,
         elapsed: Duration::ZERO,
     })
 }

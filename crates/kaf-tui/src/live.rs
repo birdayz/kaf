@@ -10,6 +10,8 @@ use kaf_core::codec::{Decoder, DecoderOptions, RegistryClient, Subject, Version}
 use kaf_core::record::decode::{DecoderChain, JsonDecoder};
 use kaf_core::record::{Bytes, Header};
 use kaf_core::record_codec::SchemaDecoder;
+use kaf_core::schema_admin::SettingKind;
+use kaf_core::schema_registry::{display_metadata, display_rules};
 
 use crate::model::{
     ConfigRow, ConsumerRow, Failure, GroupDetail, GroupOffsetRow, GroupRow, GroupState, MemberRow,
@@ -278,16 +280,23 @@ fn registry_failure(e: &RegistryError, registry: &RegistryClient) -> Failure {
             "Run `kaf doctor` to see which step fails.".into(),
         ]
     } else if e.is_not_found() {
-        vec![format!(
-            "Is {url} a Schema Registry? Check schema-registry-url."
-        )]
+        vec!["Check the registry URL, context, subject and version.".into()]
     } else {
         vec![
             format!("Is the Schema Registry at {url} reachable?"),
             "Check schema-registry-url and credentials in ~/.kaf/config.".into(),
         ]
     };
-    Failure::error(e.to_string(), hints)
+    // Registry response bodies may echo sensitive contract properties.
+    let message = match e {
+        RegistryError::Api { status, code, .. } => {
+            let code = code.map_or_else(String::new, |c| format!(", error {c}"));
+            format!("Schema Registry request failed (HTTP {status}{code}).")
+        }
+        RegistryError::InvalidResponse { .. } => "Unexpected Schema Registry response.".into(),
+        _ => e.to_string(),
+    };
+    Failure::error(message, hints)
 }
 
 fn no_registry(error: Option<&str>) -> Failure {
@@ -309,18 +318,40 @@ fn no_registry(error: Option<&str>) -> Failure {
 pub async fn schemas(
     registry: Option<&RegistryClient>,
     error: Option<&str>,
+    selected: Option<&str>,
 ) -> Result<SchemasView, Failure> {
+    use kaf_core::codec::subject::parse_context;
     let r = registry.ok_or_else(|| no_registry(error))?;
-    let mut subjects = r
-        .subjects(None, false)
-        .await
-        .map_err(|e| registry_failure(&e, r))?;
-    subjects.sort();
+    let context = parse_context(selected.unwrap_or_else(|| r.context()))
+        .map_err(|e| Failure::error(e, vec![]))?;
+    let scope = (context != ".").then_some(context.as_str());
+    let root = scope.map(Subject::context_root);
+    // Older registries don't implement /contexts; /subjects also avoids a
+    // literal '.' URL segment. Some return qualified names, others local.
+    let (subjects, contexts, compatibility, mode) = tokio::join!(
+        r.subjects(scope, false),
+        r.contexts(),
+        SettingKind::Compat.effective(r, root.as_ref()),
+        SettingKind::Mode.effective(r, root.as_ref())
+    );
+    let mut contexts: BTreeSet<_> = contexts.unwrap_or_default().into_iter().collect();
+    contexts.extend([".".into(), context.clone()]);
+    let mut names = BTreeSet::new();
+    for name in subjects.map_err(|e| registry_failure(&e, r))? {
+        let subject = Subject::parse(&name, scope);
+        if subject.context == context {
+            names.insert(name);
+        } else {
+            contexts.insert(subject.context);
+        }
+    }
     Ok(SchemasView {
         url: r.url(),
-        subjects,
-        compatibility: r.compatibility_level(None, true).await.ok(),
-        mode: r.mode(None, true).await.ok(),
+        context,
+        contexts: contexts.into_iter().collect(),
+        subjects: names.into_iter().collect(),
+        compatibility: compatibility.ok(),
+        mode: mode.ok(),
     })
 }
 
@@ -331,15 +362,27 @@ pub async fn subject(
     registry: Option<&RegistryClient>,
     error: Option<&str>,
     name: &str,
+    pin: Option<i32>,
 ) -> Result<SubjectDetail, Failure> {
     let r = registry.ok_or_else(|| no_registry(error))?;
     let subject = Subject::parse(name, None);
     let fail = |e: RegistryError| registry_failure(&e, r);
     let mut numbers = r.versions(&subject, false).await.map_err(fail)?;
     numbers.sort_unstable();
-    let skip = numbers.len().saturating_sub(MAX_VERSIONS);
-    let mut versions = Vec::with_capacity(numbers.len() - skip);
-    for n in &numbers[skip..] {
+    // Keep an old chip's writer and its actual predecessor in the window,
+    // without chasing every version or silently substituting the latest.
+    let mut skip = numbers.len().saturating_sub(MAX_VERSIONS);
+    if let Some(version) = pin {
+        let index = numbers.binary_search(&version).map_err(|_| {
+            Failure::error(
+                format!("Version {version} of {name} isn't available."),
+                vec!["Browse the subject in Schemas (3) for its active versions.".into()],
+            )
+        })?;
+        skip = skip.min(index.saturating_sub(1));
+    }
+    let mut versions = Vec::with_capacity(MAX_VERSIONS);
+    for n in numbers.iter().skip(skip).take(MAX_VERSIONS) {
         let v = r
             .version(&subject, Version::Number(*n), false)
             .await
@@ -349,13 +392,24 @@ pub async fn subject(
             id: v.id,
             format: v.schema_type.as_str().to_string(),
             schema: v.schema.clone(),
-            references: v.references.len(),
+            guid: v.guid.clone(),
+            references: v
+                .references
+                .iter()
+                .map(|reference| {
+                    let target = Subject::parse(&reference.subject, Some(&subject.context));
+                    format!("{} → {target}@{}", reference.name, reference.version)
+                })
+                .collect(),
+            metadata: v.metadata.as_ref().map(display_metadata),
+            rule_set: v.rule_set.as_ref().map(display_rules),
         });
     }
     Ok(SubjectDetail {
         name: name.to_string(),
-        compatibility: r.compatibility_level(Some(&subject), true).await.ok(),
-        mode: r.mode(Some(&subject), true).await.ok(),
+        latest: numbers.last().copied(),
+        compatibility: SettingKind::Compat.effective(r, Some(&subject)).await.ok(),
+        mode: SettingKind::Mode.effective(r, Some(&subject)).await.ok(),
         versions,
     })
 }
@@ -368,13 +422,27 @@ fn bytes(s: &str) -> Bytes {
 
 pub type Plans = kaf_core::plans::PlanStore<client::OffsetPlan>;
 
-pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Failure> {
+pub async fn mutate(l: &crate::source::Live, m: Mutation) -> Result<String, Failure> {
+    let read_only = l.profile.cluster.read_only;
+    if read_only && !matches!(&m, Mutation::Schema(a) if !a.kind.writes_registry()) {
+        return Err(Failure::error("This cluster is read-only.", vec![]));
+    }
+    let c = &l.client;
     let bootstrap = c.spec().bootstrap.join(",");
     let err = |e: client::Error| failure(&e, &bootstrap);
     match m {
+        Mutation::Schema(action) => {
+            let registry = l
+                .registry
+                .as_deref()
+                .ok_or_else(|| no_registry(l.registry_error.as_deref()))?;
+            action
+                .execute(registry, read_only)
+                .await
+                .map_err(|e| Failure::error(e, vec![]))
+        }
         Mutation::Produce(p) => {
-            let producer = c.producer(&ProducerOptions::default()).await.map_err(err)?;
-            let record = ProduceRecord {
+            let mut record = ProduceRecord {
                 key: p.key.as_deref().map(bytes),
                 value: p.value.as_deref().map(bytes),
                 headers: p
@@ -385,6 +453,39 @@ pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Fai
                 partition: p.partition,
                 ..ProduceRecord::default()
             };
+            let options = if p.encoding.uses_registry() {
+                l.profile
+                    .encoder_options()
+                    .map_err(|e| Failure::error(e.to_string(), vec![]))?
+            } else {
+                Default::default()
+            };
+            // Validate and serialize both sides before opening a producer. The
+            // partitioner hashes the final framed key (RFC 0006, audit P3).
+            p.encoding
+                .encode(l.registry.clone(), options, &p.topic, &mut record)
+                .await
+                .map_err(|e| match (&e, l.registry.as_deref()) {
+                    (kaf_core::codec::CodecError::Registry(error), Some(reg)) => {
+                        registry_failure(error, reg)
+                    }
+                    _ => Failure::error(e.to_string(), vec![]),
+                })?;
+            let strategy = l
+                .profile
+                .cluster
+                .partitioner
+                .as_deref()
+                .unwrap_or("java")
+                .parse::<kaf_core::record::partitioner::Strategy>()
+                .map_err(|e| Failure::error(e.to_string(), vec![]))?;
+            let producer = c
+                .producer(&ProducerOptions {
+                    partitioner: strategy.record_partitioner(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(err)?;
             let delivered = async { producer.enqueue(&p.topic, record).await?.await }.await;
             let _ = producer.close().await;
             let d = delivered.map_err(err)?;
@@ -444,7 +545,7 @@ pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Fai
             })
         }
         Mutation::ApplyReset { plan: id } => {
-            let p = plan.take(id).ok_or_else(|| {
+            let p = l.plan.take(id).ok_or_else(|| {
                 Failure::error(
                     "There is no offset plan to apply.",
                     vec!["Preview the reset again with o.".into()],
@@ -484,6 +585,7 @@ pub async fn mutate(c: &Client, plan: &Plans, m: Mutation) -> Result<String, Fai
 /// What the demo backend says it did (it changes nothing).
 pub fn describe_demo(m: &Mutation) -> String {
     match m {
+        Mutation::Schema(_) => "Demo mode does not access files or Schema Registry.".into(),
         Mutation::Produce(p) => format!("Produced to {} [0] @ 1,204,992 (demo)", p.topic),
         Mutation::CreateTopic(t) => format!("Created topic {} (demo)", t.name),
         Mutation::DeleteTopic(n) => format!("Deleted topic {n} (demo)"),
@@ -540,6 +642,160 @@ pub async fn plan_reset(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn scoped_contracts_are_qualified_bounded_and_redacted() {
+        use kaf_core::codec::{RegistryClient, RegistryConfig};
+        use kaf_testkit::registry::{route, serve};
+        use serde_json::json;
+
+        let mut routes = vec![
+            route(
+                "GET",
+                "/contexts",
+                200,
+                r#"[".",".billing",":. :",".other "]"#,
+            ),
+            route(
+                "GET",
+                "/contexts/.billing/subjects",
+                200,
+                r#"["charge",":.billing:tax",":.other:wrong"]"#,
+            ),
+            route("GET", "/subjects", 200, r#"["charge",":.billing:charge"]"#),
+            route(
+                "GET",
+                "/subjects/:.billing:charge/versions",
+                200,
+                &json!((1..=50).collect::<Vec<_>>()).to_string(),
+            ),
+        ];
+        for version in 1..=50 {
+            let response = json!({
+                "subject": ":.billing:charge", "version":version, "id":version, "schemaType":"JSON", "schema":"{}",
+                "guid":"6dc422cd-95ac-4c69-913e-601c5fb00b5f",
+                "references":[{"name":"tax.json","subject":"tax","version":1}],
+                "metadata":{"tags":{"$.id":["PII"]},"properties":{"owner":"team","token":"secret-data"},"sensitive":["token"]},
+                "ruleSet":{"domainRules":[{"name":"mask","kind":"TRANSFORM","type":"ENCRYPT","mode":"WRITEREAD","params":{"key":"secret-data"}}]}
+            });
+            routes.push(route(
+                "GET",
+                &format!("/subjects/:.billing:charge/versions/{version}"),
+                200,
+                &response.to_string(),
+            ));
+        }
+        let mock = serve(routes).await;
+        let mut config = RegistryConfig::new(&mock.url);
+        config.context = ".billing".into();
+        let client = RegistryClient::new(config).unwrap();
+        assert!(
+            super::schemas(Some(&client), None, Some(":. :"))
+                .await
+                .is_err()
+        );
+        assert!(mock.recorded.requests.lock().unwrap().is_empty());
+        let view = super::schemas(Some(&client), None, None).await.unwrap();
+        assert_eq!(view.context, ".billing");
+        assert_eq!(view.contexts, [".", ".billing"]);
+        assert_eq!(view.subjects, [":.billing:charge", ":.billing:tax"]);
+        let default = super::schemas(Some(&client), None, Some("."))
+            .await
+            .unwrap();
+        assert_eq!(default.subjects, ["charge"]);
+        let detail = super::subject(Some(&client), None, &view.subjects[0], Some(3))
+            .await
+            .unwrap();
+        assert_eq!(detail.latest, Some(50));
+        assert_eq!(detail.versions.len(), super::MAX_VERSIONS);
+        let v = &detail.versions[1];
+        assert_eq!(v.version, 3);
+        assert_eq!(v.references, ["tax.json → :.billing:tax@1"]);
+        assert_eq!(v.metadata.as_ref().unwrap()["properties"]["owner"], "team");
+        assert_eq!(
+            v.rule_set.as_ref().unwrap()["domainRules"][0]["type"],
+            "ENCRYPT"
+        );
+        assert!(!format!("{detail:?}").contains("secret-data"));
+        assert!(
+            super::subject(Some(&client), None, &view.subjects[0], Some(51))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn context_settings_fall_back_to_global_only_on_missing_root() {
+        use kaf_core::codec::{RegistryClient, RegistryConfig};
+        use kaf_testkit::registry::{route, serve};
+
+        let common = |ctx: &str| {
+            vec![
+                route("GET", "/contexts", 200, r#"["."]"#),
+                route("GET", &format!("/contexts/{ctx}/subjects"), 200, "[]"),
+                route("GET", "/subjects", 200, "[]"),
+                route(
+                    "GET",
+                    "/config",
+                    200,
+                    r#"{"compatibilityLevel":"BACKWARD"}"#,
+                ),
+                route("GET", "/mode", 200, r#"{"mode":"READWRITE"}"#),
+            ]
+        };
+        // A missing route is not evidence that the context inherits.
+        let mock = serve(common(".unsupported")).await;
+        let client = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+        let view = super::schemas(Some(&client), None, Some(".unsupported"))
+            .await
+            .unwrap();
+        assert_eq!(view.compatibility, None);
+        assert_eq!(view.mode, None);
+
+        // Unset root despite defaultToGlobal: inherit the global values.
+        let mut routes = common(".legacy");
+        routes.push(route(
+            "GET",
+            "/config/:.legacy:",
+            404,
+            r#"{"error_code":40408,"message":"Not configured"}"#,
+        ));
+        routes.push(route(
+            "GET",
+            "/mode/:.legacy:",
+            404,
+            r#"{"error_code":40409,"message":"Not configured"}"#,
+        ));
+        let mock = serve(routes).await;
+        let mut config = RegistryConfig::new(&mock.url);
+        config.context = ".legacy".into();
+        let client = RegistryClient::new(config).unwrap();
+        let view = super::schemas(Some(&client), None, None).await.unwrap();
+        assert_eq!(view.compatibility.as_deref(), Some("BACKWARD"));
+        assert_eq!(view.mode.as_deref(), Some("READWRITE"));
+
+        // Denied root: no fallback, nothing is claimed.
+        let mut routes = common(".private");
+        routes.push(route(
+            "GET",
+            "/config/:.private:",
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        ));
+        routes.push(route(
+            "GET",
+            "/mode/:.private:",
+            403,
+            r#"{"error_code":40301,"message":"denied"}"#,
+        ));
+        let mock = serve(routes).await;
+        let mut config = RegistryConfig::new(&mock.url);
+        config.context = ".private".into();
+        let client = RegistryClient::new(config).unwrap();
+        let view = super::schemas(Some(&client), None, None).await.unwrap();
+        assert_eq!(view.compatibility, None);
+        assert_eq!(view.mode, None);
+    }
+
     #[test]
     fn group_kinds() {
         assert_eq!(super::kind("classic", Some("connect")), "connect");

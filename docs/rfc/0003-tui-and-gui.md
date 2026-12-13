@@ -1,18 +1,18 @@
-# RFC 0003: TUI, native app and design system
+# RFC 0003: TUI, desktop app and design system
 
-- Status: Accepted (desktop preview)
+- Status: Accepted (partially implemented)
 - Created: 2026-12-08
 - Depends on: RFC 0001
 
 ## Summary
 
 The interactive front ends are where kaf 2 wins or loses. `kaf ui` (full-screen
-terminal UI) and the native desktop app must feel **best in class**: fast, smooth,
+terminal UI) and `kaf desktop` (native desktop app) must feel **best in class**: fast, smooth,
 beautiful, and coherent with each other. This RFC defines:
 
 1. a **design system** shared by TUI and app (tokens, layout, motion, copy);
 2. the TUI and its rendering/fidelity requirements;
-3. the native app, its scope, and how the GUI framework is chosen;
+3. the GPUI desktop app, its launch contract and scope;
 4. the shared *browse model* in `kaf-core` both front ends render.
 
 The quality bar is the best tools in their category: Zed, Linear, Raycast and
@@ -38,9 +38,9 @@ These are release blockers, measured in CI or in a review checklist:
 ## Design system (`docs/design/`)
 
 The TUI's source of truth is the set of Rust constants in the `kaf-design` crate
-(`crates/kaf-design/src/tokens.rs`). The desktop preview keeps its
+(`crates/kaf-design/src/tokens.rs`). The desktop app keeps its
 own palette in `kaf-app-gpui/src/theme.rs`, with the same semantic roles but different values;
-it does not depend on `kaf-design`. The preview checks the contrast of text, syntax, pills
+it does not depend on `kaf-design`. The app checks the contrast of text, syntax, pills
 and buttons in its own theme tests, including selection and hover backgrounds. The two
 palettes are changed independently until the app consumes `kaf-design` (then the app palette
 goes away). Changes to tokens are reviewed like API changes.
@@ -71,6 +71,8 @@ goes away). Changes to tokens are reviewed like API changes.
   OFL; type scale of 5 sizes; tabular numerals in tables.
 - **Spacing & shape.** 4 px grid; radii 6/10; one elevation step for popovers.
   TUI: rounded borders, 1-cell padding, focused pane emphasized by border color only.
+- **Brand.** Use the kaf artwork in `assets/brand` in the desktop app and its
+  packages. Choose the wordmark or mark for the surface it sits on.
 - **Iconography.** Lucide in the app. TUI: Unicode by default, Nerd Font glyphs
   opt-in (`ui.icons: nerd`), ASCII fallback.
 - **Motion.** 120–200 ms ease-out for panels and toasts, springs for drag/resize,
@@ -79,9 +81,9 @@ goes away). Changes to tokens are reviewed like API changes.
 - **Copy.** Sentence case, no jargon where a plain word exists, numbers with units,
   destructive actions name the object ("Delete topic orders").
 
-Before any framework code: high-fidelity mocks of the 5 key screens (clusters,
-topics, topic detail, message browser, consumer group) in dark and light, in
-`docs/design/`. Spikes and implementation are judged against these mocks.
+Review clusters, topics, topic detail, the message browser and consumer groups in
+both dark and light themes. See the [desktop screenshots](../gui-spikes/gpui.md#screenshots)
+and the TUI screen renderer below.
 
 ## Shared browse model (`kaf-core::browse`)
 
@@ -181,7 +183,7 @@ from the plan above:
   else JSON. Records live in `kaf-core::browse::RecordBuffer` (100k by default,
   stable sequence numbers, arrival order or sorted insertion by timestamp across
   partitions, `O`). Table: time, partition, offset, key, **schema chip**
-  (`avro #42`), value preview; pane: headers, schema (`S` opens the subject) and
+  (`avro #42`), value preview; pane: headers, schema (`S` for the value, `K` for the key) and
   **foldable JSON** (`tab` focuses the pane; `enter`/space fold, `z`/`Z` fold
   all/none; clicking a marker folds). `s` seeks (`consume --offset` syntax), `P`
   picks partitions, `/` **finds** (matches marked, `n`/`N` jump, wrapping),
@@ -192,8 +194,10 @@ from the plan above:
 - **Schemas.** Subjects (fuzzy filter), then versions (newest first) with the
   schema highlighted (Avro and JSON Schema as JSON, Protobuf with keywords) or, with
   `d`, a line diff against the previous version with 3 lines of context; the
-  registry's and each subject's compatibility level and mode are shown. Without a
-  registry the tab explains how to configure one.
+  registry's and each subject's compatibility level and mode are shown. `C` filters
+  by context without changing the profile; `i` shows the contract. `a` opens
+  the [shared registry actions](0005-schema-registry.md#front-ends). Without
+  a registry the tab explains how to configure one.
 - **Mutations** (all honor `read-only: true` clusters: the footer says
   "read-only", the keys explain themselves in a toast and no form opens):
   `p` produce (editor pane with live JSON validation naming line and column, key,
@@ -202,9 +206,10 @@ from the plan above:
   (incremental SET/DELETE only, audit T1/T2), `o` reset a group's offsets: a
   **plan preview** (old → new offset per partition, change, clamping) from
   `plan_offset_commit`, applied only after confirmation, and only for the plan the
-  user saw. Failures keep the form open with the broker's reason and hints. A value
-  decoded with a schema is produced as plain JSON text (the form says so);
-  schema-encoded produce from the TUI is a follow-up.
+  user saw. Failures keep the form open. `Ctrl-G` switches the producer between
+  message and schema fields. Produce copy retains both original writer identities
+  and their framing unless explicitly overridden. Never submit unresolved frames
+  or masked data as editable text.
 - **Links and icons.** OSC 8 hyperlinks (cluster provider in the title, console
   link in Clusters, registry URL in Schemas) where a console URL can be derived
   from provider and bootstrap address (Confluent, Redpanda Cloud, MSK region,
@@ -230,41 +235,50 @@ from the plan above:
   reporting and hover, bracketed paste into the editor, live resize, truecolor and
   Nerd Font glyphs. Not verifiable without a pointer device: click and drag (covered
   by unit tests on the mouse handler).
-- **Not yet:** schema-encoded produce, Schemas mutations, per-node leadership
-  counts on live clusters, lag-over-time charts beyond the session's own history.
+- **Not yet:** per-node leadership counts on live clusters, lag-over-time charts
+  beyond the session's own history.
   No hi-fi mocks in `docs/design/` yet; instead
   `cargo run -p kaf-tui --example screens -- out.html` renders every screen in both
   themes at 80×24 and 160×48 for review.
 
-## Native app
+## Desktop app (`kaf desktop`)
 
 ### Decision (2026-12-12)
 
-Use **GPUI** for one native Rust app (`kaf-app-gpui`), not separate platform shells.
-The GPUI and iced prototypes were compared visually. GPUI gave us the desired
-custom layout, a virtual list that handles a million rows, and headless tests of
-real view behavior. It links the shared Rust core directly. We did not build the
-SwiftUI spike: the choice is a single code base rather than a macOS-only app.
-Pin the framework snapshot because the API is still moving. See the
-[measurements, screenshots and risks](../gui-spikes/gpui.md).
+Use **GPUI** for a single native Rust app across platforms. It supports the custom
+layout, virtual lists with a million rows and headless tests of the real views.
+Pin the framework snapshot because the API is still moving.
 
-The **preview** is not a claim that the release criteria above are met. Only
-Linux/Wayland has had interactive testing. At 5k records/s, median frame CPU time
-was 18.5–23 ms. Screen readers, IME, and native behavior on other platforms still
-need validation. Onboarding and produce remain CLI operations. The preview uses
-local theme tokens and a bounded arena-backed message store, not the TUI ring:
-moving whole batches into the view avoids a per-record copy on the UI thread.
+`kaf desktop` launches the separately packaged `kaf-desktop` executable. Its
+application ID is `kaf-desktop`. Keep the Cargo package and build output named
+`kaf-app-gpui` for compatibility: the launcher can use that binary next to `kaf`
+in a workspace build. Keep GPUI out of the CLI dependency tree. Forward desktop
+arguments, including `--help` and `--synthetic`, to the app (RFC 0002).
+
+### Implementation notes
+
+The [desktop guide](../gui-spikes/gpui.md) covers topics and messages, consumer
+lag and offset resets, schema versions and registry actions. The [producer](../gui-spikes/gpui.md#messages-and-schemas)
+can send a new record or copy a decoded record with its schemas and framing.
+Add clusters with `kaf config add` in the CLI.
+
+The desktop app uses local theme tokens and a bounded arena-backed message store.
+Moving whole batches into the view avoids a per-record copy on the UI thread.
 Real streams stop with a visible notice at the record or byte limit; this is not
-a virtual view of the entire topic. These deviations and the remaining MVP scope
-below are follow-ups, not changes to the quality targets.
+a virtual view of the entire topic.
 
-### Scope (MVP)
+The quality targets above still apply. Only Linux/Wayland has had interactive
+testing. Screen readers, IME and native behavior on other platforms still need
+validation. The [historical measurements](../gui-spikes/gpui.md#measurements)
+exceeded the frame budget at 5k records/s.
+
+### Target scope
 
 1. Cluster sidebar with onboarding (same providers as RFC 0002) and status.
 2. Topics: list and detail (partitions, configs, consumers with lag, schemas).
 3. **Message browser** (the reason to open the app): virtualized table over a live
    stream, seek by offset/time, filters with match counts, JSON tree with syntax
-   highlighting, Avro/Protobuf decoding with schema chips, headers, copy/export,
+   highlighting, Avro/Protobuf/JSON Schema decoding with schema chips, headers, copy/export,
    produce and "produce copy".
 4. Consumer groups with lag charts and offset reset with preview.
 5. Schemas browser with version diff.
@@ -288,50 +302,18 @@ Visual fidelity is now the top criterion.
 | 9 | Packaging, signing, size | 2 |
 | 10 | License compatible with Apache-2.0 distribution | gate |
 
-### Candidates
-
-- **gpui** (Zed). GPU-rendered, built for exactly this kind of app (huge lists, rich
-  text, instant response); Zed shows the ceiling is very high. Risks: sparse docs,
-  API churn, fewer ready-made widgets (third-party component libraries such as
-  gpui-component exist), Windows/Linux maturity.
-- **iced** (0.14). Elm architecture that fits our async core; wgpu; used by COSMIC.
-  Risks: fully custom styling needed for a premium look, rich text/selection
-  quality, accessibility, API churn.
-- **Native shell.** SwiftUI/AppKit on macOS (best possible macOS feel: vibrancy,
-  native table views, VoiceOver), GTK4/libadwaita on Linux, WinUI on Windows, over a
-  `kaf-ffi` crate (UniFFI, async). Highest fidelity per platform; cost is one UI
-  code base per platform. Realistic as "macOS first" plus one cross-platform Rust
-  UI for the rest, or macOS only.
-- **Slint**, **egui**, **Tauri/Dioxus**: considered and deprioritized for the
-  fidelity goal (Slint: limited custom rendering for this level of polish; egui:
-  immediate-mode look and text handling; Tauri: IPC for record streams and webview
-  inconsistencies). Revisit only if all three spikes fail.
-
-### Spikes
-
-Three spikes, each implementing the **same mock** (cluster sidebar → topic list
-with 10k topics → message browser on 1M records with live tail at 5k records/s,
-detail pane with folded JSON, filter box, light/dark): **gpui**, **iced**,
-**SwiftUI (macOS)**. Time box: 1 week each.
-
-Recorded in `docs/gui-spikes/` per spike: side-by-side screenshots vs. mock, screen
-recordings, frame-time histograms (scroll, live tail, resize), startup time, memory
-at 1M records, bundle size, VoiceOver smoke test, IME, LOC and friction log.
-
-The decision above records which parts of this evaluation were completed.
-
 ### Architecture constraints
 
-- `kaf-app` depends only on `kaf-core` and `kaf-design` (+ `kaf-ffi` for a
-  native shell). The preview (`kaf-app-gpui`) is the exception: it has its own
-  palette with the same roles instead of depending on the crate.
+- GPUI is the only desktop framework. The app (`kaf-app-gpui`) calls
+  `kaf-core` directly. Its palette currently uses the same roles as
+  `kaf-design` without depending on the crate.
 - Tokio runtime owned by the app, never on the UI thread; UI receives snapshots/
   diffs over channels and coalesces updates per frame.
 - Same `~/.kaf/config` as the CLI.
 
 ## Open questions
 
-1. **Decided 2026-12-12:** one GPUI code base; see the native app decision above.
+1. **Decided 2026-12-12:** one GPUI code base; see the desktop app decision above.
 2. Mocks: who designs them? Proposal: we draft them with the design tokens and
    iterate on screenshots; a designer reviews.
 3. Should `kaf` with no arguments on a TTY open the TUI? (Proposed: no; print help.)

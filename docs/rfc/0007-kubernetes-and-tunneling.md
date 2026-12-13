@@ -5,7 +5,7 @@
 - Depends on: RFC 0001
 
 > **Implementation status (2026-12).** Implemented: `k8s://` port-forward tunneling (`kaf-k8s`, `kaf-tunnel`), Strimzi/CFK discovery, system `ssh -W` tunnels, doctor tunnel steps and the kubectl/Krew plugin; see the implementation notes. Live Kubernetes tests run in CI.
-> Not implemented: a built-in SSH client (system `ssh` by decision), automatic discovery without `config add` (open question). Desktop app integration depends on RFC 0003 (GPUI, alpha preview, Linux only).
+> Not implemented: a built-in SSH client (system `ssh` by decision), automatic discovery without `config add` (open question). The desktop app (RFC 0003) uses the configured routes for Kafka and Schema Registry.
 
 ## Summary
 
@@ -127,11 +127,13 @@ defaults to the current kube context/namespace and discovered clusters, e.g.
 `kubectl kaf topics` in a namespace with a single Kafka cluster. Behavior and
 packaging: [docs/krew.md](../krew.md).
 
-### TUI and app
+### TUI and desktop app
 
-Clusters view groups entries by source (config, Kubernetes contexts). The header shows
-the kube context/namespace (like k9s) and the connection path (direct / k8s tunnel /
-ssh).
+Save the cluster with `kaf config add k8s` before selecting it in `kaf ui` or
+`kaf desktop`. For example, `kaf desktop --cluster k8s/kafka/my-cluster` uses the saved
+`via` route for both brokers and Schema Registry. `--via` or `KAF_VIA` overrides
+the route for **all** clusters in the desktop app. Grouping by source and showing
+the kube context, namespace and connection path in the header remain design goals.
 
 ### Implementation notes (2026-12-08)
 
@@ -231,7 +233,7 @@ crates/
   kaf-codec/    Schema Registry & decoders (RFC 0005)
   kaf-core/     config/profiles, operations API used by all front ends
   kaf-mcp/      MCP server (stdio)
-  kaf-tui/, kaf-app/, kaf-design/
+  kaf-tui/, kaf-app-gpui/, kaf-design/
   kaf-cli/      `kaf` binary
 ```
 

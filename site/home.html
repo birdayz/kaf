@@ -3,18 +3,18 @@
 <main id="main" class="wrap home">
   <div class="hero">
     <div class="intro">
-      <h1>Apache Kafka<br>in your terminal</h1>
-      <p>Inspect topics, stream records and check consumer lag on Kafka and Redpanda. The CLI and terminal UI share one binary. No JVM required.</p>
+      <h1>Kafka in your terminal and on your desktop</h1>
+      <p>Inspect topics, stream records and check consumer lag on Apache Kafka and Redpanda. The CLI, terminal UI and desktop app in kaf 2 share your cluster profiles. No JVM required.</p>
       <div class="links">
         <a class="primary" href="start.html">Get started <span aria-hidden="true">→</span></a>
         <a href="guide.html">User guide {{ icon('chevron-right')|safe }}</a>
       </div>
     </div>
-    <section class="preview" aria-label="kaf interfaces">
-      <div class="switcher" role="group" aria-label="Show preview" hidden>
+    <section class="interfaces" aria-label="kaf interfaces">
+      <div class="switcher" role="group" aria-label="Choose interface" hidden>
         <button aria-pressed="true" aria-controls="cli"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 7 7-7 7m9 0h7"/></svg>CLI</button>
         <button aria-pressed="false" aria-controls="tui"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M10 9v11"/></svg>Terminal UI</button>
-        <button aria-pressed="false" aria-controls="desktop"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></svg>Desktop</button>
+        <button aria-pressed="false" aria-controls="desktop"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></svg>Desktop app</button>
       </div>
       <div id="cli" tabindex="0" aria-label="Sample terminal output">
 <pre><b>kaf topics</b>
@@ -36,14 +36,15 @@ billing  <strong>Stable</strong>   classic        3    0</pre>
       </div>
       <div id="desktop" hidden>
         <a href="gpui-messages-chips-dark.png"><img src="gpui-messages-chips-dark.png" alt="Open full-size: the native desktop message browser"></a>
-        <a href="desktop.html">Native desktop preview <span>Build and run →</span></a>
+        <a href="desktop.html"><code>kaf desktop --synthetic</code> <span>Desktop guide →</span></a>
       </div>
     </section>
   </div>
   <section class="install">
     <div>
-      <h2>Install kaf 2 <a href="changelog.html">{{ version }}</a></h2>
-      <p><a href="https://rustup.rs/">Rust {{ rust }}+</a> required. <a href="{{ repo }}/releases/latest">Stable release</a></p>
+      <h2>Install kaf <a href="{{ repo }}/releases/tag/v0.2.14">0.2.14 stable</a></h2>
+      <p>CLI for Linux and macOS · <a href="start.html#package-managers">Package managers</a></p>
+      <p>Build kaf 2: <a href="start.html#developers-kaf-2-alpha">CLI and terminal UI</a> · <a href="desktop.html#run-it">Desktop app</a></p>
     </div>
     <pre><code class="language-sh">{{ install }}</code></pre>
   </section>

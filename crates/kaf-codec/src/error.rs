@@ -14,6 +14,13 @@ pub enum CodecError {
     },
     #[error("{0}")]
     Decode(String),
+    /// A format, framing or payload error after resolving an encryption
+    /// contract. On non-fatal errors render the supplied whole-side mask.
+    #[error("{message}")]
+    EncryptedFrame {
+        message: String,
+        masked: Box<crate::Decoded>,
+    },
     #[error("{0}")]
     Encode(String),
     /// Wrong combination of options (no registry, missing record name, ...).

@@ -2,9 +2,9 @@
 //!
 //! A record's schema can be identified by a header (`__value_schema_id` /
 //! `__key_schema_id`), a V1 payload prefix (`0x01` + 16-byte GUID) or the classic
-//! V0 prefix (`0x00` + big-endian int32 ID). Protobuf payloads additionally carry
-//! message indexes after the ID. Everything here is pure byte handling: no I/O,
-//! no panics on arbitrary input.
+//! V0 prefix (`0x00` + big-endian int32 ID). Protobuf indexes follow the ID in
+//! the prefix or header. Only legacy bare headers leave indexes in the payload.
+//! Everything here is pure byte handling: no I/O, no panics on arbitrary input.
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -66,9 +66,25 @@ impl IdSource {
 pub struct Frame<'a> {
     pub id: SchemaId,
     pub source: IdSource,
-    /// The payload after the prefix (or the whole value for header IDs). For
-    /// Protobuf this still starts with the message indexes.
+    /// The payload after the ID prefix, or the whole key/value for header IDs.
     pub payload: &'a [u8],
+    /// Bytes after a header ID. Only Protobuf headers have message indexes.
+    pub header_indexes: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    /// Confluent keeps the indexes with the ID, not with the message (audit C10).
+    /// Early kaf 2 builds wrote ID-only headers and left indexes in the payload.
+    pub fn protobuf_parts(&self) -> Result<(Vec<i32>, &'a [u8]), WireError> {
+        if self.header_indexes.is_empty() {
+            return read_message_indexes(self.payload);
+        }
+        let (indexes, rest) = read_message_indexes(self.header_indexes)?;
+        if !rest.is_empty() {
+            return Err(WireError::TrailingIndexes);
+        }
+        Ok((indexes, self.payload))
+    }
 }
 
 /// AWS Glue Schema Registry framing: recognized and reported, not decoded.
@@ -99,17 +115,31 @@ pub enum WireError {
     BadCount(i32),
     #[error("negative message index {0}")]
     NegativeIndex(i32),
+    #[error("unexpected bytes after Protobuf message indexes in schema header")]
+    TrailingIndexes,
 }
 
-/// Parses a schema ID header value: `0x01` + GUID, or `0x00` + int32 ID.
+/// Parses a header ID, optionally followed by one complete Protobuf index path.
 pub fn parse_header_value(value: &[u8]) -> Option<SchemaId> {
-    match value {
-        [MAGIC_V1, rest @ ..] if rest.len() == 16 => {
-            Uuid::from_slice(rest).ok().map(SchemaId::Guid)
-        }
-        [MAGIC_V0, a, b, c, d] => valid_id(i32::from_be_bytes([*a, *b, *c, *d])).map(SchemaId::Id),
-        _ => None,
+    let frame = header_frame(value, &[])?;
+    if !frame.header_indexes.is_empty() {
+        frame.protobuf_parts().ok()?;
     }
+    Some(frame.id)
+}
+
+fn header_frame<'a>(value: &'a [u8], payload: &'a [u8]) -> Option<Frame<'a>> {
+    let Prefix::Registry(prefix) = parse_prefix(value) else {
+        return None;
+    };
+    // Keep a recognizable header authoritative even if its indexes are corrupt:
+    // the unframed payload might coincidentally look like another schema ID.
+    Some(Frame {
+        id: prefix.id,
+        source: IdSource::Header,
+        header_indexes: prefix.payload,
+        payload,
+    })
 }
 
 /// Encodes a schema ID as a header value.
@@ -127,6 +157,7 @@ pub fn parse_prefix(bytes: &[u8]) -> Prefix<'_> {
                 Some(id) => Prefix::Registry(Frame {
                     id: SchemaId::Id(id),
                     source: IdSource::PrefixV0,
+                    header_indexes: &[],
                     payload,
                 }),
                 None => Prefix::None,
@@ -136,6 +167,7 @@ pub fn parse_prefix(bytes: &[u8]) -> Prefix<'_> {
             Ok(g) => Prefix::Registry(Frame {
                 id: SchemaId::Guid(g),
                 source: IdSource::PrefixV1,
+                header_indexes: &[],
                 payload: &rest[16..],
             }),
             Err(_) => Prefix::None,
@@ -157,7 +189,11 @@ pub fn parse_prefix(bytes: &[u8]) -> Prefix<'_> {
 /// Finds the schema identification of a key or value: the header wins over the
 /// payload prefix (like Confluent's `DualSchemaIdDeserializer`); with a header the
 /// payload carries no prefix at all.
-pub fn find_frame<'a, K, V>(headers: &[(K, Option<V>)], bytes: &'a [u8], is_key: bool) -> Prefix<'a>
+pub fn find_frame<'a, K, V>(
+    headers: &'a [(K, Option<V>)],
+    bytes: &'a [u8],
+    is_key: bool,
+) -> Prefix<'a>
 where
     K: AsRef<str>,
     V: AsRef<[u8]>,
@@ -172,13 +208,9 @@ where
         .rev() // the last header with a given key wins, like Kafka's Headers.lastHeader
         .find(|(k, _)| k.as_ref() == name)
         .and_then(|(_, v)| v.as_ref())
-        .and_then(|v| parse_header_value(v.as_ref()));
+        .and_then(|v| header_frame(v.as_ref(), bytes));
     match from_header {
-        Some(id) => Prefix::Registry(Frame {
-            id,
-            source: IdSource::Header,
-            payload: bytes,
-        }),
+        Some(frame) => Prefix::Registry(frame),
         None => parse_prefix(bytes),
     }
 }
@@ -280,6 +312,7 @@ mod tests {
             Prefix::Registry(Frame {
                 id: SchemaId::Id(42),
                 source: IdSource::PrefixV0,
+                header_indexes: &[],
                 payload: b"hi",
             })
         );
@@ -368,6 +401,35 @@ mod tests {
         match find_frame(&none, &payload, false) {
             Prefix::Registry(f) => assert_eq!(f.source, IdSource::PrefixV0),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn protobuf_header_indexes_are_separate_from_message_bytes() {
+        // Both ID versions support a header index path. A malformed path must
+        // not steal bytes from the message or let it masquerade as another ID.
+        let payload = [0, 0, 0, 0, 42];
+        for id in [SchemaId::Guid(guid()), SchemaId::Id(7)] {
+            for tail in [&[0][..], &[4, 2, 0], &[0x80], &[0, 1], &[2, 1]] {
+                let mut header = header_value(id);
+                header.extend(tail);
+                let headers = [(KEY_SCHEMA_ID_HEADER, Some(&header))];
+                let Prefix::Registry(f) = find_frame(&headers, &payload, true) else {
+                    panic!()
+                };
+                assert_eq!(f.id, id);
+                assert_eq!(f.source, IdSource::Header);
+                assert_eq!(f.payload, payload);
+                let expected = match tail {
+                    [0] => Ok((vec![0], payload.as_slice())),
+                    [4, 2, 0] => Ok((vec![1, 0], payload.as_slice())),
+                    [0x80] => Err(WireError::Truncated),
+                    [0, 1] => Err(WireError::TrailingIndexes),
+                    _ => Err(WireError::NegativeIndex(-1)),
+                };
+                assert_eq!(parse_header_value(&header), expected.is_ok().then_some(id));
+                assert_eq!(f.protobuf_parts(), expected);
+            }
         }
     }
 

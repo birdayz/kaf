@@ -200,11 +200,10 @@ impl Recipe {
         if let Some(k) = &self.key {
             r.key = k.clone();
             input.key_schema = None; // the input's key schema described another key
+            r.headers
+                .retain(|h| h.key != kaf_core::codec::wire::KEY_SCHEMA_ID_HEADER);
         } else if !input.has_key {
             r.key = None; // audit P1: no -k means a null key
-        }
-        if let Some(h) = &self.headers {
-            r.headers = h.clone();
         }
         if self.ignore_partition {
             r.partition = None;
@@ -698,11 +697,12 @@ async fn pipeline(
                 for input in records {
                     let mut r = input.record;
                     if let Err(e) = encoder
-                        .encode(
+                        .encode_with_headers(
                             &a.topic,
                             &mut r,
                             input.key_schema.as_ref(),
                             input.value_schema.as_ref(),
+                            recipe.headers.as_deref(),
                         )
                         .await
                     {

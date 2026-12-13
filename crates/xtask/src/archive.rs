@@ -105,11 +105,21 @@ fn entry_bytes(name: &str, src: &Path, tag: &str) -> anyhow::Result<Vec<u8>> {
         return Ok(data);
     }
     let repo = env!("CARGO_PKG_REPOSITORY");
-    let guide = "docs/user-guide.md";
-    let url = format!("{repo}/blob/{tag}/{guide}");
+    let docs = format!("{repo}/blob/{tag}/docs/");
+    let raw = format!("{repo}/raw/{tag}");
     Ok(String::from_utf8(data)?
-        .replace(&format!("href=\"{guide}"), &format!("href=\"{url}"))
-        .replace(&format!("]({guide}"), &format!("]({url}"))
+        .replace("href=\"docs/", &format!("href=\"{docs}"))
+        .replace(
+            "](docs/gui-spikes/img/",
+            &format!("]({raw}/docs/gui-spikes/img/"),
+        )
+        .replace("](docs/", &format!("]({docs}"))
+        .replace("src=\"docs/", &format!("src=\"{raw}/docs/"))
+        .replace("src=\"assets/brand/", &format!("src=\"{raw}/assets/brand/"))
+        .replace(
+            "srcset=\"assets/brand/",
+            &format!("srcset=\"{raw}/assets/brand/"),
+        )
         .into_bytes())
 }
 
@@ -172,7 +182,21 @@ mod tests {
         let guide = "https://github.com/birdayz/kaf/blob/v2.0.0/docs/user-guide.md";
         assert!(text.contains(&format!("href=\"{guide}\"")));
         assert!(text.contains(&format!("]({guide}#add-a-cluster)")));
-        assert!(!text.contains("](docs/user-guide.md"));
+        assert!(text.contains("/blob/v2.0.0/docs/gui-spikes/gpui.md#run-it"));
+        assert!(text.contains("/raw/v2.0.0/docs/gui-spikes/img/gpui-messages-chips-dark.png"));
+        assert!(text.contains("/raw/v2.0.0/assets/brand/wordmark-on-dark.svg"));
+        for path in [
+            "assets/brand/wordmark-on-light.svg",
+            "docs/img/kaf-demo.gif",
+            "docs/img/tui-messages.png",
+        ] {
+            assert!(text.contains(&format!(
+                "src=\"https://github.com/birdayz/kaf/raw/v2.0.0/{path}\""
+            )));
+        }
+        assert!(!text.contains("](docs/"));
+        assert!(!text.contains("src=\"docs/"));
+        assert!(!text.contains("src=\"assets/brand/"));
     }
 
     fn fixture(dir: &Path) -> Package {

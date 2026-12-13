@@ -38,7 +38,10 @@ pub const NAMES: &[&str] = &[
     "schemas_unconfigured",
     "subject",
     "subject_diff",
+    "subject_contract",
+    "schema_actions",
     "form_produce",
+    "form_produce_schemas",
     "form_produce_invalid",
     "form_create",
     "form_delete",
@@ -217,39 +220,48 @@ pub fn build_with(name: &str, styles: Styles) -> App {
         "schemas" | "schemas_unconfigured" => {
             app.run(Action::Tab(crate::app::Tab::Schemas));
             if name == "schemas" {
-                apply(&mut app, Update::Schemas(Ok(demo.schemas())));
+                apply(&mut app, Update::Schemas(None, Ok(demo.schemas())));
                 key(&mut app, KeyCode::Down);
             } else {
                 apply(
                     &mut app,
-                    Update::Schemas(Err(Failure::not_configured(
-                        "This cluster has no Schema Registry configured.",
-                        vec![
-                            "Add schema-registry-url to the cluster in ~/.kaf/config.".into(),
-                            "Confluent Cloud and Redpanda Cloud: `kaf config add` sets it up."
-                                .into(),
-                        ],
-                    ))),
+                    Update::Schemas(
+                        None,
+                        Err(Failure::not_configured(
+                            "This cluster has no Schema Registry configured.",
+                            vec![
+                                "Add schema-registry-url to the cluster in ~/.kaf/config.".into(),
+                                "Confluent Cloud and Redpanda Cloud: `kaf config add` sets it up."
+                                    .into(),
+                            ],
+                        )),
+                    ),
                 );
             }
         }
-        "subject" | "subject_diff" => {
+        "subject" | "subject_diff" | "subject_contract" | "schema_actions" => {
             app.run(Action::OpenSubject("orders-value".into()));
             apply(
                 &mut app,
-                Update::Subject("orders-value".into(), demo.subject("orders-value")),
+                Update::Subject("orders-value".into(), None, demo.subject("orders-value")),
             );
-            if name == "subject_diff" {
-                key(&mut app, KeyCode::Char('d'));
+            match name {
+                "subject_diff" => key(&mut app, KeyCode::Char('d')),
+                "subject_contract" => key(&mut app, KeyCode::Char('i')),
+                "schema_actions" => key(&mut app, KeyCode::Char('a')),
+                _ => {}
             }
         }
-        "form_produce" => {
+        "form_produce" | "form_produce_schemas" => {
             app.run(Action::Messages("orders".into()));
             apply(
                 &mut app,
                 Update::Records("orders".into(), Ok(Demo::records_at("orders", T0, 60))),
             );
             key(&mut app, KeyCode::Char('c'));
+            if name == "form_produce_schemas" {
+                app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+            }
         }
         "form_produce_invalid" => {
             app.run(Action::Messages("payments".into()));

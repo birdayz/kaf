@@ -11,15 +11,18 @@ use std::sync::Arc;
 use anyhow::{Context as _, anyhow, bail};
 use clap::{Args, Subcommand};
 use futures::{StreamExt, TryStreamExt, stream};
+use kaf_core::codec::CodecError;
 use kaf_core::codec::registry::{
-    Compatibility, NewSchema, Reference, RegistryClient, RegistryError, SchemaType,
+    Compatibility, PreparedSchema, Reference, RegistryClient, RegistryError, SchemaType,
     SubjectVersionInfo, SubjectVersionRef,
 };
 use kaf_core::codec::subject::{
-    DEFAULT_CONTEXT, Subject, SubjectVersion, Version, glob_match, normalize_context,
+    DEFAULT_CONTEXT, Subject, SubjectVersion, Version, glob_match, parse_context,
 };
 use kaf_core::codec::wire::SchemaId;
-use kaf_core::codec::{CodecError, Compiled};
+use kaf_core::schema_admin::{COMPAT_LEVELS, MODES, SettingKind};
+use kaf_core::schema_file;
+use kaf_core::schema_registry::{display_metadata, display_rules};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -30,17 +33,6 @@ use crate::output::{Cell, Column, Format, Out, Style, Table};
 
 /// Concurrent registry requests for list views.
 const CONCURRENCY: usize = 16;
-
-const COMPAT_LEVELS: &[&str] = &[
-    "BACKWARD",
-    "BACKWARD_TRANSITIVE",
-    "FORWARD",
-    "FORWARD_TRANSITIVE",
-    "FULL",
-    "FULL_TRANSITIVE",
-    "NONE",
-];
-const MODES: &[&str] = &["READWRITE", "READONLY", "READONLY_OVERRIDE", "IMPORT"];
 
 #[derive(Args)]
 pub struct ListArgs {
@@ -178,7 +170,7 @@ enum SchemaCmd {
         #[arg(long, value_name = "N", default_value_t = 100)]
         sample: u64,
     },
-    /// Export subjects with all versions to a directory (one JSON file per version)
+    /// Export versions to fresh subject directories (includes full contracts; keep private)
     Export {
         dir: PathBuf,
         /// Only subjects matching this glob
@@ -205,8 +197,8 @@ struct Sr<'a> {
 }
 
 impl Sr<'_> {
-    fn subject(&self, s: &str) -> Subject {
-        Subject::parse(s, self.context.as_deref())
+    fn subject(&self, s: &str) -> anyhow::Result<Subject> {
+        Subject::parse_checked(s, self.context.as_deref()).map_err(|e| anyhow!(e))
     }
 
     fn subject_version(&self, s: &str) -> anyhow::Result<SubjectVersion> {
@@ -225,6 +217,10 @@ impl Sr<'_> {
 }
 
 fn connect<'a>(ctx: &'a Ctx, context: Option<&str>) -> anyhow::Result<Sr<'a>> {
+    let context = context
+        .map(parse_context)
+        .transpose()
+        .map_err(|e| anyhow!("--context: {e}"))?;
     let profile = ctx.profile()?;
     let reg = ctx.registry()?.ok_or_else(|| {
         anyhow!(
@@ -232,11 +228,8 @@ fn connect<'a>(ctx: &'a Ctx, context: Option<&str>) -> anyhow::Result<Sr<'a>> {
             profile.display_name()
         )
     })?;
-    let context = match context {
-        Some(c) => Some(normalize_context(c)),
-        None if reg.context() != DEFAULT_CONTEXT => Some(reg.context().to_string()),
-        None => None,
-    };
+    let context =
+        context.or_else(|| (reg.context() != DEFAULT_CONTEXT).then(|| reg.context().to_string()));
     Ok(Sr { ctx, reg, context })
 }
 
@@ -334,7 +327,7 @@ async fn list_subjects(sr: &Sr<'_>, args: ListArgs) -> anyhow::Result<()> {
                         deleted,
                     })),
                     // Deleted between listing and lookup.
-                    Err(e) if e.is_not_found() => Ok(None),
+                    Err(e) if e.is_subject_not_found() => Ok(None),
                     Err(e) => Err(e),
                 }
             }
@@ -402,12 +395,16 @@ async fn describe(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
     let num = Version::Number(info.version);
     let (versions, compat, mode, refby) = tokio::join!(
         reg.versions(&sv.subject, deleted),
-        reg.compatibility_level(Some(&sv.subject), true),
-        reg.mode(Some(&sv.subject), true),
+        SettingKind::Compat.effective(reg, Some(&sv.subject)),
+        SettingKind::Mode.effective(reg, Some(&sv.subject)),
         reg.referenced_by(&sv.subject, num),
     );
     let d = Described {
-        info: (*info).clone(),
+        info: SubjectVersionInfo {
+            metadata: info.metadata.as_ref().map(display_metadata),
+            rule_set: info.rule_set.as_ref().map(display_rules),
+            ..(*info).clone()
+        },
         context: sv.subject.context.clone(),
         versions: versions.unwrap_or_default(),
         compatibility: compat.ok(),
@@ -477,7 +474,7 @@ struct VersionRow {
     deleted: bool,
 }
 
-/// Active (not soft-deleted) versions of a subject. Only "not found" means
+/// Active (not soft-deleted) versions of a subject. Only "subject not found" means
 /// there are none; any other failure is an error, so a transient registry
 /// problem cannot mark live versions as deleted.
 pub(super) async fn active_versions(
@@ -490,13 +487,13 @@ pub(super) async fn active_versions(
 
 fn absent_is_empty(r: Result<Vec<i32>, RegistryError>) -> Result<Vec<i32>, RegistryError> {
     match r {
-        Err(e) if e.is_not_found() => Ok(Vec::new()),
+        Err(e) if e.is_subject_not_found() => Ok(Vec::new()),
         other => other,
     }
 }
 
 async fn versions(sr: &Sr<'_>, s: &str, deleted: bool) -> anyhow::Result<()> {
-    let subject = sr.subject(s);
+    let subject = sr.subject(s)?;
     let reg = &sr.reg;
     let all = reg
         .versions(&subject, deleted)
@@ -573,11 +570,9 @@ struct GotSchema {
 
 async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
     let reg = &sr.reg;
-    let (schema, context, num, guid) = if let Some(g) = id.strip_prefix("guid:") {
+    let inspection = if let Some(g) = id.strip_prefix("guid:") {
         let g = uuid::Uuid::parse_str(g).map_err(|e| anyhow!("invalid GUID {g:?}: {e}"))?;
-        let s = reg.schema_by_guid(g).await?;
-        let num = s.id;
-        (s, DEFAULT_CONTEXT.to_string(), num, Some(g.to_string()))
+        reg.inspect_guid(g, &sr.id_context()).await?
     } else {
         let n: i32 = id
             .strip_prefix("id:")
@@ -589,30 +584,39 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
                 anyhow!("invalid schema reference {id:?}: expected id:N or guid:UUID")
             })?;
         let ctx = sr.id_context();
-        let s = reg.schema_by_id(&ctx, n).await.map_err(|e| {
-            if e.is_not_found() {
+        reg.inspect_id(&ctx, n).await.map_err(|e| {
+            if e.is_schema_not_found() {
                 let message = format!("{e}; schema IDs are unique per context, try --context");
                 crate::exit::with_message(e, message)
             } else {
                 e.into()
             }
-        })?;
-        let guid = s.guid.clone();
-        (s, ctx, Some(n), guid)
+        })?
     };
-    let used_by = match num {
-        Some(n) => reg.subjects_for_id(&context, n).await.unwrap_or_default(),
-        None => Vec::new(),
+    let details = inspection.details().await?;
+    let context = details.context;
+    let schema = details.schema;
+    let used_by = match details.id {
+        Some(n) => details.subjects.unwrap_or_else(|e| {
+            eprintln!("warning: cannot list subjects for schema ID {n} in {context}: {e}");
+            Vec::new()
+        }),
+        None => {
+            eprintln!(
+                "warning: no verified numeric ID for {id} in {context}; cannot list subjects"
+            );
+            Vec::new()
+        }
     };
     let g = GotSchema {
-        id: num,
-        guid,
+        id: details.id,
+        guid: schema.guid.clone(),
         context,
         schema_type: schema.schema_type,
         schema: schema.schema.clone(),
         references: schema.references.clone(),
-        metadata: schema.metadata.clone(),
-        rule_set: schema.rule_set.clone(),
+        metadata: schema.metadata.as_ref().map(display_metadata),
+        rule_set: schema.rule_set.as_ref().map(display_rules),
         used_by,
     };
     let out = sr.out();
@@ -650,6 +654,12 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
                 .join(", ")
         },
     ));
+    if let Some(m) = &g.metadata {
+        kv.push(("Metadata", m.to_string()));
+    }
+    if let Some(r) = &g.rule_set {
+        kv.push(("Rules", format!("{r} (shown, not executed by kaf)")));
+    }
     for r in &g.references {
         kv.push((
             "Reference",
@@ -665,57 +675,32 @@ async fn get(sr: &Sr<'_>, id: &str) -> anyhow::Result<()> {
 // ---- register / check ----
 
 /// Reads a schema file, infers its type and resolves --ref arguments.
-async fn load_schema(sr: &Sr<'_>, a: &SchemaFileArgs) -> anyhow::Result<NewSchema> {
+async fn load_schema(
+    sr: &Sr<'_>,
+    owner: &Subject,
+    a: &SchemaFileArgs,
+) -> anyhow::Result<PreparedSchema> {
     let text = std::fs::read_to_string(&a.file)
         .with_context(|| format!("cannot read {}", a.file.display()))?;
     let schema_type = match a.schema_type {
         Some(t) => t,
         None => infer_type(&a.file, &text)?,
     };
-    let mut references = Vec::new();
-    for r in &a.refs {
-        let (name, target) = r
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid --ref {r:?}: expected NAME=SUBJECT[@VERSION]"))?;
-        let sv = sr.subject_version(target)?;
-        let version = match sv.version {
-            Version::Number(n) => n,
-            Version::Latest => {
-                sr.reg
-                    .version(&sv.subject, Version::Latest, false)
-                    .await
-                    .map_err(|e| not_found_hint(e, &sv.subject))?
-                    .version
-            }
-        };
-        references.push(Reference {
-            name: name.to_string(),
-            subject: sv.subject.qualified(),
-            version,
-        });
-    }
-    let schema = NewSchema {
-        schema_type,
-        schema: text,
-        references,
-        ..Default::default()
-    };
-    // Compile locally first: precise errors with positions instead of a bare 422.
-    let what = a.file.display().to_string();
-    match Compiled::from_registry(
+    schema_file::prepare(
         &sr.reg,
+        owner,
         schema_type,
-        &schema.schema,
-        &schema.references,
-        &sr.id_context(),
-        &what,
+        text,
+        a.refs.iter().map(String::as_str),
+        &a.file.display().to_string(),
     )
     .await
-    {
-        Ok(_) => Ok(schema),
-        Err(CodecError::Registry(e)) => Err(e.into()),
-        Err(e) => Err(anyhow!("{e}")),
-    }
+    .map_err(|e| match e {
+        schema_file::Error::Invalid(reason) => anyhow!("invalid --ref: {reason}"),
+        schema_file::Error::Latest { subject, source } => not_found_hint(source, &subject),
+        schema_file::Error::Compile(CodecError::Registry(e)) => e.into(),
+        schema_file::Error::Compile(e) => anyhow!("{e}"),
+    })
 }
 
 pub(crate) fn infer_type(path: &Path, text: &str) -> anyhow::Result<SchemaType> {
@@ -776,14 +761,14 @@ struct RegisterResult {
 }
 
 async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> anyhow::Result<()> {
-    let subject = sr.subject(s);
+    let subject = sr.subject(s)?;
     if !dry_run {
         ensure_writable(sr.ctx)?;
     }
-    let schema = load_schema(sr, a).await?;
-    let existing = match sr.reg.lookup(&subject, &schema, a.normalize).await {
+    let schema = load_schema(sr, &subject, a).await?;
+    let existing = match sr.reg.lookup_prepared(&subject, &schema, a.normalize).await {
         Ok(v) => Some(v),
-        Err(e) if e.is_not_found() => None,
+        Err(e) if e.is_lookup_miss() => None,
         Err(e) => return Err(e.into()),
     };
     let mut res = RegisterResult {
@@ -791,7 +776,7 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
         id: existing.as_ref().map(|v| v.id),
         version: existing.as_ref().map(|v| v.version),
         guid: existing.as_ref().and_then(|v| v.guid.clone()),
-        schema_type: schema.schema_type,
+        schema_type: schema.schema().schema_type,
         existing: existing.is_some(),
         dry_run,
         compatibility: None,
@@ -802,18 +787,16 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
                 Some(compatibility(sr, &subject, Version::Latest, &schema, a.normalize).await?);
         }
     } else if existing.is_none() {
-        let r = sr.reg.register(&subject, &schema, a.normalize).await?;
+        let r = sr
+            .reg
+            .register_prepared(&subject, &schema, a.normalize)
+            .await?;
         res.id = Some(r.id);
         res.guid = r.guid.clone();
-        res.version = match r.version {
-            Some(v) => Some(v),
-            None => sr
-                .reg
-                .lookup(&subject, &schema, a.normalize)
-                .await
-                .ok()
-                .map(|v| v.version),
-        };
+        res.version = sr
+            .reg
+            .registration_version_prepared(&subject, &schema, a.normalize, &r)
+            .await?;
     }
     let out = sr.out();
     out.object(&res, |w| {
@@ -867,23 +850,21 @@ async fn compatibility(
     sr: &Sr<'_>,
     subject: &Subject,
     version: Version,
-    schema: &NewSchema,
+    schema: &PreparedSchema,
     normalize: bool,
 ) -> anyhow::Result<Compatibility> {
     match sr
         .reg
-        .check_compatibility(subject, version, schema, normalize)
+        .check_compatibility_prepared(subject, version, schema, normalize)
         .await
     {
         Ok(c) => Ok(c),
-        Err(e) if e.error_code() == Some(40401) && version == Version::Latest => {
-            Ok(Compatibility {
-                is_compatible: true,
-                messages: vec![format!(
-                    "subject {subject} has no versions yet; any schema is accepted"
-                )],
-            })
-        }
+        Err(e) if e.is_subject_not_found() && version == Version::Latest => Ok(Compatibility {
+            is_compatible: true,
+            messages: vec![format!(
+                "subject {subject} has no versions yet; any schema is accepted"
+            )],
+        }),
         Err(e) => Err(not_found_hint(e, subject)),
     }
 }
@@ -898,7 +879,7 @@ struct CheckResult {
 
 async fn check(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs) -> anyhow::Result<()> {
     let sv = sr.subject_version(s)?;
-    let schema = load_schema(sr, a).await?;
+    let schema = load_schema(sr, &sv.subject, a).await?;
     let result = compatibility(sr, &sv.subject, sv.version, &schema, a.normalize).await?;
     let res = CheckResult {
         subject: sv.subject.qualified(),
@@ -1082,12 +1063,6 @@ struct Setting {
     source: String,
 }
 
-#[derive(Clone, Copy)]
-enum SettingKind {
-    Compat,
-    Mode,
-}
-
 fn validate_choice(
     v: Option<String>,
     choices: &[&str],
@@ -1128,18 +1103,6 @@ async fn mode(
     setting(sr, SettingKind::Mode, subject, set, unset, force).await
 }
 
-async fn read_setting(
-    reg: &RegistryClient,
-    kind: SettingKind,
-    target: Option<&Subject>,
-    inherit: bool,
-) -> Result<String, RegistryError> {
-    match kind {
-        SettingKind::Compat => reg.compatibility_level(target, inherit).await,
-        SettingKind::Mode => reg.mode(target, inherit).await,
-    }
-}
-
 async fn setting(
     sr: &Sr<'_>,
     kind: SettingKind,
@@ -1151,8 +1114,12 @@ async fn setting(
     let reg = &sr.reg;
     // Without a subject: the context level with a context, else global.
     let target = match subject {
-        Some(s) => Some(sr.subject(s)),
-        None => sr.context.as_deref().map(Subject::context_root),
+        Some(s) => Some(sr.subject(s)?),
+        None => sr
+            .context
+            .as_deref()
+            .filter(|c| *c != DEFAULT_CONTEXT)
+            .map(Subject::context_root),
     };
     let level = |t: Option<&Subject>| match t {
         Some(s) if !s.name.is_empty() => "subject",
@@ -1174,29 +1141,11 @@ async fn setting(
         (value, level(target.as_ref()))
     } else {
         if unset && let Some(t) = &target {
-            let r = match kind {
-                SettingKind::Compat => reg.delete_compatibility_level(t).await,
-                SettingKind::Mode => reg.delete_mode(t).await,
-            };
-            match r {
-                Ok(()) => {}
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e.into()),
-            }
+            kind.clear(reg, t).await?;
         }
-        // The effective value and where it comes from.
-        match read_setting(reg, kind, target.as_ref(), false).await {
-            Ok(v) => (v, level(target.as_ref())),
-            Err(e) if e.is_not_found() && target.is_some() => {
-                match read_setting(reg, kind, target.as_ref(), true).await {
-                    Ok(v) => (v, "global"),
-                    Err(e) if e.is_not_found() => {
-                        (read_setting(reg, kind, None, false).await?, "global")
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Err(e) => return Err(e.into()),
+        match kind.own(reg, target.as_ref()).await? {
+            Some(v) => (v, level(target.as_ref())),
+            None => (kind.effective(reg, target.as_ref()).await?, "global"),
         }
     };
     let res = Setting {
@@ -1262,11 +1211,7 @@ async fn delete(sr: &Sr<'_>, s: &str, permanent: bool, dry_run: bool) -> anyhow:
         .versions(subject, true)
         .await
         .map_err(|e| not_found_hint(e, subject))?;
-    let active: Vec<i32> = match reg.versions(subject, false).await {
-        Ok(v) => v,
-        Err(e) if e.is_not_found() => Vec::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let active = active_versions(reg, subject).await?;
     // A version was given when parsing consumed an "@VERSION" suffix.
     let explicit = sv.subject.name != Subject::parse(s, sr.context.as_deref()).name;
     let targets: Vec<i32> = if explicit {
@@ -1441,6 +1386,12 @@ async fn sample_ids(ctx: &Ctx, topic: &str, n: u64) -> anyhow::Result<(Seen, u64
     Ok((seen, records))
 }
 
+fn sample_summary(sampled: u64, framed: bool) -> String {
+    let plural = if sampled == 1 { "" } else { "s" };
+    let framing = if framed { "" } else { ", none registry-framed" };
+    format!("{sampled} record{plural} sampled{framing}")
+}
+
 async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> {
     let reg = &sr.reg;
     let strategy_of = |bare: &str, role: &str| -> &'static str {
@@ -1456,39 +1407,63 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
 
     // 1. Subjects of the schemas the records actually use.
     let mut sampled = 0;
+    let mut framed = false;
     if sample > 0 {
         match sample_ids(sr.ctx, topic, sample).await {
             Ok((seen, n)) => {
                 sampled = n;
+                framed = !seen.is_empty();
+                // Numeric and GUID frames can identify one subject version.
+                // Count by verified local identity before listing subjects.
+                let mut counts = BTreeMap::new();
                 for ((role, id), count) in seen {
-                    let (context, versions) = match id {
-                        SchemaId::Id(i) => {
-                            let ctx = sr.id_context();
-                            match reg.subjects_for_id(&ctx, i).await {
-                                Ok(v) if !v.is_empty() => (ctx, v),
-                                _ => (
-                                    DEFAULT_CONTEXT.to_string(),
-                                    reg.subjects_for_id(DEFAULT_CONTEXT, i)
-                                        .await
-                                        .unwrap_or_default(),
-                                ),
-                            }
-                        }
-                        SchemaId::Guid(_) => (DEFAULT_CONTEXT.to_string(), Vec::new()),
+                    let ctx = sr.id_context();
+                    let resolved = match id {
+                        SchemaId::Id(i) => reg
+                            .inspect_id_with_fallback(&ctx, i)
+                            .await
+                            .map_err(CodecError::from),
+                        SchemaId::Guid(g) => reg.inspect_guid(g, &ctx).await,
                     };
-                    let _ = context;
-                    let (id_num, schema_type) = match id {
-                        SchemaId::Id(i) => (
-                            i,
-                            reg.schema_by_id_any_context(i)
-                                .await
-                                .ok()
-                                .map(|(_, s)| s.schema_type),
-                        ),
-                        SchemaId::Guid(g) => match reg.schema_by_guid(g).await {
-                            Ok(s) => (s.id.unwrap_or(0), Some(s.schema_type)),
-                            Err(_) => (0, None),
-                        },
+                    let inspection = match resolved {
+                        Ok(found) => found,
+                        Err(e) => {
+                            eprintln!("warning: cannot resolve schema {id} for {topic}: {e}");
+                            continue;
+                        }
+                    };
+                    let context = inspection.context().to_owned();
+                    let Some(id_num) = inspection.id() else {
+                        eprintln!(
+                            "warning: no verified numeric ID for schema {id} in {context}; cannot list subjects"
+                        );
+                        continue;
+                    };
+                    // Retain the first read: a later frame can dispute this
+                    // revision even if the ID has already been used to count.
+                    let (_, total) = counts
+                        .entry((role, context, id_num))
+                        .or_insert((inspection, 0u64));
+                    *total += count;
+                }
+                for ((role, context, id_num), (inspection, count)) in counts {
+                    let id = SchemaId::Id(id_num);
+                    let details = match inspection.details().await {
+                        Ok(details) => details,
+                        Err(e) => {
+                            eprintln!("warning: cannot resolve schema {id} for {topic}: {e}");
+                            continue;
+                        }
+                    };
+                    let schema_type = details.schema.schema_type;
+                    let versions = match details.subjects {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot list subjects for schema {id} in {context}: {e}"
+                            );
+                            continue;
+                        }
                     };
                     // Subjects named after the topic win over other subjects sharing the schema.
                     let named: Vec<&SubjectVersionRef> = versions
@@ -1517,7 +1492,7 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
                             role,
                             version: v.version,
                             id: id_num,
-                            schema_type: schema_type.unwrap_or_default(),
+                            schema_type,
                             records: Some(count),
                             found_by: "sample",
                         });
@@ -1569,9 +1544,8 @@ async fn for_topic(sr: &Sr<'_>, topic: &str, sample: u64) -> anyhow::Result<()> 
     if rows.is_empty() && is_human(sr.out()) {
         if std::io::stderr().is_terminal() {
             eprintln!(
-                "No subjects found for topic {topic}: {} record{} sampled, none registry-framed, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
-                sampled,
-                if sampled == 1 { "" } else { "s" }
+                "No subjects found for topic {topic}: {}, and no subject is named {topic}-key, {topic}-value or {topic}-<record>.",
+                sample_summary(sampled, framed)
             );
         }
         return Ok(());
@@ -1676,6 +1650,9 @@ fn key_values(out: &Out, w: &mut dyn Write, kv: &[(&str, String)]) -> std::io::R
 }
 
 fn not_found_hint(e: RegistryError, subject: &Subject) -> anyhow::Error {
+    if !e.is_not_found() {
+        return e.into();
+    }
     match e.error_code() {
         Some(40401) => {
             let message = format!(
@@ -1700,10 +1677,10 @@ fn not_found_hint(e: RegistryError, subject: &Subject) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    fn api(status: u16) -> RegistryError {
+    fn api(status: u16, code: Option<i64>) -> RegistryError {
         RegistryError::Api {
             status,
-            code: None,
+            code,
             message: "x".into(),
             url: "u".into(),
         }
@@ -1712,15 +1689,34 @@ mod tests {
     #[test]
     fn only_not_found_means_no_active_versions() {
         assert_eq!(absent_is_empty(Ok(vec![1, 2])).unwrap(), [1, 2]);
-        assert!(absent_is_empty(Err(api(404))).unwrap().is_empty());
+        assert!(
+            absent_is_empty(Err(api(404, Some(40401))))
+                .unwrap()
+                .is_empty()
+        );
+        for code in [None, Some(40402), Some(40403)] {
+            assert!(absent_is_empty(Err(api(404, code))).is_err(), "{code:?}");
+        }
         for status in [429, 500, 503] {
-            assert!(absent_is_empty(Err(api(status))).is_err(), "{status}");
+            assert!(
+                absent_is_empty(Err(api(status, Some(40401)))).is_err(),
+                "{status}"
+            );
         }
         let transport = RegistryError::Transport {
             url: "u".into(),
             message: "timeout".into(),
         };
         assert!(absent_is_empty(Err(transport)).is_err());
+    }
+
+    #[test]
+    fn unresolved_frames_are_not_described_as_unframed() {
+        assert_eq!(sample_summary(1, true), "1 record sampled");
+        assert_eq!(
+            sample_summary(2, false),
+            "2 records sampled, none registry-framed"
+        );
     }
 
     #[test]

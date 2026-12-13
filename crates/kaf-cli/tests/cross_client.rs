@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct Env {
     brokers: String,
@@ -127,6 +127,152 @@ impl Env {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+}
+
+/// The regular cross-client test also runs on older Redpanda registries.
+/// Run this one against the stock Confluent registry (including its GUID API).
+#[test]
+#[ignore = "needs Confluent Schema Registry 8.1.1+; run by the integration job"]
+fn confluent_registry_codec_matrix() {
+    let Some(e) = env() else { return };
+    let base = kaf_testkit::unique("schema-xc");
+    let formats = ["avro", "bytes", "json", "protobuf"];
+    for fmt in formats {
+        let t = e.cleanup.topic(format!("{base}-{fmt}"));
+        e.ok(&["topic", "create", &t, "-p", "1", "-y"], b"");
+    }
+    e.confluent(&["matrix", &base]);
+    for fmt in formats {
+        let topic = format!("{base}-{fmt}");
+        let copy = e.cleanup.topic(format!("{topic}-copy"));
+        e.ok(&["topic", "create", &copy, "-p", "1", "-y"], b"");
+        let expected = if fmt == "protobuf" {
+            json!({"key":{"id":"key-123","cents":"250"},"value":{"paymentId":"val-456"}})
+        } else if fmt == "bytes" {
+            json!({"key":"key-123ÿ","value":"val-456ÿ"})
+        } else {
+            json!({"key":{"name":"key-123"},"value":{"name":"val-456"}})
+        };
+        let lines = e.ok(&["consume", &topic, "--validate", "-o", "jsonl"], b"");
+        let rows: Vec<Value> = lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3, "{fmt}: {lines}");
+        for (row, source) in rows.iter().zip(["prefix-v0", "prefix-v1", "header"]) {
+            for side in ["key", "value"] {
+                assert_eq!(row[side], expected[side], "{fmt} {source}: {row}");
+                let info = &row[format!("{side}_schema")];
+                let format = if fmt == "bytes" { "avro" } else { fmt };
+                assert_eq!(info["format"], format, "{row}");
+                assert_eq!(info["source"], source, "{row}");
+                if source == "prefix-v0" {
+                    assert!(info["id"].as_i64().is_some_and(|id| id > 0));
+                } else {
+                    uuid::Uuid::parse_str(info["guid"].as_str().unwrap()).unwrap();
+                }
+            }
+            if fmt == "protobuf" {
+                assert_eq!(row["key_schema"]["message_type"], "x.pay.Payment");
+                assert_eq!(row["value_schema"]["message_type"], "x.pay.Refund");
+            }
+        }
+        e.ok(
+            &["produce", &copy, "--validate", "--input", "jsonl"],
+            lines.as_bytes(),
+        );
+        // Compare both sides and the complete header list, not just decoded JSON.
+        let wire = |t: &str| -> Vec<Value> {
+            e.ok(&["consume", t, "--exact", "-o", "jsonl"], b"")
+                .lines()
+                .map(|l| {
+                    let row: Value = serde_json::from_str(l).unwrap();
+                    assert!(row.get("key_schema").is_none() && row.get("value_schema").is_none());
+                    json!([
+                        row["key"],
+                        row["key_encoding"],
+                        row["value"],
+                        row["value_encoding"],
+                        row["headers"]
+                    ])
+                })
+                .collect()
+        };
+        let original = wire(&topic);
+        assert_eq!(original.len(), 3);
+        assert_eq!(wire(&copy), original, "{fmt} wire bytes");
+        if fmt == "json" {
+            assert_ne!(
+                rows[2]["key_schema"]["guid"],
+                rows[2]["value_schema"]["guid"]
+            );
+            // No headers or schema metadata in the input: kaf must generate
+            // both GUID headers, not just pass through the original record.
+            e.ok(
+                &[
+                    "produce",
+                    &copy,
+                    "--input",
+                    "jsonl",
+                    "--validate",
+                    "--key-schema",
+                    &format!("{topic}-key"),
+                    "--value-schema",
+                    &format!("{topic}-value"),
+                    "--schema-id-in",
+                    "header",
+                ],
+                expected.to_string().as_bytes(),
+            );
+            let records = wire(&copy);
+            assert_eq!(records.len(), 4);
+            assert_eq!(records[3], original[2], "fresh JSON Schema headers");
+        }
+        let result = e.confluent(&["consume", &copy, fmt, "--both"]);
+        let actual: Vec<Value> = result
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let count = if fmt == "json" { 4 } else { 3 };
+        assert_eq!(actual, vec![expected; count], "{fmt}");
+        if fmt == "json" {
+            // Only a GUID-capable registry can catch -H changing numeric
+            // headers into GUIDs: both identifiers are present in JSONL.
+            let mut row = rows[0].clone();
+            let mut headers = Vec::new();
+            let mut expected = Vec::new();
+            for side in ["key", "value"] {
+                let info = &mut row[format!("{side}_schema")];
+                uuid::Uuid::parse_str(info["guid"].as_str().unwrap()).unwrap();
+                let id = i32::try_from(info["id"].as_i64().unwrap()).unwrap();
+                let bytes = [&[0][..], &id.to_be_bytes()].concat();
+                let name = format!("__{side}_schema_id");
+                info["source"] = json!("header");
+                headers.push(json!({"key":name,"value_encoding":"base64","value":kaf_core::record::b64_encode(&bytes)}));
+                expected.push((name, bytes));
+            }
+            row["headers"] = json!(headers);
+            e.ok(
+                &["produce", &copy, "--input", "jsonl", "-H", "trace:new"],
+                row.to_string().as_bytes(),
+            );
+            let exact = e.ok(&["consume", &copy, "--exact", "-o", "jsonl"], b"");
+            assert_eq!(exact.lines().count(), count + 1);
+            let last = kaf_core::record::input::parse_record_object(
+                exact.lines().last().unwrap().as_bytes(),
+                1,
+            )
+            .unwrap()
+            .record;
+            assert_eq!(last.headers.len(), 3);
+            assert_eq!(last.headers[0].key, "trace");
+            assert_eq!(last.headers[0].value.as_deref(), Some(b"new".as_slice()));
+            for (h, (name, bytes)) in last.headers[1..].iter().zip(expected) {
+                assert_eq!(h.key, name);
+                assert_eq!(h.value.as_deref(), Some(bytes.as_slice()));
+            }
+        }
     }
 }
 

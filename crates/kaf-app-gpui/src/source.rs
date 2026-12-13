@@ -3,11 +3,13 @@
 //! on the UI thread (RFC 0003 "Architecture constraints"); the UI receives
 //! messages over a channel and coalesces them per frame.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kaf_core::client::{Client, ConsumeOptions, StartOffset};
+use kaf_core::client::{Bytes, Client, ConsumeOptions, Header, StartOffset};
+use kaf_core::codec::wire;
 use kaf_core::config::{Cluster, Config, ConfigPath};
 use kaf_core::profile::{Overrides, Profile};
 use kaf_core::via::Route;
@@ -16,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::admin::{self, Ctx, RegistryFault, RegistryHandle, Synth};
 use crate::model::*;
-use crate::store::Batch;
+use crate::store::{Batch, Chip, RecMeta};
 
 #[derive(Clone, Debug)]
 pub struct ClusterEntry {
@@ -27,6 +29,7 @@ pub struct ClusterEntry {
     /// `read-only: true` in the cluster config: mutations are refused.
     pub read_only: bool,
     pub has_registry: bool,
+    pub schema_context: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,11 @@ pub enum Msg {
         session: u64,
         reason: StopReason,
     },
+    Produced {
+        cluster: usize,
+        req: u64,
+        result: Result<String, String>,
+    },
     Groups {
         cluster: usize,
         result: Result<GroupsSnapshot, String>,
@@ -104,8 +112,14 @@ pub enum Msg {
         req: u64,
         result: Result<String, String>,
     },
+    SchemaResult {
+        cluster: usize,
+        req: u64,
+        result: Result<String, String>,
+    },
     Subjects {
         cluster: usize,
+        req: u64,
         context: Option<String>,
         result: Result<SubjectsSnapshot, Failure>,
     },
@@ -116,8 +130,16 @@ pub enum Msg {
     },
     SubjectDetail {
         cluster: usize,
+        req: u64,
         name: String,
         result: Result<SubjectDetail, Failure>,
+    },
+    ReferencedBy {
+        cluster: usize,
+        req: u64,
+        name: String,
+        version: i32,
+        result: Result<Vec<i32>, Failure>,
     },
 }
 
@@ -133,6 +155,7 @@ pub enum Cmd {
         /// Read only this partition from `offset - context` (jump from a group).
         focus: Option<(i32, i64)>,
     },
+    Produce(usize, u64, Box<Produce>),
     SetLive(bool),
     Close,
     ListGroups(usize),
@@ -145,9 +168,11 @@ pub enum Cmd {
     DeleteOffsets(usize, u64, String, Vec<(String, i32)>),
     /// Cluster, request id, group.
     DeleteGroup(usize, u64, String),
-    ListSubjects(usize, Option<String>),
+    SchemaAction(usize, u64, kaf_core::schema_admin::SchemaAction),
+    ListSubjects(usize, u64, Option<String>),
     EnrichSubjects(usize, Vec<String>, u64),
-    SubjectDetail(usize, String, bool),
+    SubjectDetail(usize, u64, String, bool, Option<i32>),
+    ReferencedBy(usize, u64, String, i32),
 }
 
 /// Why a record stream stopped without failing. Never used for errors
@@ -242,6 +267,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             env: Env::Prod,
             read_only: true,
             has_registry: true,
+            schema_context: None,
         },
         ClusterEntry {
             name: "staging".into(),
@@ -249,6 +275,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             env: Env::Staging,
             read_only: false,
             has_registry: true,
+            schema_context: None,
         },
         ClusterEntry {
             name: "local".into(),
@@ -256,6 +283,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             env: Env::Dev,
             read_only: false,
             has_registry: true,
+            schema_context: None,
         },
         ClusterEntry {
             name: "dr-us-east".into(),
@@ -263,6 +291,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             env: Env::Prod,
             read_only: true,
             has_registry: false,
+            schema_context: None,
         },
     ]
 }
@@ -318,6 +347,12 @@ fn kafka_clusters(
             env: env_of(&c.name),
             read_only: c.read_only,
             has_registry: !c.schema_registry_url.trim().is_empty(),
+            schema_context: c
+                .schema_registry
+                .as_ref()
+                .and_then(|r| r.context.as_deref())
+                .map(kaf_core::codec::subject::normalize_context)
+                .filter(|c| c != "."),
         });
         let cfg = Config {
             clusters: vec![c.clone()],
@@ -424,6 +459,13 @@ async fn run(
                 };
                 s.stream = Some(handle);
             }
+            Cmd::Produce(i, req, draft) => {
+                let profile = state.lock().await.profiles.get(i).cloned();
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::produce(c, profile, req, *draft))
+                })
+                .await
+            }
             Cmd::SetLive(on) => {
                 state.lock().await.live.store(on, Ordering::Relaxed);
             }
@@ -460,8 +502,17 @@ async fn run(
                 })
                 .await
             }
-            Cmd::ListSubjects(i, ctx) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::list_subjects(c, ctx))).await
+            Cmd::SchemaAction(i, req, action) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::schema_action(c, req, action))
+                })
+                .await
+            }
+            Cmd::ListSubjects(i, req, ctx) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::list_subjects(c, req, ctx))
+                })
+                .await
             }
             Cmd::EnrichSubjects(i, names, g) => {
                 spawn_admin(&state, i, move |c| {
@@ -469,8 +520,17 @@ async fn run(
                 })
                 .await
             }
-            Cmd::SubjectDetail(i, n, d) => {
-                spawn_admin(&state, i, move |c| Box::pin(admin::subject_detail(c, n, d))).await
+            Cmd::ReferencedBy(i, req, n, version) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::referenced_by(c, req, n, version))
+                })
+                .await
+            }
+            Cmd::SubjectDetail(i, req, n, d, version) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::subject_detail(c, req, n, d, version))
+                })
+                .await
             }
         }
     }
@@ -874,6 +934,8 @@ fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
                 id: Some(100 + i64::from(v)),
                 subject: Some(format!("{topic}-value")),
                 version: Some(v),
+                source: Some("prefix-v0".into()),
+                ..Default::default()
             })
         })
         .collect()
@@ -898,15 +960,17 @@ fn synthetic_batch_chips(
         let key = format!("customer-{}", rng.u32(..50_000));
         let headers = (rng.u8(..8) == 0).then(|| {
             vec![
-                ("trace-id".to_string(), format!("{:032x}", rng.u128(..))),
-                ("source".to_string(), "checkout-api".to_string()),
+                Header::new("trace-id", Some(format!("{:032x}", rng.u128(..)).into())),
+                Header::new("source", Some(Bytes::from_static(b"checkout-api"))),
             ]
             .into_boxed_slice()
         });
         let o = offsets[p as usize];
         offsets[p as usize] += 1;
         let chip = chips.get(chip_ix(i)).cloned();
-        batch.push_chip(t, p, o, Some(key.as_bytes()), Some(&val), headers, chip);
+        batch
+            .push(t, p, o, Some(key.as_bytes()), Some(&val), headers)
+            .value_chip = chip;
     }
     batch
 }
@@ -1067,13 +1131,9 @@ const MAX_RECORDS: usize = 1_000_000;
 const MAX_BYTES: usize = 512 << 20;
 
 /// Fixed bookkeeping cost charged per record on top of its payload.
-const RECORD_OVERHEAD: usize = 64;
-
-/// Cost charged per header: the `(String, String)` pair plus allocator slack.
-const HEADER_OVERHEAD: usize = 48;
-
-/// Cost charged for a schema chip (the `Arc<Chip>` and its fields).
-const CHIP_OVERHEAD: usize = 64;
+const RECORD_OVERHEAD: usize = size_of::<RecMeta>();
+const HEADER_OVERHEAD: usize = size_of::<Header>();
+const CHIP_OVERHEAD: usize = size_of::<Chip>() + 2 * size_of::<usize>();
 
 /// Admits records into the bounded buffer of a real stream. Sizes are what is
 /// actually stored (decoded JSON or raw value, key, header strings, schema chip,
@@ -1131,38 +1191,26 @@ impl StreamBudget {
     }
 }
 
-/// Stored size of a record: key and value bytes as buffered, headers (strings plus
-/// per-header overhead), the schema chip, and the per-record overhead.
-fn stored_size(
-    key: usize,
-    value: usize,
-    headers: Option<&[(String, String)]>,
-    chip: Option<&crate::store::Chip>,
-) -> usize {
-    RECORD_OVERHEAD
-        .saturating_add(key)
-        .saturating_add(value)
-        .saturating_add(headers.map_or(0, |hs| {
-            hs.iter().fold(0usize, |n, (k, v)| {
-                n.saturating_add(HEADER_OVERHEAD + k.len() + v.len())
-            })
-        }))
-        .saturating_add(chip.map_or(0, |c| {
-            CHIP_OVERHEAD + c.format.len() + c.subject.as_ref().map_or(0, |s| s.len())
-        }))
+fn headers_size(headers: &[Header]) -> usize {
+    headers
+        .iter()
+        .map(|h| HEADER_OVERHEAD + h.key.len() + h.value.as_ref().map_or(0, Bytes::len))
+        .sum()
 }
 
-/// Lower bound of the stored header size, computed without allocating (lossy
-/// conversion never shrinks below the raw length; a missing value is `"null"`).
-fn headers_lower_bound(headers: &[kaf_core::client::Header]) -> usize {
-    headers.iter().fold(0usize, |n, h| {
-        n.saturating_add(HEADER_OVERHEAD + h.key.len() + h.value.as_ref().map_or(4, |v| v.len()))
-    })
+/// Charge the full writer identity including heap allocations for masking paths.
+fn chip_size(c: &Chip) -> usize {
+    CHIP_OVERHEAD
+        + c.format.capacity()
+        + [&c.guid, &c.subject, &c.context, &c.source, &c.message_type]
+            .into_iter()
+            .flatten()
+            .map(String::capacity)
+            .sum::<usize>()
+        + c.encrypted.capacity() * size_of::<String>()
+        + c.encrypted.iter().map(String::capacity).sum::<usize>()
 }
 
-/// Schema-aware decoding of values (Confluent wire format, schema ID headers),
-/// as in the TUI: the first decoder that recognizes a value wins; records no
-/// decoder recognizes keep their raw bytes.
 fn schema_decoder(
     registry: Option<Arc<kaf_core::codec::RegistryClient>>,
 ) -> Option<kaf_core::record_codec::SchemaDecoder> {
@@ -1176,6 +1224,60 @@ fn schema_decoder(
         .map(|d| kaf_core::record_codec::SchemaDecoder(Arc::new(d)))
 }
 
+#[derive(Default)]
+struct Side<'a> {
+    bytes: Option<Cow<'a, [u8]>>,
+    chip: Option<Arc<Chip>>,
+    unresolved: bool,
+}
+
+/// Resolve both frames before rendering: either side may reveal protection
+/// for the other. Keep ordinary unframed data borrowed from the fetch batch.
+async fn decode_sides<'a>(
+    decoder: Option<&kaf_core::record_codec::SchemaDecoder>,
+    topic: &str,
+    headers: &[Header],
+    key: Option<&'a [u8]>,
+    value: Option<&'a [u8]>,
+) -> [Side<'a>; 2] {
+    use kaf_core::record::format::DecodedRecord;
+    let framed = |name: &str, bytes: &[u8]| {
+        headers.iter().any(|h| h.key == name)
+            || matches!(wire::parse_prefix(bytes), wire::Prefix::Registry(_))
+    };
+    let k = key.filter(|b| framed(wire::KEY_SCHEMA_ID_HEADER, b));
+    let v = value.filter(|b| framed(wire::VALUE_SCHEMA_ID_HEADER, b));
+    let [dk, dv] = match decoder {
+        Some(dec) => DecodedRecord::decode_sides(topic, headers, k, v, dec).await,
+        None => [None, None],
+    };
+    [(key, k, dk), (value, v, dv)].map(|(bytes, frame, decoded)| {
+        if frame.is_none() {
+            return Side {
+                bytes: bytes.map(Cow::Borrowed),
+                ..Default::default()
+            };
+        }
+        if let Some(d) = decoded
+            && let Some(chip) = d.schema
+        {
+            return Side {
+                bytes: Some(Cow::Owned(
+                    Box::<str>::from(d.json).into_string().into_bytes(),
+                )),
+                chip: Some(Arc::new(chip)),
+                unresolved: false,
+            };
+        }
+        // Never store a raw fallback for an unresolved frame, even if UTF-8.
+        Side {
+            bytes: Some(Cow::Borrowed(b"<schema unresolved>")),
+            chip: None,
+            unresolved: true,
+        }
+    })
+}
+
 async fn kafka_stream(
     session: u64,
     client: Option<Arc<Client>>,
@@ -1184,7 +1286,6 @@ async fn kafka_stream(
     focus: Option<(i32, i64)>,
     tx: mpsc::Sender<Msg>,
 ) {
-    use kaf_core::record::decode::ValueDecoder;
     let decoder = schema_decoder(registry);
     let Some(client) = client else {
         let _ = tx
@@ -1244,88 +1345,56 @@ async fn kafka_stream(
                 let mut batch = Batch::with_capacity(recs.len(), raw.min(budget.remaining_bytes()));
                 let mut rejected = false;
                 for r in &recs {
-                    let key_len = r.key.as_ref().map_or(0, |k| k.len());
-                    // Cheap pre-check before decoding or allocating anything.
-                    let min_size = RECORD_OVERHEAD + key_len + headers_lower_bound(&r.headers);
-                    if !budget.fits(min_size) {
+                    let mut extra = headers_size(&r.headers);
+                    if !budget.fits(RECORD_OVERHEAD + extra) {
                         rejected = true;
                         break;
                     }
-                    // Schema decoding: only values that look schema-framed (magic byte 0
-                    // or schema ID headers) are sent through the registry.
-                    let mut decoded: Option<(String, crate::store::Chip)> = None;
-                    if let (Some(dec), Some(v)) = (&decoder, &r.value)
-                        && (v.first() == Some(&0)
-                            || r.headers
-                                .iter()
-                                .any(|h| h.key.starts_with("__") && h.key.ends_with("schema_id")))
-                    {
-                        dec.prepare(&topic, &r.headers, v, false).await;
-                        if let Some(d) = dec.decode(&topic, &r.headers, v, false) {
-                            let chip = d.schema.map(|i| crate::store::Chip {
-                                format: i.format,
-                                id: i.id,
-                                subject: i.subject,
-                                version: i.version,
-                            });
-                            decoded = chip.map(|c| (d.json.get().to_string(), c));
-                        }
+                    let [key, value] = decode_sides(
+                        decoder.as_ref(),
+                        &topic,
+                        &r.headers,
+                        r.key.as_deref(),
+                        r.value.as_deref(),
+                    )
+                    .await;
+                    for chip in [&key.chip, &value.chip].into_iter().flatten() {
+                        extra += chip_size(chip);
                     }
-                    let value_len = match &decoded {
-                        Some((json, _)) => json.len(),
-                        None => r.value.as_ref().map_or(0, |v| v.len()),
-                    };
-                    // Value (decoded or raw) and key alone already too big: skip
-                    // building header strings.
-                    if !budget.fits(min_size + value_len) {
-                        rejected = true;
-                        break;
-                    }
-                    let headers = (!r.headers.is_empty()).then(|| {
-                        r.headers
-                            .iter()
-                            .map(|h| {
-                                (
-                                    h.key.clone(),
-                                    h.value
-                                        .as_ref()
-                                        .map(|v| String::from_utf8_lossy(v).into_owned())
-                                        .unwrap_or_else(|| "null".into()),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice()
-                    });
-                    let size = stored_size(
-                        key_len,
-                        value_len,
-                        headers.as_deref(),
-                        decoded.as_ref().map(|(_, c)| c),
-                    );
+                    let size = RECORD_OVERHEAD
+                        + extra
+                        + key.bytes.as_deref().map_or(0, <[u8]>::len)
+                        + value.bytes.as_deref().map_or(0, <[u8]>::len);
                     if !budget.admit(size) {
                         rejected = true;
                         break;
                     }
-                    match decoded {
-                        Some((json, chip)) => batch.push_chip(
-                            r.timestamp,
-                            r.partition,
-                            r.offset,
-                            r.key.as_deref(),
-                            Some(json.as_bytes()),
-                            headers,
-                            Some(Arc::new(chip)),
-                        ),
-                        None => batch.push(
-                            r.timestamp,
-                            r.partition,
-                            r.offset,
-                            r.key.as_deref(),
-                            r.value.as_deref(),
-                            headers,
-                        ),
-                    }
+                    // Detach header slices from Kafka's (possibly much larger) fetch buffer.
+                    let headers = (!r.headers.is_empty()).then(|| {
+                        r.headers
+                            .iter()
+                            .map(|h| {
+                                Header::new(
+                                    h.key.clone(),
+                                    h.value.as_deref().map(Bytes::copy_from_slice),
+                                )
+                            })
+                            .collect()
+                    });
+                    batch.extra_bytes += extra;
+                    let meta = batch.push(
+                        r.timestamp,
+                        r.partition,
+                        r.offset,
+                        key.bytes.as_deref(),
+                        value.bytes.as_deref(),
+                        headers,
+                    );
+                    meta.key_chip = key.chip;
+                    meta.value_chip = value.chip;
+                    meta.unresolved = key.unresolved || value.unresolved;
                 }
+                batch.arena.shrink_to_fit();
                 // Admitted records are always delivered before Stopped, in order.
                 if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err()
                 {
@@ -1421,10 +1490,10 @@ mod tests {
 
     #[test]
     fn budget_limits_records_and_bytes() {
-        let mut b = StreamBudget::new(3, 224);
+        let mut b = StreamBudget::new(3, 160 + RECORD_OVERHEAD);
         assert!(b.admit(80) && b.admit(80));
         assert!(!b.admit(80), "byte limit");
-        assert!(!b.full(), "64 bytes left still fit a minimal record");
+        assert!(!b.full(), "a minimal record still fits");
         assert!(b.admit(RECORD_OVERHEAD));
         assert!(b.full());
         assert!(!b.admit(0), "record limit");
@@ -1432,7 +1501,7 @@ mod tests {
             b.reason(),
             StopReason::Limit {
                 records: 3,
-                bytes: 224
+                bytes: 160 + RECORD_OVERHEAD
             }
         );
     }
@@ -1449,42 +1518,167 @@ mod tests {
 
     #[test]
     fn stored_size_counts_everything_stored() {
-        assert_eq!(stored_size(0, 0, None, None), RECORD_OVERHEAD);
-        let headers = [("ab".to_string(), "cde".to_string())];
-        let chip = crate::store::Chip {
+        let hs = [
+            Header::new("k", None),
+            Header::new("bin", Some(Bytes::from_static(&[0xff, 0xfe]))),
+        ];
+        assert_eq!(headers_size(&hs), HEADER_OVERHEAD * 2 + 6);
+        let chip = Chip {
             format: "avro".into(),
             id: Some(1),
             subject: Some("s-value".into()),
             version: Some(1),
+            context: Some(".foo".into()),
+            guid: Some("g".into()),
+            source: Some("header".into()),
+            encrypted: vec!["$.ssn".into()],
+            ..Default::default()
         };
         assert_eq!(
-            stored_size(3, 10, Some(&headers), Some(&chip)),
-            RECORD_OVERHEAD + 3 + 10 + HEADER_OVERHEAD + 5 + CHIP_OVERHEAD + 4 + 7
+            chip_size(&chip),
+            CHIP_OVERHEAD + 4 + 7 + 4 + 1 + 6 + size_of::<String>() + 5
         );
     }
 
-    #[test]
-    fn header_lower_bound_never_exceeds_stored_size() {
-        let hs = vec![
-            Header::new("k", None),
-            Header::new("bin", Some(Bytes::from_static(&[0xff, 0xfe]))),
-        ];
-        let stored: Vec<(String, String)> = hs
-            .iter()
-            .map(|h| {
-                (
-                    h.key.clone(),
-                    h.value
-                        .as_ref()
-                        .map(|v| String::from_utf8_lossy(v).into_owned())
-                        .unwrap_or_else(|| "null".into()),
-                )
-            })
-            .collect();
-        assert!(
-            headers_lower_bound(&hs) <= stored_size(0, 0, Some(&stored), None) - RECORD_OVERHEAD
-        );
-        assert_eq!(headers_lower_bound(&hs[..1]), HEADER_OVERHEAD + 1 + 4);
+    #[tokio::test]
+    async fn either_side_can_protect_the_other_before_first_record_storage() {
+        use kaf_core::codec::{RegistryClient, RegistryConfig};
+        use kaf_testkit::registry::{route, serve};
+        let guid = "01010101-0101-0101-0101-010101010101";
+        let global = serde_json::json!({"schemaType":"JSON","schema":"{}","guid":guid});
+        let mut local = global.clone();
+        local["ruleSet"] = serde_json::json!({"domainRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+        let m = serve(vec![
+            route(
+                "GET",
+                &format!("/schemas/guids/{guid}"),
+                200,
+                &global.to_string(),
+            ),
+            route("GET", "/schemas/ids/7", 200, &local.to_string()),
+        ])
+        .await;
+        let raw = br#"{"ssn":"private"}"#.as_slice();
+        let framed = b"\0\0\0\0\x07private".as_slice();
+        for (header, key, value) in [
+            (wire::KEY_SCHEMA_ID_HEADER, raw, framed),
+            (wire::VALUE_SCHEMA_ID_HEADER, framed, raw),
+        ] {
+            let client = RegistryClient::new(RegistryConfig::new(&m.url)).unwrap();
+            let decoder = schema_decoder(Some(Arc::new(client)));
+            let headers = [Header::new(header, Some(Bytes::from_static(&[1; 17])))];
+            let sides = decode_sides(decoder.as_ref(), "t", &headers, Some(key), Some(value)).await;
+            for side in sides {
+                assert_eq!(side.bytes.as_deref(), Some(br#""<encrypted>""#.as_slice()));
+                assert_eq!(side.chip.unwrap().encrypted, ["$"]);
+                assert!(!side.unresolved);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_sides_and_contract_details_are_redacted_before_display() {
+        use kaf_core::codec::registry::{RegistryClient, RegistryConfig};
+        use serde_json::json;
+        let contract = json!({
+            "subject": ":.acct:user", "version": 2, "id": 9,
+            "schemaType":"AVRO", "schema": r#"{"type":"record","name":"User","fields":[{"name":"id","type":"long"},{"name":"ssn","type":"string","confluent:tags":["PII"]}]}"#,
+            "metadata":{"tags":{"User.ssn":["PII"]},"properties":{"owner":"billing","token":"secret1"},"sensitive":["token"]},
+            "ruleSet":{"domainRules":[{"name":"encrypt","kind":"TRANSFORM","mode":"WRITEREAD","type":"ENCRYPT","tags":["PII"],"params":{"key":"secret2"}}]}
+        });
+        let mock = kaf_testkit::registry::serve_with(move |method, target, _, _| {
+            assert_eq!(method, "GET");
+            let path = target.split('?').next().unwrap().replace("%3A", ":");
+            let data = match path.as_str() {
+                "/contexts/.acct/schemas/ids/9" | "/subjects/:.acct:user/versions/2" => {
+                    contract.clone()
+                }
+                "/contexts/.acct/schemas/ids/9/versions" => {
+                    json!([{"subject":":.acct:user","version":2}])
+                }
+                "/subjects/:.acct:user/versions" => json!([2]),
+                "/contexts/.acct/subjects" => json!(["user"]),
+                "/contexts" => json!([".", ".acct"]),
+                _ => {
+                    return (
+                        404,
+                        json!({"error_code":40401,"message":"not set"}).to_string(),
+                        vec![],
+                    );
+                }
+            };
+            (200, data.to_string(), vec![])
+        })
+        .await;
+        let mut cfg = RegistryConfig::new(&mock.url);
+        cfg.context = ".acct".into();
+        let registry = Arc::new(RegistryClient::new(cfg).unwrap());
+        let decoder = schema_decoder(Some(registry.clone()));
+        let hs = [Header::new(
+            wire::KEY_SCHEMA_ID_HEADER,
+            Some(Bytes::from_static(&[0, 0, 0, 0, 9])),
+        )];
+        let [key, value] = decode_sides(
+            decoder.as_ref(),
+            "users",
+            &hs,
+            Some(b"\x02\x08QUJD"),
+            Some(b"\0\0\0\0\x09\x02\x08QUJD"),
+        )
+        .await;
+        for (is_key, side) in [(true, key), (false, value)] {
+            let shown: serde_json::Value =
+                serde_json::from_slice(side.bytes.as_deref().unwrap()).unwrap();
+            assert_eq!(shown, json!({"id":1,"ssn":"<encrypted>"}));
+            let chip = side.chip.unwrap();
+            assert_eq!(chip.encrypted, ["ssn"]);
+            assert_eq!(chip.subject.as_deref(), Some(":.acct:user"));
+            assert_eq!(
+                chip.source.as_deref(),
+                Some(if is_key { "header" } else { "prefix-v0" })
+            );
+        }
+        let (ctx, mut rx) = crate::it::ctx_for(None, Some(Ok(registry)), false);
+        admin::list_subjects(ctx.clone(), 42, Some(".acct".into())).await;
+        let Some(Msg::Subjects {
+            req: 42, result, ..
+        }) = rx.recv().await
+        else {
+            panic!("expected subjects")
+        };
+        assert_eq!(result.unwrap().subjects, [":.acct:user"]);
+        admin::subject_detail(ctx, 43, ":.acct:user".into(), false, Some(2)).await;
+        let Some(Msg::SubjectDetail {
+            req: 43, result, ..
+        }) = rx.recv().await
+        else {
+            panic!("expected detail")
+        };
+        let shown = &result.unwrap().versions[0].contract;
+        assert!(shown.contains("PII") && shown.contains("billing") && shown.contains("ENCRYPT"));
+        assert!(!shown.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn unresolved_framing_is_not_text_even_when_utf8() {
+        for bytes in [
+            b"\0\0\0\0\x01secret".as_slice(),
+            b"\x01abcdefghijklmnopsecret",
+        ] {
+            let [side, _] = decode_sides(None, "topic", &[], Some(bytes), None).await;
+            assert!(side.unresolved);
+            assert_eq!(
+                side.bytes.as_deref(),
+                Some(b"<schema unresolved>".as_slice())
+            );
+        }
+        let hs = [Header::new(
+            wire::KEY_SCHEMA_ID_HEADER,
+            Some(Bytes::from_static(b"bad")),
+        )];
+        let [key, value] = decode_sides(None, "t", &hs, Some(b"secret"), Some(b"plain")).await;
+        assert!(key.unresolved);
+        assert_eq!(value.bytes.as_deref(), Some(b"plain".as_slice()));
     }
 
     #[test]

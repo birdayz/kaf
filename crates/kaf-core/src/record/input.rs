@@ -195,7 +195,7 @@ pub fn parse_record_object(unit: &[u8], line: u64) -> Result<InputRecord, Record
         ("payload", encoding("payload_encoding")?)
     } else {
         return Err(err(
-            "record object has no \"value\" (kaf record schema) or \"payload\" (json-each-row) field; use \"value\": null for a tombstone".into(),
+            "record object has no \"value\" (kaf record schema) or \"payload\" (json-each-row) field; use \"value\": null without value_encoding for a tombstone".into(),
         ));
     };
     let value =
@@ -276,7 +276,9 @@ pub fn parse_record_object(unit: &[u8], line: u64) -> Result<InputRecord, Record
 /// are UTF-8 text and other JSON is taken as a document (compacted).
 fn bytes_field(raw: Option<&str>, enc: Option<Encoding>) -> Result<Option<Bytes>, String> {
     let Some(raw) = raw else { return Ok(None) };
-    if raw == "null" {
+    // A decoded Avro union or JSON Schema value can be the JSON document
+    // null. Without the JSON encoding, null denotes a missing key/value.
+    if raw == "null" && enc != Some(Encoding::Json) {
         return Ok(None);
     }
     let as_string = || -> Result<String, String> {
@@ -381,9 +383,23 @@ mod tests {
     }
 
     #[test]
+    fn json_null_is_not_a_tombstone() {
+        let input = br#"{"key":null,"key_encoding":"json","value":null,"value_encoding":"json","value_schema":{"format":"json","id":7},"headers":[{"key":"h","value":null,"value_encoding":"json"}]}"#;
+        let r = parse_record_object(input, 1).unwrap();
+        let document = Some(b"null".as_slice());
+        assert_eq!(r.record.key.as_deref(), document);
+        assert_eq!(r.record.value.as_deref(), document);
+        assert_eq!(r.record.headers[0].value.as_deref(), document);
+        assert_eq!(r.value_schema.unwrap().id, Some(7));
+    }
+
+    #[test]
     fn tombstone_and_empty() {
         let r = parse_record_object(br#"{"key":"k","value":null}"#, 1).unwrap();
         assert_eq!(r.record.value, None);
+        for enc in [Encoding::Utf8, Encoding::Base64] {
+            assert_eq!(bytes_field(Some("null"), Some(enc)).unwrap(), None);
+        }
         let r = parse_record_object(br#"{"key":"","value":""}"#, 1).unwrap();
         assert_eq!(r.record.key.as_deref(), Some(&b""[..]));
         assert_eq!(r.record.value.as_deref(), Some(&b""[..]));

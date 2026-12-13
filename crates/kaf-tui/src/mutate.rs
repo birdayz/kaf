@@ -14,6 +14,8 @@ pub struct ProduceSpec {
     pub headers: Vec<(String, Option<String>)>,
     /// `None`: the partitioner decides.
     pub partition: Option<i32>,
+    /// Registry selectors and (on copy) the original writer identities.
+    pub encoding: Box<kaf_core::record_codec::InteractiveEncoding>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub struct ResetSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mutation {
     Produce(ProduceSpec),
+    /// Registry reads and writes share the form request/answer lifecycle.
+    Schema(kaf_core::schema_admin::SchemaAction),
     CreateTopic(CreateTopicSpec),
     DeleteTopic(String),
     AlterConfig {
@@ -77,6 +81,7 @@ impl Mutation {
     pub fn verb(&self) -> String {
         match self {
             Self::Produce(p) => format!("produce to {}", p.topic),
+            Self::Schema(action) => action.kind.title().to_lowercase(),
             Self::CreateTopic(c) => format!("create topic {}", c.name),
             Self::DeleteTopic(t) => format!("delete topic {t}"),
             Self::AlterConfig { topic, edit } => format!("change {} on {topic}", edit.name()),

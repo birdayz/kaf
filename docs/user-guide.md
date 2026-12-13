@@ -1,9 +1,10 @@
 # kaf user guide
 
-[Install kaf 2](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [MCP server](#mcp-server)
+[Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [Desktop app](#desktop-app) · [MCP server](#mcp-server)
 
-From a checkout, install the alpha with `cargo install --path crates/kaf-cli --locked`.
-The [release channels](releasing.md#channels) are for published builds, not the kaf 2 alpha.
+This guide covers the [kaf 2 alpha](../README.md#developers-kaf-2-alpha).
+The [install script and package managers](../README.md#install) provide the stable 0.2 CLI.
+See [release channels](releasing.md#channels) for packaging details.
 
 ## Working with records
 
@@ -27,7 +28,7 @@ $ kaf consume orders -o jsonl
 
 `consume` stops at the end of the log unless you pass `-f`. On a terminal it prints metadata
 (`orders/0@0 · … · key customer-42`) and a highlighted value; in a pipe it prints the value, one per
-line. `-o jsonl` keeps key, headers and timestamp.
+line. `-o jsonl` includes the key, headers and timestamp.
 
 <!-- check -->
 ```console
@@ -75,9 +76,19 @@ $ kaf topics -o json | jq -r '.[] | select(.name == "orders") | .partitions'
 3
 ```
 
-`--input jsonl` keeps key, headers, timestamp and partition of each record; `--ignore-partition`
-re-partitions into a topic with a different layout. Commands that delete or overwrite ask
-for confirmation on a terminal and refuse to run without `-y` when stdin is not a terminal.
+`--input jsonl` uses the recorded timestamp and partition. To repartition into a topic with a
+different layout, add `--ignore-partition`. Decoded keys and values are re-encoded. This can
+change the key bytes used for compaction and partitioning. For example, replaying an early
+kaf 2 Protobuf record moves message indexes from the key into its schema header.
+
+To copy the original key, value and header bytes without decoding:
+
+```sh
+kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl
+```
+
+Commands that delete or overwrite ask for confirmation on a terminal and refuse to run
+without `-y` when stdin is not a terminal.
 
 ### Consumer groups
 
@@ -105,6 +116,10 @@ that has live members.
 
 ### Schema Registry
 
+kaf reads and writes all three built-in Confluent formats: Avro, Protobuf and JSON Schema.
+Keys and values can use different schemas. On consume, kaf looks up each schema from the
+record headers or payload prefix. Use `-o jsonl` to see `key_schema` and `value_schema`.
+
 Set `schema-registry-url` on the cluster or pass `--schema-registry URL`. To run these examples
 locally, start Redpanda’s registry alongside the Kafka broker. Use a fresh shell with no
 existing registry override:
@@ -113,6 +128,9 @@ existing registry override:
 docker compose --profile redpanda up -d --wait redpanda
 export KAF_SCHEMA_REGISTRY=http://localhost:18081
 ```
+
+**Avro.** Register [Payment](../examples/schemas/payment.avsc) once, then produce by subject.
+Use `payments-value@1` to pin a version, or `auto` to use the topic's default value subject.
 
 <!-- check sr -->
 ```console
@@ -133,15 +151,100 @@ $ kaf schema describe payments-value@latest
 {"type":"record","name":"Payment","namespace":"shop","fields":[{"name":"id","type":"long"},{"name":"order_id","type":"long"},{"name":"amount","type":"double"},{"name":"currency","type":"string"}]}
 ```
 
+**Protobuf.** `--register` registers the [schema file](../examples/schemas/refund.proto) under
+`refunds-value`. Use `--proto-type` to pick a message when the file defines more than one.
+The JSON mapping uses camelCase field names and strings for 64-bit integers.
+
+<!-- check sr -->
+```console
+$ kaf topic create refunds
+$ echo '{"paymentId":"p7","cents":"9950"}' | kaf produce refunds --value-schema-file examples/schemas/refund.proto --register --proto-type shop.Refund
+$ kaf consume refunds
+{"paymentId":"p7","cents":"9950"}
+```
+
+**JSON Schema.** `--validate` checks the document against the [registered schema](../examples/schemas/customer.json).
+On produce, a mismatch stops the send. On consume, kaf warns and displays the data as ordinary
+JSON, text or binary unless encryption rules require masking. JSON whitespace can change.
+Use `--exact -o jsonl` for the original bytes.
+Use `--value-format json-schema` for registry-framed JSON and `--value-format json` for plain JSON.
+
+<!-- check sr -->
+```console
+$ kaf topic create customers
+$ echo '{"id":7,"name":"Ada"}' | kaf produce customers --value-schema-file examples/schemas/customer.json --register --validate
+$ kaf consume customers --value-format json-schema --validate
+{"id":7,"name":"Ada"}
+```
+
+For keys, use `--key-schema`, `--key-schema-file` and `--key-proto-type`. By default, kaf writes a
+numeric schema ID in the payload prefix. If the registry supplies GUIDs, `--schema-id-in header`
+keeps framing out of the payload, including Protobuf message indexes. Use `prefix-guid` only
+when consumers understand GUID prefixes. Custom registry plugins are not built-in codecs.
+
+**Contexts.** Run `kaf schema contexts` to list them and `kaf schema ls --context billing` to list
+subjects in `.billing`. A qualified subject selects a context independently of where the schema
+ID is stored. For example, `kaf produce orders --value-schema ':.billing:orders-value' --schema-id-in header`
+writes the GUID in the record header with no magic byte in the value. Headers are detected
+automatically on consume. Numeric IDs can repeat across contexts. Set `context: .billing` in the
+cluster's `schema-registry:` block to look up IDs there first and resolve unqualified subjects.
+
+Compatibility checks and registration previews can include the previous schema in the
+registry’s explanation. Review the output before sharing it.
+
+For `schema register` and `schema check`, an unqualified reference uses the context of the
+schema being registered or checked. For example, `--ref shop.Address=address@latest` on
+`:.billing:orders-value` selects the latest version of `:.billing:address`. To use another
+named context, qualify the reference, as in `--ref shop.Address=:.shared:address@2`.
+Confluent 8.4.1 rejects explicit references from a named context to the default context
+(`:.:address`, error 42201). Register the dependency in the same context instead.
+
+When copying records, keep the schema metadata from `-o jsonl` with each key and value. It
+identifies the schema and distinguishes Avro JSON bytes from decimal text. Numeric IDs can
+refer to different schemas in different registries. On automatic replay, kaf checks the
+format and the recorded GUID. Without a GUID, kaf checks the recorded context instead. This
+cannot distinguish two schemas of the same format, context and ID in different registries.
+Choosing a destination with `--key-schema` or `--value-schema` overrides these checks. For Protobuf
+decoded with local files, copy framed records with `consume --exact -o jsonl` to retain the
+schema ID and message indexes.
+
+When kaf detects encryption rules, it displays protected fields as `<encrypted>`. If kaf can't
+resolve the protected fields or the format, framing, decoding or validation check fails, it
+masks the entire key or value. kaf suppresses payload details in codec errors for these
+schemas, but it doesn't encrypt or decrypt data.
+
+`produce` rejects masked JSONL only when you keep the `encrypted` metadata in `key_schema` or
+`value_schema`. Don't replay masked `json`, `json-each-row` or JSONL without that metadata:
+it can publish the literal text `<encrypted>`. Use `consume --exact -o jsonl` to copy the
+original bytes without decoding or masking them.
+
 Remove the local override before checking other clusters or installing the MCP server:
 
 ```sh
 unset KAF_SCHEMA_REGISTRY
 ```
 
-Consuming decodes Avro, Protobuf and JSON Schema by the schema ID in each record (4-byte IDs,
-GUIDs, IDs in headers). `kaf schema check`, `diff`, `compat`, `export` and `import` are described in
-[RFC 0005](rfc/0005-schema-registry.md).
+**Backups and migration.** Export to a fresh, private directory. The schema inspector
+redacts sensitive properties and summarizes rules, but backup files contain full contracts.
+Preview an import before registering the active versions in the destination context:
+
+```sh
+kaf schema export ./billing-backup --context billing
+kaf schema import ./billing-backup --context staging --dry-run
+kaf schema import ./billing-backup --context staging
+```
+
+Import registers dependencies first and updates reference versions. It does not preserve
+numeric IDs. A dry run cannot check a schema against dependencies that have not yet
+been registered.
+
+When moving JSON Schemas from Redpanda to Confluent, compare each `$ref` with its
+reference name. Redpanda can store `/address.json` for `address.json` without changing
+the name. Confluent rejects that mismatch with error `42201`. Use the same path in both
+places and check the base URI first: a leading slash can change the target.
+
+See [RFC 0005](rfc/0005-schema-registry.md) for compatibility checks, diffs and
+registry settings.
 
 ## Add a cluster
 
@@ -205,7 +308,7 @@ clusters:
     TLS:
       cafile: /etc/ssl/kafka-ca.pem
     schema-registry-url: https://registry.example.com
-    read-only: true                    # kaf ui and kaf mcp refuse writes on this cluster
+    read-only: true                    # kaf ui, kaf desktop and kaf mcp refuse writes on this cluster
 ```
 
 More flavors (SASL_PLAINTEXT, OAuth, MSK IAM, client certificates, Schema Registry basic auth):
@@ -253,9 +356,45 @@ without a cluster.
 | `m` | Message browser of the selected topic |
 | `f`, `s`, `P` | Messages: follow, seek (same syntax as `consume --offset`), choose partitions |
 | `e`, `y` | Messages: export as jsonl, copy value |
-| `p`, `c`, `d` | Produce, create topic, delete topic (confirmed; refused on `read-only` clusters) |
+| `p`, `c`, `d` | Topics: produce, create topic, delete topic |
+| `p`, `c` | Messages: produce a new record or a copy of the selected record |
+| `S`, `K` | Messages: inspect the value or key schema |
+| `C`, `a` | Schemas: choose a context, open registry actions |
+| `i`, `d` | Subject: inspect the contract, compare with the previous version |
 | `ctrl-k` | Command palette |
 | `?`, `q` | Help for the current view, quit |
+
+### Produce with a schema
+
+Press `Ctrl-G` in the producer to edit schema settings. Select a key and value writer
+independently: `auto`, a subject such as `:.billing:orders-value@2`, `id:42` or `guid:UUID`.
+Enter a full message name for Protobuf if needed. Choose `prefix`, `prefix-guid` or `header`
+for the ID placement. `Ctrl-G` returns to the message. Enter JSON for each schema-backed
+field, including quotes around strings. Press `Ctrl-S` to submit.
+
+On a copy, blank schema settings keep the original writers and framing. Masked records and
+unresolved schema frames cannot be copied. For an exact byte copy, use the CLI with
+`consume --exact -o jsonl`. A `read-only` cluster blocks producing and registry changes.
+
+The [desktop app](gui-spikes/gpui.md#messages-and-schemas) has the same schema options. In either
+interface, use **Schemas → Actions** to look up an ID or GUID, check or register a schema
+file with references, change compatibility or mode, delete versions, export or import.
+Choosing a context in the browser does not change the cluster profile. Check the qualified
+subject and destination context before confirming a write.
+
+## Desktop app
+
+[Build the desktop app](gui-spikes/gpui.md#run-it) alongside the kaf 2 CLI. Run `kaf desktop`
+for your current cluster, or `kaf desktop --synthetic` to explore sample data without a broker.
+To investigate lag on the `prod` cluster from the [configuration example](#configuration):
+
+```sh
+kaf desktop --cluster prod --view groups
+```
+
+Select a group and press Enter. Select a partition and press Enter again to inspect records
+near its committed offset. Esc returns to the group. See the [desktop guide](gui-spikes/gpui.md)
+for keyboard shortcuts, the record editor and offset resets.
 
 ## MCP server
 

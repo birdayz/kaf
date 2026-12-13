@@ -218,6 +218,8 @@ fn strategy(c: &ScopedCluster) -> Result<Strategy, ToolError> {
 struct Decoding {
     chain: DecoderChain,
     decoder: Option<Arc<Decoder>>,
+    /// The cluster's configured schema context (spelling of emitted subjects).
+    configured: String,
 }
 
 impl Decoding {
@@ -225,6 +227,7 @@ impl Decoding {
         let Some(registry) = ctx.registry_of(c)? else {
             return Ok(Self::default());
         };
+        let configured = registry.context().to_string();
         let decoder = Arc::new(
             Decoder::new(
                 Some(registry),
@@ -241,7 +244,14 @@ impl Decoding {
                 Box::new(JsonDecoder),
             ]),
             decoder: Some(decoder),
+            configured,
         })
+    }
+
+    /// Spells the schema subjects of a record for reuse in the schema tools.
+    fn qualify(&self, r: &mut Record) {
+        qualify_schema(&mut r.key_schema, &self.configured);
+        qualify_schema(&mut r.value_schema, &self.configured);
     }
 
     /// Decoder problems seen so far (unknown schema IDs, registry errors).
@@ -250,6 +260,18 @@ impl Decoding {
             .as_ref()
             .map(|d| d.take_warnings())
             .unwrap_or_default()
+    }
+}
+
+fn qualify_schema(v: &mut Option<Value>, configured: &str) {
+    let Some(Value::Object(o)) = v else { return };
+    let ctx = o
+        .get("context")
+        .and_then(Value::as_str)
+        .unwrap_or(".")
+        .to_string();
+    if let Some(Value::String(s)) = o.get_mut("subject") {
+        *s = super::schemas::shown_name(s, &ctx, configured);
     }
 }
 
@@ -427,7 +449,8 @@ where
     )
     .await;
     let source = stream.finish().await.to_string();
-    let (records, next, truncated) = read.map_err(|e| ToolError::from_client(e, &cluster))?;
+    let (mut records, next, truncated) = read.map_err(|e| ToolError::from_client(e, &cluster))?;
+    records.iter_mut().for_each(|r| decoding.qualify(r));
     let positions = next
         .into_iter()
         .map(|(partition, (next_offset, end_offset))| Position {
@@ -633,15 +656,17 @@ pub async fn get_record(ctx: &Ctx, args: GetRecordArgs) -> Result<GetRecordOutpu
     } else {
         DecodedRecord::decode(rec, &decoding.chain).await
     };
+    let mut record = to_record(
+        &d,
+        exact,
+        args.max_value_bytes
+            .map_or(usize::MAX, |m| m.max(1) as usize),
+    );
+    decoding.qualify(&mut record);
     Ok(GetRecordOutput {
         cluster: c.name.clone(),
         topic: args.topic,
-        record: to_record(
-            &d,
-            exact,
-            args.max_value_bytes
-                .map_or(usize::MAX, |m| m.max(1) as usize),
-        ),
+        record,
         source,
         warnings: decoding.warnings(),
     })
@@ -1011,6 +1036,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn record_schema_subjects_keep_their_context() {
+        let mut v = Some(serde_json::json!({"subject": "orders", "context": "."}));
+        qualify_schema(&mut v, ".billing");
+        assert_eq!(v.unwrap()["subject"], ":.:orders");
+        let mut v = Some(serde_json::json!({"subject": "orders", "context": ".billing"}));
+        qualify_schema(&mut v, ".billing");
+        assert_eq!(v.unwrap()["subject"], ":.billing:orders");
+        let mut v = Some(serde_json::json!({"subject": "orders", "context": "."}));
+        qualify_schema(&mut v, ".");
+        assert_eq!(v.unwrap()["subject"], "orders");
+    }
+
+    #[test]
     fn negative_and_out_of_range_partitions_are_rejected() {
         let rec = |p| ClientRecord {
             partition: p,
@@ -1117,6 +1155,59 @@ mod tests {
         assert_eq!(out[0].offset, 5);
         // Offset 6 was cut off mid-decode: resume there, not after it.
         assert_eq!(next[&0].0, 6);
+    }
+
+    /// Decodes with a schema whose subject and context depend on the payload.
+    struct SubjectSchema;
+
+    impl kaf_core::record::decode::ValueDecoder for SubjectSchema {
+        fn decode(&self, _: &str, _: &[CoreHeader], bytes: &[u8], _: bool) -> Option<Decoded> {
+            use kaf_core::record::decode::SchemaInfo;
+            let (subject, context) = match bytes {
+                b"default" => ("orders", "."),
+                b"other" => (":.other:orders", ".other"),
+                _ => (":.billing:orders", ".billing"),
+            };
+            Some(Decoded::from_value(
+                &serde_json::json!({"x": 1}),
+                Some(SchemaInfo {
+                    format: "avro".into(),
+                    subject: Some(subject.into()),
+                    context: Some(context.into()),
+                    ..Default::default()
+                }),
+            ))
+        }
+    }
+
+    /// Record construction as consume returns it: subjects of other contexts
+    /// than the configured one stay reusable in the schema tools (default context under a named profile).
+    #[tokio::test(start_paused = true)]
+    async fn consumed_record_subjects_round_trip_under_a_named_context() {
+        let args = serde_json::from_value(serde_json::json!({"topic":"t"})).unwrap();
+        let out = consume_with(&args, |_| async {
+            let src = script(vec![(
+                Duration::ZERO,
+                vec![rec(5, b"default"), rec(6, b"other"), rec(7, b"billing")],
+            )]);
+            let decoding = Decoding {
+                chain: DecoderChain(vec![Box::new(SubjectSchema)]),
+                decoder: None,
+                configured: ".billing".into(),
+            };
+            Ok((src, decoding, "dev".to_owned()))
+        })
+        .await
+        .unwrap();
+        let subjects: Vec<_> = out
+            .records
+            .iter()
+            .map(|r| r.value_schema.as_ref().unwrap()["subject"].clone())
+            .collect();
+        assert_eq!(
+            subjects,
+            [":.:orders", ":.other:orders", ":.billing:orders"]
+        );
     }
 
     #[tokio::test(start_paused = true)]

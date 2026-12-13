@@ -25,7 +25,7 @@ expression: snap
 │                                                                              │
 │                                                                              │
 │                                                                              │
-╰─ enter open · / filter · y copy ──────────────────────────── ? help · q quit ╯
+╰─ enter open · a actions · C context · / filter · y copy ──── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #343a46 Reset; 2-4 #7c9cff Reset; 5-7 #343a46 Reset; 8-9 #7ed491 Reset; 10-16 #f2727f Reset; 17-19 #8b94a5 Reset; 20-28 #e8c06f Reset; 29-31 #343a46 Reset; 32-40 #8b94a5 Reset; 41-43 #343a46 Reset; 44-54 #e8c06f Reset REVERSED; 55-63 #343a46 Reset; 64-69 #dce1ea Reset; 70-78 #8b94a5 Reset; 79-79 #343a46 Reset;
  1: 0-0 #343a46 Reset; 1-1 #dce1ea Reset; 2-7 #8b94a5 Reset; 8-10 #5a6270 Reset; 11-14 #dce1ea Reset; 15-20 #8b94a5 Reset; 21-23 #5a6270 Reset; 24-27 #dce1ea Reset; 28-34 #7c9cff Reset UNDERLINED; 35-38 #dce1ea Reset; 39-43 #8b94a5 Reset; 44-45 #5a6270 Reset; 46-49 #dce1ea Reset; 50-57 #8b94a5 Reset; 58-59 #5a6270 Reset; 60-78 #dce1ea Reset; 79-79 #343a46 Reset;
@@ -50,4 +50,4 @@ expression: snap
 20: 0-0 #343a46 Reset; 1-78 #dce1ea Reset; 79-79 #343a46 Reset;
 21: 0-0 #343a46 Reset; 1-78 #dce1ea Reset; 79-79 #343a46 Reset;
 22: 0-0 #343a46 Reset; 1-78 #dce1ea Reset; 79-79 #343a46 Reset;
-23: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-23 #8b94a5 Reset; 24-26 #5a6270 Reset; 27-27 #dce1ea Reset BOLD; 28-32 #8b94a5 Reset; 33-62 #343a46 Reset; 63-63 #dce1ea Reset BOLD; 64-68 #8b94a5 Reset; 69-71 #5a6270 Reset; 72-72 #dce1ea Reset BOLD; 73-78 #8b94a5 Reset; 79-79 #343a46 Reset;
+23: 0-2 #343a46 Reset; 3-7 #dce1ea Reset BOLD; 8-12 #8b94a5 Reset; 13-15 #5a6270 Reset; 16-16 #dce1ea Reset BOLD; 17-24 #8b94a5 Reset; 25-27 #5a6270 Reset; 28-28 #dce1ea Reset BOLD; 29-36 #8b94a5 Reset; 37-39 #5a6270 Reset; 40-40 #dce1ea Reset BOLD; 41-47 #8b94a5 Reset; 48-50 #5a6270 Reset; 51-51 #dce1ea Reset BOLD; 52-56 #8b94a5 Reset; 57-62 #343a46 Reset; 63-63 #dce1ea Reset BOLD; 64-68 #8b94a5 Reset; 69-71 #5a6270 Reset; 72-72 #dce1ea Reset BOLD; 73-78 #8b94a5 Reset; 79-79 #343a46 Reset;

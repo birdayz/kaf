@@ -8,9 +8,9 @@ expression: screen
 | Schemas > orders-value                                                           avro . BACKWARD |
 |                                                                                                  |
 |      V  ID  TYPE  REFS           + Diff  d schema ---------------------------------------------+ |
-| | v3 *  56  avro                 | v2 > v3  +15 -1                                             | |
-|     v2  49  avro                 |                                                             | |
-|     v1  42  avro                 |   ~ 16 unchanged lines                                      | |
+| | v3 *  42  avro                 | v2 > v3  +15 -1                                             | |
+|     v2  35  avro                 |                                                             | |
+|     v1  28  avro                 |   ~ 16 unchanged lines                                      | |
 |                                  |       },                                                    | |
 |                                  |       {                                                     | |
 |                                  |         "name": "currency",                                 | |
@@ -30,5 +30,5 @@ expression: screen
 |                                  | +       "type": "boolean",                                  | |
 |                                  | +       "default": false                                    | |
 |                                  | +     },                                                    | |
-|                                  +---------------------------------------------~ 10 more lines-+ |
-+- d diff with previous . y copy schema . esc back ------------------------------- ? help . q quit +
+|                                  +-------------------------------------J/K scroll . 1-22 of 32-+ |
++- d diff . i contract . a actions . J/K scroll . y copy schema . esc back ------- ? help . q quit +

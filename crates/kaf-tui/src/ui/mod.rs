@@ -75,6 +75,11 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
     match app.overlay.clone() {
         Some(Overlay::Palette(p)) => palette(app, &p, area, buf),
         Some(Overlay::Help) => help(app, area, buf),
+        Some(Overlay::SchemaResult {
+            title,
+            text,
+            scroll,
+        }) => form::schema_result(app, title, &text, scroll, area, buf),
         Some(Overlay::Form(f)) => form::form(app, &f, area, buf),
         Some(Overlay::Plan(p)) => form::plan(app, &p, area, buf),
         Some(Overlay::Partitions(p)) => form::partitions(app, &p, area, buf),
@@ -110,7 +115,7 @@ pub fn ascii_of(sym: &str) -> Option<&'static str> {
         "…" | "≈" => "~",
         "—" => "-",
         "↑" => "^",
-        "−" => "-",
+        "−" | "–" => "-",
         "⋯" => "~",
         "∅" => "0",
         "▁" => "_",
@@ -651,7 +656,7 @@ fn palette(app: &mut App, p: &crate::app::Palette, area: Rect, buf: &mut Buffer)
         .style(s.raised())
         .title(Line::from(vec![
             Span::raw(" "),
-            Span::styled("Command palette", s.muted()),
+            Span::styled(p.title, s.muted()),
             Span::raw(" "),
         ]))
         .render(r, buf);
@@ -666,7 +671,7 @@ fn palette(app: &mut App, p: &crate::app::Palette, area: Rect, buf: &mut Buffer)
         Span::styled(p.query.clone(), s.text()),
         Span::styled("▏", s.accent()),
         if p.query.is_empty() {
-            Span::styled("Type a command, topic or group", s.subtle())
+            Span::styled(p.hint, s.subtle())
         } else {
             Span::raw("")
         },

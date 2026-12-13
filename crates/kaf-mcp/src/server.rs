@@ -64,6 +64,13 @@ impl KafServer {
         Ok(Self::with_scope(scope, audit))
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_time_scale(mut self, scale: u32) -> Self {
+        self.ctx = self.ctx.with_time_scale(scale);
+        self
+    }
+
     pub(crate) fn with_scope(scope: Scope, audit: Option<AuditLog>) -> Self {
         let tier = scope.max_tier();
         let tools = tools::CATALOG
@@ -154,14 +161,14 @@ impl KafServer {
         let args = req.arguments.unwrap_or_default();
         let audit_args = (!def.read_only && self.audit.is_some()).then(|| args.clone());
         let result = tokio::select! {
-            r = tokio::time::timeout(def.deadline, tools::dispatch(&self.ctx, &name, args)) => match r {
+            r = tokio::time::timeout(self.ctx.scaled(def.deadline), tools::dispatch(&self.ctx, &name, args)) => match r {
                 Ok(Some(r)) => r,
                 Ok(None) => Err(ToolError::new(ErrorKind::Internal, format!("no handler for {name}"))),
                 Err(_) => Err(ToolError::new(
                     ErrorKind::Timeout,
                     format!("{name} did not finish within {}s", def.deadline.as_secs()),
                 )
-                .hint(timeout_hint(def.read_only, def.idempotent))),
+                .hint(timeout_hint(&name, def.read_only, def.idempotent))),
             },
             () = context.ct.cancelled() => Err(ToolError::new(ErrorKind::Timeout, "cancelled by the client")),
         };
@@ -336,8 +343,10 @@ pub async fn serve_stdio(server: KafServer) -> Result<(), ServeError> {
 
 /// Retry advice after a deadline. A mutation may already have been applied
 /// when the future was dropped, so non-idempotent ones must be checked first.
-fn timeout_hint(read_only: bool, idempotent: bool) -> &'static str {
-    if read_only || idempotent {
+fn timeout_hint(name: &str, read_only: bool, idempotent: bool) -> &'static str {
+    if name == "delete_schema" {
+        crate::tools::schemas::DELETE_UNCERTAIN_HINT
+    } else if read_only || idempotent {
         "the cluster may be slow or unreachable; narrow the request, retry once, or call diagnose"
     } else {
         "the change may already have been applied; check the current state (describe_group, consume) before retrying, as a blind retry can apply it twice"
@@ -345,13 +354,24 @@ fn timeout_hint(read_only: bool, idempotent: bool) -> &'static str {
 }
 
 #[cfg(test)]
+mod delete_deadlines;
+
+#[cfg(test)]
 mod timeout_hint_tests {
     use super::timeout_hint;
 
     #[test]
     fn non_idempotent_mutations_are_not_blindly_retried() {
-        assert!(timeout_hint(true, true).contains("retry once"));
-        assert!(timeout_hint(false, true).contains("retry once"));
-        assert!(timeout_hint(false, false).contains("already have been applied"));
+        assert!(timeout_hint("list_topics", true, true).contains("retry once"));
+        assert!(timeout_hint("x", false, true).contains("retry once"));
+        assert!(timeout_hint("produce", false, false).contains("already have been applied"));
+        let h = timeout_hint("delete_schema", false, false);
+        assert_eq!(h, crate::tools::schemas::DELETE_UNCERTAIN_HINT);
+        assert!(!h.contains("retry once"), "{h}");
+        assert!(
+            h.contains("dry_run=true") && h.contains("explicit version number"),
+            "{h}"
+        );
+        assert!(!h.contains("get_schema"), "{h}");
     }
 }

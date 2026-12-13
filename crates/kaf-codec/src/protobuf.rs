@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 use prost_reflect::{
-    DescriptorPool, DynamicMessage, FileDescriptor, MessageDescriptor, SerializeOptions,
+    DescriptorPool, DynamicMessage, FileDescriptor, MessageDescriptor, ReflectMessage,
+    SerializeOptions, Value,
 };
 use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 use serde_json::Value as Json;
@@ -61,7 +62,14 @@ pub struct ProtoSchema {
 impl ProtoSchema {
     /// Compiles a schema; `references` are `(import name, source)` pairs.
     pub fn compile(source: &str, references: &[(String, String)]) -> Result<Self, String> {
-        let mut files: HashMap<String, String> = references.iter().cloned().collect();
+        let mut files = HashMap::new();
+        for (name, text) in references {
+            if files.entry(name.clone()).or_insert_with(|| text.clone()) != text {
+                return Err(
+                    "ambiguous Protobuf import; supply only one source per filename".into(),
+                );
+            }
+        }
         files
             .entry("confluent/meta.proto".into())
             .or_insert_with(|| CONFLUENT_META.into());
@@ -80,6 +88,21 @@ impl ProtoSchema {
         let mut compiler = protox::Compiler::with_file_resolver(chain);
         compiler.include_imports(true);
         compiler.open_file(&main).map_err(|e| proto_error(&e))?;
+        // Protected Any fields serialize as harmless empty messages until
+        // the JSON mask replaces them. Keep Empty available in the same pool.
+        if compiler
+            .descriptor_pool()
+            .get_message_by_name("google.protobuf.Any")
+            .is_some()
+            && compiler
+                .descriptor_pool()
+                .get_message_by_name("google.protobuf.Empty")
+                .is_none()
+        {
+            compiler
+                .open_file("google/protobuf/empty.proto")
+                .map_err(|e| proto_error(&e))?;
+        }
         let pool = compiler.descriptor_pool();
         let file = pool
             .get_file_by_name(&main)
@@ -104,7 +127,12 @@ impl ProtoSchema {
             candidates = m.child_messages().collect();
             found = Some(m);
         }
-        found.ok_or_else(|| "schema defines no messages".to_string())
+        let message = found.ok_or_else(|| "schema defines no messages".to_string())?;
+        // Entries occupy nested indexes but cannot be writer messages.
+        if message.is_map_entry() {
+            return Err("a synthetic map entry is not a Protobuf writer message".into());
+        }
+        Ok(message)
     }
 
     /// The first message of the file (the default for producing).
@@ -149,10 +177,50 @@ pub fn message_indexes(m: &MessageDescriptor) -> Vec<i32> {
 /// Decodes a message to canonical Protobuf JSON (default values included, so
 /// fields are visible even when zero).
 pub fn decode(desc: &MessageDescriptor, bytes: &[u8]) -> Result<Json, String> {
-    let msg = DynamicMessage::decode(desc.clone(), bytes).map_err(|e| e.to_string())?;
+    decode_message(desc, bytes, false)
+}
+
+pub(crate) fn decode_message(
+    desc: &MessageDescriptor,
+    bytes: &[u8],
+    protected: bool,
+) -> Result<Json, String> {
+    let mut msg = DynamicMessage::decode(desc.clone(), bytes).map_err(|e| e.to_string())?;
+    if protected {
+        hide_dynamic_fields(&mut msg)
+            .map_err(|()| "cannot safely render protected Protobuf fields")?;
+    }
     let opts = SerializeOptions::new().skip_default_fields(false);
     msg.serialize_with_options(serde_json::value::Serializer, &opts)
         .map_err(|e| e.to_string())
+}
+
+/// Never let the JSON serializer recursively unpack protected Any bytes.
+/// Preserve presence and collection keys so the mask reports the right paths.
+fn hide_dynamic_fields(msg: &mut DynamicMessage) -> Result<(), ()> {
+    if msg.descriptor().full_name() == "google.protobuf.Any" {
+        msg.clear();
+        msg.try_set_field_by_name(
+            "type_url",
+            Value::String("type.googleapis.com/google.protobuf.Empty".into()),
+        )
+        .map_err(|_| ())?;
+        return Ok(());
+    }
+    // Extension names and their tags aren't ordinary fields. Fail closed
+    // before serializing an extension, including any nested dynamic value.
+    if msg.extensions().next().is_some() {
+        return Err(());
+    }
+    fn visit(value: &mut Value) -> Result<(), ()> {
+        match value {
+            Value::Message(inner) => hide_dynamic_fields(inner),
+            Value::List(items) => items.iter_mut().try_for_each(visit),
+            Value::Map(map) => map.values_mut().try_for_each(visit),
+            _ => Ok(()),
+        }
+    }
+    msg.fields_mut().try_for_each(|(_, value)| visit(value))
 }
 
 /// Encodes canonical Protobuf JSON as a message.

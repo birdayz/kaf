@@ -30,8 +30,9 @@ Examples:
   kaf consume orders -n 10 | jq .
   echo '{\"id\":1}' | kaf produce orders -k customer-42
 
-  # Interactive UI, and an MCP server for AI agents
+  # Terminal UI, desktop app and MCP server
   kaf ui
+  kaf desktop
   kaf mcp install claude-code
 
 Run 'kaf <command> --help' for more. Docs: https://github.com/birdayz/kaf",
@@ -144,8 +145,8 @@ Examples:
   kaf consume orders -f --offset -1h --grep 'ERROR|WARN'
   kaf consume orders --key customer-42
 
-  # Copy a topic: json-each-row round-trips partition, key, headers, timestamp
-  kaf consume orders -o json-each-row | kaf produce orders-copy --input jsonl",
+  # Copy a topic without decoding keys, values or headers
+  kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl",
     ),
     (
         "produce",
@@ -262,6 +263,14 @@ Examples:
   kaf ui
   kaf ui -c prod
   kaf ui --demo",
+    ),
+    (
+        "desktop",
+        "\
+Examples:
+  kaf desktop -c prod
+  kaf desktop --synthetic
+  kaf desktop --help",
     ),
     (
         "completion",

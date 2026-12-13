@@ -1,0 +1,638 @@
+[
+  {
+    "method": "GET",
+    "path": "/schemas/types",
+    "status": 200,
+    "response": [
+      "JSON",
+      "PROTOBUF",
+      "AVRO"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/schemas/guids/00000000-0000-0000-0000-000000000000",
+    "status": 404,
+    "response": {
+      "error_code": 40403,
+      "message": "Schema 00000000-0000-0000-0000-000000000000 not found"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/7",
+    "status": 404,
+    "response": {
+      "error_code": 40403,
+      "message": "Schema 7 not found"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-avsc/versions/latest",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-cli-ctx-1797097219101218619:main-avsc' not found."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-avsc/versions",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}"
+    },
+    "status": 200,
+    "response": {
+      "id": 1,
+      "version": 1,
+      "guid": "b6c334a2-9a89-3664-f05e-8c271c811097",
+      "schemaType": "AVRO",
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-avsc/versions",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"shop.Address\"}]}",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 2,
+      "version": 1,
+      "guid": "5ad82eab-e901-c50b-f888-e90061efa78c",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-avsc/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+      "version": 1,
+      "id": 1,
+      "guid": "b6c334a2-9a89-3664-f05e-8c271c811097",
+      "schemaType": "AVRO",
+      "schema": "{\"type\":\"record\",\"name\":\"Address\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"city\",\"type\":\"string\"}]}",
+      "ts": 1797097219151,
+      "deleted": false
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-avsc/versions",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"shop.Address\"}]}",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 2,
+      "version": 1,
+      "guid": "5ad82eab-e901-c50b-f888-e90061efa78c",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-avsc",
+    "request": {
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"shop.Address\"}]}",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-avsc",
+      "version": 1,
+      "id": 2,
+      "guid": "5ad82eab-e901-c50b-f888-e90061efa78c",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-avsc/versions/latest",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-avsc",
+      "version": 1,
+      "id": 2,
+      "guid": "5ad82eab-e901-c50b-f888-e90061efa78c",
+      "schemaType": "AVRO",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}",
+      "ts": 1797097219242,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/2",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-avsc",
+      "version": 1,
+      "guid": "5ad82eab-e901-c50b-f888-e90061efa78c",
+      "schemaType": "AVRO",
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ],
+      "ts": 1797097219242,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/schemas/guids/5ad82eab-e901-c50b-f888-e90061efa78c",
+    "status": 200,
+    "response": {
+      "guid": "5ad82eab-e901-c50b-f888-e90061efa78c",
+      "schemaType": "AVRO",
+      "schema": "{\"type\":\"record\",\"name\":\"Payment\",\"namespace\":\"shop\",\"fields\":[{\"name\":\"to\",\"type\":\"Address\"}]}",
+      "references": [
+        {
+          "name": "shop.Address",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-avsc",
+          "version": 1
+        }
+      ],
+      "ts": 1797097219242,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/2/versions",
+    "status": 200,
+    "response": [
+      {
+        "subject": ":.schema-cli-ctx-1797097219101218619:main-avsc",
+        "version": 1
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-proto/versions/latest",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-cli-ctx-1797097219101218619:main-proto' not found."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-proto/versions",
+    "request": {
+      "schema": "syntax = \"proto3\"; package shop; message Address { string city = 1; }",
+      "schemaType": "PROTOBUF"
+    },
+    "status": 200,
+    "response": {
+      "id": 3,
+      "version": 1,
+      "guid": "fec8eaf4-bc66-0ea0-0f6a-635d86470b82",
+      "schemaType": "PROTOBUF",
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nmessage Address {\n  string city = 1;\n}\n"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-proto/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+      "version": 1,
+      "id": 3,
+      "guid": "fec8eaf4-bc66-0ea0-0f6a-635d86470b82",
+      "schemaType": "PROTOBUF",
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nmessage Address {\n  string city = 1;\n}\n",
+      "ts": 1797097219340,
+      "deleted": false
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-proto/versions",
+    "request": {
+      "schema": "syntax = \"proto3\"; package shop; import \"address.proto\"; message Payment { Address to = 1; }",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 4,
+      "version": 1,
+      "guid": "4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ],
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-proto/versions",
+    "request": {
+      "schema": "syntax = \"proto3\"; package shop; import \"address.proto\"; message Payment { Address to = 1; }",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 4,
+      "version": 1,
+      "guid": "4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ],
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-proto",
+    "request": {
+      "schema": "syntax = \"proto3\"; package shop; import \"address.proto\"; message Payment { Address to = 1; }",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-proto",
+      "version": 1,
+      "id": 4,
+      "guid": "4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ],
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-proto/versions/latest",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-proto",
+      "version": 1,
+      "id": 4,
+      "guid": "4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+      "schemaType": "PROTOBUF",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ],
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n",
+      "ts": 1797097219428,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/4",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-proto",
+      "version": 1,
+      "guid": "4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+      "schemaType": "PROTOBUF",
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ],
+      "ts": 1797097219428,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/schemas/guids/4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+    "status": 200,
+    "response": {
+      "guid": "4f1f711a-5688-bcc7-4e3e-7ddca4b68fe3",
+      "schemaType": "PROTOBUF",
+      "schema": "syntax = \"proto3\";\npackage shop;\n\nimport \"address.proto\";\n\nmessage Payment {\n  Address to = 1;\n}\n",
+      "references": [
+        {
+          "name": "address.proto",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-proto",
+          "version": 1
+        }
+      ],
+      "ts": 1797097219428,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/4/versions",
+    "status": 200,
+    "response": [
+      {
+        "subject": ":.schema-cli-ctx-1797097219101218619:main-proto",
+        "version": 1
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-json/versions/latest",
+    "status": 404,
+    "response": {
+      "error_code": 40401,
+      "message": "Subject ':.schema-cli-ctx-1797097219101218619:main-json' not found."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-json/versions",
+    "request": {
+      "schema": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+      "schemaType": "JSON"
+    },
+    "status": 200,
+    "response": {
+      "id": 5,
+      "version": 1,
+      "guid": "55693714-706b-a383-ea91-592dc2d57c3d",
+      "schemaType": "JSON",
+      "schema": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-json/versions",
+    "request": {
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 6,
+      "version": 1,
+      "guid": "9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-json/versions",
+    "request": {
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "id": 6,
+      "version": 1,
+      "guid": "9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-json",
+    "request": {
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-json",
+      "version": 1,
+      "id": 6,
+      "guid": "9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:main-json/versions/latest",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-json",
+      "version": 1,
+      "id": 6,
+      "guid": "9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+      "schemaType": "JSON",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ],
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}",
+      "ts": 1797097219614,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/6",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:main-json",
+      "version": 1,
+      "guid": "9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+      "schemaType": "JSON",
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ],
+      "ts": 1797097219614,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/schemas/guids/9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+    "status": 200,
+    "response": {
+      "guid": "9f06f905-c4be-4b79-1712-4e0bc4f88fc4",
+      "schemaType": "JSON",
+      "schema": "{\"type\":\"object\",\"properties\":{\"to\":{\"$ref\":\"address.json\"}},\"required\":[\"to\"]}",
+      "references": [
+        {
+          "name": "address.json",
+          "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+          "version": 1
+        }
+      ],
+      "ts": 1797097219614,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/subjects/:.schema-cli-ctx-1797097219101218619:dep-json/versions/1",
+    "status": 200,
+    "response": {
+      "subject": ":.schema-cli-ctx-1797097219101218619:dep-json",
+      "version": 1,
+      "id": 5,
+      "guid": "55693714-706b-a383-ea91-592dc2d57c3d",
+      "schemaType": "JSON",
+      "schema": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+      "ts": 1797097219523,
+      "deleted": false
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/contexts/.schema-cli-ctx-1797097219101218619/schemas/ids/6/versions",
+    "status": 200,
+    "response": [
+      {
+        "subject": ":.schema-cli-ctx-1797097219101218619:main-json",
+        "version": 1
+      }
+    ]
+  }
+]

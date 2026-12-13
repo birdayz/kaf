@@ -39,6 +39,21 @@ impl Failure {
     }
 }
 
+/// Detached from the editable form while the worker validates and sends it.
+pub struct Produce {
+    pub topic: String,
+    pub record: kaf_core::client::ProduceRecord,
+    pub encoding: kaf_core::record_codec::InteractiveEncoding,
+}
+
+impl std::fmt::Debug for Produce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Produce")
+            .field("topic", &self.topic)
+            .finish_non_exhaustive()
+    }
+}
+
 // ---- groups ----------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,11 +231,31 @@ pub struct SubjectDetail {
     /// Level set on the subject itself (None: inherited from the global level).
     pub compatibility_own: bool,
     pub mode: Option<String>,
-    /// Oldest first.
+    /// Visible versions, oldest first (a pinned writer and the recent window).
     pub versions: Vec<SchemaVersion>,
-    /// Subjects/versions whose schema references this subject's latest version.
-    pub referenced_by: Vec<i32>,
+    pub version_count: usize,
+    /// A visible version's real predecessor when outside the visible window.
+    /// At most two entries: the pinned writer and the oldest recent version.
+    pub extra_previous: std::collections::HashMap<i32, SchemaVersion>,
     pub elapsed: Duration,
+}
+
+impl SubjectDetail {
+    pub fn previous(&self, index: usize) -> Option<&SchemaVersion> {
+        let current = self.versions.get(index)?;
+        self.extra_previous
+            .get(&current.version)
+            .or_else(|| self.versions.get(index.checked_sub(1)?))
+    }
+}
+
+/// Incoming schema IDs belong to one numbered writer, not the subject.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReverseReferences {
+    #[default]
+    Unrequested,
+    Loading(u64),
+    Loaded(Result<Vec<i32>, Failure>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,6 +265,9 @@ pub struct SchemaVersion {
     pub format: String,
     pub schema: String,
     pub references: Vec<(String, String, i32)>,
+    pub referenced_by: ReverseReferences,
+    /// Pretty-printed public contract details only (never rule parameters or sensitive properties).
+    pub contract: std::sync::Arc<str>,
     pub deleted: bool,
 }
 

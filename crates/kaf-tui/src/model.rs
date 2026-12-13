@@ -254,6 +254,10 @@ pub struct SchemaChip {
     /// `avro`, `protobuf`, `json`, `msgpack`.
     pub format: String,
     pub id: Option<i64>,
+    pub guid: Option<String>,
+    pub source: Option<String>,
+    pub message_type: Option<String>,
+    pub context: Option<String>,
     pub subject: Option<String>,
     pub version: Option<i32>,
 }
@@ -263,7 +267,10 @@ impl SchemaChip {
     pub fn short(&self) -> String {
         match self.id {
             Some(id) => format!("{} #{id}", self.format),
-            None => self.format.clone(),
+            None => match &self.guid {
+                Some(g) => format!("{} {}", self.format, crate::fmt::truncate(g, 9)),
+                None => self.format.clone(),
+            },
         }
     }
 
@@ -333,8 +340,10 @@ impl Failure {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchemasView {
     pub url: String,
+    pub context: String,
+    pub contexts: Vec<String>,
     pub subjects: Vec<String>,
-    /// Global compatibility level and mode.
+    /// Compatibility level and mode in this context.
     pub compatibility: Option<String>,
     pub mode: Option<String>,
 }
@@ -344,7 +353,8 @@ pub struct SubjectDetail {
     pub name: String,
     pub compatibility: Option<String>,
     pub mode: Option<String>,
-    /// Oldest first.
+    pub latest: Option<i32>,
+    /// A bounded, contiguous window, oldest first.
     pub versions: Vec<SchemaVersion>,
 }
 
@@ -355,5 +365,9 @@ pub struct SchemaVersion {
     /// `avro`, `protobuf`, `json`.
     pub format: String,
     pub schema: String,
-    pub references: usize,
+    pub guid: Option<String>,
+    pub references: Vec<String>,
+    /// Only public properties, tags and rule summaries. Never raw contracts.
+    pub metadata: Option<serde_json::Value>,
+    pub rule_set: Option<serde_json::Value>,
 }

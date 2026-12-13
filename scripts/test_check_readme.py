@@ -53,17 +53,21 @@ class ScriptTest(unittest.TestCase):
             kaf.write_text('#!/bin/sh\necho "$HOME $*" >> "$CALLS"\n')
             kaf.chmod(0o755)
             env = dict(PATH=os.environ["PATH"], KAF_TEST_BROKERS="localhost:1", KAF=str(kaf), CALLS=str(log))
+            env["KAF_TEST_SCHEMA_REGISTRY"] = "http://localhost:1"
             for broken in (None, "README.md", "docs/user-guide.md"):
                 with self.subTest(broken=broken):
                     log.write_text("")
                     for doc in ("README.md", "docs/user-guide.md"):
                         output = "unexpected\n" if doc == broken else ""
                         (root / doc).write_text("<!-- check -->\n```console\n$ kaf topic create demo-orders\n"
-                                                + output + "```\n")
+                                                + output + "```\n"
+                                                "<!-- check sr -->\n```console\n"
+                                                "$ kaf produce refunds --value-schema-file refund.proto --register\n"
+                                                "$ kaf produce customers --value-schema-file customer.json --register\n```\n")
                     p = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(p.returncode, int(broken is not None), p.stdout + p.stderr)
                     for doc in ("README.md", "user-guide.md"):
-                        self.assertIn(f"{doc}: ran 1", p.stdout)
+                        self.assertIn(f"{doc}: ran 2", p.stdout)
                     calls = log.read_text().splitlines()
                     creates = [line.split(" topic create ") for line in calls if " topic create " in line]
                     self.assertEqual(len(creates), 2)
@@ -73,6 +77,11 @@ class ScriptTest(unittest.TestCase):
                         self.assertRegex(topic, r"^docs-readme-\d+-demo-orders$")
                         prefix = topic.removesuffix("-demo-orders")
                         self.assertIn(f"{home} topic delete {prefix}-* -y", calls)
+                        for name, file in [("refunds", "refund.proto"), ("customers", "customer.json")]:
+                            self.assertIn(f"{home} produce {prefix}-{name} --value-schema-file {file} --register", calls)
+                            delete = f"{home} schema delete {prefix}-{name}-value"
+                            self.assertIn(f"{delete} -y", calls)
+                            self.assertIn(f"{delete} --permanent -y", calls)
                         self.assertFalse(Path(home).exists())
 
     def test_mismatched_markers_fail(self):
