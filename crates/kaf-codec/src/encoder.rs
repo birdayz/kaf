@@ -15,8 +15,8 @@ use crate::decoder::{SchemaRef, SchemaSource};
 use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
 use crate::registry::{
-    NewSchema, NumericRead, RegistryClient, RegistryError, Schema, SchemaType, SubjectVersionInfo,
-    VersionProof,
+    CodecProof, NewSchema, NumericRead, RegistryClient, RegistryError, Schema, SchemaType,
+    SubjectVersionInfo, VersionProof,
 };
 use crate::subject::{Subject, SubjectVersion, Version};
 use crate::wire::{self, SchemaId};
@@ -173,7 +173,7 @@ pub struct EncodeSchema {
     // Replay may use another Encoder. Recheck the resolving client's cache.
     registry: Arc<RegistryClient>,
     read: Option<NumericRead>,
-    proof: Arc<VersionProof>,
+    proof: Arc<CodecProof>,
     message: Option<(MessageDescriptor, Vec<i32>)>,
     is_key: bool,
     /// Payload errors can contain actual field values, even on validation failure.
@@ -187,6 +187,18 @@ pub struct EncodeSchema {
 impl EncodeSchema {
     pub fn schema_type(&self) -> SchemaType {
         self.compiled.schema_type()
+    }
+
+    /// Checks that the registry still stands behind this writer: its version
+    /// proof, and the numeric/GUID identity it was read under. Encoding does it
+    /// on success; callers that stage several encodes call it again right before
+    /// committing any of them, and before reusing a cached writer.
+    pub fn validate_writer(&self) -> Result<(), CodecError> {
+        self.proof.check()?;
+        if let Some(read) = &self.read {
+            self.registry.check_numeric(read)?;
+        }
+        Ok(())
     }
 
     fn input_error(&self, reg: &RegistryClient, detail: String) -> CodecError {
@@ -309,7 +321,7 @@ impl Encoder {
         // A competing response can disprove the binding while references
         // are fetched. Certify only after the last await, before publication.
         proof.extend(dependencies);
-        reg.confirm_codec(&context, read.as_ref(), &proof, &schema)?;
+        let proof = reg.confirm_codec(&context, read.as_ref(), proof, &schema)?;
         let (subject, version) = pin.unzip();
         self.finish(
             compiled,
@@ -447,13 +459,14 @@ impl Encoder {
             aliases?;
         }
         checks.proof.extend(compared?);
-        self.registry
-            .confirm_writer(&read, Some(&checks.proof), &effective)?;
+        let proof =
+            self.registry
+                .confirm_codec(&subject.context, Some(&read), checks.proof, &effective)?;
         let id = read.id;
         self.finish(
             compiled,
             Some(read),
-            checks.proof,
+            proof,
             is_key,
             message_type,
             subject.context.clone(),
@@ -532,7 +545,7 @@ impl Encoder {
         &self,
         compiled: Compiled,
         read: Option<NumericRead>,
-        proof: VersionProof,
+        proof: CodecProof,
         is_key: bool,
         message_type: Option<&str>,
         context: String,
@@ -626,18 +639,6 @@ impl Encoder {
         self.encode_with_style(schema, &value, style)
     }
 
-    /// Checks that the registry still stands behind this writer: its version
-    /// proof, and the numeric/GUID identity it was read under. Encoding does it
-    /// on success; callers that stage several encodes call it again right before
-    /// committing any of them.
-    pub fn validate_writer(&self, schema: &EncodeSchema) -> Result<(), CodecError> {
-        schema.proof.check()?;
-        if let Some(read) = &schema.read {
-            schema.registry.check_numeric(read)?;
-        }
-        Ok(())
-    }
-
     /// Use the Avro representation recorded on this side of a JSONL row.
     pub fn encode_with_style(
         &self,
@@ -678,7 +679,7 @@ impl Encoder {
         };
         // Replay can hold this codec long after the original lookup. Validate
         // only on success so input errors retain their protected diagnostics.
-        self.validate_writer(schema)?;
+        schema.validate_writer()?;
         if matches!(
             schema.placement,
             IdPlacement::Header | IdPlacement::HeaderId

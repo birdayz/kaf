@@ -359,8 +359,9 @@ mod timeout_hint_tests {
         assert_eq!(h, crate::tools::schemas::DELETE_UNCERTAIN_HINT);
         assert!(!h.contains("retry once"), "{h}");
         assert!(
-            h.contains("get_schema") && h.contains("explicit version"),
+            h.contains("dry_run=true") && h.contains("explicit version number"),
             "{h}"
         );
+        assert!(!h.contains("get_schema"), "{h}");
     }
 }

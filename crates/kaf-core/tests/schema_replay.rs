@@ -980,3 +980,86 @@ async fn key_deleted_while_the_value_lookup_is_pending_is_not_committed() {
         }
     }
 }
+
+/// A replay writer read through the default-context fallback is retired when a
+/// registration in the named context ends uncertain. The same encoder must not
+/// keep returning the retired writer: the next row resolves it again (the
+/// registry still reports the same miss and a compatible default) and encodes.
+#[tokio::test]
+async fn retired_cached_input_writer_is_resolved_again_by_the_same_encoder() {
+    use kaf_codec::registry::{NewSchema, SchemaType};
+    use kaf_core::codec::Subject;
+    let body = json!({"schemaType":"PROTOBUF","schema":COUNT,"id":7,"guid":GUID}).to_string();
+    // Once `swapped`, the default context answers with a different format.
+    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = swapped.clone();
+    let avro = json!({"schemaType":"AVRO","schema":"\"int\"","id":7,"guid":GUID}).to_string();
+    let m = kaf_testkit::registry::serve_with(move |method, target, _, _| match (method, target) {
+        ("GET", "/contexts/.billing/schemas/ids/7") => (
+            404,
+            r#"{"error_code":40403,"message":"Schema 7 not found"}"#.into(),
+            vec![],
+        ),
+        ("GET", "/schemas/ids/7") if flag.load(std::sync::atomic::Ordering::SeqCst) => {
+            (200, avro.clone(), vec![])
+        }
+        ("GET", "/schemas/ids/7") => (200, body.clone(), vec![]),
+        ("POST", "/subjects/:.billing:new/versions") => (
+            503,
+            r#"{"error_code":50301,"message":"Unavailable"}"#.into(),
+            vec![],
+        ),
+        _ => (404, "{}".into(), vec![]),
+    })
+    .await;
+    let mut cfg = RegistryConfig::new(&m.url);
+    cfg.context = ".billing".into();
+    cfg.retries = 0;
+    let reg = Arc::new(RegistryClient::new(cfg).unwrap());
+    let enc = RecordEncoder::new(Some(reg.clone()), "t", EncodeSettings::default())
+        .await
+        .unwrap();
+    let info = SchemaInfo {
+        format: "protobuf".into(),
+        source: Some("header".into()),
+        id: Some(7),
+        ..Default::default()
+    };
+    let named = || m.recorded.count("GET", "/contexts/.billing/schemas/ids/7");
+    let encode = || {
+        let mut r = value(br#"{"n":1}"#);
+        let enc = &enc;
+        let info = &info;
+        async move {
+            let result = enc.encode("t", &mut r, None, Some(info)).await;
+            (result, r)
+        }
+    };
+    let (first, r1) = encode().await;
+    first.unwrap();
+    assert_eq!(named(), 1);
+    // Control: while nothing retires it, the cached writer is reused.
+    let (again, r2) = encode().await;
+    again.unwrap();
+    assert_eq!(named(), 1, "cache hit");
+    assert_eq!(r1, r2);
+    reg.register(
+        &Subject::in_context("new", ".billing"),
+        &NewSchema::new(SchemaType::Avro, r#""long""#),
+        false,
+    )
+    .await
+    .unwrap_err();
+    let (after, r3) = encode().await;
+    after.unwrap();
+    assert_eq!(
+        named(),
+        2,
+        "resolved again, not served from the retired entry"
+    );
+    assert_eq!(r3, r1);
+    assert_eq!(
+        m.recorded.count("POST", "/subjects/:.billing:new/versions"),
+        1
+    );
+}

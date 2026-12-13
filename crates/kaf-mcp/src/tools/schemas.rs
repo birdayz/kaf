@@ -77,7 +77,7 @@ fn new_schema(
             .collect(),
         ..Default::default()
     };
-    // Validate before the concurrent settings request in check_compatibility.
+    // Invalid references must fail before any settings I/O.
     schema
         .validate_subjects(owner)
         .map_err(ToolError::invalid)?;
@@ -376,20 +376,51 @@ impl Output for GetSchemaOutput {
     }
 }
 
+/// Budget of one optional enrichment (compatibility level, version list,
+/// owner list). The tool's own deadline is 30 s; an optional lookup that is
+/// throttled or stalled must leave the rest of it for the answer itself.
+const OPTIONAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Time kept back for everything after an optional lookup (the verdict, or
+/// building the reply) when the tool is already late.
+const RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The budget of an optional lookup started `elapsed` into a call: the usual
+/// one, but never more than what is left of the tool's deadline minus the
+/// reserve, so a slow first read cannot let an optional one eat the deadline.
+fn optional_budget(elapsed: std::time::Duration) -> std::time::Duration {
+    super::DEFAULT_DEADLINE
+        .saturating_sub(elapsed)
+        .saturating_sub(RESERVE)
+        .min(OPTIONAL_BUDGET)
+}
+
+/// The result of an optional lookup, or None when it used up its budget.
+async fn within_budget<T>(
+    started: std::time::Instant,
+    lookup: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::time::timeout(optional_budget(started.elapsed()), lookup)
+        .await
+        .ok()
+}
+
 // Reading a schema need not grant permission to list its versions or
-// owners. Preserve that distinction without accepting malformed data.
+// owners, and the list may be slow. Preserve that distinction (null, not an
+// empty list) without accepting malformed data.
 fn schema_list<T>(
-    list: Result<Vec<T>, RegistryError>,
+    list: Option<Result<Vec<T>, RegistryError>>,
     cluster: &str,
 ) -> Result<Option<Vec<T>>, ToolError> {
     match list {
-        Ok(items) => Ok(Some(items)),
-        Err(
+        None => Ok(None),
+        Some(Ok(items)) => Ok(Some(items)),
+        Some(Err(
             RegistryError::Api { .. }
             | RegistryError::Transport { .. }
             | RegistryError::OAuth { .. },
-        ) => Ok(None),
-        Err(error) => Err(ToolError::from_registry(error, cluster)),
+        )) => Ok(None),
+        Some(Err(error)) => Err(ToolError::from_registry(error, cluster)),
     }
 }
 
@@ -406,6 +437,7 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
     if args.id.is_some() && args.version.is_some() {
         return Err(ToolError::invalid("version only goes with subject"));
     }
+    let started = std::time::Instant::now();
     let ver = version(args.version.as_deref())?;
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
     let err = |e: RegistryError| {
@@ -424,16 +456,20 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
         ToolError::new(ErrorKind::NotFound, format!("cluster {}: {e}", c.name)).hint(hint)
     };
     if let Some(id) = args.id {
-        let details = reg
+        let inspection = reg
             .inspect_id_with_fallback(reg.context(), id)
             .await
-            .map_err(err)?
-            .details()
+            .map_err(err)?;
+        // The owner list is optional and has its own budget, but only the
+        // list request is bounded: the writer is returned after the same
+        // revision checks whether or not the list arrived.
+        let details = inspection
+            .details_within(Some(optional_budget(started.elapsed())))
             .await
             .map_err(err)?;
         let context = details.context;
         let s = details.schema;
-        let used_by = schema_list(details.subjects, &c.name)?.map(|v| {
+        let used_by = schema_list(Some(details.subjects), &c.name)?.map(|v| {
             v.into_iter()
                 .map(|r| SubjectVersionRef {
                     subject: shown_name(&r.subject, &context, reg.context()),
@@ -464,9 +500,25 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
     let subject = subject(&reg, args.subject.as_deref().unwrap_or_default())?;
     let (info, versions) = tokio::join!(
         reg.version(&subject, ver, false),
-        reg.versions(&subject, false)
+        within_budget(started, reg.versions(&subject, false))
     );
     let info = info.map_err(err)?;
+    // The writer and the list were read concurrently. A list that does not
+    // contain the version just read shows a registration or deletion in
+    // between: neither answer is reliable, so fail instead of combining them.
+    if let Some(Ok(list)) = &versions
+        && !list.contains(&info.version)
+    {
+        return Err(ToolError::new(
+            ErrorKind::Registry,
+            format!(
+                "cluster {}: subject {} changed while it was being read (version {} is not in the version list); retry",
+                c.name,
+                args.subject.as_deref().unwrap_or_default(),
+                info.version
+            ),
+        ));
+    }
     Ok(GetSchemaOutput {
         cluster: c.name.clone(),
         subject: Some(shown_name(&info.subject, &subject.context, reg.context())),
@@ -555,6 +607,7 @@ pub async fn check_compatibility(
     ctx: &Ctx,
     args: CheckCompatibilityArgs,
 ) -> Result<CheckCompatibilityOutput, ToolError> {
+    let started = std::time::Instant::now();
     let ver = version(args.version.as_deref())?;
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
     let err = |e| ToolError::from_registry(e, &c.name);
@@ -565,9 +618,13 @@ pub async fn check_compatibility(
     // compatibility verdict is the last registry call. A verdict computed
     // before waiting on the level could be about a latest version that
     // another call through this session has since replaced.
-    let level = kaf_core::schema_admin::SettingKind::Compat
-        .effective(&reg, Some(&subject))
-        .await;
+    // It also gets a short budget of its own (a throttled settings route must
+    // not eat the time the verdict needs); expiring leaves the level unknown.
+    let level = within_budget(
+        started,
+        kaf_core::schema_admin::SettingKind::Compat.effective(&reg, Some(&subject)),
+    )
+    .await;
     let check = reg
         .check_compatibility(&subject, ver, &schema, args.normalize)
         .await;
@@ -586,7 +643,7 @@ pub async fn check_compatibility(
         against: ver.to_string(),
         compatible: check.is_compatible,
         messages: check.messages,
-        level: level.ok(),
+        level: level.and_then(Result::ok),
     })
 }
 
@@ -753,7 +810,6 @@ pub struct DeleteSchemaOutput {
 
 impl Output for DeleteSchemaOutput {
     fn summary(&self) -> String {
-        let list: Vec<String> = self.versions.iter().map(i32::to_string).collect();
         format!(
             "{} {} {} version{} {}{}",
             if self.deleted {
@@ -768,7 +824,7 @@ impl Output for DeleteSchemaOutput {
             },
             self.subject,
             plural(self.versions.len()),
-            list.join(", "),
+            version_list(&self.versions),
             if self.dry_run {
                 "; call again with dry_run=false to delete"
             } else {
@@ -780,7 +836,80 @@ impl Output for DeleteSchemaOutput {
 
 /// Recovery advice when a DELETE may have been applied (deadline, lost reply,
 /// 5xx): repeating "latest" would select, and delete, another version.
-pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; inspect the subject with get_schema and delete an explicit version number, never repeat \"latest\" or the same call blindly";
+pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; preview with delete_schema (permanent=true, dry_run=true) without a version to see which versions still exist, then use an explicit version number if needed; never repeat \"latest\" or the same call blindly";
+
+/// Versions as `1, 2, 4`; beyond twenty only the first twenty and a count, so
+/// a huge receipt cannot blow up a text.
+fn version_list(list: &[i32]) -> String {
+    const SHOWN: usize = 20;
+    let mut sorted = list.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out: Vec<String> = sorted.iter().take(SHOWN).map(i32::to_string).collect();
+    if sorted.len() > SHOWN {
+        out.push(format!(
+            "and {} more ({} in all)",
+            sorted.len() - SHOWN,
+            sorted.len()
+        ));
+    }
+    out.join(", ")
+}
+
+/// Adds the receipt of an earlier, completed soft delete to a later failure:
+/// repeating "latest" would no longer select those versions.
+fn with_progress(mut out: ToolError, soft: &[i32], subject: &str) -> ToolError {
+    if soft.is_empty() {
+        return out;
+    }
+    out.message = format!(
+        "{}; the soft delete of {subject} versions {} was confirmed earlier in this call",
+        out.message,
+        version_list(soft)
+    );
+    // The uncertain-delete advice already says to use explicit versions.
+    if out.hint.as_deref() != Some(DELETE_UNCERTAIN_HINT) {
+        let next = "check which of those versions still exist with delete_schema (permanent=true, dry_run=true, no version), then finish with explicit version numbers, never \"latest\"";
+        out.hint = Some(match out.hint.take() {
+            Some(h) => format!("{h}; {next}"),
+            None => next.into(),
+        });
+    }
+    out
+}
+
+fn preflight_timeout(subject: &str) -> ToolError {
+    ToolError::new(
+        ErrorKind::Timeout,
+        format!(
+            "delete_schema ran out of time reading the versions of {subject}; no DELETE was sent and nothing was deleted"
+        ),
+    )
+    .hint("retry once, or call diagnose")
+}
+
+/// The call budget ended around a DELETE: before it was sent (nothing changed
+/// by that step) or while it was in flight (it may have been applied).
+fn budget_timeout(subject: &str, sent: bool, soft: &[i32]) -> ToolError {
+    let out = if sent {
+        ToolError::new(
+            ErrorKind::Timeout,
+            format!(
+                "delete_schema ran out of time during a DELETE of {subject}; the registry may have applied it"
+            ),
+        )
+        .hint(DELETE_UNCERTAIN_HINT)
+    } else {
+        ToolError::new(
+            ErrorKind::Timeout,
+            format!(
+                "delete_schema ran out of time before sending the DELETE of {subject}; nothing was changed by that step"
+            ),
+        )
+        .hint("retry once, or call diagnose")
+    };
+    with_progress(out, soft, subject)
+}
 
 /// An error of a DELETE, by what the registry client knows of the attempt:
 /// `NotSent` and `Refused` changed nothing; only `Uncertain` may have been
@@ -788,7 +917,7 @@ pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been
 /// soft-deleted, which repeating "latest" would no longer select.
 fn delete_error(e: DeleteError, cluster: &str, soft: &[i32], subject: &str) -> ToolError {
     let msg = format!("cluster {cluster}: {}", e.source);
-    let mut out = match (&e.disposition, &e.source) {
+    let out = match (&e.disposition, &e.source) {
         (DeleteDisposition::Uncertain, _) => {
             ToolError::new(ErrorKind::Registry, msg).hint(DELETE_UNCERTAIN_HINT)
         }
@@ -803,43 +932,74 @@ fn delete_error(e: DeleteError, cluster: &str, soft: &[i32], subject: &str) -> T
         ) => ToolError::new(ErrorKind::Registry, msg).hint(
             "check GET /subjects/{subject}/versions/{version}/referencedby and update the referencing schemas before deleting this version",
         ),
-        // Any other 422 says nothing about syntax or references of a delete.
-        (_, RegistryError::Api { status: 422, .. }) => ToolError::new(ErrorKind::Registry, msg),
+        // The usual 409 and 422 hints are for registering a schema.
+        (_, RegistryError::Api { status: 409 | 422, .. }) => ToolError::new(ErrorKind::Registry, msg),
         _ => ToolError::from_registry(e.source, cluster),
     };
-    if !soft.is_empty() {
-        let list: Vec<String> = soft.iter().map(i32::to_string).collect();
-        let list = list.join(", ");
-        out.message = format!(
-            "{}; the soft delete of {subject} versions {list} had already succeeded",
-            out.message
-        );
-        // The uncertain-delete advice already says to use explicit versions.
-        if out.hint.as_deref() != Some(DELETE_UNCERTAIN_HINT) {
-            let next = format!(
-                "versions {list} are soft-deleted already: inspect the subject with get_schema and use explicit version numbers, never repeat \"latest\""
-            );
-            out.hint = Some(match out.hint.take() {
-                Some(h) => format!("{h}; {next}"),
-                None => next,
-            });
-        }
+    with_progress(out, soft, subject)
+}
+
+/// One DELETE within the call budget. The tool deadline would drop the whole
+/// call and with it the receipt of earlier steps, so `delete` must be built
+/// with the same `deadline` (the registry client then reports whether the
+/// DELETE had been sent when the budget ended).
+async fn timed_delete<T>(
+    deadline: tokio::time::Instant,
+    delete: impl std::future::Future<Output = Result<T, DeleteError>>,
+    cluster: &str,
+    soft: &[i32],
+    subject: &str,
+) -> Result<T, ToolError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(budget_timeout(subject, false, soft));
     }
-    out
+    match delete.await {
+        Ok(v) => Ok(v),
+        // A definite refusal stays one even if it arrives at the deadline.
+        Err(e)
+            if e.disposition != DeleteDisposition::Refused
+                && tokio::time::Instant::now() >= deadline =>
+        {
+            Err(budget_timeout(
+                subject,
+                e.disposition == DeleteDisposition::Uncertain,
+                soft,
+            ))
+        }
+        Err(e) => Err(delete_error(e, cluster, soft, subject)),
+    }
 }
 
 pub async fn delete_schema(
     ctx: &Ctx,
     args: DeleteSchemaArgs,
 ) -> Result<DeleteSchemaOutput, ToolError> {
+    delete_schema_within(ctx, args, super::DELETE_BUDGET).await
+}
+
+async fn delete_schema_within(
+    ctx: &Ctx,
+    args: DeleteSchemaArgs,
+    budget: std::time::Duration,
+) -> Result<DeleteSchemaOutput, ToolError> {
+    let deadline = tokio::time::Instant::now() + budget;
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Admin)?;
     let err = |e| ToolError::from_registry(e, &c.name);
     let subject = subject(&reg, &args.subject)?;
-    let all = reg.versions(&subject, true).await.map_err(err)?;
-    let active: BTreeSet<i32> = match reg.versions(&subject, false).await {
-        Ok(v) => v.into_iter().collect(),
-        Err(e) if e.is_subject_not_found() => BTreeSet::new(),
-        Err(e) => return Err(err(e)),
+    let label = shown(&subject, reg.context());
+    let preflight = tokio::time::timeout_at(deadline, async {
+        let all = reg.versions(&subject, true).await?;
+        let active: BTreeSet<i32> = match reg.versions(&subject, false).await {
+            Ok(v) => v.into_iter().collect(),
+            Err(e) if e.is_subject_not_found() => BTreeSet::new(),
+            Err(e) => return Err(e),
+        };
+        Ok((all, active))
+    })
+    .await;
+    let (all, active) = match preflight {
+        Ok(r) => r.map_err(err)?,
+        Err(_) => return Err(preflight_timeout(&label)),
     };
     let explicit = args.version.is_some();
     let mut targets: Vec<i32> = if explicit {
@@ -886,40 +1046,29 @@ pub async fn delete_schema(
     };
     if !args.dry_run {
         // The registry only deletes permanently what is soft-deleted already.
-        let label = shown(&subject, reg.context());
-        let fail = |e, soft: &[i32]| delete_error(e, &c.name, soft, &label);
+        let cluster = &c.name;
         // What the registry reports as soft-deleted by an earlier step.
         let mut soft: Vec<i32> = Vec::new();
         if explicit {
             let v = Version::Number(targets[0]);
             if args.permanent && active.contains(&targets[0]) {
-                let n = reg
-                    .delete_version_detailed(&subject, v, false)
-                    .await
-                    .map_err(|e| fail(e, &[]))?;
-                soft.push(n);
+                let delete = reg.delete_version_detailed_within(&subject, v, false, deadline);
+                soft.push(timed_delete(deadline, delete, cluster, &[], &label).await?);
             }
-            let n = reg
-                .delete_version_detailed(&subject, v, args.permanent)
-                .await
-                .map_err(|e| fail(e, &soft))?;
-            targets = vec![n];
+            let delete = reg.delete_version_detailed_within(&subject, v, args.permanent, deadline);
+            targets = vec![timed_delete(deadline, delete, cluster, &soft, &label).await?];
         } else {
             if args.permanent && !active.is_empty() {
-                soft = reg
-                    .delete_subject_detailed(&subject, false)
-                    .await
-                    .map_err(|e| fail(e, &[]))?;
+                let delete = reg.delete_subject_detailed_within(&subject, false, deadline);
+                soft = timed_delete(deadline, delete, cluster, &[], &label).await?;
             }
-            targets = reg
-                .delete_subject_detailed(&subject, args.permanent)
-                .await
-                .map_err(|e| fail(e, &soft))?;
+            let delete = reg.delete_subject_detailed_within(&subject, args.permanent, deadline);
+            targets = timed_delete(deadline, delete, cluster, &soft, &label).await?;
         }
     }
     Ok(DeleteSchemaOutput {
         cluster: c.name.clone(),
-        subject: shown(&subject, reg.context()),
+        subject: label,
         versions: targets,
         permanent: args.permanent,
         dry_run: args.dry_run,
@@ -930,6 +1079,150 @@ pub async fn delete_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scope::{Scope, Selection};
+    use crate::tools::DEFAULT_DEADLINE;
+    use kaf_testkit::registry::{Mock, serve_with, stall_reply};
+    use std::time::Duration;
+
+    /// Optional lookups never get more than their budget, nor more than what
+    /// the tool's deadline leaves after the reserve.
+    #[test]
+    fn optional_budget_is_capped_by_the_remaining_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(optional_budget(s(0)), OPTIONAL_BUDGET);
+        // Exactly enough time left for the full budget plus the reserve.
+        assert_eq!(
+            optional_budget(DEFAULT_DEADLINE - OPTIONAL_BUDGET - RESERVE),
+            OPTIONAL_BUDGET
+        );
+        // One second less: the budget shrinks by one second.
+        assert_eq!(
+            optional_budget(DEFAULT_DEADLINE - OPTIONAL_BUDGET - RESERVE + s(1)),
+            OPTIONAL_BUDGET - s(1)
+        );
+        // Only the reserve is left, or the deadline has passed: nothing.
+        assert_eq!(optional_budget(DEFAULT_DEADLINE - RESERVE), Duration::ZERO);
+        assert_eq!(optional_budget(DEFAULT_DEADLINE), Duration::ZERO);
+        assert_eq!(optional_budget(DEFAULT_DEADLINE + s(60)), Duration::ZERO);
+    }
+
+    async fn ctx(registry: &Mock) -> Ctx {
+        let cfg = format!(
+            "current-cluster: dev\nclusters:\n  - name: dev\n    brokers: ['127.0.0.1:1']\n    schema-registry-url: '{}'\n",
+            registry.url
+        );
+        let config = kaf_core::config::Config::parse(&cfg).unwrap();
+        Ctx::new(Scope::build(&config, &Selection::default(), Tier::Admin).unwrap())
+    }
+
+    fn purge(version: Option<&str>) -> DeleteSchemaArgs {
+        let mut args =
+            serde_json::json!({"subject": "orders", "permanent": true, "dry_run": false});
+        if let Some(v) = version {
+            args["version"] = serde_json::json!(v);
+        }
+        serde_json::from_value(args).unwrap()
+    }
+
+    /// History [1,2], active [1,2]; `delete` answers DELETEs (target incl. query).
+    async fn registry(
+        history: &'static str,
+        delete: impl Fn(&str) -> kaf_testkit::registry::Response + Send + Sync + 'static,
+    ) -> Mock {
+        serve_with(move |method, target, _, _| match method {
+            "GET" => (200, history.into(), vec![]),
+            _ => delete(target),
+        })
+        .await
+    }
+
+    fn deletes(m: &Mock) -> usize {
+        m.recorded
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("DELETE "))
+            .count()
+    }
+
+    #[test]
+    fn version_lists_are_exact_when_short_and_bounded_when_long() {
+        assert_eq!(version_list(&[4, 1, 2]), "1, 2, 4");
+        assert_eq!(version_list(&[1, 2, 3, 4]), "1, 2, 3, 4");
+        let long: Vec<i32> = (1..=100).collect();
+        let text = version_list(&long);
+        assert!(text.starts_with("1, 2, 3"), "{text}");
+        assert!(text.ends_with("20, and 80 more (100 in all)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_while_reading_versions_says_nothing_was_sent() {
+        let m = serve_with(|_, _, _, _| stall_reply()).await;
+        let e = delete_schema_within(
+            &ctx(&m).await,
+            purge(Some("latest")),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.message.contains("no DELETE was sent"), "{}", e.text());
+        assert!(!e.text().contains("may have"), "{}", e.text());
+        assert_eq!(deletes(&m), 0);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_after_the_soft_step_keeps_its_receipt() {
+        let m = registry("[1,2]", |target| {
+            if target.contains("permanent=true") {
+                stall_reply()
+            } else {
+                (200, "2".into(), vec![])
+            }
+        })
+        .await;
+        let e = delete_schema_within(
+            &ctx(&m).await,
+            purge(Some("latest")),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let text = e.text();
+        assert!(text.contains("during a DELETE of orders"), "{text}");
+        assert!(
+            text.contains("versions 2 was confirmed earlier in this call"),
+            "{text}"
+        );
+        assert!(text.contains("never repeat \"latest\""), "{text}");
+        assert_eq!(deletes(&m), 2);
+    }
+
+    #[tokio::test]
+    async fn a_spent_budget_sends_no_further_delete() {
+        let spent = tokio::time::Instant::now();
+        let e = timed_delete(
+            spent,
+            async { Ok::<_, DeleteError>(1) },
+            "dev",
+            &[2],
+            "orders",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.message.contains("before sending the DELETE of orders"),
+            "{}",
+            e.text()
+        );
+        assert!(
+            e.message
+                .contains("versions 2 was confirmed earlier in this call"),
+            "{}",
+            e.text()
+        );
+        assert!(!e.text().contains("may have been applied"), "{}", e.text());
+    }
 
     #[test]
     fn listing_defaults_to_the_configured_context() {

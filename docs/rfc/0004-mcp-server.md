@@ -159,20 +159,27 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   `SchemaDecoder` when the cluster has a registry (Avro, Protobuf, JSON Schema;
   prefix, GUID and header IDs): the result has `value_schema`/`key_schema`
   (format, id, subject, version, context), and decoder problems (unknown schema IDs,
-  registry errors) are returned as `warnings` while the value stays raw. The
-  registry is one cached client per cluster. `get_schema` returns `versions`
-  for a subject or `used_by` for an ID. A list is `null` if not requested or
-  unavailable, and `[]` only if the registry reported no results in scope.
-  A malformed list, including any nonpositive version, is a tool error.
-  `check_compatibility` reads the optional level before asking for a verdict.
+  registry errors) are returned as `warnings`. Retain the raw value unless
+  it needs masking. Each cluster shares one cached registry client.
+  `get_schema` returns active `versions` for a subject or `used_by` for an ID.
+  A list is `null` if not requested or unavailable, and `[]` only if the
+  registry reported no results in scope. A malformed owner name or a
+  nonpositive version is a tool error. Valid owners in another context
+  are out of scope. `check_compatibility` reads the optional level before
+  asking for a verdict. Bound the time spent on optional lists and levels
+  so a slow lookup alone does not prevent returning the writer or verdict.
 - **Schema deletion.** `delete_schema` mirrors `kaf schema delete`: soft by
   default, `permanent` soft-deletes first when needed, and a dry run lists
-  the versions affected. If the purge fails, report what was already
-  soft-deleted. A definite refusal differs from a lost reply. After an
-  uncertain outcome, check the subject with `get_schema` and specify the
-  exact version if deletion is still necessary. Repeating `latest` may
-  remove another version.
-  `register_schema` is idempotent (an identical schema returns its existing ID).
+  the versions affected. Report the versions in the registry's reply,
+  not the preview. If a purge fails or times out, include a bounded summary
+  of the completed soft deletion. Distinguish an unsent request, a refusal
+  and an uncertain result. After a lost reply or a failed purge, preview
+  `delete_schema` with `permanent=true`, `dry_run=true` and **no version**
+  to include soft-deleted versions. For an active-only list use `get_schema`.
+  If deletion is still necessary, specify the exact version. Repeating
+  `latest` may remove another version.
+- **Schema registration.** `register_schema` is idempotent (an identical
+  schema returns its existing ID).
   The registry rejects incompatible schemas and the error points at
   `check_compatibility`.
 - **`--via`** (global flag, RFC 0007) applies to every cluster in scope and

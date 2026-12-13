@@ -520,9 +520,11 @@ async fn held_retry(
     learn: Learn,
     op: Op,
 ) -> Result<Vec<Imported>, TransferError> {
-    let grand = warm == Some(true) || matches!(learn, Learn::Read | Learn::Registered);
+    // The one place that decides whether dep has a child: it builds the graph
+    // below and derives which deletions the retry must notice.
+    let has_grandchild = warm == Some(true) || matches!(learn, Learn::Read | Learn::Registered);
     let leaf = writer(kind, "grand", None);
-    let mut dep = writer(kind, "dep", grand.then_some("grand"));
+    let mut dep = writer(kind, "dep", has_grandchild.then_some("grand"));
     for r in &mut dep.references {
         r.subject = GRAND.into();
     }
@@ -580,13 +582,12 @@ async fn held_retry(
             found(":.dst:other", 1, 7, &body(&other_text)),
         )),
     }
-    let child_known = warm == Some(true) || matches!(learn, Learn::Read | Learn::Registered);
     // The first read or registration of dep@1 while the POST is held expands
     // a graph the pending attempt never checked: refused whatever happens next.
     let detached = matches!(learn, Learn::Read | Learn::Registered | Learn::OtherFormat)
         || match op {
-            Op::Subject(s) => s == DEP || (s == GRAND && child_known),
-            Op::Version(s, n) => n == 1 && (s == DEP || (s == GRAND && child_known)),
+            Op::Subject(s) => s == DEP || (s == GRAND && has_grandchild),
+            Op::Version(s, n) => n == 1 && (s == DEP || (s == GRAND && has_grandchild)),
         };
     calls.push(match op {
         Op::Subject(s) => delete(s, json!([1])),
@@ -609,7 +610,7 @@ async fn held_retry(
         reg.version(&Subject::parse(DEP, None), Version::Number(1), false)
             .await
             .unwrap();
-        if grand {
+        if warm == Some(true) {
             reg.version(&Subject::parse(GRAND, None), Version::Number(1), false)
                 .await
                 .unwrap();

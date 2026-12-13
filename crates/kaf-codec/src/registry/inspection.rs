@@ -96,10 +96,33 @@ impl SchemaInspection<'_> {
     /// Check before requesting subjects and again after the network round trip.
     /// Re-reading the current revision here would bless a replaced writer.
     pub async fn details(self) -> Result<SchemaDetails, RegistryError> {
+        self.details_within(None).await
+    }
+
+    /// Like [`details`](Self::details), but the owner list itself may use at
+    /// most `budget`. If it runs out, the owners are an unavailable list
+    /// (a transport error in `subjects`) while the writer is still returned
+    /// only after the same checks as any other outcome: the ID's revision
+    /// must be unchanged and the numeric read still current.
+    pub async fn details_within(
+        self,
+        budget: Option<std::time::Duration>,
+    ) -> Result<SchemaDetails, RegistryError> {
         let subjects = if let Some(read) = &self.read {
             self.registry.inspect_numeric(read)?;
             let revision = self.registry.subjects_revision(&read.context);
-            let result = self.registry.subjects_for_id(&read.context, read.id).await;
+            let listing = self.registry.subjects_for_id(&read.context, read.id);
+            let result = match budget {
+                None => listing.await,
+                Some(budget) => tokio::time::timeout(budget, listing)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(RegistryError::Transport {
+                            url: format!("schemas/ids/{}/versions", read.id),
+                            message: "the owner list did not arrive within its budget".into(),
+                        })
+                    }),
+            };
             self.registry.inspect_numeric(read)?;
             if revision != self.registry.subjects_revision(&read.context) {
                 return Err(self.registry.invalid(

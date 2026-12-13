@@ -38,6 +38,11 @@ pub(crate) use topics::{DescribeTopicArgs, ListTopicsArgs, describe_topic, list_
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
 /// Deadline of `consume`.
 pub const CONSUME_DEADLINE: Duration = Duration::from_secs(10);
+/// Budget of one `delete_schema` call, shorter than [`DEFAULT_DEADLINE`]: the
+/// tool ends its own step first so the error can carry the receipt of earlier
+/// steps and say whether a DELETE could have been sent.
+pub const DELETE_BUDGET: Duration = Duration::from_secs(DEFAULT_DEADLINE.as_secs() - 3);
+
 /// Deadline of `diagnose`: several network steps with their own timeouts.
 pub const DIAGNOSE_DEADLINE: Duration = Duration::from_secs(90);
 /// Cap on the serialized structured result of one call.

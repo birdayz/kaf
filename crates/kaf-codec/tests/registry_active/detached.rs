@@ -1,0 +1,244 @@
+//! A caller can drop its writer plan before the registry identifies the
+//! numbered slot. The issued request must still fence conflicting evidence.
+use super::*;
+use kaf_testkit::registry::{Mock, Response, ResponseGate};
+use std::time::Duration;
+
+fn ok(reply: Value) -> Response {
+    (200, reply.to_string(), vec![])
+}
+
+async fn gated(
+    respond: impl Fn(&str, &str) -> Response + Send + Sync + 'static,
+) -> (Mock, ResponseGate) {
+    let (gate, hold) = response_gate();
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", "/schemas/ids/55") => ok(json!({"schema":"\"int\""})),
+        ("GET", "/schemas/ids/55/versions") => ok(json!([{"subject":"marker-value","version":1}])),
+        _ => {
+            if method == "POST" && path == REGISTER {
+                hold();
+            }
+            respond(method, path)
+        }
+    })
+    .await;
+    (server, gate)
+}
+
+async fn cancel_and_complete(reg: &Arc<RegistryClient>, gate: ResponseGate, schema: &NewSchema) {
+    let subject = Subject::new("orders");
+    tokio::select! {
+        result = reg.register(&subject, schema, false) => panic!("expected a held POST: {result:?}"),
+        () = gate.started() => (),
+    }
+    // Cache an unrelated owner *after* the immediate cancellation fence.
+    // Its retirement signals completion of the detached attempt, not just
+    // the server writing a response to the socket.
+    let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+    let frame = [0, 0, 0, 0, 55, 2];
+    decoder.prepare::<&str, &[u8]>(&[], &frame, false).await;
+    let owner = || {
+        decoder
+            .decode_prepared::<&str, &[u8]>("marker", &[], &frame, false)
+            .unwrap()
+            .unwrap()
+            .schema
+            .unwrap()
+            .subject
+    };
+    assert_eq!(owner().as_deref(), Some("marker-value"));
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached registration did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_receipt_revokes_only_the_contradicted_writer() {
+    const ID: &str = "/schemas/ids/7";
+    for (reply, stale_version, stale_id) in [
+        (json!({"version":3,"id":8}), true, false),
+        (json!({"version":3,"id":7,"schema":"false"}), true, true),
+        (json!({"version":3,"id":7,"schemaType":"AVRO"}), true, true),
+        (json!({"version":3,"id":7,"guid":B}), true, true),
+        (json!({"version":3,"id":7,"guid":A}), false, false),
+        (json!({"version":4,"id":8}), false, false),
+    ] {
+        let late = reply.clone();
+        let (server, gate) = gated(move |method, path| match (method, path) {
+            ("GET", NUMBERED) => {
+                let mut writer = order();
+                writer["guid"] = json!(A);
+                ok(writer)
+            }
+            ("GET", ID | "/contexts/.other/schemas/ids/7") => {
+                ok(json!({"schemaType":"JSON", "schema":"{}", "guid":A}))
+            }
+            ("POST", REGISTER) => ok(late.clone()),
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let version = enc
+            .resolve(
+                "orders",
+                &SchemaSelector::parse("orders@3", None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let numeric = enc
+            .resolve("orders", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap();
+        let other = reg.schema_by_id(".other", 7).await.unwrap();
+        let row = json!({"value":42});
+        let bytes = enc.encode(&version, &row).unwrap().bytes;
+        assert_eq!(enc.encode(&numeric, &row).unwrap().bytes, bytes);
+        cancel_and_complete(&reg, gate, &NewSchema::new(SchemaType::Json, "{}")).await;
+        assert_eq!(
+            enc.encode(&version, &row).is_err(),
+            stale_version,
+            "{reply}"
+        );
+        assert_eq!(enc.encode(&numeric, &row).is_err(), stale_id, "{reply}");
+        // A corrected GET can refill the old writer but never revive a pin.
+        assert_eq!(
+            reg.version(&Subject::new("orders"), PIN, false)
+                .await
+                .unwrap()
+                .id,
+            7
+        );
+        reg.schema_by_id(".", 7).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &other,
+            &reg.schema_by_id(".other", 7).await.unwrap()
+        ));
+        assert_eq!(
+            server.recorded.count("GET", NUMBERED),
+            1 + usize::from(stale_version),
+            "{reply}"
+        );
+        assert_eq!(
+            server.recorded.count("GET", ID),
+            1 + usize::from(stale_id),
+            "{reply}"
+        );
+        assert_eq!(server.recorded.count("POST", REGISTER), 1);
+        assert_eq!(
+            enc.encode(&version, &row).is_err(),
+            stale_version,
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disclosed_writer_can_dispute_an_id_even_when_the_id_endpoint_is_denied() {
+    for (schema, stale) in [("{}", false), ("false", true)] {
+        let (server, gate) = gated(move |method, path| match (method, path) {
+            ("GET", NUMBERED) => ok(order()),
+            ("POST", REGISTER) => ok(json!({
+                "id":7, "version":4, "schemaType":"JSON", "schema":schema, "references":[],
+            })),
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let writer = enc
+            .resolve(
+                "orders",
+                &SchemaSelector::parse("orders@3", None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let row = json!({});
+        enc.encode(&writer, &row).unwrap();
+        cancel_and_complete(&reg, gate, &NewSchema::new(SchemaType::Json, schema)).await;
+        assert_eq!(enc.encode(&writer, &row).is_err(), stale);
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+    }
+}
+
+fn importing(name: &str, version: i32) -> NewSchema {
+    let file = format!("{name}.json");
+    let mut schema = NewSchema::new(SchemaType::Json, json!({"$ref":file}).to_string());
+    schema.references.push(Reference {
+        name: file,
+        subject: name.into(),
+        version,
+    });
+    schema
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_dependency_receipt_fences_a_pending_parent_retry() {
+    const PARENT: &str = "/subjects/parent/versions";
+    for (warm, reply, stale) in [
+        (false, json!({"version":3,"id":7}), true),
+        (false, json!({"version":4,"id":8}), false),
+        (true, json!({"version":3,"id":7,"guid":A}), true),
+        (true, json!({"version":3,"id":7}), false),
+    ] {
+        let (first, hold) = response_gate();
+        let late = reply.clone();
+        let (server, gate) = gated(move |method, path| match (method, path) {
+            ("GET", NUMBERED) => ok(order()),
+            ("POST", PARENT) if hold() => {
+                (429, "{}".into(), vec![("Retry-After".into(), "0".into())])
+            }
+            ("POST", PARENT) => ok(json!({"id":9,"version":1})),
+            ("POST", REGISTER) => ok(late.clone()),
+            ("DELETE", "/subjects/leaf/versions/1") => ok(json!(1)),
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let dep = if warm {
+            reg.version(&Subject::new("orders"), PIN, false)
+                .await
+                .unwrap();
+            NewSchema::new(SchemaType::Json, "{}")
+        } else {
+            importing("leaf", 1)
+        };
+        let parent = reg.clone();
+        let task = tokio::spawn(async move {
+            parent
+                .register(&Subject::new("parent"), &importing("orders", 3), false)
+                .await
+        });
+        first.started().await;
+        cancel_and_complete(&reg, gate, &dep).await;
+        reg.delete_version(&Subject::new("leaf"), Version::Number(1), false)
+            .await
+            .unwrap();
+        first.release();
+        let result = task.await.unwrap();
+        if stale {
+            assert!(
+                result.unwrap_err().is_writer_error(),
+                "warm={warm}: {reply}"
+            );
+        } else {
+            assert_eq!(result.unwrap().id, 9);
+        }
+        assert_eq!(
+            server.recorded.count("POST", PARENT),
+            if stale { 1 } else { 2 }
+        );
+        assert_eq!(server.recorded.count("POST", REGISTER), 1);
+        assert_eq!(server.recorded.count("GET", NUMBERED), usize::from(warm));
+    }
+}

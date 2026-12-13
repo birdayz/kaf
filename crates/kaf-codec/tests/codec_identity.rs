@@ -1,0 +1,432 @@
+//! A codec's root writer may not alias a dependency's schema ID or GUID,
+//! however the identity arrives (registration or lookup reply, numeric read,
+//! version document, a GUID learned later), even when the global GUID
+//! endpoint is denied. Distinct identities, legitimate enrichment and IDs of
+//! another context are accepted. Every control uses valid writers.
+use std::sync::{Arc, Mutex};
+
+use kaf_codec::registry::{NewSchema, Reference};
+use kaf_codec::{
+    CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
+    IdPlacement, RegistryClient, SchemaSelector, SchemaType, Subject, Version,
+};
+use kaf_testkit::registry::{Mock, serve_with};
+use serde_json::{Value, json};
+
+#[path = "common/registry.rs"]
+#[allow(dead_code)]
+mod registry;
+use registry::client;
+
+const DEP: &str = r#"{"type":"record","name":"D","fields":[{"name":"x","type":"int"}]}"#;
+const ROOT: &str = r#"{"type":"record","name":"R","fields":[{"name":"d","type":"D"}]}"#;
+const GUID_A: &str = "01010101-0101-0101-0101-010101010101";
+const GUID_B: &str = "02020202-0202-0202-0202-020202020202";
+/// The dependency's schema ID.
+const DEP_ID: i32 = 3;
+
+type Guid = Arc<Mutex<Option<&'static str>>>;
+
+fn guid(v: Option<&'static str>) -> Guid {
+    Arc::new(Mutex::new(v))
+}
+
+fn read(g: &Guid) -> Option<&'static str> {
+    *g.lock().unwrap()
+}
+
+fn with_guid(mut v: Value, guid: Option<&str>) -> Value {
+    if let Some(g) = guid {
+        v["guid"] = g.into();
+    }
+    v
+}
+
+fn record() -> Value {
+    json!({"d": {"x": 1}})
+}
+
+/// The dependency dep@1. Its numbered document carries `guid`; the numeric
+/// read of its ID carries `numeric`. Both can be learned later.
+#[derive(Clone)]
+struct Dep {
+    guid: Guid,
+    numeric: Guid,
+}
+
+fn dep(guid_now: Option<&'static str>) -> Dep {
+    Dep {
+        guid: guid(guid_now),
+        numeric: guid(None),
+    }
+}
+
+/// The owner subject `s` and what the registry says about its identity.
+#[derive(Clone, Copy)]
+struct Owner {
+    id: i32,
+    /// In the registration, lookup and version replies.
+    reply_guid: Option<&'static str>,
+    /// On GET /schemas/ids/{id}.
+    numeric_guid: Option<&'static str>,
+    /// The global GUID endpoint answers for the reply GUID (else it is denied).
+    global: bool,
+}
+
+fn owner(id: i32, reply_guid: Option<&'static str>, numeric_guid: Option<&'static str>) -> Owner {
+    Owner {
+        id,
+        reply_guid,
+        numeric_guid,
+        global: false,
+    }
+}
+
+/// `dep_subject` is how the owner's reference names the dependency (qualified
+/// for another context).
+async fn serve_world(owner: Owner, dep: &Dep, dep_subject: &'static str) -> Mock {
+    let dep = dep.clone();
+    let refs = json!([{"name":"D","subject":dep_subject,"version":1}]);
+    let dep_path = format!("/subjects/{dep_subject}/versions/1");
+    let latest = format!("/subjects/{dep_subject}/versions/latest");
+    let owner_ids = format!("/schemas/ids/{}", owner.id);
+    let dep_ids = format!("/schemas/ids/{DEP_ID}");
+    let owner_guid = owner.reply_guid.or(owner.numeric_guid);
+    let owner_guids = owner_guid.map(|g| format!("/schemas/guids/{g}"));
+    serve_with(move |method, path, _, _| {
+        let ok = |v: Value| (200, v.to_string(), vec![]);
+        let owner_doc = |guid| {
+            with_guid(
+                json!({"subject":"s","version":1,"id":owner.id,"schema":ROOT,"references":refs}),
+                guid,
+            )
+        };
+        match (method, path) {
+            ("GET", p) if p == dep_path || p == latest => ok(with_guid(
+                json!({"subject":dep_subject,"version":1,"id":DEP_ID,"schema":DEP}),
+                read(&dep.guid),
+            )),
+            ("POST", "/subjects/s/versions") => ok(with_guid(
+                json!({"id":owner.id,"version":1}),
+                owner.reply_guid,
+            )),
+            ("POST", "/subjects/s")
+            | ("GET", "/subjects/s/versions/latest" | "/subjects/s/versions/1") => {
+                ok(owner_doc(owner.reply_guid))
+            }
+            ("GET", p) if p == owner_ids => ok(with_guid(
+                json!({"schema":ROOT,"references":refs}),
+                owner.numeric_guid,
+            )),
+            ("GET", p) if p == dep_ids => ok(with_guid(json!({"schema":DEP}), read(&dep.numeric))),
+            ("GET", p) if owner.global && Some(p) == owner_guids.as_deref() => ok(with_guid(
+                // Like Confluent's GUID lookup: the writer, without an ID.
+                json!({"schema":ROOT,"references":refs}),
+                owner_guid,
+            )),
+            ("GET", p) if p.starts_with("/schemas/guids/") => (
+                403,
+                r#"{"error_code":40301,"message":"denied"}"#.into(),
+                vec![],
+            ),
+            _ => (
+                404,
+                r#"{"error_code":40401,"message":"none"}"#.into(),
+                vec![],
+            ),
+        }
+    })
+    .await
+}
+
+fn file(dep_subject: &str) -> NewSchema {
+    let mut schema = NewSchema::new(SchemaType::Avro, ROOT);
+    schema.references.push(Reference {
+        name: "D".into(),
+        subject: dep_subject.into(),
+        version: 1,
+    });
+    schema
+}
+
+/// Frames the owner's GUID when it has one, else its ID.
+fn encoder(reg: &Arc<RegistryClient>, o: &Owner) -> Encoder {
+    let placement = if o.reply_guid.or(o.numeric_guid).is_some() {
+        IdPlacement::PrefixGuid
+    } else {
+        IdPlacement::Prefix
+    };
+    Encoder::new(
+        reg.clone(),
+        EncoderOptions {
+            placement,
+            ..Default::default()
+        },
+    )
+}
+
+async fn from_file(
+    enc: &Encoder,
+    register: bool,
+    is_key: bool,
+    dep_subject: &str,
+) -> Result<EncodeSchema, CodecError> {
+    enc.from_file(
+        "t",
+        &file(dep_subject),
+        Some(Subject::new("s")),
+        register,
+        is_key,
+        None,
+    )
+    .await
+}
+
+fn assert_conflict(e: &CodecError) {
+    assert!(e.to_string().contains("conflicting writers"), "{e}");
+}
+
+fn wire_guid(bytes: &[u8]) -> uuid::Uuid {
+    assert_eq!(bytes[0], 1, "GUID prefix");
+    uuid::Uuid::from_slice(&bytes[1..17]).unwrap()
+}
+
+/// The owner's GUID or ID equals the dependency's, however it arrives.
+fn collisions() -> Vec<Owner> {
+    vec![
+        owner(5, None, Some(GUID_A)),
+        owner(5, Some(GUID_A), None),
+        owner(5, Some(GUID_A), Some(GUID_A)),
+        owner(DEP_ID, None, None),
+    ]
+}
+
+/// Valid writers with identities of their own.
+fn controls() -> Vec<Owner> {
+    vec![
+        owner(5, None, Some(GUID_B)),
+        owner(5, Some(GUID_B), None),
+        owner(5, Some(GUID_B), Some(GUID_B)),
+        owner(5, None, None),
+    ]
+}
+
+#[tokio::test]
+async fn a_file_encoder_rejects_a_root_that_aliases_a_dependency() {
+    for register in [true, false] {
+        for o in collisions() {
+            let server = serve_world(o, &dep(Some(GUID_A)), "dep").await;
+            let enc = encoder(&client(&server), &o);
+            let err = from_file(&enc, register, false, "dep").await.unwrap_err();
+            assert_conflict(&err);
+        }
+        for o in controls() {
+            let server = serve_world(o, &dep(Some(GUID_A)), "dep").await;
+            let enc = encoder(&client(&server), &o);
+            let schema = from_file(&enc, register, false, "dep").await.unwrap();
+            let out = enc.encode(&schema, &record()).unwrap();
+            if let Some(g) = o.reply_guid.or(o.numeric_guid) {
+                assert_eq!(wire_guid(&out.bytes).to_string(), g);
+            }
+        }
+    }
+}
+
+/// IDs are local to a context: the same number under a qualified dependency
+/// in another context is no alias.
+#[tokio::test]
+async fn a_dependency_in_another_context_may_reuse_the_owner_id() {
+    // With and without GUIDs: the dependency has GUID A, the owner B.
+    for (o, d) in [
+        (owner(DEP_ID, None, None), dep(None)),
+        (owner(DEP_ID, Some(GUID_B), None), dep(Some(GUID_A))),
+    ] {
+        for register in [true, false] {
+            let server = serve_world(o, &d, ":.other:dep").await;
+            let enc = encoder(&client(&server), &o);
+            let schema = from_file(&enc, register, false, ":.other:dep")
+                .await
+                .unwrap();
+            let out = enc.encode(&schema, &record()).unwrap();
+            if let Some(g) = o.reply_guid {
+                assert_eq!(wire_guid(&out.bytes).to_string(), g);
+            }
+        }
+    }
+}
+
+/// Selectors: by ID, by subject and by GUID (served by the global endpoint).
+#[tokio::test]
+async fn direct_selectors_reject_a_root_that_aliases_a_dependency() {
+    let selector = |o: &Owner, kind: &str| match kind {
+        "id" => format!("id:{}", o.id),
+        "guid" => format!("guid:{}", o.reply_guid.or(o.numeric_guid).unwrap()),
+        _ => "s".into(),
+    };
+    let cases = [
+        (
+            Owner {
+                global: true,
+                ..owner(5, None, Some(GUID_A))
+            },
+            "id",
+            false,
+        ),
+        (owner(5, Some(GUID_A), None), "subject", false),
+        (
+            Owner {
+                global: true,
+                ..owner(5, Some(GUID_A), Some(GUID_A))
+            },
+            "guid",
+            false,
+        ),
+        (owner(DEP_ID, None, None), "id", false),
+        (owner(DEP_ID, None, None), "subject", false),
+        (
+            Owner {
+                global: true,
+                ..owner(5, None, Some(GUID_B))
+            },
+            "id",
+            true,
+        ),
+        (owner(5, Some(GUID_B), None), "subject", true),
+        (
+            Owner {
+                global: true,
+                ..owner(5, Some(GUID_B), Some(GUID_B))
+            },
+            "guid",
+            true,
+        ),
+        (owner(5, None, None), "subject", true),
+    ];
+    for (o, kind, accepted) in cases {
+        let server = serve_world(o, &dep(Some(GUID_A)), "dep").await;
+        let enc = encoder(&client(&server), &o);
+        let selector = SchemaSelector::parse(&selector(&o, kind), None).unwrap();
+        let result = enc.resolve("t", &selector, false, None).await;
+        match (result, accepted) {
+            (Ok(schema), true) => {
+                assert!(
+                    enc.encode(&schema, &record()).is_ok(),
+                    "{kind} {:?}",
+                    o.reply_guid
+                )
+            }
+            // The numeric read's GUID is checked against the global authority,
+            // which already knows it for the dependency: that refusal names the
+            // GUID conflict itself.
+            (Err(e), false) if kind == "id" => assert!(
+                e.to_string().contains("conflicting writers")
+                    || e.to_string().contains("does not verify GUID"),
+                "{e}"
+            ),
+            (Err(e), false) => assert_conflict(&e),
+            (other, _) => panic!("{kind} id={} accepted={accepted}: {:?}", o.id, other.err()),
+        }
+    }
+}
+
+/// A decoder never shows records through a root that aliases a dependency.
+#[tokio::test]
+async fn the_decoder_rejects_a_root_that_aliases_a_dependency() {
+    let none: Vec<(String, Option<Vec<u8>>)> = vec![];
+    for (o, accepted) in [
+        (owner(5, None, Some(GUID_A)), false),
+        (owner(DEP_ID, None, None), false),
+        (owner(5, None, Some(GUID_B)), true),
+        (owner(5, None, None), true),
+    ] {
+        let server = serve_world(o, &dep(Some(GUID_A)), "dep").await;
+        let decoder = Decoder::new(
+            Some(client(&server)),
+            DecoderOptions {
+                value: DecodeAs::Avro,
+                resolve_subjects: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut frame = vec![0u8];
+        frame.extend(o.id.to_be_bytes());
+        frame.push(2);
+        let decoded = decoder.decode("t", &none, &frame, false).await;
+        if accepted {
+            assert_eq!(decoded.unwrap().unwrap().value, record_value());
+        } else {
+            let err = decoded.unwrap_err();
+            assert_conflict(&err);
+        }
+    }
+}
+
+fn record_value() -> Value {
+    json!({"d": {"x": 1}})
+}
+
+/// A held file encoder meets a dependency GUID learned later (another reader's
+/// latest GET) that does not change its ID or text: equal to the owner's GUID
+/// it must fail; a different GUID is compatible enrichment and keeps working.
+#[tokio::test]
+async fn a_held_file_encoder_checks_a_dependency_guid_learned_later() {
+    for register in [true, false] {
+        for (learned, collides) in [(GUID_B, true), (GUID_A, false)] {
+            let d = dep(None);
+            let o = owner(5, Some(GUID_B), None);
+            let server = serve_world(o, &d, "dep").await;
+            let reg = client(&server);
+            let enc = encoder(&reg, &o);
+            let held = from_file(&enc, register, false, "dep").await.unwrap();
+            assert!(enc.encode(&held, &record()).is_ok());
+            *d.guid.lock().unwrap() = Some(learned);
+            reg.version(&Subject::new("dep"), Version::Latest, false)
+                .await
+                .unwrap();
+            let result = enc.encode(&held, &record());
+            assert_eq!(
+                result.is_err(),
+                collides,
+                "register={register} learned={learned}: {result:?}"
+            );
+            if let Err(e) = result {
+                assert_conflict(&e);
+            }
+        }
+    }
+}
+
+/// A key file encoder and a value selector share one client. The value is
+/// the dependency itself, by subject (dep@1) or by ID; its numeric read supplies
+/// a GUID its numbered document omitted. A GUID distinct from the key's keeps
+/// the key usable; the key's own GUID fails it.
+#[tokio::test]
+async fn a_key_and_value_pair_share_one_dependency() {
+    for selector in ["dep@1", "id:3"] {
+        for (learned, accepted) in [(GUID_A, true), (GUID_B, false)] {
+            let d = dep(None);
+            let o = owner(5, Some(GUID_B), None);
+            let server = serve_world(o, &d, "dep").await;
+            let reg = client(&server);
+            let enc = encoder(&reg, &o);
+            let key = from_file(&enc, false, true, "dep").await.unwrap();
+            assert!(enc.encode(&key, &record()).is_ok());
+            *d.numeric.lock().unwrap() = Some(learned);
+            let parsed = SchemaSelector::parse(selector, None).unwrap();
+            let value = enc.resolve("t", &parsed, false, None).await;
+            let key_result = enc.encode(&key, &record());
+            assert_eq!(
+                key_result.is_ok(),
+                accepted,
+                "{selector} key, learned={learned}"
+            );
+            if accepted && selector == "dep@1" {
+                let out = enc.encode(&value.unwrap(), &json!({"x": 1})).unwrap();
+                assert_eq!(wire_guid(&out.bytes).to_string(), learned);
+            } else if !accepted {
+                assert_conflict(&key_result.unwrap_err());
+            }
+        }
+    }
+}

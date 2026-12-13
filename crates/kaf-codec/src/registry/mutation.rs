@@ -54,6 +54,9 @@ pub(super) struct DeleteGuard {
     target: Option<Version>,
     disposition: Mutex<DeleteDisposition>,
     started: Instant,
+    deadline: Option<tokio::time::Instant>,
+    #[cfg(test)]
+    exited: Arc<tokio::sync::Notify>,
 }
 
 impl DeleteGuard {
@@ -164,7 +167,16 @@ impl Operation<'_> {
     ) -> Result<MutationReply, RegistryError> {
         let mutation = match self {
             Self::Plain => None,
-            Self::Delete(guard) => Some(Mutation::Delete(Arc::clone(guard))),
+            Self::Delete(guard) => {
+                // timeout_at can poll the request first, even after expiry.
+                if guard
+                    .deadline
+                    .is_some_and(|end| tokio::time::Instant::now() >= end)
+                {
+                    return Err(client.delete_deadline());
+                }
+                Some(Mutation::Delete(Arc::clone(guard)))
+            }
             Self::Writer(post) => {
                 post.plan.check(post.binding, post.number)?;
                 let subject = post.binding.subject;
@@ -175,6 +187,9 @@ impl Operation<'_> {
                         protected_inputs: client.protected_inputs.clone(),
                         subject: subject.clone(),
                         submitted: schema.clone(),
+                        cancelled: AtomicBool::new(false),
+                        #[cfg(test)]
+                        exited: client.detached_exit.clone(),
                     }))
                 })
             }
@@ -201,6 +216,9 @@ struct Registration {
     protected_inputs: Arc<Mutex<ProtectedInputs>>,
     subject: Subject,
     submitted: NewSchema,
+    cancelled: AtomicBool,
+    #[cfg(test)]
+    exited: Arc<tokio::sync::Notify>,
 }
 
 impl Registration {
@@ -217,7 +235,8 @@ impl Registration {
     fn finish(&self, registered: Option<Registered>) {
         let name = self.subject.qualified();
         let context = &self.subject.context;
-        if let Some(r) = registered.filter(|r| r.identifies(&name)) {
+        let registered = registered.filter(|r| r.identifies(&name));
+        if let Some(r) = &registered {
             let (kind, text, references) = r.writer_binding(&self.submitted);
             let mut evidence = Protection::observed(
                 Some(context),
@@ -240,10 +259,86 @@ impl Registration {
         }
         // A concurrent whole-subject deletion may have detached the
         // generation captured during registration preflight.
-        if let Some(active) = lock(&self.versions).get(&name) {
-            lock(&active.versions).registration_changed();
+        {
+            let generations = lock(&self.versions);
+            let mut active = generations.get(&name).map(|g| lock(&g.versions));
+            if let Some(versions) = &mut active {
+                versions.registration_changed();
+            }
+            if self.cancelled.load(Ordering::Acquire)
+                && let Some(r) = registered
+            {
+                self.reconcile(&r, active.as_deref_mut());
+            }
         }
         self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    // No writer plan remains to compile aliases or certify a new document.
+    // Compare only fields the registry actually supplied. Never substitute
+    // the submission for a missing field when disputing another observation.
+    fn reconcile(&self, receipt: &Registered, active: Option<&mut VersionStore>) {
+        let context = &self.subject.context;
+        let number = receipt.version.filter(|n| *n > 0);
+        let guid = receipt.guid.as_deref().map(Uuid::parse_str).transpose();
+        let invalid_guid = guid.is_err();
+        let guid = guid.unwrap_or_default();
+        let reported = receipt.writer_evidence();
+        let contradicts = |kind, text: &str, refs: &[Reference]| {
+            reported.kind.is_some_and(|k| k != kind)
+                || reported.text.is_some_and(|s| s != text)
+                || reported
+                    .references
+                    .is_some_and(|rs| !same_bindings(context, rs, refs))
+        };
+        let prior = number
+            .and_then(|n| active.as_ref()?.entries.get(&n))
+            .map(VersionIdentity::observed);
+        // A changed owner alone does not contradict the old numeric ID. A
+        // different writer for this ID invalidates even an ID-only selector.
+        let key = (context.clone(), receipt.id);
+        let mut known = lock(&self.protected_inputs);
+        let numeric = known.numeric.get(&key);
+        let cached_guid = known.cached_guid(&key).or_else(|| numeric?.verified);
+        let writer_conflict = if let Some(schema) = known.by_id.get(&key) {
+            contradicts(schema.schema_type, &schema.schema, &schema.references)
+        } else if let (Some(prior), Some(kind), Some(text), Some(refs)) = (
+            numeric.and_then(|state| state.writer),
+            reported.kind,
+            reported.text,
+            reported.references,
+        ) {
+            // A subject selector can certify the numeric writer even if the
+            // ID endpoint is forbidden. Compare only a complete disclosure.
+            Fingerprint::new(context, kind, text, refs).is_ok_and(|new| prior != new)
+        } else {
+            false
+        };
+        let numeric_conflict = writer_conflict
+            || cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
+            || prior.as_ref().is_some_and(|p| {
+                p.id == receipt.id
+                    && (p.guid.zip(guid).is_some_and(|(a, b)| a != b)
+                        || contradicts(p.schema_type, &p.schema, &p.references))
+            });
+        if numeric_conflict {
+            known.invalidate_numeric(&key);
+        }
+        let Some((versions, n)) = active.zip(number) else {
+            return;
+        };
+        if receipt.deleted
+            || invalid_guid
+            || numeric_conflict
+            || prior.is_none_or(|p| p.id != receipt.id)
+        {
+            // Fence cold plans and pending reads too. A fresh GET, never
+            // this unverified response, must establish the active writer.
+            versions.invalidate(n, VersionChange::ConflictingGets);
+        } else if let Some(identity) = versions.entries.get_mut(&n) {
+            identity.learn_guid(guid);
+            versions.published(n);
+        }
     }
 }
 
@@ -251,7 +346,10 @@ impl Mutation {
     fn invalidate(&self) {
         match self {
             Self::Delete(guard) => guard.cancelled(),
-            Self::Register(registration) => registration.finish(None),
+            Self::Register(registration) => {
+                registration.cancelled.store(true, Ordering::Release);
+                registration.finish(None);
+            }
         }
     }
 }
@@ -343,7 +441,16 @@ impl Drop for InFlight {
             // Revoke now, then reconcile any refill using the exact same
             // completion routine as the caller. Never resume the retry loop.
             self.mutation.invalidate();
-            self.runtime.spawn(pending);
+            #[cfg(test)]
+            let exited = match &self.mutation {
+                Mutation::Delete(guard) => guard.exited.clone(),
+                Mutation::Register(registration) => registration.exited.clone(),
+            };
+            self.runtime.spawn(async move {
+                let _ = pending.await;
+                #[cfg(test)]
+                exited.notify_one();
+            });
         }
     }
 }
@@ -372,9 +479,61 @@ impl RegistryClient {
             target,
             disposition: Mutex::new(DeleteDisposition::NotSent),
             started,
+            deadline: None,
+            #[cfg(test)]
+            exited: self.detached_exit.clone(),
         };
         guard.permit = Some(self.within_deadline(started, mutex.lock_owned()).await?);
         Ok(Arc::new(guard))
+    }
+
+    fn delete_deadline(&self) -> RegistryError {
+        RegistryError::Transport {
+            url: self.url(),
+            message: "delete deadline expired".into(),
+        }
+    }
+
+    // Keep the disposition available to the caller even when its deadline
+    // interrupts the queue, authorization, a retry wait or an issued request.
+    async fn request_delete<T: DeserializeOwned>(
+        &self,
+        subject: &Subject,
+        target: Option<Version>,
+        permanent: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<T, DeleteError> {
+        let acquire = self.begin_delete(subject, target);
+        let mut guard = match deadline {
+            Some(end) => tokio::time::timeout_at(end, acquire)
+                .await
+                .unwrap_or_else(|_| Err(self.delete_deadline())),
+            None => acquire.await,
+        }
+        .map_err(DeleteError::not_sent)?;
+        Arc::get_mut(&mut guard).expect("new delete turn").deadline = deadline;
+        let mut path = vec!["subjects", guard.name.as_str()];
+        let version = target.map(|v| v.as_path());
+        if let Some(version) = &version {
+            path.extend(["versions", version.as_str()]);
+        }
+        let query = flag("permanent", permanent);
+        let send = self.send_bounded(
+            Method::DELETE,
+            &path,
+            &query,
+            None,
+            None,
+            Operation::Delete(&guard),
+        );
+        match deadline {
+            Some(end) => tokio::time::timeout_at(end, send)
+                .await
+                .unwrap_or_else(|_| Err(self.delete_deadline())),
+            None => send.await,
+        }
+        .map(|(receipt, _)| receipt)
+        .map_err(|error| guard.error(error))
     }
 
     /// Deletes all versions of a subject. Permanent deletion requires a prior soft
@@ -395,26 +554,28 @@ impl RegistryClient {
         subject: &Subject,
         permanent: bool,
     ) -> Result<Vec<i32>, DeleteError> {
-        let guard = self
-            .begin_delete(subject, None)
+        self.delete_subject_detailed_within(subject, permanent, None)
             .await
-            .map_err(DeleteError::not_sent)?;
-        let (deleted, _) = self
-            .send_bounded::<Vec<i32>>(
-                Method::DELETE,
-                &["subjects", &guard.name],
-                &flag("permanent", permanent),
-                None,
-                None,
-                Operation::Delete(&guard),
-            )
-            .await
-            .map_err(|e| guard.error(e))?;
+    }
+
+    /// Apply a caller deadline in addition to the registry operation deadline.
+    pub async fn delete_subject_detailed_within(
+        &self,
+        subject: &Subject,
+        permanent: bool,
+        deadline: impl Into<Option<tokio::time::Instant>>,
+    ) -> Result<Vec<i32>, DeleteError> {
+        let deleted: Vec<i32> = self
+            .request_delete(subject, None, permanent, deadline.into())
+            .await?;
         if deleted.iter().any(|n| *n <= 0) {
-            return Err(guard.error(RegistryError::InvalidResponse {
-                url: format!("{}/subjects/{}", self.url(), guard.name),
-                message: "expected positive deleted versions; check the subject's versions before retrying".into(),
-            }));
+            return Err(DeleteError {
+                disposition: DeleteDisposition::Uncertain,
+                source: RegistryError::InvalidResponse {
+                    url: format!("{}/subjects/{}", self.url(), subject.qualified()),
+                    message: "expected positive deleted versions; check the subject's versions before retrying".into(),
+                },
+            });
         }
         Ok(deleted)
     }
@@ -438,32 +599,40 @@ impl RegistryClient {
         version: Version,
         permanent: bool,
     ) -> Result<i32, DeleteError> {
+        self.delete_version_detailed_within(subject, version, permanent, None)
+            .await
+    }
+
+    /// Apply a caller deadline in addition to the registry operation deadline.
+    pub async fn delete_version_detailed_within(
+        &self,
+        subject: &Subject,
+        version: Version,
+        permanent: bool,
+        deadline: impl Into<Option<tokio::time::Instant>>,
+    ) -> Result<i32, DeleteError> {
         if matches!(version, Version::Number(n) if n <= 0) {
             return Err(DeleteError::not_sent(RegistryError::Config(
                 "expected a positive version number or latest".into(),
             )));
         }
-        let guard = self
-            .begin_delete(subject, Some(version))
-            .await
-            .map_err(DeleteError::not_sent)?;
-        let (deleted, _) = self
-            .send_bounded::<i32>(
-                Method::DELETE,
-                &["subjects", &guard.name, "versions", &version.as_path()],
-                &flag("permanent", permanent),
-                None,
-                None,
-                Operation::Delete(&guard),
-            )
-            .await
-            .map_err(|e| guard.error(e))?;
-        if deleted <= 0 || guard.requested().is_some_and(|n| deleted != n) {
-            return Err(guard.error(RegistryError::InvalidResponse {
-                url: format!("{}/subjects/{}/versions/{version}", self.url(), guard.name),
-                message: "unexpected deleted version; check the subject's versions before retrying"
-                    .into(),
-            }));
+        let deleted = self
+            .request_delete(subject, Some(version), permanent, deadline.into())
+            .await?;
+        if deleted <= 0 || matches!(version, Version::Number(n) if deleted != n) {
+            return Err(DeleteError {
+                disposition: DeleteDisposition::Uncertain,
+                source: RegistryError::InvalidResponse {
+                    url: format!(
+                        "{}/subjects/{}/versions/{version}",
+                        self.url(),
+                        subject.qualified()
+                    ),
+                    message:
+                        "unexpected deleted version; check the subject's versions before retrying"
+                            .into(),
+                },
+            });
         }
         Ok(deleted)
     }

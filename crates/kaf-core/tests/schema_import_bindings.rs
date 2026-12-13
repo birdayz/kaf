@@ -556,6 +556,66 @@ async fn plan_protobuf_preflight_checks_an_external_id_before_posting_the_parent
 }
 
 #[tokio::test]
+async fn warm_avro_aliases_resolve_imports_only_when_preflight_needs_to_compare_spellings() {
+    use kaf_codec::{Subject, Version};
+
+    let mut alias = writer(SchemaType::Avro, "shop.Mid", Some("shop.Leaf"));
+    alias.references[0].subject = ":.dst:leaf".into();
+    let mut parent = writer(SchemaType::Avro, "shop.Root", Some("shop.Mid"));
+    parent.references[0].subject = "external".into();
+    let normalized = r#"{"type":"record","name":"Mid","namespace":"shop",
+        "fields":[{"name":"value","type":"shop.Leaf"}]}"#;
+    let changed = normalized.replace("value", "other");
+    for (subject, id) in [("alias", 7), (":.src:alias", 8)] {
+        for (text, accepts) in [
+            (alias.schema.as_str(), true),
+            (normalized, true),
+            (&changed, false),
+        ] {
+            let mut first = matching_post(subject, &alias, 7, false);
+            let mut external = found("external", 1, id, &body(&alias));
+            external["schema"] = json!(text);
+            if id != 7 {
+                // Only the GUID links these two writers.
+                first.reply["guid"] = json!(GUID);
+                external["guid"] = json!(SAME_GUID);
+            }
+            let mut calls = vec![first, get("external/versions/1", external)];
+            if text != alias.schema {
+                calls.push(get(
+                    ":.dst:leaf/versions/1",
+                    found(":.dst:leaf", 1, 9, &avro(LEAF)),
+                ));
+            }
+            if accepts {
+                calls.push(matching_post("root", &parent, 10, true));
+            }
+            let server = scripted(&calls, |_| {}).await;
+            let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+            let mut plan = reg.writer_checks();
+            plan.lookup(&Subject::parse(subject, None), &alias, false)
+                .await
+                .unwrap();
+            // Warm only the external root, outside the plan. Its child is
+            // still cold when the plan discovers the ID/GUID collision.
+            reg.version(&Subject::new("external"), Version::Number(1), false)
+                .await
+                .unwrap();
+            let result = plan.register(&Subject::new("root"), &parent, false).await;
+            assert_requests(&server, &calls);
+            if accepts {
+                assert_eq!(result.unwrap().id, 10);
+            } else {
+                assert!(
+                    matches!(result, Err(RegistryError::WriterConflict(ref name)) if name == "external@1"),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn plan_protobuf_preflight_reopens_known_children_for_a_normalized_external_alias() {
     let leaf = json!({
         "schemaType":"PROTOBUF",

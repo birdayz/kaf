@@ -355,6 +355,45 @@ async fn a_registration_or_version_at_the_preferred_id_retires_only_fallbacks() 
     }
 }
 
+#[tokio::test]
+async fn only_a_scoped_owner_retires_a_preferred_miss() {
+    for (owners, present) in [
+        ("[]", false),
+        (r#"[{"subject":":.other:new","version":1}]"#, false),
+        (r#"[{"subject":":.billing:new","version":1}]"#, true),
+    ] {
+        let mock = serve(vec![
+            route("GET", NAMED, 404, MISSING),
+            route("GET", DEFAULT, 200, r#"{"schema":"\"int\""}"#),
+            route("GET", OWNERS, 200, "[]"),
+            route(
+                "GET",
+                "/contexts/.billing/schemas/ids/7/versions",
+                200,
+                owners,
+            ),
+        ])
+        .await;
+        let client = billing(&mock.url);
+        let enc = Encoder::new(client.clone(), EncoderOptions::default());
+        let prior = enc
+            .resolve("t", &SchemaSelector::Id(7), false, None)
+            .await
+            .unwrap();
+        let held = client
+            .inspect_id_with_fallback(".billing", 7)
+            .await
+            .unwrap();
+        let explicit = client.inspect_id(".", 7).await.unwrap();
+        enc.encode(&prior, &json!(1)).unwrap();
+        let refs = client.subjects_for_id(".billing", 7).await.unwrap();
+        assert_eq!(refs.len(), usize::from(present));
+        assert_eq!(enc.encode(&prior, &json!(1)).is_err(), present, "{owners}");
+        assert_eq!(held.details().await.is_err(), present, "{owners}");
+        explicit.details().await.unwrap().subjects.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_registration_observes_the_late_id_and_both_sources_of_protection() {
     for submitted in [true, false] {
@@ -422,6 +461,64 @@ async fn a_cancelled_registration_observes_the_late_id_and_both_sources_of_prote
         assert!(bad(&refilled).contains("protected input"));
         assert_eq!(decode().unwrap().unwrap().value, kaf_codec::ENCRYPTED);
         assert_eq!(mock.recorded.count("POST", REGISTER), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_cancellation_masks_only_fallbacks_already_in_flight() {
+    const GLOBAL: &str = "/schemas/guids/01010101-0101-0101-0101-010101010101";
+    for delayed in [NAMED, DEFAULT, GLOBAL] {
+        let (get, hold_get) = response_gate();
+        let (post, hold_post) = response_gate();
+        let mock = serve_with(move |method, path, _, _| {
+            if path == delayed {
+                hold_get();
+            }
+            let reply = match (method, path) {
+                ("GET", NAMED) => return (404, MISSING.into(), vec![]),
+                ("GET", DEFAULT | GLOBAL) => json!({
+                    "schema":r#""int""#, "guid":"01010101-0101-0101-0101-010101010101"
+                }),
+                ("GET", OWNERS) => json!([{"subject":"prior","version":1}]),
+                ("POST", REGISTER) => {
+                    hold_post();
+                    json!({"id":8})
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let client = billing(&mock.url);
+        let decoder = || Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+        let old = decoder();
+        let subject = Subject::in_context("new", ".billing");
+        let mut schema = NewSchema::new(SchemaType::Avro, r#""long""#);
+        schema.rule_set = Some(json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}));
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        let bytes = b"\x00\x00\x00\x00\x07\x02";
+        tokio::join!(old.prepare(headers, bytes, false), async {
+            get.started().await;
+            tokio::select! {
+                _ = client.register(&subject, &schema, false) => panic!("expected a pending POST"),
+                () = post.started() => (),
+            }
+            get.release();
+        });
+        let masked = old.decode_prepared("t", headers, bytes, false);
+        // A later lookup has its own miss. No protection was established
+        // for the default writer or, yet, for any particular preferred ID.
+        let fresh = decoder().decode("t", headers, bytes, false).await;
+        post.release();
+        let masked = masked
+            .unwrap()
+            .expect("auto must not fall through to raw bytes");
+        assert_eq!(masked.value, kaf_codec::ENCRYPTED, "{delayed}");
+        let info = masked.schema.unwrap();
+        assert_eq!(info.encrypted, ["$"]);
+        assert_eq!((info.subject, info.version, info.guid), (None, None, None));
+        assert_eq!(fresh.unwrap().unwrap().value, json!(1), "{delayed}");
+        assert_eq!(mock.recorded.count("GET", OWNERS), 1);
     }
 }
 
@@ -524,14 +621,13 @@ async fn a_concurrent_preferred_get_retires_pending_misses_default_gets_and_owne
 
 #[tokio::test]
 async fn id_links_use_the_resolved_context_and_preserve_distinct_versions() {
-    let mut links = vec![
+    let links = vec![
         json!({"subject":"charge","version":1}),
         json!({"subject":":.billing:charge","version":1}),
         json!({"subject":":.other:wrong","version":2}),
         json!({"subject":":.billing:charge","version":3}),
         json!({"subject":":.:charge","version":1}),
     ];
-    links.extend(INVALID_SUBJECTS.map(|name| json!({"subject":name,"version":1})));
     let links = json!(links).to_string();
     let mock = serve(vec![
         route(
@@ -559,6 +655,36 @@ async fn id_links_use_the_resolved_context_and_preserve_distinct_versions() {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+}
+
+#[tokio::test]
+async fn malformed_owner_names_invalidate_the_entire_id_list() {
+    for invalid in INVALID_SUBJECTS
+        .into_iter()
+        .chain([":.::.other:nested", "secret\nname"])
+    {
+        let links = json!([{"subject":"charge","version":1},{"subject":invalid,"version":2}]);
+        let body = links.to_string();
+        let mock = serve(vec![
+            route(
+                "GET",
+                "/contexts/.billing/schemas/ids/7/versions",
+                200,
+                &body,
+            ),
+            route("GET", "/schemas/ids/7/versions", 200, &body),
+        ])
+        .await;
+        let client = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+        for context in [".", ".billing"] {
+            let err = client.subjects_for_id(context, 7).await.unwrap_err();
+            assert!(
+                matches!(&err, kaf_codec::registry::RegistryError::InvalidResponse { message, .. } if message.contains("invalid subject name")),
+                "{context} {invalid:?}: {err}"
+            );
+            assert!(!format!("{err:?}").contains("secret"));
+        }
     }
 }
 

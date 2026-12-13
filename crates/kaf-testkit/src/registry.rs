@@ -98,16 +98,30 @@ pub async fn serve(routes: Vec<Route>) -> Mock {
 pub async fn serve_with(
     respond: impl Fn(&str, &str, &str, &str) -> Response + Send + Sync + 'static,
 ) -> Mock {
+    serve_with_connection_limit(usize::MAX, respond).await
+}
+
+/// Like [`serve_with`], but stop listening before responding on the last
+/// allowed connection. Reply with `Connection: close` to force one request
+/// per connection and a connection refusal after the final response.
+pub async fn serve_with_connection_limit(
+    limit: usize,
+    respond: impl Fn(&str, &str, &str, &str) -> Response + Send + Sync + 'static,
+) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let respond = Arc::new(respond);
     let recorded = Recorded::default();
     let rec = recorded.clone();
     tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
+        let mut listener = Some(listener);
+        for accepted in 1..=limit {
+            let Ok((mut sock, _)) = listener.as_ref().unwrap().accept().await else {
                 return;
             };
+            if accepted == limit {
+                listener = None;
+            }
             let respond = respond.clone();
             let rec = rec.clone();
             tokio::spawn(async move {

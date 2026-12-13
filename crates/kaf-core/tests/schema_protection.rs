@@ -1320,14 +1320,24 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
         "rule_set":{"domainRules":[{"name":"enc","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD","kind":"TRANSFORM"}]}});
     std::fs::write(dir.join("v1.json"), file.to_string()).unwrap();
     let writer = json!({"schemaType":"JSON","schema":PII,"guid":G});
-    for (existing, inspection) in [
-        (true, "none"),
-        (false, "none"),
-        (true, "before"),
-        (false, "before"),
-        (true, "after"),
-        (false, "after"),
+    #[derive(PartialEq)]
+    enum Outcome {
+        Existing,
+        Registered,
+        Removed,
+    }
+    use Outcome::{Existing, Registered, Removed};
+    for (outcome, inspection) in [
+        (Existing, "none"),
+        (Registered, "none"),
+        (Existing, "before"),
+        (Registered, "before"),
+        (Removed, "before"),
+        (Existing, "after"),
+        (Registered, "after"),
+        (Removed, "after"),
     ] {
+        let existing = outcome == Existing;
         // In the split replies only a direct numeric read supplies the GUID.
         // The global GET never includes an ID, and import never sees a rule
         // outside the submitted file, even when version recovery fails.
@@ -1341,7 +1351,7 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
         } else {
             json!({"id":7})
         };
-        let lookup = if existing {
+        let mut lookup = if existing {
             route("POST", "/subjects/s", 200, &version.to_string())
         } else {
             route(
@@ -1351,6 +1361,16 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
                 r#"{"error_code":40401,"message":"Subject not found"}"#,
             )
         };
+        // After an ID-only success, a denied lookup leaves the version
+        // unknown. A second 40401 proves the subject disappeared. Neither
+        // permits exposing the original data through the registered ID.
+        if outcome == Registered && inspection != "none" {
+            lookup.responses.push_back((
+                403,
+                r#"{"error_code":40301,"message":"denied"}"#.into(),
+                vec![],
+            ));
+        }
         let m = serve(vec![
             lookup,
             route("POST", "/subjects/s/versions", 200, &registered.to_string()),
@@ -1381,17 +1401,32 @@ async fn import_protects_guid_first_and_numeric_frames_when_rules_are_dropped() 
                 .unwrap();
             assert_eq!(warm.value["ssn"], "private-123456789");
         }
-        let rows = kaf_core::schema_transfer::import(&registry, None, backup.path(), false)
-            .await
-            .unwrap();
+        let imported =
+            kaf_core::schema_transfer::import(&registry, None, backup.path(), false).await;
+        if outcome == Removed {
+            let err = imported.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot verify registered writer for s"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("conflicting writers"), "{err}");
+        } else {
+            let rows = imported.unwrap();
+            assert_eq!(
+                rows[0].status,
+                if existing { "exists" } else { "registered" }
+            );
+            assert_eq!(rows[0].id, Some(7));
+            assert_eq!(
+                rows[0].version,
+                (existing || inspection == "none").then_some(1)
+            );
+        }
+        let recover = !existing && inspection != "none";
         assert_eq!(
-            rows[0].status,
-            if existing { "exists" } else { "registered" }
-        );
-        assert_eq!(rows[0].id, Some(7));
-        assert_eq!(
-            rows[0].version,
-            (existing || inspection == "none").then_some(1)
+            m.recorded.count("POST", "/subjects/s"),
+            1 + usize::from(recover)
         );
         if inspection == "after" {
             registry.schema_by_id(".", 7).await.unwrap();

@@ -1,9 +1,11 @@
 //! DELETE outcomes that the client cannot see (lost, malformed or cancelled
-//! replies) and overlapping deletes of one subject. Each registry fake applies
-//! the deletion, so the cache must not outlive it.
+//! replies) and overlapping deletes of one subject. The registry fake's
+//! handler decides whether and when the deletion is applied (`gone`): before
+//! or after holding its reply, or never for a refusal. The cache must not
+//! outlive a deletion that was, or may have been, applied.
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kaf_codec::registry::Reference;
@@ -12,15 +14,15 @@ use kaf_codec::{
     CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
     RegistryClient, RegistryConfig, SchemaSelector, Subject, Version,
 };
-use kaf_testkit::registry::{Mock, Recorded, Response, serve_with};
+use kaf_testkit::registry::{Mock, Recorded, Response, drop_reply, serve_with};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use kaf_testkit::registry::response_gate;
 
 const ID: &str = "/schemas/ids/7";
 const ONE: &str = "/subjects/price/versions/1";
 const TWO: &str = "/subjects/price/versions/2";
+const THREE: &str = "/subjects/price/versions/3";
 const LATEST: &str = "/subjects/price/versions/latest";
 const SUBJECT: &str = "/subjects/price";
 const PRICE: &str =
@@ -58,7 +60,7 @@ struct Fixture {
     held: EncodeSchema,
     dec: Decoder,
     gone: Arc<AtomicBool>,
-    _server: Option<Mock>,
+    _server: Mock,
 }
 
 fn ok(reply: Value) -> Response {
@@ -78,9 +80,10 @@ fn read_reply(gone: &AtomicBool, path: &str) -> Response {
     match path {
         ID => ok(json!({"schema":ORDER,"references":[Reference {
             name: "Price".into(), subject: "price".into(), version: 1 }]})),
-        ONE | TWO if !gone.load(Ordering::SeqCst) => ok(json!({
-            "subject":"price","version":if path == ONE {1} else {2},"id":8,"schema":PRICE})),
-        ONE | TWO => (
+        ONE | TWO | THREE if !gone.load(Ordering::SeqCst) => ok(json!({
+            "subject":"price","version":path.rsplit('/').next().unwrap().parse::<i32>().unwrap(),
+            "id":8,"schema":PRICE})),
+        ONE | TWO | THREE => (
             404,
             r#"{"error_code":40402,"message":"gone"}"#.into(),
             vec![],
@@ -90,8 +93,9 @@ fn read_reply(gone: &AtomicBool, path: &str) -> Response {
 }
 
 /// A registry where `on_delete` produces the reply for each DELETE path. It
-/// sets `gone` at the moment the registry applies the deletion, which for a
-/// held reply is before the hold; a refused delete leaves the subject alone.
+/// decides if and when the subject goes away by setting `gone`: before
+/// holding its reply when the registry applied the deletion first, after it
+/// otherwise, and never for a refusal.
 async fn fixture(
     on_delete: impl Fn(&str, &AtomicBool) -> Response + Send + Sync + 'static,
 ) -> Fixture {
@@ -115,51 +119,7 @@ async fn fixture_with(
     })
     .await;
     let (url, recorded) = (server.url.clone(), server.recorded.clone());
-    Fixture::warm(&url, recorded, gone, Some(server), configure).await
-}
-
-/// A raw HTTP/1.1 registry that applies every DELETE and closes the
-/// connection without answering.
-async fn dropping_fixture() -> Fixture {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let recorded = Recorded {
-        requests: Arc::new(Mutex::new(Vec::new())),
-    };
-    let gone = Arc::new(AtomicBool::new(false));
-    let (log, flag) = (recorded.requests.clone(), gone.clone());
-    tokio::spawn(async move {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (log, flag) = (log.clone(), flag.clone());
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(socket).lines();
-                while let Ok(Some(first)) = lines.next_line().await {
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if line.is_empty() {
-                            break;
-                        }
-                    }
-                    log.lock().unwrap().push(format!("{first}\r\n"));
-                    let mut parts = first.split(' ');
-                    let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
-                    if method == "DELETE" {
-                        flag.store(true, Ordering::SeqCst);
-                        return; // dropped: the reply is lost
-                    }
-                    let (status, body, _) = read_reply(&flag, path);
-                    let head = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    if lines.get_mut().write_all(head.as_bytes()).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    Fixture::warm(&url, recorded, gone, None, |_, _| {}).await
+    Fixture::warm(&url, recorded, gone, server, configure).await
 }
 
 impl Fixture {
@@ -167,7 +127,7 @@ impl Fixture {
         url: &str,
         recorded: Recorded,
         gone: Arc<AtomicBool>,
-        server: Option<Mock>,
+        server: Mock,
         configure: impl FnOnce(&mut RegistryConfig, &str),
     ) -> Self {
         let mut config = RegistryConfig::new(url);
@@ -190,10 +150,12 @@ impl Fixture {
                 .unwrap()
                 .is_some()
         );
-        // A second, independently warm version of the same subject.
-        reg.version(&Subject::new("price"), Version::Number(2), false)
-            .await
-            .unwrap();
+        // Two more independently warm versions of the same subject.
+        for number in [2, 3] {
+            reg.version(&Subject::new("price"), Version::Number(number), false)
+                .await
+                .unwrap();
+        }
         Self {
             recorded,
             reg,
@@ -212,6 +174,13 @@ impl Fixture {
     /// The deleted target lost every cached proof; sibling versions only when
     /// the delete could have removed them too.
     async fn assert_revoked(&self, target: Target, case: &str) {
+        self.assert_pins(case, !target.whole(), !target.whole())
+            .await;
+    }
+
+    /// Versions 1 (held by the codecs) is revoked. Versions 2 and 3 are
+    /// either still served from the cache or read from the registry again.
+    async fn assert_pins(&self, case: &str, two_cached: bool, three_cached: bool) {
         let err: CodecError = self.enc.encode(&self.held, &Self::row()).unwrap_err();
         assert!(
             err.to_string().contains("conflicting writers"),
@@ -223,16 +192,13 @@ impl Fixture {
                 .is_err(),
             "{case}"
         );
-        let two = self
-            .reg
-            .version(&Subject::new("price"), Version::Number(2), false)
-            .await;
-        if target.whole() {
-            assert!(two.is_err(), "{case}: sibling must be read again");
-            assert_eq!(self.recorded.count("GET", TWO), 2, "{case}");
-        } else {
-            assert!(two.is_ok(), "{case}: sibling must stay cached");
-            assert_eq!(self.recorded.count("GET", TWO), 1, "{case}");
+        for (number, path, cached) in [(2, TWO, two_cached), (3, THREE, three_cached)] {
+            let read = self
+                .reg
+                .version(&Subject::new("price"), Version::Number(number), false)
+                .await;
+            assert_eq!(read.is_ok(), cached, "{case}: version {number}");
+            assert_eq!(self.recorded.count("GET", path), if cached { 1 } else { 2 });
         }
     }
 }
@@ -256,15 +222,15 @@ async fn delete(reg: &RegistryClient, target: Target) -> bool {
 async fn malformed_or_lost_delete_replies_revoke_only_what_the_delete_could_have_removed() {
     for target in [Target::Number, Target::Latest, Target::Subject] {
         for lost in [false, true] {
-            let fx = if lost {
-                dropping_fixture().await
-            } else {
-                fixture(|_, gone| {
-                    gone.store(true, Ordering::SeqCst);
+            let fx = fixture(move |_, gone| {
+                gone.store(true, Ordering::SeqCst);
+                if lost {
+                    drop_reply()
+                } else {
                     (200, "not json".into(), vec![])
-                })
-                .await
-            };
+                }
+            })
+            .await;
             assert!(!delete(&fx.reg, target).await);
             assert_eq!(fx.recorded.count("DELETE", target.path()), 1, "one attempt");
             fx.assert_revoked(target, &format!("{target:?} lost: {lost}"))
@@ -615,11 +581,12 @@ async fn take_turn(fx: &Fixture) {
         .await;
 }
 
-/// An abandoned numbered DELETE reconciles with the same evidence as a caller
-/// that stayed: a missing subject or a different deleted number removes more
-/// than the requested version, a missing version removes only that one.
+/// A numbered DELETE reconciles with the outcome it receives, whether its
+/// caller stayed or abandoned it: a missing subject removes every version, a
+/// different deleted number removes just that one as well, a missing version
+/// or the requested number removes only the requested one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_abandoned_numbered_delete_uses_the_outcome_it_eventually_receives() {
+async fn a_numbered_delete_uses_the_outcome_it_receives_even_when_abandoned() {
     let missing = |code: u32| {
         (
             404,
@@ -627,34 +594,43 @@ async fn an_abandoned_numbered_delete_uses_the_outcome_it_eventually_receives() 
             vec![],
         )
     };
-    let cases: [(&str, Response, Target); 4] = [
-        ("subject missing", missing(40401), Target::Subject),
-        ("another number deleted", ok(json!(2)), Target::Subject),
-        ("version missing", missing(40402), Target::Number),
-        ("requested number deleted", ok(json!(1)), Target::Number),
+    // (case, reply, registry applied it, version 2 cached, version 3 cached)
+    let cases: [(&str, Response, bool, bool, bool); 4] = [
+        ("subject missing", missing(40401), true, false, false),
+        ("another number deleted", ok(json!(2)), true, false, true),
+        ("version missing", missing(40402), false, true, true),
+        ("requested number deleted", ok(json!(1)), true, true, true),
     ];
-    for (case, reply, revoked) in cases {
-        let (gate, hold) = response_gate();
-        let wipes = case != "version missing";
-        let fx = fixture(move |path, gone| {
-            if path != ONE {
-                return denied(); // the turn-taking delete
+    for abandoned in [true, false] {
+        for (case, reply, applied, two, three) in cases.clone() {
+            let (gate, hold) = response_gate();
+            let fx = fixture(move |path, gone| {
+                if path != ONE {
+                    return denied(); // the turn-taking delete
+                }
+                if abandoned {
+                    hold();
+                }
+                if applied {
+                    gone.store(true, Ordering::SeqCst);
+                }
+                reply.clone()
+            })
+            .await;
+            let case = format!("{case}, abandoned: {abandoned}");
+            let reg = fx.reg.clone();
+            let task = tokio::spawn(async move { delete(&reg, Target::Number).await });
+            if abandoned {
+                gate.started().await;
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                gate.release();
+                take_turn(&fx).await;
+            } else {
+                task.await.unwrap();
             }
-            hold();
-            if wipes {
-                gone.store(true, Ordering::SeqCst);
-            }
-            reply.clone()
-        })
-        .await;
-        let reg = fx.reg.clone();
-        let task = tokio::spawn(async move { delete(&reg, Target::Number).await });
-        gate.started().await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        gate.release();
-        take_turn(&fx).await;
-        fx.assert_revoked(revoked, case).await;
+            fx.assert_pins(&case, two, three).await;
+        }
     }
 }
 

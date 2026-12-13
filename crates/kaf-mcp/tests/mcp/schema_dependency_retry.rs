@@ -5,11 +5,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
-use kaf_mcp::{Selection, Tier};
 use kaf_testkit::registry::{Mock, response_gate, serve_with};
 use serde_json::{Value, json};
 
-use super::{Client, call, connect, text};
+use super::{Client, call, ok, registry_session, text};
 
 const GUID: &str = "face0000-0000-0000-0000-000000000001";
 const OTHER_GUID: &str = "face0000-0000-0000-0000-000000000002";
@@ -84,15 +83,6 @@ async fn registry(hold: impl Fn() -> bool + Send + Sync + 'static, reply: Value)
         }
     })
     .await
-}
-
-async fn session(server: &Mock) -> Client {
-    let selection = Selection {
-        brokers: Some(vec!["127.0.0.1:1".into()]),
-        schema_registry: Some(server.url.clone()),
-        ..Default::default()
-    };
-    connect("", selection, Tier::Admin).await
 }
 
 fn parent() -> Value {
@@ -179,7 +169,7 @@ async fn a_held_429_registration_is_not_retried_after_its_dependency_was_deleted
         for (delete, refused) in deletes {
             let (gate, hold) = response_gate();
             let server = registry(hold, json!({"id":9,"version":1})).await;
-            let c = session(&server).await;
+            let c = registry_session(&server).await;
             let why = format!("{before:?}/{during:?} {delete}");
             prepare(&c, before, &why).await;
             let mut args = delete.clone();
@@ -199,7 +189,7 @@ async fn a_held_429_registration_is_not_retried_after_its_dependency_was_deleted
                 assert_eq!(posts, 1, "{why}: retried");
             } else {
                 assert_ne!(registered.is_error, Some(true), "{why}: {message}");
-                let out = registered.structured_content.clone().unwrap_or(Value::Null);
+                let out = ok(&registered);
                 assert_eq!(out["registered"], true, "{why}: {out}");
                 assert_eq!(out["id"], 9, "{why}: {out}");
                 assert_eq!(posts, 2, "{why}");
@@ -219,12 +209,12 @@ async fn a_parent_cannot_reuse_the_id_or_guid_of_a_dependency_read_in_the_sessio
         (json!({"id":9,"version":1,"guid":GUID}), false),
     ] {
         let server = registry(|| false, reply.clone()).await;
-        let c = session(&server).await;
+        let c = registry_session(&server).await;
         prepare(&c, Known::Read, "read").await;
         let registered = call(&c, "register_schema", parent()).await;
         let message = text(&registered);
         if accepted {
-            let out = registered.structured_content.clone().unwrap_or(Value::Null);
+            let out = ok(&registered);
             assert_eq!(out["registered"], true, "{reply}: {message}");
             assert_eq!(out["id"], 9, "{reply}: {out}");
         } else {

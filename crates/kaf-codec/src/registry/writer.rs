@@ -23,6 +23,8 @@ pub struct WriterChecks<'a> {
     ids: HashMap<LocalId, Arc<Pin>>,
     guids: HashMap<Uuid, (String, Arc<Pin>)>,
     dependencies: HashSet<Subject>,
+    #[cfg(test)]
+    after_enrichment: Option<fn(&VersionBinding<'_>)>,
 }
 
 // A registration can outlive its plan. Keep the original owner generation
@@ -66,6 +68,8 @@ impl RegistryClient {
             ids: HashMap::new(),
             guids: HashMap::new(),
             dependencies: HashSet::new(),
+            #[cfg(test)]
+            after_enrichment: None,
         }
     }
 
@@ -289,21 +293,27 @@ impl WriterChecks<'_> {
                 enriched.push((key.clone(), pin.clone()));
             }
         }
-        if enriched.is_empty() {
-            return Ok(());
-        }
-        for ((subject, number), pin) in enriched {
-            let conflict = || RegistryError::WriterConflict(format!("{subject}@{number}"));
-            let evidence = self
-                .reg
-                .version_binding(&subject)?
-                .capture_dependency(number, &mut self.proof, &mut self.incomplete)?
-                .ok_or_else(conflict)?;
-            if !self.check_dependency(&subject, number, (*pin).clone(), evidence, None)? {
-                return Err(conflict());
+        if !enriched.is_empty() {
+            for ((subject, number), pin) in enriched {
+                let conflict = || RegistryError::WriterConflict(format!("{subject}@{number}"));
+                let evidence = self
+                    .reg
+                    .version_binding(&subject)?
+                    .capture_dependency(number, &mut self.proof, &mut self.incomplete)?
+                    .ok_or_else(conflict)?;
+                if !self.check_dependency(&subject, number, (*pin).clone(), evidence, None)? {
+                    return Err(conflict());
+                }
             }
+            #[cfg(test)]
+            if let Some(after) = self.after_enrichment.take() {
+                after(binding);
+            }
+            self.check_proof()?;
         }
-        self.check_proof()
+        // Reconciling an alias may compile both spellings. The destination
+        // must still be current after that work, even for a terminal miss.
+        binding.check(version)
     }
 
     pub(super) fn known_import(
@@ -346,9 +356,7 @@ impl WriterChecks<'_> {
         self.preflight(subject, schema).await?;
         // Preflight itself can read older versions of the same subject.
         // Follow the moving head from here through all attempts and replies.
-        if version == Version::Latest {
-            binding.latest = Some(lock(&binding.request.versions).head_revision);
-        }
+        binding.watch(Some(version));
         self.check(&binding, number)?;
         let mut q = vec![("verbose", "true".to_string())];
         q.extend(flag("normalize", normalize));
@@ -377,9 +385,11 @@ impl WriterChecks<'_> {
         // A missing subject can turn into an affirmative result in the UI.
         // Never propagate (or record) a stale miss after the head changed.
         self.check_reply(&binding, number)?;
-        reply
-            .inspect_err(|error| binding.request.observe_miss(error, Some(version)))
-            .map(|(compatibility, _)| compatibility)
+        if let Err(error) = &reply {
+            binding.observe_miss(error, Some(version))?;
+            self.check_proof()?;
+        }
+        reply.map(|(compatibility, _)| compatibility)
     }
 
     /// Register and reconcile the response against this plan's observations.
@@ -427,7 +437,6 @@ impl WriterChecks<'_> {
             pins: self.proof.clone(),
             incomplete: self.incomplete.clone(),
         }));
-        self.retain_proof();
         Ok(r)
     }
 
@@ -484,7 +493,7 @@ impl WriterChecks<'_> {
 
     async fn find(
         &mut self,
-        binding: VersionBinding<'_>,
+        mut binding: VersionBinding<'_>,
         schema: &NewSchema,
         normalize: bool,
         registered: Option<&RegistrationProof>,
@@ -495,6 +504,7 @@ impl WriterChecks<'_> {
             self.proof.extend(publication.pins.clone());
             self.incomplete.extend(publication.incomplete.clone());
         }
+        binding.watch(None);
         self.check(&binding, None)?;
         let post = WriterPost {
             plan: self,
@@ -508,6 +518,10 @@ impl WriterChecks<'_> {
             .await;
         // Check even a miss: a stale lookup must never trigger registration.
         self.check_reply(&binding, reply.as_ref().ok().map(|r| r.version))?;
+        if let Err(error) = &reply {
+            binding.observe_miss(error, None)?;
+            self.check_proof()?;
+        }
         let found = reply?;
         let destination = format!("{subject}@{}", found.version);
         let mut pin = Pin::new(
@@ -533,15 +547,7 @@ impl WriterChecks<'_> {
             &destination,
         )
         .await?;
-        self.retain_proof();
         Ok(found)
-    }
-
-    // An encoder keeps only the proof, with no plan to reconcile later discoveries.
-    fn retain_proof(&mut self) {
-        self.proof
-            .dependencies
-            .extend(self.incomplete.drain().map(|(_, pin)| pin));
     }
 
     async fn verify(
@@ -1180,6 +1186,9 @@ fn reference_error(mut source: RegistryError) -> RegistryError {
     }
     RegistryError::WriterReference(Box::new(source))
 }
+
+#[cfg(test)]
+mod reply_tests;
 
 #[cfg(test)]
 #[tokio::test]

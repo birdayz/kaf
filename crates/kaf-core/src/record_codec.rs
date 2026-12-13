@@ -360,11 +360,9 @@ impl RecordEncoder {
         if let Some(hook) = lock(&self.stage_hook).as_ref() {
             hook();
         }
-        if let Some(enc) = &self.encoder {
-            for plan in plans.iter().flatten() {
-                if let Some(schema) = plan.source.registry() {
-                    enc.validate_writer(schema)?;
-                }
+        for plan in plans.iter().flatten() {
+            if let Some(schema) = plan.source.registry() {
+                schema.validate_writer()?;
             }
         }
         // Everything staged is valid: from here nothing can fail.
@@ -457,8 +455,19 @@ impl RecordEncoder {
             _ => return Ok(None),
         };
         let key = input_key(&selector, info, placement, is_key);
-        if let Some(hit) = lock(&self.from_input).get(&key) {
-            return Ok(Some(InputSchema::Registry(hit.clone())));
+        // A cached writer is reused only while the registry still stands behind
+        // it. A retired one is evicted (unless another task already replaced it)
+        // and resolved again; the fresh writer's identity is checked against the
+        // row like any other.
+        let hit = lock(&self.from_input).get(&key).cloned();
+        if let Some(hit) = hit {
+            if hit.validate_writer().is_ok() {
+                return Ok(Some(InputSchema::Registry(hit)));
+            }
+            let mut cache = lock(&self.from_input);
+            if cache.get(&key).is_some_and(|c| Arc::ptr_eq(c, &hit)) {
+                cache.remove(&key);
+            }
         }
         let enc = self.encoder.as_ref().ok_or_else(|| {
             CodecError::Usage(
@@ -606,20 +615,34 @@ mod tests {
     use super::*;
     use kaf_codec::{DecodeAs, DecoderOptions};
 
-    /// A key writer revoked after both sides are staged (here: while the value
-    /// is encoded, as another task sharing the client could) must not be
-    /// committed; unrelated deletions and no deletion still succeed.
+    /// A key writer revoked after both sides are staged and before the final
+    /// checks (simulating another task sharing the client revoking it while the
+    /// value was encoded) must not be committed; unrelated deletions and no
+    /// deletion still succeed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn writer_revoked_after_staging_is_rejected_before_any_edit() {
         use kaf_codec::{RegistryClient, RegistryConfig, Subject, SubjectVersion, Version};
         let count = r#"syntax = "proto3"; message Count { int32 n = 1; }"#;
-        for (delete, ok) in [("orders-key", false), ("other", true), ("", true)] {
+        let price = r#"syntax = "proto3"; message Price { int32 amount = 1; }"#;
+        let order =
+            r#"syntax = "proto3"; import "price.proto"; message Order { Price price = 1; }"#;
+        // Any pin can be revoked: the fixed key, the writer the row selects, or
+        // the imported type that writer depends on.
+        for (delete, ok) in [
+            ("orders-key", false),
+            ("orders-value", false),
+            ("price", false),
+            ("other", true),
+            ("", true),
+        ] {
             let key = serde_json::json!({"subject":"orders-key","version":1,"id":8,"guid":"02020202-0202-0202-0202-020202020202","schemaType":"PROTOBUF","schema":count}).to_string();
-            let val = serde_json::json!({"schemaType":"PROTOBUF","schema":count,"id":7,"guid":"01010101-0101-0101-0101-010101010101"}).to_string();
+            let val = serde_json::json!({"schemaType":"PROTOBUF","schema":order,"subject":"orders-value","version":1,"id":7,"guid":"01010101-0101-0101-0101-010101010101","references":[{"name":"price.proto","subject":"price","version":1}]}).to_string();
+            let dep = serde_json::json!({"subject":"price","version":1,"id":9,"schemaType":"PROTOBUF","schema":price}).to_string();
             let m = kaf_testkit::registry::serve_with(move |method, target, _, _| {
                 match (method, target) {
                     ("GET", "/subjects/orders-key/versions/1") => (200, key.clone(), vec![]),
-                    ("GET", "/schemas/ids/7") => (200, val.clone(), vec![]),
+                    ("GET", "/subjects/orders-value/versions/1") => (200, val.clone(), vec![]),
+                    ("GET", "/subjects/price/versions/1") => (200, dep.clone(), vec![]),
                     ("DELETE", t) if t.starts_with("/subjects/") => (200, "1".into(), vec![]),
                     _ => (404, r#"{"error_code":40401,"message":"x"}"#.into(), vec![]),
                 }
@@ -656,23 +679,40 @@ mod tests {
             let info = SchemaInfo {
                 format: "protobuf".into(),
                 source: Some("header".into()),
-                id: Some(7),
+                subject: Some("orders-value".into()),
+                version: Some(1),
                 ..Default::default()
             };
             let mut r = ProduceRecord {
                 key: Some(Bytes::from_static(br#"{"n":42}"#)),
-                value: Some(Bytes::from_static(br#"{"n":1}"#)),
+                value: Some(Bytes::from_static(br#"{"price":{"amount":1}}"#)),
+                headers: vec![Header::new("old", Some(Bytes::from_static(b"1")))],
                 ..Default::default()
             };
             let original = r.clone();
-            let result = enc.encode("t", &mut r, None, Some(&info)).await;
+            let trace = [Header::new("trace", Some(Bytes::from_static(b"new")))];
+            let result = enc
+                .encode_with_headers("t", &mut r, None, Some(&info), Some(&trace))
+                .await;
             if ok {
                 result.unwrap_or_else(|e| panic!("{delete:?}: {e}"));
-                assert_ne!(r, original, "{delete:?}: encoded");
+                assert_eq!(r.key.as_deref(), Some(&[0, 0, 0, 0, 8, 0, 8, 42][..]));
+                assert_eq!(r.value.as_deref(), Some(&[10, 2, 8, 1][..]), "{delete:?}");
+                assert_eq!(r.headers.len(), 2, "{:?}", r.headers);
+                assert_eq!(r.headers[0], trace[0], "replacement headers applied");
             } else {
                 let e = result.unwrap_err();
-                assert!(e.to_string().contains("key"), "{e}");
-                assert_eq!(r, original, "no partial edit");
+                // The error names the exact stale pin (subject and version), not another.
+                let text = e.to_string();
+                assert!(text.contains("conflicting writers"), "{delete:?}: {e}");
+                assert!(
+                    text.contains(&format!("/subjects/{delete}/versions/1")),
+                    "{delete:?}: {e}"
+                );
+                for other in ["orders-key", "orders-value", "price"] {
+                    assert_eq!(text.contains(other), other == delete, "{delete:?}: {e}");
+                }
+                assert_eq!(r, original, "{delete:?}: no partial edit");
             }
         }
     }

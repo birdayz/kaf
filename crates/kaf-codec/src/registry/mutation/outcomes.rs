@@ -9,15 +9,30 @@ use super::*;
 
 const AVRO: &str = r#""string""#;
 
-fn closed_endpoint() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+/// A bound socket that never listens refuses connections, and keeps its
+/// port reserved so no other test can start answering there.
+fn refusing_endpoint() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
+/// Waits (bounded) until the abandoned exchange's task has ended.
+async fn exchange_finished(client: &RegistryClient) {
+    tokio::time::timeout(Duration::from_secs(10), client.detached_exit.notified())
+        .await
+        .expect("the detached exchange never finished");
 }
 
 #[tokio::test]
 async fn requests_that_cannot_be_built_or_connected_keep_pins_and_owner_lists() {
     for invalid_header in [false, true] {
-        let mut config = RegistryConfig::new(&closed_endpoint());
+        // The refused connection and the unbuildable request must each fail
+        // without a request reaching any registry.
+        let (_reserved, refusing) = refusing_endpoint();
+        let live = serve_with(|_, _, _, _| (400, "{}".into(), vec![])).await;
+        let mut config = RegistryConfig::new(if invalid_header { &live.url } else { &refusing });
         config.retries = 0;
         if invalid_header {
             config.auth = RegistryAuth::Bearer {
@@ -58,6 +73,7 @@ async fn requests_that_cannot_be_built_or_connected_keep_pins_and_owner_lists() 
             assert_eq!(err.disposition, DeleteDisposition::NotSent, "{err:?}");
         }
         assert_eq!(client.subjects_revision("."), 0, "{invalid_header}");
+        assert!(live.recorded.requests.lock().unwrap().is_empty());
         binding.check(Some(1)).unwrap();
     }
 }
@@ -100,13 +116,7 @@ async fn a_retryable_registration_reply_after_cancellation_is_not_retried() {
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(client.subjects_revision("."), 1, "revoked on cancellation");
     gate.release();
-    // The abandoned exchange completes once and invalidates again.
-    for _ in 0..500 {
-        if client.subjects_revision(".") >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    exchange_finished(&client).await;
     assert_eq!(client.subjects_revision("."), 2, "completion never ran");
     assert_eq!(
         server.recorded.count("POST", "/subjects/orders/versions"),
@@ -120,13 +130,86 @@ fn throttled() -> impl Fn(&str, &str, &str, &str) -> kaf_testkit::registry::Resp
         (
             429,
             r#"{"error_code":42901,"message":"slow down"}"#.into(),
-            vec![("Retry-After".into(), "1".into())],
+            vec![("Retry-After".into(), "4".into())],
         )
     }
 }
 
-/// A DELETE whose turn arrives after the queue consumed most of its budget
-/// may not retry on a Retry-After that only a fresh budget would fit.
+/// A waiter that really blocked behind another delete keeps the start of its
+/// budget from before the wait; being granted the turn does not renew it.
+#[tokio::test]
+async fn a_blocked_delete_keeps_the_start_of_its_budget() {
+    let server = serve_with(|_, _, _, _| (400, "{}".into(), vec![])).await;
+    let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let subject = Subject::new("orders");
+    let first = client.begin_delete(&subject, None).await.unwrap();
+    let mut next = std::pin::pin!(client.begin_delete(&subject, Some(Version::Number(1))));
+    assert!(futures::poll!(next.as_mut()).is_pending(), "must be queued");
+    let released = Instant::now();
+    drop(first);
+    let second = next.await.unwrap();
+    assert!(second.started < released, "budget restarted on acquisition");
+}
+
+const BUDGET: Duration = Duration::from_secs(8);
+const QUEUED: Duration = Duration::from_secs(6);
+
+/// The same caller deadline has different consequences on either side of
+/// dispatch. The first request still owns the turn after the caller times
+/// out, so the second request must expire without reaching the registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_deadline_distinguishes_queued_and_dispatched_deletes() {
+    let run = |whole: bool| async move {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| match (method, path) {
+            ("DELETE", "/subjects/orders" | "/subjects/orders/versions/1") => {
+                hold();
+                (200, if whole { "[1]" } else { "1" }.into(), vec![])
+            }
+            _ => (400, "{}".into(), vec![]),
+        })
+        .await;
+        let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        let subject = Subject::new("orders");
+        let before = client.version_binding(&subject).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let delete = async |all| {
+            if all {
+                client
+                    .delete_subject_detailed_within(&subject, false, deadline)
+                    .await
+                    .unwrap_err()
+            } else {
+                client
+                    .delete_version_detailed_within(&subject, Version::Number(1), false, deadline)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        let (sent, queued) = tokio::join!(delete(whole), async {
+            gate.started().await;
+            delete(!whole).await
+        });
+        assert_eq!(sent.disposition, DeleteDisposition::Uncertain);
+        assert_eq!(queued.disposition, DeleteDisposition::NotSent);
+        assert_eq!(client.subjects_revision("."), 1);
+        assert!(before.check(Some(1)).is_err());
+        let refill = client.version_binding(&subject).unwrap();
+        gate.release();
+        exchange_finished(&client).await;
+        assert_eq!(client.subjects_revision("."), 2);
+        assert!(refill.check(Some(1)).is_err());
+        assert_eq!(refill.check(Some(2)).is_err(), whole);
+        assert!(lock(&client.delete_gates).is_empty());
+        assert_eq!(server.recorded.requests.lock().unwrap().len(), 1);
+    };
+    tokio::join!(run(true), run(false));
+}
+
+/// A DELETE whose turn arrived after the queue consumed most of its budget
+/// may not retry on a Retry-After that only a fresh budget would fit. The
+/// queue time is injected by moving the start of the budget back; every
+/// margin is at least a second of real time.
 #[tokio::test]
 async fn queue_time_is_spent_from_the_budget_of_the_retry_decision() {
     for queued in [true, false] {
@@ -134,8 +217,8 @@ async fn queue_time_is_spent_from_the_budget_of_the_retry_decision() {
         let notices = Arc::new(AtomicUsize::new(0));
         let counter = notices.clone();
         let mut config = RegistryConfig::new(&server.url);
-        config.retries = 2;
-        config.deadline = Duration::from_millis(1500);
+        config.retries = 1;
+        config.deadline = BUDGET;
         config.on_retry = Some(RetryNotice(Arc::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         })));
@@ -146,8 +229,7 @@ async fn queue_time_is_spent_from_the_budget_of_the_retry_decision() {
             .await
             .unwrap();
         if queued {
-            // The turn arrived after 1s of the 1.5s budget was spent queueing.
-            Arc::get_mut(&mut guard).unwrap().started -= Duration::from_millis(1000);
+            Arc::get_mut(&mut guard).unwrap().started -= QUEUED;
         }
         let result = client
             .send_bounded::<i32>(
@@ -159,7 +241,9 @@ async fn queue_time_is_spent_from_the_budget_of_the_retry_decision() {
                 Operation::Delete(&guard),
             )
             .await;
-        assert_eq!(result.unwrap_err().status(), Some(429));
+        let err = guard.error(result.unwrap_err());
+        assert_eq!(err.source.status(), Some(429));
+        assert_eq!(err.disposition, DeleteDisposition::Refused);
         // Control: with the whole budget left, the same reply is retried.
         let (requests, retried) = if queued { (1, 0) } else { (2, 1) };
         assert_eq!(
@@ -173,7 +257,8 @@ async fn queue_time_is_spent_from_the_budget_of_the_retry_decision() {
 }
 
 /// A rejected token is refreshed under the token lock; waiting for it is
-/// bounded by the operation deadline.
+/// bounded by what is left of the operation budget, and the attempt that
+/// never got to send is reported as not sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_for_the_token_lock_after_a_401_respects_the_deadline() {
     let (gate, hold) = response_gate();
@@ -192,7 +277,83 @@ async fn waiting_for_the_token_lock_after_a_401_respects_the_deadline() {
     })
     .await;
     let mut config = RegistryConfig::new(&server.url);
-    config.deadline = Duration::from_millis(600);
+    config.deadline = BUDGET;
+    config.auth = RegistryAuth::OAuth(OAuthConfig {
+        token_url: format!("{}/token", server.url),
+        client_id: "client".into(),
+        client_secret: "test".into(),
+        scope: None,
+        logical_cluster: None,
+        identity_pool: None,
+    });
+    let client = Arc::new(RegistryClient::new(config).unwrap());
+    client.contexts().await.unwrap(); // caches the token
+    let subject = Subject::new("orders");
+    let binding = client.version_binding(&subject).unwrap();
+    let mut guard = client.begin_delete(&subject, None).await.unwrap();
+    // Two seconds remain for the gated exchange and the wait.
+    Arc::get_mut(&mut guard).unwrap().started -= QUEUED;
+    let caller = client.clone();
+    let task = tokio::spawn(async move {
+        caller
+            .send_bounded::<Vec<i32>>(
+                Method::DELETE,
+                &["subjects", "orders"],
+                &[],
+                None,
+                None,
+                Operation::Delete(&guard),
+            )
+            .await
+            .map_err(|e| guard.error(e))
+    });
+    gate.started().await;
+    // Another request is refreshing the token when the 401 arrives.
+    let refreshing = client.token.lock().await;
+    gate.release();
+    let err = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the token wait outlived the operation deadline")
+        .unwrap()
+        .unwrap_err();
+    drop(refreshing);
+    assert!(
+        matches!(err.source, RegistryError::Transport { .. }),
+        "{err:?}"
+    );
+    assert_eq!(err.disposition, DeleteDisposition::NotSent);
+    assert_eq!(server.recorded.count("DELETE", "/subjects/orders"), 1);
+    assert_eq!(client.subjects_revision("."), 0);
+    binding.check(Some(1)).unwrap();
+}
+
+/// After a 429 the retry needs a new token, and the token supplier fails:
+/// nothing more is sent and the attempt is reported as not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_token_refresh_after_a_429_reports_not_sent() {
+    let (gate, hold) = response_gate();
+    let tokens = AtomicUsize::new(0);
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("POST", "/token") if tokens.fetch_add(1, Ordering::SeqCst) == 0 => (
+            200,
+            r#"{"access_token":"old","expires_in":3600}"#.into(),
+            vec![],
+        ),
+        ("POST", "/token") => (500, "{}".into(), vec![]),
+        ("GET", "/contexts") => (200, r#"["."]"#.into(), vec![]),
+        ("DELETE", _) => {
+            hold();
+            (
+                429,
+                r#"{"error_code":42901,"message":"slow down"}"#.into(),
+                vec![("Retry-After".into(), "1".into())],
+            )
+        }
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let mut config = RegistryConfig::new(&server.url);
+    config.retries = 1;
     config.auth = RegistryAuth::OAuth(OAuthConfig {
         token_url: format!("{}/token", server.url),
         client_id: "client".into(),
@@ -212,20 +373,12 @@ async fn waiting_for_the_token_lock_after_a_401_respects_the_deadline() {
             .await
     });
     gate.started().await;
-    // Another request is refreshing the token when the 401 arrives.
-    let refreshing = client.token.lock().await;
+    // The cached token expires while the first request is held.
+    *client.token.lock().await = None;
     gate.release();
-    let err = tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("the token wait outlived the operation deadline")
-        .unwrap()
-        .unwrap_err();
-    drop(refreshing);
-    assert!(
-        matches!(err.source, RegistryError::Transport { .. }),
-        "{err:?}"
-    );
-    assert_ne!(err.disposition, DeleteDisposition::Uncertain);
+    let err = task.await.unwrap().unwrap_err();
+    assert!(matches!(err.source, RegistryError::OAuth { .. }), "{err:?}");
+    assert_eq!(err.disposition, DeleteDisposition::NotSent);
     assert_eq!(server.recorded.count("DELETE", "/subjects/orders"), 1);
     assert_eq!(client.subjects_revision("."), 0);
     binding.check(Some(1)).unwrap();

@@ -25,8 +25,8 @@ use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
 use crate::registry::{
-    MaskDependencies, NumericRead, RegistryClient, RegistryError, Schema, SchemaType,
-    SubjectVersionRef, VersionProof,
+    CodecProof, MaskDependencies, NumericRead, RegistryClient, RegistryError, Schema, SchemaType,
+    SubjectVersionRef,
 };
 use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
@@ -277,6 +277,7 @@ impl Aliases {
         &self,
         id: SchemaId,
         entry: Option<&Entry>,
+        failed: Option<&NumericRead>,
         reg: &RegistryClient,
         stale: bool,
     ) -> Option<Entry> {
@@ -304,7 +305,7 @@ impl Aliases {
             reg.protected_format(
                 context,
                 id,
-                entry.and_then(Entry::numeric),
+                entry.and_then(Entry::numeric).or(failed),
                 current.map(|e| (e.has_metadata, &e.dependencies)),
             )?
         };
@@ -348,7 +349,7 @@ fn frame_identity(id: SchemaId, verified: Option<&Schema>) -> (Option<i32>, Opti
 struct VerifiedCodec {
     compiled: Compiled,
     numeric: Option<NumericRead>,
-    pins: VersionProof,
+    pins: CodecProof,
 }
 
 #[derive(Clone, Debug)]
@@ -404,9 +405,17 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
+struct LoadFailure {
+    message: String,
+    // Never use this for decoding or owner discovery. It only records which
+    // preferred miss preceded a failed default lookup or verification.
+    fallback: Option<Arc<NumericRead>>,
+}
+
 /// One in-flight lookup per ID. A late failure cannot overwrite an entry
 /// whose encryption rules are already known to another caller.
-type EntryCell = Arc<OnceCell<Result<Arc<Entry>, String>>>;
+type EntryCell = Arc<OnceCell<Result<Arc<Entry>, LoadFailure>>>;
 
 /// Decodes record keys and values. Share one per consume session: it caches
 /// schemas, compiled codecs and subject lookups.
@@ -757,15 +766,20 @@ impl Decoder {
             .and_then(|cell| cell.get())
             .cloned()
             .unwrap_or_else(|| {
-                Err("schema was not loaded (Decoder::prepare was not called)".into())
+                Err(LoadFailure {
+                    message: "schema was not loaded (Decoder::prepare was not called)".into(),
+                    fallback: None,
+                })
             });
         // A successful preparation can become stale, including during the
         // subsequent subject lookup. Failure never bypasses protection learned
         // for an earlier denied, missing or now-disputed entry.
         let fallback = if let Some(reg) = &self.registry {
             let entry = cached.as_deref().ok();
+            let failed = cached.as_ref().err().and_then(|e| e.fallback.as_deref());
             let conflict = entry.and_then(|e| e.check(reg).err());
-            let mask = lock(&self.aliases).fallback(id, entry, reg, conflict.is_some());
+            let stale = conflict.is_some() || failed.is_some_and(|r| reg.check_numeric(r).is_err());
+            let mask = lock(&self.aliases).fallback(id, entry, failed, reg, stale);
             if mask.is_none()
                 && let Some(error) = conflict
             {
@@ -780,7 +794,10 @@ impl Decoder {
                 Arc::new(masked),
                 "incomplete or conflicting protection information",
             ),
-            None => (cached?, "data-contract encryption rules"),
+            None => (
+                cached.map_err(|e| e.message)?,
+                "data-contract encryption rules",
+            ),
         };
         // References and aliases can invalidate the compiled field selection
         // even before the first decode. Announce only the effective mask.
@@ -801,37 +818,50 @@ impl Decoder {
         Ok(entry)
     }
 
-    async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
+    async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, LoadFailure> {
         let cell = lock(&self.entries).entry(id).or_default().clone();
         cell.get_or_init(|| async {
-            match self.load(id).await {
-                Ok(entry) => Ok(Arc::new(entry)),
-                // The root binding set can exceed the reference budget before
-                // compilation. Preserve the same whole-side mask and redacted
-                // diagnostic as exhaustion deeper in the dependency walk.
-                Err(CodecError::Registry(RegistryError::ReferenceLimit)) => {
-                    let mut mask = self
-                        .registry
-                        .as_ref()
-                        .and_then(|reg| lock(&self.aliases).fallback(id, None, reg, false))
-                        .ok_or_else(|| RegistryError::ReferenceLimit.to_string())?;
-                    mask.compiled = Prepared::PreparationFailed(None);
-                    Ok(Arc::new(mask))
-                }
-                Err(e) => Err(e.to_string()),
+            let mut fallback = None;
+            let error = match self.load(id, &mut fallback).await {
+                Ok(entry) => return Ok(Arc::new(entry)),
+                Err(error) => error,
+            };
+            // The root binding set can exceed the reference budget before
+            // compilation. Preserve the same whole-side mask and redacted
+            // diagnostic as exhaustion deeper in the dependency walk.
+            if matches!(error, CodecError::Registry(RegistryError::ReferenceLimit))
+                && let Some(reg) = &self.registry
+                && let Some(mut mask) =
+                    lock(&self.aliases).fallback(id, None, fallback.as_ref(), reg, false)
+            {
+                mask.compiled = Prepared::PreparationFailed(None);
+                return Ok(Arc::new(mask));
             }
+            Err(LoadFailure {
+                message: error.to_string(),
+                fallback: fallback.map(Arc::new),
+            })
         })
         .await
         .clone()
     }
 
-    async fn load(&self, id: SchemaId) -> Result<Entry, CodecError> {
+    async fn load(
+        &self,
+        id: SchemaId,
+        fallback: &mut Option<NumericRead>,
+    ) -> Result<Entry, CodecError> {
         let Some(reg) = &self.registry else {
             return Err(CodecError::Usage("no schema registry configured".into()));
         };
         let (context, schema, verified) = match id {
             SchemaId::Id(i) => {
-                let (read, mut schema) = reg.numeric_in_context(reg.context(), i).await?;
+                let mut read = reg.numeric_read(reg.context(), i)?;
+                let result = reg.read_with_fallback(&mut read).await;
+                if read.context != reg.context() {
+                    *fallback = Some(read.clone());
+                }
+                let mut schema = result?;
                 let context = read.context.clone();
                 let verified = Compiled::verify_numeric(reg, &read, Arc::make_mut(&mut schema))
                     .await
@@ -882,7 +912,7 @@ impl Decoder {
             // Commit the alias only after the final dependency read and
             // compilation. Failed lookups still contribute masking evidence.
             failure = Prepared::Unverified;
-            reg.confirm_codec(&context, numeric.as_ref(), &pins, &schema)?;
+            let pins = reg.confirm_codec(&context, numeric.as_ref(), pins, &schema)?;
             let writer = VerifiedCodec {
                 compiled,
                 numeric,

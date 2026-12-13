@@ -1,23 +1,23 @@
 //! check_compatibility compares against the subject's latest version, so its
 //! verdict must be the last registry call: waiting on the optional level
 //! first means another call through the same session cannot make it stale.
+//! The level is only informational and has a small budget of its own.
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use kaf_mcp::{Selection, Tier};
 use kaf_testkit::registry::{Mock, response_gate, serve_with};
 use serde_json::{Value, json};
 
-use super::{Client, call, connect, text};
+use super::{call, ok, registry_session, text};
 
-const V1: &str = r#"{"type":"record","name":"r","fields":[{"name":"a","type":"string"}]}"#;
 const V2: &str = r#"{"type":"record","name":"r","fields":[{"name":"a","type":"string"},{"name":"b","type":"int"}]}"#;
 
 /// How the registry answers the compatibility level.
 #[derive(Clone, Copy)]
 enum Level {
-    /// Configured: 200 with the level (held by the gate on the first read).
+    /// 200 with the level. The gate may hold the read.
     Configured,
-    /// No override anywhere (40408) or no permission (403): unreadable.
+    /// An error status and registry error code.
     Unreadable(u16, u32),
 }
 
@@ -25,19 +25,17 @@ fn body(status: u16, v: Value) -> (u16, String, Vec<(String, String)>) {
     (status, v.to_string(), vec![])
 }
 
-/// Subject `s` starts with version 1. Registering adds version 2. The
-/// compatibility verdict against latest depends on the current head: the
-/// candidate (V2) is compatible with version 1 but not with itself.
+/// Subject `s` is never read as a whole: the fake models only whether the
+/// session has registered a new head, serves the routes the tools use, and
+/// answers any other request with a 400 the tests would notice.
 async fn registry(level: Level, hold: impl Fn() -> bool + Send + Sync + 'static) -> Mock {
-    let versions = Mutex::new(vec![1]);
+    let registered = Mutex::new(false);
     serve_with(move |method, target, _, _| {
         let path = target.split('?').next().unwrap_or_default();
-        let mut v = versions.lock().unwrap();
-        let head = *v.last().unwrap();
-        let schema = |n: i32| if n == 1 { V1 } else { V2 };
+        let mut registered = registered.lock().unwrap();
         match (method, path) {
-            ("GET", "/config/s") | ("GET", "/config") => {
-                drop(v);
+            ("GET", "/config/s" | "/config") => {
+                drop(registered);
                 match level {
                     Level::Configured => {
                         hold();
@@ -48,73 +46,45 @@ async fn registry(level: Level, hold: impl Fn() -> bool + Send + Sync + 'static)
                     }
                 }
             }
-            ("GET", "/subjects/s/versions") => body(200, json!(v.clone())),
-            ("GET", "/subjects/s/versions/latest") => body(
-                200,
-                json!({"subject":"s","version":head,"id":head+10,"schema":schema(head)}),
-            ),
-            ("GET", p) if p.starts_with("/subjects/s/versions/") => {
-                let n: i32 = p.rsplit('/').next().unwrap().parse().unwrap_or(0);
-                if v.contains(&n) {
-                    body(
-                        200,
-                        json!({"subject":"s","version":n,"id":n+10,"schema":schema(n)}),
-                    )
-                } else {
-                    body(404, json!({"error_code":40402,"message":"no version"}))
-                }
-            }
             ("POST", "/subjects/s") => body(404, json!({"error_code":40403,"message":"no schema"})),
             ("POST", "/subjects/s/versions") => {
-                v.push(2);
+                *registered = true;
                 body(200, json!({"id":12,"version":2}))
             }
-            ("POST", p) if p.starts_with("/compatibility/subjects/s/versions/") => {
-                // Compatible only while the head is still version 1.
-                if head == 1 {
-                    body(200, json!({"is_compatible":true}))
-                } else {
+            // V2 is compatible with the original head, not with itself.
+            ("POST", "/compatibility/subjects/s/versions/latest") => {
+                if *registered {
                     body(
                         200,
                         json!({"is_compatible":false,"messages":["head is version 2"]}),
                     )
+                } else {
+                    body(200, json!({"is_compatible":true}))
                 }
             }
             ("POST", p) if p.starts_with("/compatibility/") => body(
                 404,
                 json!({"error_code":40401,"message":"Subject not found"}),
             ),
-            _ => body(
-                404,
-                json!({"error_code":404,"message":"HTTP 404 Not Found"}),
-            ),
+            _ => (400, "{}".into(), vec![]),
         }
     })
     .await
 }
 
-async fn session(server: &Mock) -> Client {
-    connect(
-        "",
-        Selection {
-            brokers: Some(vec!["127.0.0.1:1".into()]),
-            schema_registry: Some(server.url.clone()),
-            ..Default::default()
-        },
-        Tier::Admin,
-    )
-    .await
-}
-
-fn out(r: &rmcp::model::CallToolResult) -> Value {
-    r.structured_content.clone().unwrap_or(Value::Null)
+fn only_expected_requests(server: &Mock) {
+    let seen = server.recorded.requests.lock().unwrap();
+    assert!(
+        !seen.iter().any(|r| r.starts_with("GET /subjects")),
+        "unexpected subject reads: {seen:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_level_read_cannot_leave_a_stale_latest_verdict() {
     let (gate, hold) = response_gate();
     let server = registry(Level::Configured, hold).await;
-    let c = session(&server).await;
+    let c = registry_session(&server).await;
     let check = json!({"subject":"s","schema":V2});
     let (checked, ()) = tokio::join!(call(&c, "check_compatibility", check), async {
         gate.started().await;
@@ -128,29 +98,53 @@ async fn a_held_level_read_cannot_leave_a_stale_latest_verdict() {
         assert_ne!(done.is_error, Some(true), "{}", text(&done));
         gate.release();
     });
-    assert_ne!(checked.is_error, Some(true), "{}", text(&checked));
-    let o = out(&checked);
-    // The verdict is about version 2, the head after the held read, not
-    // about version 1 as it was when the call started.
+    let o = ok(&checked);
+    // The verdict is about the head after the held read, not as it was when
+    // the call started.
     assert_eq!(o["compatible"], false, "{o}");
     assert_eq!(o["level"], "BACKWARD", "{o}");
     assert!(o["messages"].to_string().contains("version 2"), "{o}");
+    only_expected_requests(&server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_level_read_costs_only_its_budget_not_the_verdict() {
+    // The level read never answers within the tool's budget; the verdict
+    // endpoint is responsive.
+    let (gate, hold) = response_gate();
+    let server = registry(Level::Configured, hold).await;
+    let c = registry_session(&server).await;
+    let started = Instant::now();
+    let r = call(
+        &c,
+        "check_compatibility",
+        json!({"subject":"s","schema":V2}),
+    )
+    .await;
+    let o = ok(&r);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(o["compatible"], true, "{o}");
+    assert!(o["level"].is_null(), "{o}");
+    gate.release();
+    only_expected_requests(&server);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_verdict_is_still_given_without_a_readable_level() {
-    // Positive control first: with no concurrent change latest is version 1.
     for (status, code) in [(404, 40408), (403, 40301), (500, 50001)] {
         let server = registry(Level::Unreadable(status, code), || false).await;
-        let c = session(&server).await;
+        let c = registry_session(&server).await;
         let r = call(
             &c,
             "check_compatibility",
             json!({"subject":"s","schema":V2}),
         )
         .await;
-        assert_ne!(r.is_error, Some(true), "{status}: {}", text(&r));
-        let o = out(&r);
+        let o = ok(&r);
         assert_eq!(o["compatible"], true, "{status}: {o}");
         assert!(o["level"].is_null(), "{status}: {o}");
     }
@@ -159,7 +153,7 @@ async fn the_verdict_is_still_given_without_a_readable_level() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subject_without_versions_still_explains_itself() {
     let server = registry(Level::Configured, || false).await;
-    let c = session(&server).await;
+    let c = registry_session(&server).await;
     let r = call(
         &c,
         "check_compatibility",

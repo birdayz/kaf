@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 
 use kaf_testkit::registry::response_gate;
 
+#[path = "registry_active/detached.rs"]
+mod detached;
+#[path = "registry_active/omissions.rs"]
+mod omissions;
 #[path = "registry_active/registration.rs"]
 mod registration;
 
@@ -183,6 +187,9 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
         ReadNumber,
         FirstNumber,
         MissingNumber(i32),
+        MissingList(bool),
+        MissingLookup(i64),
+        MissingCompatibility,
         Lookup,
         Owners(i32),
     }
@@ -221,11 +228,26 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
         (Latest, Owners(2), false),
         (PIN, ReadHead(Some(4)), false),
         (PIN, List(&[4, 1, 3], false), false),
+        (PIN, List(&[2, 1], false), true),
+        // Negative evidence from a second request, with no warm version
+        // slot whose invalidation could mask a missing head observation.
+        (Latest, MissingList(false), true),
+        (Latest, MissingList(true), false),
+        (Latest, MissingLookup(40401), true),
+        (Latest, MissingLookup(40403), false),
+        (Latest, MissingCompatibility, true),
+        (PIN, MissingList(false), true),
     ] {
         let check = format!("/compatibility/subjects/orders/versions/{version}?verbose=true");
         let warm = !matches!(
             change,
-            Delete(_) | DeleteSubject | Register(_) | FirstNumber
+            Delete(_)
+                | DeleteSubject
+                | Register(_)
+                | FirstNumber
+                | MissingList(_)
+                | MissingLookup(_)
+                | MissingCompatibility
         );
         let statuses = if matches!((version, change), (Latest, Register(_) | FirstNumber)) {
             // A late 40401 must not report "no versions" after the first registration.
@@ -268,7 +290,14 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
                     }
                     ("GET", LATEST, _) if first.swap(false, Ordering::SeqCst) => order(),
                     ("GET", LATEST, ReadHead(Some(3))) => order(),
-                    ("GET", LATEST, ReadHead(None)) => return missing(),
+                    ("GET", LATEST, ReadHead(None))
+                    | ("GET", REGISTER, MissingList(false))
+                    | ("GET", "/subjects/orders/versions?deleted=true", MissingList(true))
+                    | ("POST", LOOKUP, MissingLookup(40401))
+                    | ("POST", "/compatibility/subjects/orders/versions/latest?verbose=true&normalize=true", MissingCompatibility) => return missing(),
+                    ("POST", LOOKUP, MissingLookup(40403)) => {
+                        return (404, r#"{"error_code":40403,"message":"Schema not found"}"#.into(), vec![]);
+                    }
                     ("GET", REGISTER, List(numbers, false))
                     | ("GET", "/subjects/orders/versions?deleted=true", List(numbers, true)) => {
                         json!(numbers)
@@ -333,6 +362,21 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
                             let error = reg.version(&subject, Number(n), false).await.unwrap_err();
                             assert_eq!(error.error_code(), Some(40402));
                         }
+                        MissingList(deleted) => {
+                            let error = reg.versions(&subject, deleted).await.unwrap_err();
+                            assert!(error.is_subject_not_found());
+                        }
+                        MissingLookup(code) => {
+                            let error = reg.lookup(&subject, &schema, false).await.unwrap_err();
+                            assert_eq!(error.error_code(), Some(code));
+                        }
+                        MissingCompatibility => {
+                            let error = reg
+                                .check_compatibility(&subject, Latest, &schema, true)
+                                .await
+                                .unwrap_err();
+                            assert!(error.is_subject_not_found());
+                        }
                         Lookup => {
                             let new = NewSchema::new(SchemaType::Json, r#"{"type":"string"}"#);
                             reg.lookup(&subject, &new, false).await.unwrap();
@@ -368,6 +412,90 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
                 expected + 1 + usize::from(warm),
                 "{case}"
             );
+        }
+    }
+}
+
+// Preflight itself establishes AtLeast(3) via the historical import. This
+// must not stale the check, but the first exact head can reveal removal of
+// a higher version, even if it happens to be the very same number 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compatibility_rechecks_the_head_after_a_cold_same_subject_import() {
+    const CHECK: &str = "/compatibility/subjects/orders/versions/latest?verbose=true";
+    let subject = Subject::new("orders");
+    let mut schema = NewSchema::new(
+        SchemaType::Protobuf,
+        r#"syntax="proto3"; import "past.proto"; message Order { Past previous = 1; }"#,
+    );
+    schema.references.push(Reference {
+        name: "past.proto".into(),
+        subject: "orders".into(),
+        version: 3,
+    });
+    for (path, head) in [
+        (None, 3),
+        (Some(LATEST), 3),
+        (Some(REGISTER), 3),
+        (Some(LATEST), 4),
+    ] {
+        for retry in [false, true] {
+            let (gate, hold) = response_gate();
+            let server = serve_with(move |method, target, _, _| {
+                let reply = match (method, target) {
+                    ("GET", NUMBERED | LATEST) => {
+                        let n = if target == NUMBERED { 3 } else { head };
+                        let text = if n == 3 {
+                            r#"syntax="proto3"; message Past { string id = 1; }"#
+                        } else {
+                            r#"syntax="proto3"; message Recent { int32 id = 1; }"#
+                        };
+                        json!({"subject":"orders","version":n,"id":n + 4,"schemaType":"PROTOBUF","schema":text})
+                    }
+                    ("GET", REGISTER) => json!([3]),
+                    ("POST", CHECK) => {
+                        if hold() && retry {
+                            return (429, "{}".into(), vec![("Retry-After".into(), "0".into())]);
+                        }
+                        json!({"is_compatible":true})
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, reply.to_string(), vec![])
+            }).await;
+            let reg = client(&server.url);
+            let (result, ()) = tokio::join!(
+                reg.check_compatibility(&subject, Version::Latest, &schema, false),
+                async {
+                    gate.started().await;
+                    if path == Some(REGISTER) {
+                        assert_eq!(reg.versions(&subject, false).await.unwrap(), [3]);
+                    } else if path == Some(LATEST) {
+                        assert_eq!(
+                            reg.version(&subject, Version::Latest, false)
+                                .await
+                                .unwrap()
+                                .version,
+                            head
+                        );
+                    }
+                    gate.release();
+                }
+            );
+            let expected = 1 + usize::from(retry && path.is_none());
+            assert_eq!(server.recorded.count("POST", CHECK), expected);
+            assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+            assert_eq!(
+                server.recorded.requests.lock().unwrap().len(),
+                expected + 1 + usize::from(path.is_some())
+            );
+            if path.is_none() {
+                assert!(result.unwrap().is_compatible);
+            } else {
+                assert!(
+                    matches!(result, Err(RegistryError::WriterConflict(_))),
+                    "{path:?}, {head}, {retry}: {result:?}"
+                );
+            }
         }
     }
 }
