@@ -1,4 +1,15 @@
 //! Manifests for `kaf apply -f` / `kaf delete -f` (RFC 0011, issue #6).
+//! 
+//! ## What
+//!
+//! Declarative creation and updating of Kafka resources (Topics, ACLs, Consumer Groups)
+//! from YAML/JSON manifests via `kaf apply -f FILE` and `kaf delete -f FILE`.
+//! 
+//! ## Why
+//!
+//! Enables automated/CI workflows and pipeline integration for managing Kafka resources,
+//! replacing ad-hoc `topic create`/`acl create` commands with declarative, version-controlled
+//! manifests that round-trip through get/describe `-o yaml` output.
 //!
 //! A manifest file is YAML (JSON works too: it is a YAML subset) with one or
 //! more documents separated by `---`. Each document is either in the
