@@ -179,8 +179,14 @@ fn stored_json(subject: &str, id: i32, bytes: usize) -> String {
 }
 
 fn stored_json_text(subject: &str, id: i32, text: &str, bytes: usize) -> String {
-    let mut value = json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON","schema":text,
-        "metadata":{"properties":{"note":""}}});
+    pad_json(
+        json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON","schema":text}),
+        bytes,
+    )
+}
+
+fn pad_json(mut value: serde_json::Value, bytes: usize) -> String {
+    value["metadata"] = json!({"properties":{"note":""}});
     value["metadata"]["properties"]["note"] = "x".repeat(bytes - value.to_string().len()).into();
     value.to_string()
 }
@@ -340,23 +346,25 @@ async fn writer_aliases_charge_the_stored_text_on_reused_and_fresh_plans() {
     ];
     // A longer submission would exceed the separate compiler budget if it
     // were charged twice instead of the smaller document used by the compiler.
-    for (extra, read_id, padding) in [
-        (0, true, 0),
-        (1, true, 0),
-        (1, false, 0),
-        (0, false, LIMIT / 2),
+    for (extra, read_id, padding, synthesized) in [
+        (0, true, 0, false),
+        (1, true, 0, false),
+        (1, false, 0, false),
+        (0, false, LIMIT / 2, false),
+        (0, false, 0, true),
+        (1, false, 0, true),
     ] {
         let submitted = NewSchema::new(SchemaType::Json, format!("{{}}{}", " ".repeat(padding)));
         // Two three-byte bindings, one complete GET and an extra copy of its schema.
         let text = format!("{{}}{}", " ".repeat(1024 * 1024));
         let stored = stored_json_text("a", 1, &text, LIMIT + extra - 6 - text.len());
+        let reply = if synthesized {
+            r#"{"id":1,"version":1,"schemaType":"JSON","schema":"{}","references":[]}"#
+        } else {
+            r#"{"id":1,"version":1}"#
+        };
         let server = serve(vec![
-            route(
-                "POST",
-                "/subjects/a/versions",
-                200,
-                r#"{"id":1,"version":1}"#,
-            ),
+            route("POST", "/subjects/a/versions", 200, reply),
             route("GET", "/subjects/a/versions/1", 200, &stored),
             route(
                 "GET",
@@ -376,6 +384,14 @@ async fn writer_aliases_charge_the_stored_text_on_reused_and_fresh_plans() {
         let mut plan = reg.writer_checks();
         plan.require_portable(&leaf);
         plan.register(&leaf, &submitted, false).await.unwrap();
+        if synthesized {
+            // Prepare compiler input from a complete POST before the first GET.
+            plan.register(&parent, &schema, false).await.unwrap();
+            assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 0);
+            reg.version(&leaf, kaf_codec::Version::Number(1), false)
+                .await
+                .unwrap();
+        }
         if read_id {
             reg.schema_by_id(".", 1).await.unwrap();
         }
@@ -390,8 +406,144 @@ async fn writer_aliases_charge_the_stored_text_on_reused_and_fresh_plans() {
         assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 1);
         assert_eq!(
             server.recorded.count("POST", "/subjects/parent/versions"),
-            if extra == 0 { 2 } else { 0 }
+            usize::from(synthesized) + if extra == 0 { 2 } else { 0 }
         );
+    }
+}
+
+// Compare the reused plan with one that only knows the provider evidence.
+async fn assert_parent_budget(
+    reg: &RegistryClient,
+    plan: kaf_codec::registry::WriterChecks<'_>,
+    parent: &kaf_codec::registry::NewSchema,
+    extra: usize,
+) {
+    let subject = kaf_codec::Subject::new("parent");
+    for (reused, mut plan) in [(false, reg.writer_checks()), (true, plan)] {
+        let result = plan.register(&subject, parent, false).await;
+        if extra == 0 {
+            assert_eq!(
+                result
+                    .unwrap_or_else(|e| panic!("reused={reused}: {e:?}"))
+                    .id,
+                3
+            );
+        } else {
+            assert_writer_limit(result.expect_err(if reused {
+                "reused plan exceeded the reference budget"
+            } else {
+                "fresh plan exceeded the reference budget"
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn parent_budget_counts_stored_nested_binding_spellings() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    for (submitted, stored) in [("a", ":.:a"), (":.:a", "a")] {
+        for extra in [0, 1] {
+            let mut middle = NewSchema::new(SchemaType::Json, r#"{"$ref":"a"}"#);
+            let nested = |subject: &str| Reference {
+                subject: subject.into(),
+                ..dep("a")
+            };
+            middle.references.push(nested(submitted));
+            // Three bytes for parent -> b, and two plus the literal subject
+            // length for the stored b -> a binding. The child itself is cold.
+            let bytes = LIMIT - 3 - (2 + stored.len()) + extra;
+            let doc = pad_json(
+                json!({"subject":"b","version":1,"id":2,"schemaType":"JSON",
+                "schema":middle.schema,"references":[nested(stored)]}),
+                bytes,
+            );
+            let server = serve(vec![
+                route(
+                    "POST",
+                    "/subjects/b/versions",
+                    200,
+                    r#"{"id":2,"version":1}"#,
+                ),
+                route("GET", "/subjects/b/versions/1", 200, &doc),
+                route(
+                    "POST",
+                    "/subjects/parent/versions",
+                    200,
+                    r#"{"id":3,"version":1}"#,
+                ),
+            ])
+            .await;
+            let reg = client(&server.url);
+            let mut plan = reg.writer_checks();
+            let subject = Subject::new("b");
+            plan.require_portable(&subject);
+            plan.register(&subject, &middle, false).await.unwrap();
+            let mut parent = NewSchema::new(SchemaType::Json, r#"{"$ref":"b"}"#);
+            parent.references.push(dep("b"));
+            assert_parent_budget(&reg, plan, &parent, extra).await;
+            assert_eq!(server.recorded.count("GET", "/subjects/b/versions/1"), 1);
+            assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 0);
+            assert_eq!(
+                server.recorded.count("POST", "/subjects/parent/versions"),
+                if extra == 0 { 2 } else { 0 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn parent_budget_counts_the_disclosed_post_text_for_every_alias() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    let leaf = Subject::new("a");
+    let file = NewSchema::new(SchemaType::Json, "{}");
+    // Two three-byte bindings and two copies of the disclosed schema text.
+    let doc = json!({"subject":"a","version":1,"id":1,"schemaType":"JSON",
+        "schema":format!("{{}}{}", " ".repeat((LIMIT - 6) / 2 - 2)),"references":[]})
+    .to_string();
+    for lookup in [true, false] {
+        for (alias, extra) in [("b", 0), ("bb", 1)] {
+            let path = if lookup {
+                "/subjects/a"
+            } else {
+                "/subjects/a/versions"
+            };
+            let server = serve(vec![
+                route("POST", path, 200, &doc),
+                route(
+                    "POST",
+                    "/subjects/parent/versions",
+                    200,
+                    r#"{"id":3,"version":1}"#,
+                ),
+            ])
+            .await;
+            let reg = client(&server.url);
+            let mut plan = reg.writer_checks();
+            plan.require_portable(&leaf);
+            if lookup {
+                assert_eq!(plan.lookup(&leaf, &file, false).await.unwrap().id, 1);
+            } else {
+                assert_eq!(plan.register(&leaf, &file, false).await.unwrap().id, 1);
+            }
+            let mut parent = NewSchema::new(
+                SchemaType::Json,
+                json!({"allOf":[{"$ref":"a"},{"$ref":alias}]}).to_string(),
+            );
+            parent.references = vec![
+                dep("a"),
+                Reference {
+                    name: alias.into(),
+                    ..dep("a")
+                },
+            ];
+            assert_parent_budget(&reg, plan, &parent, extra).await;
+            let posts = if extra == 0 { 2 } else { 0 };
+            assert_eq!(
+                server.recorded.count("POST", "/subjects/parent/versions"),
+                posts
+            );
+            assert_eq!(server.recorded.requests.lock().unwrap().len(), posts + 1);
+        }
     }
 }
 

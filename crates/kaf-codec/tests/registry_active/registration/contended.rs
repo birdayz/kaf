@@ -220,17 +220,31 @@ async fn check_unvisited_sibling(lookup_alias: bool, replace: bool) {
 // comparing both Avro spellings and published the receipt's import proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias() {
+    #[derive(Clone, Copy)]
+    enum BeforeCancel {
+        Unchanged,
+        ReplaceCurrency,
+        CurrencyGuid,
+        Stored(&'static str),
+    }
+    use BeforeCancel::*;
+
+    const STORED: &str = "/subjects/orders/versions/4";
+    const CURRENCY_ID: &str = "/schemas/ids/4";
     let orders = Subject::new("orders");
     let (schema, qualified) = avro_order("shop.Price", "price");
     let body = avro_body(&schema);
     let short = avro_order("Price", "price").1;
-    for (field, replace, same_version) in [
-        ("price", false, false),
-        ("cost", false, false),
-        ("price", true, false),
-        ("price", false, true),
-        ("cost", false, true),
-        ("price", true, true),
+    for (field, same_version, before) in [
+        ("price", false, Unchanged),
+        ("cost", false, Unchanged),
+        ("price", false, ReplaceCurrency),
+        ("price", true, Unchanged),
+        ("cost", true, Unchanged),
+        ("price", true, ReplaceCurrency),
+        ("price", false, Stored("price")),
+        ("price", false, Stored("cost")),
+        ("price", true, CurrencyGuid),
     ] {
         let (numeric, slow_reply) = if same_version {
             // The late reply targets orders@3 itself, with either an
@@ -246,6 +260,16 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
         let slow_reply = slow_reply.to_string();
         let winning_reply = order_replies(&short).1.to_string();
         let (price, currency) = avro_imports();
+        let currency_id = json!({"schema":currency["schema"], "guid":B});
+        let stored = if let Stored(field) = before {
+            let mut row = avro_order("shop.Price", field).1;
+            row["subject"] = json!("orders");
+            row["id"] = json!(7);
+            row["version"] = json!(4);
+            row.to_string()
+        } else {
+            String::new()
+        };
         let (lookup_gate, hold_lookup) = response_gate();
         let (price_gate, hold_price) = response_gate();
         let mock = serve_with(move |method, path, _, _| match (method, path) {
@@ -259,6 +283,10 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
                 (200, reply.clone(), vec![])
             }
             ("GET", ORDER_ID) => (200, numeric_text.clone(), vec![]),
+            ("GET", STORED) if matches!(before, Stored(_)) => (200, stored.clone(), vec![]),
+            ("GET", CURRENCY_ID) if matches!(before, CurrencyGuid) => {
+                (200, currency_id.to_string(), vec![])
+            }
             ("GET", PRICE) => {
                 hold_price();
                 (200, price.to_string(), vec![])
@@ -305,21 +333,58 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
             calls.extend([("POST", LOOKUP), ("GET", PRICE), ("GET", CURRENCY)]);
         }
         assert_requests(&mock, &calls, &body);
-        if replace {
-            replace_currency(&reg, &mut calls).await;
+        let number = Version::Number(4);
+        match before {
+            ReplaceCurrency => replace_currency(&reg, &mut calls).await,
+            Stored(field) => {
+                let row = reg.version(&orders, number, false).await.unwrap();
+                assert_eq!(row.schema, avro_order("shop.Price", field).0.schema);
+                assert_eq!((row.id, row.guid.as_deref()), (7, None));
+                calls.push(("GET", STORED));
+            }
+            CurrencyGuid => {
+                // The first GUID leaves Currency's leases live but changes
+                // the winner's dependency evidence. Isolate that stale watch
+                // before cancellation can dispute the orders slot itself.
+                let observed = reg.schema_by_id(".", 4).await.unwrap();
+                assert_eq!(observed.guid.as_deref(), Some(B));
+                calls.push(("GET", CURRENCY_ID));
+                assert_stale(
+                    reg.registration_version(&orders, &schema, false, &copy)
+                        .await
+                        .unwrap_err(),
+                    CURRENCY,
+                );
+            }
+            Unchanged => {}
         }
+        assert_requests(&mock, &calls, &body);
         drop(slow);
         price_gate.release();
+
+        if let Stored(field) = before {
+            // The late reply agrees with the winner in both cases. Only a
+            // different stored writer should be evicted and read again.
+            let row = reg.version(&orders, number, false).await.unwrap();
+            assert_eq!(row.schema, avro_order("shop.Price", field).0.schema);
+            if field == "cost" {
+                calls.push(("GET", STORED));
+            }
+            assert_requests(&mock, &calls, &body);
+            continue;
+        }
+
+        let stale_graph = matches!(before, ReplaceCurrency | CurrencyGuid);
 
         let after = reg
             .registration_version(&orders, &schema, false, &copy)
             .await;
-        if same_version && (field == "cost" || replace) {
+        if same_version && (field == "cost" || stale_graph) {
             assert!(
                 matches!(&after, Err(RegistryError::WriterConflict(pin)) if pin == "orders"),
-                "field={field}, replace={replace}: {after:?}"
+                "field={field}, stale graph={stale_graph}: {after:?}"
             );
-        } else if replace {
+        } else if stale_graph {
             assert_stale(after.unwrap_err(), CURRENCY);
         } else if field == "cost" {
             assert_receipt_conflict(after.unwrap_err(), "schema ID 7");
@@ -331,7 +396,7 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
             calls.push(("POST", LOOKUP));
         }
         assert_requests(&mock, &calls, &body);
-        if field == "cost" || replace {
+        if field == "cost" || stale_graph {
             calls.push(("GET", ORDER_ID));
         }
         assert_eq!(

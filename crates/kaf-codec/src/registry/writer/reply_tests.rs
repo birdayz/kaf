@@ -343,3 +343,168 @@ async fn cancelling_registration_checks_the_numbered_claim_separately_from_the_i
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WinnerCheck {
+    Slot,
+    Numeric,
+}
+
+type WinnerHook = Box<dyn FnOnce(WinnerCheck)>;
+thread_local! {
+    static AFTER_WINNER_CHECK: std::cell::Cell<Option<WinnerHook>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn after_winner_check(check: WinnerCheck) {
+    if let Some(after) = AFTER_WINNER_CHECK.take() {
+        after(check);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_preserves_a_compatible_refresh_during_winner_check() {
+    winner_check_race(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_rechecks_the_winning_slot_lease_after_comparison() {
+    winner_check_race(Some(WinnerCheck::Slot)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_rechecks_the_winning_numeric_lease_after_comparison() {
+    winner_check_race(Some(WinnerCheck::Numeric)).await;
+}
+
+async fn winner_check_race(retire_at: Option<WinnerCheck>) {
+    const NUMBERED: &str = "/subjects/orders/versions/3";
+    const PRICE: &str = "/subjects/price/versions/1";
+    const ID: &str = "/schemas/ids/7";
+    let checkpoint = retire_at.unwrap_or(WinnerCheck::Slot);
+    // At most one comparison needs proof: keep the other identity exact
+    // (slot case), or target an unpublished version (numeric case).
+    let (version, numeric_text) = match checkpoint {
+        WinnerCheck::Slot => (3, LONG),
+        WinnerCheck::Numeric => (4, SHORT),
+    };
+    let schema = handoff_schema();
+    let references = schema.references.clone();
+    let server = serve_with(move |method, path, _, _| {
+        let value = match (method, path) {
+            ("POST", "/subjects/orders/versions") => json!({"id":7}),
+            ("POST", "/subjects/orders") => json!({"subject":"orders", "version":3, "id":7,
+                "schema":SHORT, "references":references}),
+            ("GET", NUMBERED) => json!({"subject":"orders", "version":3, "id":7,
+                "schema":format!("{SHORT}\n"), "references":references}),
+            ("GET", ID) => json!({"schema":numeric_text, "references":references}),
+            ("GET", PRICE) => json!({"subject":"price", "version":1, "id":8,
+                "schema":r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"string"}]}"#}),
+            ("DELETE", PRICE) => json!(1),
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, value.to_string(), vec![])
+    }).await;
+    let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+    let orders = Subject::new("orders");
+    let receipt = reg.register(&orders, &schema, false).await.unwrap();
+    assert_eq!(receipt.version, None);
+    let numeric = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
+    let (binding, proof) = reg.registration_pins(&orders, &receipt).unwrap();
+    let mut slow = reg.writer_checks();
+    slow.recovery = Some(proof.progress.get_or_init(Default::default).clone());
+    // Arm the guard for the slow lookup before its peer publishes. Dropping
+    // it runs the same cleanup as cancelling during verification.
+    let pending = LiveComparison::arm(
+        &slow,
+        &binding,
+        Some(version),
+        &Pin::new(7, SchemaType::Avro, LONG, &schema.references),
+        WriterEvidence {
+            kind: Some(SchemaType::Avro),
+            text: Some(LONG),
+            references: Some(&schema.references),
+        },
+        ReplyFence::Lookup(Some(reg.numeric_read(DEFAULT_CONTEXT, 7).unwrap().revision)),
+        "orders",
+    )
+    .unwrap();
+    assert!(pending.observed.is_none());
+    let recover = || reg.registration_version(&orders, &schema, false, &receipt);
+    assert_eq!(recover().await.unwrap(), Some(3));
+    let cached = if retire_at.is_some() {
+        Some(
+            reg.version(&orders, Version::Number(3), false)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let (_, claim) = binding.observed(3).unwrap().unwrap();
+    let (gate, hold) = response_gate();
+    let peer = {
+        let reg = reg.clone();
+        let orders = orders.clone();
+        let claim = claim.clone();
+        tokio::spawn(async move {
+            gate.started().await;
+            let publication = if retire_at.is_some() {
+                let price = Subject::new("price");
+                let version = Version::Number(1);
+                reg.delete_version(&price, version, false).await.unwrap();
+                // The same bytes return, but this is no longer the winner's lease.
+                assert_eq!(reg.version(&price, version, false).await.unwrap().id, 8);
+                None
+            } else {
+                let doc = reg
+                    .version(&orders, Version::Number(3), false)
+                    .await
+                    .unwrap();
+                assert_eq!(doc.schema, format!("{SHORT}\n"));
+                let (stored, current) = reg
+                    .version_binding(&orders)
+                    .unwrap()
+                    .observed(3)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&*stored.schema, doc.schema);
+                assert!(claim.ptr_eq(&current));
+                Some(doc)
+            };
+            gate.release();
+            publication
+        })
+    };
+    AFTER_WINNER_CHECK.set(Some(Box::new(move |actual| {
+        assert_eq!(actual, checkpoint);
+        assert!(hold());
+    })));
+    drop(pending);
+    assert!(
+        AFTER_WINNER_CHECK.take().is_none(),
+        "never reached {checkpoint:?}"
+    );
+    let cached = cached.or(peer.await.unwrap());
+    if retire_at.is_none() {
+        assert_eq!(recover().await.unwrap(), Some(3));
+    }
+
+    let slot_retired = retire_at == Some(WinnerCheck::Slot);
+    assert_eq!(claim.strong_count() == 0, slot_retired);
+    let after = reg
+        .version(&orders, Version::Number(3), false)
+        .await
+        .unwrap();
+    assert_eq!(Arc::ptr_eq(&cached.unwrap(), &after), !slot_retired);
+    assert_eq!(
+        server.recorded.count("GET", NUMBERED),
+        1 + usize::from(slot_retired)
+    );
+    let id_retired = retire_at == Some(WinnerCheck::Numeric);
+    let after = reg.schema_by_id(DEFAULT_CONTEXT, 7).await.unwrap();
+    assert_eq!(Arc::ptr_eq(&numeric, &after), !id_retired);
+    assert_eq!(
+        server.recorded.count("GET", ID),
+        1 + usize::from(id_retired)
+    );
+}

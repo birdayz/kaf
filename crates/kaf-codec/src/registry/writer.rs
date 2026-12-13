@@ -149,6 +149,10 @@ impl RecoveryProgress {
             // under the numeric lock or revoke a replacement generation.
             drop(known);
             let agreed = deferred.agrees(&key.0, &winner.writer) && winner.pins.check().is_ok();
+            #[cfg(test)]
+            if agreed {
+                reply_tests::after_winner_check(reply_tests::WinnerCheck::Numeric);
+            }
             let mut known = lock(inputs);
             if known.revision(key) == revision && !(agreed && winner.leases_live()) {
                 known.expire_numeric(key);
@@ -720,19 +724,22 @@ impl WriterChecks<'_> {
         schema: &NewSchema,
     ) -> Result<bool, RegistryError> {
         let mut walk = ReferenceWalk::default();
-        let mut aliases = HashSet::new();
+        // Charge aliases from this walk's first observation, not an earlier
+        // row's submission or a compiler fallback saved on its pin.
+        let mut aliases = HashMap::<_, (usize, HashSet<String>)>::new();
         walk.expand(&schema.references, &subject.context, 0)?;
         while let Some((r, context, depth, _)) = walk.stack.pop() {
             let child = Subject::parse(&r.subject, Some(&context));
             let key = (child.clone(), r.version);
-            let previous = self.pins.get(&key).cloned();
-            let new_alias = schema.schema_type != SchemaType::Avro && aliases.insert((key, r.name));
             if !walk.enter(&(child.qualified(), r.version), depth)? {
-                if new_alias && let Some(pin) = previous {
-                    walk.budget.charge(0, pin.document_len())?;
+                if let Some((bytes, names)) = aliases.get_mut(&key)
+                    && names.insert(r.name)
+                {
+                    walk.budget.charge(0, *bytes)?;
                 }
                 continue;
             }
+            let previous = self.pins.get(&key).cloned();
             if let Some(pin) = &previous {
                 pin.publication
                     .as_ref()
@@ -772,11 +779,24 @@ impl WriterChecks<'_> {
                         RegistryError::WriterConflict(format!("{child}@{}", r.version))
                     })?;
             }
+            let (kind, text, refs) = evidence.writer.binding();
             let bytes = match &evidence.writer {
                 DependencyWriter::Get(_, bytes) => *bytes,
-                DependencyWriter::Post(post) => post.schema.len(),
+                DependencyWriter::Post(_) => text.len(),
             };
             walk.budget.charge(0, bytes)?;
+            if kind != schema.schema_type {
+                return Err(RegistryError::WriterConflict(format!(
+                    "{child}@{}",
+                    r.version
+                )));
+            }
+            if kind != SchemaType::Avro {
+                aliases.insert(key, (text.len(), HashSet::from([r.name])));
+            }
+            // Qualified targets can agree while their literal bindings cost
+            // different amounts. Always descend through the captured writer.
+            walk.expand(refs, &child.context, depth + 1)?;
             let pin = if let Some(previous) = previous {
                 previous
                     .publication
@@ -784,38 +804,20 @@ impl WriterChecks<'_> {
                     .expect("verified version")
                     .check()
                     .map_err(stale_pin)?;
-                if previous.kind != schema.schema_type
-                    || previous.scope == JsonScope::StandaloneOnly
-                {
+                if previous.kind != kind || previous.scope == JsonScope::StandaloneOnly {
                     return Err(RegistryError::WriterConflict(format!(
                         "{child}@{}",
                         r.version
                     )));
                 }
-                walk.expand(&previous.references, &child.context, depth + 1)?;
                 if evidence.numeric_alias.is_none()
                     && (evidence.guid.is_none() || previous.guid == evidence.guid)
+                    && previous.attach_document(&child, r.version, &evidence.writer)
                 {
-                    previous.attach_document(&evidence.writer);
                     continue;
                 }
                 (*previous).clone()
             } else {
-                let (kind, text, refs): Binding<'_> = match &evidence.writer {
-                    DependencyWriter::Get(info, _) => {
-                        (info.schema_type, &info.schema, &info.references)
-                    }
-                    DependencyWriter::Post(post) => {
-                        (post.schema_type, &post.schema, &post.references)
-                    }
-                };
-                if kind != schema.schema_type {
-                    return Err(RegistryError::WriterConflict(format!(
-                        "{child}@{}",
-                        r.version
-                    )));
-                }
-                walk.expand(refs, &child.context, depth + 1)?;
                 Pin::new(evidence.id, kind, text, refs)
             };
             if !self.check_dependency(&child, r.version, pin, evidence, None)? {
@@ -1739,22 +1741,17 @@ impl WriterChecks<'_> {
             }
             text.charge(0, pin.document_len())?;
             let info = pin.document.get_or_init(|| {
-                Arc::new(SubjectVersionInfo {
-                    subject: subject.qualified(),
-                    version: r.version,
-                    id: pin.id,
-                    guid: pin.guid.map(|guid| guid.to_string()),
-                    schema_type: pin.kind,
-                    schema: pin.text.clone(),
-                    references: pin.references.clone(),
-                    metadata: None,
-                    rule_set: None,
-                    deleted: false,
-                })
+                compiler_document(
+                    &subject,
+                    r.version,
+                    pin.id,
+                    pin.guid,
+                    (pin.kind, &pin.text, &pin.references),
+                )
             });
             walk.stack.push((r, owner, depth, Some(info.clone())));
             if first {
-                walk.expand(&pin.references, &subject.context, depth + 1)?;
+                walk.expand(&info.references, &subject.context, depth + 1)?;
             }
         }
         Ok((docs, complete))
@@ -1850,7 +1847,9 @@ impl WriterChecks<'_> {
         // a normalized numeric alias must now work under its parent's URI.
         pin.standalone = false;
         pin.publication = Some(evidence.publication);
-        pin.attach_document(&evidence.writer);
+        if !pin.attach_document(subject, version, &evidence.writer) {
+            pin.document = OnceLock::from(evidence.writer.document(subject, version, pin.guid));
+        }
         let earlier = self.compare_plan(subject, Some(version), &mut pin, &name)?;
         let alias = evidence
             .numeric_alias
@@ -2002,29 +2001,20 @@ impl<'a> LiveComparison<'a> {
         (prior.schema_type, &prior.schema, &prior.references)
     }
 
-    fn winner_alias(&mut self) -> Option<(VersionObservation, Arc<Receipt>)> {
-        if !matches!(self.slot_alias, None | Some(Disclosure::Unverified)) {
-            return None;
-        }
-        let winner = lock(self.recovery.as_ref()?).winner.clone()?;
-        let (prior, claim) = self.observed_slot()?;
-        let context = &self.key.0;
-        let stored = Self::slot_binding(&prior);
-        if self.reported.compare(context, stored) != Disclosure::Unverified {
-            return None;
-        }
-        self.claim = Some(claim);
-        let reported = (
-            self.reported.kind?,
-            self.reported.text?,
-            self.reported.references?,
-        );
+    fn prove_winner_alias(&self, prior: &VersionObservation, winner: &Receipt) -> bool {
+        let (Some(kind), Some(text), Some(references)) = (
+            self.reported.kind,
+            self.reported.text,
+            self.reported.references,
+        ) else {
+            return false;
+        };
         // Both disclosed spellings must agree under the winner's pinned
         // imports. Do not fetch imports or hold cache locks while compiling.
-        (winner.writer.matches(context, stored)
-            && winner.writer.matches(context, reported)
-            && winner.check(self.reg).is_ok())
-        .then_some((prior, winner))
+        let context = &self.key.0;
+        winner.writer.matches(context, Self::slot_binding(prior))
+            && winner.writer.matches(context, (kind, text, references))
+            && winner.check(self.reg).is_ok()
     }
 
     async fn rejected(
@@ -2082,42 +2072,65 @@ impl Drop for LiveComparison<'_> {
         if self.finished {
             return;
         }
-        // A numbered dispute would also revoke the winner's proof. Compare
-        // its aliases first, then apply the result only to the same claim.
-        let winner_alias = self.winner_alias();
+        // Inspect the slot under the same lock used for cleanup. Only an
+        // unverified alias with a winning receipt needs an unlocked check.
+        // Recovery observes dependencies in progress -> versions lock order.
+        let mut progress = self.recovery.as_ref().map(|p| lock(p));
+        let winner = progress.as_ref().and_then(|p| p.winner.clone());
         let mut versions = self.version.map(|_| lock(&self.request.versions));
-        let number = self.version.filter(|&n| {
-            versions
-                .as_ref()
-                .is_some_and(|store| self.current(store, n))
-        });
-        let mut slot = Disclosure::Compatible;
-        let mut matched_winner = None;
-        let mut changed_id = false;
-        if let Some(entry) = number.and_then(|n| versions.as_mut()?.entries.get_mut(&n)) {
-            changed_id = entry.id != self.key.1;
-            if !changed_id {
-                let prior = entry.observed();
-                let other = Self::slot_binding(&prior);
-                slot = if !entry.agrees(self.key.1, self.guid) {
-                    Disclosure::Conflict
-                } else {
-                    self.reported.compare(&self.key.0, other)
-                };
-                if slot == Disclosure::Unverified {
-                    slot = self.slot_alias.unwrap_or(slot);
-                    matched_winner = winner_alias.as_ref().and_then(|(proved, winner)| {
-                        (Self::slot_binding(proved) == other).then_some(winner)
-                    });
-                }
-                if slot == Disclosure::StandaloneOnly {
-                    entry.set_scope(JsonScope::StandaloneOnly);
-                }
+        let mut compared = None;
+        let (number, mut slot, changed_id) = loop {
+            let number = self.version.filter(|&n| {
+                versions
+                    .as_ref()
+                    .is_some_and(|store| self.current(store, n))
+            });
+            let Some(entry) = number.and_then(|n| versions.as_mut()?.entries.get_mut(&n)) else {
+                break (number, Disclosure::Compatible, false);
+            };
+            if entry.id != self.key.1 {
+                break (number, Disclosure::Compatible, true);
             }
-        }
+            if !entry.agrees(self.key.1, self.guid) {
+                break (number, Disclosure::Conflict, false);
+            }
+            let prior = entry.observed();
+            let mut slot = self
+                .reported
+                .compare(&self.key.0, Self::slot_binding(&prior));
+            if slot == Disclosure::Unverified {
+                slot = self.slot_alias.unwrap_or(slot);
+            }
+            if slot == Disclosure::Unverified
+                && compared.is_none()
+                && let Some(winner) = &winner
+            {
+                self.claim = Some(Arc::downgrade(&entry.claim));
+                drop(versions);
+                drop(progress.take());
+                let agreed = self.prove_winner_alias(&prior, winner);
+                #[cfg(test)]
+                if agreed {
+                    reply_tests::after_winner_check(reply_tests::WinnerCheck::Slot);
+                }
+                // Changes under the same Avro claim already proved writer
+                // equivalence. Keep either verdict across those changes;
+                // current() excludes a replaced claim on the next pass.
+                compared = Some(agreed);
+                versions = Some(lock(&self.request.versions));
+                continue;
+            }
+            if slot == Disclosure::StandaloneOnly {
+                entry.set_scope(JsonScope::StandaloneOnly);
+            }
+            break (number, slot, false);
+        };
         let inputs = &self.reg.protected_inputs;
         let mut known = lock(inputs);
-        if slot == Disclosure::Unverified && matched_winner.is_some_and(|w| w.leases_live()) {
+        if slot == Disclosure::Unverified
+            && compared == Some(true)
+            && winner.is_some_and(|w| w.leases_live())
+        {
             slot = Disclosure::Compatible;
         }
         let mut id = Disclosure::Compatible;
@@ -2156,6 +2169,7 @@ impl Drop for LiveComparison<'_> {
         }
         drop(known);
         drop(versions);
+        drop(progress);
         if id == Disclosure::Unverified
             && let (Some(progress), Some(revision)) = (&self.recovery, self.revision)
         {
@@ -2196,6 +2210,50 @@ impl WriterEvidence<'_> {
     }
 }
 
+// Compiler input only. A verified POST or a submitted fallback never
+// satisfies a GET, even when the schema text is identical.
+fn compiler_document(
+    subject: &Subject,
+    version: i32,
+    id: i32,
+    guid: Option<Uuid>,
+    (schema_type, text, references): Binding<'_>,
+) -> Arc<SubjectVersionInfo> {
+    Arc::new(SubjectVersionInfo {
+        subject: subject.qualified(),
+        version,
+        id,
+        guid: guid.map(|g| g.to_string()),
+        schema_type,
+        schema: text.into(),
+        references: references.to_vec(),
+        metadata: None,
+        rule_set: None,
+        deleted: false,
+    })
+}
+
+impl DependencyWriter {
+    fn binding(&self) -> Binding<'_> {
+        match self {
+            Self::Get(info, _) => (info.schema_type, &info.schema, &info.references),
+            Self::Post(post) => (post.schema_type, &post.schema, &post.references),
+        }
+    }
+
+    fn document(
+        &self,
+        subject: &Subject,
+        version: i32,
+        guid: Option<Uuid>,
+    ) -> Arc<SubjectVersionInfo> {
+        match self {
+            Self::Get(info, _) => info.clone(),
+            Self::Post(post) => compiler_document(subject, version, post.id, guid, self.binding()),
+        }
+    }
+}
+
 impl Pin {
     fn new(id: i32, kind: SchemaType, text: &str, references: &[Reference]) -> Self {
         Self {
@@ -2216,9 +2274,17 @@ impl Pin {
         }
     }
 
-    fn attach_document(&self, writer: &DependencyWriter) {
-        if let DependencyWriter::Get(info, _) = writer {
-            self.document.get_or_init(|| info.clone());
+    // False means the caller needs a new pin: a compatible GET or a more
+    // complete POST superseded this input without replacing the publication.
+    fn attach_document(&self, subject: &Subject, version: i32, writer: &DependencyWriter) -> bool {
+        let info = self
+            .document
+            .get_or_init(|| writer.document(subject, version, self.guid));
+        match writer {
+            DependencyWriter::Get(get, _) => Arc::ptr_eq(info, get),
+            DependencyWriter::Post(post) => {
+                info.schema == post.schema.as_ref() && info.references == post.references.as_ref()
+            }
         }
     }
 
