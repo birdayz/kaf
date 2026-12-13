@@ -190,11 +190,14 @@ public static class KafConsoleProbe {
     $version = & kaf --version | Out-String
     if ($LASTEXITCODE -ne 0 -or $version.Trim() -notmatch '^kaf \d+\.\d+\.\d+\S*$') { throw 'Alias version pipe failed.' }
     $help = & kaf --help | Out-String
-    if ($LASTEXITCODE -ne 0 -or $help -notmatch '(?m)^Usage: kaf\b') { throw 'Alias help pipe failed.' }
+    if ($LASTEXITCODE -ne 0 -or $help -notmatch '(?m)^Usage: kaf(?:\.exe)? ') { throw 'Alias help pipe failed.' }
 
     # The runner pipes are not a TTY. Check the TUI entry point without injecting desktop input.
     $uiHelp = & kaf ui --help | Out-String
-    if ($LASTEXITCODE -ne 0 -or $uiHelp -notmatch '(?m)^Usage: kaf ui\b') { throw 'Alias TUI help pipe failed.' }
+    # clap uses argv[0], including the .exe suffix even when invoked as bare kaf.
+    if ($LASTEXITCODE -ne 0 -or $uiHelp -notmatch '(?m)^Usage: kaf(?:\.exe)? ui \[OPTIONS\]\r?$') {
+        throw "Alias TUI help pipe failed ($LASTEXITCODE): $uiHelp"
+    }
     foreach ($option in @('--demo', '--theme', '--icons')) {
         if ($uiHelp -notmatch ('(?m)^[ \t]+' + [regex]::Escape($option) + '\b')) {
             throw "Alias TUI help is missing $option."
