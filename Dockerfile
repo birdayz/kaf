@@ -39,7 +39,7 @@ ENTRYPOINT ["/usr/local/bin/kaf"]
 LABEL org.opencontainers.image.title="kaf" \
       org.opencontainers.image.description="Kafka CLI, terminal UI and MCP server" \
       org.opencontainers.image.source="https://github.com/birdayz/kaf" \
-      org.opencontainers.image.documentation="https://github.com/birdayz/kaf/blob/rust-rewrite/README.md" \
+      org.opencontainers.image.documentation="https://nerden.de/kaf/" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 FROM base AS prebuilt

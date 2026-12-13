@@ -8,18 +8,19 @@ The native app uses [GPUI](https://gpui.rs) and shares cluster profiles with the
 
 ## Run it
 
-The [stable 0.2 CLI](../../README.md#install) doesn’t include the desktop app. To install the
-kaf 1.0 alpha with the desktop app, use [Rust](https://rustup.rs/) 1.95 or newer. On Linux,
-install the packages listed in [gpui-deps.sh](../../scripts/ci/gpui-deps.sh) with your
-package manager. The list uses Ubuntu package names.
+On Linux x86_64 and macOS, download `kaf-installer.sh` from a [kaf 1.0 release](https://github.com/birdayz/kaf/releases).
+In the download directory, install both the CLI and the app:
 
 ```sh
-cargo install --git https://github.com/birdayz/kaf --locked kaf kaf-app-gpui
+sh kaf-installer.sh --version v1.0.0 --desktop
 ```
 
-Check that `kaf --version` shows 1.0 and `kaf desktop --help` lists the app options.
-If you have more than one installation, put Cargo’s bin directory (normally `~/.cargo/bin`)
-first on your `PATH`. The CLI looks for the app next to its own executable.
+The installer puts the CLI in `~/.local/bin`. Add this directory to your `PATH` if needed.
+On Linux it installs an AppImage and a menu entry. On macOS it installs `Kaf.app` in
+`~/Applications`. There is no Windows desktop package.
+
+If the installer isn't listed, [build from source](#build-from-source). Check that
+`kaf --version` shows 1.0 and `kaf desktop --help` lists the app options.
 
 Open the sample `orders` topic without a broker:
 
@@ -28,6 +29,19 @@ kaf desktop --synthetic --cluster staging --open orders
 ```
 
 Press `c` on a record to edit a copy. Sending requires a real cluster.
+
+### Build from source
+
+Use [Rust](https://rustup.rs/) 1.95 or newer. On Linux, install the packages listed in
+[gpui-deps.sh](../../scripts/ci/gpui-deps.sh) with your package manager. The list uses
+Ubuntu package names.
+
+```sh
+cargo install --git https://github.com/birdayz/kaf --locked kaf kaf-app-gpui
+```
+
+If you have more than one installation, put Cargo’s bin directory (normally `~/.cargo/bin`)
+first on your `PATH`. The CLI looks for the app next to its own executable.
 
 ### Connect to a cluster
 

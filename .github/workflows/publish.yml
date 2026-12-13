@@ -3,8 +3,8 @@
 # the release's own assets, so what users install through any channel is the binary of the
 # GitHub release (kaf-git builds from the tag's source).
 #
-# Secrets (repository settings): HOMEBREW_TAP_TOKEN (push access to birdayz/homebrew-tap),
-# AUR_SSH_PRIVATE_KEY (the AUR account that maintains the three packages). The container
+# Secrets (repository settings): HOMEBREW_TAP_GITHUB_TOKEN (push access to birdayz/homebrew-kaf),
+# AUR_KEY (the AUR account that maintains the three packages). The container
 # image and its signature use the workflow's GITHUB_TOKEN and OIDC identity.
 name: Publish
 
@@ -87,20 +87,22 @@ jobs:
         run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'kaf.rb' --pattern 'kaf-desktop.rb' --dir rendered
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: birdayz/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          repository: birdayz/homebrew-kaf
+          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           path: tap
           persist-credentials: true # the next step pushes with it
       - name: Commit the formula and desktop cask
         run: |
-          mkdir -p tap/Formula tap/Casks
-          cp rendered/kaf.rb tap/Formula/kaf.rb
+          # The Go releases installed the formula at the tap root. Replace it in place.
+          mkdir -p tap/Casks
+          cp rendered/kaf.rb tap/kaf.rb
           cp rendered/kaf-desktop.rb tap/Casks/kaf-desktop.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula Casks
-          git commit -m "kaf $TAG" || { echo "nothing changed"; exit 0; }
+          git add kaf.rb Casks/kaf-desktop.rb
+          if git diff --cached --quiet; then echo "tap already up to date"; exit 0; fi
+          git commit -m "kaf $TAG"
           git push
 
   # One job per AUR package. The deploy action runs `makepkg --printsrcinfo`, so .SRCINFO is
@@ -141,7 +143,7 @@ jobs:
           pkgbuild: aur/${{ matrix.package }}/PKGBUILD
           commit_username: birdayz
           commit_email: birdayz@users.noreply.github.com
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          ssh_private_key: ${{ secrets.AUR_KEY }}
           commit_message: kaf ${{ github.event.release.tag_name }}
           updpkgsums: false
           test: false
@@ -155,8 +157,26 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.release.tag_name }}
-      # Fills packaging/krew/kaf.yaml with the tag, URLs and checksums of the
-      # release archives and opens a pull request against krew-index.
-      - uses: rajatjindal/krew-release-bot@3d9faef30a82761d610544f62afddca00993eef9 # v0.0.47
+      # The bot can update an existing plugin, but cannot submit the first version.
+      - name: Check whether kaf is in the Krew index
+        id: index
+        run: |
+          status=$(curl -sSL --retry 3 -o index.yaml -w '%{http_code}' \
+            https://raw.githubusercontent.com/kubernetes-sigs/krew-index/master/plugins/kaf.yaml)
+          case "$status" in
+            200)
+              grep -Eq '^  homepage: https://github\.com/birdayz/kaf$' index.yaml || {
+                echo "::error::The indexed kaf plugin does not point to this repository"; exit 1;
+              }
+              echo 'indexed=true' >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo '::notice::Krew needs an initial submission by the plugin author. No update PR was opened.'
+              echo 'Submit the release asset kaf.yaml to krew-index as plugins/kaf.yaml. See docs/krew.md.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) echo "::error::Cannot check Krew index (HTTP $status)"; exit 1 ;;
+          esac
+      - if: steps.index.outputs.indexed == 'true'
+        uses: rajatjindal/krew-release-bot@3d9faef30a82761d610544f62afddca00993eef9 # v0.0.47
         with:
           krew_template_file: packaging/krew/kaf.yaml

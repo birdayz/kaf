@@ -77,7 +77,9 @@ jobs:
           cmp packaging/desktop/kaf-desktop.desktop dist/kaf-desktop_v0.0.0-ci.desktop
           cmp assets/brand/icon-256.png dist/kaf-desktop_v0.0.0-ci.png
       - name: The Krew manifest has what the index requires
-        run: python3 scripts/ci/check-krew.py packaging/krew/kaf.yaml
+        run: |
+          python3 scripts/ci/check-krew.py packaging/krew/kaf.yaml
+          python3 scripts/ci/check-krew.py rendered/kaf.yaml --release v0.0.0-ci rendered/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rendered

@@ -1,4 +1,4 @@
-# Homebrew formula for the tap birdayz/homebrew-tap (Formula/kaf.rb).
+# Homebrew formula for the tap birdayz/homebrew-kaf (kaf.rb).
 # Rendered by `cargo run -p xtask -- render` on every release: @TAG@ and the
 # checksums are filled in from the release archives. Do not edit the rendered file.
 class Kaf < Formula

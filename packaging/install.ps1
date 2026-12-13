@@ -50,15 +50,49 @@ if (-not $InstallDir) {
     $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData/Local' }
     $InstallDir = Join-Path $localAppData 'Programs/kaf'
 }
+if ($InstallDir.Contains(';')) { Fail 'choose an install directory without semicolons for PATH' }
 $exe = Join-Path $InstallDir 'kaf.exe'
 
-function Get-UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') }
-function Set-UserPath([string]$value) { [Environment]::SetEnvironmentVariable('Path', $value, 'User') }
+# Preserve the original separators and literal %VARIABLE% references. The
+# Environment API expands REG_EXPAND_SZ when reading and writes REG_SZ.
+function Update-UserPath([switch]$Remove) {
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') { return }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $raw = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+        $kind = if ($null -eq $raw) { 'ExpandString' } else { $key.GetValueKind('Path') }
+        if ($kind -notin 'String', 'ExpandString') { Fail 'unexpected user PATH registry type' }
+        $entries = [string]$raw -split ';'
+        if ($Remove) {
+            if ($entries -notcontains $InstallDir) { return }
+            $remaining = @($entries | Where-Object { $_ -ne $InstallDir })
+            $value = $remaining -join ';'
+        } else {
+            if ($entries -contains $InstallDir) { return }
+            $value = if ($null -ne $raw) { "$raw;$InstallDir" } else { $InstallDir }
+        }
+        # Notify Explorer so new terminals see the change without a new login.
+        if (-not ('Kaf.Setup' -as [type])) {
+            Add-Type -Namespace Kaf -Name Setup -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint message, System.IntPtr param,
+    string setting, uint flags, uint timeout, out System.IntPtr result);
+'@
+        }
+        if ($Remove -and $remaining.Count -eq 0) {
+            $key.DeleteValue('Path')
+        } else {
+            $key.SetValue('Path', $value, $kind)
+        }
+    } finally { $key.Dispose() }
+    $result = [IntPtr]::Zero
+    [void][Kaf.Setup]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    if (-not $Remove) { Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf." }
+}
 
 if ($Uninstall) {
     if (Test-Path $exe) { Remove-Item -Force $exe; Write-Host "removed $exe" }
-    $entries = @((Get-UserPath) -split ';' | Where-Object { $_ -and $_ -ne $InstallDir })
-    Set-UserPath ($entries -join ';')
+    Update-UserPath -Remove
     Write-Host 'Your clusters in ~/.kaf/config were left alone.'
     return
 }
@@ -138,11 +172,7 @@ try {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-$userPath = Get-UserPath
-if (($userPath -split ';') -notcontains $InstallDir) {
-    Set-UserPath ("$userPath;$InstallDir".TrimStart(';'))
-    Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf."
-}
+Update-UserPath
 Write-Host "Installed $(& $exe --version) to $InstallDir"
 Write-Host 'Next: kaf topics   (local broker on localhost:9092, no config needed)'
 Write-Host 'Uninstall: run this script with -Uninstall'

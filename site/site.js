@@ -23,7 +23,7 @@ if (switcher) {
 // A console transcript contains prompts and output. Copy the commands only.
 const notice = document.querySelector('#notice');
 let timer;
-for (const code of document.querySelectorAll('pre > code:is(.language-console, .language-sh, .language-yaml)')) {
+for (const code of document.querySelectorAll('pre > code:is(.language-console, .language-sh, .language-powershell, .language-yaml)')) {
   const pre = code.parentElement;
   const consoleBlock = code.classList.contains('language-console');
   const text = consoleBlock ? code.textContent.split('\n').filter(line => line.startsWith('$ '))

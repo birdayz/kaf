@@ -12,9 +12,10 @@ from playwright.sync_api import expect, sync_playwright
 from build import OUT as OUTPUT, ROOT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
-INSTALL = 'curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/v0.2.14/godownloader.sh | sh -s -- -b "$HOME/.local/bin" v0.2.14'
+INSTALL = "sh kaf-installer.sh --version v1.0.0"
+WINDOWS_INSTALL = r".\kaf-installer.ps1 -Version v1.0.0"
 DEV_INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
-DESKTOP_INSTALL = DEV_INSTALL + " kaf-app-gpui"
+DESKTOP_INSTALL = INSTALL + " --desktop"
 DESKTOP_DEMO = "kaf desktop --synthetic --cluster staging --open orders"
 V1 = re.compile(r"^1\.0\.0(?:\s|$)")
 QUICK_START = """kaf topic create demo-orders
@@ -119,6 +120,7 @@ def check_articles(page, url):
     shell = page.locator(".snippet:has(.language-sh)")
     copy(page, shell.nth(0), DESKTOP_INSTALL)
     copy(page, shell.nth(1), DESKTOP_DEMO)
+    copy(page, shell.nth(2), DEV_INSTALL + " kaf-app-gpui")
     for image in ("gpui-messages-chips-dark.png", "gpui-producer-dark.png", "gpui-group-detail-light.png"):
         expect(page.locator(f'article a[href="{image}"] img[src="{image}"]')).to_be_visible()
     expect(page.locator("#current-limits")).to_be_visible()
@@ -139,9 +141,9 @@ def check_articles(page, url):
     expect(page.locator("article")).to_contain_text(INSTALL)
     expect(page.locator("article h3").nth(0)).to_have_text("Install script")
     expect(page.locator("article h3").nth(1)).to_have_text("Package managers")
-    expect(page.locator("article h3").nth(2)).to_have_text("Developers: kaf 1.0 alpha")
+    expect(page.locator("article h3").nth(2)).to_have_text("Developers")
     assert page.locator("article table code").all_text_contents() == [
-        "yay -S kaf-bin", "brew install kaf", "scoop install kaf"
+        "yay -S kaf-bin", "brew install birdayz/kaf/kaf"
     ]
     expect(page.locator('article a[href="https://rustup.rs/"]')).to_be_visible()
     expect(page.locator('article a[href="cli-pipeline.png"]')).to_be_visible()
@@ -166,7 +168,8 @@ def check_home(page, url):
             expect(page.locator('#desktop a[href="desktop.html"] code')).to_have_text("kaf desktop --synthetic")
             expect(page.locator('#desktop img[src="gpui-messages-chips-dark.png"]')).to_be_visible()
     expect(page.locator('.install a[href="desktop.html#run-it"]')).to_have_text("Desktop app")
-    expect(page.locator(".install")).to_contain_text("0.2.14 stable")
+    expect(page.locator(".install")).to_contain_text("Install kaf 1.0")
+    expect(page.locator(".install a").first).to_have_attribute("href", "https://github.com/birdayz/kaf/releases")
     expect(page.locator(".install")).not_to_contain_text("cargo install")
     copy(page, page.locator(".install"), INSTALL)
     check_theme(page, "dark")
@@ -181,6 +184,7 @@ def check_home(page, url):
     copy(page, page.locator(".snippet:has(.language-console)"), QUICK_START)
     shell = page.locator(".snippet:has(.language-sh)")
     copy(page, shell.nth(0), INSTALL)
+    copy(page, page.locator(".snippet:has(.language-powershell)"), WINDOWS_INSTALL)
     copy(page, shell.nth(1), DEV_INSTALL)
     copy(page, shell.nth(2), "docker run --rm -p 127.0.0.1:9092:9092 apache/kafka:4.1.1")
 

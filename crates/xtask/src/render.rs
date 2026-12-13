@@ -12,6 +12,7 @@ use anyhow::{Context, bail};
 
 use crate::archive::{archive_name, sha256_file};
 
+const KREW: &str = include_str!("../../../packaging/krew/kaf.yaml");
 const HOMEBREW: &str = include_str!("../../../packaging/homebrew/kaf.rb.in");
 const CASK: &str = include_str!("../../../packaging/homebrew/kaf-desktop.rb.in");
 const AUR_BIN: &str = include_str!("../../../packaging/aur/kaf-bin.PKGBUILD.in");
@@ -116,6 +117,7 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
 
     let hashes: Vec<(&str, &str)> = sums.iter().map(|(k, _, s)| (*k, s.as_str())).collect();
     let has = |key: &str| hashes.iter().any(|(k, _)| *k == key);
+    write(&o.out, "kaf.yaml", krew_manifest(&o.tag, &sums)?)?;
     write(&o.out, "kaf.rb", fill(HOMEBREW, &o.tag, &hashes)?)?;
     write(&o.out, "kaf-bin.PKGBUILD", fill(AUR_BIN, &o.tag, &hashes)?)?;
     if has("DESKTOP_APPIMAGE") {
@@ -129,6 +131,21 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
         write(&o.out, "kaf-desktop.rb", fill(CASK, &o.tag, &hashes)?)?;
     }
     Ok(())
+}
+
+/// Render the bot's template for manual installation and the first index PR.
+/// Match whole release URLs so a typo cannot give an archive the wrong hash.
+fn krew_manifest(tag: &str, sums: &[(&str, String, String)]) -> anyhow::Result<String> {
+    let mut manifest = KREW.replace("{{ .TagName }}", tag);
+    for (_, name, sum) in sums {
+        let url = format!("https://github.com/birdayz/kaf/releases/download/{tag}/{name}");
+        let directive = format!(r#"{{{{addURIAndSha "{url}" .TagName | indent 6 }}}}"#);
+        manifest = manifest.replace(&directive, &format!("uri: {url}\n      sha256: \"{sum}\""));
+    }
+    if manifest.contains("{{") {
+        bail!("unresolved Krew directive; check the archive URLs in packaging/krew/kaf.yaml");
+    }
+    Ok(manifest)
 }
 
 fn write(dir: &Path, name: &str, text: String) -> anyhow::Result<()> {
@@ -285,11 +302,26 @@ mod tests {
         run(&o).unwrap();
         let sums = fs::read_to_string(o.out.join("SHA256SUMS")).unwrap();
         assert_eq!(sums.lines().count(), 4, "{sums}");
+        let manifest = fs::read_to_string(o.out.join("kaf.yaml")).unwrap();
+        assert!(manifest.contains(r#"version: "v1.0.0""#));
+        assert_eq!(manifest.matches("sha256: ").count(), 5);
+        for line in sums.lines() {
+            let (digest, name) = line.split_once("  ").unwrap();
+            let entry = format!("/v1.0.0/{name}\n      sha256: \"{digest}\"");
+            let platforms = if name.contains("darwin_universal") {
+                2
+            } else {
+                1
+            };
+            assert_eq!(manifest.matches(&entry).count(), platforms, "{name}");
+        }
+        assert!(krew_manifest("v1.0.0", &[]).is_err());
         assert!(o.out.join("kaf.rb").exists() && o.out.join("kaf-bin.PKGBUILD").exists());
         assert!(!o.out.join("kaf-desktop-bin.PKGBUILD").exists());
         assert!(!o.out.join("kaf-desktop.rb").exists());
 
-        // With the desktop artifacts: five more lines (2 + entry + icon), both package files.
+        // With the desktop artifacts: four more lines (2 + entry + icon), both package files.
+        // The plugin still installs just the CLI.
         for n in [
             "kaf-desktop_v1.0.0_linux_amd64.AppImage",
             "kaf-desktop_v1.0.0_darwin_universal.dmg",
@@ -300,6 +332,10 @@ mod tests {
         run(&o).unwrap();
         let sums = fs::read_to_string(o.out.join("SHA256SUMS")).unwrap();
         assert_eq!(sums.lines().count(), 8, "{sums}");
+        assert_eq!(
+            fs::read_to_string(o.out.join("kaf.yaml")).unwrap(),
+            manifest
+        );
         assert!(o.out.join("kaf-desktop-bin.PKGBUILD").exists());
         assert!(o.out.join("kaf-desktop.rb").exists());
         assert!(dist.join("kaf-desktop_v1.0.0.png").exists());

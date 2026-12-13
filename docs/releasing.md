@@ -1,8 +1,8 @@
 # Releasing kaf
 
 This describes the release process for kaf 1.0 (RFC 0001, "Distribution and migration").
-**kaf 1.0 is unreleased.** The current stable release, 0.2.14, is CLI-only. A tag push builds
-and **drafts** a GitHub release; publishing the draft triggers the package channels.
+A tag push builds the artifacts and **drafts** a GitHub release. Publishing the draft
+triggers the package channels.
 For the checks that run on every change see [ci.md](ci.md).
 
 ## Artifacts
@@ -18,7 +18,7 @@ For the checks that run on every change see [ci.md](ci.md).
 | desktop app | menu entry and icon (for the AUR package and `install.sh`) | `kaf-desktop_vX.Y.Z.desktop`, `kaf-desktop_vX.Y.Z.png` |
 | checksums | | `SHA256SUMS` and its Sigstore bundle `SHA256SUMS.sigstore.json` |
 | installers | | `kaf-installer.sh`, `kaf-installer.ps1` |
-| package files | rendered for this release | `kaf.rb` (Homebrew formula), `kaf-desktop.rb` (cask), `kaf-bin.PKGBUILD`, `kaf-desktop-bin.PKGBUILD` |
+| package files | rendered for this release | `kaf.rb` (Homebrew formula), `kaf-desktop.rb` (cask), `kaf-bin.PKGBUILD`, `kaf-desktop-bin.PKGBUILD`, `kaf.yaml` (Krew) |
 
 Every CLI archive is flat: `kaf` (`kaf.exe`), `LICENSE`, `README.md`, `man/*.1` and `completions/`
 (`kaf.bash`, `_kaf`, `kaf.fish`, `_kaf.ps1`, `kaf.elv`). The names and layout are what Krew,
@@ -57,6 +57,8 @@ executable as `kaf-desktop`.
 - **Kaf.app / dmg** (`packaging/desktop/macos/`): universal binary, `Info.plist`, `kaf.icns` made from
   `assets/brand/icon-*.png` with `iconutil`, and a dmg with an Applications link. The installer copies
   `Kaf.app` to `~/Applications`; the Homebrew cask defaults to `/Applications`.
+  The macOS release job checks both architectures, mounts the dmg read-only and compares the
+  executable, plist, license and icon with the built app. It also checks the Applications link.
 
 #### Signing the macOS app
 
@@ -109,54 +111,56 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
    with the corresponding app installed and check the logo in the window and launcher, then publish the draft.
 5. `.github/workflows/publish.yml` runs on publish: container image to `ghcr.io/birdayz/kaf` (multi-arch,
    SBOM and provenance, signed; tags `X.Y.Z`, `X.Y`, `X`), Homebrew formula and cask pushed to
-   `birdayz/homebrew-tap`, `kaf-bin`, `kaf-desktop-bin` and `kaf-git` to the AUR (the deploy action runs
-   `makepkg --printsrcinfo`, so `.SRCINFO` is generated from the pushed PKGBUILD) and the Krew manifest to
-   a krew-index pull request. Pre-releases only get the image.
+   `birdayz/homebrew-kaf`, `kaf-bin`, `kaf-desktop-bin` and `kaf-git` to the AUR (the deploy action runs
+   `makepkg --printsrcinfo`, so `.SRCINFO` is generated from the pushed PKGBUILD). The plugin author must
+   [submit the first Krew manifest](krew.md#packaging). Once it is indexed, the Krew bot
+   opens an update pull request for each stable release. Pre-releases only get the image.
 
 Running `release.yml` by hand (Actions → Release → Run workflow) is a dry run, even on a tag:
 it builds and renders, uploads everything as a workflow artifact, and signs and publishes nothing.
 
-Secrets, once: `HOMEBREW_TAP_TOKEN` (push access to `birdayz/homebrew-tap`), `AUR_SSH_PRIVATE_KEY` (the AUR
+Secrets, once: `HOMEBREW_TAP_GITHUB_TOKEN` (push access to `birdayz/homebrew-kaf`), `AUR_KEY` (the AUR
 account that maintains the three packages) and, optionally, the Apple secrets above. The Krew bot, the image
 and the signatures use the workflow token and OIDC.
 
 ## AUR: one-time setup and first push
 
-`publish.yml` updates the three packages (`kaf-bin`, `kaf-desktop-bin`, `kaf-git`) on every stable release, but
-the AUR only accepts pushes to packages that exist and that your account maintains. Once:
+`publish.yml` updates the three packages (`kaf-bin`, `kaf-desktop-bin`, `kaf-git`) on every stable release, including
+the first push for unclaimed names. The publishing account must maintain any existing packages.
 
 1. **Account.** Register at <https://aur.archlinux.org/register>.
 2. **Key.** Make a key just for the bot: `ssh-keygen -t ed25519 -C "kaf release bot" -f aur_kaf -N ""`. Paste
    `aur_kaf.pub` into *My Account → SSH Public Key* on the AUR. Add the private key (`aur_kaf`, the whole
-   file) as the repository secret `AUR_SSH_PRIVATE_KEY`; delete the local copy of it. (Your personal key
-   works for the first push below; the bot key is only needed by CI.)
+   file) as the repository secret `AUR_KEY`; delete the local copy of it.
 3. **The name `kaf-bin` may already be taken**: the AUR has a [kaf-bin](https://aur.archlinux.org/packages/kaf-bin)
    for the Go versions. If you do not maintain it, ask its maintainer to add you as co-maintainer or to
    disown it, or file an orphan/adoption request; the package keeps its history and its users, and the new
    PKGBUILD simply replaces the old one (`pkgver` 1.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
    are created by their first push.
-4. **First push of each package**, after the first release is published (the rendered PKGBUILDs are release
-   assets), from any machine with `makepkg` and your key:
+4. **Manual fallback** if a package did not publish. After the release is public, on a machine
+   with `makepkg` and your key, run the following for the affected package only:
 
    ```sh
-   tag=v1.0.0
-   for pkg in kaf-bin kaf-desktop-bin kaf-git; do
-     git clone ssh://aur@aur.archlinux.org/$pkg.git && cd $pkg   # "empty repository" is expected for new packages
+   (
+     set -e
+     tag=v1.0.0
+     pkg=kaf-bin   # or kaf-desktop-bin, kaf-git
+     git clone "ssh://aur@aur.archlinux.org/$pkg.git"   # an empty repository is expected for new packages
+     cd "$pkg"
      case $pkg in
        kaf-git) curl -fsSL https://raw.githubusercontent.com/birdayz/kaf/$tag/packaging/aur/kaf-git/PKGBUILD -o PKGBUILD ;;
        *)       gh release download $tag --repo birdayz/kaf --pattern "$pkg.PKGBUILD" --output PKGBUILD ;;
      esac
      makepkg --printsrcinfo > .SRCINFO
      namcap PKGBUILD                      # no E: lines
-     git add PKGBUILD .SRCINFO && git commit -m "kaf $tag" && git push
-     cd ..
-   done
+     git add PKGBUILD .SRCINFO
+     git commit -m "kaf $tag"
+     git push origin HEAD:master
+   )
    ```
 
    Then check `https://aur.archlinux.org/packages/<pkg>` and `yay -S <pkg>` in a clean container.
-5. From the next release on `publish.yml` does exactly this: the deploy action commits the PKGBUILD and the
-   `.SRCINFO` that `makepkg --printsrcinfo` generates from it. If a push is rejected, the AUR repository
-   has a commit CI does not know (someone edited it): pull it, resolve, push once by hand.
+5. If the AUR rejects a push, check package ownership and the remote history before retrying.
 
 What CI proves before any of this: `packaging.yml` renders the PKGBUILDs, runs `makepkg --printsrcinfo` and
 `namcap` on all three, **builds `kaf-git` from the checkout** and builds, installs and runs `kaf-bin` and
@@ -165,10 +169,9 @@ with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`
 
 ## Channels
 
-When kaf 1.0.0 is published, test the attached `kaf-installer.sh`
-and `kaf-installer.ps1` against its real downloads. Replace the pinned 0.2.14
-installer in [Install](../README.md#install), update the stable version on the
-[homepage](../site/home.html) and in the [user guide](user-guide.md), and check
+After publication, test both installers against the public downloads. Link to the
+verified scripts in [Install](../README.md#install), update the stable version on
+the [homepage](../site/home.html) and in the [user guide](user-guide.md), and check
 [the copy buttons](../site/test.py). Keep installers first, package managers
 second and Cargo under developer builds. Use a versioned URL for prereleases:
 `releases/latest` can still point at an older stable release.
@@ -176,7 +179,7 @@ second and Cargo under developer builds. Use a versioned URL for prereleases:
 | Channel | Source | Notes |
 |---|---|---|
 | install script | `packaging/install.sh` / `install.ps1` (release assets `kaf-installer.*`) | options: `--version`, `--install-dir`, `--desktop`, `--no-cli`, `--kubectl-plugin`, `--require-signature`, `--uninstall`; tested against a fake release on every PR |
-| Homebrew | `packaging/homebrew/kaf.rb.in` (formula), `kaf-desktop.rb.in` (cask) | tap `birdayz/homebrew-tap`; installs man pages, completions and the `kubectl-kaf` link |
+| Homebrew | `packaging/homebrew/kaf.rb.in` (formula), `kaf-desktop.rb.in` (cask) | tap `birdayz/homebrew-kaf`; installs man pages, completions and the `kubectl-kaf` link |
 | AUR `kaf-bin` | `packaging/aur/kaf-bin.PKGBUILD.in` | the release archives |
 | AUR `kaf-desktop-bin` | `packaging/aur/kaf-desktop-bin.PKGBUILD.in` | unpacks the AppImage into `/usr/lib/kaf-desktop` and uses the system libraries (see its `depends`) |
 | AUR `kaf-git` | `packaging/aur/kaf-git/PKGBUILD` | builds the default branch from source; `pkgver()` from `git describe` |

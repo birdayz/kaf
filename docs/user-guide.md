@@ -2,9 +2,9 @@
 
 [Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [Desktop app](#desktop-app) · [MCP server](#mcp-server)
 
-This guide covers the [kaf 1.0 alpha](../README.md#developers-kaf-10-alpha).
-The [install script and package managers](../README.md#install) provide the stable 0.2 CLI.
-See [release channels](releasing.md#channels) for packaging details.
+These examples require [kaf 1.0](../README.md#install). Run `kaf --version` to check which
+version is on your `PATH`. See [release channels](releasing.md#channels) for packaging details.
+For the last Go release, see the [0.2.14 guide](https://github.com/birdayz/kaf/blob/v0.2.14/README.md#usage).
 
 ## Working with records
 
