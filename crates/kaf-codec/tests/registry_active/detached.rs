@@ -36,10 +36,18 @@ async fn cancel_for(
     subject: &Subject,
     schema: &NewSchema,
 ) {
+    cancel(reg, &gate, subject, schema).await;
+    complete(reg, gate).await;
+}
+
+async fn cancel(reg: &RegistryClient, gate: &ResponseGate, subject: &Subject, schema: &NewSchema) {
     tokio::select! {
         result = reg.register(subject, schema, false) => panic!("expected a held POST: {result:?}"),
         () = gate.started() => (),
     }
+}
+
+async fn complete(reg: &Arc<RegistryClient>, gate: ResponseGate) {
     // Cache an unrelated owner *after* the immediate cancellation fence.
     // Its retirement signals completion of the detached attempt, not just
     // the server writing a response to the socket.
@@ -64,6 +72,112 @@ async fn cancel_for(
     })
     .await
     .expect("detached registration did not finish");
+}
+
+async fn delete_during_registration(
+    receipt: Value,
+    live_guid: Option<&str>,
+    whole_subject: bool,
+) -> (Mock, Arc<RegistryClient>, ResponseGate) {
+    let mut writer = order();
+    if let Some(guid) = live_guid {
+        writer["guid"] = json!(guid);
+    }
+    let (server, gate) = gated(move |method, path| match (method, path) {
+        ("POST", REGISTER) => ok(receipt.clone()),
+        ("DELETE", NUMBERED) => ok(json!(3)),
+        ("DELETE", LOOKUP) => ok(json!([3])),
+        ("GET", NUMBERED) => ok(writer.clone()),
+        ("GET", "/schemas/ids/7") => ok(json!({"schemaType":"JSON", "schema":"{}", "guid":B})),
+        ("GET", "/schemas/ids/9") => {
+            let parent = importing("orders", 3);
+            ok(json!({"schemaType":"JSON", "schema":parent.schema, "references":parent.references}))
+        }
+        _ => (403, "{}".into(), vec![]),
+    })
+    .await;
+    let reg = client(&server.url);
+    let subject = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    cancel(&reg, &gate, &subject, &schema).await;
+    if whole_subject {
+        reg.delete_subject(&subject, false).await.unwrap();
+    } else {
+        reg.delete_version(&subject, PIN, false).await.unwrap();
+    }
+    (server, reg, gate)
+}
+
+/// An old receipt for another ID cannot remove the refill's GUID. Nor can
+/// one for the same ID add its GUID to a refill that never disclosed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_receipt_cannot_evict_or_enrich_a_replacement_version() {
+    for whole_subject in [false, true] {
+        for (receipt, live_guid) in [
+            (json!({"id":7, "version":3, "guid":A}), None),
+            (json!({"id":8, "version":3}), Some(A)),
+        ] {
+            let case = format!("whole_subject={whole_subject}, receipt={receipt}");
+            let (server, reg, gate) =
+                delete_during_registration(receipt, live_guid, whole_subject).await;
+            // Pin the replacement as an import without certifying ID 7.
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let held = enc
+                .resolve("t", &SchemaSelector::Id(9), false, None)
+                .await
+                .unwrap();
+            let row = json!({"value":42});
+            let frame = enc.encode(&held, &row).unwrap();
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 0);
+            complete(&reg, gate).await;
+
+            assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            let id = reg.schema_by_id(".", 7).await;
+            if live_guid.is_some() {
+                assert!(
+                    matches!(&id, Err(RegistryError::WriterConflict(name)) if name == "schema GUID"),
+                    "{case}: {id:?}"
+                );
+            } else {
+                assert_eq!(id.unwrap().guid.as_deref(), Some(B));
+                assert_eq!(enc.encode(&held, &row).unwrap(), frame, "{case}");
+            }
+            assert_eq!(server.recorded.count("GET", NUMBERED), 1);
+            assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
+        }
+    }
+}
+
+/// The slot is newer than the registration. Its numeric ID still has to
+/// answer the receipt's contradictory GUID and retain its protection rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_receipt_still_disputes_and_protects_the_disclosed_id() {
+    let receipt = json!({
+        "id":7, "version":3, "guid":A,
+        "ruleSet":{"domainRules":[{"name":"private", "type":"ENCRYPT_PAYLOAD"}]}
+    });
+    let (server, reg, gate) = delete_during_registration(receipt, Some(B), false).await;
+    let subject = Subject::new("orders");
+    let replacement = reg.version(&subject, PIN, false).await.unwrap();
+    let dec = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+    let frame = b"\0\0\0\0\x07{}";
+    dec.prepare::<&str, &[u8]>(&[], frame, false).await;
+    let decode = || {
+        dec.decode_prepared::<&str, &[u8]>("orders", &[], frame, false)
+            .unwrap()
+            .unwrap()
+            .value
+    };
+    assert_eq!(decode(), json!({}));
+    complete(&reg, gate).await;
+
+    assert_eq!(decode(), ENCRYPTED);
+    reg.schema_by_id(".", 7).await.unwrap();
+    assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+    assert!(Arc::ptr_eq(
+        &replacement,
+        &reg.version(&subject, PIN, false).await.unwrap()
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

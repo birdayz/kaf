@@ -370,6 +370,32 @@ async fn a_guidless_numeric_root_observes_late_global_conflicts() {
     }
 }
 
+fn context_codecs(
+    server: &Mock,
+    placement: IdPlacement,
+) -> (Arc<RegistryClient>, Encoder, Decoder) {
+    let mut config = kaf_codec::RegistryConfig::new(&server.url);
+    config.context = ".b".into();
+    let reg = Arc::new(RegistryClient::new(config).unwrap());
+    let enc = Encoder::new(
+        reg.clone(),
+        EncoderOptions {
+            placement,
+            ..Default::default()
+        },
+    );
+    let dec = Decoder::new(
+        Some(reg.clone()),
+        DecoderOptions {
+            value: DecodeAs::Avro,
+            resolve_subjects: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (reg, enc, dec)
+}
+
 /// The same GUID was verified in .a. A numeric writer in .b can use the
 /// same binding explicitly, including with a normalized Avro name. A local
 /// reference in .b is not the same binding, even with identical schema text.
@@ -412,21 +438,9 @@ async fn codecs_compare_the_global_alias_in_its_verified_context() {
             get(wrong, amount(":.b:amount")),
         ])
         .await;
-        let mut config = kaf_codec::RegistryConfig::new(&server.url);
-        config.context = ".b".into();
-        let reg = Arc::new(RegistryClient::new(config).unwrap());
+        let (reg, enc, dec) = context_codecs(&server, IdPlacement::Prefix);
         let guid = GUID_A.parse().unwrap();
         assert_eq!(reg.inspect_guid(guid, ".a").await.unwrap().id(), Some(7));
-        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-        let dec = Decoder::new(
-            Some(reg),
-            DecoderOptions {
-                value: DecodeAs::Avro,
-                resolve_subjects: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
         let frame = [0, 0, 0, 0, 7, 84];
         let input = json!({"price":{"n":42}});
         let writer = enc.resolve("t", &SchemaSelector::Id(7), false, None).await;
@@ -459,6 +473,96 @@ async fn codecs_compare_the_global_alias_in_its_verified_context() {
             assert_eq!(server.recorded.count("GET", dep), 1);
         }
         assert_eq!(server.recorded.count("GET", wrong), 0);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+    }
+}
+
+/// Confluent normally omits the local ID from the global response. A bare
+/// inspection doesn't certify a context, but resolving s@1 in default does.
+#[tokio::test]
+async fn direct_guid_reads_cannot_rebind_a_verified_import() {
+    let global = format!("/schemas/guids/{GUID_A}");
+    let local = "/contexts/.b/schemas/ids/7";
+    let dep = "/subjects/dep/versions/1";
+    let wrong = "/subjects/:.b:dep/versions/1";
+    let missing = r#"{"error_code":40403,"message":"missing"}"#;
+    let denied = r#"{"error_code":40301,"message":"denied"}"#;
+    let child = |subject, schema| json!({"subject":subject,"version":1,"id":3,"schema":schema});
+    for (subject, status) in [
+        ("dep", None),
+        (":.:dep", None),
+        ("dep", Some(403)),
+        (":.:dep", Some(403)),
+        ("dep", Some(404)),
+    ] {
+        let mut writer = json!({"guid":GUID_A,"schema":ROOT,"references":[
+            {"name":"D","subject":subject,"version":1}
+        ]});
+        let numeric = writer.clone();
+        if status.is_some() {
+            writer["id"] = json!(7);
+        }
+        let response = get(&global, writer.clone());
+        writer["id"] = json!(7);
+        writer["subject"] = json!("s");
+        writer["version"] = json!(1);
+        let server = serve(vec![
+            response,
+            get("/subjects/s/versions/1", writer),
+            get("/schemas/ids/7", numeric),
+            if status == Some(404) {
+                route("GET", local, 404, missing)
+            } else {
+                route("GET", local, 403, denied)
+            },
+            get(dep, child("dep", DEP)),
+            get(wrong, child(":.b:dep", DEP_OTHER)),
+        ])
+        .await;
+        let (reg, enc, dec) = context_codecs(&server, IdPlacement::PrefixGuid);
+        let guid = GUID_A.parse().unwrap();
+        if status.is_none() {
+            let first = reg.inspect_guid(guid, ".b").await.unwrap();
+            assert_eq!((first.context(), first.id()), (".b", None));
+        }
+        let pin = SchemaSelector::parse("s@1", None).unwrap();
+        let held = enc.resolve("t", &pin, false, None).await.unwrap();
+        let frame = enc.encode(&held, &record()).unwrap().bytes;
+        let inspection = reg.inspect_guid(guid, ".b").await;
+        let selector = SchemaSelector::Guid(guid);
+        let direct = enc.resolve("t", &selector, false, None).await;
+        let decoded = dec.decode::<&str, &[u8]>("t", &[], &frame, false).await;
+        if subject == "dep" && status != Some(404) {
+            let error = inspection.err().expect("accepted a relative import in .b");
+            for err in [error, direct.unwrap_err(), decoded.unwrap_err()] {
+                if status.is_none() {
+                    assert_conflict(&err);
+                } else {
+                    assert!(err.to_string().contains("HTTP 403"), "{err}");
+                }
+            }
+        } else {
+            // A definite miss selects default before checking the binding.
+            let expected = if status == Some(404) {
+                (".", Some(7))
+            } else {
+                (".b", None)
+            };
+            let inspected = inspection.unwrap();
+            assert_eq!((inspected.context(), inspected.id()), expected);
+            let writer = direct.unwrap();
+            assert_eq!(writer.info.id, expected.1);
+            assert_eq!(enc.encode(&writer, &record()).unwrap().bytes, frame);
+            assert_eq!(decoded.unwrap().unwrap().value, record());
+        }
+        assert_eq!(enc.encode(&held, &record()).unwrap().bytes, frame);
+        assert_eq!(server.recorded.count("GET", wrong), 0);
+        assert_eq!(server.recorded.count("GET", dep), 1);
+        assert_eq!(
+            server.recorded.count("GET", local),
+            if status.is_some() { 3 } else { 0 }
+        );
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 1);
         assert_eq!(server.recorded.count("GET", &global), 1);
     }
 }

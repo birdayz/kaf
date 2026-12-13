@@ -945,6 +945,14 @@ fn assert_receipt_conflict(error: RegistryError, expected: &str) {
     );
 }
 
+fn incompatible_order_bindings(writer: &Value) -> [Value; 2] {
+    let mut different_pin = writer.clone();
+    different_pin["references"][0]["version"] = json!(2);
+    let different_kind = json!({"schemaType":"JSON", "schema":r#"{"$ref":"shop.Price"}"#,
+        "references":writer["references"]});
+    [different_pin, different_kind]
+}
+
 /// The price child is never read while registering a cold Avro writer. A
 /// later numeric read may spell the same type with the short name; that is
 /// the same writer, and only a real change is a conflict. Missing compiler
@@ -955,10 +963,7 @@ async fn a_cold_avro_receipt_compares_a_later_numeric_spelling_with_its_imports(
     let (schema, writer) = avro_order("shop.Price", "price");
     let body = avro_body(&schema);
     let ids = json!({"id":7});
-    let mut different_pin = writer.clone();
-    different_pin["references"][0]["version"] = json!(2);
-    let different_kind = json!({"schemaType":"JSON", "schema":r#"{"$ref":"shop.Price"}"#,
-        "references":schema.references});
+    let [different_pin, different_kind] = incompatible_order_bindings(&writer);
     let exact = order_replies(&writer).1;
     let mut omitted = exact.clone();
     omitted.as_object_mut().unwrap().remove("schema");
@@ -1004,6 +1009,52 @@ async fn a_cold_avro_receipt_compares_a_later_numeric_spelling_with_its_imports(
             } else {
                 assert_receipt_conflict(result.expect_err(&case), "schema ID 7");
             }
+            assert_requests(&mock, &calls, &body);
+        }
+    }
+}
+
+/// An incompatible global binding is conclusive both during the original
+/// POST and when a later recovery first sees the GUID response.
+#[tokio::test]
+async fn a_cold_avro_receipt_rejects_incompatible_guid_bindings_before_imports() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let body = avro_body(&schema);
+    let path = format!("/schemas/guids/{A}");
+    let denied = r#"{"error_code":40301,"message":"Not authorized"}"#;
+    let alias = avro_order("Price", "price").1;
+    for global in incompatible_order_bindings(&writer) {
+        for (before_post, numeric) in [(false, false), (false, true), (true, false)] {
+            let mock = serve(vec![
+                route("POST", REGISTER, 200, &json!({"id":7,"guid":A}).to_string()),
+                route("GET", &path, 200, &global.to_string()),
+                route("GET", ORDER_ID, 200, &alias.to_string()),
+                route("GET", PRICE, 403, denied),
+                route("GET", OTHER_PRICE, 403, denied),
+            ])
+            .await;
+            let reg = client(&mock.url);
+            let read = reg.schema_by_guid(A.parse().unwrap());
+            let register = reg.register(&orders, &schema, false);
+            let mut calls = vec![("POST", REGISTER), ("GET", path.as_str())];
+            let error = if before_post {
+                read.await.unwrap();
+                calls.reverse();
+                register.await.unwrap_err()
+            } else {
+                let receipt = register.await.unwrap();
+                read.await.unwrap();
+                if numeric {
+                    // Even an ID alias needing Price cannot defer this conflict.
+                    reg.schema_by_id(".", 7).await.unwrap();
+                    calls.push(("GET", ORDER_ID));
+                }
+                reg.registration_version(&orders, &schema, false, &receipt)
+                    .await
+                    .unwrap_err()
+            };
+            assert_receipt_conflict(error, "schema GUID");
             assert_requests(&mock, &calls, &body);
         }
     }
@@ -1158,31 +1209,97 @@ fn avro_imports() -> (Value, Value) {
     (price, currency)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasSource {
+    Numeric,
+    Lookup,
+    LateNumeric {
+        field: &'static str,
+        lookup: &'static str,
+        refill: Option<&'static str>,
+    },
+    ChangedLookupGuid,
+}
+
+impl AliasSource {
+    fn during_lookup(self) -> bool {
+        matches!(self, Self::LateNumeric { .. } | Self::ChangedLookupGuid)
+    }
+}
+
 /// Price is known before Currency is denied or the recovery is dropped.
 /// Its publication isn't a removal, but the client must retain both fences.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_avro_receipt_retries_an_interrupted_graph_without_losing_pins() {
-    for lookup_alias in [false, true] {
+    for source in [
+        AliasSource::Numeric,
+        AliasSource::Lookup,
+        AliasSource::LateNumeric {
+            field: "price",
+            lookup: "price",
+            refill: Some("price"),
+        },
+    ] {
         for cancel in [false, true] {
             for removed in [None, Some(("price", PRICE)), Some(("currency", CURRENCY))] {
-                check_interrupted_graph(lookup_alias, cancel, removed).await;
+                check_interrupted_graph(source, cancel, removed).await;
             }
         }
     }
 }
 
-async fn check_interrupted_graph(lookup_alias: bool, cancel: bool, removed: Option<(&str, &str)>) {
-    let orders = Subject::new("orders");
-    let (schema, writer) = avro_order("shop.Price", "price");
-    let body = avro_body(&schema);
-    let alias = avro_order("Price", "price").1;
-    let found = order_replies(if lookup_alias { &alias } else { &writer }).1;
+/// The original lookup, the late ID and any replacement GET must all
+/// agree with the receipt once the grandchild becomes readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_avro_receipt_rechecks_the_interrupted_numeric_alias() {
+    for (field, lookup, refill) in [
+        ("price", "price", None),
+        ("cost", "price", None),
+        ("price", "cost", None),
+        ("price", "price", Some("cost")),
+        ("cost", "price", Some("price")),
+    ] {
+        for cancel in [false, true] {
+            let source = AliasSource::LateNumeric {
+                field,
+                lookup,
+                refill,
+            };
+            check_interrupted_graph(source, cancel, None).await;
+        }
+    }
+    for cancel in [false, true] {
+        check_interrupted_graph(AliasSource::ChangedLookupGuid, cancel, None).await;
+    }
+}
+
+async fn interrupted_graph_registry(
+    source: AliasSource,
+    writer: &Value,
+    alias: &Value,
+    refill: Option<&Value>,
+) -> (Mock, ResponseGate, ResponseGate) {
+    let lookup_alias = source == AliasSource::Lookup;
+    let found = order_replies(if lookup_alias { alias } else { writer }).1;
     let (price, currency) = avro_imports();
+    let (lookup, hold_lookup) = response_gate();
     let (gate, hold) = response_gate();
+    let numeric = std::sync::Mutex::new(Some(alias.to_string()));
+    let next = refill.unwrap_or(alias).to_string();
     let mock = serve_with(move |method, path, _, _| match (method, path) {
         ("POST", REGISTER) => (200, r#"{"id":7}"#.into(), vec![]),
-        ("POST", LOOKUP) => (200, found.to_string(), vec![]),
-        ("GET", ORDER_ID) => (200, alias.to_string(), vec![]),
+        ("POST", LOOKUP) => {
+            let mut reply = found.clone();
+            let retry = source.during_lookup() && !hold_lookup();
+            if retry && source == AliasSource::ChangedLookupGuid {
+                reply["guid"] = json!(B);
+            }
+            (200, reply.to_string(), vec![])
+        }
+        ("GET", ORDER_ID) => {
+            let initial = numeric.lock().unwrap().take();
+            (200, initial.unwrap_or_else(|| next.clone()), vec![])
+        }
         ("GET", PRICE) => (200, price.to_string(), vec![]),
         ("GET", CURRENCY) if hold() => (
             403,
@@ -1196,18 +1313,50 @@ async fn check_interrupted_graph(lookup_alias: bool, cancel: bool, removed: Opti
         _ => (400, "{}".into(), vec![]),
     })
     .await;
+    (mock, lookup, gate)
+}
+
+async fn check_interrupted_graph(source: AliasSource, cancel: bool, removed: Option<(&str, &str)>) {
+    let orders = Subject::new("orders");
+    let schema = avro_order("shop.Price", "price").0;
+    let body = avro_body(&schema);
+    let (field, reported, refill) = match source {
+        AliasSource::LateNumeric {
+            field,
+            lookup,
+            refill,
+        } => (field, lookup, refill),
+        _ => ("price", "price", None),
+    };
+    let writer = avro_order("shop.Price", reported).1;
+    let alias = avro_order("Price", field).1;
+    let next = refill.map(|name| avro_order("Price", name).1);
+    let (mock, lookup, gate) =
+        interrupted_graph_registry(source, &writer, &alias, next.as_ref()).await;
     let reg = client(&mock.url);
     let receipt = reg.register(&orders, &schema, false).await.unwrap();
     let copy = receipt.clone();
     let mut calls = vec![("POST", REGISTER)];
-    if lookup_alias {
-        calls.push(("POST", LOOKUP));
-    } else {
+    if source == AliasSource::Numeric {
         reg.schema_by_id(".", 7).await.unwrap();
         calls.push(("GET", ORDER_ID));
+    } else {
+        calls.push(("POST", LOOKUP));
     }
-    let case = format!("lookup alias={lookup_alias}, cancel={cancel}, removed={removed:?}");
+    let case = format!("source={source:?}, cancel={cancel}, removed={removed:?}");
     let mut pending = Box::pin(reg.registration_version(&orders, &schema, false, &receipt));
+    if source.during_lookup() {
+        // Force two real registry spellings into the interrupted comparison.
+        tokio::select! {
+            result = &mut pending => panic!("{case}: finished early: {result:?}"),
+            () = lookup.started() => {}
+        }
+        let observed = reg.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(observed.schema, alias["schema"]);
+        calls.push(("GET", ORDER_ID));
+        assert_requests(&mock, &calls, &body);
+        lookup.release();
+    }
     tokio::select! {
         result = &mut pending => panic!("{case}: finished early: {result:?}"),
         () = gate.started() => {}
@@ -1235,13 +1384,30 @@ async fn check_interrupted_graph(lookup_alias: bool, cancel: bool, removed: Opti
         );
         omit.await;
     }
+    if let Some(next) = next {
+        // An abandoned comparison requires a new GET, not a permanent ban.
+        let refreshed = reg.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(refreshed.schema, next["schema"]);
+        calls.push(("GET", ORDER_ID));
+        assert_requests(&mock, &calls, &body);
+    }
     let retry = reg
         .registration_version(&orders, &schema, false, &copy)
         .await;
     if let Some((_, path)) = removed {
         assert_stale(retry.expect_err(&case), path);
+    } else if field == "cost" || reported == "cost" || refill == Some("cost") {
+        assert_receipt_conflict(retry.expect_err(&case), "schema ID 7");
+        calls.push(("GET", CURRENCY));
     } else {
-        assert_eq!(retry.expect(&case), Some(3), "{case}");
+        if source == AliasSource::ChangedLookupGuid {
+            assert!(
+                matches!(&retry, Err(RegistryError::WriterConflict(pin)) if pin == "orders@3"),
+                "{case}: {retry:?}"
+            );
+        } else {
+            assert_eq!(retry.expect(&case), Some(3), "{case}");
+        }
         // Retry the missing leaf before another POST, even when the first
         // lookup was what disclosed the normalized spelling.
         calls.extend([("GET", CURRENCY), ("POST", LOOKUP)]);
@@ -1432,6 +1598,85 @@ async fn a_cold_avro_receipt_pins_late_imports_across_plans() {
     assert_requests(&mock, &calls, &writer);
 }
 
+const CUSTOMERS: &str = "/subjects/customers/versions";
+
+fn avro_customer() -> NewSchema {
+    NewSchema::new(
+        SchemaType::Avro,
+        r#"{"type":"record","name":"shop.Customer","fields":[]}"#,
+    )
+}
+
+fn assert_transfer(mock: &Mock, calls: &[(&str, &str)], orders: &Value, customers: &Value) {
+    assert_bodies(mock, calls, |path| {
+        if path == CUSTOMERS { customers } else { orders }
+    });
+}
+
+/// Resolving Orders out of sequence must not replace the registering
+/// plan's current Customer watch with the old row's new import graph.
+#[tokio::test]
+async fn a_cold_avro_receipt_preserves_the_next_transfer_rows_guid_watch() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = avro_order("shop.Price", "price");
+    let body = avro_body(&schema);
+    let alias = avro_order("Price", "price").1;
+    let customer = avro_customer();
+    let customer_body = json!({"schema":customer.schema});
+    let path = format!("/schemas/guids/{B}");
+    let registered = json!({"id":6,"guid":B});
+    for conflict in [false, true] {
+        let global = if conflict {
+            json!({"schema":r#"{"type":"record","name":"shop.Other","fields":[]}"#})
+        } else {
+            customer_body.clone()
+        };
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, &order_replies(&writer).0.to_string()),
+            route("POST", CUSTOMERS, 200, &registered.to_string()),
+            route("GET", &path, 200, &global.to_string()),
+            route("GET", ORDER_ID, 200, &alias.to_string()),
+            route("GET", PRICE, 200, &avro_price().to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let mut plan = reg.writer_checks();
+        let receipt = plan.register(&orders, &schema, false).await.unwrap();
+        assert_eq!(receipt.version, Some(3));
+        let next = plan
+            .register(&Subject::new("customers"), &customer, false)
+            .await
+            .unwrap();
+        assert_eq!(next.guid.as_deref(), Some(B));
+        reg.schema_by_guid(B.parse().unwrap()).await.unwrap();
+        reg.schema_by_id(".", 7).await.unwrap();
+        let result = plan
+            .registration_version(&orders, &schema, false, &receipt)
+            .await;
+        if conflict {
+            assert_receipt_conflict(result.unwrap_err(), "schema GUID");
+        } else {
+            assert_eq!(result.unwrap(), 3);
+        }
+        let calls = [
+            ("POST", REGISTER),
+            ("POST", CUSTOMERS),
+            ("GET", path.as_str()),
+            ("GET", ORDER_ID),
+            ("GET", PRICE),
+        ];
+        assert_transfer(&mock, &calls, &body, &customer_body);
+        // The veto belongs to the reused plan, not to the Orders receipt.
+        assert_eq!(
+            reg.registration_version(&orders, &schema, false, &receipt)
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        assert_transfer(&mock, &calls, &body, &customer_body);
+    }
+}
+
 /// The earlier registration has no version or numeric GET. Only the reused
 /// plan knows that its ID or GUID would give Currency two different writers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1450,11 +1695,7 @@ async fn a_cold_avro_receipt_checks_late_imports_against_earlier_transfer_rows()
 }
 
 async fn check_transfer_receipt(prior: &Value, collision: bool, numbered: bool) {
-    const CUSTOMERS: &str = "/subjects/customers/versions";
-    let customer = NewSchema::new(
-        SchemaType::Avro,
-        r#"{"type":"record","name":"shop.Customer","fields":[]}"#,
-    );
+    let customer = avro_customer();
     let customer_body = json!({"schema":customer.schema});
     let orders = Subject::new("orders");
     let (schema, writer) = avro_order("shop.Price", "price");
@@ -1497,16 +1738,9 @@ async fn check_transfer_receipt(prior: &Value, collision: bool, numbered: bool) 
         calls.push(("POST", LOOKUP));
     }
     calls.push(("GET", ORDER_ID));
-    let posted = |path: &str| {
-        if path == CUSTOMERS {
-            &customer_body
-        } else {
-            &body
-        }
-    };
     let disclose = async {
         reg.schema_by_id(".", 7).await.unwrap();
-        assert_bodies(&mock, &calls, posted);
+        assert_transfer(&mock, &calls, &body, &customer_body);
     };
     let pending = plan.registration_version(&orders, &schema, false, &receipt);
     let result = if numbered {
@@ -1536,7 +1770,7 @@ async fn check_transfer_receipt(prior: &Value, collision: bool, numbered: bool) 
         );
     }
     calls.extend([("GET", PRICE), ("GET", CURRENCY)]);
-    assert_bodies(&mock, &calls, posted);
+    assert_transfer(&mock, &calls, &body, &customer_body);
 }
 
 /// Recovery compares the schema it is given with the one that was

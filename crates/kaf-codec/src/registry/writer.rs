@@ -43,7 +43,7 @@ pub(super) struct RegistrationProof {
     submitted: Receipt,
     // Resolving a cold Avro spelling replaces the missing-document watches
     // with verified dependencies. Keep the documents and their proof together.
-    resolved: OnceLock<Box<Receipt>>,
+    resolved: OnceLock<Arc<Receipt>>,
     progress: OnceLock<Arc<Mutex<RecoveryProgress>>>,
 }
 
@@ -54,17 +54,120 @@ pub(super) struct RegistrationProof {
 pub(super) struct RecoveryProgress {
     pins: VersionProof,
     seen: HashMap<(Subject, i32), DependencyWatch>,
-    finished: bool,
+    deferred: Option<Arc<DeferredNumeric>>,
+    winner: Option<Arc<Receipt>>,
+}
+
+// A lookup and a numeric GET can use different Avro names. Expire the
+// unverified ID for other readers, but let this receipt finish comparing
+// both actual disclosures on the immediately following revision only.
+struct DeferredNumeric {
+    expired: Weak<()>,
+    revision: u64,
+    numeric: NumericWriter,
+    lookup: Box<str>,
+    guid: Option<Uuid>,
+}
+
+impl DeferredNumeric {
+    fn restore(
+        &self,
+        plan: &mut WriterChecks<'_>,
+        key: &LocalId,
+    ) -> Result<Option<Uuid>, RegistryError> {
+        let conflict = || stale_id(key.1);
+        // Never refresh another pin (including a dependency of the same ID).
+        let original = plan
+            .proof
+            .numeric
+            .iter_mut()
+            .rfind(|pin| Weak::ptr_eq(&pin.lease, &self.expired))
+            .ok_or_else(conflict)?;
+        let Some(DependencyWatch::Writer { evidence, .. }) = &mut plan.owner else {
+            return Err(conflict());
+        };
+        let previous = evidence.value().map_err(stale_pin)?;
+        if previous.zip(self.guid).is_some_and(|(a, b)| a != b) {
+            return Err(conflict());
+        }
+        evidence.known = previous.or(self.guid);
+        let mut known = lock(&plan.reg.protected_inputs);
+        if known.revision(key) != self.revision {
+            return Err(conflict());
+        }
+        *original = known.watch_guid(key.clone(), evidence)?;
+        evidence.value().map_err(stale_pin)
+    }
+
+    fn agrees(&self, context: &str, writer: &TypedWriter) -> bool {
+        // Unverified spellings already agree on kind and qualified bindings.
+        let (kind, _, refs) = self.numeric.binding();
+        writer.matches(context, self.numeric.binding())
+            && writer.matches(context, (kind, &self.lookup, refs))
+    }
 }
 
 impl RecoveryProgress {
+    pub(super) fn expire(
+        &mut self,
+        inputs: &Mutex<ProtectedInputs>,
+        key: &LocalId,
+        revision: u64,
+        reported: &WriterEvidence<'_>,
+        guid: Option<Uuid>,
+    ) {
+        let mut known = lock(inputs);
+        if known.revision(key) != revision {
+            return;
+        }
+        let current = known
+            .cached_guid(key)
+            .or_else(|| known.numeric.get(key)?.verified);
+        if current.zip(guid).is_some_and(|(a, b)| a != b) {
+            known.invalidate_numeric(key);
+            return;
+        }
+        let watch = known
+            .numeric
+            .get(key)
+            .and_then(|state| state.watched_guid.as_ref());
+        let (Some(watch), Some(numeric), Some(text)) =
+            (watch, known.comparison_writer(key), reported.text)
+        else {
+            known.expire_numeric(key);
+            return;
+        };
+        let mut deferred = DeferredNumeric {
+            expired: Arc::downgrade(&watch.lease),
+            revision,
+            numeric,
+            lookup: text.into(),
+            guid,
+        };
+        if let Some(winner) = &self.winner {
+            // A peer may already have verified this alias. Never compile
+            // under the numeric lock or revoke a replacement generation.
+            drop(known);
+            if deferred.agrees(&key.0, &winner.writer) && winner.pins.check().is_ok() {
+                return;
+            }
+            let mut known = lock(inputs);
+            if known.revision(key) == revision {
+                known.expire_numeric(key);
+            }
+            return;
+        }
+        deferred.revision = known.expire_numeric(key).revision;
+        self.deferred = Some(Arc::new(deferred));
+    }
+
     pub(super) fn observe(
         &mut self,
         reg: &RegistryClient,
         subject: &Subject,
         info: &SubjectVersionInfo,
     ) -> Result<(), RegistryError> {
-        if self.finished {
+        if self.winner.is_some() {
             return Ok(());
         }
         let key = (subject.clone(), info.version);
@@ -105,16 +208,22 @@ struct Receipt {
 
 impl RegistrationProof {
     fn current(&self) -> &Receipt {
-        self.resolved.get().map_or(&self.submitted, Box::as_ref)
+        self.resolved.get().map_or(&self.submitted, Arc::as_ref)
     }
 
     // Concurrent recoveries must use the same pinned graph. Check the
     // winning publication, even if this caller resolved its own imports.
     fn retain(&self, plan: &WriterChecks<'_>, writer: TypedWriter) -> Result<(), RegistryError> {
-        let winner = self.resolved.get_or_init(|| Box::new(plan.receipt(writer)));
-        if let Some(progress) = self.progress.get() {
-            *lock(progress) = RecoveryProgress {
-                finished: true,
+        // A cancelled peer can expire this plan's ID lease just before
+        // publication. Never discard the deferred comparison for that plan.
+        let progress = self.progress.get().map(|p| lock(p));
+        if progress.as_ref().is_some_and(|p| p.deferred.is_some()) {
+            plan.proof.check().map_err(stale_pin)?;
+        }
+        let winner = self.resolved.get_or_init(|| Arc::new(plan.receipt(writer)));
+        if let Some(mut progress) = progress {
+            *progress = RecoveryProgress {
+                winner: Some(winner.clone()),
                 ..Default::default()
             };
         }
@@ -234,10 +343,7 @@ impl RegistryClient {
             .get(key)
             .is_some_and(|state| state.disputed)
         {
-            return Err(stale_pin(RegistryError::WriterConflict(format!(
-                "schema ID {}",
-                key.1
-            ))));
+            return Err(stale_id(key.1));
         }
         Ok(())
     }
@@ -249,7 +355,7 @@ impl RegistryClient {
         require_undisputed: bool,
     ) -> Result<(), RegistryError> {
         let conflict = || RegistryError::WriterConflict(format!("schema ID {}", key.1));
-        let numeric = {
+        let (numeric, post) = {
             let known = lock(&self.protected_inputs);
             let Some(state) = known.numeric.get(key) else {
                 return Ok(());
@@ -261,15 +367,21 @@ impl RegistryClient {
             {
                 return Err(conflict());
             }
-            known.comparison_writer(key)
+            let post = state
+                .documents
+                .as_ref()
+                .and_then(|docs| docs.post.get())
+                .cloned();
+            (known.comparison_writer(key), post)
         };
-        // A standalone file digest cannot vouch for a later ID spelling
-        // under a parent's URI. Always compare the document when available.
-        if numeric.is_none_or(|other| writer.matches(&key.0, other.binding())) {
-            Ok(())
-        } else {
-            Err(conflict())
+        // Compare outside the lock. A POST at another subject can be the
+        // only disclosure of a rewrite, even before the first ID GET.
+        if !writer.standalone() && post.is_some_and(|p| p.restricts(&key.0, writer.binding()))
+            || numeric.is_some_and(|other| !writer.matches(&key.0, other.binding()))
+        {
+            return Err(conflict());
         }
+        Ok(())
     }
 
     // A GUID reply can use the same short Avro name as a numeric GET. A
@@ -332,7 +444,7 @@ impl RegistryClient {
             }
         }
 
-        let guid = match &receipt.owner {
+        let mut guid = match &receipt.owner {
             Some(DependencyWatch::Writer { evidence, .. }) => {
                 evidence.value().map_err(stale_pin)?
             }
@@ -341,7 +453,12 @@ impl RegistryClient {
         if let Some(guid) = guid {
             resolve |= self.cold_guid_alias(&key.0, &receipt.writer, guid)?;
         }
-        if !resolve && proof.progress.get().is_none_or(|p| lock(p).seen.is_empty()) {
+        if !resolve
+            && proof.progress.get().is_none_or(|p| {
+                let p = lock(p);
+                p.seen.is_empty() && p.deferred.is_none()
+            })
+        {
             receipt.check(self)?;
             return Ok((binding, proof));
         }
@@ -356,13 +473,23 @@ impl RegistryClient {
             *global = None;
         }
         let progress = proof.progress.get_or_init(Default::default);
-        {
+        let deferred = {
             let progress = lock(progress);
             progress.pins.check().map_err(stale_pin)?;
             plan.incomplete.retain(|key, watch| {
                 !matches!(watch, DependencyWatch::Cold(_))
                     || !matches!(progress.seen.get(key), Some(DependencyWatch::Writer { .. }))
             });
+            progress.deferred.clone()
+        };
+        if let Some(retry) = &deferred {
+            let updated = retry.restore(&mut plan, &key)?;
+            if updated != guid
+                && let Some(guid) = updated
+            {
+                self.cold_guid_alias(&key.0, &receipt.writer, guid)?;
+            }
+            guid = updated;
         }
         plan.check_proof()?;
         plan.recovery = Some(progress.clone());
@@ -375,6 +502,11 @@ impl RegistryClient {
             plan.imports.clone(),
             receipt.writer.standalone(),
         );
+        if let Some(retry) = deferred
+            && !retry.agrees(&key.0, &writer)
+        {
+            return Err(stale_id(key.1));
+        }
         if let Some(owner) = &mut plan.owner {
             owner.attach_global(&key.0, writer.clone())?;
         }
@@ -490,6 +622,12 @@ impl WriterChecks<'_> {
     /// under a parent's retrieval URI rather than the writer root.
     pub fn require_portable(&mut self, subject: &Subject) {
         self.dependencies.insert(subject.clone());
+    }
+
+    fn submission_pin(&self, subject: &Subject, id: i32, schema: &NewSchema) -> Pin {
+        let mut pin = Pin::new(id, schema.schema_type, &schema.schema, &schema.references);
+        pin.standalone = !self.dependencies.contains(subject);
+        pin
     }
 
     // A detached dependency is a hard writer error. In particular a miss
@@ -818,7 +956,7 @@ impl WriterChecks<'_> {
             // when no lookup is requested to recover the version.
             self.proof.root = Some(unversioned);
         }
-        let mut pin = Pin::new(r.id, schema.schema_type, &schema.schema, &schema.references);
+        let mut pin = self.submission_pin(subject, r.id, schema);
         let destination = r
             .version
             .map_or_else(|| subject.qualified(), |v| format!("{subject}@{v}"));
@@ -832,8 +970,8 @@ impl WriterChecks<'_> {
                 &binding,
                 r.version,
                 pin,
-                (r.writer_evidence(), schema),
-                &comparison,
+                (r.writer_evidence(), schema, r.guid.is_some()),
+                Some(&comparison),
                 &destination,
             )
             .await?;
@@ -974,6 +1112,18 @@ impl WriterChecks<'_> {
         if matches!(reply, Err(RegistryError::WriterConflict(_))) {
             return reply;
         }
+        // A peer may have filled our cold watches while this lookup was
+        // pending. Replay its verified graph against this plan, retaining
+        // both sets of structural pins. Unrelated disclosures still fail.
+        if self.recovery.is_some()
+            && let Some(proof) = registered
+            && let Some(winner) = proof.resolved.get()
+        {
+            self.proof.check().map_err(stale_pin)?;
+            winner.check(self.reg)?;
+            self.proof.extend(winner.pins.clone());
+            self.check_recovery(proof)?;
+        }
         // Check even a miss: a stale lookup must never trigger registration.
         self.check_reply(&binding, reply.as_ref().ok().map(|r| r.version))?;
         if let Err(error) = &reply {
@@ -982,13 +1132,15 @@ impl WriterChecks<'_> {
         }
         let found = reply?;
         let destination = format!("{subject}@{}", found.version);
-        let mut pin = Pin::new(
-            found.id,
-            schema.schema_type,
-            &schema.schema,
-            &schema.references,
-        );
+        let mut pin = self.submission_pin(subject, found.id, schema);
         if let Some(r) = registered {
+            // A fresh lookup plan must not relax the original import contract.
+            pin.standalone &= r.submitted.writer.standalone();
+            // A previous lookup may have established a GUID even when
+            // neither the original POST nor a fresh ID GET supplies it.
+            if let Some(DependencyWatch::Writer { evidence, .. }) = &r.current().owner {
+                pin.guid = evidence.known;
+            }
             pin.guid(r.guid.as_deref(), &destination)?;
         }
         pin.guid(found.guid.as_deref(), &destination)?;
@@ -1004,8 +1156,9 @@ impl WriterChecks<'_> {
                         references: Some(&found.references),
                     },
                     schema,
+                    found.guid.is_some(),
                 ),
-                &mutation::PendingNumeric::new(self.reg),
+                None,
                 &destination,
             )
             .await;
@@ -1042,12 +1195,11 @@ impl WriterChecks<'_> {
         binding: &VersionBinding<'_>,
         version: Option<i32>,
         mut pin: Pin,
-        (reported, schema): (WriterEvidence<'_>, &NewSchema),
-        comparison: &mutation::PendingNumeric,
+        (reported, schema, has_guid): (WriterEvidence<'_>, &NewSchema, bool),
+        comparison: Option<&mutation::PendingNumeric>,
         destination: &str,
     ) -> Result<TypedWriter, RegistryError> {
         let subject = binding.subject;
-        pin.standalone = !self.dependencies.contains(subject);
         if let Some(previous) = version.and_then(|v| self.pins.get(&(subject.clone(), v)))
             && previous.text == pin.text
             && previous.kind == pin.kind
@@ -1064,48 +1216,47 @@ impl WriterChecks<'_> {
         // A new destination can still disclose a writer for an existing ID.
         // Hold that document across compilation, not the numeric cache lock.
         let key = (subject.context.clone(), pin.id);
-        let reg = self.reg;
-        let numeric_snapshot = || {
-            let known = lock(&reg.protected_inputs);
-            let guid = known
-                .cached_guid(&key)
-                .or_else(|| known.numeric.get(&key)?.verified);
-            (known.comparison_writer(&key), known.revision(&key), guid)
-        };
-        let (numeric, revision, guid) = numeric_snapshot();
-        // A refill between HTTP completion and this comparison is not the
-        // writer that the receipt disputed. Never revoke the new generation.
-        if !comparison.current(revision) {
-            return Err(RegistryError::WriterConflict(destination.into()));
-        }
-        let dispute = || {
-            lock(&self.reg.protected_inputs).dispute_numeric(&key, revision);
-            if let Some(number) = version {
-                binding.dispute(number);
+        let reported_guid = pin.guid.filter(|_| has_guid);
+        let (numeric, revision, guid, disclosure) = {
+            let mut known = lock(&self.reg.protected_inputs);
+            let revision = known.revision(&key);
+            // Never hand the HTTP observer's comparison to a replacement ID.
+            if comparison.is_some_and(|post| !post.handoff(revision)) {
+                return Err(RegistryError::WriterConflict(destination.into()));
             }
+            let (numeric, guid, disclosure) = known.post_numeric(&key, &reported);
+            if guid.zip(reported_guid).is_none_or(|(a, b)| a == b)
+                && disclosure != Disclosure::Conflict
+            {
+                known.note_post(&key, reported_guid.or(guid), &reported, disclosure);
+            }
+            (numeric, revision, guid, disclosure)
         };
-        let disclosure = numeric
-            .as_ref()
-            .map(|writer| reported.compare(&subject.context, writer.binding()));
-        if disclosure == Some(Disclosure::Unverified) {
-            comparison.arm(&key, revision);
-        }
-        if guid.zip(pin.guid).is_some_and(|(a, b)| a != b)
-            || disclosure == Some(Disclosure::Conflict)
-        {
-            dispute();
+        // Take over the HTTP observer's guard, even for an empty cache. A
+        // first publication during any await leaves the revision unchanged.
+        let mut pending = LiveComparison {
+            inputs: &self.reg.protected_inputs,
+            request: &binding.request,
+            version,
+            claim: slot,
+            key: &key,
+            revision,
+            reported: &reported,
+            guid: reported_guid,
+            recovery: self.recovery.clone(),
+            slot_alias: None,
+            id_alias: None,
+            finished: false,
+        };
+        if guid.zip(pin.guid).is_some_and(|(a, b)| a != b) || disclosure == Disclosure::Conflict {
             return Err(RegistryError::WriterConflict(destination.into()));
         }
-        // A GUID inferred from an earlier version observation is not a new
-        // claim from this reply, even if it is useful for verification.
-        let reported_guid = pin.guid;
-        if let (Some(number), Some(prior), Some(token)) = (version, observed.as_mut(), slot) {
+        if let (Some(number), Some(prior)) = (version, observed.as_mut()) {
             pin.standalone &= prior.scope != JsonScope::Portable;
             // Revoke only a contradiction between registry observations.
             // A request differing from two agreeing replies is not evidence
             // against an already prepared writer.
             if prior.id != pin.id {
-                binding.dispute(number);
                 return Err(RegistryError::WriterConflict(destination.into()));
             }
             let against_slot = reported.compare(
@@ -1115,13 +1266,7 @@ impl WriterChecks<'_> {
             if prior.guid.zip(pin.guid).is_some_and(|(a, b)| a != b)
                 || against_slot == Disclosure::Conflict
             {
-                dispute();
                 return Err(RegistryError::WriterConflict(destination.into()));
-            }
-            // Lookups, including ID-only recovery, have no HTTP observer to
-            // guard an unresolved slot while we fetch imports.
-            if against_slot == Disclosure::Unverified {
-                comparison.arm_slot(&binding.request.versions, number, token);
             }
             if prior.schema_type == SchemaType::Json {
                 // An omitted writer is the caller's text, not a second registry
@@ -1172,57 +1317,11 @@ impl WriterChecks<'_> {
             }),
             numeric.as_ref().map(NumericWriter::binding),
         ];
-        // A failed submission is not evidence against a held writer. Compare
-        // the actual disclosures, including an ID learned during compilation
-        // or while checking an earlier numbered spelling. Never retry a
-        // failed dependency request just to diagnose the original failure.
-        let rejected = async |plan: &Self, error: RegistryError| {
-            let compile = matches!(
-                error,
-                RegistryError::WriterConflict(_) | RegistryError::WriterCompilation(_)
-            );
-            let mut evidence = Disclosure::Compatible;
-            if let Some(prior) = known[0] {
-                evidence = reported.compare(&subject.context, prior);
-                if compile && evidence == Disclosure::Unverified {
-                    evidence = reported
-                        .compare_alias(plan, &subject.context, prior, schema)
-                        .await;
-                }
-            }
-            let (current, current_revision, guid) = numeric_snapshot();
-            if current_revision != revision {
-                return error;
-            }
-            if guid.zip(reported_guid).is_some_and(|(a, b)| a != b) {
-                evidence = Disclosure::Conflict;
-            }
-            if evidence != Disclosure::Conflict
-                && let Some(other) = current.as_ref().map(NumericWriter::binding)
-            {
-                let mut against_id = reported.compare(&subject.context, other);
-                if against_id == Disclosure::Unverified {
-                    comparison.arm(&key, revision);
-                    if compile {
-                        against_id = reported
-                            .compare_alias(plan, &subject.context, other, schema)
-                            .await;
-                    }
-                }
-                evidence = evidence.max(against_id);
-            }
-            match evidence {
-                Disclosure::Conflict => dispute(),
-                Disclosure::Unverified => {}
-                Disclosure::Compatible | Disclosure::StandaloneOnly => comparison.resolved(),
-            }
-            error
-        };
         if let Err(error) = self
             .check_submission(binding, version, &mut pin, known, response, destination)
             .await
         {
-            return Err(rejected(self, error).await);
+            return Err(pending.rejected(self, schema, error).await);
         }
         self.check(binding, version)?;
         let typed = TypedWriter::new(
@@ -1234,9 +1333,14 @@ impl WriterChecks<'_> {
         // numeric slot without changing its lease. Check the new document
         // before publishing a version, using the same imports as the POST.
         if let Err(error) = self.reg.check_receipt_writer(&key, &typed, false) {
-            return Err(rejected(self, error).await);
+            return Err(pending.rejected(self, schema, error).await);
         }
-        comparison.resolved();
+        if numeric.is_some() {
+            pending.id_alias = Some(Disclosure::Compatible);
+        }
+        if observed.is_some() {
+            pending.slot_alias = Some(Disclosure::Compatible);
+        }
         // A POST can be the first claim for this GUID, including a partial
         // receipt. Compare the validated submission without certifying it.
         if let Some(owner) = &mut self.owner {
@@ -1310,10 +1414,11 @@ impl WriterChecks<'_> {
             if (read_back || pin.guid != checked_guid)
                 && let Err(error) = self.reg.check_receipt_writer(&key, &typed, false)
             {
-                return Err(rejected(self, error).await);
+                return Err(pending.rejected(self, schema, error).await);
             }
         }
         self.check(binding, version)?;
+        pending.finished = true;
         self.remember(subject, version, pin);
         Ok(typed)
     }
@@ -1654,6 +1759,174 @@ impl WriterChecks<'_> {
     }
 }
 
+// A failed or interrupted submission says nothing about the registry. Keep
+// the actual reply across every await, including diagnostic comparisons,
+// and reconcile it with the still-current ID and version on every exit.
+struct LiveComparison<'a> {
+    inputs: &'a Mutex<ProtectedInputs>,
+    request: &'a VersionRequest,
+    version: Option<i32>,
+    claim: Option<Weak<()>>,
+    key: &'a LocalId,
+    revision: u64,
+    reported: &'a WriterEvidence<'a>,
+    guid: Option<Uuid>,
+    recovery: Option<Arc<Mutex<RecoveryProgress>>>,
+    slot_alias: Option<Disclosure>,
+    id_alias: Option<Disclosure>,
+    finished: bool,
+}
+
+impl LiveComparison<'_> {
+    fn current(&self, versions: &VersionStore, n: i32) -> bool {
+        self.request.current(versions, n)
+            && self.claim.as_ref().is_none_or(|claim| {
+                versions
+                    .entries
+                    .get(&n)
+                    .is_some_and(|entry| claim.ptr_eq(&Arc::downgrade(&entry.claim)))
+            })
+    }
+
+    async fn rejected(
+        &mut self,
+        plan: &WriterChecks<'_>,
+        schema: &NewSchema,
+        error: RegistryError,
+    ) -> RegistryError {
+        // Never repeat a failed import request just to diagnose the failure.
+        if !matches!(
+            error,
+            RegistryError::WriterConflict(_) | RegistryError::WriterCompilation(_)
+        ) {
+            return error;
+        }
+        let context = &self.key.0;
+        let slot = self.version.and_then(|n| {
+            let versions = lock(&self.request.versions);
+            let entry = versions.entries.get(&n)?;
+            (self.current(&versions, n) && entry.agrees(self.key.1, self.guid))
+                .then(|| (entry.observed(), Arc::downgrade(&entry.claim)))
+        });
+        if let Some((prior, claim)) = slot {
+            self.claim = Some(claim);
+            let other = (
+                prior.schema_type,
+                prior.schema.as_ref(),
+                prior.references.as_ref(),
+            );
+            if self.reported.compare(context, other) == Disclosure::Unverified {
+                self.slot_alias = Some(
+                    self.reported
+                        .compare_alias(plan, context, other, schema)
+                        .await,
+                );
+            }
+        }
+        let current = {
+            let known = lock(self.inputs);
+            if known.revision(self.key) != self.revision
+                || matches!(
+                    self.slot_alias,
+                    Some(Disclosure::Conflict | Disclosure::Unverified)
+                )
+            {
+                return error;
+            }
+            known.comparison_writer(self.key)
+        };
+        if let Some(other) = current.as_ref().map(NumericWriter::binding)
+            && self.reported.compare(context, other) == Disclosure::Unverified
+        {
+            self.id_alias = Some(
+                self.reported
+                    .compare_alias(plan, context, other, schema)
+                    .await,
+            );
+        }
+        error
+    }
+}
+
+impl Drop for LiveComparison<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut versions = self.version.map(|_| lock(&self.request.versions));
+        let number = self.version.filter(|&n| {
+            versions
+                .as_ref()
+                .is_some_and(|store| self.current(store, n))
+        });
+        let mut slot = Disclosure::Compatible;
+        let mut changed_id = false;
+        if let Some(entry) = number.and_then(|n| versions.as_mut()?.entries.get_mut(&n)) {
+            changed_id = entry.id != self.key.1;
+            if !changed_id {
+                let prior = entry.observed();
+                slot = if !entry.agrees(self.key.1, self.guid) {
+                    Disclosure::Conflict
+                } else {
+                    self.reported.compare(
+                        &self.key.0,
+                        (prior.schema_type, &prior.schema, &prior.references),
+                    )
+                };
+                if slot == Disclosure::Unverified {
+                    slot = self.slot_alias.unwrap_or(slot);
+                }
+                if slot == Disclosure::StandaloneOnly {
+                    entry.set_scope(JsonScope::StandaloneOnly);
+                }
+            }
+        }
+        let mut known = lock(self.inputs);
+        let mut id = Disclosure::Compatible;
+        if known.revision(self.key) == self.revision {
+            let (_, guid, numeric) = known.post_numeric(self.key, self.reported);
+            id = if guid.zip(self.guid).is_some_and(|(a, b)| a != b) || slot == Disclosure::Conflict
+            {
+                Disclosure::Conflict
+            } else if numeric == Disclosure::Unverified {
+                self.id_alias.unwrap_or(numeric)
+            } else {
+                numeric
+            };
+            match id {
+                Disclosure::Conflict => known.dispute_numeric(self.key, self.revision),
+                Disclosure::Unverified if self.recovery.is_none() => {
+                    known.expire_numeric(self.key);
+                }
+                Disclosure::StandaloneOnly => {
+                    known.note_post(self.key, self.guid.or(guid), self.reported, id)
+                }
+                _ => {}
+            }
+        }
+        if let Some((versions, n)) = versions.as_mut().zip(number) {
+            if changed_id || id == Disclosure::Conflict || slot == Disclosure::Conflict {
+                versions.invalidate(n, VersionChange::ConflictingPost);
+            } else if slot == Disclosure::Unverified {
+                versions.invalidate(n, VersionChange::ConflictingGets);
+            }
+        }
+        drop(known);
+        drop(versions);
+        if id == Disclosure::Unverified
+            && let Some(progress) = &self.recovery
+        {
+            lock(progress).expire(
+                self.inputs,
+                self.key,
+                self.revision,
+                self.reported,
+                self.guid,
+            );
+        }
+    }
+}
+
 impl WriterEvidence<'_> {
     // Only the registry document's own bindings can establish equivalence.
     // A missing child or an unparseable spelling proves neither outcome.
@@ -1954,6 +2227,10 @@ pub(crate) fn same_bindings(context: &str, a: &[Reference], b: &[Reference]) -> 
 // failed URL, but never let optional recovery treat it as an unavailable GET.
 fn stale_pin(source: RegistryError) -> RegistryError {
     RegistryError::WriterReference(Box::new(source))
+}
+
+fn stale_id(id: i32) -> RegistryError {
+    stale_pin(RegistryError::WriterConflict(format!("schema ID {id}")))
 }
 
 fn reference_error(mut source: RegistryError) -> RegistryError {

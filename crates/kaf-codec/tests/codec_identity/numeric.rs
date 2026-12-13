@@ -5,6 +5,7 @@
 //! retired version as the control. Every control uses valid writers.
 use super::*;
 use kaf_codec::{Encoder, EncoderOptions, RegistryError};
+use kaf_testkit::registry::response_gate;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An ID-only encoder (no GUID on the wire) and decoder.
@@ -359,10 +360,12 @@ type Hold = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Avro `int` as ID 7. Its numeric document has the GUID `numeric`. Each
 /// owner subject (same ID and writer) shows its GUID once set; `post_id`
 /// makes a lookup POST answer with another ID. ID 2 is Avro `string` with
-/// GUID A, whose global GUID endpoint is denied. `armed` makes the next read
-/// of any `latest` wait in `hold`.
+/// GUID A. By default all global GUID endpoints are denied. `hold` gates
+/// an explicit global A response or an `armed` read of `latest`.
 struct Leaf {
     numeric: Guid,
+    global_a: Option<Value>,
+    deny_id: Arc<AtomicBool>,
     owners: Vec<(&'static str, Guid)>,
     protected: Option<&'static str>,
     // Same subject, version and writer, without GUID or contract metadata.
@@ -375,6 +378,8 @@ struct Leaf {
 fn leaf(numeric: Option<&'static str>, owners: &[&'static str]) -> Leaf {
     Leaf {
         numeric: guid(numeric),
+        global_a: None,
+        deny_id: Arc::default(),
         owners: owners.iter().map(|n| (*n, guid(None))).collect(),
         protected: None,
         partial: Arc::default(),
@@ -397,6 +402,8 @@ impl Leaf {
 
     async fn serve(&self) -> Mock {
         let (numeric, owners) = (self.numeric.clone(), self.owners.clone());
+        let global_a = self.global_a.clone();
+        let deny_id = self.deny_id.clone();
         let (protected, post_id) = (self.protected, self.post_id.clone());
         let partial = self.partial.clone();
         let (armed, hold) = (self.armed.clone(), self.hold.clone());
@@ -418,15 +425,23 @@ impl Leaf {
                 with_guid(doc, guid)
             };
             match (method, path, owner) {
-                ("GET", "/schemas/ids/7", _) => {
+                ("GET", "/schemas/ids/7", _) if !deny_id.load(Ordering::SeqCst) => {
                     ok(with_guid(json!({"schema":"\"int\""}), read(&numeric)))
                 }
                 ("GET", "/schemas/ids/2", _) => ok(json!({"schema":"\"string\"","guid":GUID_A})),
-                ("GET", p, _) if p.starts_with("/schemas/guids/") => (
-                    403,
-                    r#"{"error_code":40301,"message":"denied"}"#.into(),
-                    vec![],
-                ),
+                ("GET", p, _) if p.starts_with("/schemas/guids/") || p == "/schemas/ids/7" => {
+                    if let Some(reply) = &global_a
+                        && p.ends_with(GUID_A)
+                    {
+                        hold();
+                        return ok(reply.clone());
+                    }
+                    (
+                        403,
+                        r#"{"error_code":40301,"message":"denied"}"#.into(),
+                        vec![],
+                    )
+                }
                 ("GET", p, Some((name, g)))
                     if read(g).is_some() && (p.ends_with("/latest") || p.ends_with("/1")) =>
                 {
@@ -534,8 +549,6 @@ async fn another_owner_of_an_imported_id_cannot_collide_with_the_parent() {
 /// still holds it; a fresh codec must already ignore the detached owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_subject_is_ignored_while_another_request_still_holds_it() {
-    use kaf_testkit::registry::response_gate;
-
     let (gate, hold) = response_gate();
     let mut world = leaf(Some(GUID_A), &["u"]);
     world.hold = Arc::new(hold);
@@ -779,6 +792,143 @@ async fn a_rejected_lookup_keeps_the_cached_owner_guid() {
             world.partial_get(&reg, &s, Version::Latest).await;
             held.check(false).await;
         }
+    }
+}
+
+/// Both inspection and codecs must see the remaining version claim. Only
+/// its retirement can release the ID, not another read of the same ID.
+async fn retire_veto(reg: &Arc<RegistryClient>, subject: &Subject) {
+    let err = reg.schema_by_id(".", LEAF_ID).await.unwrap_err();
+    assert!(
+        matches!(&err, RegistryError::WriterConflict(s) if s == "schema GUID"),
+        "{err}"
+    );
+    let (enc, dec) = id_codecs(reg);
+    assert_conflict(&leaf_encode(&enc).await.unwrap_err());
+    assert_conflict(&leaf_decode(&dec).await.unwrap_err());
+    reg.delete_version(subject, Version::Number(1), false)
+        .await
+        .unwrap();
+}
+
+/// The global GET may still discover protection for A, but the local
+/// mismatch is already conclusive. A failed global read alone, though,
+/// cannot disprove the version's claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_guid_disproof_precedes_the_global_reply() {
+    for (numeric, cancel) in [
+        (Some(GUID_B), false),
+        (Some(GUID_B), true),
+        (Some(GUID_A), false),
+        (None, false),
+    ] {
+        let mismatch = numeric == Some(GUID_B);
+        let (gate, hold) = response_gate();
+        let mut world = leaf(numeric, &["v"]);
+        *world.owner("v").lock().unwrap() = Some(GUID_A);
+        world.global_a = Some(json!({"schema":"\"int\"","guid":GUID_C}));
+        world.hold = Arc::new(hold);
+        world.protected = mismatch.then_some("v");
+        let server = world.serve().await;
+        let reg = client(&server);
+        let (enc, dec) = id_codecs(&reg);
+        let selector = SchemaSelector::parse("v@1", None).unwrap();
+        let global = format!("/schemas/guids/{GUID_A}");
+        let mut pending = Box::pin(enc.resolve("t", &selector, false, None));
+        tokio::select! {
+            () = gate.started() => {}
+            result = &mut pending => panic!("missing global protection check: {result:?}"),
+        }
+        if mismatch {
+            // B is already usable, but protection reported by v survives.
+            let read = reg.schema_by_id(".", LEAF_ID).await.unwrap();
+            assert_eq!(read.guid.as_deref(), Some(GUID_B));
+            assert_eq!(leaf_decode(&dec).await.unwrap(), json!("<encrypted>"));
+        }
+        if cancel {
+            drop(pending);
+            gate.release();
+        } else {
+            gate.release();
+            let err = pending.await.unwrap_err();
+            assert!(err.to_string().contains("mismatched schema GUIDs"), "{err}");
+            if !mismatch {
+                assert!(
+                    matches!(err.registry(), Some(RegistryError::InvalidResponse { url, .. })
+                    if url.ends_with(&global)),
+                    "{err}"
+                );
+            }
+        }
+
+        *world.numeric.lock().unwrap() = Some(GUID_B);
+        let v = Subject::new("v");
+        world.partial_get(&reg, &v, Version::Latest).await;
+        if !mismatch {
+            retire_veto(&reg, &v).await;
+        }
+        let read = reg.schema_by_id(".", LEAF_ID).await.unwrap();
+        assert_eq!(read.guid.as_deref(), Some(GUID_B));
+        leaf_encode(&enc).await.unwrap();
+        let expected = if mismatch {
+            json!("<encrypted>")
+        } else {
+            json!(5)
+        };
+        assert_eq!(leaf_decode(&dec).await.unwrap(), expected);
+        assert_eq!(server.recorded.count("GET", &global), 1);
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+    }
+}
+
+/// Both selectors saw v@1 claiming A for an int. Neither saw the numeric
+/// document, so its revision cannot fence the slower selector's withdrawal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_selector_cannot_withdraw_a_renewed_guid_on_the_same_slot() {
+    for numeric in [GUID_B, GUID_C] {
+        let (gate, hold) = response_gate();
+        let mut world = leaf(Some(numeric), &["v"]);
+        world.deny_id.store(true, Ordering::SeqCst);
+        *world.owner("v").lock().unwrap() = Some(GUID_A);
+        world.global_a = Some(json!({"schema":"\"string\"","guid":GUID_A}));
+        world.hold = Arc::new(hold);
+        let server = world.serve().await;
+        let reg = client(&server);
+        let (enc, _) = id_codecs(&reg);
+        let selector = SchemaSelector::parse("v@1", None).unwrap();
+        let v = Subject::new("v");
+        let (late, first) = tokio::join!(enc.resolve("t", &selector, false, None), async {
+            gate.started().await;
+            let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
+            // Only the first withdrawal makes room for B. No deletion or
+            // numeric refill separates it from the late failure.
+            *world.owner("v").lock().unwrap() = Some(GUID_B);
+            reg.version(&v, Version::Latest, false).await.unwrap();
+            gate.release();
+            err
+        });
+        for err in [first, late.unwrap_err()] {
+            assert!(
+                err.to_string().contains("conflicting writer schemas"),
+                "{err}"
+            );
+        }
+        assert_eq!(server.recorded.count("GET", "/subjects/v/versions/1"), 1);
+        assert_eq!(
+            server
+                .recorded
+                .count("GET", &format!("/schemas/guids/{GUID_A}")),
+            2
+        );
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 2);
+        world.deny_id.store(false, Ordering::SeqCst);
+        if numeric != GUID_B {
+            retire_veto(&reg, &v).await;
+        }
+        let read = reg.schema_by_id(".", LEAF_ID).await.unwrap();
+        assert_eq!(read.guid.as_deref(), Some(numeric));
+        leaf_encode(&enc).await.unwrap();
+        assert_eq!(server.recorded.count("GET", "/schemas/ids/7"), 3);
     }
 }
 

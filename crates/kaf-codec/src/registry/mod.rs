@@ -925,13 +925,6 @@ impl VersionRequest {
         }
         Some(removed)
     }
-
-    fn dispute(&self, number: i32) {
-        let mut versions = lock(&self.versions);
-        if self.current(&versions, number) {
-            versions.invalidate(number, VersionChange::ConflictingPost);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1056,12 +1049,60 @@ struct NumericPin {
     import: Option<Arc<NumericImport>>,
 }
 
+// A POST can be the first document for an ID or GUID. Keep its actual
+// spelling only for import checks: it neither satisfies a GET nor certifies
+// the caller's (possibly different) writer.
+struct JsonDisclosure {
+    context: Arc<str>,
+    text: Arc<str>,
+    references: Option<Arc<[Reference]>>,
+}
+
+impl fmt::Debug for JsonDisclosure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonDisclosure").finish_non_exhaustive()
+    }
+}
+
+impl JsonDisclosure {
+    fn restricts(
+        &self,
+        context: &str,
+        (kind, text, refs): (SchemaType, &str, &[Reference]),
+    ) -> bool {
+        kind == SchemaType::Json && self.restricts_json(context, text, Some(refs))
+    }
+
+    fn restricts_post(&self, other: &Self) -> bool {
+        self.restricts_json(&other.context, &other.text, other.references.as_deref())
+    }
+
+    // Only compare bindings that both replies supplied. Never substitute
+    // a caller's references for an omission in a registration receipt.
+    fn restricts_json(&self, context: &str, text: &str, refs: Option<&[Reference]>) -> bool {
+        self.text.as_ref() != text
+            && self
+                .references
+                .as_deref()
+                .zip(refs)
+                .is_none_or(|(a, b)| identity::same_imports(&self.context, a, context, b))
+            && WriterEvidence {
+                kind: Some(SchemaType::Json),
+                text: Some(&self.text),
+                references: None,
+            }
+            .compare(context, (SchemaType::Json, text, &[]))
+                == mutation::Disclosure::StandaloneOnly
+    }
+}
+
 // Accepted spellings already agree as standalone writers. Only JSON can
 // distinguish that from import equivalence. Keep a single immutable witness
 // and record if any spelling in this revision requires the standalone base.
 #[derive(Default, Debug)]
 struct NumericDocuments {
     first: OnceLock<NumericWriter>,
+    post: OnceLock<Arc<JsonDisclosure>>,
     standalone_only: AtomicBool,
 }
 
@@ -1070,6 +1111,7 @@ struct NumericImport {
     context: Arc<str>,
     expected: TypedWriter,
     matches: OnceLock<bool>,
+    post_restricts: OnceLock<bool>,
 }
 
 impl NumericPin {
@@ -1078,6 +1120,7 @@ impl NumericPin {
             context: context.clone(),
             expected: expected.clone(),
             matches: Default::default(),
+            post_restricts: Default::default(),
         }));
     }
 
@@ -1087,14 +1130,19 @@ impl NumericPin {
             return Err(conflict());
         }
         if let Some(import) = &self.import
-            && let Some(first) = self.documents.first.get()
+            && (self.documents.standalone_only.load(Ordering::Acquire)
+                || self.documents.first.get().is_some_and(|first| {
+                    !import
+                        .matches
+                        .get_or_init(|| import.expected.matches(&import.context, first.binding()))
+                })
+                || self.documents.post.get().is_some_and(|post| {
+                    *import
+                        .post_restricts
+                        .get_or_init(|| post.restricts(&import.context, import.expected.binding()))
+                }))
         {
-            let agrees = import
-                .matches
-                .get_or_init(|| import.expected.matches(&import.context, first.binding()));
-            if !agrees || self.documents.standalone_only.load(Ordering::Acquire) {
-                return Err(conflict());
-            }
+            return Err(conflict());
         }
         Ok(())
     }
@@ -2141,10 +2189,6 @@ impl VersionBinding<'_> {
         Ok(())
     }
 
-    fn dispute(&self, version: i32) {
-        self.request.dispute(version);
-    }
-
     // The registry has contradicted this pin only as an import. Expire
     // prepared parents, not standalone readers, even if the POST is rejected.
     fn restrict_to_root(&self, version: i32) {
@@ -2270,8 +2314,8 @@ impl VersionBinding<'_> {
         Ok(None)
     }
 
-    // Snapshot the document and its cancellation token together. A stale
-    // POST must not arm a comparison against a replacement slot.
+    // Snapshot the document and its claim together. Even an unchanged
+    // version slot can lose and renew a GUID while verification is pending.
     fn observed(
         &self,
         version: i32,
@@ -2281,7 +2325,7 @@ impl VersionBinding<'_> {
         Ok(versions
             .entries
             .get(&version)
-            .map(|entry| (entry.observed(), entry.token(false))))
+            .map(|entry| (entry.observed(), Arc::downgrade(&entry.claim))))
     }
 
     // Called after the submitted and returned writers (including normalized
@@ -2510,6 +2554,11 @@ impl NumericAuthority {
                 docs.standalone_only.store(true, Ordering::Release);
             }
         } else {
+            if let Some(post) = docs.post.get()
+                && post.restricts(&post.context, document.binding())
+            {
+                docs.standalone_only.store(true, Ordering::Release);
+            }
             let _ = docs.first.set(document);
         }
     }
@@ -4167,6 +4216,11 @@ impl RegistryClient {
         })?;
         if known.numeric_conflict(&key, guid, writer, &schema, None) {
             return Err(self.numeric_conflict(id));
+        }
+        if schema.schema_type == SchemaType::Json
+            && let Some(global) = guid.and_then(|g| known.global.get(&g))
+        {
+            global.observe_numeric(&key.0, &schema);
         }
         // An omitted GUID cannot retract one already published by a peer.
         // Even a reply that cannot replace the cache supplies a spelling.

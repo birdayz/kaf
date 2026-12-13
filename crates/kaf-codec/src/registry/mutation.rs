@@ -240,66 +240,54 @@ struct Registration {
     exited: Arc<tokio::sync::Notify>,
 }
 
-// The HTTP observer may hand an unresolved comparison to a live writer
-// plan. Keep the guard through early errors and cancellation of that plan.
+// A registration's HTTP observer runs before the live plan can check its
+// own pins. Transfer only the original revision; until then, an early exit
+// must retire unresolved observations, not agreeing IDs or renewed claims.
 pub(super) struct PendingNumeric {
     inputs: Arc<Mutex<ProtectedInputs>>,
-    unresolved: Mutex<Option<(LocalId, u64)>>,
-    // The cached numbered document the reply could not be compared with yet.
-    slot: Mutex<Option<(SubjectVersions, i32, Weak<()>)>>,
+    response: Mutex<Option<PendingPost>>,
+}
+
+struct PendingPost {
+    revision: u64,
+    unresolved: Option<LocalId>,
+    slot: Option<(VersionRequest, i32, Weak<()>)>,
 }
 
 impl PendingNumeric {
     pub(super) fn new(client: &RegistryClient) -> Self {
         Self {
             inputs: client.protected_inputs.clone(),
-            unresolved: Mutex::default(),
-            slot: Mutex::default(),
+            response: Mutex::default(),
         }
     }
 
-    // Remember one unchanged numbered slot (identified by its token). Only
-    // that very entry is evicted if the comparison is abandoned; a refill or
-    // another subject's slot is never touched.
-    pub(super) fn arm_slot(&self, versions: &SubjectVersions, number: i32, token: Weak<()>) {
-        lock(&self.slot).get_or_insert_with(|| (versions.clone(), number, token));
-    }
-
-    pub(super) fn arm(&self, key: &LocalId, revision: u64) {
-        lock(&self.unresolved).get_or_insert_with(|| (key.clone(), revision));
-    }
-
-    pub(super) fn current(&self, revision: u64) -> bool {
-        lock(&self.unresolved)
-            .as_ref()
-            .is_none_or(|(_, prior)| *prior == revision)
-    }
-
-    pub(super) fn resolved(&self) {
-        lock(&self.unresolved).take();
-        lock(&self.slot).take();
+    pub(super) fn handoff(&self, revision: u64) -> bool {
+        lock(&self.response)
+            .take_if(|p| p.revision == revision)
+            .is_some()
     }
 }
 
 impl Drop for PendingNumeric {
     fn drop(&mut self) {
-        // Take the version lock alone, before the numeric one.
-        let slot = lock(&self.slot).take();
-        if let Some((versions, number, token)) = slot {
-            let mut store = lock(&versions);
-            if store
-                .entries
-                .get(&number)
-                .is_some_and(|entry| Arc::downgrade(&entry.slot).ptr_eq(&token))
+        let Some(pending) = lock(&self.response).take() else {
+            return;
+        };
+        if let Some((request, number, claim)) = pending.slot {
+            let mut store = lock(&request.versions);
+            if request.current(&store, number)
+                && store
+                    .entries
+                    .get(&number)
+                    .is_some_and(|entry| Arc::downgrade(&entry.claim).ptr_eq(&claim))
             {
                 store.invalidate(number, VersionChange::ConflictingGets);
             }
         }
-        let unresolved = lock(&self.unresolved).take();
-        if let Some((key, revision)) = unresolved {
+        if let Some(key) = pending.unresolved {
             let mut known = lock(&self.inputs);
-            // Uncertainty requires a refresh, not a sticky contradiction.
-            if known.revision(&key) == revision {
+            if known.revision(&key) == pending.revision {
                 known.expire_numeric(&key);
             }
         }
@@ -311,7 +299,7 @@ impl Drop for PendingNumeric {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Disclosure {
     Compatible,
-    // Same standalone writer. Only a live plan can restrict its portability.
+    // Same standalone writer, but potentially different under a parent URI.
     StandaloneOnly,
     Unverified,
     Conflict,
@@ -353,6 +341,71 @@ impl WriterEvidence<'_> {
             }
         }
         Disclosure::Unverified
+    }
+}
+
+impl ProtectedInputs {
+    pub(super) fn post_numeric(
+        &self,
+        key: &LocalId,
+        reported: &WriterEvidence<'_>,
+    ) -> (Option<NumericWriter>, Option<Uuid>, Disclosure) {
+        let guid = self
+            .cached_guid(key)
+            .or_else(|| self.numeric.get(key)?.verified);
+        let numeric = self.comparison_writer(key);
+        let disclosure = numeric.as_ref().map_or(Disclosure::Compatible, |writer| {
+            reported.compare(&key.0, writer.binding())
+        });
+        (numeric, guid, disclosure)
+    }
+
+    // Record a registry spelling on the current revision, independently of
+    // whether the caller's submission is accepted or even has a version.
+    pub(super) fn note_post(
+        &mut self,
+        key: &LocalId,
+        guid: Option<Uuid>,
+        reported: &WriterEvidence<'_>,
+        comparison: Disclosure,
+    ) {
+        let Some(text) = reported.text else { return };
+        let kind = reported
+            .kind
+            .or_else(|| {
+                let docs = self.numeric.get(key)?.documents.as_ref()?;
+                docs.first
+                    .get()
+                    .map(|writer| writer.binding().0)
+                    .or_else(|| docs.post.get().map(|_| SchemaType::Json))
+            })
+            .or_else(|| self.global.get(&guid?)?.kind());
+        if kind != Some(SchemaType::Json) && comparison != Disclosure::StandaloneOnly {
+            return;
+        }
+        let docs = self
+            .numeric
+            .entry(key.clone())
+            .or_default()
+            .documents
+            .get_or_insert_default();
+        if comparison == Disclosure::StandaloneOnly {
+            docs.standalone_only.store(true, Ordering::Release);
+        }
+        if docs.first.get().is_some() && guid.is_none() {
+            return;
+        }
+        let json = Arc::new(JsonDisclosure {
+            context: key.0.as_str().into(),
+            text: text.into(),
+            references: reported.references.map(Arc::from),
+        });
+        if docs.first.get().is_none()
+            && docs.post.get_or_init(|| json.clone()).restricts_post(&json)
+        {
+            docs.standalone_only.store(true, Ordering::Release);
+        }
+        self.note_guid_spelling(guid, &json);
     }
 }
 
@@ -451,26 +504,13 @@ impl Registration {
         let slot = number
             .and_then(|n| active.as_ref()?.entries.get(&n))
             .filter(|p| p.id == receipt.id);
-        // A replacement may have arrived while this POST was in flight.
-        // Its writer is evidence for the ID, but not ours to evict.
-        let slot_token = slot.and_then(|p| {
-            self.request
-                .current(active.as_ref()?, number?)
-                .then(|| p.token(false))
-        });
         let prior = slot.map(VersionIdentity::observed);
         // A changed owner alone does not contradict the old numeric ID. A
         // different writer for this ID invalidates even an ID-only selector.
         let key = (context.clone(), receipt.id);
         let mut known = lock(&self.protected_inputs);
-        let cached_guid = known
-            .cached_guid(&key)
-            .or_else(|| known.numeric.get(&key)?.verified);
-        let mut evidence = known
-            .comparison_writer(&key)
-            .map_or(Disclosure::Compatible, |writer| {
-                reported.compare(context, writer.binding())
-            });
+        let (_, cached_guid, numeric) = known.post_numeric(&key, &reported);
+        let mut evidence = numeric;
         let mut slot_unresolved = false;
         if let Some(p) = &prior {
             let against_slot = reported.compare(context, (p.schema_type, &p.schema, &p.references));
@@ -497,11 +537,18 @@ impl Registration {
             }
         } else if detached && evidence != Disclosure::Compatible {
             known.expire_numeric(&key);
-        } else if evidence == Disclosure::Unverified {
-            self.pending.arm(&key, known.revision(&key));
-            if let (true, Some(n), Some(token)) = (slot_unresolved, number, slot_token) {
-                self.pending.arm_slot(&self.request.versions, n, token);
-            }
+        } else if !detached {
+            *lock(&self.pending.response) = Some(PendingPost {
+                revision: known.revision(&key),
+                unresolved: (numeric == Disclosure::Unverified).then(|| key.clone()),
+                slot: slot
+                    .filter(|_| slot_unresolved)
+                    .zip(number)
+                    .map(|(entry, n)| (self.request.clone(), n, Arc::downgrade(&entry.claim))),
+            });
+        }
+        if evidence != Disclosure::Conflict {
+            known.note_post(&key, guid.or(cached_guid), &reported, numeric);
         }
         drop(known);
         if !detached {
@@ -521,16 +568,17 @@ impl Registration {
             }
             return Ok(());
         }
-        if let Some((versions, n)) = active.zip(number) {
+        // The receipt still counts for its ID, but can neither evict nor
+        // enrich a replacement version, even if the subject stayed attached.
+        if let Some((versions, n)) = active.zip(number)
+            && self.request.current(versions, n)
+        {
             if invalid_guid || evidence != Disclosure::Compatible || prior.is_none() {
                 // Fence cold plans and pending reads too. A fresh GET, never
                 // this unverified response, must establish the active writer.
                 versions.invalidate(n, VersionChange::ConflictingGets);
-            } else if self.request.current(versions, n)
-                && let Some(identity) = versions.entries.get_mut(&n)
-            {
-                // Only a disclosed GUID can renew a claim. A detached reply
-                // cannot update a replacement slot or a recreated subject.
+            } else if let Some(identity) = versions.entries.get_mut(&n) {
+                // Only a disclosed GUID can renew a claim.
                 if guid.is_some() {
                     identity.learn_guid(guid);
                     identity.observe_guid(&self.request.attached, context, &self.protected_inputs);

@@ -3,7 +3,7 @@
 //! owner writer usable when the comparison is abandoned or lost a race, and must
 //! not harm an ID that was independently refilled meanwhile.
 use super::*;
-use kaf_testkit::registry::Response;
+use kaf_testkit::registry::{Mock, Response, ResponseGate};
 
 const ID: &str = "/schemas/ids/7";
 const PRICE: &str = "/subjects/price/versions/1";
@@ -11,6 +11,7 @@ const FRESH: &str = "/subjects/fresh/versions";
 const OTHER: &str = "/subjects/other/versions";
 const ORDERS: &str = "/subjects/orders";
 const ORDERS_NEW: &str = "/subjects/orders/versions";
+const FIRST: &str = "/subjects/orders/versions/1";
 
 fn ok(reply: Value) -> Response {
     (200, reply.to_string(), vec![])
@@ -53,7 +54,7 @@ fn cached_order() -> String {
 async fn pending_comparison(
     reply: String,
     hold: impl Fn() -> bool + Send + Sync + 'static,
-) -> (kaf_testkit::registry::Mock, Arc<RegistryClient>) {
+) -> (Mock, Arc<RegistryClient>) {
     let cached = json!({"schema":cached_order(), "references":price_ref()});
     let echo = full("fresh", 7, reply);
     let server = serve_with(move |method, path, _, _| match (method, path) {
@@ -150,7 +151,6 @@ async fn an_abandoned_live_comparison_evicts_only_the_unchanged_numbered_slot() 
 
 async fn check_numbered_comparison(op: &'static str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    const FIRST: &str = "/subjects/orders/versions/1";
     const SECOND: &str = "/subjects/orders/versions/2";
     const OTHER_1: &str = "/subjects/other/versions/1";
     // Both a changed writer and an equivalent alias are unresolved
@@ -291,6 +291,99 @@ async fn check_numbered_comparison(op: &'static str) {
     }
 }
 
+// Hold the POST's first import read, leaving subsequent Price GETs free for
+// the encoder. The POST always returns orders@1, ID 7, with n:int.
+async fn racing_registry(
+    numbered: Value,
+    numeric: &str,
+    guid: Option<&str>,
+) -> (Mock, Encoder, ResponseGate) {
+    let (gate, hold) = response_gate();
+    let mut reply = full("orders", 7, order("int"));
+    let mut doc = json!({"schema":numeric, "references":price_ref()});
+    let id_path = format!("/schemas/ids/{}", numbered["id"]);
+    let global = guid.map(|guid| {
+        reply["guid"] = json!(A);
+        doc["guid"] = json!(guid);
+        format!("/schemas/guids/{guid}")
+    });
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("GET", p) if p == id_path || Some(p) == global.as_deref() => ok(doc.clone()),
+        ("GET", FIRST) => ok(numbered.clone()),
+        ("GET", ORDERS_NEW) => ok(json!([2])),
+        ("GET", PRICE) => {
+            hold();
+            ok(price_doc())
+        }
+        ("POST", ORDERS | ORDERS_NEW) => ok(reply.clone()),
+        _ => (
+            404,
+            r#"{"error_code":40401,"message":"none"}"#.into(),
+            vec![],
+        ),
+    })
+    .await;
+    let enc = Encoder::new(client(&server.url), EncoderOptions::default());
+    (server, enc, gate)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    Accept,
+    Reject,
+    GuidConflict,
+    Cancel,
+}
+
+async fn while_verifying<T>(
+    reg: &RegistryClient,
+    gate: ResponseGate,
+    register: bool,
+    field: Option<&str>,
+    finish: Finish,
+    competing_read: impl Future<Output = T>,
+) -> T {
+    let subject = Subject::new("orders");
+    let file = if let Some(field) = field {
+        let mut schema = submission(field);
+        schema.schema = order(field).replace("shop.Price", "Price");
+        schema
+    } else {
+        // No references: rejection precedes compilation. Price is needed to
+        // compare the actual reply with the earlier numbered GET instead.
+        reg.version(&subject, Version::Number(1), false)
+            .await
+            .unwrap();
+        NewSchema::new(SchemaType::Avro, r#""long""#)
+    };
+    let mut post = Box::pin(async {
+        if register {
+            reg.register(&subject, &file, false).await.map(|r| r.id)
+        } else {
+            reg.lookup(&subject, &file, false).await.map(|r| r.id)
+        }
+    });
+    tokio::select! {
+        done = &mut post => panic!("register={register}: finished before Price: {done:?}"),
+        () = gate.started() => {}
+    }
+    let held = competing_read.await;
+    if finish == Finish::Cancel {
+        drop(post);
+        gate.release();
+    } else {
+        gate.release();
+        match (finish, post.await) {
+            (Finish::Accept, Ok(7)) | (Finish::Reject, Err(RegistryError::WriterConflict(_))) => {}
+            // A GUID conflict can fail the watch before submission comparison.
+            (Finish::GuidConflict, Err(RegistryError::WriterReference(source)))
+                if matches!(source.as_ref(), RegistryError::WriterConflict(_)) => {}
+            (_, result) => panic!("register={register} {finish:?}: {result:?}"),
+        }
+    }
+    held
+}
+
 /// While a lookup or registration resolves the import of a normalized reply,
 /// an encoder reads the same cold ID. If that numeric writer contradicts the
 /// reply, the operation fails and the held writer and the cached ID are
@@ -298,126 +391,183 @@ async fn check_numbered_comparison(op: &'static str) {
 /// caller's own submission was the odd one out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_id_learned_while_a_reply_is_verified_is_checked_before_publication() {
-    // (the ID's own writer, the caller's field type, operation succeeds,
-    // the numeric writer stays valid)
-    let cases = [
-        (order("int"), Some("int"), true, true),
-        (r#""string""#.to_string(), Some("int"), false, false),
-        (order("int"), Some("string"), false, true),
-        (cached_order(), Some("string"), false, true),
+    use Finish::{Accept, Reject};
+    for (numeric, field, finish, survives) in [
+        (order("int"), Some("int"), Accept, true),
+        (r#""string""#.to_string(), Some("int"), Reject, false),
+        (order("int"), Some("string"), Reject, true),
+        (cached_order(), Some("string"), Reject, true),
         // Both comparisons fail. Even agreement between the caller and
         // the ID cannot excuse a contradiction between registry writers.
-        (r#""string""#.to_string(), Some("string"), false, false),
-        (order("string"), Some("string"), false, false),
-        // A submission with no references fails before compilation. The
-        // Price GET now belongs to the comparison with the numbered GET.
-        (order("int"), None, false, true),
-        (order("string"), None, false, false),
-    ];
+        (r#""string""#.to_string(), Some("string"), Reject, false),
+        (order("string"), Some("string"), Reject, false),
+        (order("int"), None, Reject, true),
+        (order("string"), None, Reject, false),
+    ] {
+        check_late_id(&numeric, field, None, finish, survives).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_verification_still_checks_the_newly_learned_id() {
+    // Block either while checking the caller or while reconciling an earlier
+    // version spelling after the caller was already rejected.
+    for field in [Some("int"), None] {
+        check_late_id(&order("int"), field, None, Finish::Cancel, true).await;
+        check_late_id(&order("string"), field, None, Finish::Cancel, false).await;
+    }
+}
+
+/// Both registry documents are identical apart from the GUID. The caller's
+/// n:string fails regardless, so the error alone cannot prove a dispute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_submission_cannot_hide_a_late_guid_conflict() {
+    for (guid, finish) in [
+        (A, Finish::Reject),
+        (B, Finish::GuidConflict),
+        (A, Finish::Cancel),
+        (B, Finish::Cancel),
+    ] {
+        check_late_id(&order("int"), Some("string"), Some(guid), finish, guid == A).await;
+    }
+}
+
+fn row_for(text: &str) -> Value {
+    if text.starts_with('"') {
+        json!("text")
+    } else if text == order("string") {
+        json!({"price":{"c":"x"}, "n":"five"})
+    } else {
+        json!({"price":{"c":"x"}, "n":5})
+    }
+}
+
+async fn check_late_id(
+    numeric: &str,
+    field: Option<&str>,
+    guid: Option<&str>,
+    finish: Finish,
+    survives: bool,
+) {
+    let row = row_for(numeric);
     for register in [false, true] {
-        for (numeric, field, accepted, survives) in &cases {
-            let why = format!("register={register} numeric={numeric} caller n:{field:?}");
-            let file = if let Some(field) = field {
-                let mut schema = submission(field);
-                schema.schema = order(field).replace("shop.Price", "Price");
-                schema
-            } else {
-                NewSchema::new(SchemaType::Avro, r#""long""#)
-            };
-            let (gate, hold) = response_gate();
-            let doc = json!({"schema":numeric.clone(), "references":price_ref()});
-            let reply = full("orders", 7, order("int"));
-            let server = serve_with(move |method, path, _, _| match (method, path) {
-                ("GET", ID) => ok(doc.clone()),
-                ("GET", "/subjects/orders/versions/1") => ok(full("orders", 7, cached_order())),
-                ("GET", PRICE) => {
-                    hold();
-                    ok(price_doc())
-                }
-                ("POST", ORDERS | ORDERS_NEW) => ok(reply.clone()),
-                _ => (
-                    404,
-                    r#"{"error_code":40401,"message":"none"}"#.into(),
-                    vec![],
-                ),
-            })
-            .await;
-            let reg = client(&server.url);
-            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
-            let subject = Subject::new("orders");
-            if field.is_none() {
-                reg.version(&subject, Version::Number(1), false)
-                    .await
-                    .unwrap();
-            }
-            let verified = async {
-                if register {
-                    reg.register(&subject, &file, false).await.map(|r| r.id)
-                } else {
-                    reg.lookup(&subject, &file, false).await.map(|r| r.id)
-                }
-            };
-            let row = if numeric.starts_with('"') {
-                json!("text")
-            } else if numeric == &order("string") {
-                json!({"price":{"c":"x"}, "n":"five"})
-            } else {
-                json!({"price":{"c":"x"}, "n":5})
-            };
-            let (result, held) = tokio::join!(verified, async {
-                gate.started().await;
-                let held = enc
-                    .resolve("orders", &SchemaSelector::Id(7), false, None)
-                    .await
-                    .unwrap_or_else(|e| panic!("{why}: {e:?}"));
-                enc.encode(&held, &row).unwrap();
-                gate.release();
-                held
-            });
-            if *accepted {
-                assert_eq!(
-                    result.unwrap_or_else(|e| panic!("{why}: {e:?}")),
-                    7,
-                    "{why}"
-                );
-            } else {
-                let err = result.expect_err(&why);
-                assert!(
-                    matches!(err, RegistryError::WriterConflict(_)),
-                    "{why}: {err:?}"
-                );
-            }
-            // A contradiction retires the held writer; the next read of the
-            // ID goes to the registry. Otherwise both stay as they were.
-            assert_eq!(enc.encode(&held, &row).is_ok(), *survives, "{why}");
-            if !survives {
-                let error = held.validate_writer().unwrap_err();
-                assert!(
-                    matches!(error.registry(), Some(RegistryError::InvalidResponse { url, message })
-                        if url.ends_with(ID) && message.contains("conflicting writers")),
-                    "{why}: {error:?}"
-                );
-                // An eviction alone would let this lookup report the ID.
-                let retry = reg.lookup(&subject, &submission("int"), false).await;
+        let why =
+            format!("register={register} numeric={numeric} caller n:{field:?} {guid:?} {finish:?}");
+        let (server, enc, gate) =
+            racing_registry(full("orders", 7, cached_order()), numeric, guid).await;
+        let reg = enc.registry();
+        let selector = SchemaSelector::Id(7);
+        let read = || enc.resolve("orders", &selector, false, None);
+        let held = while_verifying(reg, gate, register, field, finish, async {
+            let held = read().await.unwrap_or_else(|e| panic!("{why}: {e:?}"));
+            assert_eq!(held.info.guid.as_deref(), guid, "{why}");
+            enc.encode(&held, &row).unwrap();
+            held
+        })
+        .await;
+        assert_eq!(enc.encode(&held, &row).is_ok(), survives, "{why}");
+        if !survives {
+            let error = held.validate_writer().unwrap_err();
+            assert!(
+                matches!(error.registry(), Some(RegistryError::InvalidResponse { url, message })
+                    if url.ends_with(ID) && message.contains("conflicting writers")),
+                "{why}: {error:?}"
+            );
+            // A completed writer comparison proves a dispute, not just an
+            // eviction. For the GUID race, reread the ID before any new claim.
+            if finish == Finish::Reject {
+                let retry = reg
+                    .lookup(&Subject::new("orders"), &submission("int"), false)
+                    .await;
                 assert!(
                     matches!(&retry, Err(RegistryError::WriterReference(source))
                         if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == "schema ID 7")),
                     "{why}: {retry:?}"
                 );
             }
-            reg.schema_by_id(".", 7).await.unwrap();
-            let fresh = enc
-                .resolve("orders", &SchemaSelector::Id(7), false, None)
-                .await
-                .unwrap();
-            enc.encode(&fresh, &row).unwrap();
-            assert_eq!(held.validate_writer().is_ok(), *survives, "{why}");
-            let reads = server.recorded.count("GET", ID);
-            assert_eq!(reads, if *survives { 1 } else { 2 }, "{why}");
-            // One held child GET and one from the racing encoder.
-            assert_eq!(server.recorded.count("GET", PRICE), 2, "{why}");
+        }
+        let reads = || server.recorded.count("GET", ID);
+        assert_eq!(reads(), 1, "{why}");
+        let expected = if survives { 1 } else { 2 };
+        reg.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(reads(), expected, "{why}");
+        let fresh = read().await.unwrap();
+        assert_eq!(fresh.info.guid.as_deref(), guid, "{why}");
+        enc.encode(&fresh, &row).unwrap();
+        assert_eq!(held.validate_writer().is_ok(), survives, "{why}");
+        assert_eq!(reads(), expected, "{why}");
+        if let Some(guid) = guid {
+            assert_eq!(
+                server
+                    .recorded
+                    .count("GET", &format!("/schemas/guids/{guid}")),
+                1,
+                "{why}"
+            );
+        }
+        // One held child GET and one from the racing encoder.
+        assert_eq!(server.recorded.count("GET", PRICE), 2, "{why}");
+    }
+}
+
+/// A different ID for orders@1 disputes the version, not that ID's own
+/// writer. A removal and refill creates a new slot even at the same ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_verification_rechecks_only_the_current_numbered_slot() {
+    for register in [false, true] {
+        for finish in [Finish::Reject, Finish::Cancel] {
+            for (id, field, refill) in [
+                (7, "int", false),
+                (9, "int", false), // Only the ID changed.
+                (9, "string", false),
+                (9, "string", true),
+            ] {
+                check_late_version(register, finish, id, field, refill).await;
+            }
         }
     }
+}
+
+async fn check_late_version(register: bool, finish: Finish, id: i32, field: &str, refill: bool) {
+    let why = format!("register={register} {finish:?} id={id} n:{field} refill={refill}");
+    let text = order(field);
+    let row = row_for(&text);
+    let (server, enc, gate) = racing_registry(full("orders", id, text.clone()), &text, None).await;
+    let reg = enc.registry();
+    let selector = SchemaSelector::parse("orders@1", None).unwrap();
+    let read = || enc.resolve("orders", &selector, false, None);
+    let (held, numeric) = while_verifying(reg, gate, register, Some("string"), finish, async {
+        let mut held = read().await.unwrap();
+        let numeric = enc
+            .resolve("orders", &SchemaSelector::Id(id), false, None)
+            .await
+            .unwrap();
+        if refill {
+            assert_eq!(
+                reg.versions(&Subject::new("orders"), false).await.unwrap(),
+                [2]
+            );
+            held.validate_writer().unwrap_err();
+            held = read().await.unwrap();
+        }
+        enc.encode(&held, &row).unwrap();
+        enc.encode(&numeric, &row).unwrap();
+        (held, numeric)
+    })
+    .await;
+    let survives = id == 7 || refill;
+    assert_eq!(enc.encode(&held, &row).is_ok(), survives, "{why}");
+    enc.encode(&numeric, &row).unwrap();
+    // A conflicting POST retires the held selector, not the verified GET.
+    let fresh = read().await.unwrap();
+    assert_eq!(fresh.info.id, Some(id), "{why}");
+    enc.encode(&fresh, &row).unwrap();
+    assert_eq!(held.validate_writer().is_ok(), survives, "{why}");
+    let gets = |path| server.recorded.count("GET", path);
+    assert_eq!(gets(FIRST), 1 + usize::from(refill), "{why}");
+    assert_eq!(gets(ID), usize::from(id == 7), "{why}");
+    assert_eq!(gets("/schemas/ids/9"), usize::from(id == 9), "{why}");
+    assert_eq!(gets(PRICE), 2, "{why}");
 }
 
 /// A comparison paused at a child read loses to a dispute of the same ID by

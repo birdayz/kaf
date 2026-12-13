@@ -175,7 +175,12 @@ impl TypedWriter {
     }
 }
 
-fn same_imports(context: &str, refs: &[Reference], owner: &str, other: &[Reference]) -> bool {
+pub(super) fn same_imports(
+    context: &str,
+    refs: &[Reference],
+    owner: &str,
+    other: &[Reference],
+) -> bool {
     if context == owner {
         return same_bindings(context, refs, other);
     }
@@ -193,9 +198,13 @@ fn same_imports(context: &str, refs: &[Reference], owner: &str, other: &[Referen
 #[derive(Default)]
 pub(super) struct GuidAuthority {
     // Publications and confirmations are serialized by ProtectedInputs.
-    // Importing codecs retain read-only access to both write-once cells.
+    // Importing codecs retain read-only access to the first documents.
     pub(super) response: OnceLock<Arc<Schema>>,
     verified: OnceLock<(String, Fingerprint, TypedWriter)>,
+    // Before certification keep at most a pair of root-only aliases.
+    // Their GUID claims alone cannot restrict unrelated writers forever.
+    posts: [OnceLock<Arc<JsonDisclosure>>; 2],
+    standalone_only: AtomicBool,
 }
 
 // A pin compares two immutable documents. Before certification the GET's
@@ -205,6 +214,7 @@ pub(super) struct GuidMatches {
     provisional: OnceLock<bool>,
     verified: OnceLock<bool>,
     response: OnceLock<bool>,
+    post_restricts: [OnceLock<bool>; 2],
 }
 
 // Never include the registry's raw schema or metadata in a codec's Debug.
@@ -215,6 +225,14 @@ impl fmt::Debug for GuidAuthority {
 }
 
 impl GuidAuthority {
+    pub(super) fn kind(&self) -> Option<SchemaType> {
+        self.verified
+            .get()
+            .map(|(_, _, typed)| typed.binding().0)
+            .or_else(|| self.response.get().map(|schema| schema.schema_type))
+            .or_else(|| self.posts[0].get().map(|_| SchemaType::Json))
+    }
+
     pub(super) fn bindings_match(&self, context: &str, schema: &Schema) -> bool {
         self.bindings_match_writer(context, schema.binding())
     }
@@ -244,7 +262,28 @@ impl GuidAuthority {
         {
             return None;
         }
+        self.accept_spelling(schema.binding());
         Some(self.response.get_or_init(|| schema).clone())
+    }
+
+    // Only after standalone equivalence has been proved. A racing GET or
+    // another local ID can supply a spelling that wins neither cache slot.
+    fn accept_spelling(&self, (kind, text, _): Binding<'_>) {
+        if let Some((_, _, first)) = self.verified.get()
+            && JsonScope::from_spelling(kind, first.binding().1, text) == JsonScope::StandaloneOnly
+        {
+            self.standalone_only.store(true, Ordering::Release);
+        }
+    }
+
+    // A numeric GET naming this GUID need not lead to a certification
+    // (e.g. inspection). Compare only against an already verified owner.
+    pub(super) fn observe_numeric(&self, context: &str, schema: &Schema) {
+        if let Some((owner, _, first)) = self.verified.get()
+            && first.matches_across(owner, context, schema.binding())
+        {
+            self.accept_spelling(schema.binding());
+        }
     }
 
     /// Inspecting a local claim is not enough to assign a context to a
@@ -260,6 +299,23 @@ impl GuidAuthority {
         matches: &GuidMatches,
         typed: Option<&TypedWriter>,
     ) -> bool {
+        // A memoized match applies only to those immutable documents, not
+        // to later disclosures. A POST alone never certifies a GUID owner.
+        if let Some(import) = typed.filter(|known| !known.standalone)
+            && import.binding().0 == SchemaType::Json
+            && (self.standalone_only.load(Ordering::Acquire)
+                || self
+                    .posts
+                    .iter()
+                    .zip(&matches.post_restricts)
+                    .any(|(slot, cached)| {
+                        slot.get().is_some_and(|post| {
+                            *cached.get_or_init(|| post.restricts(context, import.binding()))
+                        })
+                    }))
+        {
+            return false;
+        }
         let (owner, response) = if let Some((owner, previous, verified)) = self.verified.get() {
             if *previous != writer
                 && !*matches.verified.get_or_init(|| {
@@ -292,6 +348,7 @@ impl GuidAuthority {
         if !self.agrees_cached(context, writer, &Default::default(), Some(typed)) {
             return false;
         }
+        self.accept_spelling(typed.binding());
         self.verified
             .get_or_init(|| (context.to_owned(), writer, typed.clone()));
         true
@@ -335,6 +392,21 @@ impl Schema {
 impl ProtectedInputs {
     pub(super) fn watch_global(&mut self, guid: Uuid) -> Arc<GuidAuthority> {
         self.global.entry(guid).or_default().clone()
+    }
+
+    pub(super) fn note_guid_spelling(&mut self, guid: Option<Uuid>, json: &Arc<JsonDisclosure>) {
+        let Some(guid) = guid else { return };
+        let global = self.global.entry(guid).or_default();
+        let Some((owner, _, verified)) = global.verified.get() else {
+            let first = global.posts[0].get_or_init(|| json.clone());
+            if first.restricts_post(json) {
+                global.posts[1].get_or_init(|| json.clone());
+            }
+            return;
+        };
+        if json.restricts(owner, verified.binding()) {
+            global.standalone_only.store(true, Ordering::Release);
+        }
     }
 
     // Both publishing a numeric GET and certifying a selector must check the

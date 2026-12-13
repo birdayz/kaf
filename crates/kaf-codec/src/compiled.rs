@@ -138,23 +138,34 @@ impl Compiled {
         numeric: bool,
         context: &mut String,
     ) -> Result<(Option<NumericRead>, Option<Box<AliasProof>>), CodecError> {
-        let id = schema.id.take();
         let matches = |s: &Schema| Self::guid(s).ok().flatten() == Some(guid);
         // schema_by_guid already validated and filled the global GUID.
         debug_assert!(matches(schema));
-        let Some(id) = id else {
+        let relative = schema
+            .references
+            .iter()
+            .any(|r| crate::subject::Subject::split_qualified(&r.subject).is_none());
+        // Relative imports follow the selected context (after ID fallback),
+        // never a different context just because it certified this GUID.
+        let check_context = |context: &str, schema: &Schema| {
+            if relative
+                && let Some(owner) = reg.verified_guid_owner(guid)
+                && owner != context
+                && !schema.same_bindings_across(context, schema, &owner)
+            {
+                return Err(reg.guid_conflict(guid));
+            }
+            Ok(())
+        };
+        let Some(id) = schema.id.take() else {
+            check_context(context, schema)?;
             return Ok((None, None));
         };
-        let required = numeric
-            || schema
-                .references
-                .iter()
-                .any(|r| crate::subject::Subject::split_qualified(&r.subject).is_none());
         let (read, destination) = match reg.numeric_in_context(context, id).await {
             Ok((read, s)) if matches(&s) => (read, s),
             // Without local references, a GUID frame is self-sufficient.
             // Do not attribute another context's subjects to this schema.
-            _ if !required => return Ok((None, None)),
+            _ if !numeric && !relative => return Ok((None, None)),
             Err(e) => return Err(e.into()),
             Ok((read, _)) => {
                 return Err(CodecError::Usage(format!(
@@ -169,16 +180,11 @@ impl Compiled {
         schema.id = Some(id);
         reg.protect_input(context, Some(id), Some(guid), false);
         let aliases = [(context.as_str(), &*destination)];
-        // A direct GUID selector still uses the selected context. If that
-        // would rebind a verified reference, refuse the selector without
-        // disputing a numeric writer that may qualify it correctly.
-        if !schema.references.is_empty()
-            && let Some(owner) = reg.verified_guid_owner(guid)
-            && owner != *context
-            && !schema.same_bindings_across(context, schema, &owner)
-        {
+        // Refusing a rebind must not dispute a numeric writer that may
+        // qualify the same reference correctly.
+        if let Err(error) = check_context(context, schema) {
             Self::reconcile(schema, &aliases, false)?;
-            return Err(reg.guid_conflict(guid).into());
+            return Err(error.into());
         }
         let same = Self::aliases_agree(reg, context, schema, &aliases, None).await;
         let disputed = matches!(same, Ok(AliasMatch::Different));
@@ -249,7 +255,16 @@ impl Compiled {
         // Keep the format with any protection found through another selector.
         let format = Some(schema.schema_type);
         reg.protect(context, Some(id), None, protected, format);
-        let guid = Self::guid(schema)?.or(local.map(Self::guid).transpose()?.flatten());
+        let claimed = Self::guid(schema)?;
+        let numeric = local.map(Self::guid).transpose()?.flatten();
+        let mismatch = claimed.zip(numeric).is_some_and(|(a, b)| a != b);
+        if mismatch {
+            // This version is already disproved. Withdraw it under the
+            // original claim and ID fences before a cancellable global GET.
+            // Still request that GUID for any protection it discloses.
+            reg.reject_writer(read, true, owner);
+        }
+        let guid = claimed.or(numeric);
         let global = match guid {
             Some(guid) => match reg.schema_by_guid(guid).await {
                 Ok(schema) => Some(schema),
@@ -261,13 +276,23 @@ impl Compiled {
                     if reg.protect_input(context, None, Some(guid), false) {
                         reg.protect(context, Some(id), None, true, format);
                     }
-                    reg.reject_writer(read, observed_numeric, None);
+                    if !mismatch {
+                        reg.reject_writer(read, observed_numeric, None);
+                    }
                     return Err(e.into());
                 }
                 Err(_) => None,
             },
             None => None,
         };
+        if mismatch {
+            if global.is_some_and(|s| Contract::enabled(s.rule_set.as_ref())) {
+                reg.protect(context, Some(id), None, true, format);
+            }
+            return Err(CodecError::Usage(
+                "the registry returned mismatched schema GUIDs; check the registry context".into(),
+            ));
+        }
         let verified = guid
             .filter(|_| global.as_ref().is_some_and(|s| !s.references.is_empty()))
             .and_then(|g| reg.verified_guid_owner(g));
@@ -277,23 +302,18 @@ impl Compiled {
             .into_iter()
             .chain(global.as_deref().map(|s| (global_context, s)))
             .collect();
-        // GUID agreement is independent of writer and metadata agreement.
-        // A metadata conflict still protects aliases, a mismatched GUID cannot
-        // establish a new link. Reconcile rules even on an identity error.
-        let agreed = Self::agreed_guid(guid, &aliases);
+        // schema_by_guid already checked that the global GUID agrees.
         let same = Self::aliases_agree(reg, context, schema, &aliases, documents).await;
         let disputed = matches!(same, Ok(AliasMatch::Different));
         let result = Self::reconcile(schema, &aliases, disputed);
         let protected = protected || Contract::enabled(schema.rule_set.as_ref());
-        let alias = agreed.as_ref().ok().copied().flatten();
-        if agreed.is_err() || result.is_err() {
+        if result.is_err() {
             // A masking link is not a successful writer verification.
-            reg.protect(context, Some(id), alias, protected, format);
-            let conflict = agreed.is_err() || disputed;
+            reg.protect(context, Some(id), guid, protected, format);
             reg.reject_writer(
                 read,
-                observed_numeric && conflict,
-                owner.filter(|_| conflict),
+                observed_numeric && disputed,
+                owner.filter(|_| disputed),
             );
             if disputed
                 && global_context != context
@@ -307,7 +327,7 @@ impl Compiled {
             // protection now, but defer the identity commit until then.
             reg.protect(context, Some(id), None, true, format);
         }
-        schema.guid = agreed?.map(|g| g.to_string());
+        schema.guid = guid.map(|g| g.to_string());
         result?;
         same?;
         Ok(())
@@ -389,24 +409,6 @@ impl Compiled {
             )));
         }
         Ok(())
-    }
-
-    fn agreed_guid(
-        mut guid: Option<uuid::Uuid>,
-        aliases: &[(&str, &Schema)],
-    ) -> Result<Option<uuid::Uuid>, CodecError> {
-        for (_, alias) in aliases {
-            if let Some(other) = Self::guid(alias)? {
-                if guid.is_some_and(|g| g != other) {
-                    return Err(CodecError::Usage(
-                        "the registry returned mismatched schema GUIDs; check the registry context"
-                            .into(),
-                    ));
-                }
-                guid = Some(other);
-            }
-        }
-        Ok(guid)
     }
 
     /// A registry may normalize file text. Compare the parsed writer, not
