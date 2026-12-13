@@ -109,10 +109,7 @@ fn partial_import_retains_parent_error_and_refreshes_dependency(cx: &mut TestApp
         app.synthetic = false;
         app.open_subject(ADDRESS, None, w, cx);
     });
-    let refresh = |rig: &mut Rig,
-                   cx: &mut gpui::VisualTestContext,
-                   after: Option<u64>,
-                   replies: &mut mpsc::Receiver<Msg>| {
+    let read = |rig: &mut Rig, expected_pin: Option<i32>| {
         let [
             Cmd::ListSubjects(1, list, None),
             Cmd::SubjectDetail(1, detail, name, false, pin),
@@ -121,18 +118,23 @@ fn partial_import_retains_parent_error_and_refreshes_dependency(cx: &mut TestApp
             panic!("expected list and detail refreshes")
         };
         assert_eq!(name, ADDRESS);
-        assert_eq!(pin, after.map(|_| 1));
+        assert_eq!(pin, expected_pin);
+        rt.block_on(async {
+            tokio::join!(
+                admin::list_subjects(worker.clone(), list, None),
+                admin::subject_detail(worker.clone(), detail, name, false, pin),
+            );
+        });
+        (list, detail)
+    };
+    let refresh = |rig: &mut Rig,
+                   cx: &mut gpui::VisualTestContext,
+                   after: Option<u64>,
+                   replies: &mut mpsc::Receiver<Msg>| {
+        let (list, detail) = read(rig, after.map(|_| 1));
         if let Some(write) = after {
             assert!(list > write && detail > write);
         }
-        rt.block_on(admin::list_subjects(worker.clone(), list, None));
-        rt.block_on(admin::subject_detail(
-            worker.clone(),
-            detail,
-            name,
-            false,
-            pin,
-        ));
         rig.view.update_in(cx, |app, _, cx| {
             app.handle(replies.try_recv().unwrap(), cx);
             app.handle(replies.try_recv().unwrap(), cx);
@@ -153,6 +155,27 @@ fn partial_import_retains_parent_error_and_refreshes_dependency(cx: &mut TestApp
     rig.view.read_with(cx, |app, _| {
         assert_eq!(app.schemas.infos[ADDRESS].id, 1);
         assert_eq!(app.subject.as_ref().unwrap().version().unwrap().schema, OLD);
+    });
+
+    // Hold two real pre-import worker replies per request type. Deliver one
+    // pair while the new requests are loading (so only the IDs distinguish
+    // them), and the other after the new history and IDs are on screen.
+    let [late, racing] = std::array::from_fn(|_| {
+        rig.view.update_in(cx, |app, _, _| {
+            app.request_subjects();
+            app.request_subject();
+        });
+        let (list, detail) = read(&mut rig, Some(1));
+        let old = [replies.try_recv().unwrap(), replies.try_recv().unwrap()];
+        assert!(
+            old.iter()
+                .any(|m| matches!(m, Msg::Subjects { req, result: Ok(_), .. } if *req == list))
+        );
+        assert!(old.iter().any(
+            |m| matches!(m, Msg::SubjectDetail { req, result: Ok(d), .. }
+            if *req == detail && d.version_count == 1 && d.versions[0].schema == OLD)
+        ));
+        old
     });
 
     let dir = backup();
@@ -179,10 +202,21 @@ fn partial_import_retains_parent_error_and_refreshes_dependency(cx: &mut TestApp
             error.contains(INVOICE) && error.contains("HTTP 409") && error.contains("40901"),
             "{error}"
         );
+        for reply in racing {
+            app.handle(reply, cx);
+        }
+        assert!(app.schemas.loading && app.subject.as_ref().unwrap().loading);
+        assert_eq!(
+            app.registry_dialog.as_ref().unwrap().error.as_ref(),
+            Some(&error)
+        );
         error
     });
     refresh(&mut rig, cx, Some(write), &mut replies);
-    rig.view.read_with(cx, |app, _| {
+    rig.view.update_in(cx, |app, _, cx| {
+        for reply in late {
+            app.handle(reply, cx);
+        }
         assert_eq!(
             app.registry_dialog.as_ref().unwrap().error.as_ref(),
             Some(&error)
@@ -196,6 +230,7 @@ fn partial_import_retains_parent_error_and_refreshes_dependency(cx: &mut TestApp
         assert!(!subject.loading && subject.error.is_none());
         assert_eq!(subject.detail.as_ref().unwrap().version_count, 2);
     });
+    assert!(rig.drain_raw().is_empty(), "late list restarted enrichment");
     cx.simulate_keystrokes("escape up"); // close the error, select the newly registered version
     rig.view.read_with(cx, |app, _| {
         let version = app.subject.as_ref().unwrap().version().unwrap();

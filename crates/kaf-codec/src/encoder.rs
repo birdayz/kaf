@@ -376,7 +376,7 @@ impl Encoder {
                     let effective = self.verified_version(&subject.context, &v).await?;
                     (v.id, Some(v.version), effective, false)
                 }
-                Err(e) if e.is_not_found() => {
+                Err(e) if e.is_lookup_miss() => {
                     return Err(CodecError::Usage(format!(
                         "the schema file is not registered under subject {subject}; pass --register to register it"
                     )));

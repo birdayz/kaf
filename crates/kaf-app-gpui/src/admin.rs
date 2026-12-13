@@ -796,10 +796,7 @@ fn registry_failure(e: &RegistryError, r: &RegistryClient) -> Failure {
             ..
         } => (
             FailureKind::Error,
-            vec![
-                "Check the subject and context. Use Show deleted to include soft-deleted versions."
-                    .into(),
-            ],
+            vec!["Check the subject and context.".into()],
         ),
         RegistryError::Api { status: 404, .. } => (
             FailureKind::Error,
@@ -1053,7 +1050,17 @@ async fn subject_detail_inner(
         });
     }
     let r = registry_of(ctx)?;
-    let fail = |e: RegistryError| registry_failure(&e, &r);
+    let fail = |e: RegistryError| {
+        let mut failure = registry_failure(&e, &r);
+        if e.is_subject_not_found() {
+            failure.hints.push(if show_deleted {
+                "The subject may have been permanently deleted.".into()
+            } else {
+                "Use Show deleted to include soft-deleted versions.".into()
+            });
+        }
+        failure
+    };
     let subject = Subject::parse(name, None);
     let mut live = match r.versions(&subject, false).await {
         // After the last soft delete Confluent reports subject-not-found on

@@ -558,6 +558,14 @@ mod tests {
                 .is_none()
         );
         assert!(parse(&["--bench", "scroll", "--view", "groups"]).is_ok());
+        // The dialog alone makes an otherwise valid group benchmark invalid.
+        assert!(parse(&["--bench", "scroll", "--group", "orders"]).is_ok());
+        assert!(
+            parse(&[
+                "--bench", "scroll", "--group", "orders", "--dialog", "reset"
+            ])
+            .is_err()
+        );
         assert!(parse(&["--bench", "tail", "--open", "orders"]).is_ok());
     }
 

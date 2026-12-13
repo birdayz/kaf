@@ -13,13 +13,13 @@ async fn export_does_not_fetch_or_write_contracts_outside_the_selected_context()
             "GET",
             "/subjects",
             200,
-            r#"["charge",":.:charge",":.billing:charge",":.other:wrong"]"#,
+            r#"["charge",":.:charge",":.billing:charge",":.other:wrong",":..:wrong"]"#,
         ),
         route(
             "GET",
             "/contexts/.billing/subjects",
             200,
-            r#"["charge",":.billing:tax",":.other:wrong",":.billing:charge",":.:charge"]"#,
+            r#"["charge",":.billing:tax",":.other:wrong",":.billing:charge",":.:charge",":..billing:wrong",":.billing::.other:wrong"]"#,
         ),
     ];
     for (i, name) in [

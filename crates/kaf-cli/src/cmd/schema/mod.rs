@@ -768,7 +768,7 @@ async fn register(sr: &Sr<'_>, s: &str, a: &SchemaFileArgs, dry_run: bool) -> an
     let schema = load_schema(sr, &subject, a).await?;
     let existing = match sr.reg.lookup(&subject, &schema, a.normalize).await {
         Ok(v) => Some(v),
-        Err(e) if e.is_not_found() => None,
+        Err(e) if e.is_lookup_miss() => None,
         Err(e) => return Err(e.into()),
     };
     let mut res = RegisterResult {
@@ -857,14 +857,12 @@ async fn compatibility(
         .await
     {
         Ok(c) => Ok(c),
-        Err(e) if e.error_code() == Some(40401) && version == Version::Latest => {
-            Ok(Compatibility {
-                is_compatible: true,
-                messages: vec![format!(
-                    "subject {subject} has no versions yet; any schema is accepted"
-                )],
-            })
-        }
+        Err(e) if e.is_subject_not_found() && version == Version::Latest => Ok(Compatibility {
+            is_compatible: true,
+            messages: vec![format!(
+                "subject {subject} has no versions yet; any schema is accepted"
+            )],
+        }),
         Err(e) => Err(not_found_hint(e, subject)),
     }
 }
@@ -1674,6 +1672,9 @@ fn key_values(out: &Out, w: &mut dyn Write, kv: &[(&str, String)]) -> std::io::R
 }
 
 fn not_found_hint(e: RegistryError, subject: &Subject) -> anyhow::Error {
+    if !e.is_not_found() {
+        return e.into();
+    }
     match e.error_code() {
         Some(40401) => {
             let message = format!(

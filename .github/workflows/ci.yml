@@ -102,6 +102,13 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --workspace --lib --bins --locked
 
+      - name: Launch the desktop and verify process exit codes on a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          scripts/ci/apt-install.sh -qq xvfb xauth dbus-daemon mesa-vulkan-drivers
+          cargo build --locked --workspace --bin kaf --bin kaf-app-gpui
+          bash scripts/ci/gpui-smoke.sh
+
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -204,7 +211,10 @@ jobs:
           grep -Fxq 'test it::records_carry_schema_chips ... ok' gpui.log
           grep -Fxq 'test it::worker::read_only_rejects_writes_but_allows_lookup ... ok' gpui.log
           grep -Fxq 'test it::worker::registration_and_framed_key_partitioning ... ok' gpui.log
-          if grep -F '; skipping' provider.log confluent.log transfer.log actions.log tui.log gpui.log; then exit 1; fi
+          cargo test --locked -p kaf-mcp --test mcp -- --exact --show-output --color never \
+            record_schema_subjects_round_trip_under_a_named_context_live 2>&1 | tee mcp.log
+          grep -Fxq 'test record_schema_subjects_round_trip_under_a_named_context_live ... ok' mcp.log
+          if grep -E '; skipping|^skipped:' provider.log confluent.log transfer.log actions.log tui.log gpui.log mcp.log; then exit 1; fi
       - name: Verify the README and user guide examples
         run: |
           python3 scripts/test_check_readme.py

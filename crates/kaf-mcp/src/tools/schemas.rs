@@ -50,16 +50,6 @@ pub struct SchemaReference {
     pub version: i32,
 }
 
-impl From<Reference> for SchemaReference {
-    fn from(r: Reference) -> Self {
-        Self {
-            name: r.name,
-            subject: r.subject,
-            version: r.version,
-        }
-    }
-}
-
 fn new_schema(
     owner: &Subject,
     kind: SchemaKind,
@@ -87,9 +77,13 @@ fn new_schema(
 }
 
 fn subject(reg: &RegistryClient, s: &str) -> Result<Subject, ToolError> {
-    let s = s.trim();
-    if s.is_empty() {
+    if s.trim().is_empty() {
         return Err(ToolError::invalid("subject must not be empty"));
+    }
+    if s.trim() != s {
+        return Err(ToolError::invalid(
+            "ambiguous subject: remove surrounding whitespace",
+        ));
     }
     Subject::parse_checked(s, Some(reg.context())).map_err(ToolError::invalid)
 }
@@ -116,10 +110,22 @@ pub(crate) fn shown_name(name: &str, context: &str, configured: &str) -> String 
 }
 
 /// A reference returned by the registry: relative to the owning schema's
-/// context, so it is shown with that context's spelling.
+/// context, so it is shown with that context's spelling. An explicit default
+/// qualifier (`:.:dep`) is kept whenever the owner or the configured context
+/// is named: a bare `dep` would be resolved relative to that context.
 fn shown_reference(r: Reference, owner_context: &str, configured: &str) -> SchemaReference {
+    use kaf_core::codec::subject::{DEFAULT_CONTEXT, normalize_context};
+    let named = |c: &str| normalize_context(c) != DEFAULT_CONTEXT;
+    let explicit_default = r.subject.starts_with(":.:")
+        && Subject::parse_checked(&r.subject, Some(owner_context))
+            .is_ok_and(|s| s.is_default_context());
+    let subject = if explicit_default && (named(owner_context) || named(configured)) {
+        r.subject.clone()
+    } else {
+        shown_name(&r.subject, owner_context, configured)
+    };
     SchemaReference {
-        subject: shown_name(&r.subject, owner_context, configured),
+        subject,
         name: r.name,
         version: r.version,
     }
@@ -515,7 +521,7 @@ pub async fn check_compatibility(
         reg.compatibility_level(Some(&subject), true)
     );
     let check = check.map_err(|e| {
-        let new_subject = e.error_code() == Some(40401);
+        let new_subject = e.is_subject_not_found() && ver == Version::Latest;
         let t = err(e);
         if new_subject {
             t.hint("the subject has no versions yet, so there is nothing to be incompatible with; register_schema creates it")
@@ -629,8 +635,7 @@ pub async fn register_schema(
             out.guid = found.guid;
             return Ok(out);
         }
-        // Subject or schema unknown: it will be new.
-        Err(e) if e.is_not_found() => {}
+        Err(e) if e.is_lookup_miss() => {}
         Err(e) => return Err(err(e)),
     }
     if args.dry_run {
@@ -642,7 +647,7 @@ pub async fn register_schema(
                 out.compatible = Some(check.is_compatible);
                 out.messages = check.messages;
             }
-            Err(e) if e.is_not_found() => {}
+            Err(e) if e.is_subject_not_found() => {}
             Err(e) => return Err(err(e)),
         }
         return Ok(out);

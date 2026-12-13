@@ -346,6 +346,20 @@ impl SubjectState {
         self.detail.as_ref()?.versions.get(self.sel)
     }
 
+    fn empty_versions(&self) -> (&'static str, &'static str) {
+        if self.show_deleted {
+            (
+                "No versions were found, including soft-deleted versions.",
+                "Check the subject and context. Versions may have been permanently deleted.",
+            )
+        } else {
+            (
+                "This subject has no active versions.",
+                "Turn on Show deleted to see soft-deleted versions.",
+            )
+        }
+    }
+
     fn lines(&self) -> &[Cell] {
         if self.mode == SchemaMode::Contract {
             &self.contract_lines
@@ -363,6 +377,17 @@ impl SubjectState {
         } else {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
+    }
+
+    /// Overlap a line, even in a short viewport with a wrapped toolbar. The
+    /// handle tracks pointer scrolling too; don't maintain a second cursor.
+    pub(super) fn page_content(&self, direction: isize) {
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let top = (-base.offset().y / px(CODE_LINE_H)).floor() as usize;
+        let rows = (base.bounds().size.height / px(CODE_LINE_H)).floor() as isize;
+        let target = top.saturating_add_signed(direction * (rows - 1).max(1));
+        self.scroll
+            .scroll_to_item_strict(target, ScrollStrategy::Top);
     }
 
     pub(super) fn cycle_mode(&mut self) {
@@ -442,6 +467,7 @@ impl SubjectState {
         self.split.clear();
         self.change_starts.clear();
         self.diff_note = None;
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         let Some(cur) = cur else {
             self.schema_lines.clear();
             self.contract_lines.clear();
@@ -624,7 +650,9 @@ impl SubjectState {
         self.split = split;
         self.cur_change = 0;
         self.refresh_change_starts();
-        self.scroll_to_change();
+        if self.mode.diff() {
+            self.scroll_to_change();
+        }
     }
 
     /// Row indexes where a change block starts in the diff mode being shown.
@@ -1987,6 +2015,10 @@ impl KafApp {
             });
 
         let lines_el: AnyElement = match mode {
+            _ if cur.is_none() => {
+                let (body, hint) = st.empty_versions();
+                empty_state(t, Icon::FileJson, "No versions", body, Some(hint)).into_any_element()
+            }
             SchemaMode::Schema | SchemaMode::Contract => {
                 if st.lines().is_empty() && mode == SchemaMode::Contract {
                     empty_state(
@@ -1995,15 +2027,6 @@ impl KafApp {
                         "No contract",
                         "This version has no contract details.",
                         None,
-                    )
-                    .into_any_element()
-                } else if st.lines().is_empty() {
-                    empty_state(
-                        t,
-                        Icon::FileJson,
-                        "No versions",
-                        "This subject has no (undeleted) versions.",
-                        Some("Turn on Show deleted to see soft-deleted ones."),
                     )
                     .into_any_element()
                 } else {
@@ -2316,6 +2339,7 @@ fn render_code_line(
     };
     div()
         .id(id)
+        .debug_selector(|| format!("{}-{}", id.0, id.1))
         .w_full()
         .h(px(CODE_LINE_H))
         .flex()
@@ -2372,6 +2396,19 @@ mod tests {
         st.compare_latest = true;
         st.recompute();
         assert!(st.diff_note.as_deref().unwrap().contains("latest version"));
+    }
+
+    #[test]
+    fn empty_history_does_not_suggest_enabling_history_again() {
+        let mut st = SubjectState::new("orders".into(), None);
+        st.apply(SubjectDetail::default());
+        assert!(st.empty_versions().1.contains("Show deleted"));
+        st.show_deleted = true;
+        st.apply(SubjectDetail::default());
+        let (body, hint) = st.empty_versions();
+        assert!(body.contains("including soft-deleted"));
+        assert!(!hint.contains("Show deleted"));
+        assert!(hint.contains("subject and context"));
     }
 
     #[test]

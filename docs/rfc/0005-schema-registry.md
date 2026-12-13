@@ -50,11 +50,14 @@ Schema contexts partition subjects and IDs (used by Schema Linking and multi-ten
 setups). Both Confluent and Redpanda (`/contexts`, `/contexts/{context}/...`) support
 them.
 
-- Qualified subjects `:.ctx:subject` are accepted everywhere a subject is accepted
-  and shown as such. The default context `.` is normally shown unqualified. When the
-  configured context is named, MCP returns default-context subjects as `:.:name`,
+- Subjects accept a single canonical qualifier, `:.ctx:subject` or `:.:subject`
+  for the default context. Reject nested qualifiers, extra leading dots (`:..:orders`)
+  and padded context names rather than normalizing them to another target.
+- The default context `.` is normally shown unqualified. When the configured
+  context is named, MCP returns default-context subjects as `:.:name`,
   including references and record schema details. Passing a bare name to the next
-  tool would select the configured context instead.
+  tool would select the configured context instead. MCP also keeps `:.:name`
+  on references from a named owner even if the configured context is default.
 - Cluster config gains `schema-registry.context` (in the `schema-registry:` block,
   see Configuration). Schema ID lookups for that cluster's records are resolved in
   that context first (IDs are only unique per context), then the default context.
@@ -98,7 +101,9 @@ decoder. `auto` (default):
    plain-text value that happens to start with `0x00` falls through. A lookup failure
    on a well-formed frame is reported once per schema ID, not per record.
    Once an encryption contract is known, format, framing or payload failures
-   mask the entire key or value instead of falling through.
+   mask the entire key or value instead of falling through. A selective mask
+   also falls back to whole-side masking if a referenced writer changes,
+   or carries encryption rules or matching metadata tags the mask did not cover.
 2. Local Protobuf if `--proto-type` / `--key-proto-type` is given (also used for
    SR-framed Protobuf when the registry is unreachable). With a recognized
    schema header, a failed local decode never retries as unframed Protobuf.
@@ -383,6 +388,10 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   for already cached writers. Do not publish disputed aliases. If registration
   returns only an ID, a follow-up lookup must agree on both subject and ID
   before its version can be used.
+- **Missing schemas.** Only HTTP 404 with code 40401 (subject missing) or
+  40403 (schema missing) from a schema lookup permits treating it as a new
+  registration. For a compatibility check against `latest`, only HTTP 404
+  with 40401 means the subject has no versions. Propagate other failures.
 - **`export DIR`** writes `DIR/<subject, percent-encoded>/v<N>.json` (subject,
   version, id, guid, type, schema, references, metadata, rule set). An existing
   subject directory is never overwritten. Use a private, trusted directory:
@@ -394,7 +403,8 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   On `--dry-run`, a dependent of a planned registration is also shown as
   `would-register`. Looking it up with the source version would either fail
   or check the wrong schema. A real import stops if it cannot determine a
-  destination version needed by a dependent.
+  destination version needed by a dependent, or if two mappings identify
+  conflicting writers for the same destination version.
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
   (incl. `message_type` for Protobuf). For registry-resolved keys and values,
   `produce --input jsonl` uses the same ID and placement. Explicit schema

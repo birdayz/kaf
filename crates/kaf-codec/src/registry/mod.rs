@@ -9,7 +9,7 @@ mod types;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -313,6 +313,13 @@ impl RegistryError {
         self.is_not_found() && self.error_code() == Some(40401)
     }
 
+    /// A POST to /subjects/{subject} can miss either the subject or the
+    /// schema. Only these replies justify registering a new version. A 404
+    /// from a proxy or a missing version is a failed lookup, not a miss.
+    pub fn is_lookup_miss(&self) -> bool {
+        self.is_not_found() && matches!(self.error_code(), Some(40401 | 40403))
+    }
+
     /// True for authentication/authorization failures.
     pub fn is_auth(&self) -> bool {
         matches!(
@@ -354,6 +361,9 @@ fn cacheable_guid(guid: Option<&str>) -> bool {
 
 struct CachedVersion {
     info: Arc<SubjectVersionInfo>,
+    // Keep the first GUID seen in this generation even if the cached reply
+    // omits it. This is a consistency check, not an alias to publish.
+    observed_guid: Option<String>,
     response_bytes: usize,
     // Latest establishes an identity to check, not a hit for an explicit pin.
     numbered: bool,
@@ -473,8 +483,6 @@ struct PinnedWriter {
     local: LocalId,
     guid: Option<Uuid>,
     writer: Option<[u8; 32]>,
-    had_metadata: bool,
-    had_rules: bool,
     conflict: bool,
 }
 
@@ -484,7 +492,9 @@ struct PinnedWriter {
 #[derive(Debug, Default)]
 pub(crate) struct MaskDependencies {
     pins: Vec<VersionKey>,
+    // These are always read and written under the client's protection lock.
     checked: AtomicU64,
+    agreed: AtomicBool,
 }
 
 impl MaskDependencies {
@@ -526,18 +536,36 @@ impl ProtectedInputs {
             local: local.clone(),
             guid,
             writer: evidence.writer,
-            had_metadata: evidence.metadata.is_some(),
-            had_rules: evidence.enabled,
             conflict: false,
         });
         pin.conflict |= pin.local != *local
             || pin.writer != evidence.writer
             || matches!((pin.guid, guid), (Some(a), Some(b)) if a != b);
         pin.guid = pin.guid.or(guid);
-        // A mask built from a reply that omitted these cannot account for
-        // tags or rules supplied later by another endpoint.
-        pin.had_metadata &= evidence.metadata.is_some();
-        pin.had_rules &= evidence.enabled;
+    }
+
+    fn observe_local(
+        &mut self,
+        context: &str,
+        id: i32,
+        guid: Option<&str>,
+        version: Option<VersionKey>,
+        evidence: Protection,
+    ) {
+        let key = (context.to_owned(), id);
+        let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(version) = version {
+            self.observe_pin(version, &key, guid, &evidence);
+        }
+        self.record(Some(key.clone()), None, evidence);
+        // An ID-only registration or metadata-only version can supply the
+        // rest of the evidence later. Keep the claim even before any rule.
+        if !self.aliases.contains_key(&key)
+            && let Some(g) = guid
+        {
+            self.claimed_guids.entry(key.clone()).or_default().insert(g);
+            self.claims.entry(g).or_default().insert(key);
+        }
     }
 
     fn record(
@@ -763,33 +791,11 @@ impl RegistryClient {
         );
     }
 
-    fn observe_local(
-        &self,
-        context: &str,
-        id: i32,
-        guid: Option<&str>,
-        version: Option<VersionKey>,
-        evidence: Protection,
-    ) {
-        let mut known = lock(&self.protected_inputs);
-        let key = (context.to_owned(), id);
-        let guid = guid.and_then(|s| Uuid::parse_str(s).ok());
-        if let Some(version) = version {
-            known.observe_pin(version, &key, guid, &evidence);
-        }
-        known.record(Some(key.clone()), None, evidence);
-        // An ID-only registration or metadata-only version can supply the
-        // rest of the evidence later. Keep the claim even before any rule.
-        if !known.aliases.contains_key(&key)
-            && let Some(g) = guid
-        {
-            known
-                .claimed_guids
-                .entry(key.clone())
-                .or_default()
-                .insert(g);
-            known.claims.entry(g).or_default().insert(key);
-        }
+    fn cached_guid(&self, key: &LocalId) -> Option<Uuid> {
+        lock(&self.by_id)
+            .get(key)
+            .and_then(|s| s.guid.as_deref())
+            .and_then(|g| Uuid::parse_str(g).ok())
     }
 
     // Claims are for protection only. Merge them at read time, in either
@@ -800,10 +806,7 @@ impl RegistryClient {
         }
         let mut evidence = known.ids.get(key).cloned().unwrap_or_default();
         if let Some(claims) = known.claimed_guids.get(key) {
-            let actual = lock(&self.by_id)
-                .get(key)
-                .and_then(|s| s.guid.as_deref())
-                .and_then(|g| Uuid::parse_str(g).ok());
+            let actual = self.cached_guid(key);
             for &g in claims {
                 if actual.is_none_or(|a| a == g) {
                     evidence.merge(&self.guid_protection(known, g));
@@ -836,36 +839,56 @@ impl RegistryClient {
         evidence
     }
 
-    fn dependencies_agree(&self, known: &ProtectedInputs, dependencies: &MaskDependencies) -> bool {
-        if dependencies.pins.is_empty()
-            || dependencies.checked.load(Ordering::Relaxed) == known.generation
-        {
+    fn dependencies_agree(
+        &self,
+        known: &ProtectedInputs,
+        dependencies: &MaskDependencies,
+        root_rules: Option<&Value>,
+    ) -> bool {
+        if dependencies.pins.is_empty() {
             return true;
         }
-        for version in &dependencies.pins {
+        if dependencies.checked.load(Ordering::Relaxed) == known.generation {
+            return dependencies.agreed.load(Ordering::Relaxed);
+        }
+        let unhandled_tags = Contract::unhandled_dependency_tags(root_rules);
+        let agreed = dependencies.pins.iter().all(|version| {
             let Some(pin) = known.pins.get(version) else {
                 return false;
             };
-            let evidence = self.local_protection(known, &pin.local);
-            if pin.conflict
-                || evidence.conflict
-                || evidence.writer != pin.writer
-                || (!pin.had_metadata && evidence.metadata.is_some())
-                || (!pin.had_rules && evidence.enabled)
-                || evidence
+            let mut evidence = self.local_protection(known, &pin.local);
+            if let Some(g) = pin.guid {
+                // A disproved alias must not taint an unrelated frame, but a
+                // dependency explicitly pinned to that GUID is now disputed.
+                if known
+                    .aliases
+                    .get(&pin.local)
+                    .is_some_and(|alias| *alias != g)
+                    || self.cached_guid(&pin.local).is_some_and(|alias| alias != g)
+                {
+                    return false;
+                }
+                evidence.merge(&self.guid_protection(known, g));
+            }
+            // No imported rules or metadata went into the parent's mask,
+            // regardless of whether they appeared in the first or a later GET.
+            !pin.conflict
+                && !evidence.conflict
+                && evidence.writer == pin.writer
+                && !evidence.enabled
+                && !evidence.metadata.as_deref().is_some_and(&unhandled_tags)
+                && evidence
                     .reference_context
                     .as_deref()
-                    .is_some_and(|owner| owner != pin.local.0)
-            {
-                return false;
-            }
-        }
-        // Checking a large dependency graph is necessary only after a new
-        // registry observation, not on each record in a stream.
+                    .is_none_or(|owner| owner == pin.local.0)
+        });
+        // Recheck the graph and its metadata only after a new observation,
+        // even for streams whose imported tags require whole-side masking.
+        dependencies.agreed.store(agreed, Ordering::Relaxed);
         dependencies
             .checked
             .store(known.generation, Ordering::Relaxed);
-        true
+        agreed
     }
 
     /// Check a failed or cached decode against all protection learned since it
@@ -902,7 +925,7 @@ impl RegistryClient {
                         .reference_context
                         .as_deref()
                         .is_none_or(|owner| owner == ctx)
-                    && self.dependencies_agree(&known, dependencies)
+                    && self.dependencies_agree(&known, dependencies, evidence.rules.as_deref())
             })
         {
             return None;
@@ -915,6 +938,7 @@ impl RegistryClient {
         subject: &Subject,
         version: Version,
         info: &SubjectVersionInfo,
+        submitted: Option<&NewSchema>,
     ) -> Result<(), RegistryError> {
         if info.subject != subject.qualified()
             || info.version <= 0
@@ -926,19 +950,25 @@ impl RegistryClient {
                 "unexpected subject, version or schema ID; check the registry context",
             ));
         }
-        self.observe_local(
+        let mut evidence = Protection::observed(
+            Some(&subject.context),
+            info.schema_type,
+            &info.schema,
+            &info.references,
+            info.rule_set.as_ref(),
+            info.metadata.as_ref(),
+        );
+        // A match can omit the submitted rule. Retain it once the identity
+        // checks pass, even if a later reference check rejects this writer.
+        if let Some(schema) = submitted {
+            evidence.merge(&Protection::submitted(&subject.context, schema));
+        }
+        lock(&self.protected_inputs).observe_local(
             &subject.context,
             info.id,
             info.guid.as_deref(),
             Some((info.subject.clone(), info.version)),
-            Protection::observed(
-                Some(&subject.context),
-                info.schema_type,
-                &info.schema,
-                &info.references,
-                info.rule_set.as_ref(),
-                info.metadata.as_ref(),
-            ),
+            evidence,
         );
         // Browsers turn these into clickable subjects. Retain the protection
         // evidence above but never cache or display a redirected reference.
@@ -995,11 +1025,10 @@ impl RegistryClient {
     fn check_same_writer(
         &self,
         previous: &SubjectVersionInfo,
+        observed_guid: Option<&str>,
         current: &SubjectVersionInfo,
     ) -> Result<(), RegistryError> {
-        let different_guid = previous
-            .guid
-            .as_deref()
+        let different_guid = observed_guid
             .zip(current.guid.as_deref())
             .is_some_and(|(a, b)| Uuid::parse_str(a).ok() != Uuid::parse_str(b).ok());
         if previous.id != current.id
@@ -1062,26 +1091,35 @@ impl RegistryClient {
                 budget,
             )
             .await?;
-        self.check_version(subject, version, &info)?;
+        self.check_version(subject, version, &info, None)?;
         let info = Arc::new(info);
         if !info.deleted && cacheable_guid(info.guid.as_deref()) {
             let mut versions = lock(&versions);
-            if let Some(previous) = versions.get(&info.version) {
+            let observed_guid = if let Some(previous) = versions.get_mut(&info.version) {
                 // Compare under the insertion lock, also for concurrent misses.
                 // check_version already recorded any protection in the reply.
-                if let Err(error) = self.check_same_writer(&previous.info, &info) {
+                if let Err(error) =
+                    self.check_same_writer(&previous.info, previous.observed_guid.as_deref(), &info)
+                {
                     // Neither disputed response should poison a corrected retry.
                     versions.remove(&info.version);
                     return Err(error);
                 }
+                if previous.observed_guid.is_none() {
+                    previous.observed_guid.clone_from(&info.guid);
+                }
                 if previous.numbered {
                     return Ok(info);
                 }
-            }
+                previous.observed_guid.take()
+            } else {
+                info.guid.clone()
+            };
             versions.insert(
                 info.version,
                 CachedVersion {
                     info: info.clone(),
+                    observed_guid,
                     response_bytes,
                     numbered: matches!(version, Version::Number(_)),
                 },
@@ -1129,19 +1167,23 @@ impl RegistryClient {
         // Record protection on the requested identity, before checking any
         // claimed alias. Even a contradictory reply can protect a cached row.
         let wrong_id = schema.id.is_some_and(|returned| returned != id);
-        self.observe_local(
+        let evidence = Protection::observed(
+            Some(&ctx),
+            schema.schema_type,
+            &schema.schema,
+            &schema.references,
+            schema.rule_set.as_ref(),
+            schema.metadata.as_ref(),
+        );
+        // Publish the numeric GUID and bump the protection generation under
+        // one lock, so a concurrent mask check cannot cache the previous link.
+        let mut known = lock(&self.protected_inputs);
+        known.observe_local(
             &ctx,
             id,
             schema.guid.as_deref().filter(|_| !wrong_id),
             None,
-            Protection::observed(
-                Some(&ctx),
-                schema.schema_type,
-                &schema.schema,
-                &schema.references,
-                schema.rule_set.as_ref(),
-                schema.metadata.as_ref(),
-            ),
+            evidence,
         );
         if wrong_id {
             return Err(self.invalid(
@@ -1290,19 +1332,17 @@ impl RegistryClient {
             ));
         }
         registered.version = registered.version.filter(|v| *v > 0);
+        let (kind, text, references) = registered.writer_binding(schema);
         let mut evidence = Protection::observed(
             Some(&subject.context),
-            registered.schema_type.unwrap_or(schema.schema_type),
-            registered.schema.as_deref().unwrap_or(&schema.schema),
-            registered
-                .references
-                .as_deref()
-                .unwrap_or(&schema.references),
+            kind,
+            text,
+            references,
             registered.rule_set.as_ref(),
             registered.metadata.as_ref(),
         );
         evidence.merge(&Protection::submitted(&subject.context, schema));
-        self.observe_local(
+        lock(&self.protected_inputs).observe_local(
             &subject.context,
             registered.id,
             registered.guid.as_deref(),
@@ -1324,12 +1364,28 @@ impl RegistryClient {
         if let Some(version) = registered.version {
             return Ok(version);
         }
+        Ok(self
+            .lookup_registered(subject, schema, normalize, registered)
+            .await?
+            .version)
+    }
+
+    /// Look up the complete writer after an ID-only registration. As with
+    /// [`Self::registration_version`], its subject and ID must agree before
+    /// the recovered version can be used.
+    pub async fn lookup_registered(
+        &self,
+        subject: &Subject,
+        schema: &NewSchema,
+        normalize: bool,
+        registered: &Registered,
+    ) -> Result<SubjectVersionInfo, RegistryError> {
         let found = self.lookup(subject, schema, normalize).await?;
         if found.id != registered.id {
             return Err(self.invalid(&["subjects".into(), subject.qualified()],
                 "lookup returned a different schema ID after registration; check the registered version"));
         }
-        Ok(found.version)
+        Ok(found)
     }
 
     /// Finds the version of `subject` that has exactly this schema.
@@ -1350,15 +1406,7 @@ impl RegistryClient {
                 Some(&schema.body()),
             )
             .await?;
-        self.check_version(subject, Version::Latest, &found)?;
-        // An existing match can drop the submitted rule just like registration.
-        self.observe_local(
-            &subject.context,
-            found.id,
-            found.guid.as_deref(),
-            None,
-            Protection::submitted(&subject.context, schema),
-        );
+        self.check_version(subject, Version::Latest, &found, Some(schema))?;
         Ok(found)
     }
 
@@ -1647,7 +1695,7 @@ impl RegistryClient {
                     {
                         // Check the walk's own snapshot too: a concurrent deletion
                         // may have detached the original cache generation.
-                        self.check_same_writer(previous, &info)?;
+                        self.check_same_writer(previous, previous.guid.as_deref(), &info)?;
                         *numbered |= r.version > 0;
                         stack.push((r, ctx, depth, Some(previous.clone())));
                         continue;

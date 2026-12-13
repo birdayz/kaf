@@ -1181,7 +1181,7 @@ mod tests {
     }
 
     /// Record construction as consume returns it: subjects of other contexts
-    /// than the configured one stay reusable in the schema tools (F14).
+    /// than the configured one stay reusable in the schema tools (default context under a named profile).
     #[tokio::test(start_paused = true)]
     async fn consumed_record_subjects_round_trip_under_a_named_context() {
         let args = serde_json::from_value(serde_json::json!({"topic":"t"})).unwrap();

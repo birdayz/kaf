@@ -79,6 +79,10 @@ versions, even when no active version remains. Press `t` for contract details or
 cycle through Schema, Contract, Diff and Side by side. In either diff view, `b` switches
 between Previous and Latest, `v` toggles unchanged lines and `n` or `p` moves between changes.
 
+Use Page Up / Page Down to scroll the text and Home / End to reach its first or last line.
+These keys keep the selected version. To change versions, use ↑ / ↓ or `k` / `j`,
+Shift+Page Up / Shift+Page Down for a page of versions, or `g` / `G` for newest / oldest.
+
 Press `a` to open registry actions. Select an action, fill in the fields and
 press Ctrl+Enter (Cmd+Enter on macOS). Registry changes require typed confirmation.
 Export files include sensitive metadata: keep them private.

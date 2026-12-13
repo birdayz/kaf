@@ -43,7 +43,10 @@ impl Subject {
     pub fn parse(s: &str, default_context: Option<&str>) -> Self {
         if let Some((ctx, name)) = Self::split_qualified(s) {
             return Self {
-                context: normalize_context(ctx),
+                // Keep the original qualifier until validation. Normalizing
+                // here turns :..:orders into default-context orders even for
+                // callers that validate the parsed Subject before sending it.
+                context: format!(".{ctx}"),
                 name: name.to_string(),
             };
         }
@@ -69,8 +72,17 @@ impl Subject {
     }
 
     pub(crate) fn validate_target(&self, allow_context_root: bool) -> Result<(), String> {
-        if (!allow_context_root && self.name.is_empty())
+        // Only one canonical context qualifier is allowed, including for
+        // named owners. The empty suffix of the explicit default (:.:)
+        // normalizes to a dot, while an extra dot or padding is lossy.
+        let canonical = self
+            .context
+            .strip_prefix('.')
+            .is_some_and(|raw| normalize_context(raw) == self.context);
+        if !canonical
+            || (!allow_context_root && self.name.is_empty())
             || matches!(self.name.as_str(), "." | "..")
+            || Self::split_qualified(&self.name).is_some()
             || Self::parse(&self.qualified(), None) != *self
         {
             return Err(
@@ -254,6 +266,12 @@ mod tests {
     #[test]
     fn concrete_subjects_round_trip_before_version_selection() {
         for bad in [
+            ":..:orders",
+            ":..billing:orders",
+            ":. billing:orders",
+            ":.billing :orders",
+            ":.src::.other:orders",
+            ":.src::.:orders",
             ":.::.other:orders",
             ":.::.:orders",
             ":.src:",
@@ -262,6 +280,8 @@ mod tests {
             ".",
             "..",
         ] {
+            let unchecked = Subject::parse(bad, Some(".profile"));
+            assert!(unchecked.validate().is_err(), "{bad}");
             for suffix in ["", "@2", "@latest"] {
                 assert!(
                     SubjectVersion::parse(&format!("{bad}{suffix}"), Some(".profile")).is_err()
@@ -271,6 +291,7 @@ mod tests {
         for (name, context) in [
             (":.:orders", "."),
             (":.src:orders", ".src"),
+            (":.src.team:orders", ".src.team"),
             ("orders", ".profile"),
         ] {
             let parsed = SubjectVersion::parse(&format!("{name}@2"), Some(".profile")).unwrap();

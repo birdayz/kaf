@@ -822,7 +822,27 @@ async fn ambiguous_schema_targets_are_rejected_before_mcp_lookups_or_writes() {
         ..Default::default()
     };
     let c = connect("", sel, Tier::Admin).await;
-    for bad in [":.::.other:orders", ":.src:", ":.src:."] {
+    for padded in [" :.other:orders", "orders "] {
+        let deleted = call(
+            &c,
+            "delete_schema",
+            json!({
+                "subject":padded, "permanent":true, "dry_run":false
+            }),
+        )
+        .await;
+        assert_eq!(deleted.is_error, Some(true));
+        assert!(text(&deleted).contains("ambiguous subject"), "{deleted:?}");
+        assert!(server.recorded.requests.lock().unwrap().is_empty());
+    }
+    for bad in [
+        ":..:orders",
+        ":..billing:orders",
+        ":.src::.other:orders",
+        ":.::.other:orders",
+        ":.src:",
+        ":.src:.",
+    ] {
         let deleted = call(
             &c,
             "delete_schema",
@@ -845,6 +865,114 @@ async fn ambiguous_schema_targets_are_rejected_before_mcp_lookups_or_writes() {
             }
         }
         assert!(server.recorded.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn schema_tools_distinguish_missing_subjects_from_failed_prerequisites() {
+    use kaf_testkit::registry::{route, serve};
+    for (status, body, missing) in [
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#,
+            true,
+        ),
+        (
+            404,
+            r#"{"error_code":40402,"message":"Version not found"}"#,
+            false,
+        ),
+        (404, "route not found", false),
+        (403, r#"{"error_code":40401,"message":"Denied"}"#, false),
+    ] {
+        let server = serve(vec![
+            route("POST", "/subjects/lookup", status, body),
+            route(
+                "POST",
+                "/subjects/lookup/versions",
+                200,
+                r#"{"id":7,"version":1}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/check",
+                404,
+                r#"{"error_code":40403,"message":"Schema not found"}"#,
+            ),
+            route(
+                "POST",
+                "/compatibility/subjects/check/versions/latest",
+                status,
+                body,
+            ),
+            route(
+                "GET",
+                "/config/check",
+                200,
+                r#"{"compatibilityLevel":"BACKWARD"}"#,
+            ),
+        ])
+        .await;
+        let c = connect(&billing_cfg(&server.url), Selection::default(), Tier::Admin).await;
+        let registration = call(
+            &c,
+            "register_schema",
+            json!({
+                "subject":":.:lookup", "schema":"\"int\"", "dry_run":false
+            }),
+        )
+        .await;
+        let dry_run = call(
+            &c,
+            "register_schema",
+            json!({
+                "subject":":.:check", "schema":"\"int\"", "dry_run":true
+            }),
+        )
+        .await;
+        let check = call(
+            &c,
+            "check_compatibility",
+            json!({
+                "subject":":.:check", "schema":"\"int\""
+            }),
+        )
+        .await;
+        assert_eq!(check.is_error, Some(true));
+        assert_eq!(
+            text(&check).contains("register_schema creates it"),
+            missing,
+            "{}",
+            text(&check)
+        );
+        if missing {
+            assert_eq!(ok(&registration)["registered"], true);
+            assert_eq!(ok(&dry_run)["registered"], false);
+            assert!(ok(&dry_run)["compatible"].is_null());
+        } else {
+            for result in [&registration, &dry_run, &check] {
+                assert_eq!(result.is_error, Some(true), "{}", text(result));
+                assert!(
+                    text(result).contains(&format!("HTTP {status}")),
+                    "{}",
+                    text(result)
+                );
+            }
+        }
+        let reqs = requests(&server);
+        assert_eq!(reqs.matches("POST /subjects/lookup ").count(), 1, "{reqs}");
+        assert_eq!(
+            reqs.matches("POST /subjects/lookup/versions ").count(),
+            usize::from(missing),
+            "{reqs}"
+        );
+        assert_eq!(
+            reqs.matches("POST /compatibility/subjects/check/versions/latest?verbose=true ")
+                .count(),
+            2,
+            "{reqs}"
+        );
+        assert!(!reqs.contains("POST /subjects/check/versions"), "{reqs}");
     }
 }
 
@@ -910,7 +1038,7 @@ async fn schema_tools_redact_contracts_and_do_not_guess_a_registered_version() {
     );
 }
 
-/// F13: with a named configured context, bare names mean that context on
+/// With a named configured context, bare names mean that context on
 /// input, so default-context subjects must come out as `:.:name` (list, get,
 /// delete dry run, used_by) and feeding them back must hit the default context.
 #[tokio::test]
@@ -1023,7 +1151,7 @@ fn requests(m: &kaf_testkit::registry::Mock) -> String {
     m.recorded.requests.lock().unwrap().join("\n")
 }
 
-/// F30: a real (non dry-run) registration, and its output reused as input.
+/// A real (non dry-run) registration, and its output reused as input.
 #[tokio::test]
 async fn registered_default_subject_is_reusable_under_a_named_context() {
     use kaf_testkit::registry::{route, serve};
@@ -1085,7 +1213,7 @@ async fn registered_default_subject_is_reusable_under_a_named_context() {
     assert!(!reqs.contains("DELETE"), "{reqs}");
 }
 
-/// F30: delete errors name the explicit default subject (missing and already
+/// Delete errors name the explicit default subject (missing and already
 /// soft-deleted versions).
 #[tokio::test]
 async fn delete_errors_name_the_default_subject_under_a_named_context() {
@@ -1116,7 +1244,7 @@ async fn delete_errors_name_the_default_subject_under_a_named_context() {
     );
 }
 
-/// F14: references of an explicitly selected other-context owner keep that
+/// References of an explicitly selected other-context owner keep that
 /// owner's context, and reusing them never selects the configured namesake.
 #[tokio::test]
 async fn references_of_another_context_owner_round_trip() {
@@ -1153,32 +1281,185 @@ async fn references_of_another_context_owner_round_trip() {
     assert!(!reqs.contains(":.billing:"), "{reqs}");
 }
 
-/// F26: when the active-versions read fails for anything but a missing
+/// A default-context reference of a named owner keeps its explicit qualifier,
+/// and the returned array is a valid input: the POST body is unchanged.
+#[tokio::test]
+async fn explicit_default_reference_round_trips_into_check_compatibility() {
+    use kaf_testkit::registry::serve_with;
+    let owner = json!({"subject":":.billing:orders","id":3,"version":1,"schema":"\"string\"",
+        "references":[{"name":"d.proto","subject":":.:dep","version":1}]})
+    .to_string();
+    let m = serve_with(move |method, target, _, _| {
+        let path = target.replace("%3A", ":");
+        let path = path.split('?').next().unwrap_or_default().to_string();
+        match method {
+            "GET" if path == "/subjects/:.billing:orders/versions/latest" => {
+                (200, owner.clone(), vec![])
+            }
+            "GET" if path.starts_with("/subjects/") && path.ends_with("/versions") => {
+                (200, "[1]".into(), vec![])
+            }
+            "GET" if path.starts_with("/config/") => {
+                (200, r#"{"compatibilityLevel":"BACKWARD"}"#.into(), vec![])
+            }
+            "POST" if path.starts_with("/compatibility/") => {
+                (200, r#"{"is_compatible":true}"#.into(), vec![])
+            }
+            _ => (
+                404,
+                r#"{"error_code":40401,"message":"Subject not found"}"#.into(),
+                vec![],
+            ),
+        }
+    })
+    .await;
+    // Configured context is the default one; the owner is named.
+    let cfg = format!(
+        "current-cluster: dev\nclusters:\n  - name: dev\n    brokers: ['127.0.0.1:1']\n    schema-registry-url: '{}'\n",
+        m.url
+    );
+    let c = connect(&cfg, Selection::default(), Tier::Admin).await;
+    let got = ok(&call(&c, "get_schema", json!({"subject": ":.billing:orders"})).await);
+    assert_eq!(got["references"][0]["subject"], ":.:dep", "{got}");
+    let chk = ok(&call(
+        &c,
+        "check_compatibility",
+        json!({"subject": ":.billing:orders", "schema": "\"string\"",
+               "references": got["references"].clone()}),
+    )
+    .await);
+    assert_eq!(chk["compatible"], true, "{chk}");
+    let reqs = requests(&m);
+    let post = reqs
+        .split("\n\n")
+        .find(|r| r.contains("POST /compatibility/"))
+        .map(str::to_string)
+        .unwrap_or_else(|| reqs.clone());
+    assert!(reqs.contains(r#""subject":":.:dep""#), "{post}\n{reqs}");
+}
+
+/// When the active-versions read fails for anything but a missing
 /// subject, a permanent delete must not send DELETE.
 #[tokio::test]
 async fn permanent_delete_needs_a_trustworthy_active_versions_read() {
-    use kaf_testkit::registry::{route, serve};
+    use kaf_testkit::registry::serve_with;
     for (status, body) in [
         (404, r#"{"error_code":40402,"message":"Version not found"}"#),
         (404, "not found"),
     ] {
-        let mut versions = route("GET", "/subjects/orders/versions", 200, "[1]");
-        versions.responses.push_back((status, body.into(), vec![]));
-        let m = serve(vec![versions]).await;
+        // Every deleted-inclusive read succeeds; only the active read fails.
+        let m = serve_with(move |method, target, _, _| match (method, target) {
+            ("GET", t)
+                if t.starts_with("/subjects/orders/versions") && t.contains("deleted=true") =>
+            {
+                (200, "[1]".into(), vec![])
+            }
+            ("GET", t) if t.starts_with("/subjects/orders/versions") => {
+                (status, body.into(), vec![])
+            }
+            _ => (500, "unexpected".into(), vec![]),
+        })
+        .await;
         let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Admin).await;
         for args in [
             json!({"subject": ":.:orders", "permanent": true, "dry_run": false}),
             json!({"subject": ":.:orders", "version": "1", "permanent": true, "dry_run": false}),
         ] {
-            // The queue keeps its last (failing) response for later reads.
             let r = call(&c, "delete_schema", args).await;
             assert_eq!(r.is_error, Some(true), "{status} {body}: {}", text(&r));
         }
+        // Both invocations reached the active read, after the inclusive one.
+        let gets: Vec<String> = requests(&m)
+            .lines()
+            .filter(|l| l.starts_with("GET /subjects/orders/versions"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(gets.len(), 4, "{gets:?}");
+        assert_eq!(
+            gets.iter().filter(|l| l.contains("deleted=true")).count(),
+            2
+        );
         assert!(
             !requests(&m).contains("DELETE"),
             "{status} {body}: {}",
             requests(&m)
         );
+    }
+}
+
+/// A framed key and value, read by consume and get_record under a named
+/// profile: the default-context fallback subjects stay `:.:` and route back to
+/// the default context in get_schema.
+#[tokio::test]
+async fn record_schema_subjects_round_trip_under_a_named_context_live() {
+    let (Some(brokers), Some(registry)) = (
+        std::env::var("KAF_TEST_BROKERS")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        std::env::var("KAF_TEST_SCHEMA_REGISTRY")
+            .ok()
+            .filter(|v| !v.is_empty()),
+    ) else {
+        eprintln!("skipped: set KAF_TEST_BROKERS and KAF_TEST_SCHEMA_REGISTRY");
+        return;
+    };
+    let guard = kaf_testkit::Cleanup::new(&brokers).with_registry(&registry);
+    let topic = guard.topic(kaf_testkit::unique("mcp-it-ctx"));
+    let (ksub, vsub) = (
+        guard.subject(format!("{topic}-key")),
+        guard.subject(format!("{topic}-value")),
+    );
+    // A real profile context might already own the same numeric IDs and
+    // must not suppress the fallback this test exercises.
+    let cfg = format!(
+        "current-cluster: dev\nclusters:\n  - name: dev\n    brokers: ['{brokers}']\n    schema-registry-url: '{registry}'\n    schema-registry:\n      context: .{topic}\n"
+    );
+    let c = connect(&cfg, Selection::default(), Tier::Admin).await;
+    let ns = format!("mcp.ctx{}", kaf_testkit::now_nanos());
+    let rec = |name: &str| {
+        format!(
+            r#"{{"type":"record","name":"{name}","namespace":"{ns}","fields":[{{"name":"id","type":"long"}}]}}"#
+        )
+    };
+    let mut ids = Vec::new();
+    for (sub, name) in [(&ksub, "K"), (&vsub, "V")] {
+        let r = ok(&call(
+            &c,
+            "register_schema",
+            json!({"subject": format!(":.:{sub}"), "schema": rec(name)}),
+        )
+        .await);
+        assert_eq!(r["subject"], format!(":.:{sub}").as_str());
+        ids.push(r["id"].as_i64().unwrap());
+    }
+    ok(&call(&c, "create_topic", json!({"name": topic, "partitions": 1})).await);
+    let p = ok(&call(
+        &c,
+        "produce",
+        json!({"topic": topic, "key_schema": format!("id:{}", ids[0]),
+               "schema": format!("id:{}", ids[1]),
+               "records": [{"key": "{\"id\": 1}", "value": "{\"id\": 2}"}]}),
+    )
+    .await);
+    let offset = p["results"][0]["offset"].as_i64().unwrap();
+    let consumed = ok(&call(&c, "consume", json!({"topic": topic})).await);
+    let got = ok(&call(
+        &c,
+        "get_record",
+        json!({"topic": topic, "partition": 0, "offset": offset}),
+    )
+    .await);
+    for rec in [&consumed["records"][0], &got["record"]] {
+        for (field, sub, id) in [
+            ("key_schema", &ksub, ids[0]),
+            ("value_schema", &vsub, ids[1]),
+        ] {
+            let shown = rec[field]["subject"].as_str().unwrap_or_default();
+            assert_eq!(shown, format!(":.:{sub}"), "{field}: {rec}");
+            let s = ok(&call(&c, "get_schema", json!({"subject": shown})).await);
+            assert_eq!(s["subject"], format!(":.:{sub}").as_str());
+            assert_eq!(s["id"], id);
+        }
     }
 }
 

@@ -104,7 +104,9 @@ all three formats and all three ID placements. The worker tests send writes to a
 read-only session, register schemas on a writable one and verify that partitioning
 uses the encoded key. Separate tests cover interactive registry actions, active
 and deleted version migration, and masking in a session that registers an
-encryption rule even though stock Confluent drops it.
+encryption rule even though stock Confluent drops it. The MCP test reads a framed key
+and value under a named profile with default-context fallback, then reuses both
+returned subjects in `get_schema`.
 
 ```sh
 export KAF_TEST_BROKERS=localhost:9092 KAF_TEST_SCHEMA_REGISTRY=http://localhost:28081
@@ -112,6 +114,7 @@ export KAF_TEST_REGISTRY_URL="$KAF_TEST_SCHEMA_REGISTRY"
 cargo test --locked -p kaf-core --lib --test schema_admin -- --ignored confluent_
 cargo test --locked -p kaf-tui --test live -- --include-ignored tui_confluent_codec_matrix registry_worker::
 cargo test --locked -p kaf-app-gpui -- --include-ignored it::gpui_confluent_codec_matrix it::worker::
+cargo test --locked -p kaf-mcp --test mcp -- --exact record_schema_subjects_round_trip_under_a_named_context_live
 ```
 
 ## Kubernetes tests
@@ -164,6 +167,11 @@ development packages; keep it in sync with `packaging/desktop/linux/build-in-con
 GPUI's headless `TestAppContext`, so no display or GPU is needed. `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 keeps the debug build small enough for the hosted runners. macOS needs no extra packages (shaders are compiled
 at run time, feature `runtime_shaders`).
+
+Linux `check` also runs [a process smoke test](../scripts/ci/gpui-smoke.sh) with Xvfb and Mesa
+software rendering. It launches the built CLI and GPUI companion together, checks a successful
+startup, and requires a diagnostic and exit code 1 for an unknown topic and a missing registry.
+Each launch has a 45-second deadline.
 
 `packaging.yml` job `desktop-linux` builds the AppImage in `ubuntu:22.04` and runs `check-appimage.sh` on it;
 it requires the `kaf-app-gpui` build and also runs when `Cargo.toml`, `Cargo.lock` or

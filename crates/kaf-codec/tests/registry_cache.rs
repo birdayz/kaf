@@ -1,4 +1,5 @@
 //! Registry fault injection: rejected or stale replies must not become writers.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -12,35 +13,71 @@ use tokio::sync::Notify;
 
 #[tokio::test]
 async fn ambiguous_reference_cannot_be_followed_or_cached_by_a_browser() {
-    let reply = |name| {
-        json!({
-            "subject":"orders", "version":1, "id":7, "schemaType":"JSON",
-            "schema": r#"{"$ref":"dep.json"}"#,
-            "references":[{"name":"dep.json", "subject":name, "version":1}]
-        })
-        .to_string()
-    };
-    let mut replies = route(
-        "GET",
-        "/subjects/orders/versions/1",
-        200,
-        &reply(":.::.other:dep"),
-    );
-    replies.responses.push_back((200, reply(":.:dep"), vec![]));
-    let server = serve(vec![replies]).await;
-    let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let corrected = json!({
+        "subject":"orders", "version":1, "id":7, "schemaType":"JSON",
+        "schema": r#"{"$ref":"dep.json"}"#,
+        "references":[{"name":"dep.json", "subject":":.:dep", "version":1}]
+    });
+    let mut bad = corrected.clone();
+    bad["references"][0]["subject"] = json!(":.::.other:dep");
+    bad["ruleSet"] = json!({"encodingRules":[{
+        "name":"enc","kind":"TRANSFORM","type":"ENCRYPT_PAYLOAD","mode":"WRITEREAD"
+    }]});
+    let mut replies = route("GET", "/subjects/orders/versions/1", 200, &bad.to_string());
+    replies
+        .responses
+        .push_back((200, corrected.to_string(), vec![]));
+    let server = serve(vec![
+        replies,
+        route(
+            "GET",
+            "/schemas/ids/7",
+            200,
+            r#"{"schemaType":"JSON","schema":"{}"}"#,
+        ),
+    ])
+    .await;
+    let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
     let owner = Subject::new("orders");
-    assert!(
-        reg.version(&owner, Version::Number(1), false)
-            .await
-            .is_err()
-    );
+    let err = reg
+        .version(&owner, Version::Number(1), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RegistryError::InvalidResponse { ref message, .. }
+            if message.contains("invalid subject in schema reference")
+    ));
+    // Only the rejected document reported the rule. A separate numeric
+    // lookup must keep that protection without following the bad reference.
+    let decoder = Decoder::new(
+        Some(reg.clone()),
+        DecoderOptions {
+            resolve_subjects: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let frame = [(wire::VALUE_SCHEMA_ID_HEADER, Some([0u8, 0, 0, 0, 7]))];
+    let decoded = decoder
+        .decode("t", &frame, br#"{"x":"private"}"#, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.value, ENCRYPTED);
+    let info = decoded.schema.unwrap();
+    assert_eq!(info.encrypted, ["$"]);
+    assert_eq!((info.id, info.subject, info.version), (Some(7), None, None));
+
     let retry = reg
         .version(&owner, Version::Number(1), false)
         .await
         .unwrap();
     assert_eq!(retry.references[0].subject, ":.:dep");
-    assert_eq!(server.recorded.requests.lock().unwrap().len(), 2);
+    let requests = server.recorded.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].starts_with("GET /schemas/ids/7 "));
+    assert!(requests[2].starts_with("GET /subjects/orders/versions/1 "));
 }
 
 #[tokio::test]
@@ -296,9 +333,81 @@ async fn conflicting_versions_never_supply_cached_writers_but_keep_their_protect
 }
 
 #[tokio::test]
+async fn guidless_replies_cannot_hide_a_disputed_latest_guid() {
+    let a = "6e505ab6-b6f3-6e9d-c1ad-4114614a3806";
+    let b = "02020202-0202-0202-0202-020202020202";
+    let reply = |guid: Option<&str>| {
+        let mut v = json!({"subject":"dep","version":1,"id":7,"schemaType":"JSON","schema":"{}"});
+        if let Some(guid) = guid {
+            v["guid"] = json!(guid);
+        }
+        v.to_string()
+    };
+    let dep = Subject::new("dep");
+    let pin = Version::Number(1);
+    let latest = Version::Latest;
+    for reads in [
+        [(pin, None), (latest, Some(a))],
+        [(latest, Some(a)), (pin, None)],
+        [(latest, Some(a)), (latest, None)],
+    ] {
+        let mut numbered = route("GET", "/subjects/dep/versions/1", 200, &reply(Some(a)));
+        let mut newest = route("GET", "/subjects/dep/versions/latest", 200, &reply(Some(b)));
+        for (version, guid) in reads.into_iter().rev() {
+            let endpoint = if version == pin {
+                &mut numbered
+            } else {
+                &mut newest
+            };
+            endpoint.responses.push_front((200, reply(guid), vec![]));
+        }
+        let server = serve(vec![numbered, newest]).await;
+        let reg = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+        for (version, guid) in reads {
+            let v = reg.version(&dep, version, false).await.unwrap();
+            assert_eq!(v.guid.as_deref(), guid);
+        }
+        // Never synthesize a GUID for the numbered reply from a latest read.
+        if reads.iter().any(|(version, _)| *version == pin) {
+            assert_eq!(reg.version(&dep, pin, false).await.unwrap().guid, None);
+        }
+        let encoder = Encoder::new(
+            reg.clone(),
+            EncoderOptions {
+                placement: IdPlacement::Header,
+                ..Default::default()
+            },
+        );
+        let selector = SchemaSelector::parse("dep", None).unwrap();
+        let err = encoder
+            .resolve("t", &selector, false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.registry(),
+            Some(RegistryError::InvalidResponse { .. })
+        ));
+        assert!(
+            err.to_string().contains("conflicting writers"),
+            "{reads:?}: {err}"
+        );
+
+        // The conflict evicted even the GUID-less numbered reply.
+        let retry = reg.version(&dep, pin, false).await.unwrap();
+        assert_eq!(retry.guid.as_deref(), Some(a));
+        assert!(Arc::ptr_eq(
+            &retry,
+            &reg.version(&dep, pin, false).await.unwrap()
+        ));
+        assert_eq!(server.recorded.requests.lock().unwrap().len(), 4);
+    }
+}
+
+#[tokio::test]
 async fn purged_version_numbers_can_be_reused_in_a_new_cache_generation() {
     use kaf_codec::registry::{NewSchema, SchemaType};
-    let mut old = json!({"subject":"dep","version":1,"id":7,"schema":"\"int\""});
+    let mut old = json!({"subject":"dep","version":1,"id":7,"schema":"\"int\"",
+        "guid":"02020202-0202-0202-0202-020202020202"});
     let new = json!({"subject":"dep","version":1,"id":8,"schema":"\"string\"",
         "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806"});
     let mut pinned = route("GET", "/subjects/dep/versions/1", 200, &old.to_string());
@@ -351,8 +460,13 @@ async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
         let (resume, waiter) = mpsc::channel();
         let gate = Mutex::new(Some(waiter));
         let gone = if whole_subject { 40401 } else { 40402 };
+        let replaced = Arc::new(AtomicBool::new(false));
+        let active = replaced.clone();
         let server = serve_with(move |method, target, _, _| {
             let response = match (method, target) {
+                ("GET", "/subjects/s/versions/2") if active.load(Ordering::SeqCst) => {
+                    json!({"subject":"s","version":2,"id":8,"schema":"\"int\""})
+                }
                 ("GET", "/subjects/s/versions/2" | "/subjects/s/versions/latest") => {
                     let Some(waiter) = gate.lock().unwrap().take() else {
                         return (
@@ -398,12 +512,100 @@ async fn a_delayed_read_cannot_repopulate_the_cache_after_deletion() {
         }
         resume.send(()).unwrap();
         assert_eq!(get.await.unwrap().unwrap().version, 2);
-        let enc = Encoder::new(client, EncoderOptions::default());
+        let enc = Encoder::new(client.clone(), EncoderOptions::default());
         let selector = SchemaSelector::parse("s@2", None).unwrap();
         let err = enc.resolve("t", &selector, false, None).await.unwrap_err();
         assert_eq!(err.registry().unwrap().error_code(), Some(gone));
+
+        // Simulate an external purge and re-registration. A stale latest
+        // entry could not serve the pin, but would reject this replacement.
+        replaced.store(true, Ordering::SeqCst);
+        let pin = Version::Number(2);
+        let new = client.version(&subject, pin, false).await.unwrap();
+        assert_eq!((new.id, new.schema.as_str()), (8, r#""int""#));
+        assert!(Arc::ptr_eq(
+            &new,
+            &client.version(&subject, pin, false).await.unwrap()
+        ));
         let requests = server.recorded.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests[2].starts_with("GET /subjects/s/versions/2 "));
+        assert!(requests[3].starts_with("GET /subjects/s/versions/2 "));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reference_walk_cannot_mix_writers_across_cache_generations() {
+    use kaf_codec::registry::Reference;
+
+    const WAIT: Duration = Duration::from_secs(10);
+    let started = Arc::new(Notify::new());
+    let signal = started.clone();
+    let (resume, waiter) = mpsc::channel();
+    let gate = Mutex::new(waiter);
+    let server = serve_with(move |method, target, _, _| {
+        let reply = match (method, target) {
+            ("GET", "/subjects/dep/versions/latest") => json!({
+                "subject":"dep", "version":1, "id":7, "schemaType":"JSON",
+                "schema":r#"{"type":"integer"}"#
+            }),
+            ("GET", "/subjects/gate/versions/1") => {
+                signal.notify_one();
+                tokio::task::block_in_place(|| gate.lock().unwrap().recv_timeout(WAIT).unwrap());
+                json!({"subject":"gate","version":1,"id":8,"schemaType":"JSON","schema":"{}"})
+            }
+            ("DELETE", "/subjects/dep") => json!([1]),
+            ("GET", "/subjects/dep/versions/1") => json!({
+                "subject":"dep", "version":1, "id":9, "schemaType":"JSON",
+                "schema":r#"{"type":"string"}"#
+            }),
+            _ => return (400, "{}".into(), vec![]),
+        };
+        (200, reply.to_string(), vec![])
+    })
+    .await;
+    let client = Arc::new(RegistryClient::new(RegistryConfig::new(&server.url)).unwrap());
+    let reader = client.clone();
+    let walk = tokio::spawn(async move {
+        let mut refs = [
+            ("current.json", "dep", -1),
+            ("gate.json", "gate", 1),
+            ("pin.json", "dep", 1),
+        ]
+        .map(|(name, subject, version)| Reference {
+            name: name.into(),
+            subject: subject.into(),
+            version,
+        });
+        reader.resolve_file_references(&mut refs, ".").await
+    });
+    tokio::time::timeout(WAIT, started.notified())
+        .await
+        .unwrap();
+    let dep = Subject::new("dep");
+    assert_eq!(client.delete_subject(&dep, false).await.unwrap(), [1]);
+    resume.send(()).unwrap();
+    let err = walk.await.unwrap().unwrap_err().source;
+    assert!(matches!(err, RegistryError::InvalidResponse { .. }));
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+
+    // Only the walk saw a contradiction. The new generation has a valid pin.
+    let new = client
+        .version(&dep, Version::Number(1), false)
+        .await
+        .unwrap();
+    assert_eq!(new.id, 9);
+    let requests = server.recorded.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.lines().next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "GET /subjects/dep/versions/latest HTTP/1.1",
+            "GET /subjects/gate/versions/1 HTTP/1.1",
+            "DELETE /subjects/dep HTTP/1.1",
+            "GET /subjects/dep/versions/1 HTTP/1.1",
+        ]
+    );
 }

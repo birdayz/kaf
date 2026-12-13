@@ -4,34 +4,6 @@
 
 use super::*;
 
-fn setup_with(
-    cx: &mut TestAppContext,
-    initial: Initial,
-    bench: Bench,
-) -> (Rig, &mut gpui::VisualTestContext) {
-    cx.update(|cx| {
-        cx.set_global(Theme::dark());
-        crate::input::bind_keys(cx);
-        bind_keys(cx);
-    });
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (_msg_tx, msg_rx) = mpsc::channel(8);
-    let backend = Backend {
-        config_label: "test".into(),
-        clusters: vec![entry("prod", true), entry("dev", false)],
-        tx: cmd_tx,
-        rx: msg_rx,
-    };
-    let initial = Initial {
-        theme: Some(Mode::Dark),
-        ..initial
-    };
-    let (view, vcx) = cx.add_window_view(|window, cx| {
-        KafApp::new(backend, true, bench, Instant::now(), initial, window, cx)
-    });
-    (Rig { view, cmds: cmd_rx }, vcx)
-}
-
 /// The process exit status the desktop launcher would return.
 fn failed(cx: &App) -> bool {
     cx.has_global::<crate::DesktopExit>()
@@ -265,4 +237,200 @@ fn interactive_launch_never_records_a_startup_failure(cx: &mut TestAppContext) {
         app.handle(topics(1, &["orders"]), cx);
         assert!(!failed(cx));
     });
+}
+
+fn stream_open(app: &mut KafApp, cx: &mut Context<KafApp>) -> u64 {
+    app.handle(topics(1, &["orders"]), cx);
+    app.msgs.as_ref().expect("opened").session
+}
+
+#[gpui::test]
+fn benchmark_fails_when_the_stream_errors_before_loading(cx: &mut TestAppContext) {
+    let initial = started_on_dev(|i| i.topic = Some("orders".into()));
+    let (_rig, cx) = setup_with(cx, initial, Bench::Startup);
+    cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+    _rig.view.update_in(cx, |app, _, cx| {
+        let session = stream_open(app, cx);
+        // Negative controls: a stale session and a Loaded stream do not fail it.
+        app.handle(
+            Msg::StreamError {
+                session: session + 99,
+                error: "stale".into(),
+            },
+            cx,
+        );
+        assert!(!failed(cx));
+        app.handle(
+            Msg::StreamError {
+                session,
+                error: "boom".into(),
+            },
+            cx,
+        );
+        assert!(failed(cx));
+    });
+}
+
+#[gpui::test]
+fn stream_error_after_loading_does_not_fail_a_running_benchmark(cx: &mut TestAppContext) {
+    let initial = started_on_dev(|i| i.topic = Some("orders".into()));
+    let (_rig, cx) = setup_with(cx, initial, Bench::Tail);
+    cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+    _rig.view.update_in(cx, |app, _, cx| {
+        let session = stream_open(app, cx);
+        app.handle(Msg::Loaded { session }, cx);
+        app.handle(
+            Msg::StreamError {
+                session,
+                error: "late".into(),
+            },
+            cx,
+        );
+        assert!(!failed(cx));
+    });
+}
+
+#[gpui::test]
+fn benchmark_fails_when_the_stream_stops_before_loading(cx: &mut TestAppContext) {
+    for reason in [
+        crate::source::StopReason::Ended,
+        crate::source::StopReason::Limit {
+            records: 1,
+            bytes: 64,
+        },
+    ] {
+        let initial = started_on_dev(|i| i.topic = Some("orders".into()));
+        let (_rig, cx) = setup_with(cx, initial, Bench::Startup);
+        cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+        _rig.view.update_in(cx, |app, _, cx| {
+            let session = stream_open(app, cx);
+            app.handle(
+                Msg::Stopped {
+                    session: session + 1,
+                    reason,
+                },
+                cx,
+            );
+            assert!(!failed(cx), "stale session");
+            app.handle(Msg::Stopped { session, reason }, cx);
+            assert!(failed(cx), "{reason:?}");
+        });
+    }
+}
+
+#[gpui::test]
+fn scroll_benchmark_fails_on_schema_and_group_list_errors(cx: &mut TestAppContext) {
+    for view in ["schemas", "groups"] {
+        let initial = started_on_dev(|i| i.view = Some(view.into()));
+        let (_rig, cx) = setup_with(cx, initial, Bench::Scroll);
+        cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+        _rig.view.update_in(cx, |app, w, cx| {
+            app.handle(
+                Msg::Status {
+                    cluster: 1,
+                    status: ok(),
+                },
+                cx,
+            );
+            app.drain_pending(w, cx);
+            assert!(!failed(cx), "{view}: still loading is not a failure");
+            if view == "groups" {
+                app.handle(
+                    Msg::Groups {
+                        cluster: 1,
+                        result: Err("denied".into()),
+                    },
+                    cx,
+                );
+            } else {
+                let req = app.schemas.req;
+                let ctx = app.schemas.context.clone();
+                app.handle(
+                    Msg::Subjects {
+                        cluster: 1,
+                        req,
+                        context: ctx,
+                        result: Err(Failure::error("registry down", Vec::new())),
+                    },
+                    cx,
+                );
+            }
+            app.drain_pending(w, cx);
+            assert!(failed(cx), "{view}");
+        });
+    }
+}
+
+#[gpui::test]
+fn benchmark_times_out_when_its_data_never_completes(cx: &mut TestAppContext) {
+    let initial = started_on_dev(|i| i.view = Some("schemas".into()));
+    let (_rig, cx) = setup_with(cx, initial, Bench::Scroll);
+    cx.update(|_, cx| cx.set_global(crate::DesktopExit::default()));
+    // No worker replies and no new animation frames to poll a deadline.
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(BENCH_START_TIMEOUT - Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(!failed(cx), "within the deadline"));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(failed(cx)));
+}
+
+#[gpui::test]
+fn startup_view_follows_neither_a_switch_nor_a_reconnect(cx: &mut TestAppContext) {
+    for view in ["groups", "schemas"] {
+        // Switch before the probe completes: nothing is queued on the new cluster.
+        let initial = started_on_dev(|i| i.view = Some(view.into()));
+        let (mut rig, cx) = setup_with(cx, initial.clone(), Bench::None);
+        rig.view.update_in(cx, |app, w, cx| {
+            app.select_cluster(0, w, cx);
+            app.handle(
+                Msg::Status {
+                    cluster: 0,
+                    status: ok(),
+                },
+                cx,
+            );
+            assert!(app.pending.is_empty(), "{view}");
+            app.drain_pending(w, cx);
+            assert!(app.view == View::Topics, "{view}");
+        });
+        assert!(
+            rig.drain()
+                .iter()
+                .all(|c| c.starts_with("ListTopics") || c.starts_with("Probe")),
+            "{view}"
+        );
+        // Error then reconnect on the starting cluster: one navigation only.
+        let (_rig, cx) = setup_with(cx, initial, Bench::None);
+        _rig.view.update_in(cx, |app, w, cx| {
+            let down = Status::Err("down".into());
+            app.handle(
+                Msg::Status {
+                    cluster: 1,
+                    status: down,
+                },
+                cx,
+            );
+            app.handle(
+                Msg::Status {
+                    cluster: 1,
+                    status: ok(),
+                },
+                cx,
+            );
+            assert_eq!(app.pending.len(), 1, "{view}");
+            app.drain_pending(w, cx);
+            app.select_cluster(1, w, cx);
+            app.handle(
+                Msg::Status {
+                    cluster: 1,
+                    status: ok(),
+                },
+                cx,
+            );
+            assert!(app.pending.is_empty(), "{view}: not replayed");
+        });
+    }
 }

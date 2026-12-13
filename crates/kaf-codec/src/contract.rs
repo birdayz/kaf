@@ -59,6 +59,19 @@ impl Contract {
         rules.is_some_and(|r| encryption_rules(r).next().is_some())
     }
 
+    /// A parent mask uses imported text or descriptors, not the imported
+    /// metadata. Reuse the root's tag selection; unrelated metadata is safe,
+    /// malformed tags or a selected path cannot be accounted for here.
+    pub(crate) fn unhandled_dependency_tags(rules: Option<&Json>) -> impl Fn(&Json) -> bool {
+        let selected = rules.and_then(encrypt_tags);
+        move |metadata| {
+            selected.as_ref().is_none_or(|tags| {
+                tags.is_empty()
+                    || metadata_tags(Some(metadata), tags).is_none_or(|paths| !paths.is_empty())
+            })
+        }
+    }
+
     pub(crate) fn whole() -> Self {
         Self {
             payload: true,

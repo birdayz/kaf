@@ -110,16 +110,29 @@ async fn subject_scope_provider_contract() {
     check_lists(&client, &named).await;
 }
 
+const INVALID_SUBJECTS: [&str; 9] = [
+    "",
+    ".",
+    "..",
+    ":.:",
+    ":.:.",
+    ":.:..",
+    ":.billing:",
+    ":.billing:.",
+    ":.billing:..",
+];
+
 #[tokio::test]
 async fn id_links_use_the_resolved_context_and_preserve_distinct_versions() {
-    let links = json!([
-        {"subject":"charge","version":1},
-        {"subject":":.billing:charge","version":1},
-        {"subject":":.other:wrong","version":2},
-        {"subject":":.billing:charge","version":3},
-        {"subject":":.:charge","version":1}
-    ])
-    .to_string();
+    let mut links = vec![
+        json!({"subject":"charge","version":1}),
+        json!({"subject":":.billing:charge","version":1}),
+        json!({"subject":":.other:wrong","version":2}),
+        json!({"subject":":.billing:charge","version":3}),
+        json!({"subject":":.:charge","version":1}),
+    ];
+    links.extend(INVALID_SUBJECTS.map(|name| json!({"subject":name,"version":1})));
+    let links = json!(links).to_string();
     let mock = serve(vec![
         route(
             "GET",
@@ -151,32 +164,35 @@ async fn id_links_use_the_resolved_context_and_preserve_distinct_versions() {
 
 #[tokio::test]
 async fn aliases_and_foreign_subjects_are_resolved_before_pagination() {
+    let reply = |names: &[&str]| {
+        let mut all = names.to_vec();
+        all.extend(INVALID_SUBJECTS);
+        json!(all).to_string()
+    };
     let mock = serve(vec![
         route(
             "GET",
             "/subjects",
             200,
-            &json!([
+            &reply(&[
                 "charge",
                 ":.:charge",
                 ":.billing:charge",
                 ":.billing:charge",
-                ":.::.other:wrong"
-            ])
-            .to_string(),
+                ":.::.other:wrong",
+            ]),
         ),
         route(
             "GET",
             "/contexts/.billing/subjects",
             200,
-            &json!([
+            &reply(&[
                 "charge",
                 ":.billing:charge",
                 ":.billing:tax",
                 ":.other:wrong",
-                ":.:wrong"
-            ])
-            .to_string(),
+                ":.:wrong",
+            ]),
         ),
     ])
     .await;

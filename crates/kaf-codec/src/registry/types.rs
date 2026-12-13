@@ -220,6 +220,22 @@ pub struct Registered {
     pub(crate) rule_set: Option<Value>,
 }
 
+impl Registered {
+    /// Writer returned by registration, filling only omitted fields from the
+    /// request. An explicit empty reference list is evidence, not an omission.
+    /// This does not verify that the returned writer matches the request.
+    pub fn writer_binding<'a>(
+        &'a self,
+        submitted: &'a NewSchema,
+    ) -> (SchemaType, &'a str, &'a [Reference]) {
+        (
+            self.schema_type.unwrap_or(submitted.schema_type),
+            self.schema.as_deref().unwrap_or(&submitted.schema),
+            self.references.as_deref().unwrap_or(&submitted.references),
+        )
+    }
+}
+
 /// Result of a compatibility check.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Compatibility {

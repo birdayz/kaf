@@ -886,12 +886,18 @@ async fn registry_deleted_history_propagates_listing_failures() {
                 .contains(&inclusive.unwrap_or(active).1.to_string())
         );
         assert!(!error.message.contains("private-token"));
-        if !show_deleted || active.1 != 40401 {
-            assert_eq!(
-                error.hints.iter().any(|h| h.contains("Show deleted")),
-                active.1 == 40401
-            );
-        }
+        let missing_subject = inclusive.unwrap_or(active) == (404, 40401);
+        assert_eq!(
+            error.hints.iter().any(|h| h.contains("Show deleted")),
+            missing_subject && !show_deleted
+        );
+        assert_eq!(
+            error
+                .hints
+                .iter()
+                .any(|h| h.contains("permanently deleted")),
+            missing_subject && show_deleted
+        );
         assert_eq!(
             mock.recorded.requests.lock().unwrap().len(),
             if inclusive.is_some() { 2 } else { 1 }

@@ -440,11 +440,101 @@ async fn interactive(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_requires_a_real_lookup_miss_and_a_trustworthy_dry_run() {
+    for (status, body, new_subject) in [
+        (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#,
+            true,
+        ),
+        (
+            404,
+            r#"{"error_code":40402,"message":"Version not found"}"#,
+            false,
+        ),
+        (404, "route not found", false),
+        (403, r#"{"error_code":40401,"message":"Denied"}"#, false),
+    ] {
+        let server = serve(vec![
+            route("POST", "/subjects/lookup", status, body),
+            route(
+                "POST",
+                "/subjects/lookup/versions",
+                200,
+                r#"{"id":7,"version":1}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/check",
+                404,
+                r#"{"error_code":40403,"message":"Schema not found"}"#,
+            ),
+            route(
+                "POST",
+                "/compatibility/subjects/check/versions/latest",
+                status,
+                body,
+            ),
+        ])
+        .await;
+        let dir = fixture(&server.url);
+        let file = dir.path().join("simple.avsc");
+        std::fs::write(&file, r#""string""#).unwrap();
+        for args in [
+            &["register", ":.:lookup"][..],
+            &["register", ":.:check", "--dry-run"],
+            &["check", ":.:check"],
+        ] {
+            let out = command(&dir)
+                .arg("schema")
+                .args(args)
+                .arg("-f")
+                .arg(&file)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                new_subject,
+                "{args:?} {status} {body}: {err}"
+            );
+            if !new_subject {
+                assert!(err.contains(&format!("HTTP {status}")), "{err}");
+                assert!(out.stdout.is_empty());
+                assert!(!err.contains("kaf schemas"), "{err}");
+            }
+            let reqs = std::mem::take(&mut *server.recorded.requests.lock().unwrap());
+            let paths: Vec<_> = reqs
+                .iter()
+                .map(|r| r.split_whitespace().nth(1).unwrap())
+                .collect();
+            let check = "/compatibility/subjects/check/versions/latest?verbose=true";
+            match (args[1], args[0]) {
+                (":.:lookup", _) if new_subject => {
+                    assert_eq!(paths, ["/subjects/lookup", "/subjects/lookup/versions"])
+                }
+                (":.:lookup", _) => assert_eq!(paths, ["/subjects/lookup"]),
+                (_, "register") => assert_eq!(paths, ["/subjects/check", check]),
+                _ => assert_eq!(paths, [check]),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matching_confirmation_cannot_retarget_subject_mutations() {
     let server = serve(vec![]).await;
     let dir = fixture(&server.url);
     let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
-    for name in [":.::.other:orders", ":.src:", ":.src:.", ":.src:.."] {
+    for name in [
+        ":..:orders",
+        ":..billing:orders",
+        ":.src::.other:orders",
+        ":.::.other:orders",
+        ":.src:",
+        ":.src:.",
+        ":.src:..",
+    ] {
         for (kind, index, value) in [
             (ActionKind::Purge, 1, "all"),
             (ActionKind::Delete, 1, "2"),
@@ -481,6 +571,11 @@ async fn ambiguous_owners_and_file_bindings_stop_before_the_first_lookup() {
     let server = serve(vec![]).await;
     let dir = fixture(&server.url);
     for (owner, binding) in [
+        (":..:orders", "Global=dep@1"),
+        (":..billing:orders", "Global=dep@1"),
+        (":.billing:orders", "Global=:..:dep@1"),
+        (":.:orders", "Global=:..billing:dep@latest"),
+        (":.billing:orders", "Global=:.src::.other:dep"),
         (":.::.other:orders", "Global=dep@1"),
         (":.:orders", "Global=:.::.other:dep@1"),
         (":.billing:orders", "Global=:.::.other:dep@latest"),

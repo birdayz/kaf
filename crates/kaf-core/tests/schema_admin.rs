@@ -248,6 +248,38 @@ async fn compatibility_distinguishes_incompatible_new_and_missing_targets() {
 }
 
 #[tokio::test]
+async fn latest_check_requires_http_and_registry_codes_to_agree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("candidate.avsc");
+    std::fs::write(&file, r#""int""#).unwrap();
+    for (status, body) in [
+        (403, r#"{"error_code":40401,"message":"Denied"}"#),
+        (404, r#"{"error_code":40402,"message":"Version not found"}"#),
+        (404, "no such route"),
+    ] {
+        let mock = serve(vec![route(
+            "POST",
+            "/compatibility/subjects/orders/versions/latest",
+            status,
+            body,
+        )])
+        .await;
+        let reg = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+        let err = action(Check, &["orders", file.to_str().unwrap(), "", "", "", ""])
+            .execute(&reg, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains(&format!("HTTP {status}")), "{err}");
+        let reqs = mock.recorded.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0]
+                .starts_with("POST /compatibility/subjects/orders/versions/latest?verbose=true ")
+        );
+    }
+}
+
+#[tokio::test]
 async fn interactive_register_only_reports_a_verified_version_after_id_only_success() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("orders.avsc");

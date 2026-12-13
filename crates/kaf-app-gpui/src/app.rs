@@ -76,7 +76,11 @@ actions!(
         ToggleSchemaHistory,
         CycleSchemaMode,
         ToggleDiffBaseline,
-        ToggleDiffLines
+        ToggleDiffLines,
+        SchemaPageUp,
+        SchemaPageDown,
+        SchemaStart,
+        SchemaEnd
     ]
 );
 
@@ -138,6 +142,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", Last, browse),
         KeyBinding::new("g", First, browse),
         KeyBinding::new("shift-g", Last, browse),
+        // On a subject, page through the text independently of the writer.
+        KeyBinding::new("pageup", SchemaPageUp, subject),
+        KeyBinding::new("pagedown", SchemaPageDown, subject),
+        KeyBinding::new("home", SchemaStart, subject),
+        KeyBinding::new("end", SchemaEnd, subject),
+        KeyBinding::new("shift-pageup", PageUp, subject),
+        KeyBinding::new("shift-pagedown", PageDown, subject),
         KeyBinding::new("/", FocusFilter, browse),
         KeyBinding::new("f", ToggleLive, browse),
         KeyBinding::new("y", CopyValue, browse),
@@ -148,6 +159,8 @@ pub fn bind_keys(cx: &mut App) {
 
 impl gpui::Global for Theme {}
 
+/// Longest an unattended benchmark waits for its data before failing.
+const BENCH_START_TIMEOUT: Duration = Duration::from_secs(120);
 const ROW_H: f32 = 28.0;
 const TOPIC_ROW_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 248.0;
@@ -667,6 +680,25 @@ impl KafApp {
         let browse_focus = cx.focus_handle();
         window.focus(&browse_focus, cx);
         let n = clusters.len();
+        if bench != Bench::None {
+            // A stalled worker may never trigger another render. The deadline
+            // must run independently of incoming messages and animation frames.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BENCH_START_TIMEOUT).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.bench_started.is_none() {
+                        this.fail_bench(
+                            format!(
+                                "benchmark data not ready after {}s",
+                                BENCH_START_TIMEOUT.as_secs()
+                            ),
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        }
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -846,8 +878,13 @@ impl KafApp {
             }
             Msg::Stopped { session, reason } => {
                 if let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) {
+                    let before_load = !m.loaded;
                     m.on_stopped(reason);
                     m.resolve_focus();
+                    // No Loaded will follow: the benchmark would never start.
+                    if before_load {
+                        self.fail_bench(format!("stream stopped before loading: {reason:?}"), cx);
+                    }
                 }
             }
             Msg::Produced {
@@ -965,6 +1002,34 @@ impl KafApp {
         self.finish_produce(window, cx);
         // Scroll benchmark in the group and schema views: start once their data is in.
         if self.bench == Bench::Scroll && self.bench_started.is_none() {
+            // A terminal load error never turns into data: fail instead of waiting.
+            let failure = match self.view {
+                View::Groups if self.groups.snapshot.is_none() => self
+                    .groups
+                    .error
+                    .as_ref()
+                    .map(|e| format!("cannot list groups: {e}")),
+                View::GroupDetail => self
+                    .group_detail
+                    .as_ref()
+                    .filter(|d| d.detail.is_none())
+                    .and_then(|d| {
+                        d.error
+                            .clone()
+                            .or_else(|| d.gone.clone())
+                            .map(|e| format!("cannot read group {}: {e}", d.name))
+                    }),
+                View::Schemas if self.schemas.snapshot.is_none() => self
+                    .schemas
+                    .error
+                    .as_ref()
+                    .map(|e| format!("cannot list subjects: {}", e.message)),
+                _ => None,
+            };
+            if let Some(f) = failure {
+                self.fail_bench(f, cx);
+                return;
+            }
             let ready = match self.view {
                 View::Groups => self.groups.snapshot.is_some(),
                 View::GroupDetail => self
@@ -1035,6 +1100,7 @@ impl KafApp {
                     rss_bytes() as f64 / 1048576.0,
                     m.store.heap_bytes() as f64 / 1048576.0,
                 );
+                self.bench = Bench::None;
                 cx.quit();
             }
             Bench::Scroll | Bench::Tail => {
@@ -1931,6 +1997,20 @@ impl Render for KafApp {
                     }))
                     .on_action(cx.listener(|this, _: &ToggleDiffLines, _, cx| {
                         this.update_subject(cx, SubjectState::toggle_diff_lines)
+                    }))
+                    .on_action(cx.listener(|this, _: &SchemaPageUp, _, cx| {
+                        this.update_subject(cx, |s| s.page_content(-1))
+                    }))
+                    .on_action(cx.listener(|this, _: &SchemaPageDown, _, cx| {
+                        this.update_subject(cx, |s| s.page_content(1))
+                    }))
+                    .on_action(cx.listener(|this, _: &SchemaStart, _, cx| {
+                        this.update_subject(cx, |s| {
+                            s.scroll.scroll_to_item_strict(0, ScrollStrategy::Top)
+                        })
+                    }))
+                    .on_action(cx.listener(|this, _: &SchemaEnd, _, cx| {
+                        this.update_subject(cx, |s| s.scroll.scroll_to_bottom())
                     }))
                     .on_action(cx.listener(Self::on_up))
                     .on_action(cx.listener(Self::on_down))

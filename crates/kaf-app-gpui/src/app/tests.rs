@@ -33,6 +33,19 @@ pub(super) fn setup<'a>(
     cx: &'a mut TestAppContext,
     cluster: &str,
 ) -> (Rig, &'a mut gpui::VisualTestContext) {
+    let initial = Initial {
+        cluster: Some(cluster.into()),
+        ..Default::default()
+    };
+    setup_with(cx, initial, Bench::None)
+}
+
+/// [`setup`] with explicit startup options and benchmark mode.
+pub(super) fn setup_with(
+    cx: &mut TestAppContext,
+    initial: Initial,
+    bench: Bench,
+) -> (Rig, &mut gpui::VisualTestContext) {
     cx.update(|cx| {
         cx.set_global(Theme::dark());
         crate::input::bind_keys(cx);
@@ -47,20 +60,11 @@ pub(super) fn setup<'a>(
         rx: msg_rx,
     };
     let initial = Initial {
-        cluster: Some(cluster.into()),
         theme: Some(Mode::Dark),
-        ..Default::default()
+        ..initial
     };
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        KafApp::new(
-            backend,
-            true,
-            Bench::None,
-            Instant::now(),
-            initial,
-            window,
-            cx,
-        )
+        KafApp::new(backend, true, bench, Instant::now(), initial, window, cx)
     });
     (Rig { view, cmds: cmd_rx }, vcx)
 }

@@ -77,3 +77,41 @@ pub async fn prepare<'a>(
     Compiled::compile(kind, &schema.schema, &refs, file)?;
     Ok(schema)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaf_codec::registry::RegistryConfig;
+    use kaf_testkit::registry::serve;
+
+    #[tokio::test]
+    async fn prepare_rejects_an_unchecked_owner_before_resolving_latest() {
+        let server = serve(vec![]).await;
+        let reg = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+        // No CLI or form validation here. The binding is valid independently
+        // of the owner's context, so it cannot hide a missing owner check.
+        for name in [
+            ":.::.other:orders",
+            ":.src::.other:orders",
+            ":..:orders",
+            ":..billing:orders",
+        ] {
+            let owner = Subject::parse(name, Some(".profile"));
+            let err = prepare(
+                &reg,
+                &owner,
+                SchemaType::Avro,
+                "\"Dep\"".into(),
+                ["Dep=:.src:dep@latest"],
+                "orders.avsc",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Invalid(ref reason) if reason.contains("ambiguous subject")),
+                "{name}: {err}"
+            );
+            assert!(server.recorded.requests.lock().unwrap().is_empty());
+        }
+    }
+}

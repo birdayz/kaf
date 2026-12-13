@@ -162,6 +162,33 @@ async fn a_matching_guid_cannot_certify_a_contradictory_local_id() {
 }
 
 #[tokio::test]
+async fn file_lookup_only_recommends_registration_on_a_confirmed_miss() {
+    for (code, missing) in [(40401, true), (40403, true), (40402, false), (404, false)] {
+        let body = json!({"error_code":code, "message":"not found"}).to_string();
+        let mock = serve(vec![route("POST", "/subjects/orders", 404, &body)]).await;
+        let enc = Encoder::new(registry(&mock.url), EncoderOptions::default());
+        let err = enc
+            .from_file(
+                "t",
+                &NewSchema::new(SchemaType::Avro, r#""string""#),
+                Some(Subject::new("orders")),
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string().contains("--register"), missing, "{err}");
+        if !missing {
+            assert_eq!(err.registry().unwrap().error_code(), Some(code));
+        }
+        let calls = mock.recorded.requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with("POST /subjects/orders "));
+    }
+}
+
+#[tokio::test]
 async fn invalid_registrations_and_nonpositive_guid_ids_are_not_writers() {
     let schema = NewSchema::new(SchemaType::Avro, r#""string""#);
     for bad in [

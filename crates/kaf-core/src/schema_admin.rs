@@ -313,7 +313,7 @@ impl SchemaAction {
                             "Incompatible with {target}@{version}.\n{}",
                             c.messages.join("\n")
                         )),
-                        Err(e) if e.error_code() == Some(40401) && version == Version::Latest => {
+                        Err(e) if e.is_subject_not_found() && version == Version::Latest => {
                             Ok(format!("No existing versions of {target}."))
                         }
                         Err(e) => Err(error(e)),

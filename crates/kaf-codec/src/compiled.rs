@@ -256,7 +256,9 @@ impl Compiled {
 
     /// A registry may normalize file text. Compare the parsed writer, not
     /// Avro parsing canonical form (which loses logical types and scales).
-    pub(crate) fn same_writer(&self, other: &Self) -> bool {
+    /// Only the root writer is compared; callers must check reference
+    /// bindings separately and compile both against the same dependencies.
+    pub fn same_writer(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Json(a), Self::Json(b)) => a.schema() == b.schema(),
             (Self::Avro(a), Self::Avro(b)) => {

@@ -7,7 +7,7 @@ use kaf_codec::{
     Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
     Subject,
 };
-use kaf_testkit::registry::{route, serve};
+use kaf_testkit::registry::{Mock, Route, route, serve};
 use serde_json::{Value, json};
 
 const G: &str = "01010101-0101-0101-0101-010101010101";
@@ -354,6 +354,84 @@ async fn failed_registration_and_lookup_remember_the_files_rule_before_verificat
             .unwrap_err();
         assert!(err.to_string().contains("invalid schema GUID"), "{err}");
         check(&enc, &cached, true);
+    }
+}
+
+#[tokio::test]
+async fn rejected_lookup_references_retain_submitted_rules_only_for_valid_identities() {
+    let writer = json!({"schemaType":"JSON","schema":PII});
+    let rule = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD","name":"enc","kind":"TRANSFORM","mode":"WRITEREAD"}]});
+    for case in [
+        "submitted",
+        "returned",
+        "public",
+        "wrong subject",
+        "bad version",
+        "bad id",
+    ] {
+        let mut reply = json!({"subject":"s","id":7,"version":1,"guid":G,"schemaType":"JSON","schema":PII,
+            "references":[{"name":"dep.json","subject":":.::.other:dep","version":1}]});
+        let mut file = NewSchema::new(SchemaType::Json, PII);
+        if case == "returned" {
+            reply["ruleSet"] = rule.clone();
+        } else if case != "public" {
+            file.rule_set = Some(rule.clone());
+        }
+        match case {
+            "wrong subject" => reply["subject"] = json!("other"),
+            "bad version" => reply["version"] = json!(0),
+            "bad id" => reply["id"] = json!(0),
+            _ => {}
+        }
+        let m = serve(vec![
+            route("GET", "/schemas/ids/7", 200, &writer.to_string()),
+            route(
+                "GET",
+                &format!("/schemas/guids/{G}"),
+                200,
+                &writer.to_string(),
+            ),
+            route("POST", "/subjects/s", 200, &reply.to_string()),
+            route(
+                "GET",
+                "/subjects/s/versions/1",
+                404,
+                r#"{"error_code":40402,"message":"Version not found"}"#,
+            ),
+        ])
+        .await;
+        let client = reg(&m.url);
+        let enc = encoder(&client, IdPlacement::Prefix);
+        let cached = enc.resolve("t", &sel("id:7"), false, None).await.unwrap();
+        check(&enc, &cached, false);
+        let dec = Decoder::new(Some(client.clone()), DecoderOptions::default()).unwrap();
+        for header in [ID_HEADER, GUID_HEADER] {
+            assert_eq!(decode_frame(&dec, header).await.value["ssn"], "example");
+        }
+        let subject = Subject::new("s");
+        let err = client.lookup(&subject, &file, false).await.unwrap_err();
+        let protected = matches!(case, "submitted" | "returned");
+        let reason = if protected || case == "public" {
+            "invalid subject in schema reference"
+        } else {
+            "unexpected subject, version or schema ID"
+        };
+        assert!(err.to_string().contains(reason), "{err}");
+        check(&enc, &cached, protected);
+        for header in [ID_HEADER, GUID_HEADER] {
+            if protected {
+                assert_cached_mask(&dec, header, true, case);
+            } else {
+                assert_eq!(decode_frame(&dec, header).await.value["ssn"], "example");
+            }
+        }
+        assert!(
+            client
+                .version(&subject, kaf_codec::Version::Number(1), false)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
     }
 }
 
@@ -961,27 +1039,67 @@ async fn a_guid_mask_requires_the_same_reference_bindings_even_on_ruleless_inspe
     }
 }
 
+const LEAF: &str = r#"{"type":"string"}"#;
+const LEAF_GUID: &str = "02020202-0202-0202-0202-020202020202";
+
+fn leaf_version() -> Value {
+    json!({"subject":"leaf","version":1,"id":8,"schemaType":"JSON","schema":LEAF})
+}
+
+async fn serve_dependency(direct: bool, leaf: &Value, mut routes: Vec<Route>) -> Mock {
+    let leaf_ref = json!({"name":"leaf.json","subject":"leaf","version":1});
+    let middle = json!({"subject":"middle","version":1,"id":9,"schemaType":"JSON",
+        "schema":r#"{"$ref":"leaf.json"}"#,"references":[leaf_ref]});
+    let binding = if direct {
+        leaf_ref
+    } else {
+        json!({"name":"middle.json","subject":"middle","version":1})
+    };
+    let schema = json!({"type":"object","properties":{
+        "city":{"type":"string","confluent:tags":["PII"]},"ssn":{"$ref":binding["name"]}}});
+    let root = json!({"schemaType":"JSON","schema":schema.to_string(),"guid":G,
+        "references":[binding],"ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"],
+            "name":"enc","kind":"TRANSFORM","mode":"WRITEREAD","params":{"encrypt.kek.name":"k"}}]}});
+    routes.extend([
+        route("GET", "/schemas/ids/7", 200, &root.to_string()),
+        route(
+            "GET",
+            &format!("/schemas/guids/{G}"),
+            200,
+            &root.to_string(),
+        ),
+        route(
+            "GET",
+            "/subjects/middle/versions/1",
+            200,
+            &middle.to_string(),
+        ),
+        route("GET", "/subjects/leaf/versions/1", 200, &leaf.to_string()),
+    ]);
+    serve(routes).await
+}
+
+fn parent_decoder(client: &Arc<RegistryClient>) -> Decoder {
+    Decoder::new(
+        Some(client.clone()),
+        DecoderOptions {
+            value: kaf_codec::DecodeAs::JsonSchema,
+            validate: true,
+            resolve_subjects: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn selective_masks_recheck_direct_and_transitive_pinned_documents() {
     // Synthetic contradictory responses: CP itself pins one immutable writer
     // per version. The parent bindings never change, only the observed leaf.
-    let leaf = json!({"subject":"leaf","version":1,"id":8,"schemaType":"JSON","schema":r#"{"type":"string"}"#});
+    let leaf = leaf_version();
     let changed = r#"{"type":"string","confluent:tags":["PII"]}"#;
-    let leaf_guid = "02020202-0202-0202-0202-020202020202";
-    let leaf_ref = json!({"name":"leaf.json","subject":"leaf","version":1});
-    let middle = json!({"subject":"middle","version":1,"id":9,"schemaType":"JSON",
-        "schema":r#"{"$ref":"leaf.json"}"#,"references":[leaf_ref]});
+    let leaf_guid = LEAF_GUID;
     for direct in [true, false] {
-        let binding = if direct {
-            leaf_ref.clone()
-        } else {
-            json!({"name":"middle.json","subject":"middle","version":1})
-        };
-        let schema = json!({"type":"object","properties":{
-            "city":{"type":"string","confluent:tags":["PII"]},"ssn":{"$ref":binding["name"]}}});
-        let root = json!({"schemaType":"JSON","schema":schema.to_string(),"guid":G,
-            "references":[binding],"ruleSet":{"domainRules":[{"type":"ENCRYPT","tags":["PII"],
-                "name":"enc","kind":"TRANSFORM","mode":"WRITEREAD","params":{"encrypt.kek.name":"k"}}]}});
         for change in [
             "latest",
             "renumbered",
@@ -1012,55 +1130,33 @@ async fn selective_masks_recheck_direct_and_transitive_pinned_documents() {
                 _ => {}
             }
             let subject = Subject::parse(latest["subject"].as_str().unwrap(), None);
-            let m = serve(vec![
-                route("GET", "/schemas/ids/7", 200, &root.to_string()),
-                route(
-                    "GET",
-                    &format!("/schemas/guids/{G}"),
-                    200,
-                    &root.to_string(),
-                ),
-                route(
-                    "GET",
-                    "/subjects/middle/versions/1",
-                    200,
-                    &middle.to_string(),
-                ),
-                route("GET", "/subjects/leaf/versions/1", 200, &leaf.to_string()),
-                route(
-                    "GET",
-                    &format!("/subjects/{subject}/versions/latest"),
-                    200,
-                    &latest.to_string(),
-                ),
-                route(
-                    "GET",
-                    "/schemas/ids/8",
-                    200,
-                    &json!({"schemaType":"JSON","schema":changed}).to_string(),
-                ),
-                route(
-                    "GET",
-                    &format!("/schemas/guids/{leaf_guid}"),
-                    200,
-                    &json!({"schemaType":"JSON","schema":changed,"guid":leaf_guid}).to_string(),
-                ),
-            ])
+            let m = serve_dependency(
+                direct,
+                &leaf,
+                vec![
+                    route(
+                        "GET",
+                        &format!("/subjects/{subject}/versions/latest"),
+                        200,
+                        &latest.to_string(),
+                    ),
+                    route(
+                        "GET",
+                        "/schemas/ids/8",
+                        200,
+                        &json!({"schemaType":"JSON","schema":changed}).to_string(),
+                    ),
+                    route(
+                        "GET",
+                        &format!("/schemas/guids/{leaf_guid}"),
+                        200,
+                        &json!({"schemaType":"JSON","schema":changed,"guid":leaf_guid}).to_string(),
+                    ),
+                ],
+            )
             .await;
             let client = reg(&m.url);
-            let decoder = || {
-                Decoder::new(
-                    Some(client.clone()),
-                    DecoderOptions {
-                        value: kaf_codec::DecodeAs::JsonSchema,
-                        validate: true,
-                        resolve_subjects: false,
-                        ..Default::default()
-                    },
-                )
-                .unwrap()
-            };
-            let warm = decoder();
+            let warm = parent_decoder(&client);
             for header in [GUID_HEADER, ID_HEADER] {
                 decode_frame(&warm, header).await;
                 assert_cached_mask(&warm, header, false, "initially selective");
@@ -1092,13 +1188,210 @@ async fn selective_masks_recheck_direct_and_transitive_pinned_documents() {
                 }
             }
             let whole = !matches!(change, "other version" | "other context" | "matching");
-            let fresh = decoder();
+            let fresh = parent_decoder(&client);
             for header in [GUID_HEADER, ID_HEADER] {
                 assert_cached_mask(&warm, header, whole, change);
                 decode_frame(&fresh, header).await;
                 assert_cached_mask(&fresh, header, whole, change);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_disputed_pinned_guid_cannot_restore_a_selective_mask() {
+    let other = "03030303-0303-0303-0303-030303030303";
+    for case in [
+        "cached numeric",
+        "verified alias",
+        "same text",
+        "matching",
+        "omitted",
+    ] {
+        let mut leaf = leaf_version();
+        leaf["guid"] = json!(LEAF_GUID);
+        let disputed_text = matches!(case, "cached numeric" | "verified alias");
+        let text = if disputed_text {
+            r#"{"type":"string","confluent:tags":["PII"]}"#
+        } else {
+            LEAF
+        };
+        let global = json!({"schemaType":"JSON","schema":text,"guid":LEAF_GUID});
+        let mut numeric = json!({"schemaType":"JSON","schema":LEAF});
+        match case {
+            "cached numeric" | "same text" => numeric["guid"] = json!(other),
+            "matching" => numeric["guid"] = json!(LEAF_GUID),
+            _ => {}
+        }
+        let alias = json!({"subject":"alias","version":1,"id":8,"guid":other,"schemaType":"JSON","schema":LEAF});
+        let m = serve_dependency(
+            false,
+            &leaf,
+            vec![
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{LEAF_GUID}"),
+                    200,
+                    &global.to_string(),
+                ),
+                route(
+                    "GET",
+                    &format!("/schemas/guids/{other}"),
+                    200,
+                    &json!({"schemaType":"JSON","schema":LEAF,"guid":other}).to_string(),
+                ),
+                route(
+                    "GET",
+                    "/subjects/alias/versions/latest",
+                    200,
+                    &alias.to_string(),
+                ),
+                route("GET", "/schemas/ids/8", 200, &numeric.to_string()),
+            ],
+        )
+        .await;
+        let client = reg(&m.url);
+        let warm = parent_decoder(&client);
+        for header in [GUID_HEADER, ID_HEADER] {
+            decode_frame(&warm, header).await;
+            assert_cached_mask(&warm, header, false, "initially selective");
+        }
+        client
+            .schema_by_guid(LEAF_GUID.parse().unwrap())
+            .await
+            .unwrap();
+        assert_cached_mask(&warm, GUID_HEADER, disputed_text, "after global lookup");
+        if case == "verified alias" {
+            let alias = encoder(&client, IdPlacement::Prefix)
+                .resolve("t", &sel("alias"), false, None)
+                .await
+                .unwrap();
+            assert_eq!(alias.info.guid.as_deref(), Some(other));
+        } else {
+            client.schema_by_id(".", 8).await.unwrap();
+        }
+        let whole = !matches!(case, "matching" | "omitted");
+        let fresh = parent_decoder(&client);
+        for header in [GUID_HEADER, ID_HEADER] {
+            assert_cached_mask(&warm, header, whole, case);
+            decode_frame(&fresh, header).await;
+            assert_cached_mask(&fresh, header, whole, case);
+        }
+    }
+}
+
+#[tokio::test]
+async fn imported_contracts_are_checked_on_initial_and_late_reads() {
+    for (field, evidence, whole) in [
+        ("metadata", json!({"tags":{"$":["PII"]}}), true),
+        ("metadata", json!({"tags":{"**":["PII"]}}), true),
+        ("metadata", json!({"tags":{"$":"PII"}}), true),
+        ("metadata", json!({"tags":{"$":["OTHER"]}}), false),
+        ("metadata", json!({"properties":{"owner":"catalog"}}), false),
+        ("ruleSet", rules(), true),
+        (
+            "ruleSet",
+            json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]}),
+            true,
+        ),
+        (
+            "ruleSet",
+            json!({"domainRules":[{"type":"ENCRYPT","tags":["PII"],"disabled":true}]}),
+            false,
+        ),
+        (
+            "ruleSet",
+            json!({"domainRules":[{"type":"CEL","kind":"CONDITION"}]}),
+            false,
+        ),
+    ] {
+        let mut tagged = leaf_version();
+        tagged[field] = evidence;
+        for direct in [true, false] {
+            for initial in [true, false] {
+                let leaf = if initial {
+                    tagged.clone()
+                } else {
+                    leaf_version()
+                };
+                let m = serve_dependency(
+                    direct,
+                    &leaf,
+                    vec![route(
+                        "GET",
+                        "/subjects/leaf/versions/latest",
+                        200,
+                        &tagged.to_string(),
+                    )],
+                )
+                .await;
+                let client = reg(&m.url);
+                let warm = parent_decoder(&client);
+                for header in [GUID_HEADER, ID_HEADER] {
+                    let first = decode_frame(&warm, header).await;
+                    assert_eq!(first.value == "<encrypted>", initial && whole, "{tagged}");
+                    assert_cached_mask(&warm, header, initial && whole, field);
+                }
+                if !initial {
+                    client
+                        .version(&Subject::new("leaf"), kaf_codec::Version::Latest, false)
+                        .await
+                        .unwrap();
+                }
+                let fresh = parent_decoder(&client);
+                for header in [GUID_HEADER, ID_HEADER] {
+                    assert_cached_mask(&warm, header, whole, field);
+                    decode_frame(&fresh, header).await;
+                    assert_cached_mask(&fresh, header, whole, field);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn registering_a_different_id_for_the_same_pin_invalidates_a_warm_mask() {
+    for id in [8, 10] {
+        let leaf = leaf_version();
+        let reply = json!({"id":id,"subject":"leaf","version":1,"schemaType":"JSON","schema":LEAF});
+        let m = serve_dependency(
+            false,
+            &leaf,
+            vec![route(
+                "POST",
+                "/subjects/leaf/versions",
+                200,
+                &reply.to_string(),
+            )],
+        )
+        .await;
+        let client = reg(&m.url);
+        let dec = parent_decoder(&client);
+        for header in [GUID_HEADER, ID_HEADER] {
+            decode_frame(&dec, header).await;
+            assert_cached_mask(&dec, header, false, "before registration");
+        }
+        let file = NewSchema::new(SchemaType::Json, LEAF);
+        let registered = client
+            .register(&Subject::new("leaf"), &file, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (registered.id, registered.version, registered.guid),
+            (id, Some(1), None)
+        );
+        for header in [GUID_HEADER, ID_HEADER] {
+            assert_cached_mask(&dec, header, id != 8, "after registration");
+        }
+        assert!(
+            m.recorded
+                .requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("POST /subjects/leaf/versions ")
+        );
     }
 }
 
