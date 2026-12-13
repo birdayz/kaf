@@ -175,7 +175,11 @@ async fn oversized_chunked_and_truncated_dependencies_are_never_cached() {
 }
 
 fn stored_json(subject: &str, id: i32, bytes: usize) -> String {
-    let mut value = json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON","schema":"{}",
+    stored_json_text(subject, id, "{}", bytes)
+}
+
+fn stored_json_text(subject: &str, id: i32, text: &str, bytes: usize) -> String {
+    let mut value = json!({"subject":subject,"version":1,"id":id,"schemaType":"JSON","schema":text,
         "metadata":{"properties":{"note":""}}});
     value["metadata"]["properties"]["note"] = "x".repeat(bytes - value.to_string().len()).into();
     value.to_string()
@@ -314,6 +318,123 @@ async fn a_direct_parent_charges_full_stored_json_responses_once_including_cache
             server.recorded.count("GET", "/subjects/b/versions/1"),
             1 + extra
         );
+        assert_eq!(
+            server.recorded.count("POST", "/subjects/parent/versions"),
+            if extra == 0 { 2 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn writer_aliases_charge_the_stored_text_on_reused_and_fresh_plans() {
+    use kaf_codec::{SchemaType, Subject, registry::NewSchema};
+    let leaf = Subject::new("a");
+    let parent = Subject::new("parent");
+    let mut schema = NewSchema::new(SchemaType::Json, r#"{"allOf":[{"$ref":"a"},{"$ref":"b"}]}"#);
+    schema.references = vec![
+        dep("a"),
+        Reference {
+            name: "b".into(),
+            ..dep("a")
+        },
+    ];
+    // A longer submission would exceed the separate compiler budget if it
+    // were charged twice instead of the smaller document used by the compiler.
+    for (extra, read_id, padding) in [
+        (0, true, 0),
+        (1, true, 0),
+        (1, false, 0),
+        (0, false, LIMIT / 2),
+    ] {
+        let submitted = NewSchema::new(SchemaType::Json, format!("{{}}{}", " ".repeat(padding)));
+        // Two three-byte bindings, one complete GET and an extra copy of its schema.
+        let text = format!("{{}}{}", " ".repeat(1024 * 1024));
+        let stored = stored_json_text("a", 1, &text, LIMIT + extra - 6 - text.len());
+        let server = serve(vec![
+            route(
+                "POST",
+                "/subjects/a/versions",
+                200,
+                r#"{"id":1,"version":1}"#,
+            ),
+            route("GET", "/subjects/a/versions/1", 200, &stored),
+            route(
+                "GET",
+                "/schemas/ids/1",
+                200,
+                r#"{"schemaType":"JSON","schema":"{}"}"#,
+            ),
+            route(
+                "POST",
+                "/subjects/parent/versions",
+                200,
+                r#"{"id":2,"version":1}"#,
+            ),
+        ])
+        .await;
+        let reg = client(&server.url);
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&leaf);
+        plan.register(&leaf, &submitted, false).await.unwrap();
+        if read_id {
+            reg.schema_by_id(".", 1).await.unwrap();
+        }
+        for mut checks in [plan, reg.writer_checks()] {
+            let result = checks.register(&parent, &schema, false).await;
+            if extra == 0 {
+                assert_eq!(result.unwrap().id, 2);
+            } else {
+                assert_writer_limit(result.unwrap_err());
+            }
+        }
+        assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 1);
+        assert_eq!(
+            server.recorded.count("POST", "/subjects/parent/versions"),
+            if extra == 0 { 2 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_pays_for_the_browse_that_won_the_readback_race() {
+    use kaf_codec::{SchemaType, Subject, Version, registry::NewSchema};
+    use kaf_testkit::registry::{response_gate, serve_with};
+    let leaf = Subject::new("a");
+    let parent = Subject::new("parent");
+    let mut schema = NewSchema::new(SchemaType::Json, r#"{"$ref":"a"}"#);
+    schema.references.push(dep("a"));
+    for extra in [0, 1] {
+        let (gate, hold) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            let body = match (method, path) {
+                ("POST", "/subjects/a/versions") => r#"{"id":1,"version":1}"#.into(),
+                ("GET", "/subjects/a/versions/1") if hold() => stored_json("a", 1, 200),
+                // The binding already cost three bytes. Only the winning response
+                // should count, not the small one as well.
+                ("GET", "/subjects/a/versions/1") => stored_json("a", 1, LIMIT - 3 + extra),
+                ("POST", "/subjects/parent/versions") => r#"{"id":2,"version":1}"#.into(),
+                _ => panic!("unexpected {method} {path}"),
+            };
+            (200, body, vec![])
+        })
+        .await;
+        let reg = client(&server.url);
+        reg.register(&leaf, &NewSchema::new(SchemaType::Json, "{}"), false)
+            .await
+            .unwrap();
+        let (first, ()) = tokio::join!(reg.register(&parent, &schema, false), async {
+            gate.started().await;
+            reg.version(&leaf, Version::Number(1), false).await.unwrap();
+            gate.release();
+        });
+        for result in [first, reg.register(&parent, &schema, false).await] {
+            if extra == 0 {
+                assert_eq!(result.unwrap().id, 2);
+            } else {
+                assert_writer_limit(result.unwrap_err());
+            }
+        }
+        assert_eq!(server.recorded.count("GET", "/subjects/a/versions/1"), 2);
         assert_eq!(
             server.recorded.count("POST", "/subjects/parent/versions"),
             if extra == 0 { 2 } else { 0 }

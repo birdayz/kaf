@@ -1523,6 +1523,52 @@ async fn guid_disclosure_inspection_of_another_id_uses_the_verified_guid() {
     }
 }
 
+// No earlier codec, even an uncertified import, has created a GUID watch.
+#[tokio::test]
+async fn guid_disclosure_first_inspection_creates_spelling_history() {
+    for spelling in [ROOTED, FORMATTED] {
+        let server = guid_server(RELATIVE, RELATIVE, move |method, path| {
+            ((method, path) == ("GET", GUID_ALIAS_ID)).then(|| {
+                let mut doc = numeric_document(spelling);
+                doc["guid"] = GUID.into();
+                doc
+            })
+        })
+        .await;
+        let enc = guid_encoder(&server);
+        let inspect = || enc.registry().schema_by_id(".dst", 14);
+        let first = inspect().await.unwrap();
+        assert_eq!(first.guid.as_deref(), Some(GUID));
+        assert_eq!(first.schema, spelling);
+        assert_eq!(server.recorded.requests.lock().unwrap().len(), 1);
+
+        let root = enc
+            .resolve("t", &SchemaSelector::Id(11), false, None)
+            .await
+            .unwrap();
+        enc.encode(&root, &json!("ok")).unwrap();
+        // Check the import before a repeat inspection can replay the evidence.
+        let parent = enc.resolve("t", &SchemaSelector::Id(13), false, None).await;
+        if spelling == ROOTED {
+            let err = parent.unwrap_err();
+            assert!(
+                matches!(err.registry(), Some(RegistryError::WriterConflict(pin)) if pin == "schema GUID"),
+                "{err}"
+            );
+        } else {
+            enc.encode(&parent.unwrap(), &json!(42)).unwrap();
+        }
+        assert!(Arc::ptr_eq(&first, &inspect().await.unwrap()));
+        assert_eq!(server.recorded.count("GET", GUID_ALIAS_ID), 1);
+        assert_eq!(
+            server
+                .recorded
+                .count("GET", &format!("/schemas/guids/{GUID}")),
+            1
+        );
+    }
+}
+
 // The POST names ID 14 without a GUID. Only the ID GET links its spelling
 // to the GUID already certified on ID 11 and used by the other-context import.
 #[tokio::test]

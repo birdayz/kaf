@@ -221,16 +221,30 @@ async fn check_unvisited_sibling(lookup_alias: bool, replace: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias() {
     let orders = Subject::new("orders");
-    let (schema, numeric) = avro_order("shop.Price", "price");
+    let (schema, qualified) = avro_order("shop.Price", "price");
     let body = avro_body(&schema);
-    for (field, replace) in [("price", false), ("cost", false), ("price", true)] {
-        let numeric = numeric.to_string();
-        let mut slow_reply = order_replies(&avro_order("Price", field).1).1;
-        // Cancellation must not invalidate the winner's numbered slot before
-        // comparing its writer with the slow disclosure.
-        slow_reply["version"] = json!(4);
+    let short = avro_order("Price", "price").1;
+    for (field, replace, same_version) in [
+        ("price", false, false),
+        ("cost", false, false),
+        ("price", true, false),
+        ("price", false, true),
+        ("cost", false, true),
+        ("price", true, true),
+    ] {
+        let (numeric, slow_reply) = if same_version {
+            // The late reply targets orders@3 itself, with either an
+            // equivalent spelling or a different field.
+            (&short, order_replies(&avro_order("shop.Price", field).1).1)
+        } else {
+            // Isolate numeric expiry without touching the winner's slot.
+            let mut reply = order_replies(&avro_order("Price", field).1).1;
+            reply["version"] = json!(4);
+            (&qualified, reply)
+        };
+        let numeric_text = numeric.to_string();
         let slow_reply = slow_reply.to_string();
-        let winning_reply = order_replies(&avro_order("Price", "price").1).1.to_string();
+        let winning_reply = order_replies(&short).1.to_string();
         let (price, currency) = avro_imports();
         let (lookup_gate, hold_lookup) = response_gate();
         let (price_gate, hold_price) = response_gate();
@@ -244,7 +258,7 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
                 };
                 (200, reply.clone(), vec![])
             }
-            ("GET", ORDER_ID) => (200, numeric.clone(), vec![]),
+            ("GET", ORDER_ID) => (200, numeric_text.clone(), vec![]),
             ("GET", PRICE) => {
                 hold_price();
                 (200, price.to_string(), vec![])
@@ -265,7 +279,7 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
         }
         assert_eq!(
             reg.schema_by_id(".", 7).await.unwrap().schema,
-            schema.schema
+            numeric["schema"]
         );
         lookup_gate.release();
         tokio::select! {
@@ -283,10 +297,13 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
             ("POST", LOOKUP),
             ("GET", ORDER_ID),
             ("GET", PRICE),
-            ("POST", LOOKUP),
-            ("GET", PRICE),
-            ("GET", CURRENCY),
         ];
+        if same_version {
+            // The peer resolves the already observed numeric alias before POST.
+            calls.extend([("GET", PRICE), ("GET", CURRENCY), ("POST", LOOKUP)]);
+        } else {
+            calls.extend([("POST", LOOKUP), ("GET", PRICE), ("GET", CURRENCY)]);
+        }
         assert_requests(&mock, &calls, &body);
         if replace {
             replace_currency(&reg, &mut calls).await;
@@ -297,12 +314,20 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
         let after = reg
             .registration_version(&orders, &schema, false, &copy)
             .await;
-        if replace {
+        if same_version && (field == "cost" || replace) {
+            assert!(
+                matches!(&after, Err(RegistryError::WriterConflict(pin)) if pin == "orders"),
+                "field={field}, replace={replace}: {after:?}"
+            );
+        } else if replace {
             assert_stale(after.unwrap_err(), CURRENCY);
         } else if field == "cost" {
             assert_receipt_conflict(after.unwrap_err(), "schema ID 7");
         } else {
-            assert_eq!(after.unwrap(), Some(3));
+            assert_eq!(
+                after.unwrap_or_else(|e| panic!("same version={same_version}: {e:?}")),
+                Some(3)
+            );
             calls.push(("POST", LOOKUP));
         }
         assert_requests(&mock, &calls, &body);
@@ -311,7 +336,7 @@ async fn cancelling_a_recovery_preserves_only_a_winners_equivalent_numeric_alias
         }
         assert_eq!(
             reg.schema_by_id(".", 7).await.unwrap().schema,
-            schema.schema
+            numeric["schema"]
         );
         assert_requests(&mock, &calls, &body);
     }

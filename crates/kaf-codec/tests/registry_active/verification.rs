@@ -710,21 +710,38 @@ async fn a_stale_comparison_cannot_evict_an_id_refilled_after_a_dispute() {
 }
 
 /// A lookup for a receipt cannot establish a version for the wrong ID, but
-/// a valid numbered row is evidence for its own ID, not for the receipt's.
+/// a valid numbered row is evidence for its own ID and slot, not the receipt.
 #[tokio::test]
 async fn recovery_reconciles_the_returned_id_without_replacing_the_receipt() {
     const ID_9: &str = "/schemas/ids/9";
-    for (subject, version, guid, disputed) in [
-        ("orders", 1, A, false),
-        ("orders", 1, B, true),
-        ("other", 1, B, false),
-        ("orders", 0, B, false),
+    const ID_11: &str = "/schemas/ids/11";
+    const MALFORMED: &str = "not-a-uuid";
+    for (subject, version, guid, slot_id, disputed, slot_disputed) in [
+        ("orders", 1, A, 9, false, false), // Both observations agree.
+        ("orders", 1, A, 11, false, true), // Only the numbered slot conflicts.
+        ("orders", 1, B, 11, true, true),
+        ("other", 1, B, 11, false, false),
+        ("orders", 0, B, 11, false, false),
+        ("orders", 1, MALFORMED, 11, false, false),
     ] {
-        let why = format!("returned {subject}@{version}, guid={guid}");
+        let why =
+            format!("returned {subject}@{version}, guid={guid}, orders@1 initially ID {slot_id}");
+        let numeric_9 = json!({"schema":r#""int""#, "guid":A});
+        let numeric_11 = json!({"schema":r#""string""#});
+        let mut numbered = if slot_id == 9 {
+            numeric_9.clone()
+        } else {
+            numeric_11.clone()
+        };
+        numbered["subject"] = json!("orders");
+        numbered["version"] = json!(1);
+        numbered["id"] = json!(slot_id);
         let global = format!("/schemas/guids/{A}");
         let server = serve_with(move |method, path, _, _| match (method, path) {
             ("GET", ID) => ok(json!({"schema":r#""long""#})),
-            ("GET", p) if p == ID_9 || p == global => ok(json!({"schema":r#""int""#, "guid":A})),
+            ("GET", p) if p == ID_9 || p == global => ok(numeric_9.clone()),
+            ("GET", ID_11) => ok(numeric_11.clone()),
+            ("GET", FIRST) => ok(numbered.clone()),
             ("POST", ORDERS_NEW | FRESH) => ok(json!({"id":7})),
             ("POST", ORDERS) => ok(json!({
                 "subject":subject, "version":version, "id":9, "schema":r#""int""#, "guid":guid
@@ -744,17 +761,52 @@ async fn recovery_reconciles_the_returned_id_without_replacing_the_receipt() {
         let row = json!(5);
         enc.encode(&old, &row).unwrap();
         enc.encode(&returned, &row).unwrap();
+        let independent = read(11).await;
+        let prior_row = json!("prior writer");
+        enc.encode(&independent, &prior_row).unwrap();
+        let slot_value = if slot_id == 9 { &row } else { &prior_row };
+        let selector = SchemaSelector::parse("orders@1", None).unwrap();
+        let read_slot = || enc.resolve("orders", &selector, false, None);
+        let held_slot = read_slot().await.unwrap();
+        assert_eq!(held_slot.info.id, Some(slot_id), "{why}");
+        enc.encode(&held_slot, slot_value).unwrap();
         let orders = Subject::new("orders");
         let file = NewSchema::new(SchemaType::Avro, r#""long""#);
         let registered = reg.register(&orders, &file, false).await.unwrap();
         assert_eq!((registered.id, registered.version), (7, None), "{why}");
+        held_slot.validate_writer().unwrap();
         let result = reg
             .writer_checks()
             .registration_version(&orders, &file, false, &registered)
             .await;
         assert!(result.is_err(), "{why}: {result:?}");
-        assert_eq!(server.recorded.count("POST", ORDERS), 1, "{why}");
+        let attempts = if guid == MALFORMED {
+            assert!(
+                matches!(&result, Err(RegistryError::InvalidResponse { message, .. })
+                if message.contains("different schema ID")),
+                "{why}: {result:?}"
+            );
+            // An invalid GUID on another ID cannot turn an unavailable
+            // optional version into a failure of the original registration.
+            assert_eq!(
+                reg.registration_version(&orders, &file, false, &registered)
+                    .await
+                    .unwrap(),
+                None,
+                "{why}"
+            );
+            2
+        } else {
+            1
+        };
+        assert_eq!(server.recorded.count("POST", ORDERS), attempts, "{why}");
         enc.encode(&old, &row).unwrap();
+        enc.encode(&independent, &prior_row).unwrap();
+        assert_eq!(
+            enc.encode(&held_slot, slot_value).is_err(),
+            slot_disputed,
+            "{why}"
+        );
         assert_eq!(enc.encode(&returned, &row).is_err(), disputed, "{why}");
         assert_eq!(
             reg.register(&Subject::new("fresh"), &file, false)
@@ -774,6 +826,12 @@ async fn recovery_reconciles_the_returned_id_without_replacing_the_receipt() {
             "{why}"
         );
         assert_eq!(returned.validate_writer().is_err(), disputed, "{why}");
+        let fresh_slot = read_slot().await.unwrap();
+        assert_eq!(fresh_slot.info.id, Some(slot_id), "{why}");
+        enc.encode(&fresh_slot, slot_value).unwrap();
+        assert_eq!(held_slot.validate_writer().is_err(), slot_disputed, "{why}");
+        assert_eq!(server.recorded.count("GET", FIRST), 1, "{why}");
+        assert_eq!(server.recorded.count("GET", ID_11), 1, "{why}");
     }
 }
 
@@ -844,5 +902,108 @@ async fn lookup_disputes_a_verified_guid_even_without_a_cached_id_document() {
         );
         assert_eq!(reg.register(&fresh, &file, false).await.unwrap().id, 7);
         assert_eq!(reads(), 2, "guid={guid}");
+    }
+}
+
+/// The returned ID has its own revision and, if its spelling needs imports,
+/// cannot defer that comparison on the original receipt.
+#[tokio::test]
+async fn recovery_fences_a_different_id_independently() {
+    const ID_9: &str = "/schemas/ids/9";
+    for (cold, changed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let file = if cold {
+            submission("long")
+        } else {
+            NewSchema::new(SchemaType::Avro, r#""long""#)
+        };
+        let other = if cold {
+            submission("int")
+        } else {
+            NewSchema::new(SchemaType::Avro, r#""int""#)
+        };
+        let numeric =
+            |file: &NewSchema| json!({"schema":file.schema, "references":file.references});
+        let id_7 = numeric(&file);
+        let id_9 = numeric(&other);
+        let mut wrong = id_9.clone();
+        wrong["subject"] = json!("orders");
+        wrong["version"] = json!(1);
+        wrong["id"] = json!(9);
+        if changed && cold {
+            wrong["schema"] = json!(cached_order());
+        } else if changed {
+            wrong["schemaType"] = json!("JSON");
+            wrong["schema"] = json!("{}");
+        }
+        let mut correct = id_7.clone();
+        correct["subject"] = json!("orders");
+        correct["version"] = json!(1);
+        correct["id"] = json!(7);
+        let mut lookup = route("POST", ORDERS, 200, &wrong.to_string());
+        lookup.responses.push_back(ok(correct));
+        let witness = if cold {
+            r#"{"id":9}"#
+        } else {
+            r#"{"id":9,"schemaType":"JSON","schema":"{}"}"#
+        };
+        let server = serve(vec![
+            route("GET", ID, 200, &id_7.to_string()),
+            route("GET", ID_9, 200, &id_9.to_string()),
+            route("GET", PRICE, 200, &price_doc().to_string()),
+            route("POST", ORDERS_NEW, 200, r#"{"id":7}"#),
+            route("POST", OTHER, 200, witness),
+            lookup,
+        ])
+        .await;
+        let reg = client(&server.url);
+        let why = format!("cold={cold}, changed={changed}");
+        let before_7 = reg.schema_by_id(".", 7).await.unwrap();
+        let original_9 = reg.schema_by_id(".", 9).await.unwrap();
+        let witness = reg.register(&Subject::new("other"), &other, false).await;
+        if cold {
+            // Give ID 9 a numeric lease too, without fetching either import.
+            assert_eq!(witness.unwrap().id, 9);
+        } else {
+            // Only ID 9 advances its revision, not the receipt's ID 7.
+            assert!(witness.unwrap_err().is_writer_error());
+        }
+        let before_9 = reg.schema_by_id(".", 9).await.unwrap();
+        assert_eq!(Arc::ptr_eq(&original_9, &before_9), cold, "{why}");
+
+        let orders = Subject::new("orders");
+        let receipt = reg.register(&orders, &file, false).await.unwrap();
+        assert_eq!((receipt.id, receipt.version), (7, None), "{why}");
+        let err = reg
+            .writer_checks()
+            .registration_version(&orders, &file, false, &receipt)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("different schema ID") || (!cold && err.is_writer_error()),
+            "{why}: {err}"
+        );
+        assert_eq!(server.recorded.count("GET", PRICE), 0, "{why}");
+        assert_eq!(server.recorded.count("POST", ORDERS), 1, "{why}");
+        let after_9 = reg.schema_by_id(".", 9).await.unwrap();
+        assert_eq!(Arc::ptr_eq(&before_9, &after_9), !changed, "{why}");
+        assert_eq!(
+            server.recorded.count("GET", ID_9),
+            1 + usize::from(!cold) + usize::from(changed),
+            "{why}"
+        );
+        if cold {
+            let version = reg
+                .writer_checks()
+                .registration_version(&orders, &file, false, &receipt)
+                .await
+                .expect(&why);
+            assert_eq!(version, 1, "{why}");
+            assert_eq!(server.recorded.count("POST", ORDERS), 2, "{why}");
+        }
+        assert!(
+            Arc::ptr_eq(&before_7, &reg.schema_by_id(".", 7).await.unwrap()),
+            "{why}"
+        );
+        assert_eq!(server.recorded.count("GET", ID), 1, "{why}");
     }
 }

@@ -76,7 +76,7 @@ impl From<RegistryError> for ReferenceError {
 
 /// Count edges before expanding the DFS stack, and charge each document
 /// before copying it. One subject version can have many import names.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReferenceBudget {
     count: usize,
     bytes: usize,
