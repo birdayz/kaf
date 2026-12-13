@@ -370,7 +370,8 @@ enum DuringComparison {
     DiscloseDependencyGuid,
     EnrichDependencyGuid,
     DiscloseVersionGuid,
-    DiscloseGlobal { agrees: bool },
+    RetryVersion { agrees: bool },
+    DiscloseGlobal { agrees: bool, certify: bool },
     DisputeTargetGuid,
     ReplaceTarget,
 }
@@ -446,9 +447,31 @@ async fn cancelled_lookup_keeps_replacements_of_the_compared_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_lookup_checks_the_first_global_reply_for_a_known_dependency_guid() {
+    global_disclosure_races(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_independent_global_certification() {
+    global_disclosure_races(true).await;
+}
+
+async fn global_disclosure_races(certify: bool) {
     for checkpoint in [WinnerCheck::Slot, WinnerCheck::Numeric] {
         for agrees in [false, true] {
-            winner_check_race(checkpoint, DuringComparison::DiscloseGlobal { agrees }).await;
+            winner_check_race(
+                checkpoint,
+                DuringComparison::DiscloseGlobal { agrees, certify },
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_lookup_checks_evidence_after_a_successful_retry() {
+    for checkpoint in [WinnerCheck::Slot, WinnerCheck::Numeric] {
+        for agrees in [false, true] {
+            winner_check_race(checkpoint, DuringComparison::RetryVersion { agrees }).await;
         }
     }
 }
@@ -459,6 +482,7 @@ async fn cancelled_lookup_disputes_a_late_conflicting_target_guid() {
 }
 
 async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
+    use crate::{Encoder, EncoderOptions, SchemaSelector};
     use DuringComparison::*;
     use std::sync::atomic::AtomicBool;
 
@@ -467,6 +491,7 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     const PRICE_LATEST: &str = "/subjects/price/versions/latest";
     const ID: &str = "/schemas/ids/7";
     const PRICE_ID: &str = "/schemas/ids/8";
+    const CERTIFIER: &str = "/schemas/ids/9";
     const PRICE_WRITER: &str =
         r#"{"type":"record","name":"shop.Price","fields":[{"name":"c","type":"string"}]}"#;
     const CHANGED_PRICE: &str =
@@ -482,6 +507,15 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     let replaces_slot = during == ReplaceTarget && checkpoint == WinnerCheck::Slot;
     let replaces_id = during == ReplaceTarget && checkpoint == WinnerCheck::Numeric;
     let old_guid = replaces_slot.then_some(A);
+    let retries = matches!(during, RetryVersion { .. });
+    let version_guid =
+        matches!(during, DiscloseVersionGuid | RetryVersion { agrees: false }).then_some(B);
+    let certifies_global = matches!(during, DiscloseGlobal { certify: true, .. });
+    let global_text = if matches!(during, DiscloseGlobal { agrees: true, .. }) {
+        PRICE_WRITER
+    } else {
+        CHANGED_PRICE
+    };
     let schema = handoff_schema();
     let references = schema.references.clone();
     let first_id = AtomicBool::new(true);
@@ -503,14 +537,18 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
                 "guid":(during == DisputeTargetGuid && hold_guid()).then_some(B)}),
             ("GET", PRICE | PRICE_LATEST) => json!({
                 "subject":"price", "version":1, "id":8, "schema":PRICE_WRITER,
-                "guid":(path == PRICE_LATEST || matches!(during, DiscloseGlobal { .. })).then_some(B)}),
+                "guid":if path == PRICE_LATEST { version_guid }
+                    else { matches!(during, DiscloseGlobal { .. }).then_some(B) }}),
+            ("GET", CERTIFIER) if certifies_global => json!({"schema":global_text, "guid":B}),
             ("GET", path) if path == format!("/schemas/guids/{B}") => {
-                let text = if during == (DiscloseGlobal { agrees: true }) {
-                    PRICE_WRITER
-                } else {
-                    CHANGED_PRICE
-                };
-                json!({"schema":text, "guid":B})
+                if certifies_global {
+                    return (
+                        403,
+                        r#"{"error_code":40301,"message":"denied"}"#.into(),
+                        vec![],
+                    );
+                }
+                json!({"schema":global_text, "guid":B})
             }
             ("GET", PRICE_ID) => {
                 let guid = (during == DiscloseDependencyGuid
@@ -603,11 +641,23 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     let tokens = lock(&binding.request.versions).entries[&3].tokens(false);
     let winner = lock(progress).winner.clone().unwrap();
     let (gate, hold) = response_gate();
+    let (retry_gate, hold_retry) = response_gate();
     let peer = {
         let reg = reg.clone();
         let orders = orders.clone();
         tokio::spawn(async move {
             gate.started().await;
+            let (gate, warmed_price) = if retries {
+                let price = reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
+                assert_eq!(price.schema, PRICE_WRITER);
+                assert_eq!(price.guid, None);
+                winner.check(&reg).unwrap();
+                gate.release();
+                retry_gate.started().await;
+                (retry_gate, Some(price))
+            } else {
+                (gate, warmed_price)
+            };
             let binding = reg.version_binding(&orders).unwrap();
             let mut slot = None;
             let mut id = None;
@@ -669,11 +719,14 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
                         );
                     }
                 }
-                DiscloseDependencyGuid | EnrichDependencyGuid | DiscloseVersionGuid => {
+                DiscloseDependencyGuid
+                | EnrichDependencyGuid
+                | DiscloseVersionGuid
+                | RetryVersion { .. } => {
                     let price = Subject::new("price");
-                    if during == DiscloseVersionGuid {
+                    if matches!(during, DiscloseVersionGuid | RetryVersion { .. }) {
                         let doc = reg.version(&price, Version::Latest, false).await.unwrap();
-                        assert_eq!(doc.guid.as_deref(), Some(B));
+                        assert_eq!(doc.guid.as_deref(), version_guid);
                         let numeric = reg.schema_by_id(DEFAULT_CONTEXT, 8).await.unwrap();
                         assert!(Arc::ptr_eq(warmed_price.as_ref().unwrap(), &numeric));
                     } else {
@@ -694,26 +747,43 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
                         );
                     }
                     winner.pins.check().unwrap();
-                    let err = winner.check(&reg).unwrap_err();
-                    assert!(
-                        matches!(&err, RegistryError::WriterReference(source)
-                        if matches!(&**source, RegistryError::InvalidResponse { url, message }
-                            if url.ends_with(PRICE) && message == VERSION_CONFLICT)),
-                        "{err:?}"
-                    );
+                    let checked = winner.check(&reg);
+                    if during == (RetryVersion { agrees: true }) {
+                        checked.unwrap();
+                    } else {
+                        let err = checked.unwrap_err();
+                        assert!(
+                            matches!(&err, RegistryError::WriterReference(source)
+                            if matches!(&**source, RegistryError::InvalidResponse { url, message }
+                                if url.ends_with(PRICE) && message == VERSION_CONFLICT)),
+                            "{err:?}"
+                        );
+                    }
                 }
-                DiscloseGlobal { agrees } => {
+                DiscloseGlobal { agrees, certify } => {
                     // The numbered writer already named B. No ID or version
                     // request enriches the dependency during this comparison.
                     winner.check(&reg).unwrap();
-                    let doc = reg
-                        .schema_by_guid(Uuid::parse_str(B).unwrap())
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        doc.schema,
-                        if agrees { PRICE_WRITER } else { CHANGED_PRICE }
-                    );
+                    let guid = Uuid::parse_str(B).unwrap();
+                    if certify {
+                        let authority = lock(&reg.protected_inputs).watch_global(guid);
+                        assert!(authority.response.get().is_none());
+                        assert!(reg.verified_guid_owner(guid).is_none());
+                        let encoder = Encoder::new(reg.clone(), EncoderOptions::default());
+                        let bound = encoder
+                            .resolve("t", &SchemaSelector::Id(9), false, None)
+                            .await
+                            .unwrap();
+                        assert_eq!(bound.info.id, Some(9));
+                        assert_eq!(bound.info.guid.as_deref(), Some(B));
+                        assert!(authority.response.get().is_none());
+                        assert_eq!(
+                            reg.verified_guid_owner(guid).as_deref(),
+                            Some(DEFAULT_CONTEXT)
+                        );
+                    } else {
+                        assert_eq!(reg.schema_by_guid(guid).await.unwrap().schema, global_text);
+                    }
                     winner.pins.check().unwrap();
                     let result = winner.check(&reg);
                     if agrees {
@@ -770,6 +840,13 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
     };
     AFTER_WINNER_CHECK.set(Some(Box::new(move |actual| {
         assert_eq!(actual, checkpoint);
+        if retries {
+            // Install the second checkpoint before releasing the first.
+            AFTER_WINNER_CHECK.set(Some(Box::new(move |actual| {
+                assert_eq!(actual, checkpoint);
+                assert!(hold_retry());
+            })));
+        }
         assert!(hold());
     })));
     drop(pending);
@@ -783,7 +860,8 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
         during,
         Refresh
             | DiscloseDependencyId { agrees: true }
-            | DiscloseGlobal { agrees: true }
+            | RetryVersion { agrees: true }
+            | DiscloseGlobal { agrees: true, .. }
             | ReplaceTarget
     );
     if !proof_retired && during != ReplaceTarget {
@@ -799,6 +877,18 @@ async fn winner_check_race(checkpoint: WinnerCheck, during: DuringComparison) {
         price_reads,
         "{case}"
     );
+    if matches!(during, DiscloseGlobal { .. }) {
+        assert_eq!(
+            server.recorded.count("GET", &format!("/schemas/guids/{B}")),
+            1,
+            "{case}"
+        );
+        assert_eq!(
+            server.recorded.count("GET", CERTIFIER),
+            usize::from(certifies_global),
+            "{case}"
+        );
+    }
     let slot_retired = proof_retired && checkpoint == WinnerCheck::Slot;
     let id_retired = proof_retired && checkpoint == WinnerCheck::Numeric;
     assert_eq!(claim.strong_count() == 0, slot_retired, "{case}");

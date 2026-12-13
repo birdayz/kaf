@@ -177,6 +177,10 @@ impl RecoveryProgress {
                     Some(FenceStatus::Changed) => {
                         drop(known);
                         fence = winner.checked_fence(reg);
+                        #[cfg(test)]
+                        if fence.is_some() {
+                            reply_tests::after_winner_check(reply_tests::WinnerCheck::Numeric);
+                        }
                     }
                     _ => {
                         known.expire_numeric(key);
@@ -825,8 +829,11 @@ impl WriterChecks<'_> {
         self.started = true;
         self.check_proof()?;
         if schema.schema_type == SchemaType::Protobuf && !schema.references.is_empty() {
-            // Protobuf also needs unknown imports to check filename collisions.
-            let (docs, proof) = self
+            // Fetch unknown imports and check filename collisions. This walk
+            // can skip known pins, so its partial documents cannot establish
+            // the subtree of a numeric alias. Compare in known_closure once
+            // every descendant has been visited in this row.
+            let (_, proof) = self
                 .reg
                 .tracked_walk_references(
                     &schema.references,
@@ -839,11 +846,6 @@ impl WriterChecks<'_> {
                 .map_err(|e| reference_error(e.source))?;
             self.proof.extend(proof);
             self.check_proof()?;
-            if !self.check_dependencies(&docs, true)? {
-                // A normalized spelling needs its entire subtree, including
-                // imports that the preflight could skip as already known.
-                self.resolve(&schema.references, &subject.context).await?;
-            }
         }
         if !schema.references.is_empty()
             && !self
@@ -878,7 +880,11 @@ impl WriterChecks<'_> {
             if let Some((resume, ..)) = checks.last()
                 && *resume == walk.stack.len()
             {
-                let (_, child, version, pin, evidence) = checks.pop().unwrap();
+                let (_, child, version, mut pin, evidence) = checks.pop().unwrap();
+                if !pin.attach_document(&child, version, &evidence.writer) {
+                    pin.document =
+                        OnceLock::from(evidence.writer.document(&child, version, evidence.guid));
+                }
                 if !self.check_dependency(&child, version, pin, evidence, None)? {
                     return Ok(false);
                 }
@@ -1014,6 +1020,9 @@ impl WriterChecks<'_> {
                     .version_binding(&subject)?
                     .capture_dependency(self.reg, number, &mut self.proof, &mut self.incomplete)?
                     .ok_or_else(conflict)?;
+                // Reconcile identity only. A compatible GET can change the
+                // number of repeated edges without changing a lease. Keep
+                // the entire graph that was checked before the request.
                 if !self.check_dependency(&subject, number, (*pin).clone(), evidence, None)? {
                     return Err(conflict());
                 }
@@ -1345,7 +1354,7 @@ impl WriterChecks<'_> {
     // learn imports resolved outside this plan, checking earlier rows' pins.
     fn check_recovery(&mut self, proof: &RegistrationProof) -> Result<(), RegistryError> {
         if let Some(receipt) = proof.resolved.get() {
-            self.check_dependencies(receipt.writer.imports(), false)?;
+            self.check_dependencies(receipt.writer.imports())?;
             // Only replace the registering row's own cold comparison, never
             // another row's evidence on a reused transfer plan.
             if let (
@@ -1932,7 +1941,7 @@ impl WriterChecks<'_> {
         // This walk may itself have filled an unknown dependency. Keep its
         // original structural token and reconcile the newly read identities.
         self.proof.check().map_err(stale_pin)?;
-        self.check_dependencies(&docs, false)?;
+        self.check_dependencies(&docs)?;
         // Every version and numeric lease is now in the complete proof.
         // Ensure none replaced a generation seen before the interruption.
         if let Some(progress) = &self.recovery {
@@ -1946,17 +1955,12 @@ impl WriterChecks<'_> {
     /// this plan, after checking its proof still holds.
     pub(crate) fn seed(&mut self, docs: &[ResolvedReference]) -> Result<(), RegistryError> {
         self.check_proof()?;
-        self.check_dependencies(docs, false)?;
+        self.check_dependencies(docs)?;
         self.check_proof()
     }
 
-    // Postorder, including cache hits. Return false only if a preflight
-    // omitted known documents now needed to compare normalized spellings.
-    fn check_dependencies(
-        &mut self,
-        docs: &[ResolvedReference],
-        preflight: bool,
-    ) -> Result<bool, RegistryError> {
+    // A fully resolved postorder, including cache hits.
+    fn check_dependencies(&mut self, docs: &[ResolvedReference]) -> Result<(), RegistryError> {
         let mut checked = HashSet::new();
         for (i, dep) in docs.iter().enumerate() {
             let info = &dep.info;
@@ -1968,6 +1972,7 @@ impl WriterChecks<'_> {
             let name = format!("{}@{}", dep.subject, info.version);
             let mut pin = Pin::new(info.id, info.schema_type, &info.schema, &info.references);
             pin.guid(info.guid.as_deref(), &name)?;
+            pin.document = OnceLock::from(info.clone());
             let binding = self.reg.version_binding(&dep.subject)?;
             let evidence = binding
                 .capture_dependency(
@@ -1976,17 +1981,19 @@ impl WriterChecks<'_> {
                     &mut self.proof,
                     &mut self.incomplete,
                 )?
-                .ok_or(RegistryError::WriterConflict(name))?;
-            let resolved = (!preflight).then_some((dep, &docs[..i]));
-            if !self.check_dependency(&dep.subject, info.version, pin, evidence, resolved)? {
-                return Ok(false);
+                .ok_or_else(|| RegistryError::WriterConflict(name.clone()))?;
+            if !self.check_dependency(
+                &dep.subject,
+                info.version,
+                pin,
+                evidence,
+                Some((dep, &docs[..i])),
+            )? {
+                return Err(RegistryError::WriterConflict(name));
             }
         }
-        if !preflight {
-            self.imports = docs.into();
-            self.attach_imports()?;
-        }
-        Ok(true)
+        self.imports = docs.into();
+        self.attach_imports()
     }
 
     // Both resolved files and known client history establish the same
@@ -2008,9 +2015,6 @@ impl WriterChecks<'_> {
         // a normalized numeric alias must now work under its parent's URI.
         pin.standalone = false;
         pin.publication = Some(evidence.publication);
-        if !pin.attach_document(subject, version, &evidence.writer) {
-            pin.document = OnceLock::from(evidence.writer.document(subject, version, pin.guid));
-        }
         let earlier = self.compare_plan(subject, Some(version), &mut pin, &name)?;
         let alias = evidence
             .numeric_alias
@@ -2019,25 +2023,28 @@ impl WriterChecks<'_> {
             .transpose()?
             .flatten();
         if !earlier.is_empty() || alias.is_some() {
-            // The pin keeps the submission for identity checks. Compilation
-            // follows the verified document, which may coalesce duplicates.
-            let (_, _, children) = evidence.writer.binding();
-            let refs = match resolved {
-                Some((dep, prior)) => closure(dep, prior),
+            let refs = if let Some((dep, prior)) = resolved {
+                closure(dep, prior)
+            } else {
+                // Use the document pinned by the same walk as its children,
+                // not the submission or a later disclosure on this node alone.
+                let Some(document) = pin.document.get() else {
+                    return Ok(false);
+                };
                 // A newly discovered external alias needs its actual subtree,
                 // not just POSTs preflight skipped for a different version.
-                None if !earlier.is_empty()
-                    && !children.is_empty()
-                    && !self.pins.contains_key(&(subject.clone(), version)) =>
+                if !earlier.is_empty()
+                    && !document.references.is_empty()
+                    && !self.pins.contains_key(&(subject.clone(), version))
                 {
                     return Ok(false);
                 }
-                None => {
-                    let (docs, true) = self.pinned_references(children, &subject.context)? else {
-                        return Ok(false);
-                    };
-                    docs
-                }
+                let (docs, true) =
+                    self.pinned_references(&document.references, &subject.context)?
+                else {
+                    return Ok(false);
+                };
+                docs
             };
             let texts = earlier.iter().map(|p| p.text.as_str()).chain(alias);
             pin.normalized = pin.compile(&refs, texts, &name)?;
@@ -2311,6 +2318,10 @@ impl Drop for LiveComparison<'_> {
                         drop(known);
                         drop(versions);
                         compared = Some(receipt.checked_fence(self.reg));
+                        #[cfg(test)]
+                        if compared.as_ref().is_some_and(Option::is_some) {
+                            reply_tests::after_winner_check(reply_tests::WinnerCheck::Slot);
+                        }
                         versions = Some(lock(&self.request.versions));
                         continue 'compare;
                     }
