@@ -72,15 +72,37 @@ impl VersionRequest {
         self.narrow_owners(|numbers| numbers.remove(number))
     }
 
-    pub(super) fn list_owners(&self, active: &[i32], listed: &mut Option<Arc<HashSet<i32>>>) {
+    pub(super) fn list_owners(
+        &self,
+        versions: &VersionStore,
+        active: &[i32],
+        listed: &mut Option<Arc<HashSet<i32>>>,
+    ) {
+        // A newer GET can publish a version without rotating owner lists.
+        // Keep its number for owners, not for older pending writer reads.
+        let refreshed = versions.publication > self.publication;
+        let mut owners = None;
+        let allowed = if refreshed { &mut owners } else { listed };
         self.narrow_owners(|numbers| {
-            numbers
-                .retain(listed.get_or_insert_with(|| Arc::new(active.iter().copied().collect())));
+            numbers.retain(allowed.get_or_insert_with(|| {
+                let mut set: HashSet<_> = active.iter().copied().collect();
+                if refreshed {
+                    set.extend(versions.entries.iter().filter_map(|(&n, slot)| {
+                        (slot.publication > self.publication).then_some(n)
+                    }));
+                }
+                Arc::new(set)
+            }));
         });
     }
 
     fn narrow_owners(&self, mut narrow: impl FnMut(&mut PendingNumbers)) -> bool {
         let reads = self.owners.current();
+        // A mutation may have retired every list that this request could
+        // contradict. Do not narrow the refills in a newer generation.
+        if reads.revision != self.owner_revision {
+            return false;
+        }
         let mut allowed = None;
         for list in reads.cached.iter().filter_map(Weak::upgrade) {
             for owner in list

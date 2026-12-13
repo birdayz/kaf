@@ -21,6 +21,14 @@ use registry::client;
 #[path = "codec_identity/closure.rs"]
 mod closure;
 
+#[path = "codec_identity/global.rs"]
+mod global;
+
+#[path = "codec_identity/numeric.rs"]
+mod numeric;
+
+/// The same dependency as a different writer.
+const DEP_OTHER: &str = r#"{"type":"record","name":"D","fields":[{"name":"x","type":"string"}]}"#;
 const DEP: &str = r#"{"type":"record","name":"D","fields":[{"name":"x","type":"int"}]}"#;
 const ROOT: &str = r#"{"type":"record","name":"R","fields":[{"name":"d","type":"D"}]}"#;
 const GUID_A: &str = "01010101-0101-0101-0101-010101010101";
@@ -51,17 +59,32 @@ fn record() -> Value {
 }
 
 /// The dependency dep@1. Its numbered document carries `guid`; the numeric
-/// read of its ID carries `numeric`. Both can be learned later.
+/// read of its ID carries `numeric` and the writer `numeric_text`. All can
+/// be learned later. `other` is a second owner subject `t` of the same ID.
 #[derive(Clone)]
 struct Dep {
     guid: Guid,
     numeric: Guid,
+    numeric_text: Arc<Mutex<&'static str>>,
+    other: Other,
+}
+
+/// Owner subject `t`: absent until it has a GUID.
+#[derive(Clone)]
+struct Other {
+    guid: Guid,
+    text: Arc<Mutex<&'static str>>,
 }
 
 fn dep(guid_now: Option<&'static str>) -> Dep {
     Dep {
         guid: guid(guid_now),
         numeric: guid(None),
+        numeric_text: Arc::new(Mutex::new(DEP)),
+        other: Other {
+            guid: guid(None),
+            text: Arc::new(Mutex::new(ROOT)),
+        },
     }
 }
 
@@ -128,7 +151,21 @@ async fn serve_world_late(owner: Owner, dep: &Dep, dep_subject: &'static str, la
                 json!({"schema":ROOT,"references":refs}),
                 owner.numeric_guid.or(read(&late)),
             )),
-            ("GET", p) if p == dep_ids => ok(with_guid(json!({"schema":DEP}), read(&dep.numeric))),
+            ("GET", p) if p == dep_ids => ok(with_guid(
+                json!({"schema":*dep.numeric_text.lock().unwrap()}),
+                read(&dep.numeric),
+            )),
+            ("GET", "/subjects/t/versions/latest" | "/subjects/t/versions/1")
+                if read(&dep.other.guid).is_some() =>
+            {
+                ok(with_guid(
+                    json!({"subject":"t","version":1,"id":owner.id,"schema":*dep.other.text.lock().unwrap(),"references":refs}),
+                    read(&dep.other.guid),
+                ))
+            }
+            ("DELETE", "/subjects/s/versions/1" | "/subjects/t/versions/1") => {
+                (200, "1".into(), vec![])
+            }
             ("GET", p) if owner.global && Some(p) == owner_guids.as_deref() => ok(with_guid(
                 // Like Confluent's GUID lookup: the writer, without an ID.
                 json!({"schema":ROOT,"references":refs}),

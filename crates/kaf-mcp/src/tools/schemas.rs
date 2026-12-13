@@ -870,6 +870,8 @@ impl Output for DeleteSchemaOutput {
 /// 5xx): repeating "latest" would select, and delete, another version.
 pub(crate) const DELETE_UNCERTAIN_HINT: &str = "the delete may already have been applied; preview with delete_schema (permanent=true, dry_run=true) with no version to include soft-deleted versions, or with one explicit version number to check it (a long list may be partial, and an omitted version is not proof it is gone); never repeat \"latest\" or the same call blindly";
 
+const PURGE_RECOVERY: &str = "preview with delete_schema (permanent=true, dry_run=true) with no version to include soft-deleted versions. If the list is partial, preview an omitted version by number to check it. For further deletions use explicit version numbers, never \"latest\"";
+
 const SHOWN: usize = 20;
 
 fn version_list(list: &[i32]) -> String {
@@ -900,10 +902,9 @@ fn with_progress(mut out: ToolError, soft: &[i32], subject: &str) -> ToolError {
     );
     // The uncertain-delete advice already says to use explicit versions.
     if out.hint.as_deref() != Some(DELETE_UNCERTAIN_HINT) {
-        let next = "check them with delete_schema (permanent=true, dry_run=true) and one explicit version number each, then finish with explicit version numbers, never \"latest\"";
         out.hint = Some(match out.hint.take() {
-            Some(h) => format!("{h}; {next}"),
-            None => next.into(),
+            Some(h) => format!("{h}; {PURGE_RECOVERY}"),
+            None => PURGE_RECOVERY.into(),
         });
     }
     out
@@ -1071,7 +1072,7 @@ async fn delete_schema_within(
                 ),
             )
             .hint(if args.permanent {
-                "preview with delete_schema (permanent=true, dry_run=true) without a version to include soft-deleted versions"
+                PURGE_RECOVERY
             } else {
                 "call get_schema to see the versions"
             }));
@@ -1219,6 +1220,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_reserves_space_for_the_encoded_names_before_any_request() {
+        use kaf_core::config::{Cluster, Config};
+
+        let m = registry("[1]", |_| (200, "[1]".into(), vec![])).await;
+        let room = crate::tools::MAX_RESPONSE_BYTES - 1024;
+        let overhead = serde_json::to_vec(&("", "orders")).unwrap().len();
+        // Same raw length: escaping the final quote puts us one byte over.
+        for last in ['"', 'x'] {
+            let mut name = "a".repeat(room - overhead - 1);
+            name.push(last);
+            let config = Config {
+                current_cluster: name.clone(),
+                clusters: vec![Cluster {
+                    name,
+                    brokers: vec!["127.0.0.1:1".into()],
+                    schema_registry_url: m.url.clone(),
+                    ..Cluster::default()
+                }],
+                ..Config::default()
+            };
+            let ctx = Ctx::new(Scope::build(&config, &Selection::default(), Tier::Admin).unwrap());
+            let mut args = purge(None);
+            args.permanent = false;
+            let result = delete_schema(&ctx, args).await;
+            if last == '"' {
+                let Err(error) = result else {
+                    panic!("oversized receipt accepted");
+                };
+                assert_eq!(error.kind, ErrorKind::TooLarge);
+                assert!(error.message.contains("no DELETE was sent"));
+                assert!(m.recorded.requests.lock().unwrap().is_empty());
+            } else {
+                let receipt = result.unwrap();
+                assert!(receipt.deleted);
+                assert_eq!(receipt.versions, [1]);
+                assert!(crate::tools::Reply::new(&receipt).is_ok());
+                assert_eq!(deletes(&m), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_timeout_while_reading_versions_says_nothing_was_sent() {
         let m = serve_with(|_, _, _, _| stall_reply()).await;
         let e = delete_schema_within(
@@ -1286,6 +1329,7 @@ mod tests {
         assert!(!e.text().contains("may have been applied"), "{}", e.text());
         // Repeating the call would select another version: no retry advice.
         assert!(!e.text().contains("retry"), "{}", e.text());
+        assert!(e.text().contains("dry_run=true) with no version"));
     }
 
     #[test]

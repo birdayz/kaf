@@ -506,3 +506,44 @@ async fn a_caller_deadline_during_a_refusal_body_keeps_the_refusal() {
         assert_eq!(err.source.status(), Some(status), "{err:?}");
     }
 }
+
+/// A 429 refusal is answered by a retry that then stalls past the caller's
+/// deadline. The final attempt may have been applied: Uncertain, with the
+/// deadline as its error and no HTTP status inherited from the first attempt.
+#[tokio::test]
+async fn a_stalled_retry_does_not_report_the_previous_refusal() {
+    use kaf_testkit::registry::stall_reply;
+    use std::sync::atomic::Ordering;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let server = serve_with(move |method, path, _, _| match (method, path) {
+        ("DELETE", "/subjects/orders/versions/1") => {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                (429, "{}".into(), vec![("Retry-After".into(), "0".into())])
+            } else {
+                stall_reply()
+            }
+        }
+        _ => (400, "{}".into(), vec![]),
+    })
+    .await;
+    let client = RegistryClient::new(RegistryConfig::new(&server.url)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let err = client
+        .delete_version_detailed_within(
+            &Subject::new("orders"),
+            Version::Number(1),
+            false,
+            deadline,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(err.disposition, DeleteDisposition::Uncertain, "{err:?}");
+    assert_eq!(err.source.status(), None, "{err:?}");
+    assert!(
+        matches!(err.source, RegistryError::Transport { .. }),
+        "{err:?}"
+    );
+}

@@ -417,3 +417,122 @@ async fn a_late_dependency_receipt_fences_a_pending_parent_retry() {
         assert_eq!(server.recorded.count("GET", NUMBERED), usize::from(warm));
     }
 }
+
+/// The first POST is held, the same writer is read again (which refreshes
+/// its publication without contradicting anything), the 429 sends a second
+/// POST and only that retry reports the version deleted. The retry must act
+/// on the refreshed publication, not on the one the first attempt saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_receipt_on_a_retry_retires_the_writer_refreshed_in_between() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (receipt, retired) in [
+        (json!({"version":3,"id":7,"deleted":true}), true),
+        (json!({"version":4,"id":8,"deleted":true}), false),
+        (json!({"version":3,"id":7}), false),
+    ] {
+        let posts = AtomicUsize::new(0);
+        let late = receipt.clone();
+        let (server, gate) = gated(move |method, path| match (method, path) {
+            ("GET", NUMBERED | LATEST) => ok(order()),
+            ("GET", "/schemas/ids/7") => ok(json!({"schemaType":"JSON", "schema":"{}"})),
+            ("POST", REGISTER) if posts.fetch_add(1, Ordering::SeqCst) == 0 => {
+                (429, "{}".into(), vec![("Retry-After".into(), "0".into())])
+            }
+            ("POST", REGISTER) => ok(late.clone()),
+            _ => (403, "{}".into(), vec![]),
+        })
+        .await;
+        let reg = client(&server.url);
+        let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+        let subject = Subject::new("orders");
+        let held = enc
+            .resolve(
+                "orders",
+                &SchemaSelector::parse("orders@3", None).unwrap(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let row = json!({});
+        enc.encode(&held, &row).unwrap();
+        let submitted = NewSchema::new(SchemaType::Json, "{}");
+        let (result, ()) = tokio::join!(reg.register(&subject, &submitted, false), async {
+            gate.started().await;
+            let latest = reg.version(&subject, Version::Latest, false).await.unwrap();
+            assert_eq!((latest.version, latest.id), (3, 7));
+            gate.release();
+        });
+        // A deleted receipt always fails, but only version 3 retires this writer.
+        if receipt["deleted"] == true {
+            assert!(
+                matches!(result, Err(RegistryError::WriterConflict(_))),
+                "{receipt}"
+            );
+        } else {
+            assert_eq!(result.unwrap().version, Some(3));
+        }
+        assert_eq!(enc.encode(&held, &row).is_err(), retired, "{receipt}");
+        assert_eq!(server.recorded.count("POST", REGISTER), 2, "{receipt}");
+        assert_eq!(server.recorded.count("GET", LATEST), 1, "{receipt}");
+    }
+}
+
+/// A late receipt that spells the writer differently from the cached one,
+/// in a way the abandoned request cannot check, only expires the old numeric
+/// proof. It is not a dispute: a new subject selector certifies the writer
+/// again while the ID endpoint stays denied. Identical text is the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unverifiable_late_spelling_expires_the_old_proof_without_a_dispute() {
+    let proto = |text: &str| format!("syntax = \"proto3\"; {text}");
+    let cases = [
+        (
+            SchemaType::Avro,
+            r#""string""#.to_string(),
+            r#"{"type":"string"}"#.to_string(),
+            json!("x"),
+        ),
+        (
+            SchemaType::Protobuf,
+            "syntax=\"proto3\"; message M { string a = 1; }".to_string(),
+            proto("message M { string a = 1; }"),
+            json!({"a":"x"}),
+        ),
+    ];
+    for (kind, cached, spelled, row) in cases {
+        for (late, expired) in [(spelled.clone(), true), (cached.clone(), false)] {
+            let (text, reply) = (cached.clone(), late.clone());
+            let (server, gate) = gated(move |method, path| match (method, path) {
+                ("GET", NUMBERED) => ok(json!({
+                    "subject":"orders", "version":3, "id":7,
+                    "schemaType":kind.as_str(), "schema":text,
+                })),
+                ("POST", REGISTER) => ok(json!({
+                    "id":7, "version":3, "schemaType":kind.as_str(), "schema":reply,
+                })),
+                _ => (403, "{}".into(), vec![]),
+            })
+            .await;
+            let reg = client(&server.url);
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let selector = SchemaSelector::parse("orders@3", None).unwrap();
+            let old = enc.resolve("orders", &selector, false, None).await.unwrap();
+            let frame = enc.encode(&old, &row).unwrap();
+            cancel_and_complete(&reg, gate, &NewSchema::new(kind, &late)).await;
+            let case = format!("{kind:?}, expired: {expired}");
+            assert_eq!(enc.encode(&old, &row).is_err(), expired, "{case}");
+            if expired {
+                // Never revived, and not a sticky dispute either.
+                assert!(enc.encode(&old, &row).is_err(), "{case}");
+                let fresh = enc.resolve("orders", &selector, false, None).await.unwrap();
+                assert_eq!(enc.encode(&fresh, &row).unwrap(), frame, "{case}");
+            }
+            assert_eq!(
+                server.recorded.count("GET", NUMBERED),
+                1 + usize::from(expired),
+                "{case}"
+            );
+            assert_eq!(server.recorded.count("POST", REGISTER), 1, "{case}");
+        }
+    }
+}

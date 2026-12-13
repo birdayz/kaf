@@ -29,6 +29,8 @@ struct Node {
     numeric: Guid,
     schema: &'static str,
     refs: &'static [(&'static str, &'static str)],
+    /// A JSON Schema writer (references by name, so equal text can be bound twice).
+    json: bool,
 }
 
 fn node(
@@ -46,6 +48,7 @@ fn node(
         numeric: guid(None),
         schema,
         refs,
+        json: false,
     }
 }
 
@@ -85,16 +88,18 @@ async fn serve_nodes(nodes: Vec<Node>) -> Mock {
                     None => format!("/schemas/ids/{}", n.id),
                 };
                 if path == format!("{doc}1") || path == format!("{doc}latest") {
-                    return ok(with_guid(
-                        json!({"subject":n.subject,"version":1,"id":n.id,"schema":n.schema,"references":refs(n)}),
-                        read(&n.guid),
-                    ));
+                    let mut d = json!({"subject":n.subject,"version":1,"id":n.id,"schema":n.schema,"references":refs(n)});
+                    if n.json {
+                        d["schemaType"] = "JSON".into();
+                    }
+                    return ok(with_guid(d, read(&n.guid)));
                 }
                 if path == ids {
-                    return ok(with_guid(
-                        json!({"schema":n.schema,"references":refs(n)}),
-                        read(&n.numeric),
-                    ));
+                    let mut d = json!({"schema":n.schema,"references":refs(n)});
+                    if n.json {
+                        d["schemaType"] = "JSON".into();
+                    }
+                    return ok(with_guid(d, read(&n.numeric)));
                 }
             }
             if path.starts_with("/schemas/guids/") {
@@ -332,4 +337,58 @@ async fn a_diamond_leaf_learning_the_mid_guid_later_conflicts() {
         .await
         .unwrap();
     assert_conflict(&e.encode(&held, &record).unwrap_err());
+}
+
+/// Two subjects bound under two reference names carry the same writer (same
+/// text and ID). They are one writer only if they agree on the GUID, whether the
+/// GUIDs are known up front or one arrives after the codec was built.
+#[tokio::test]
+async fn two_subjects_with_one_writer_and_id_must_agree_on_the_guid() {
+    const TWO: &str =
+        r#"{"type":"object","properties":{"a":{"$ref":"a.json"},"b":{"$ref":"b.json"}}}"#;
+    const SIDE: &str = r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#;
+    let record = json!({"a": {"x": 1}, "b": {"x": 2}});
+    // (a's GUID, b's GUID now, b's GUID learned later, conflict)
+    let cases = [
+        (Some(GUID_A), Some(GUID_A), None, false),
+        (Some(GUID_A), Some(GUID_C), None, true),
+        (Some(GUID_A), None, Some(GUID_A), false),
+        (Some(GUID_A), None, Some(GUID_C), true),
+        (None, None, Some(GUID_C), false),
+        (None, None, None, false),
+    ];
+    for (a, b_now, b_later, conflict) in cases {
+        let side = |subject, g| Node {
+            json: true,
+            ..node(subject, 4, g, SIDE, &[])
+        };
+        let late = side("b", b_now);
+        let mut rt = root(1, Some(GUID_B), TWO);
+        rt.json = true;
+        rt.refs = &[("a.json", "a"), ("b.json", "b")];
+        let server = serve_nodes(vec![rt.clone(), side("a", a), late.clone()]).await;
+        let reg = client(&server);
+        let e = enc(&reg, &rt);
+        let case = format!("a={a:?} b={b_now:?} later={b_later:?}");
+        let held = match (resolve(&e, "root@1").await, conflict && b_later.is_none()) {
+            (Ok(held), false) => held,
+            (Err(err), true) => {
+                assert_conflict(&err);
+                continue;
+            }
+            (other, _) => panic!("{case}: {:?}", other.err()),
+        };
+        assert_accepted(&e, &held, &record, &case);
+        if let Some(g) = b_later {
+            *late.guid.lock().unwrap() = Some(g);
+            reg.version(&Subject::new("b"), Version::Latest, false)
+                .await
+                .unwrap();
+            let result = e.encode(&held, &record);
+            assert_eq!(result.is_err(), conflict, "{case}: {result:?}");
+            if let Err(err) = result {
+                assert_conflict(&err);
+            }
+        }
+    }
 }

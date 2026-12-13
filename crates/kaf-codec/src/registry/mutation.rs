@@ -191,6 +191,7 @@ impl Operation<'_> {
                         request.publication = versions.publication;
                         request.head_revision = versions.head_revision;
                     }
+                    request.owner_revision = request.owners.revision.load(Ordering::Acquire);
                     Mutation::Register(Arc::new(Registration {
                         versions: client.versions.clone(),
                         request,
@@ -236,10 +237,45 @@ struct Registration {
 // A spelling change can require the live plan's compiler and imports.
 // A detached attempt must not start another registry request to verify it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Disclosure {
+pub(super) enum Disclosure {
     Compatible,
     Unverified,
     Conflict,
+}
+
+impl WriterEvidence<'_> {
+    // Compare only registry fields; never use caller fallbacks as evidence
+    // against a held writer. A live plan can compile uncertain aliases.
+    pub(super) fn compare(
+        &self,
+        context: &str,
+        (kind, text, refs): (SchemaType, &str, &[Reference]),
+    ) -> Disclosure {
+        if self.kind.is_some_and(|k| k != kind)
+            || self
+                .references
+                .is_some_and(|rs| !same_bindings(context, rs, refs))
+        {
+            return Disclosure::Conflict;
+        }
+        let Some(new) = self.text.filter(|s| *s != text) else {
+            return Disclosure::Compatible;
+        };
+        if kind != SchemaType::Protobuf
+            && let (Ok(a), Ok(b)) = (
+                serde_json::from_str::<Value>(text),
+                serde_json::from_str::<Value>(new),
+            )
+        {
+            if a == b {
+                return Disclosure::Compatible;
+            }
+            if kind == SchemaType::Json && !crate::json_schema::same_writer(&a, &b) {
+                return Disclosure::Conflict;
+            }
+        }
+        Disclosure::Unverified
+    }
 }
 
 impl Registration {
@@ -318,32 +354,6 @@ impl Registration {
         let invalid_guid = guid.is_err();
         let guid = guid.unwrap_or_default();
         let reported = receipt.writer_evidence();
-        let compare = |kind, text: &str, refs: &[Reference]| {
-            if reported.kind.is_some_and(|k| k != kind)
-                || reported
-                    .references
-                    .is_some_and(|rs| !same_bindings(context, rs, refs))
-            {
-                return Disclosure::Conflict;
-            }
-            let Some(new) = reported.text.filter(|s| *s != text) else {
-                return Disclosure::Compatible;
-            };
-            if kind != SchemaType::Protobuf
-                && let (Ok(a), Ok(b)) = (
-                    serde_json::from_str::<Value>(text),
-                    serde_json::from_str::<Value>(new),
-                )
-            {
-                if a == b {
-                    return Disclosure::Compatible;
-                }
-                if kind == SchemaType::Json && !crate::json_schema::same_writer(&a, &b) {
-                    return Disclosure::Conflict;
-                }
-            }
-            Disclosure::Unverified
-        };
         let prior = number
             .and_then(|n| active.as_ref()?.entries.get(&n))
             .filter(|p| p.id == receipt.id)
@@ -354,10 +364,9 @@ impl Registration {
         let mut known = lock(&self.protected_inputs);
         let numeric = known.numeric.get(&key);
         let cached_guid = known.cached_guid(&key).or_else(|| numeric?.verified);
-        let mut evidence = if let Some(schema) = known.by_id.get(&key) {
-            compare(schema.schema_type, &schema.schema, &schema.references)
-        } else if let Some(info) = numeric.and_then(|state| state.selector.upgrade()) {
-            compare(info.schema_type, &info.schema, &info.references)
+        let document = known.numeric_writer(&key);
+        let mut evidence = if let Some(writer) = &document {
+            reported.compare(context, writer.binding())
         } else if let (Some(writer), Some(kind), Some(text), Some(refs)) = (
             numeric.and_then(|state| state.writer),
             reported.kind,
@@ -371,7 +380,8 @@ impl Registration {
             Disclosure::Compatible
         };
         if let Some(p) = &prior {
-            evidence = evidence.max(compare(p.schema_type, &p.schema, &p.references));
+            evidence =
+                evidence.max(reported.compare(context, (p.schema_type, &p.schema, &p.references)));
         }
         if cached_guid.zip(guid).is_some_and(|(a, b)| a != b)
             || prior
@@ -385,14 +395,16 @@ impl Registration {
         let detached = self.cancelled.load(Ordering::Acquire);
         if evidence == Disclosure::Conflict {
             known.invalidate_numeric(&key);
-        } else if evidence == Disclosure::Unverified && (detached || prior.is_none()) {
+        } else if evidence == Disclosure::Unverified && detached {
             known.expire_numeric(&key);
         }
         drop(known);
         if !detached {
             // The caller can still compile compatible aliases. Do not publish
             // a new version after a conclusive dispute against another slot.
-            if evidence == Disclosure::Conflict {
+            if evidence == Disclosure::Conflict
+                || (evidence == Disclosure::Unverified && document.is_none() && prior.is_none())
+            {
                 let mut target = self.subject.qualified();
                 if let Some(n) = number {
                     target = format!("{target}@{n}");
@@ -413,6 +425,7 @@ impl Registration {
                 versions.invalidate(n, VersionChange::ConflictingGets);
             } else if let Some(identity) = versions.entries.get_mut(&n) {
                 identity.learn_guid(guid);
+                identity.observe_guid(&self.request.attached, context, &self.protected_inputs);
                 versions.published(n);
             }
         }
@@ -468,7 +481,10 @@ impl Mutation {
 
     async fn exchange(&self, req: reqwest::RequestBuilder) -> MutationReply {
         if let Self::Delete(guard) = self {
+            // One state per attempt: a refusal of an earlier attempt (429,
+            // 401 before an OAuth resend) says nothing about this one.
             *lock(&guard.disposition) = DeleteDisposition::Uncertain;
+            *lock(&guard.refusal) = None;
         }
         let mut resp = req.send().await?;
         let status = resp.status();
@@ -538,24 +554,6 @@ impl Drop for InFlight {
 }
 
 impl RegistryClient {
-    // The live plan compiled two different spellings against the same
-    // imports and disproved an alias. Do not evict an unrelated refill.
-    pub(super) fn dispute_disclosed_writer(&self, subject: &Subject, prior: &VersionObservation) {
-        let key = (subject.context.clone(), prior.id);
-        let Ok(writer) = Fingerprint::new(
-            &subject.context,
-            prior.schema_type,
-            &prior.schema,
-            &prior.references,
-        ) else {
-            return;
-        };
-        let mut known = lock(&self.protected_inputs);
-        if known.numeric.get(&key).and_then(|state| state.writer) == Some(writer) {
-            known.invalidate_numeric(&key);
-        }
-    }
-
     async fn begin_delete(
         &self,
         subject: &Subject,

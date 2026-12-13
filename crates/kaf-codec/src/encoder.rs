@@ -194,7 +194,7 @@ impl EncodeSchema {
     /// on success; callers that stage several encodes call it again right before
     /// committing any of them, and before reusing a cached writer.
     pub fn validate_writer(&self) -> Result<(), CodecError> {
-        self.proof.check()?;
+        self.proof.check(&self.registry)?;
         if let Some(read) = &self.read {
             self.registry.check_numeric(read)?;
         }
@@ -393,6 +393,31 @@ impl Encoder {
         // The dependencies' IDs and GUIDs bind the owner like any prepared
         // file's: a reply may not borrow one, with or without an ID read.
         checks.seed(&documents)?;
+        // WriterChecks proves the POST spelling against this file. The ID
+        // GET may use another spelling; compare it against the same pinned
+        // imports before the exact alias check. Keep the POST's GUID, rules,
+        // metadata and bindings so an independent dispute still fails.
+        let use_local_spelling = |effective: &mut Schema, local: Option<&Schema>| {
+            if let Some(local) = local
+                && local.schema != effective.schema
+                && local.schema_type == schema.schema_type
+                && crate::registry::same_bindings(
+                    &subject.context,
+                    &local.references,
+                    &schema.references,
+                )
+                && (local.schema == schema.schema
+                    || Compiled::compile(
+                        local.schema_type,
+                        &local.schema,
+                        &documents,
+                        "numeric writer",
+                    )
+                    .is_ok_and(|other| compiled.same_writer(&other)))
+            {
+                effective.schema.clone_from(&local.schema);
+            }
+        };
         let mut fallback_aliases = None;
         let (read, version, effective, unreadable) = if register {
             let r = checks
@@ -419,6 +444,7 @@ impl Encoder {
                 metadata: r.metadata,
                 rule_set: r.rule_set,
             };
+            use_local_spelling(&mut effective, local.as_deref());
             let aliases =
                 Compiled::verify_version(&self.registry, &read, &mut effective, local.as_deref())
                     .await;
@@ -433,7 +459,16 @@ impl Encoder {
         } else {
             match checks.lookup(&subject, schema, self.opts.normalize).await {
                 Ok(v) => {
-                    let (read, effective) = self.verified_version(&subject.context, &v).await?;
+                    let mut effective = v.to_schema();
+                    let (read, local) = self.local_writer(&subject.context, v.id).await?;
+                    use_local_spelling(&mut effective, local.as_deref());
+                    Compiled::verify_version(
+                        &self.registry,
+                        &read,
+                        &mut effective,
+                        local.as_deref(),
+                    )
+                    .await?;
                     (read, Some(v.version), effective, false)
                 }
                 Err(e) if e.is_lookup_miss() => {

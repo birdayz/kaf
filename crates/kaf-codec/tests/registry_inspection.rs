@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use kaf_codec::registry::{NewSchema, Reference};
 use kaf_codec::{
-    Decoder, DecoderOptions, ENCRYPTED, RegistryClient, RegistryError, SchemaSelector, SchemaType,
-    Subject, Version, wire,
+    Decoder, DecoderOptions, ENCRYPTED, Encoder, RegistryClient, RegistryError, SchemaSelector,
+    SchemaType, Subject, Version, wire,
 };
 use kaf_testkit::registry::{response_gate, route, serve, serve_with};
 use serde_json::{Value, json};
@@ -196,7 +196,10 @@ async fn browsing_a_local_writer_does_not_assign_a_global_imports_owner() {
 async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
     use std::sync::atomic::{AtomicBool, Ordering};
     const LIST: &str = "/schemas/ids/7/versions";
-    for deletion in [false, true] {
+    // The numeric dispute also runs with a finite owner budget that expires while
+    // the list is still held: the writer must still be rejected after expiry.
+    let finite = Some(std::time::Duration::from_millis(400));
+    for (deletion, budget) in [(false, None), (true, None), (false, finite)] {
         let (gate, hold) = response_gate();
         let changed = AtomicBool::new(false);
         let server = serve_with(move |method, path, _, _| {
@@ -229,7 +232,7 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
         } else {
             reg.inspect_id_with_fallback(".", 7).await.unwrap()
         };
-        let (stale, ()) = tokio::join!(pending.details(), async {
+        let (stale, ()) = tokio::join!(pending.details_within(budget), async {
             gate.started().await;
             if deletion {
                 reg.delete_subject(&Subject::new("old"), false)
@@ -241,6 +244,10 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
                     reg.schema_by_id(".", 7).await.unwrap().schema,
                     r#""string""#
                 );
+            }
+            // With a budget the list stays blocked until it has expired.
+            if let Some(budget) = budget {
+                tokio::time::sleep(budget * 2).await;
             }
             gate.release();
         });
@@ -271,24 +278,110 @@ async fn inspection_does_not_mix_an_old_subject_list_with_a_new_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_misses_retire_held_and_pending_writers_only_for_the_missing_version() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const LATEST: &str = "/subjects/orders/versions/latest";
+    for (number, code, removed) in [
+        (None, 40401, true),
+        (Some(3), 40401, true),
+        (Some(3), 40402, true),
+        (Some(3), 40406, true),
+        (Some(2), 40402, false),
+        (Some(3), 404, false),
+        (Some(3), 40403, false),
+        (None, 404, false),
+    ] {
+        let history = format!(
+            "/subjects/orders/versions{}?deleted=true",
+            number.map_or_else(String::new, |n| format!("/{n}"))
+        );
+        let (gate, hold) = response_gate();
+        let warm = AtomicBool::new(false);
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("GET", LOCAL) => json!({"schema":r#""int""#}),
+                ("GET", LATEST) => {
+                    if warm.swap(true, Ordering::SeqCst) {
+                        hold();
+                    }
+                    json!({"subject":"orders","version":3,"id":7,"schema":r#""int""#})
+                }
+                ("GET", p) if p == history => {
+                    return (404, json!({"error_code":code}).to_string(), vec![]);
+                }
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server);
+        let subject = Subject::new("orders");
+        let enc = Encoder::new(reg.clone(), Default::default());
+        let selector = SchemaSelector::parse("orders", None).unwrap();
+        let resolve = || enc.resolve("orders", &selector, false, None);
+        // Latest leaves the numbered history route uncached.
+        let held = resolve().await.unwrap();
+        enc.encode(&held, &json!(1)).unwrap();
+        let (pending, ()) = tokio::join!(resolve(), async {
+            gate.started().await;
+            let error = match number {
+                Some(n) => reg
+                    .version(&subject, Version::Number(n), true)
+                    .await
+                    .unwrap_err(),
+                None => reg.versions(&subject, true).await.unwrap_err(),
+            };
+            assert_eq!(error.error_code(), Some(code));
+            gate.release();
+        });
+        let encoded = enc.encode(&held, &json!(1));
+        if removed {
+            for err in [pending.unwrap_err(), encoded.unwrap_err()] {
+                assert!(
+                    err.to_string().contains("conflicting writers"),
+                    "{number:?} {code}: {err}"
+                );
+            }
+        } else {
+            pending.unwrap();
+            encoded.unwrap();
+        }
+    }
+}
+
+const ORDER_FRAME: &[u8] = &[0, 0, 0, 0, 7, 2];
+
+fn prepared_owner(decoder: &Decoder) -> Option<(String, i32)> {
+    let row = decoder
+        .decode_prepared::<&str, &[u8]>("orders", &[], ORDER_FRAME, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.value, 1);
+    let schema = row.schema.unwrap();
+    schema.subject.zip(schema.version)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the_writer() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const OWNERS: &str = "/schemas/ids/7/versions";
     const VERSIONS: &str = "/subjects/orders-value/versions";
     for (evidence, pending) in [
-        ("omitted", false),
-        ("omitted", true),
-        ("missing subject", false),
-        ("missing subject", true),
-        ("missing version", false),
-        ("missing version", true),
-        ("deleted", false),
-        ("deleted", true),
-        ("unchanged", false),
-        ("unchanged", true),
-    ] {
-        let removed = evidence != "unchanged";
+        "omitted",
+        "missing subject",
+        "missing version",
+        "purged subject",
+        "purged version",
+        "deleted",
+        "unchanged",
+        "history",
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, false), (case, true)])
+    {
+        let removed = !matches!(evidence, "unchanged" | "history");
         let (gate, hold) = response_gate();
         let changed = AtomicBool::new(false);
         let server = serve_with(move |method, path, _, _| {
@@ -304,10 +397,12 @@ async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the
                     }
                     json!(owners)
                 }
-                ("GET", VERSIONS) => {
+                ("GET", VERSIONS | "/subjects/orders-value/versions?deleted=true") => {
                     changed.store(removed, Ordering::Release);
                     match evidence {
-                        "missing subject" => return (404, r#"{"error_code":40401}"#.into(), vec![]),
+                        "missing subject" | "purged subject" => {
+                            return (404, r#"{"error_code":40401}"#.into(), vec![]);
+                        }
                         "unchanged" => json!([1, 2]),
                         _ => json!([2]),
                     }
@@ -318,6 +413,9 @@ async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the
                 }
                 ("GET", "/subjects/orders-value/versions/1?deleted=true") => {
                     changed.store(true, Ordering::Release);
+                    if evidence == "purged version" {
+                        return (404, r#"{"error_code":40402}"#.into(), vec![]);
+                    }
                     json!({"subject":"orders-value","version":1,"id":7,"deleted":true,"schema":r#""int""#})
                 }
                 _ => return (400, "{}".into(), vec![]),
@@ -327,18 +425,8 @@ async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the
         .await;
         let reg = client(&server);
         let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
-        let frame = &[0, 0, 0, 0, 7, 2];
-        let headers: &[(&str, Option<&[u8]>)] = &[];
-        let prepare = || decoder.prepare(headers, frame, false);
-        let owner = || {
-            let row = decoder
-                .decode_prepared("orders", headers, frame, false)
-                .unwrap()
-                .unwrap();
-            assert_eq!(row.value, 1);
-            let schema = row.schema.unwrap();
-            schema.subject.zip(schema.version)
-        };
+        let prepare = || decoder.prepare::<&str, &[u8]>(&[], ORDER_FRAME, false);
+        let owner = || prepared_owner(&decoder);
         let old = || Some(("orders-value".to_owned(), 1));
         // No subject GET prewarms version 1. The ID's owners may be the
         // only evidence of it, and they may not have arrived yet.
@@ -351,8 +439,8 @@ async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the
             }
             let subject = Subject::new("orders-value");
             match evidence {
-                "missing version" => assert_eq!(
-                    reg.version(&subject, Version::Number(1), false)
+                "missing version" | "purged version" => assert_eq!(
+                    reg.version(&subject, Version::Number(1), evidence == "purged version")
                         .await
                         .unwrap_err()
                         .error_code(),
@@ -364,15 +452,15 @@ async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the
                         .unwrap()
                         .deleted
                 ),
-                "missing subject" => assert_eq!(
-                    reg.versions(&subject, false)
+                "missing subject" | "purged subject" => assert_eq!(
+                    reg.versions(&subject, evidence == "purged subject")
                         .await
                         .unwrap_err()
                         .error_code(),
                     Some(40401)
                 ),
                 _ => {
-                    reg.versions(&subject, false).await.unwrap();
+                    reg.versions(&subject, evidence == "history").await.unwrap();
                 }
             }
             if pending {
@@ -398,6 +486,81 @@ async fn observed_removals_retire_cached_and_pending_owners_without_retiring_the
             1 + usize::from(removed)
         );
         assert_eq!(server.recorded.count("GET", LOCAL), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_omissions_preserve_cached_and_pending_owners_of_newer_publications() {
+    const OWNERS: &str = "/schemas/ids/7/versions";
+    const VERSIONS: &str = "/subjects/orders-value/versions";
+    for (publication, pending) in ["register", "id-only", "latest"]
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
+        let (list_gate, hold_list) = response_gate();
+        let (owner_gate, hold_owner) = response_gate();
+        let server = serve_with(move |method, path, _, _| {
+            let reply = match (method, path) {
+                ("GET", LOCAL) => json!({"schema":r#""int""#}),
+                ("GET", OWNERS) => {
+                    if pending {
+                        hold_owner();
+                    }
+                    json!([{"subject":"orders-value","version":1}])
+                }
+                ("GET", VERSIONS) => {
+                    hold_list();
+                    json!([])
+                }
+                ("GET", "/subjects/orders-value/versions/latest") => {
+                    json!({"subject":"orders-value","version":1,"id":7,"schema":r#""int""#})
+                }
+                ("POST", VERSIONS) if publication == "id-only" => json!({"id":7}),
+                ("POST", VERSIONS) => json!({"id":7,"version":1}),
+                _ => return (400, "{}".into(), vec![]),
+            };
+            (200, reply.to_string(), vec![])
+        })
+        .await;
+        let reg = client(&server);
+        let subject = Subject::new("orders-value");
+        let old = reg.versions(&subject, false);
+        tokio::pin!(old);
+        tokio::select! {
+            _ = &mut old => panic!("list completed before publication"),
+            () = list_gate.started() => (),
+        }
+        if publication == "latest" {
+            reg.version(&subject, Version::Latest, false).await.unwrap();
+        } else {
+            let schema = NewSchema::new(SchemaType::Avro, r#""int""#);
+            reg.register(&subject, &schema, false).await.unwrap();
+        }
+        let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+        let prepare = || decoder.prepare::<&str, &[u8]>(&[], ORDER_FRAME, false);
+        let owner = || prepared_owner(&decoder);
+        let fresh = || Some(("orders-value".into(), 1));
+        let complete = async {
+            list_gate.release();
+            assert!(old.await.unwrap().is_empty());
+        };
+        if pending {
+            tokio::join!(prepare(), async {
+                owner_gate.started().await;
+                complete.await;
+                owner_gate.release();
+            });
+        } else {
+            prepare().await;
+            assert_eq!(owner(), fresh());
+            complete.await;
+        }
+        assert_eq!(owner(), fresh(), "{publication} pending={pending}");
+        prepare().await;
+        assert_eq!(server.recorded.count("GET", OWNERS), 1);
+        // A list dispatched *after* publication is still authoritative.
+        assert!(reg.versions(&subject, false).await.unwrap().is_empty());
+        assert_eq!(owner(), None);
     }
 }
 

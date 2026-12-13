@@ -180,16 +180,20 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   the active version list. A numbered read alone does not identify the
   latest version. If an active list omits a version, or a reply identifies
   it as missing or deleted, invalidate that version, not its active
-  siblings. An older lookup still in flight cannot restore the version,
-  even if its number was unknown until the reply. A late omission must
-  not invalidate a version published after the list request began.
+  siblings. A missing subject or numbered version on a history read also
+  counts as a removal. A successful history list can include soft-deleted
+  versions, so it cannot establish the latest active version.
+  An older lookup or registration still in flight cannot restore a removed
+  version, even if its number was unknown until the reply. A late omission
+  must not invalidate a newer registration or its refreshed owner list.
   These checks do not poll the registry for external changes. Use the
   registry URL directly: the client does not follow HTTP redirects.
 
   A client serializes deletions of the same subject. Time in the queue
   counts toward the request deadline. Cancelling before dispatch or
-  receiving a definite refusal preserves the writer. Report the refusal
-  status even if reading the response body times out. A missing target,
+  receiving a definite refusal preserves the writer. Report the final
+  attempt's refusal status even if reading the response body times out.
+  An earlier refusal says nothing about a retry. A missing target,
   a successful deletion or an uncertain outcome invalidates the affected
   pins. If a caller cancels an in-flight deletion or registration, finish
   observing that attempt without retrying it. Discard any affected entries

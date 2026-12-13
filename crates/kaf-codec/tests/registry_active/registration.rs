@@ -36,6 +36,10 @@ fn assert_stale(error: RegistryError, path: &str) {
 }
 
 fn assert_requests(mock: &Mock, calls: &[(&str, &str)], writer: &Value) {
+    assert_bodies(mock, calls, |_| writer);
+}
+
+fn assert_bodies<'a>(mock: &Mock, calls: &[(&str, &str)], writer: impl Fn(&str) -> &'a Value) {
     let requests = mock.recorded.requests.lock().unwrap();
     assert_eq!(requests.len(), calls.len(), "{requests:?}");
     for (request, &(method, path)) in requests.iter().zip(calls) {
@@ -45,7 +49,7 @@ fn assert_requests(mock: &Mock, calls: &[(&str, &str)], writer: &Value) {
         );
         let body = request.split_once("\r\n\r\n").unwrap().1;
         if method == "POST" {
-            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), *writer);
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), *writer(path));
         } else {
             assert!(body.is_empty());
         }
@@ -312,6 +316,140 @@ fn numeric(writer: &Value, guid: &str) -> Value {
         "schema":writer["schema"], "references":writer["references"]})
 }
 
+/// A lookup, not a version GET, supplied the only document for price@1.
+/// Neither endpoint returns a GUID, so compare the writer and its pins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_only_dependency_must_agree_with_the_numeric_writer() {
+    const LOOKUP_PRICE: &str = "/subjects/price";
+    const ID: &str = "/schemas/ids/4";
+    let orders = Subject::new("orders");
+    let (schema, writer) = order_with_price();
+    let found = json_price(1);
+    let mut price = NewSchema::new(SchemaType::Json, found["schema"].as_str().unwrap());
+    price.references = serde_json::from_value(found["references"].clone()).unwrap();
+    let child = json!({"schemaType":"JSON", "schema":price.schema, "references":price.references});
+    let mut normalized = child.clone();
+    normalized["schema"] = json!(r#"{ "$ref": "currency.json" }"#);
+    let mut changed = child.clone();
+    changed["schema"] = json!("false");
+    let mut redirected = child.clone();
+    redirected["references"][0]["version"] = json!(2);
+    for (inspected, agrees) in [
+        (&child, true),
+        (&normalized, true),
+        (&changed, false),
+        (&redirected, false),
+    ] {
+        for during in [false, true] {
+            let (gate, hold) = response_gate();
+            let read = inspected.to_string();
+            let reply = found.to_string();
+            let registered = order_replies(&writer).0.to_string();
+            let mock = serve_with(move |method, path, _, _| match (method, path) {
+                ("POST", LOOKUP_PRICE) => (200, reply.clone(), vec![]),
+                ("GET", ID) => (200, read.clone(), vec![]),
+                ("POST", REGISTER) => {
+                    if during {
+                        hold();
+                    }
+                    (200, registered.clone(), vec![])
+                }
+                _ => (400, "{}".into(), vec![]),
+            })
+            .await;
+            let reg = client(&mock.url);
+            let pin = reg
+                .lookup(&Subject::new("price"), &price, false)
+                .await
+                .unwrap();
+            assert_eq!((pin.id, pin.version, pin.guid), (4, 1, None));
+            let mut calls = vec![("POST", LOOKUP_PRICE)];
+            let submit = reg.register(&orders, &schema, false);
+            let result = if during {
+                calls.extend([("POST", REGISTER), ("GET", ID)]);
+                let (result, ()) = tokio::join!(submit, async {
+                    gate.started().await;
+                    reg.schema_by_id(".", 4).await.unwrap();
+                    gate.release();
+                });
+                result
+            } else {
+                reg.schema_by_id(".", 4).await.unwrap();
+                calls.push(("GET", ID));
+                if agrees {
+                    calls.push(("POST", REGISTER));
+                }
+                submit.await
+            };
+            if agrees {
+                let receipt = result.unwrap();
+                assert_eq!(
+                    reg.registration_version(&orders, &schema, false, &receipt)
+                        .await
+                        .unwrap(),
+                    Some(3)
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == "schema ID 4"),
+                    "{result:?}"
+                );
+            }
+            assert_bodies(&mock, &calls, |path| {
+                if path == LOOKUP_PRICE {
+                    &child
+                } else {
+                    &writer
+                }
+            });
+        }
+    }
+}
+
+#[tokio::test]
+async fn portable_readback_must_agree_with_numeric_owner_guid() {
+    const ID: &str = "/schemas/ids/7";
+    let orders = Subject::new("orders");
+    let (schema, writer) = order_with_price();
+    for guid in [A, B] {
+        let (_, mut stored) = order_replies(&writer);
+        stored["guid"] = json!(guid);
+        let mock = serve(vec![
+            route("GET", ID, 200, &numeric(&writer, A).to_string()),
+            route("POST", REGISTER, 200, r#"{"id":7,"version":3}"#),
+            route("GET", NUMBERED, 200, &stored.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        reg.schema_by_id(".", 7).await.unwrap();
+        // No other plan row knows the GUID. Only the ID endpoint can
+        // contradict the readback required by this portable JSON import.
+        let mut plan = reg.writer_checks();
+        plan.require_portable(&orders);
+        let result = plan.register(&orders, &schema, false).await;
+        if guid == A {
+            let receipt = result.unwrap();
+            assert_eq!(receipt.guid, None);
+            assert_eq!(
+                plan.registration_version(&orders, &schema, false, &receipt)
+                    .await
+                    .unwrap(),
+                3
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(RegistryError::WriterConflict(pin)) if pin == "orders@3"),
+                "{result:?}"
+            );
+        }
+        assert_requests(
+            &mock,
+            &[("GET", ID), ("POST", REGISTER), ("GET", NUMBERED)],
+            &writer,
+        );
+    }
+}
+
 #[tokio::test]
 async fn numeric_guids_bind_both_ends_of_a_registration_and_its_receipt() {
     let orders = Subject::new("orders");
@@ -479,6 +617,99 @@ async fn numeric_dependency_reads_during_post_fence_replies_and_retries() {
             }
             assert_requests(&mock, &calls, &writer);
         }
+    }
+}
+
+#[tokio::test]
+async fn receipt_checks_owner_evidence_learned_after_registration() {
+    let orders = Subject::new("orders");
+    let (schema, writer) = order_with_price();
+    let mut price = json_price(1);
+    price["guid"] = json!(A);
+    let (mut registered, mut latest) = order_replies(&writer);
+    registered.as_object_mut().unwrap().remove("guid");
+    for guid in [A, B] {
+        // Same owner, ID, version and document. Only latest supplies the
+        // owner's GUID, which may collide with the original import.
+        latest["guid"] = json!(guid);
+        let mock = serve(vec![
+            route("GET", PRICE, 200, &price.to_string()),
+            route("POST", REGISTER, 200, &registered.to_string()),
+            route("GET", LATEST, 200, &latest.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        reg.version(&Subject::new("price"), Version::Number(1), false)
+            .await
+            .unwrap();
+        let receipt = reg.register(&orders, &schema, false).await.unwrap();
+        assert_eq!((receipt.version, receipt.guid.as_deref()), (Some(3), None));
+        let observed = reg.version(&orders, Version::Latest, false).await.unwrap();
+        assert_eq!(
+            (observed.version, observed.guid.as_deref()),
+            (3, Some(guid))
+        );
+        let result = reg
+            .registration_version(&orders, &schema, false, &receipt)
+            .await;
+        if guid == A {
+            assert_stale(result.unwrap_err(), "/schemas/ids/7");
+        } else {
+            assert_eq!(result.unwrap(), Some(3));
+        }
+        assert_requests(
+            &mock,
+            &[("GET", PRICE), ("POST", REGISTER), ("GET", LATEST)],
+            &writer,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_leaf_receipt_checks_the_first_numeric_owner_writer_and_guid() {
+    const ID: &str = "/schemas/ids/7";
+    let orders = Subject::new("orders");
+    let schema = NewSchema::new(SchemaType::Json, "{}");
+    let writer = json!({"schemaType":"JSON", "schema":"{}"});
+    for (guid, text, conflict) in [
+        (Some(A), "{}", None),
+        (Some(B), "{}", Some("schema GUID")),
+        (None, "{ }", None),
+        (None, "false", Some("schema ID 7")),
+    ] {
+        let mut registered = order_replies(&writer).0;
+        let mut read = json!({"schemaType":"JSON", "schema":text});
+        if let Some(guid) = guid {
+            read["guid"] = json!(guid);
+        } else {
+            registered.as_object_mut().unwrap().remove("guid");
+        }
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, &registered.to_string()),
+            route("GET", ID, 200, &read.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let receipt = reg.register(&orders, &schema, false).await.unwrap();
+        assert_eq!(
+            (receipt.version, receipt.guid.as_deref()),
+            (Some(3), guid.map(|_| A))
+        );
+        let observed = reg.schema_by_id(".", 7).await.unwrap();
+        assert_eq!(observed.guid.as_deref(), guid);
+        let result = reg
+            .registration_version(&orders, &schema, false, &receipt)
+            .await;
+        if let Some(expected) = conflict {
+            assert!(
+                matches!(&result, Err(RegistryError::WriterReference(source))
+                if matches!(source.as_ref(), RegistryError::WriterConflict(pin) if pin == expected)),
+                "{text} {guid:?}: {result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), Some(3));
+        }
+        assert_requests(&mock, &[("POST", REGISTER), ("GET", ID)], &writer);
     }
 }
 

@@ -1680,8 +1680,16 @@ async fn oversized_schema_previews_and_receipts_remain_successful_and_explicit()
 async fn a_huge_soft_receipt_stays_bounded_in_the_failure() {
     let versions: Vec<i32> = (1..=100_000).collect();
     let body = serde_json::to_string(&versions).unwrap();
+    let soft = std::sync::atomic::AtomicBool::new(false);
     let m = kaf_testkit::registry::serve_with(move |method, target, _, _| match (method, target) {
-        ("GET", ORDER_HISTORY | ORDER_ACTIVE) | ("DELETE", "/subjects/orders") => {
+        ("GET", ORDER_ACTIVE) if soft.load(std::sync::atomic::Ordering::SeqCst) => (
+            404,
+            r#"{"error_code":40401,"message":"Subject not found"}"#.into(),
+            vec![],
+        ),
+        ("GET", ORDER_HISTORY | ORDER_ACTIVE) => (200, body.clone(), vec![]),
+        ("DELETE", "/subjects/orders") => {
+            soft.store(true, std::sync::atomic::Ordering::SeqCst);
             (200, body.clone(), vec![])
         }
         ("DELETE", "/subjects/orders?permanent=true") => (403, ERR_403.into(), vec![]),
@@ -1700,13 +1708,24 @@ async fn a_huge_soft_receipt_stays_bounded_in_the_failure() {
         "{t}"
     );
     assert!(
-        t.contains("(permanent=true, dry_run=true) and one explicit version number each"),
+        t.contains("delete_schema (permanent=true, dry_run=true) with no version")
+            && t.contains("partial"),
         "{t}"
     );
     assert!(
         t.contains("explicit version numbers") && t.contains("never \"latest\""),
         "{t}"
     );
+    // The failed purge still has all 100,000 versions, not just the 20 shown.
+    let mut args = purge(None);
+    args["dry_run"] = json!(true);
+    let preview = ok(&call(&c, "delete_schema", args).await);
+    assert_eq!(preview["truncated"], false);
+    assert_eq!(preview["deleted"], false);
+    assert_eq!(preview["versions"], json!(versions));
+    assert_eq!(m.recorded.count("GET", ORDER_HISTORY), 2);
+    assert_eq!(m.recorded.count("GET", ORDER_ACTIVE), 2);
+    assert_eq!(first_lines(&m).len(), 6);
 }
 
 /// A permanent delete soft-deletes first. Any failure of the later step

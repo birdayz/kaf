@@ -394,7 +394,7 @@ impl Entry {
             reg.check_numeric(read)?;
         }
         if let Prepared::Ready(writer) | Prepared::MaskedAlias(writer) = &self.compiled {
-            writer.pins.check()?;
+            writer.pins.check(reg)?;
         }
         Ok(())
     }

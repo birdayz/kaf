@@ -1,7 +1,6 @@
 //! A registration that returns only an ID is complete: the version is a
 //! follow-up lookup. An unavailable or slow lookup leaves the version null,
 //! while a reply that contradicts the registration still fails the call.
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use kaf_testkit::registry::{Mock, response_gate, serve_with};
@@ -15,8 +14,9 @@ const OTHER: &str = r#"{"type":"record","name":"other","fields":[]}"#;
 
 /// What the follow-up lookup of the registered schema answers.
 enum Followup {
-    /// Waits until the test releases it (the first such lookup only).
-    Stalled(Box<dyn Fn() -> bool + Send + Sync>),
+    /// Waits until the test releases it (the first such lookup only), then
+    /// answers with this status (200 is the registered writer).
+    Stalled(Box<dyn Fn() -> bool + Send + Sync>, u16),
     Status(u16),
     /// The registered writer: the same ID, version 2.
     Found,
@@ -24,47 +24,88 @@ enum Followup {
     Contradiction,
 }
 
-/// The first lookup misses (nothing registered yet), registration answers
-/// with an ID only, and every later lookup is the follow-up.
+const GUID_A: &str = "0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a";
+const GUID_B: &str = "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b";
+const DEP: &str = r#"{"type":"record","name":"dep","fields":[]}"#;
+const PARENT: &str = r#"{"type":"record","name":"p","fields":[{"name":"d","type":"dep"}]}"#;
+
+fn miss() -> (u16, String, Vec<(String, String)>) {
+    (
+        404,
+        json!({"error_code":40403,"message":"no schema"}).to_string(),
+        vec![],
+    )
+}
+
+/// Registration answers with an ID only. Subject `s` (ID 12) and `p`
+/// (ID 13, importing `dep`) are the ones whose follow-up lookup `followup`
+/// decides; their first lookup misses, later ones are the follow-up. `t` also
+/// registers as ID 12, but reports another GUID. `dep` and `other` exist.
 async fn registry(followup: Followup) -> Mock {
-    let lookups = AtomicUsize::new(0);
-    serve_with(move |method, path, _, _| {
+    let lookups = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
+    serve_with(move |method, target, _, _| {
+        let path = target.split('?').next().unwrap_or_default();
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let reply = |v: Value| (200, v.to_string(), vec![]);
-        match (method, path) {
-            ("POST", "/subjects/s") => {
-                if lookups.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return (
-                        404,
-                        json!({"error_code":40403,"message":"no schema"}).to_string(),
-                        vec![],
-                    );
+        let found = |name: &str, id: i32, schema: &str| {
+            reply(json!({"subject":name,"version":2,"id":id,"schema":schema}))
+        };
+        match (method, parts.as_slice()) {
+            ("POST", ["subjects", name @ ("s" | "p")]) => {
+                let n = {
+                    let mut seen = lookups.lock().unwrap();
+                    let n = seen.entry(name.to_string()).or_default();
+                    *n += 1;
+                    *n
+                };
+                if n == 1 {
+                    return miss();
                 }
-                let found = |schema: &str| {
-                    reply(json!({"subject":"s","version":2,"id":12,"schema":schema}))
+                let (id, schema) = if *name == "s" {
+                    (12, SCHEMA)
+                } else {
+                    (13, PARENT)
                 };
                 match &followup {
-                    Followup::Stalled(hold) => {
+                    Followup::Stalled(hold, status) => {
                         hold();
-                        found(SCHEMA)
+                        if *status == 200 {
+                            found(name, id, schema)
+                        } else {
+                            (
+                                *status,
+                                json!({"error_code":*status as u32 * 100,"message":"no"})
+                                    .to_string(),
+                                vec![],
+                            )
+                        }
                     }
                     Followup::Status(status) => (
                         *status,
                         json!({"error_code":*status as u32 * 100,"message":"no"}).to_string(),
                         vec![],
                     ),
-                    Followup::Found => found(SCHEMA),
-                    Followup::Contradiction => found(OTHER),
+                    Followup::Found => found(name, id, schema),
+                    Followup::Contradiction => found(name, id, OTHER),
                 }
             }
-            ("POST", "/subjects/s/versions") => reply(json!({"id":12})),
-            // What deleting the registered subject through the session reads.
-            ("GET", "/subjects/s/versions" | "/subjects/s/versions?deleted=true") => {
-                reply(json!([2]))
+            ("POST", ["subjects", "t"]) => miss(),
+            ("POST", ["subjects", name, "versions"]) => match *name {
+                "s" => reply(json!({"id":12})),
+                "p" => reply(json!({"id":13})),
+                "t" => reply(json!({"id":12,"guid":GUID_B})),
+                _ => reply(json!({"id":14})),
+            },
+            ("GET", ["schemas", "ids", "12"]) => reply(json!({"schema":SCHEMA,"guid":GUID_A})),
+            // What reading and deleting the existing subjects goes through.
+            ("GET", ["subjects", "s", "versions"]) => reply(json!([2])),
+            ("GET", ["subjects", "s", "versions", "2"]) => found("s", 12, SCHEMA),
+            ("GET", ["subjects", "dep", "versions"]) => reply(json!([1])),
+            ("GET", ["subjects", "dep", "versions", "1" | "latest"]) => {
+                reply(json!({"subject":"dep","version":1,"id":5,"schema":DEP}))
             }
-            ("GET", "/subjects/s/versions/2") => {
-                reply(json!({"subject":"s","version":2,"id":12,"schema":SCHEMA}))
-            }
-            ("DELETE", "/subjects/s") => reply(json!([2])),
+            ("GET", ["subjects", "other", "versions"]) => reply(json!([1])),
+            ("DELETE", ["subjects", "s" | "dep" | "other"]) => reply(json!([1])),
             _ => (400, "{}".into(), vec![]),
         }
     })
@@ -98,7 +139,7 @@ async fn the_version_is_reported_when_the_follow_up_finds_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_follow_up_still_returns_the_accepted_id() {
     let (gate, hold) = response_gate();
-    let server = registry(Followup::Stalled(Box::new(hold))).await;
+    let server = registry(Followup::Stalled(Box::new(hold), 200)).await;
     let started = Instant::now();
     let reply = register(&server).await;
     let o = ok(&reply);
@@ -132,21 +173,139 @@ async fn a_contradicting_follow_up_fails_the_call() {
     assert!(reply.structured_content.is_none());
 }
 
-/// While the version lookup is held, another call through the same session
-/// retires what was just registered. The slow lookup may not turn that into a
-/// successful registration.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_registration_retired_during_a_stalled_follow_up_is_an_error() {
+/// What happens through the same session while the follow-up is held.
+enum Disturbance {
+    /// The registered subject is deleted.
+    RetireRegistration,
+    /// A subject the registration imports is deleted.
+    RetireImport,
+    /// An unrelated subject is deleted: nothing to do with the registration.
+    Unrelated,
+    /// Another subject reports the registered ID with a different GUID.
+    DisputeId,
+}
+
+/// Registers (subject `s`, or `p` importing `dep`) with the follow-up held,
+/// disturbs the session meanwhile and, if `timeout`, keeps the follow-up held
+/// until the call has returned (its budget ran out); otherwise the follow-up is
+/// answered with `status` right after the disturbance.
+async fn held(disturbance: Disturbance, timeout: bool, status: u16) -> rmcp::model::CallToolResult {
     let (gate, hold) = response_gate();
-    let server = registry(Followup::Stalled(Box::new(hold))).await;
+    let server = registry(Followup::Stalled(Box::new(hold), status)).await;
     let c = registry_session(&server).await;
-    let register = json!({"subject":"s","schema":SCHEMA,"dry_run":false});
-    let (registered, ()) = tokio::join!(call(&c, "register_schema", register), async {
+    let imports = matches!(disturbance, Disturbance::RetireImport);
+    let args = if imports {
+        json!({"subject":"p","schema":PARENT,"dry_run":false,
+            "references":[{"name":"d","subject":"dep","version":1}]})
+    } else {
+        json!({"subject":"s","schema":SCHEMA,"dry_run":false})
+    };
+    if imports {
+        // Read the import first, as a session that already uses it would.
+        let read = call(&c, "get_schema", json!({"subject":"dep","version":"1"})).await;
+        assert_ne!(read.is_error, Some(true), "{}", text(&read));
+    }
+    if matches!(disturbance, Disturbance::DisputeId) {
+        // The session knows ID 12 under GUID A.
+        let read = call(&c, "get_schema", json!({"id":12})).await;
+        assert_ne!(read.is_error, Some(true), "{}", text(&read));
+    }
+    let (registered, gate) = tokio::join!(call(&c, "register_schema", args), async {
         gate.started().await;
-        let deleted = call(&c, "delete_schema", json!({"subject":"s","dry_run":false})).await;
-        assert_ne!(deleted.is_error, Some(true), "{}", text(&deleted));
+        let done = match disturbance {
+            Disturbance::RetireRegistration => {
+                call(&c, "delete_schema", json!({"subject":"s","dry_run":false})).await
+            }
+            Disturbance::RetireImport => {
+                call(
+                    &c,
+                    "delete_schema",
+                    json!({"subject":"dep","dry_run":false}),
+                )
+                .await
+            }
+            Disturbance::Unrelated => {
+                call(
+                    &c,
+                    "delete_schema",
+                    json!({"subject":"other","dry_run":false}),
+                )
+                .await
+            }
+            Disturbance::DisputeId => {
+                let args = json!({"subject":"t","schema":SCHEMA,"dry_run":false});
+                call(&c, "register_schema", args).await
+            }
+        };
+        // Registering the disputing subject is itself refused; it still
+        // leaves the session's knowledge of ID 12 contradicted.
+        let disputing = matches!(disturbance, Disturbance::DisputeId);
+        assert_eq!(done.is_error == Some(true), disputing, "{}", text(&done));
+        if timeout {
+            // Held until register_schema has returned, so only its own
+            // budget can end the wait.
+            return Some(gate);
+        }
         gate.release();
+        None
     });
-    assert_eq!(registered.is_error, Some(true), "{}", text(&registered));
-    assert!(registered.structured_content.is_none());
+    if let Some(gate) = gate {
+        gate.release();
+    }
+    registered
+}
+
+/// The call must fail naming what was retired, not just fail.
+fn assert_stale(reply: &rmcp::model::CallToolResult, what: &str) {
+    assert_eq!(reply.is_error, Some(true), "{}", text(reply));
+    assert!(reply.structured_content.is_none());
+    let message = text(reply);
+    assert!(
+        message.contains("conflicting writers") && message.contains(what),
+        "{message}"
+    );
+}
+
+fn assert_accepted(reply: &rmcp::model::CallToolResult, id: i64) {
+    let o = ok(reply);
+    assert_eq!(
+        (o["registered"].clone(), o["id"].clone()),
+        (json!(true), json!(id)),
+        "{o}"
+    );
+    assert!(o["version"].is_null(), "{o}");
+}
+
+// Each disturbance twice: the lookup times out (held until the call returned)
+// and the lookup is answered as unavailable right after the disturbance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_registration_is_an_error_on_timeout_and_unavailable() {
+    for (timeout, status) in [(true, 200), (false, 403)] {
+        let reply = held(Disturbance::RetireRegistration, timeout, status).await;
+        assert_stale(&reply, "destination s");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_import_is_an_error_on_timeout_and_unavailable() {
+    for (timeout, status) in [(true, 200), (false, 403)] {
+        let reply = held(Disturbance::RetireImport, timeout, status).await;
+        assert_stale(&reply, "/subjects/dep/versions/1"); // via the reference it was read through
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_disputed_by_another_subject_is_an_error_even_for_a_leaf() {
+    for (timeout, status) in [(true, 200), (false, 403)] {
+        let reply = held(Disturbance::DisputeId, timeout, status).await;
+        assert_stale(&reply, "schema ID 12");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_changes_leave_the_accepted_id_standing() {
+    for (timeout, status) in [(true, 200), (false, 403)] {
+        let reply = held(Disturbance::Unrelated, timeout, status).await;
+        assert_accepted(&reply, 12);
+    }
 }

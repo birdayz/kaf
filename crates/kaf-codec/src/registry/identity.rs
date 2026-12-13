@@ -45,43 +45,62 @@ impl Fingerprint {
 /// writer already being compiled, even if the two selectors use different IDs.
 #[derive(Default)]
 pub(super) struct GuidAuthority {
-    pub(super) response: Option<Arc<Schema>>,
-    verified: Option<(String, Fingerprint)>,
+    // Publications and confirmations are serialized by ProtectedInputs.
+    // Importing codecs retain read-only access to both write-once cells.
+    pub(super) response: OnceLock<Arc<Schema>>,
+    verified: OnceLock<(String, Fingerprint)>,
+}
+
+// Never include the registry's raw schema or metadata in a codec's Debug.
+impl fmt::Debug for GuidAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuidAuthority").finish_non_exhaustive()
+    }
 }
 
 impl GuidAuthority {
     // Global replies have no owner. Interpret relative references in the
     // context where the writer was verified, not the context of a later GET.
-    pub(super) fn publish(&mut self, context: &str, schema: Arc<Schema>) -> Option<Arc<Schema>> {
-        if let Some((owner, writer)) = &self.verified {
+    pub(super) fn publish(&self, context: &str, schema: Arc<Schema>) -> Option<Arc<Schema>> {
+        if let Some((owner, writer)) = self.verified.get() {
             if Fingerprint::of(owner, &schema).ok()? != *writer {
                 return None;
             }
-        } else if let Some(previous) = &self.response
+        } else if let Some(previous) = self.response.get()
             && !previous.same_writer_in(context, &schema)
         {
             return None;
         }
-        Some(self.response.get_or_insert(schema).clone())
+        Some(self.response.get_or_init(|| schema).clone())
     }
 
     /// Inspecting a local claim is not enough to assign a context to a
     /// global response. Only a successful verification can do that.
     pub(super) fn agrees(&self, context: &str, writer: Fingerprint) -> bool {
-        if let Some((_, previous)) = self.verified {
-            return previous == writer;
-        }
-        self.response
-            .as_ref()
-            .is_none_or(|reply| Fingerprint::of(context, reply).ok() == Some(writer))
+        self.agrees_cached(context, writer, &OnceLock::new())
     }
 
-    pub(super) fn confirm(&mut self, context: &str, writer: Fingerprint) -> bool {
+    // Only the context-relative comparison of this immutable response can
+    // be memoized. A later verification fixes its actual reference bindings.
+    pub(super) fn agrees_cached(
+        &self,
+        context: &str,
+        writer: Fingerprint,
+        matches_reply: &OnceLock<bool>,
+    ) -> bool {
+        if let Some((_, previous)) = self.verified.get() {
+            return *previous == writer;
+        }
+        self.response.get().is_none_or(|reply| {
+            *matches_reply.get_or_init(|| Fingerprint::of(context, reply).ok() == Some(writer))
+        })
+    }
+
+    pub(super) fn confirm(&self, context: &str, writer: Fingerprint) -> bool {
         if !self.agrees(context, writer) {
             return false;
         }
-        self.verified
-            .get_or_insert_with(|| (context.to_owned(), writer));
+        self.verified.get_or_init(|| (context.to_owned(), writer));
         true
     }
 }
@@ -107,6 +126,10 @@ impl Schema {
 }
 
 impl ProtectedInputs {
+    pub(super) fn watch_global(&mut self, guid: Uuid) -> Arc<GuidAuthority> {
+        self.global.entry(guid).or_default().clone()
+    }
+
     // Both publishing a numeric GET and certifying a selector must check the
     // exact same prior observation. Callers handle stale revisions separately.
     pub(super) fn numeric_conflict(

@@ -449,6 +449,8 @@ enum Evidence {
     Sibling,
     /// The list omits s@1, then a later one has it again.
     ListThenRestored,
+    /// A miss for s@n and a list, in this order (`true`) or the reverse.
+    Sequence(i32, &'static [i32], bool),
 }
 
 impl Evidence {
@@ -460,7 +462,73 @@ impl Evidence {
                 | Self::NoSubject
                 | Self::SiblingDuringList(&[2])
                 | Self::ListThenRestored
-        )
+        ) || matches!(self, Self::Sequence(miss, list, _) if miss == 1 || !list.contains(&1))
+    }
+
+    fn misses(self, n: i32) -> bool {
+        matches!(self, Self::Miss(m) | Self::Sequence(m, ..) if m == n)
+    }
+}
+
+// Shows the registry's change of mind to `reg`, as one client reading it.
+async fn observe(
+    reg: &RegistryClient,
+    subject: &str,
+    ev: Evidence,
+    list_gate: kaf_testkit::registry::ResponseGate,
+    why: &str,
+) {
+    use Evidence::*;
+    let s = Subject::new(subject);
+    let miss = |n: i32| async move {
+        let e = reg
+            .version(&Subject::new(subject), Version::Number(n), false)
+            .await;
+        assert!(
+            e.is_err_and(|e| e.error_code() == Some(40402)),
+            "{why}: s@{n} should be missing"
+        );
+    };
+    let list = |v: &'static [i32]| async move {
+        assert_eq!(
+            reg.versions(&Subject::new(subject), false).await.unwrap(),
+            v,
+            "{why}"
+        );
+    };
+    match ev {
+        Miss(n) => miss(n).await,
+        List(v) => list(v).await,
+        SiblingDuringList(v) => {
+            let (l, ()) = tokio::join!(reg.versions(&s, false), async {
+                list_gate.started().await;
+                reg.version(&s, Version::Number(2), false).await.unwrap();
+                list_gate.release();
+            });
+            assert_eq!(l.unwrap(), v, "{why}");
+        }
+        NoSubject => assert!(
+            reg.versions(&s, false)
+                .await
+                .unwrap_err()
+                .is_subject_not_found(),
+            "{why}"
+        ),
+        ListThenRestored => {
+            list(&[2]).await;
+            list(&[1]).await;
+        }
+        Sequence(n, v, true) => {
+            miss(n).await;
+            list(v).await;
+        }
+        Sequence(n, v, false) => {
+            list(v).await;
+            miss(n).await;
+        }
+        Sibling => {
+            reg.version(&s, Version::Number(2), false).await.unwrap();
+        }
     }
 }
 
@@ -483,7 +551,7 @@ async fn cold_registry(
                 ok(doc(kind, "s", 1, 5))
             }
             ("GET", "/subjects/s/versions/1") => {
-                if numbered.fetch_add(1, Ordering::SeqCst) == 0 && evidence == Evidence::Miss(1) {
+                if numbered.fetch_add(1, Ordering::SeqCst) == 0 && evidence.misses(1) {
                     return missing(40402);
                 }
                 let mut replacement = doc(kind, "s", 1, 6);
@@ -493,7 +561,11 @@ async fn cold_registry(
                 });
                 ok(replacement)
             }
-            ("GET", "/subjects/s/versions/2") if evidence == Evidence::Miss(2) => missing(40402),
+            ("GET", "/subjects/s/versions/2") if evidence.misses(2) => missing(40402),
+            ("GET", "/schemas/ids/5") => ok(json!({
+                "schemaType": doc(kind, "s", 1, 5)["schemaType"],
+                "schema": doc(kind, "s", 1, 5)["schema"],
+            })),
             ("GET", "/subjects/s/versions/2") => ok(doc(kind, "s", 2, 7)),
             ("GET", "/subjects/s/versions") => match evidence {
                 Evidence::NoSubject => missing(40401),
@@ -501,7 +573,7 @@ async fn cold_registry(
                     ok(json!([1]))
                 }
                 Evidence::ListThenRestored => ok(json!([2])),
-                Evidence::List(v) => ok(json!(v)),
+                Evidence::List(v) | Evidence::Sequence(_, v, _) => ok(json!(v)),
                 Evidence::SiblingDuringList(v) => {
                     hold_list();
                     ok(json!(v))
@@ -531,6 +603,12 @@ async fn a_cold_lookup_or_head_read_does_not_republish_a_version_observed_missin
         SiblingDuringList(&[1, 2]),
         Sibling,
         Miss(2),
+        // An omission restored by a list, or a list narrowed by a miss: the
+        // pending reply is not revived. Unrelated numbers change nothing.
+        Sequence(1, &[1], true),
+        Sequence(1, &[1], false),
+        Sequence(2, &[1], true),
+        Sequence(2, &[1], false),
     ];
     for kind in [SchemaType::Avro, SchemaType::Json] {
         for op in [Op::Lookup, Op::Latest] {
@@ -553,38 +631,7 @@ async fn a_cold_lookup_or_head_read_does_not_republish_a_version_observed_missin
                 };
                 let (result, ()) = tokio::join!(held, async {
                     gate.started().await;
-                    match ev {
-                        Miss(n) => {
-                            let e = reg.version(&s, Version::Number(n), false).await;
-                            let missed = e.is_err_and(|e| e.error_code() == Some(40402));
-                            assert!(missed, "{why}: s@{n} should be missing");
-                        }
-                        List(v) => {
-                            assert_eq!(reg.versions(&s, false).await.unwrap(), v, "{why}");
-                        }
-                        SiblingDuringList(v) => {
-                            let (list, ()) = tokio::join!(reg.versions(&s, false), async {
-                                list_gate.started().await;
-                                reg.version(&s, Version::Number(2), false).await.unwrap();
-                                list_gate.release();
-                            });
-                            assert_eq!(list.unwrap(), v, "{why}");
-                        }
-                        NoSubject => assert!(
-                            reg.versions(&s, false)
-                                .await
-                                .unwrap_err()
-                                .is_subject_not_found(),
-                            "{why}"
-                        ),
-                        ListThenRestored => {
-                            assert_eq!(reg.versions(&s, false).await.unwrap(), [2], "{why}");
-                            assert_eq!(reg.versions(&s, false).await.unwrap(), [1], "{why}");
-                        }
-                        Sibling => {
-                            reg.version(&s, Version::Number(2), false).await.unwrap();
-                        }
-                    }
+                    observe(&reg, "s", ev, list_gate, &why).await;
                     gate.release();
                 });
                 if !ev.omits_s1() {
@@ -629,7 +676,9 @@ async fn an_older_negative_reply_cannot_discard_a_same_writer_refresh_of_the_hea
         ] {
             let why = format!("{kind:?} {negative} refresh={refresh}");
             let (gate, hold) = response_gate();
+            let (check_gate, hold_check) = response_gate();
             let hold = std::sync::Mutex::new(Some(hold));
+            let hold_check = std::sync::Mutex::new(Some(hold_check));
             let heads = AtomicUsize::new(0);
             let server = serve_with(move |method, path, _, _| {
                 let ok = |v: Value| (200, v.to_string(), vec![]);
@@ -657,6 +706,9 @@ async fn an_older_negative_reply_cannot_discard_a_same_writer_refresh_of_the_hea
                         )
                     }
                     ("POST", p) if p.starts_with("/compatibility/") => {
+                        if let Some(hold) = hold_check.lock().unwrap().take() {
+                            hold();
+                        }
                         ok(json!({"is_compatible":true}))
                     }
                     _ => (400, "{}".into(), vec![]),
@@ -675,37 +727,66 @@ async fn an_older_negative_reply_cannot_discard_a_same_writer_refresh_of_the_hea
                     .version,
                 1
             );
-            let refreshed = async {
-                gate.started().await;
+            if negative == "list" {
+                // A compatibility check on the head starts after the refresh
+                // and spans the old list's completion: it stays valid only
+                // when the refresh made that list older than the head.
+                let (done, finished) = tokio::sync::oneshot::channel();
+                let old_list = async {
+                    let list = reg.versions(&dep, false).await;
+                    let _ = done.send(());
+                    list
+                };
+                let driver = async {
+                    gate.started().await;
+                    if refresh {
+                        assert_eq!(
+                            reg.version(&dep, Version::Latest, false).await.unwrap().id,
+                            5
+                        );
+                    }
+                    let check = reg.check_compatibility(&dep, Version::Latest, &schema, false);
+                    let (verdict, ()) = tokio::join!(check, async {
+                        check_gate.started().await;
+                        gate.release();
+                        finished.await.unwrap();
+                        check_gate.release();
+                    });
+                    verdict
+                };
+                let (list, verdict) = tokio::join!(old_list, driver);
+                assert_eq!(list.unwrap(), [2], "{why}");
                 if refresh {
-                    // Same writer, same head: only the publication moves.
-                    assert_eq!(
-                        reg.version(&dep, Version::Latest, false).await.unwrap().id,
-                        5
+                    assert!(verdict.unwrap().is_compatible, "{why}");
+                } else {
+                    let err = verdict.unwrap_err();
+                    assert!(
+                        matches!(err, RegistryError::WriterConflict(_)),
+                        "{why}: {err:?}"
                     );
                 }
-                gate.release();
-            };
-            if negative == "list" {
-                let (list, ()) = tokio::join!(reg.versions(&dep, false), refreshed);
-                assert_eq!(list.unwrap(), [2], "{why}");
-                // With the refresh, dep@1 and the head are still usable; without
-                // it the old omission is the newest evidence and revokes dep@1.
+                // With the refresh, dep@1 is still usable; without it the old
+                // omission is the newest evidence and revokes dep@1.
                 reg.version(&dep, Version::Number(1), false).await.unwrap();
                 assert_eq!(
                     server.recorded.count("GET", DEP_1),
                     if refresh { 1 } else { 2 },
                     "{why}"
                 );
-                let check = reg
-                    .check_compatibility(&dep, Version::Latest, &schema, false)
-                    .await;
-                if refresh {
-                    assert!(check.unwrap().is_compatible, "{why}");
-                }
             } else {
                 // The registry answered "no such schema" before the refresh
                 // showed this very writer as the head: that miss is stale.
+                let refreshed = async {
+                    gate.started().await;
+                    if refresh {
+                        // Same writer, same head: only the publication moves.
+                        assert_eq!(
+                            reg.version(&dep, Version::Latest, false).await.unwrap().id,
+                            5
+                        );
+                    }
+                    gate.release();
+                };
                 let (result, ()) = tokio::join!(reg.lookup(&dep, &schema, false), refreshed);
                 let err = result.unwrap_err();
                 if refresh {
@@ -718,5 +799,151 @@ async fn an_older_negative_reply_cannot_discard_a_same_writer_refresh_of_the_hea
                 }
             }
         }
+    }
+}
+
+/// A producer resolving the head must not certify a latest reply that a list
+/// read meanwhile showed to be superseded, even though its version is still
+/// active. A browse may show such a snapshot; a producer would send its ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_producer_cannot_resolve_a_head_the_list_shows_is_superseded() {
+    use Evidence::*;
+    for kind in [SchemaType::Avro, SchemaType::Json] {
+        // (evidence, the held head read is still the head)
+        for (ev, current) in [
+            (List(&[1, 2]), false),
+            (SiblingDuringList(&[1, 2]), false),
+            (List(&[1]), true),
+        ] {
+            let why = format!("{kind:?} {ev:?}");
+            let (gate, hold) = response_gate();
+            let (list_gate, hold_list) = response_gate();
+            let server = cold_registry(kind, ev, hold, hold_list).await;
+            let reg = client(&server.url);
+            let enc = Encoder::new(reg.clone(), EncoderOptions::default());
+            let selector = SchemaSelector::parse("s", None).unwrap();
+            let (resolved, ()) = tokio::join!(enc.resolve("t", &selector, false, None), async {
+                gate.started().await;
+                observe(&reg, "s", ev, list_gate, &why).await;
+                gate.release();
+            });
+            if current {
+                resolved.unwrap_or_else(|e| panic!("{why}: {e:?}"));
+            } else {
+                let err = resolved.err().unwrap_or_else(|| panic!("{why}: resolved"));
+                assert!(
+                    err.to_string().contains("conflicting writers"),
+                    "{why}: {err}"
+                );
+            }
+        }
+        // Control: the still-active version is a valid answer to a lookup.
+        let (gate, hold) = response_gate();
+        let (list_gate, hold_list) = response_gate();
+        let ev = List(&[1, 2]);
+        let server = cold_registry(kind, ev, hold, hold_list).await;
+        let reg = client(&server.url);
+        let s = Subject::new("s");
+        let schema = dependency(kind, "s");
+        let (found, ()) = tokio::join!(reg.lookup(&s, &schema, false), async {
+            gate.started().await;
+            observe(&reg, "s", ev, list_gate, "lookup").await;
+            gate.release();
+        });
+        assert_eq!(found.unwrap().version, 1, "{kind:?}");
+    }
+}
+
+/// A pending owner list is not revived by any order of a miss and a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_misses_and_lists_cannot_restore_a_pending_owner() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const OWNERS: &str = "/schemas/ids/7/versions";
+    for ev in [
+        Evidence::Sequence(1, &[1], true),
+        Evidence::Sequence(1, &[1], false),
+        // Controls: a miss for another number leaves the owner alone.
+        Evidence::Sequence(2, &[1], true),
+        Evidence::Sequence(2, &[1], false),
+    ] {
+        let removed = ev.omits_s1();
+        let why = format!("{ev:?}");
+        let (gate, hold) = response_gate();
+        let (list_gate, _) = response_gate();
+        let changed = AtomicBool::new(false);
+        let server = serve_with(move |method, path, _, _| {
+            let ok = |v: Value| (200, v.to_string(), vec![]);
+            match (method, path) {
+                ("GET", "/schemas/ids/7") => ok(json!({"schema":r#""int""#})),
+                ("GET", OWNERS) => {
+                    let mut owners = vec![json!({"subject":"backup", "version":3})];
+                    if !changed.load(Ordering::Acquire) {
+                        owners.push(json!({"subject":"orders-value", "version":1}));
+                    }
+                    hold();
+                    ok(json!(owners))
+                }
+                ("GET", "/subjects/orders-value/versions/1") => {
+                    changed.store(true, Ordering::Release);
+                    missing(40402)
+                }
+                ("GET", "/subjects/orders-value/versions/2") => missing(40402),
+                ("GET", "/subjects/orders-value/versions") => {
+                    if let Evidence::Sequence(_, list, _) = ev
+                        && !list.contains(&1)
+                    {
+                        changed.store(true, Ordering::Release);
+                    }
+                    match ev {
+                        Evidence::Sequence(_, list, _) => ok(json!(list)),
+                        _ => (400, "{}".into(), vec![]),
+                    }
+                }
+                _ => (400, "{}".into(), vec![]),
+            }
+        })
+        .await;
+        let reg = client(&server.url);
+        let decoder = Decoder::new(Some(reg.clone()), DecoderOptions::default()).unwrap();
+        let frame = &[0, 0, 0, 0, 7, 2];
+        let headers: &[(&str, Option<&[u8]>)] = &[];
+        let prepare = || decoder.prepare(headers, frame, false);
+        let owner = || {
+            let row = decoder
+                .decode_prepared("orders", headers, frame, false)
+                .unwrap()
+                .unwrap();
+            let schema = row.schema.unwrap();
+            schema.subject.zip(schema.version)
+        };
+        tokio::join!(prepare(), async {
+            gate.started().await;
+            observe(&reg, "orders-value", ev, list_gate, &why).await;
+            gate.release();
+        });
+        assert_eq!(
+            owner(),
+            if removed {
+                None
+            } else {
+                Some(("orders-value".to_owned(), 1))
+            },
+            "{why}"
+        );
+        prepare().await;
+        assert_eq!(
+            owner(),
+            if removed {
+                Some(("backup".into(), 3))
+            } else {
+                Some(("orders-value".into(), 1))
+            },
+            "{why}"
+        );
+        assert_eq!(
+            server.recorded.count("GET", OWNERS),
+            1 + usize::from(removed),
+            "{why}"
+        );
     }
 }

@@ -15,6 +15,8 @@ use kaf_testkit::registry::response_gate;
 
 #[path = "registry_active/detached.rs"]
 mod detached;
+#[path = "registry_active/disclosures.rs"]
+mod disclosures;
 #[path = "registry_active/omissions.rs"]
 mod omissions;
 #[path = "registry_active/registration.rs"]
@@ -234,11 +236,12 @@ async fn compatibility_rechecks_the_head_or_the_explicit_pin_on_success_and_retr
         // Negative evidence from a second request, with no warm version
         // slot whose invalidation could mask a missing head observation.
         (Latest, MissingList(false), true),
-        (Latest, MissingList(true), false),
+        (Latest, MissingList(true), true),
         (Latest, MissingLookup(40401), true),
         (Latest, MissingLookup(40403), false),
         (Latest, MissingCompatibility, true),
         (PIN, MissingList(false), true),
+        (PIN, MissingList(true), true),
     ] {
         let check = format!("/compatibility/subjects/orders/versions/{version}?verbose=true");
         let warm = !matches!(
