@@ -807,7 +807,7 @@ async fn registry_deleted_history_handles_an_entirely_soft_deleted_subject() {
         assert_eq!(method, "GET");
         let (status, data) = match target {
             "/subjects/:.billing:orders/versions"
-            | "/subjects/:.billing:orders/versions/latest/referencedby" => (
+            | "/subjects/:.billing:orders/versions/1/referencedby" => (
                 404,
                 json!({"error_code":40401, "message":"Subject not found"}),
             ),
@@ -839,6 +839,10 @@ async fn registry_deleted_history_handles_an_entirely_soft_deleted_subject() {
     assert_eq!(d.version_count, 1);
     assert!(d.versions[0].deleted);
     assert_eq!(d.versions[0].id, 7);
+    assert!(matches!(
+        d.versions[0].referenced_by,
+        ReverseReferences::Loaded(Err(_))
+    ));
     assert_eq!(d.compatibility.as_deref(), Some("FULL"));
     assert!(!d.compatibility_own);
     assert_eq!(d.mode.as_deref(), Some("READONLY"));
@@ -886,7 +890,7 @@ async fn subject_detail_never_invents_settings_from_unrelated_failures() {
                     "guid":"6e505ab6-b6f3-6e9d-c1ad-4114614a3806",
                     "schemaType":"JSON", "schema":r#"{"type":"object"}"#
                 })),
-                "/subjects/s/versions/latest/referencedby" => ok(json!([])),
+                "/subjects/s/versions/1/referencedby" => ok(json!([])),
                 "/config/s" => fail(compat_code),
                 "/mode/s?defaultToGlobal=true" => fail(mode_code),
                 // Inherited routes: only reachable through a genuine "not configured".
@@ -1034,6 +1038,15 @@ async fn registry_formats_references_and_deleted_versions() {
     r.register(&Subject::new(order.clone()), &order_schema, false)
         .await
         .expect("register protobuf with reference");
+    // Order remains pinned to Money v1 even when a new writer is registered.
+    let money_v2 = PROTO_MONEY.replace('}', "  int32 nanos = 3;\n}");
+    r.register(
+        &Subject::new(money.clone()),
+        &NewSchema::new(SchemaType::Protobuf, money_v2),
+        false,
+    )
+    .await
+    .expect("register money v2");
     // Soft-delete avro v2.
     r.delete_version(&Subject::new(avro.clone()), Version::Number(2), false)
         .await
@@ -1119,13 +1132,27 @@ async fn registry_formats_references_and_deleted_versions() {
         vec![("money.proto".to_string(), money.clone(), 1)]
     );
     assert!(d.versions[0].schema.contains("import \"money.proto\""));
+    let order_id = d.versions[0].id;
     let d = subject_detail(&ctx, &mut rx, &money, false)
         .await
         .expect("money detail");
-    assert!(
-        !d.referenced_by.is_empty(),
-        "money.proto is referenced by order"
+    assert_eq!(d.versions.len(), 2);
+    assert_eq!(d.versions[0].referenced_by, ReverseReferences::Unrequested);
+    assert_eq!(
+        d.versions[1].referenced_by,
+        ReverseReferences::Loaded(Ok(vec![]))
     );
+    admin::referenced_by(ctx.clone(), 3, money.clone(), 1).await;
+    let Msg::ReferencedBy {
+        req: 3,
+        version: 1,
+        result,
+        ..
+    } = next_msg(&mut rx).await
+    else {
+        panic!("expected incoming IDs for Money v1");
+    };
+    assert_eq!(result.unwrap(), [order_id]);
     // An own compatibility level is reported as such.
     r.set_compatibility_level(Some(&Subject::new(json.clone())), "NONE")
         .await

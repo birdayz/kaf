@@ -138,6 +138,70 @@ async fn a_root_relative_rewrite_is_unsafe_for_a_relocated_dependency() {
             "{reqs:?}"
         );
     }
+
+    // A registration can supply the destination version without the writer.
+    // The parent must not even be looked up until that exact pin is verified.
+    let mut formatted = returned.clone();
+    formatted["schema"] = json!(r#"{ "$ref": "leaf.json" }"#);
+    let remapped = json!([{"name":"dir/mid.json","subject":":.dst:mid","version":5}]);
+    for (status, document, portable) in [
+        (200, returned, false),
+        (
+            403,
+            json!({"error_code":40301,"message":"private-contract"}),
+            false,
+        ),
+        (200, formatted, true),
+    ] {
+        let mock = serve(vec![
+            route("POST", lookup, 404, r#"{"error_code":40403}"#),
+            route(
+                "POST",
+                &format!("{lookup}/versions"),
+                200,
+                r#"{"id":11,"version":5}"#,
+            ),
+            route(
+                "GET",
+                &format!("{lookup}/versions/5"),
+                status,
+                &document.to_string(),
+            ),
+            route(
+                "POST",
+                PARENT,
+                200,
+                &json!({"subject":":.dst:parent","version":2,"id":12,
+                "schemaType":"JSON","schema":parent["schema"],"references":remapped})
+                .to_string(),
+            ),
+        ])
+        .await;
+        let result = import(&client(&mock), Some(".dst"), tmp.path(), false).await;
+        let requests = mock.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3 + usize::from(portable), "{requests:?}");
+        assert!(requests[0].starts_with(&format!("POST {lookup} ")));
+        assert!(requests[1].starts_with(&format!("POST {lookup}/versions ")));
+        assert!(requests[2].starts_with(&format!("GET {lookup}/versions/5 ")));
+        if portable {
+            let rows = result.unwrap();
+            assert_eq!(rows[0].version, Some(5));
+            assert_eq!(rows[1].version, Some(2));
+            assert!(requests[3].starts_with(&format!("POST {PARENT} ")));
+            let body: Value =
+                serde_json::from_str(requests[3].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["references"], remapped);
+        } else {
+            let err = result.unwrap_err();
+            assert!(!format!("{err:?}").contains("private-contract"));
+            let expected = if status == 403 {
+                "403"
+            } else {
+                "conflicting writers for destination :.dst:mid@5"
+            };
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -500,14 +564,24 @@ async fn id_only_recovery_preserves_writer_and_guid_evidence() {
         let err = import(&client(&mock), Some("dst"), tmp.path(), false)
             .await
             .unwrap_err();
+        // If the submitted writer changed, returning ID 7 already contradicts
+        // the first lookup. Reject it before attempting to recover a version.
+        let (target, paths) = if last == CHANGED {
+            (":.dst:dep", &[LOOKUP, LOOKUP, REGISTER][..])
+        } else {
+            (":.dst:dep@5", &[LOOKUP, LOOKUP, REGISTER, LOOKUP][..])
+        };
         assert!(
-            err.to_string()
-                .contains("conflicting writers for destination :.dst:dep@5"),
+            matches!(&err, kaf_core::schema_transfer::TransferError::Registry {
+            source: kaf_codec::RegistryError::WriterConflict(pin), ..
+        } if pin == target),
             "{err}"
         );
-        let bodies = requests(&mock, &[LOOKUP, LOOKUP, REGISTER, LOOKUP]);
+        let bodies = requests(&mock, paths);
         assert_eq!(bodies[2]["schema"], last);
-        assert_eq!(bodies[2], bodies[3]);
+        if last != CHANGED {
+            assert_eq!(bodies[2], bodies[3]);
+        }
     }
 }
 

@@ -24,7 +24,10 @@ use crate::compiled::Compiled;
 use crate::contract::{Contract, ENCRYPTED};
 use crate::error::CodecError;
 use crate::protobuf::{self, LocalProtos};
-use crate::registry::{MaskDependencies, RegistryClient, Schema, SchemaType, SubjectVersionRef};
+use crate::registry::{
+    MaskDependencies, NumericRead, RegistryClient, RegistryError, Schema, SchemaType,
+    SubjectVersionRef, VersionProof, same_bindings,
+};
 use crate::subject::Subject;
 use crate::wire::{self, Frame, IdSource, Prefix, SchemaId};
 use crate::{json_schema, msgpack};
@@ -215,18 +218,25 @@ impl Aliases {
         let prior = &writer.first;
         writer.conflict |= !verified
             || (writer.context != context
-                && schema
+                && prior
                     .references
                     .iter()
+                    .chain(&schema.references)
                     .any(|r| Subject::split_qualified(&r.subject).is_none()))
             || prior.schema_type != schema.schema_type
             || prior.schema != schema.schema
-            || prior.references != schema.references
+            || !same_bindings(context, &prior.references, &schema.references)
             || prior.metadata != schema.metadata
             || prior.rule_set != schema.rule_set;
     }
 
-    fn fallback(&self, id: SchemaId, entry: Option<&Entry>, reg: &RegistryClient) -> Option<Entry> {
+    fn fallback(
+        &self,
+        id: SchemaId,
+        entry: Option<&Entry>,
+        reg: &RegistryClient,
+        stale: bool,
+    ) -> Option<Entry> {
         let (writer, alias_context) = match id {
             SchemaId::Id(n) => match self.numeric.get(&n) {
                 Some((g, ctx)) => (self.writers.get(g), Some(ctx.as_str())),
@@ -236,7 +246,9 @@ impl Aliases {
         };
         let current = entry.filter(|e| e.contract.is_some());
         let context = entry.map(|e| e.context.as_str()).or(alias_context);
-        let (context, format) = if let Some(writer) =
+        let (context, format) = if let Some(old) = current.filter(|_| stale) {
+            (old.context.clone(), old.format)
+        } else if let Some(writer) =
             writer.filter(|w| w.protected && (current.is_none() || w.conflict))
         {
             (
@@ -257,7 +269,11 @@ impl Aliases {
         let (id, guid) = frame_identity(id, None);
         Some(Entry {
             format: entry.map_or(format, |e| e.format),
-            compiled: entry.map_or(Err(VERIFY_FAILURE), |e| e.compiled.clone()),
+            compiled: if stale {
+                Prepared::Disputed
+            } else {
+                entry.map_or(Prepared::Unverified, |e| e.compiled.clone())
+            },
             contract: Some(Contract::whole()),
             has_metadata: false,
             dependencies: MaskDependencies::default(),
@@ -277,11 +293,28 @@ fn frame_identity(id: SchemaId, verified: Option<&Schema>) -> (Option<i32>, Opti
 }
 
 #[derive(Debug)]
+struct VerifiedCodec {
+    compiled: Compiled,
+    numeric: Option<NumericRead>,
+    pins: VersionProof,
+}
+
+#[derive(Clone, Debug)]
+enum Prepared {
+    Ready(Arc<VerifiedCodec>),
+    Unverified,
+    PreparationFailed,
+    // Only the whole-side mask survives a dispute. Even public Protobuf
+    // indexes and subject names cannot be interpreted with the old writer.
+    Disputed,
+}
+
+#[derive(Debug)]
 struct Entry {
     format: SchemaType,
     // Protected entries keep their identity and mask even on preparation
     // failure. Ordinary preparation failures are cached as lookup errors.
-    compiled: Result<Arc<Compiled>, &'static str>,
+    compiled: Prepared,
     /// Encryption rules of the schema (RFC 0005 "Data contracts").
     contract: Option<Contract>,
     has_metadata: bool,
@@ -289,6 +322,18 @@ struct Entry {
     context: String,
     id: Option<i32>,
     guid: Option<String>,
+}
+
+impl Entry {
+    fn check(&self, reg: &RegistryClient) -> Result<(), RegistryError> {
+        if let Prepared::Ready(writer) = &self.compiled {
+            if let Some(read) = &writer.numeric {
+                reg.check_numeric(read)?;
+            }
+            writer.pins.check()?;
+        }
+        Ok(())
+    }
 }
 
 /// One in-flight lookup per ID. A late failure cannot overwrite an entry
@@ -646,10 +691,22 @@ impl Decoder {
             .unwrap_or_else(|| {
                 Err("schema was not loaded (Decoder::prepare was not called)".into())
             });
-        let fallback = self
-            .registry
-            .as_ref()
-            .and_then(|reg| lock(&self.aliases).fallback(id, cached.as_deref().ok(), reg));
+        // A successful preparation can become stale, including during the
+        // subsequent subject lookup. Failure never bypasses protection learned
+        // for an earlier denied, missing or now-disputed entry.
+        let fallback = if let Some(reg) = &self.registry {
+            let entry = cached.as_deref().ok();
+            let conflict = entry.and_then(|e| e.check(reg).err());
+            let mask = lock(&self.aliases).fallback(id, entry, reg, conflict.is_some());
+            if mask.is_none()
+                && let Some(error) = conflict
+            {
+                return Err(error.to_string());
+            }
+            mask
+        } else {
+            None
+        };
         let (entry, reason) = match fallback {
             Some(masked) => (
                 Arc::new(masked),
@@ -678,9 +735,26 @@ impl Decoder {
 
     async fn entry(&self, id: SchemaId) -> Result<Arc<Entry>, String> {
         let cell = lock(&self.entries).entry(id).or_default().clone();
-        cell.get_or_init(|| async { self.load(id).await.map(Arc::new).map_err(|e| e.to_string()) })
-            .await
-            .clone()
+        cell.get_or_init(|| async {
+            match self.load(id).await {
+                Ok(entry) => Ok(Arc::new(entry)),
+                // The root binding set can exceed the reference budget before
+                // compilation. Preserve the same whole-side mask and redacted
+                // diagnostic as exhaustion deeper in the dependency walk.
+                Err(CodecError::Registry(RegistryError::ReferenceLimit)) => {
+                    let mut mask = self
+                        .registry
+                        .as_ref()
+                        .and_then(|reg| lock(&self.aliases).fallback(id, None, reg, false))
+                        .ok_or_else(|| RegistryError::ReferenceLimit.to_string())?;
+                    mask.compiled = Prepared::PreparationFailed;
+                    Ok(Arc::new(mask))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+        .clone()
     }
 
     async fn load(&self, id: SchemaId) -> Result<Entry, CodecError> {
@@ -690,37 +764,31 @@ impl Decoder {
         let (context, schema, verified) = match id {
             SchemaId::Id(i) => {
                 let (read, mut schema) = reg.numeric_in_context(reg.context(), i).await?;
+                let context = read.context.clone();
                 let verified = Compiled::verify_numeric(reg, &read, Arc::make_mut(&mut schema))
                     .await
-                    .and_then(|()| reg.confirm_writer(&read, None, &schema).map_err(Into::into));
-                (read.context, schema, verified)
+                    .map(|()| Some(read));
+                (context, schema, verified)
             }
             SchemaId::Guid(g) => {
                 let mut schema = reg.schema_by_guid(g).await?;
                 let mut ctx = reg.context().to_owned();
                 let verified =
                     Compiled::verify_guid(reg, g, Arc::make_mut(&mut schema), false, &mut ctx)
-                        .await
-                        .and_then(|read| {
-                            if let Some(read) = read {
-                                reg.confirm_writer(&read, None, &schema)?;
-                            }
-                            Ok(())
-                        });
+                        .await;
                 (ctx, schema, verified)
             }
         };
-        lock(&self.aliases).observe(id, &schema, &context, verified.is_ok());
         let protected = Contract::enabled(schema.rule_set.as_ref());
-        let (num, guid) = frame_identity(id, verified.is_ok().then_some(&schema));
-        let failure = if verified.is_err() {
-            VERIFY_FAILURE
-        } else {
-            "cannot prepare protected writer schema; check schema syntax and access to its references"
-        };
+        let mut failure = Prepared::Unverified;
         let prepared = async {
-            verified?;
-            let refs = reg.resolve_references(&schema.references, &context).await?;
+            let numeric = verified?;
+            // A global lookup may already have outlived its numeric reply.
+            if let Some(read) = &numeric {
+                reg.check_numeric(read)?;
+            }
+            failure = Prepared::PreparationFailed;
+            let (refs, pins) = reg.resolve_tracked(&schema.references, &context).await?;
             let compiled =
                 Compiled::compile(schema.schema_type, &schema.schema, &refs, &id.to_string())?;
             let contract = if protected {
@@ -743,13 +811,24 @@ impl Decoder {
             } else {
                 MaskDependencies::default()
             };
-            Ok::<_, CodecError>((compiled, contract, dependencies))
+            // Commit the alias only after the final dependency read and
+            // compilation. Failed lookups still contribute masking evidence.
+            failure = Prepared::Unverified;
+            reg.confirm_codec(&context, numeric.as_ref(), &pins, &schema)?;
+            let writer = VerifiedCodec {
+                compiled,
+                numeric,
+                pins,
+            };
+            Ok::<_, CodecError>((writer, contract, dependencies))
         }
         .await;
+        lock(&self.aliases).observe(id, &schema, &context, prepared.is_ok());
+        let (num, guid) = frame_identity(id, prepared.is_ok().then_some(&schema));
         let (compiled, contract, dependencies) = match prepared {
-            Ok((compiled, contract, deps)) => (Ok(Arc::new(compiled)), contract, deps),
+            Ok((writer, contract, deps)) => (Prepared::Ready(Arc::new(writer)), contract, deps),
             Err(_) if protected => (
-                Err(failure),
+                failure,
                 Some(Contract::whole()),
                 MaskDependencies::default(),
             ),
@@ -768,7 +847,12 @@ impl Decoder {
     }
 
     fn decode_with(&self, entry: &Entry, frame: &Frame<'_>) -> Result<Decoding, String> {
-        let compiled = entry.compiled.as_deref().map_err(|e| e.to_string())?;
+        let compiled = match &entry.compiled {
+            Prepared::Ready(writer) => &writer.compiled,
+            Prepared::Unverified => return Err(VERIFY_FAILURE.into()),
+            Prepared::PreparationFailed => return Err("cannot prepare protected writer schema; check schema syntax and access to its references".into()),
+            Prepared::Disputed => return Ok((Json::String(ENCRYPTED.into()), None, vec!["$".into()])),
+        };
         let payload = frame.payload;
         let encrypted_payload = entry.contract.as_ref().is_some_and(|c| c.payload);
         // Validators and decoders may include offending values in errors. Drop
@@ -835,11 +919,15 @@ impl Decoder {
 
     async fn load_subjects(&self, entry: &Entry) {
         if let (true, Some(id), Some(reg)) = (self.opts.resolve_subjects, entry.id, &self.registry)
+            && !matches!(entry.compiled, Prepared::Unverified)
         {
             let key = (entry.context.clone(), id);
             let cell = lock(&self.subjects).entry(key).or_default().clone();
-            cell.get_or_init(|| async { reg.subjects_for_id(&entry.context, id).await.ok() })
-                .await;
+            cell.get_or_init(|| async {
+                entry.check(reg).ok()?;
+                reg.subjects_for_id(&entry.context, id).await.ok()
+            })
+            .await;
         }
     }
 
@@ -863,6 +951,9 @@ impl Decoder {
             message_type,
             encrypted,
         };
+        if matches!(entry.compiled, Prepared::Disputed) {
+            return r;
+        }
         let refs = entry.id.and_then(|id| {
             lock(&self.subjects)
                 .get(&(entry.context.clone(), id))

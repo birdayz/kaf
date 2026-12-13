@@ -52,7 +52,7 @@ async fn registry() -> Mock {
             ("GET", "/mode?defaultToGlobal=true" | "/mode/address-value?defaultToGlobal=true") => {
                 json!({"mode":"READWRITE"})
             }
-            ("GET", "/subjects/address-value/versions/latest/referencedby") => json!([]),
+            ("GET", "/subjects/address-value/versions/1/referencedby") => json!([]),
             ("GET", "/subjects/address-value/versions") if saved => json!([1, 2]),
             ("GET", "/subjects/address-value/versions") => json!([1]),
             ("GET", "/subjects/address-value/versions/2" | "/subjects/address-value/versions/latest") if saved => {

@@ -156,8 +156,18 @@ kaf produce orders --value-schema orders-value --schema-id-in header   # GUID in
   subject response omits the GUID. Registration can supply rules or a GUID
   missing from later lookups. kaf compares the available registry responses
   together. It refuses to attach an ID or GUID to a conflicting writer or
-  different references. When the registry normalizes schema file text, kaf
-  checks the parsed writer before adopting its ID or GUID. For example,
+  different references. Reference order and duplicate copies of a binding
+  do not matter. The import name, qualified subject and version must agree.
+  A GUID identifies one writer even across contexts, including when a
+  registry permits ID reads but denies the global lookup. A concurrent
+  response cannot replace a cached GUID writer. A disputed numeric reply
+  requires a fresh read. Compiled codecs check the versions they used,
+  including transitive dependencies, before reusing them after a conflict
+  or deletion observed by this client. These checks do not poll the registry
+  for external changes.
+
+  When the registry normalizes schema file text, kaf checks the parsed
+  writer before adopting its ID or GUID. For example,
   Redpanda may return a JSON Schema `$ref` of `/address.json` for `address.json`.
   kaf accepts this for a standalone writer without a base ID, but not a
   renamed registry binding or a change to literal data. During import, a
@@ -418,7 +428,11 @@ Decisions made while implementing `kaf-codec` and `kaf schema`:
   `would-register`. Looking it up with the source version would either fail
   or check the wrong schema. A real import stops if it cannot determine a
   destination version needed by a dependent, or if two mappings identify
-  conflicting writers for the same destination version.
+  conflicting writers for the same destination version, context-local ID
+  or global GUID. If registration returns a version but omits the schema of
+  a JSON dependency, kaf needs the stored document to verify its references
+  before registering a parent. It reads the numbered version unless a
+  verified copy is already available.
 - **jsonl round trip.** `consume -o jsonl` writes `key_schema`/`value_schema`
   (incl. `message_type` for Protobuf). For registry-resolved keys and values,
   `produce --input jsonl` uses the same ID and placement. Explicit schema

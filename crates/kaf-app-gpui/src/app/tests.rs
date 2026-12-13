@@ -945,6 +945,7 @@ fn schema_versions() -> SubjectDetail {
                 .join(",\n")
         ),
         references: Vec::new(),
+        referenced_by: ReverseReferences::Loaded(Ok(Vec::new())),
         deleted,
         ..Default::default()
     };
@@ -975,7 +976,7 @@ async fn schema_history_fetches_the_writer_and_real_predecessors_outside_the_win
                 .filter(|v| !matches!(v, 2 | 40))
                 .collect::<Vec<_>>()),
             "/subjects/orders/versions?deleted=true" => json!((1..=100).collect::<Vec<_>>()),
-            "/subjects/orders/versions/latest/referencedby" => json!([]),
+            "/subjects/orders/versions/3/referencedby" => json!([42]),
             "/config/orders" => json!({"compatibilityLevel":"BACKWARD"}),
             "/mode/orders?defaultToGlobal=true" => json!({"mode":"READWRITE"}),
             _ => {
@@ -1018,7 +1019,7 @@ async fn schema_history_fetches_the_writer_and_real_predecessors_outside_the_win
                 calls
                     .iter()
                     .filter(|r| r.starts_with("GET /subjects/orders/versions/")
-                        && !r.contains("/latest/referencedby"))
+                        && !r.contains("/referencedby"))
                     .count(),
                 63
             );
@@ -1033,6 +1034,15 @@ async fn schema_history_fetches_the_writer_and_real_predecessors_outside_the_win
             continue;
         }
         assert_eq!(detail.versions.len(), 61);
+        assert_eq!(
+            detail.versions[0].referenced_by,
+            ReverseReferences::Loaded(Ok(vec![42]))
+        );
+        assert!(
+            detail.versions[1..]
+                .iter()
+                .all(|v| v.referenced_by == ReverseReferences::Unrequested)
+        );
         assert_eq!(detail.previous(0).unwrap().deleted, deleted);
         assert_eq!(detail.previous(1).unwrap().deleted, deleted);
         st.apply(detail);
@@ -1086,7 +1096,8 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
             ("GET", "/subjects/s-000-value/versions") if state.is_some() => json!([1, 3]),
             ("GET", "/subjects/s-000-value/versions?deleted=true") if *state == Some(Purge) => json!([1, 3]),
             ("GET", "/subjects/s-000-value/versions" | "/subjects/s-000-value/versions?deleted=true") => json!([1, 2, 3]),
-            ("GET", "/subjects/s-000-value/versions/latest/referencedby") => json!([]),
+            ("GET", "/subjects/s-000-value/versions/3/referencedby") => json!([]),
+            ("GET", "/subjects/s-000-value/versions/2/referencedby") if *state != Some(Purge) => json!([]),
             ("GET", "/config/s-000-value") => json!({"compatibilityLevel":"BACKWARD"}),
             ("GET", "/mode/s-000-value?defaultToGlobal=true") => json!({"mode":"READWRITE"}),
             ("GET", path) => {
@@ -1114,6 +1125,14 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
                     name,
                     deleted,
                     pin,
+                ));
+            }
+            Cmd::ReferencedBy(1, req, name, version) => {
+                rt.block_on(crate::admin::referenced_by(
+                    worker.clone(),
+                    req,
+                    name,
+                    version,
                 ));
             }
             Cmd::SchemaAction(1, req, action) => {
@@ -1158,6 +1177,9 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
             rig.view.update_in(cx, |app, _, cx| app.handle(history, cx));
         }
         cx.simulate_keystrokes("down"); // v3 -> v2, not the latest
+        let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&lookup, Cmd::ReferencedBy(1, _, name, 2) if name == SUBJECT));
+        let late_refs = run(lookup);
         let enrichment = rig.view.update_in(cx, |app, _, _| {
             let v = app.subject.as_ref().unwrap().version().unwrap();
             assert_eq!((v.version, v.deleted), (2, show_deleted));
@@ -1221,6 +1243,7 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
             app.handle(list(after_list, 1), cx);
             app.handle(list(before_list, 2), cx);
             app.handle(late, cx);
+            app.handle(late_refs, cx);
             assert_eq!(app.schemas.view.len(), 1);
             let s = app.subject.as_ref().unwrap();
             assert!(!s.loading && s.error.is_none());
@@ -1234,9 +1257,16 @@ fn schema_refresh_after_delete_ignores_late_reads_and_enrichment(cx: &mut TestAp
             );
             assert_eq!(s.version().unwrap().version, 3);
         });
-        assert!(
-            matches!(rig.drain_raw().as_slice(), [Cmd::EnrichSubjects(1, names, g)] if names == &[SUBJECT] && *g == after_list)
-        );
+        let [lookup, Cmd::EnrichSubjects(1, names, g)]: [Cmd; 2] =
+            rig.drain_raw().try_into().unwrap()
+        else {
+            panic!("missing incoming IDs or list enrichment after delete")
+        };
+        assert_eq!(names, [SUBJECT]);
+        assert_eq!(g, after_list);
+        assert!(matches!(&lookup, Cmd::ReferencedBy(1, _, name, 3) if name == SUBJECT));
+        let latest = run(lookup);
+        rig.view.update_in(cx, |app, _, cx| app.handle(latest, cx));
         cx.run_until_parked();
         cx.simulate_keystrokes("escape escape");
     }

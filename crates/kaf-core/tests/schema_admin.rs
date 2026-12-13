@@ -342,6 +342,8 @@ async fn interactive_register_only_reports_a_verified_version_after_id_only_succ
     let found = |id| json!({"subject":subject,"version":7,"id":id,"schema":"\"string\""});
     let mut conflict = found(42);
     conflict["schema"] = json!("\"int\"");
+    let mut redirected = found(42);
+    redirected["references"] = json!([{"name":"Dep","subject":":.::.private-ctx:dep","version":1}]);
     for (status, reply, suffix) in [
         (
             403,
@@ -353,6 +355,7 @@ async fn interactive_register_only_reports_a_verified_version_after_id_only_succ
         // Unlike a missing version, a contradictory writer for the same ID
         // must never be reported as a successful ID-only registration.
         (200, conflict, None),
+        (200, redirected, None),
     ] {
         let server = serve(vec![
             route(
@@ -383,6 +386,7 @@ async fn interactive_register_only_reports_a_verified_version_after_id_only_succ
             );
         } else {
             let err = output.unwrap_err();
+            assert!(!err.contains("private-"));
             assert!(
                 err.contains(&format!("conflicting writers for destination {subject}@7")),
                 "{err}"

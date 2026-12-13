@@ -1085,6 +1085,11 @@ async fn list_schemas_propagates_failed_latest_reads() {
         (404, "<html>proxy</html>", false),
         (
             404,
+            r#"{"error_code":40403,"message":"Schema not found"}"#,
+            false,
+        ),
+        (
+            404,
             r#"{"error_code":40408,"message":"Config not found"}"#,
             false,
         ),
@@ -1119,6 +1124,13 @@ async fn list_schemas_propagates_failed_latest_reads() {
             assert_eq!(ok(&r)["subjects"], json!([]), "{status} {body}");
         } else {
             assert_eq!(r.is_error, Some(true), "{status} {body}: {}", text(&r));
+            // A failed route is not a missing subject: no list_schemas advice.
+            assert!(
+                !text(&r).contains("list_schemas"),
+                "{status} {body}: {}",
+                text(&r)
+            );
+            assert!(!text(&r).contains("hint:"), "{status} {body}: {}", text(&r));
         }
     }
 }
@@ -1195,10 +1207,14 @@ async fn get_schema_by_id_rejects_a_malformed_guid() {
     let c = connect(&billing_cfg(&m.url), Selection::default(), Tier::Read).await;
     let r = call(&c, "get_schema", json!({"id": 7})).await;
     assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    assert!(text(&r).contains("invalid schema GUID"), "{}", text(&r));
+    assert!(!text(&r).contains("bad-guid"), "{}", text(&r));
+    assert!(r.structured_content.is_none(), "{:?}", r.structured_content);
+    let gets = first_lines(&m);
+    assert_eq!(gets.len(), 1, "{gets:?}");
     assert!(
-        !text(&r).contains("bad-guid\"") || r.structured_content.is_none(),
-        "{}",
-        text(&r)
+        gets[0].starts_with("GET /contexts/.billing/schemas/ids/7"),
+        "{gets:?}"
     );
 }
 
@@ -1210,7 +1226,11 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let guid_a = "11111111-1111-4111-8111-111111111111";
     let guid_b = "22222222-2222-4222-8222-222222222222";
-    for (follow_schema, follow_guid) in [(r#""long""#, guid_a), (r#""int""#, guid_b)] {
+    for (follow_schema, follow_guid, matches) in [
+        (r#""long""#, guid_a, false),
+        (r#""int""#, guid_b, false),
+        (r#""int""#, guid_a, true),
+    ] {
         let lookups = std::sync::Arc::new(AtomicUsize::new(0));
         let n = lookups.clone();
         let m = serve_with(move |method, target, _, _| {
@@ -1236,7 +1256,7 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
                 ("POST", p) if p.starts_with("/compatibility/") => {
                     (200, r#"{"is_compatible":true}"#.into(), vec![])
                 }
-                ("GET", "/subjects/orders/versions") => (200, "[1]".into(), vec![]),
+                ("GET", "/subjects/orders/versions") => (200, "[1,2]".into(), vec![]),
                 _ => (500, "unexpected".into(), vec![]),
             }
         })
@@ -1248,11 +1268,31 @@ async fn id_only_registration_with_a_conflicting_follow_up_is_fatal() {
             json!({"subject": ":.:orders", "schema": "\"int\"", "dry_run": false}),
         )
         .await;
+        let why = format!("{follow_schema}/{follow_guid}: {}", text(&r));
+        if matches {
+            let result = ok(&r);
+            assert_eq!(result["registered"], true, "{why}");
+            assert_eq!(result["version"], 2, "{why}");
+            assert_eq!(result["id"], 8, "{why}");
+        } else {
+            assert_eq!(r.is_error, Some(true), "{why}");
+            assert!(text(&r).contains("conflicting writers"), "{why}");
+            assert!(text(&r).contains("orders@2"), "{why}");
+        }
+        // Lookup, registration, then the follow-up at the same subject.
+        let posts: Vec<String> = first_lines(&m)
+            .into_iter()
+            .filter(|l| l.starts_with("POST "))
+            .map(|l| l.split('?').next().unwrap_or_default().to_string())
+            .collect();
         assert_eq!(
-            r.is_error,
-            Some(true),
-            "{follow_schema}/{follow_guid}: {}",
-            text(&r)
+            posts,
+            [
+                "POST /subjects/orders HTTP/1.1",
+                "POST /subjects/orders/versions HTTP/1.1",
+                "POST /subjects/orders HTTP/1.1",
+            ],
+            "{why}"
         );
     }
 }

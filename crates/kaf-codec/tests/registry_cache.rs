@@ -715,15 +715,27 @@ async fn failed_verification_cannot_veto_a_corrected_numeric_or_version_read() {
                 .await
                 .unwrap();
             assert_eq!(corrected.guid.as_deref(), Some(B));
-        } else {
-            let writer = enc
-                .resolve("t", &SchemaSelector::Id(7), false, None)
-                .await
-                .unwrap();
+        }
+        let mut selectors = vec![SchemaSelector::Id(7)];
+        if first == "inferred" {
+            selectors.push(SchemaSelector::parse("t-value@1", None).unwrap());
+        }
+        for selector in selectors {
+            let writer = enc.resolve("t", &selector, false, None).await.unwrap();
             assert_eq!(writer.info.guid.as_deref(), Some(B));
             let bytes = enc.encode(&writer, &json!(42)).unwrap();
             assert_eq!(bytes.header.unwrap().1[1..], [2; 16]);
+            assert_eq!(bytes.bytes, [84]);
         }
+        let requests = server.recorded.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("GET /schemas/ids/7 "))
+                .count(),
+            2,
+            "{first}: the rejected writer must not survive the first lookup"
+        );
     }
 }
 

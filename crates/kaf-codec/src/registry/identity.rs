@@ -1,0 +1,105 @@
+//! Writer authority is separate from the conservative, raw evidence used
+//! for masking. Only the binding set is canonicalized, never the source text.
+
+use super::*;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    pub(super) fn of(context: &str, schema: &Schema) -> Result<Self, RegistryError> {
+        let mut hash = Sha256::new();
+        let mut field = |value: &str| {
+            hash.update(value.len().to_be_bytes());
+            hash.update(value);
+        };
+        field(schema.schema_type.registry_name());
+        field(&schema.schema);
+        for (name, subject, version) in writer::bindings(context, &schema.references)? {
+            field(name);
+            field(&subject.context);
+            field(&subject.name);
+            field(&version.to_string());
+        }
+        Ok(Self(hash.finalize().into()))
+    }
+}
+
+/// The GUID endpoint may be unavailable, or return no numeric ID. Neither
+/// the first successful GET nor the first verified binding can be replaced
+/// during the client's lifetime. Thus a concurrent miss cannot overwrite a
+/// writer already being compiled, even if the two selectors use different IDs.
+#[derive(Default)]
+pub(super) struct GuidAuthority {
+    pub(super) response: Option<Arc<Schema>>,
+    verified: Option<(String, Fingerprint)>,
+}
+
+impl GuidAuthority {
+    // Global replies have no owner. Interpret relative references in the
+    // context where the writer was verified, not the context of a later GET.
+    pub(super) fn publish(&mut self, context: &str, schema: Arc<Schema>) -> Option<Arc<Schema>> {
+        if let Some((owner, writer)) = &self.verified {
+            if Fingerprint::of(owner, &schema).ok()? != *writer {
+                return None;
+            }
+        } else if let Some(previous) = &self.response
+            && !previous.same_writer_in(context, &schema)
+        {
+            return None;
+        }
+        Some(self.response.get_or_insert(schema).clone())
+    }
+
+    pub(super) fn confirm(&mut self, context: &str, writer: Fingerprint) -> bool {
+        if let Some((_, previous)) = self.verified {
+            return previous == writer;
+        }
+        if let Some(reply) = &self.response
+            && Fingerprint::of(context, reply).ok() != Some(writer)
+        {
+            return false;
+        }
+        self.verified = Some((context.to_owned(), writer));
+        true
+    }
+}
+
+impl Schema {
+    pub(crate) fn same_writer_in(&self, context: &str, other: &Self) -> bool {
+        self.schema_type == other.schema_type
+            && self.schema == other.schema
+            && same_bindings(context, &self.references, &other.references)
+    }
+}
+
+impl ProtectedInputs {
+    // Both publishing a numeric GET and certifying a selector must check the
+    // exact same prior observation. Callers handle stale revisions separately.
+    pub(super) fn numeric_conflict(
+        &mut self,
+        key: &LocalId,
+        guid: Option<Uuid>,
+        writer: Fingerprint,
+        format: SchemaType,
+    ) -> bool {
+        let prior = self.numeric.get(key);
+        let other = self
+            .cached_guid(key)
+            .or_else(|| prior.and_then(|state| state.verified))
+            .zip(guid)
+            .filter(|(a, b)| a != b);
+        if other.is_none()
+            && prior
+                .and_then(|state| state.writer)
+                .is_none_or(|old| old == writer)
+        {
+            return false;
+        }
+        self.invalidate_numeric(key);
+        if let Some((a, b)) = other {
+            self.dispute_guids(key.clone(), a, b, format);
+        }
+        true
+    }
+}

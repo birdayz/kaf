@@ -134,9 +134,9 @@ impl Compiled {
         context.clone_from(&read.context);
         schema.id = Some(id);
         reg.protect_input(context, Some(id), Some(guid), false);
-        let result = Self::reconcile(schema, &[&destination]);
+        let result = Self::reconcile(context, schema, &[&destination]);
         if result.is_err() {
-            reg.protection_conflict(context, id);
+            reg.reject_writer(&read, !schema.same_writer_in(context, &destination));
         }
         result.map(|()| Some(read))
     }
@@ -161,7 +161,7 @@ impl Compiled {
         read: &NumericRead,
         schema: &mut Schema,
     ) -> Result<(), CodecError> {
-        Self::verify_version(reg, read, schema, None).await
+        Self::verify_aliases(reg, read, schema, None, true).await
     }
 
     /// For versions and registration results, keep the context-local ID
@@ -171,6 +171,16 @@ impl Compiled {
         read: &NumericRead,
         schema: &mut Schema,
         local: Option<&Schema>,
+    ) -> Result<(), CodecError> {
+        Self::verify_aliases(reg, read, schema, local, local.is_some()).await
+    }
+
+    async fn verify_aliases(
+        reg: &RegistryClient,
+        read: &NumericRead,
+        schema: &mut Schema,
+        local: Option<&Schema>,
+        observed_numeric: bool,
     ) -> Result<(), CodecError> {
         let context = &read.context;
         let id = read.id;
@@ -186,13 +196,15 @@ impl Compiled {
         let global = match guid {
             Some(guid) => match reg.schema_by_guid(guid).await {
                 Ok(schema) => Some(schema),
-                Err(e @ RegistryError::InvalidResponse { .. }) => {
+                Err(
+                    e @ (RegistryError::InvalidResponse { .. } | RegistryError::ReferenceLimit),
+                ) => {
                     // A contradictory response is not a missing endpoint. Keep
                     // any protection it reported without certifying the alias.
                     if reg.protect_input(context, None, Some(guid), false) {
                         reg.protect(context, Some(id), None, true, format);
                     }
-                    reg.protection_conflict(context, id);
+                    reg.reject_writer(read, observed_numeric);
                     return Err(e.into());
                 }
                 Err(_) => None,
@@ -204,13 +216,17 @@ impl Compiled {
         // A metadata conflict still protects aliases, a mismatched GUID cannot
         // establish a new link. Reconcile rules even on an identity error.
         let agreed = Self::agreed_guid(guid, &aliases);
-        let result = Self::reconcile(schema, &aliases);
+        let result = Self::reconcile(context, schema, &aliases);
         let protected = protected || Contract::enabled(schema.rule_set.as_ref());
         let alias = agreed.as_ref().ok().copied().flatten();
         if agreed.is_err() || result.is_err() {
             // A masking link is not a successful writer verification.
             reg.protect(context, Some(id), alias, protected, format);
-            reg.protection_conflict(context, id);
+            let disputed = agreed.is_err()
+                || aliases
+                    .iter()
+                    .any(|other| !schema.same_writer_in(context, other));
+            reg.reject_writer(read, observed_numeric && disputed);
         } else if protected {
             // File selectors still have to compare the submitted writer. Keep
             // protection now, but defer the identity commit until then.
@@ -222,7 +238,11 @@ impl Compiled {
 
     /// Decide whether the writer is protected *before* checking any pair.
     /// Keep a learned rule even on a conflict: the decoder must fail closed.
-    fn reconcile(schema: &mut Schema, aliases: &[&Schema]) -> Result<(), CodecError> {
+    fn reconcile(
+        context: &str,
+        schema: &mut Schema,
+        aliases: &[&Schema],
+    ) -> Result<(), CodecError> {
         for alias in aliases {
             if Contract::enabled(alias.rule_set.as_ref()) {
                 if Contract::enabled(schema.rule_set.as_ref()) && schema.rule_set != alias.rule_set
@@ -240,10 +260,7 @@ impl Compiled {
                 }
                 schema.metadata.get_or_insert_with(|| meta.clone());
             }
-            if schema.schema_type != alias.schema_type
-                || schema.schema != alias.schema
-                || schema.references != alias.references
-            {
+            if !schema.same_writer_in(context, alias) {
                 let kind = if protected {
                     "protected schemas"
                 } else {
@@ -308,8 +325,23 @@ impl Compiled {
         context: &str,
         what: &str,
     ) -> Result<Self, CodecError> {
-        let refs = registry.resolve_references(references, context).await?;
-        Self::compile(schema_type, text, &refs, what)
+        Self::from_registry_tracked(registry, schema_type, text, references, context, what)
+            .await
+            .map(|(compiled, _)| compiled)
+    }
+
+    pub(crate) async fn from_registry_tracked(
+        registry: &RegistryClient,
+        schema_type: SchemaType,
+        text: &str,
+        references: &[crate::registry::Reference],
+        context: &str,
+        what: &str,
+    ) -> Result<(Self, crate::registry::VersionProof), CodecError> {
+        let (refs, proof) = registry.resolve_tracked(references, context).await?;
+        let compiled = Self::compile(schema_type, text, &refs, what)?;
+        proof.check()?;
+        Ok((compiled, proof))
     }
 
     pub fn schema_type(&self) -> SchemaType {

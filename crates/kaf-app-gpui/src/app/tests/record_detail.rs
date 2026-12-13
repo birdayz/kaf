@@ -99,6 +99,61 @@ fn detail_headers_distinguish_null_empty_and_schema_ids() {
     );
 }
 
+// Debug selectors are no-ops without debug assertions (release test runs).
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn record_detail_renders_each_header_value_distinctly(cx: &mut TestAppContext) {
+    let (rig, cx) = setup(cx, "dev");
+    let raw_id = [0u8, 0, 0, 1, 9];
+    rig.view.update_in(cx, |app, _, cx| {
+        app.synthetic = false;
+        app.open_topic_at("orders", 1, None, cx);
+        let session = app.session;
+        let mut batch = Batch::with_capacity(1, 64);
+        batch.push(
+            0,
+            0,
+            0,
+            None,
+            Some(b"{}"),
+            Some(
+                vec![
+                    Header::new("n", None),
+                    Header::new("e", Some(Bytes::new())),
+                    Header::new("t", Some(Bytes::from_static(b"a\nb"))),
+                    Header::new("__value_schema_id", Some(Bytes::copy_from_slice(&raw_id))),
+                ]
+                .into_boxed_slice(),
+            ),
+        );
+        app.handle(Msg::Records { session, batch }, cx);
+        app.handle(Msg::Loaded { session }, cx);
+    });
+    cx.run_until_parked();
+    // debug_bounds wants a 'static selector; leaking a few test strings is fine.
+    let mut shows = |label: &str| {
+        cx.debug_bounds(Box::leak(label.to_string().into_boxed_str()))
+            .is_some()
+    };
+    for want in [
+        "detail-header-key-0=n",
+        "detail-header-value-0=∅ null",
+        "detail-header-key-1=e",
+        "detail-header-value-1=",
+        "detail-header-key-2=t",
+        "detail-header-value-2=a b",
+        "detail-header-key-3=__value_schema_id",
+        "detail-header-value-3=5 bytes · schema ID",
+    ] {
+        assert!(shows(want), "{want}");
+    }
+    // Negative controls: null is not shown as empty, the ID is not shown raw.
+    assert!(!shows("detail-header-value-0="));
+    let raw = String::from_utf8_lossy(&raw_id);
+    assert!(!shows(&format!("detail-header-value-3={raw}")));
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn record_detail_caps_headers_and_updates_notices_on_selection(cx: &mut TestAppContext) {
     let (rig, cx) = setup(cx, "dev");

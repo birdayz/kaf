@@ -16,7 +16,7 @@ use crate::error::CodecError;
 use crate::protobuf::{self, message_indexes};
 use crate::registry::{
     NewSchema, NumericRead, RegistryClient, RegistryError, Schema, SchemaType, SubjectVersionInfo,
-    VersionBinding,
+    VersionProof,
 };
 use crate::subject::{Subject, SubjectVersion, Version};
 use crate::wire::{self, SchemaId};
@@ -170,6 +170,10 @@ pub struct EncoderOptions {
 #[derive(Debug, Clone)]
 pub struct EncodeSchema {
     compiled: Arc<Compiled>,
+    // Replay may use another Encoder. Recheck the resolving client's cache.
+    registry: Arc<RegistryClient>,
+    read: Option<NumericRead>,
+    proof: Arc<VersionProof>,
     message: Option<(MessageDescriptor, Vec<i32>)>,
     is_key: bool,
     /// Payload errors can contain actual field values, even on validation failure.
@@ -187,8 +191,8 @@ impl EncodeSchema {
 
     fn input_error(&self, reg: &RegistryClient, detail: String) -> CodecError {
         let what = if self.is_key { "key" } else { "value" };
-        let reason = if self.protected
-            || reg.protect_input(
+        let protected = |registry: &RegistryClient| {
+            registry.protect_input(
                 self.info.context.as_deref().unwrap_or_default(),
                 self.info.id,
                 self.info
@@ -196,7 +200,12 @@ impl EncodeSchema {
                     .as_deref()
                     .and_then(|s| Uuid::parse_str(s).ok()),
                 false,
-            ) {
+            )
+        };
+        let reason = if self.protected
+            || protected(&self.registry)
+            || (!std::ptr::eq(reg, self.registry.as_ref()) && protected(reg))
+        {
             "protected input failed encoding or validation; check the input and writer schema"
         } else {
             &detail
@@ -242,6 +251,7 @@ impl Encoder {
         let reg = &self.registry;
         let ctx = self.opts.context.as_deref();
         let auto_subject;
+        let mut proof = VersionProof::default();
         let (context, schema, read, pin) = match selector {
             SchemaSelector::Id(id) => {
                 let (read, s) = reg.numeric_in_context(reg.context(), *id).await?;
@@ -270,17 +280,17 @@ impl Encoder {
                     (&auto_subject, Version::Latest)
                 };
                 let binding = reg.version_binding(subject)?;
-                let v = reg.writer_version(&binding, version).await?;
-                let (read, schema) = self.verified_version(&binding, &v).await?;
+                let v = reg.writer_version(&binding, version, &mut proof).await?;
+                let (read, schema) = self.verified_version(&subject.context, &v).await?;
                 (
                     subject.context.clone(),
                     schema,
                     Some(read),
-                    Some((binding, v.version)),
+                    Some((subject.qualified(), v.version)),
                 )
             }
         };
-        let compiled = Compiled::from_registry(
+        let (compiled, dependencies) = Compiled::from_registry_tracked(
             reg,
             schema.schema_type,
             &schema.schema,
@@ -291,18 +301,13 @@ impl Encoder {
         .await?;
         // A competing response can disprove the binding while references
         // are fetched. Certify only after the last await, before publication.
-        if let Some(read) = read {
-            reg.confirm_writer(
-                &read,
-                pin.as_ref().map(|(binding, n)| (binding, *n)),
-                &schema,
-            )?;
-        }
-        let (subject, version) = pin
-            .map(|(binding, n)| (binding.subject.qualified(), n))
-            .unzip();
+        proof.extend(dependencies);
+        reg.confirm_codec(&context, read.as_ref(), &proof, &schema)?;
+        let (subject, version) = pin.unzip();
         self.finish(
             compiled,
+            read,
+            proof,
             is_key,
             message_type,
             context,
@@ -336,7 +341,7 @@ impl Encoder {
             .map(|s| s.context.clone())
             .or_else(|| self.opts.context.clone())
             .unwrap_or_else(|| crate::subject::DEFAULT_CONTEXT.into());
-        let compiled = Compiled::from_registry(
+        let (compiled, dependencies) = Compiled::from_registry_tracked(
             &self.registry,
             schema.schema_type,
             &schema.schema,
@@ -364,10 +369,10 @@ impl Encoder {
                 Subject::parse(&name, Some(&ctx))
             }
         };
-        let binding = self.registry.version_binding(&subject)?;
+        let mut checks = self.registry.writer_checks();
+        checks.proof.extend(dependencies);
         let (read, version, effective, unreadable) = if register {
-            let r = self
-                .registry
+            let r = checks
                 .register(&subject, schema, self.opts.normalize)
                 .await?;
             // Registration may return only an ID. Check the effective rules,
@@ -393,13 +398,9 @@ impl Encoder {
                 .await?;
             (read, r.version, effective, local.is_none())
         } else {
-            match self
-                .registry
-                .lookup(&subject, schema, self.opts.normalize)
-                .await
-            {
+            match checks.lookup(&subject, schema, self.opts.normalize).await {
                 Ok(v) => {
-                    let (read, effective) = self.verified_version(&binding, &v).await?;
+                    let (read, effective) = self.verified_version(&subject.context, &v).await?;
                     (read, Some(v.version), effective, false)
                 }
                 Err(e) if e.is_lookup_miss() => {
@@ -423,7 +424,7 @@ impl Encoder {
             return Err(conflict());
         }
         if effective.schema != schema.schema {
-            let registered = Compiled::from_registry(
+            let (registered, dependencies) = Compiled::from_registry_tracked(
                 &self.registry,
                 effective.schema_type,
                 &effective.schema,
@@ -432,18 +433,22 @@ impl Encoder {
                 "registered writer",
             )
             .await?;
+            checks.proof.extend(dependencies);
             if !compiled.same_writer(&registered) {
                 return Err(conflict());
             }
         }
         self.registry
-            .confirm_writer(&read, version.map(|n| (&binding, n)), &effective)?;
+            .confirm_writer(&read, Some(&checks.proof), &effective)?;
+        let id = read.id;
         self.finish(
             compiled,
+            Some(read),
+            checks.proof,
             is_key,
             message_type,
             subject.context.clone(),
-            Some(read.id),
+            Some(id),
             effective.guid,
             Some(subject.qualified()),
             version,
@@ -462,17 +467,18 @@ impl Encoder {
     ) -> Result<(NumericRead, Option<Arc<Schema>>), CodecError> {
         let read = self.registry.numeric_read(context, id)?;
         match self.registry.read_numeric(&read).await {
-            Err(e @ RegistryError::InvalidResponse { .. }) => Err(e.into()),
+            Err(e @ (RegistryError::InvalidResponse { .. } | RegistryError::ReferenceLimit)) => {
+                Err(e.into())
+            }
             result => Ok((read, result.ok())),
         }
     }
 
     async fn verified_version(
         &self,
-        binding: &VersionBinding<'_>,
+        context: &str,
         version: &SubjectVersionInfo,
     ) -> Result<(NumericRead, Schema), CodecError> {
-        let context = &binding.subject.context;
         let mut schema = version.to_schema();
         let (read, local) = self.local_writer(context, version.id).await?;
         Compiled::verify_version(&self.registry, &read, &mut schema, local.as_deref()).await?;
@@ -483,6 +489,8 @@ impl Encoder {
     fn finish(
         &self,
         compiled: Compiled,
+        read: Option<NumericRead>,
+        proof: VersionProof,
         is_key: bool,
         message_type: Option<&str>,
         context: String,
@@ -541,6 +549,9 @@ impl Encoder {
         };
         Ok(EncodeSchema {
             compiled: Arc::new(compiled),
+            registry: self.registry.clone(),
+            read,
+            proof: Arc::new(proof),
             message,
             is_key,
             protected,
@@ -611,6 +622,12 @@ impl Encoder {
                 serde_json::to_vec(value).map_err(|e| fail(e.to_string()))?
             }
         };
+        // Replay can hold this codec long after the original lookup. Validate
+        // only on success so input errors retain their protected diagnostics.
+        schema.proof.check()?;
+        if let Some(read) = &schema.read {
+            schema.registry.check_numeric(read)?;
+        }
         if matches!(
             schema.placement,
             IdPlacement::Header | IdPlacement::HeaderId

@@ -325,7 +325,13 @@ async fn standalone_id_only_registration_cannot_ignore_failed_writer_verificatio
     let refs = json!([binding("shop.Dep", "dep", 5)]);
     let rows = [("root", 1, ROOT, refs.clone())];
     let changed = ROOT.replace("to", "dest");
-    for recovered in [changed.as_str(), NORMAL, "not-json"] {
+    let redirected = json!([binding("shop.Dep", ":.::.private-ctx:private-dep", 5)]);
+    for (recovered, bindings) in [
+        (changed.as_str(), &refs),
+        (NORMAL, &refs),
+        ("not-json", &refs),
+        (ROOT, &redirected),
+    ] {
         let mut calls = vec![
             (
                 "POST /subjects/:.dst:root",
@@ -336,22 +342,31 @@ async fn standalone_id_only_registration_cannot_ignore_failed_writer_verificatio
             (
                 "POST /subjects/:.dst:root",
                 200,
-                pin("root", 9, "AVRO", recovered, refs.clone()),
+                pin("root", 9, "AVRO", recovered, bindings.clone()),
             ),
         ];
-        // A syntactically invalid writer fails before dependency resolution.
+        // Invalid text or a redirected binding fails before dependency resolution.
         let dep = "GET /subjects/:.dst:dep/versions/5";
         match recovered {
-            "not-json" => {}
+            "not-json" | ROOT => {}
             NORMAL => calls.push((dep, 404, json!({"error_code":40401}))),
             _ => calls.push((dep, 200, pin("dep", 7, "AVRO", DEP, json!([])))),
         }
         let (result, posts) = run("AVRO", &rows, &calls).await;
         assert_eq!(posts[0]["schema"], ROOT);
+        assert_eq!(
+            posts[0]["references"],
+            json!([binding("shop.Dep", ":.dst:dep", 5)])
+        );
         assert_eq!(posts[0], posts[1]);
         assert_eq!(posts[1], posts[2]);
         let error = result.unwrap_err();
         match recovered {
+            ROOT => {
+                assert!(matches!(cause(&error), RegistryError::WriterConflict(_)));
+                assert!(error.to_string().contains(":.dst:root@5"));
+                assert!(!format!("{error} {error:?}").contains("private-"));
+            }
             "not-json" => assert!(
                 matches!(cause(&error), RegistryError::WriterCompilation(pin) if pin == ":.dst:root@5"),
                 "{error:?}"

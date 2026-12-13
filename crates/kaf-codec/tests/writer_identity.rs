@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use kaf_codec::registry::{NewSchema, Reference, RegistryClient, RegistryConfig, SchemaType};
 use kaf_codec::{
-    Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions, IdPlacement, SchemaSelector,
-    Subject, wire,
+    CodecError, DecodeAs, Decoder, DecoderOptions, EncodeSchema, Encoder, EncoderOptions,
+    IdPlacement, SchemaSelector, Subject, wire,
 };
 use kaf_testkit::registry::{Mock, Route, route, serve, serve_with};
 use serde_json::{Value, json};
@@ -42,6 +42,49 @@ fn check(enc: &Encoder, s: &EncodeSchema, protected: bool) {
         .to_string();
     assert_eq!(error.contains("protected input"), protected, "{error}");
     assert_eq!(error.contains("private-123"), !protected, "{error}");
+}
+
+#[tokio::test]
+async fn cached_encoders_recheck_the_resolving_clients_numeric_identity_and_protection() {
+    let version = json!({"subject":"s","version":1,"id":7,"schemaType":"JSON","schema":PII});
+    let mut numeric = route(
+        "GET",
+        "/schemas/ids/7",
+        403,
+        r#"{"error_code":40301,"message":"denied"}"#,
+    );
+    numeric.responses.push_back((
+        200,
+        json!({"schemaType":"JSON","schema":"{}","ruleSet":rules()}).to_string(),
+        vec![],
+    ));
+    let server = serve(vec![
+        route("GET", "/subjects/s/versions/1", 200, &version.to_string()),
+        numeric,
+    ])
+    .await;
+    let client = reg(&server.url);
+    let cached = encoder(&client, IdPlacement::Prefix)
+        .resolve("t", &sel("s@1"), false, None)
+        .await
+        .unwrap();
+    // The encoder doing the replay doesn't have the original registry cache.
+    let replay = encoder(&reg(&server.url), IdPlacement::Header);
+    check(&replay, &cached, false);
+    assert_eq!(
+        replay.encode(&cached, &json!({})).unwrap().bytes,
+        b"\0\0\0\0\x07{}"
+    );
+    let err = client.schema_by_id(".", 7).await.unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+    drop(client);
+    check(&replay, &cached, true);
+    let stale = replay.encode(&cached, &json!({})).unwrap_err();
+    assert!(
+        matches!(stale.registry(), Some(kaf_codec::RegistryError::InvalidResponse { url, message })
+        if url.ends_with("/schemas/ids/7") && message.contains("conflicting writers")),
+        "{stale}"
+    );
 }
 
 #[tokio::test]
@@ -226,7 +269,7 @@ async fn agreed_guid_survives_conflicting_protection_metadata() {
 }
 
 #[tokio::test]
-async fn conflicting_accepted_links_protect_both_guid_only_selectors() {
+async fn a_rejected_conflicting_link_protects_both_guid_only_selectors() {
     let global = json!({"schemaType":"JSON","schema":PII});
     let guids = [G, "02020202-0202-0202-0202-020202020202"];
     let mut routes = vec![route("GET", "/schemas/ids/7", 200, &global.to_string())];
@@ -1667,6 +1710,221 @@ async fn evicted_numeric_writer_cannot_certify_a_selector_after_global_lookup() 
         );
         assert_eq!(leaf_lookups(&server), 3);
     }
+}
+
+fn avro_parent() -> Value {
+    json!({
+        "schema":r#"{"type":"record","name":"R","fields":[{"name":"inner","type":"D"}]}"#,
+        "references":[{"name":"D","subject":"dep","version":1}]
+    })
+}
+
+fn avro_dependency() -> Value {
+    json!({"subject":"dep", "version":1, "id":8,
+        "schema":r#"{"type":"record","name":"D","fields":[{"name":"number","type":"int"}]}"#})
+}
+
+fn strict_avro(client: &Arc<RegistryClient>) -> Decoder {
+    Decoder::new(
+        Some(client.clone()),
+        DecoderOptions {
+            value: DecodeAs::Avro,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DisputeDuring {
+    Global,
+    Dependency,
+    Prepared,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_disputes_invalidate_decoders_during_verification_compilation_and_reuse() {
+    use DisputeDuring::{Dependency, Global, Prepared};
+
+    for (during, header) in [
+        (Global, ID_HEADER),
+        (Dependency, ID_HEADER),
+        (Dependency, GUID_HEADER),
+        (Prepared, ID_HEADER),
+        (Prepared, GUID_HEADER),
+    ] {
+        for protected in [false, true] {
+            let mut parent = avro_parent();
+            // Datum 00 is a record containing 0 under R, but an empty string
+            // under the competing writer. Both schemas are valid Avro.
+            let mut late = json!({"schema":r#""string""#});
+            if during == Global || header == GUID_HEADER {
+                parent["guid"] = json!(G);
+                late["guid"] = json!(G);
+            }
+            if during == Global {
+                // Only the text changes; neither a different GUID nor a
+                // different binding can independently reject this writer.
+                late = parent.clone();
+                late["schema"] = json!(
+                    r#"{"type":"record","name":"Other","fields":[{"name":"inner","type":"D"}]}"#
+                );
+            }
+            if protected {
+                // The rejected numeric reply alone knows about the rule.
+                late["ruleSet"] = json!({"encodingRules":[{"type":"ENCRYPT_PAYLOAD"}]});
+            }
+            let (numeric, hold_numeric) = response_gate();
+            let (lookup, hold_lookup) = response_gate();
+            let server = serve_with(move |method, path, _, _| {
+                let reply = match (method, path) {
+                    ("GET", "/schemas/ids/7") => {
+                        if hold_numeric() {
+                            late.clone()
+                        } else {
+                            parent.clone()
+                        }
+                    }
+                    ("GET", p) if p == format!("/schemas/guids/{G}") => {
+                        if during == Global {
+                            hold_lookup();
+                        }
+                        let mut global = parent.clone();
+                        global["id"] = json!(7);
+                        global
+                    }
+                    ("GET", "/subjects/dep/versions/1") => {
+                        if during == Dependency {
+                            hold_lookup();
+                        }
+                        avro_dependency()
+                    }
+                    ("GET", "/schemas/ids/7/versions") => {
+                        json!([{"subject":"t-value","version":1}])
+                    }
+                    _ => return (400, "{}".into(), vec![]),
+                };
+                (200, reply.to_string(), vec![])
+            })
+            .await;
+            let client = reg(&server.url);
+            let reader = client.clone();
+            let pending = tokio::spawn(async move { reader.schema_by_id(".", 7).await });
+            numeric.started().await;
+            let decoder = strict_avro(&client);
+            let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(header))];
+            let decode = || decoder.decode("t", &headers, &[0], false);
+            let conflict = async {
+                numeric.release();
+                let err = pending.await.unwrap().unwrap_err();
+                assert!(err.to_string().contains("conflicting writers"), "{err}");
+            };
+            let result = if during == Prepared {
+                let before = decode().await.unwrap().unwrap();
+                assert_eq!(before.value, json!({"inner":{"number":0}}));
+                let info = before.schema.unwrap();
+                assert_eq!(info.id, Some(7));
+                assert_eq!(info.subject.as_deref(), Some("t-value"));
+                conflict.await;
+                decoder.decode_prepared("t", &headers, &[0], false)
+            } else {
+                let (result, ()) = tokio::join!(decode(), async {
+                    lookup.started().await;
+                    conflict.await;
+                    lookup.release();
+                });
+                result
+            };
+            for outcome in [result, decoder.decode_prepared("t", &headers, &[0], false)] {
+                if !protected {
+                    let err = outcome.unwrap_err();
+                    assert!(
+                        matches!(err, CodecError::Decode(ref message) if message.contains("conflicting writers")),
+                        "{during:?}: {err}"
+                    );
+                    continue;
+                }
+                let masked = match outcome {
+                    Err(CodecError::EncryptedFrame { masked, .. }) => *masked,
+                    Ok(Some(masked)) if during == Prepared => masked,
+                    other => panic!("{during:?}: expected protected failure, got {other:?}"),
+                };
+                assert_eq!(masked.value, kaf_codec::ENCRYPTED);
+                let info = masked.schema.unwrap();
+                assert_eq!(info.encrypted, ["$"]);
+                assert_eq!(info.id, (header == ID_HEADER).then_some(7));
+                assert_eq!(info.guid.as_deref(), (header == GUID_HEADER).then_some(G));
+                assert_eq!((info.subject, info.version), (None, None));
+            }
+            let calls = server.recorded.requests.lock().unwrap();
+            let count = |prefix: &str| calls.iter().filter(|line| line.starts_with(prefix)).count();
+            assert_eq!(count("GET /schemas/ids/7 "), 2);
+            assert_eq!(
+                count("GET /subjects/dep/versions/1 "),
+                usize::from(during != Global)
+            );
+            assert_eq!(
+                count("GET /schemas/ids/7/versions "),
+                usize::from(during == Prepared)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refilled_dependency_pin_cannot_revive_a_prepared_codec() {
+    let dep = avro_dependency();
+    let mut changed = dep.clone();
+    changed["schema"] =
+        json!(r#"{"type":"record","name":"D","fields":[{"name":"text","type":"string"}]}"#);
+    let server = serve(vec![
+        route("GET", "/schemas/ids/7", 200, &avro_parent().to_string()),
+        route("GET", "/subjects/dep/versions/1", 200, &dep.to_string()),
+        route(
+            "GET",
+            "/subjects/dep/versions/latest",
+            200,
+            &changed.to_string(),
+        ),
+    ])
+    .await;
+    let client = reg(&server.url);
+    let decoder = strict_avro(&client);
+    let headers = [(wire::VALUE_SCHEMA_ID_HEADER, Some(ID_HEADER))];
+    let first = decoder
+        .decode("t", &headers, &[0], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.value, json!({"inner":{"number":0}}));
+    let subject = Subject::new("dep");
+    let err = client
+        .version(&subject, kaf_codec::Version::Latest, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+    client
+        .version(&subject, kaf_codec::Version::Number(1), false)
+        .await
+        .unwrap();
+    let err = decoder
+        .decode_prepared("t", &headers, &[0], false)
+        .unwrap_err();
+    assert!(err.to_string().contains("conflicting writers"), "{err}");
+    let fresh = strict_avro(&client)
+        .decode("t", &headers, &[0], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.value, first.value);
+    let calls = server.recorded.requests.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r.starts_with("GET /subjects/dep/versions/1 "))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

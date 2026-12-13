@@ -111,6 +111,63 @@ async fn deleted_post_is_a_hard_writer_error_but_still_protects_the_cached_id() 
 }
 
 #[tokio::test]
+async fn id_only_recovery_rejects_redirects_for_the_registered_writer() {
+    let subject = Subject::new("orders");
+    let mut schema = NewSchema::new(SchemaType::Json, r#"{"$ref":"dep.json"}"#);
+    schema.references.push(Reference {
+        name: "dep.json".into(),
+        subject: "dep".into(),
+        version: 1,
+    });
+    let mut reply = order();
+    reply["schema"] = json!(schema.schema);
+    reply["references"] = json!(schema.references);
+    reply["references"][0]["subject"] = json!(":.::.private-ctx:private-dep");
+    let mut unrelated = reply.clone();
+    unrelated["id"] = json!(8);
+    for (status, response, conflict) in [
+        (200, reply, true),
+        (200, unrelated, false),
+        (404, json!({"error_code":404,"message":"Not Found"}), false),
+    ] {
+        let mock = serve(vec![
+            route("POST", REGISTER, 200, r#"{"id":7}"#),
+            route("POST", LOOKUP, status, &response.to_string()),
+        ])
+        .await;
+        let reg = client(&mock.url);
+        let registered = reg.register(&subject, &schema, false).await.unwrap();
+        let recovered = reg
+            .registration_version(&subject, &schema, false, &registered)
+            .await;
+        if conflict {
+            let err = recovered.unwrap_err();
+            assert!(matches!(err, RegistryError::WriterConflict(_)));
+            assert!(!err.is_lookup_miss());
+            let msg = err.to_string();
+            assert!(
+                msg.contains("orders@3") && msg.contains("invalid subject in schema reference")
+            );
+            assert!(!msg.contains("private-") && !format!("{err:?}").contains("private-"));
+        } else {
+            assert_eq!(recovered.unwrap(), None);
+        }
+        let requests = mock.recorded.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, path) in requests.iter().zip([REGISTER, LOOKUP]) {
+            assert!(request.starts_with(&format!("POST {path} ")));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(
+                body,
+                json!({"schemaType":"JSON", "schema":schema.schema,
+                "references":[{"name":"dep.json", "subject":"dep", "version":1}]})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_inclusive_reads_can_use_a_deleted_version_and_active_retries_fetch_again() {
     let mut deleted = order();
     deleted["deleted"] = json!(true);

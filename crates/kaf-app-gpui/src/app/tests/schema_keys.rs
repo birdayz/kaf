@@ -219,6 +219,156 @@ fn narrow_subject_wraps_actions_instead_of_clipping_them(cx: &mut TestAppContext
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn incoming_references_follow_the_selected_writer_and_snapshot(cx: &mut TestAppContext) {
+    use kaf_core::codec::{RegistryClient, RegistryConfig};
+    use serde_json::json;
+
+    const ONE: &str = "References 1  ·  Referenced by 1";
+    const NONE: &str = "References 1  ·  Referenced by 0";
+    const FAILED: &str = "References 1  ·  Incoming references unavailable";
+    const PENDING: &str = "References 1  ·  Loading incoming references…";
+    const PARENT: &str = "ref:Referenced by schema #42";
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mock = rt.block_on(kaf_testkit::registry::serve_with(|method, target, _, body| {
+        assert_eq!(method, "GET");
+        assert!(body.is_empty());
+        let data = match target {
+            "/subjects/:.billing:orders/versions" => json!([1, 2, 3]),
+            "/config/:.billing:orders" => json!({"compatibilityLevel":"BACKWARD"}),
+            "/mode/:.billing:orders?defaultToGlobal=true" => json!({"mode":"READWRITE"}),
+            "/subjects/:.billing:orders/versions/1/referencedby" => json!([42]),
+            "/subjects/:.billing:orders/versions/2/referencedby" => json!([]),
+            "/subjects/:.billing:orders/versions/3/referencedby" => {
+                return (403, json!({"error_code":403, "message":"Forbidden"}).to_string(), vec![]);
+            }
+            path => {
+                let n = path.strip_prefix("/subjects/:.billing:orders/versions/").unwrap().parse::<i32>().unwrap();
+                assert!(matches!(n, 1..=3));
+                json!({
+                    "subject":SUBJECT, "version":n, "id":100+n, "schemaType":"PROTOBUF",
+                    "guid":format!("87fe77bd-55fa-45d2-8ab3-{n:012}"),
+                    "schema":format!("syntax = \"proto3\";\nimport \"money.proto\";\nmessage Order{n} {{ Money price = 1; }}"),
+                    "references":[{"name":"money.proto", "subject":"money", "version":5}]
+                })
+            }
+        };
+        (200, data.to_string(), vec![])
+    }));
+    let registry = RegistryClient::new(RegistryConfig::new(&mock.url)).unwrap();
+    let (mut worker, mut replies) = crate::it::ctx_for(None, Some(Ok(registry.into())), false);
+    worker.cluster = 1;
+    let mut run = |cmd| {
+        match cmd {
+            Cmd::SubjectDetail(1, req, name, false, pin) => {
+                rt.block_on(crate::admin::subject_detail(
+                    worker.clone(),
+                    req,
+                    name,
+                    false,
+                    pin,
+                ));
+            }
+            Cmd::ReferencedBy(1, req, name, version) => {
+                rt.block_on(crate::admin::referenced_by(
+                    worker.clone(),
+                    req,
+                    name,
+                    version,
+                ));
+            }
+            _ => panic!("unexpected worker command: {cmd:?}"),
+        }
+        replies.try_recv().unwrap()
+    };
+    let (mut rig, cx) = setup(cx, "dev");
+    rig.drain();
+    rig.view.update_in(cx, |app, w, cx| {
+        app.synthetic = false;
+        app.open_subject(SUBJECT, Some(1), w, cx);
+    });
+    let view = rig.view.clone();
+    let deliver = |cx: &mut gpui::VisualTestContext, msg| {
+        view.update_in(cx, |app, _, cx| {
+            app.handle(msg, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let [Cmd::ListSubjects(..), first]: [Cmd; 2] = rig.drain_raw().try_into().unwrap() else {
+        panic!("missing initial detail");
+    };
+    deliver(cx, run(first));
+    assert!(cx.debug_bounds(ONE).is_some());
+    assert!(cx.debug_bounds(PARENT).is_some());
+
+    // Delay the pointer-selected v2 response until v3's denial has arrived.
+    let v2 = cx.debug_bounds("schema-version-2").unwrap();
+    cx.simulate_click(v2.center(), gpui::Modifiers::default());
+    assert!(cx.debug_bounds(PENDING).is_some());
+    assert!(cx.debug_bounds(PARENT).is_none());
+    let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+    let empty = run(lookup);
+    cx.simulate_keystrokes("up");
+    let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+    let denied = run(lookup);
+    assert!(matches!(&denied, Msg::ReferencedBy {
+        version: 3,
+        result: Err(failure),
+        ..
+    } if failure.kind == FailureKind::Auth));
+    deliver(cx, denied);
+    deliver(cx, empty);
+    assert!(cx.debug_bounds(FAILED).is_some());
+    assert!(cx.debug_bounds(NONE).is_none());
+    cx.simulate_keystrokes("down");
+    assert!(cx.debug_bounds(NONE).is_some());
+    assert!(rig.drain_raw().is_empty());
+
+    // Move from v2 to v1 during two consecutive refreshes. The old v1
+    // response must not complete the new v1 lookup despite identical pins.
+    let mut refresh = |rig: &mut Rig, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_keystrokes("r");
+        let [read]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        let detail = run(read);
+        cx.simulate_keystrokes("down");
+        deliver(cx, detail);
+        let [lookup]: [Cmd; 1] = rig.drain_raw().try_into().unwrap();
+        assert!(matches!(&lookup, Cmd::ReferencedBy(1, _, name, 1) if name == SUBJECT));
+        run(lookup)
+    };
+    let stale = refresh(&mut rig, cx);
+    cx.simulate_keystrokes("up");
+    let current = refresh(&mut rig, cx);
+    cx.simulate_keystrokes("right");
+    deliver(cx, stale);
+    assert!(cx.debug_bounds(PENDING).is_some());
+    assert!(cx.debug_bounds(PARENT).is_none());
+    deliver(cx, current);
+    assert!(cx.debug_bounds(ONE).is_some());
+    assert!(cx.debug_bounds(PARENT).is_some());
+    let requests = mock.recorded.requests.lock().unwrap();
+    let pins: Vec<_> = requests
+        .iter()
+        .filter_map(|request| {
+            request
+                .split_whitespace()
+                .nth(1)?
+                .strip_prefix("/subjects/:.billing:orders/versions/")?
+                .strip_suffix("/referencedby")
+        })
+        .collect();
+    assert_eq!(pins, ["1", "2", "3", "2", "1", "2", "1"]);
+    // Appending IDs must not reset the outgoing keyboard selection.
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(rig.drain_raw().as_slice(),
+        [Cmd::SubjectDetail(1, _, name, false, Some(5))] if name == ":.billing:money"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn many_references_keep_text_and_long_links_reachable_at_minimum_size(cx: &mut TestAppContext) {
     let (mut rig, cx) = setup(cx, "dev");
     let long_subject = format!(":.shared:{}-value", "regional-".repeat(18));
@@ -244,13 +394,14 @@ fn many_references_keep_text_and_long_links_reachable_at_minimum_size(cx: &mut T
     }).collect();
     let detail = SubjectDetail {
         versions: vec![
-            SchemaVersion {id: 101, version: 1, format: "protobuf".into(), schema: "syntax = \"proto3\";\nmessage Order {\n  int32 id = 1;\n}".into(), ..Default::default()},
+            SchemaVersion {id: 101, version: 1, format: "protobuf".into(), schema: "syntax = \"proto3\";\nmessage Order {\n  int32 id = 1;\n}".into(), referenced_by: ReverseReferences::Loaded(Ok(vec![])), ..Default::default()},
             SchemaVersion {
                 id: 102,
                 version: 2,
                 format: "protobuf".into(),
                 schema: format!("syntax = \"proto3\";\n{imports}message Order {{\n  string id = 1;\n}}"),
                 references,
+                referenced_by: ReverseReferences::Loaded(Ok((980..=999).collect())),
                 contract: serde_json::to_string_pretty(&serde_json::json!({"subject":SUBJECT, "version":2, "id":102, "references":contract_refs})).unwrap().into(),
                 ..Default::default()
             }
@@ -258,7 +409,6 @@ fn many_references_keep_text_and_long_links_reachable_at_minimum_size(cx: &mut T
         version_count: 2,
         compatibility: Some("BACKWARD_TRANSITIVE".into()),
         mode: Some("READWRITE".into()),
-        referenced_by: (980..=999).collect(),
         ..Default::default()
     };
     let scroll = open_schema_detail(&rig, cx, detail);

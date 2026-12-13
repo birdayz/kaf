@@ -958,6 +958,13 @@ impl KafApp {
                 name,
                 result,
             } => self.on_subject_detail(cluster, req, name, result),
+            Msg::ReferencedBy {
+                cluster,
+                req,
+                name,
+                version,
+                result,
+            } => self.on_referenced_by(cluster, req, name, version, result),
         }
     }
 
@@ -3705,8 +3712,21 @@ impl KafApp {
                         .gap_2()
                         .font_family(MONO_FONT)
                         .text_size(px(size::SM))
-                        .child(div().text_color(t.syn_key).truncate().child(h.key.clone()))
-                        .child(div().min_w_0().truncate().text_color(t.text_muted).child(v))
+                        .child(
+                            div()
+                                .debug_selector(|| format!("detail-header-key-{i}={}", h.key))
+                                .text_color(t.syn_key)
+                                .truncate()
+                                .child(h.key.clone()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| format!("detail-header-value-{i}={v}"))
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.text_muted)
+                                .child(v.clone()),
+                        )
                 }))
                 .when(h.len() > MAX_DETAIL_HEADERS, |el| {
                     let more = h.len() - MAX_DETAIL_HEADERS;

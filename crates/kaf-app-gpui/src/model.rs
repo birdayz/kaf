@@ -237,8 +237,6 @@ pub struct SubjectDetail {
     /// A visible version's real predecessor when outside the visible window.
     /// At most two entries: the pinned writer and the oldest recent version.
     pub extra_previous: std::collections::HashMap<i32, SchemaVersion>,
-    /// Subjects/versions whose schema references this subject's latest version.
-    pub referenced_by: Vec<i32>,
     pub elapsed: Duration,
 }
 
@@ -251,6 +249,15 @@ impl SubjectDetail {
     }
 }
 
+/// Incoming schema IDs belong to one numbered writer, not the subject.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReverseReferences {
+    #[default]
+    Unrequested,
+    Loading(u64),
+    Loaded(Result<Vec<i32>, Failure>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SchemaVersion {
     pub version: i32,
@@ -258,6 +265,7 @@ pub struct SchemaVersion {
     pub format: String,
     pub schema: String,
     pub references: Vec<(String, String, i32)>,
+    pub referenced_by: ReverseReferences,
     /// Pretty-printed public contract details only (never rule parameters or sensitive properties).
     pub contract: std::sync::Arc<str>,
     pub deleted: bool,

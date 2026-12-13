@@ -624,6 +624,18 @@ impl SynthRegistry {
     pub fn detail(&self, name: &str, show_deleted: bool) -> Option<SubjectDetail> {
         let s = self.find(name)?;
         let own = s.idx % 5 == 0;
+        let mut incoming = HashMap::<i32, Vec<i32>>::new();
+        for parent in &self.subjects {
+            for (target, pin) in imports(parent) {
+                if target == name {
+                    incoming.entry(pin).or_default().extend(
+                        (1..=parent.latest)
+                            .filter(|v| !parent.deleted_versions.contains(v))
+                            .map(|v| parent.id - (parent.latest - v)),
+                    );
+                }
+            }
+        }
         let mut versions = Vec::new();
         for v in 1..=s.latest {
             let deleted = s.deleted_versions.contains(&v);
@@ -638,6 +650,9 @@ impl SynthRegistry {
                 references: imports(s)
                     .map(|(name, pin)| (name.into(), name.into(), pin))
                     .collect(),
+                referenced_by: ReverseReferences::Loaded(Ok(incoming
+                    .remove(&v)
+                    .unwrap_or_default())),
                 deleted,
                 ..Default::default()
             });
@@ -649,16 +664,6 @@ impl SynthRegistry {
             version_count: versions.len(),
             extra_previous: Default::default(),
             versions,
-            referenced_by: self
-                .subjects
-                .iter()
-                .filter(|parent| imports(parent).any(|(target, _)| target == name))
-                .flat_map(|parent| {
-                    (1..=parent.latest)
-                        .filter(|v| !parent.deleted_versions.contains(v))
-                        .map(|v| parent.id - (parent.latest - v))
-                })
-                .collect(),
             elapsed: Duration::from_millis(25),
         })
     }
@@ -813,26 +818,57 @@ mod tests {
 
     #[test]
     fn sample_references_open_the_pinned_writer() {
-        for size in [3, 6, 10, 64] {
+        for size in [3, 6, 10, 128] {
             let reg = build_registry(size);
             assert_eq!(reg.subjects.len(), size);
+            let mut ids = HashSet::new();
+            let mut incoming = HashMap::<(String, i32), Vec<i32>>::new();
+            let mut generated_edge = false;
             for s in &reg.subjects {
-                let detail = reg.detail(&s.name, false).unwrap();
-                let writer = detail.versions.last().unwrap();
-                assert_eq!(writer.references.len(), s.refs);
-                for (file, subject, pin) in &writer.references {
-                    let dep = reg.detail(subject, false).unwrap();
-                    assert!(dep.referenced_by.contains(&writer.id));
-                    assert!(
-                        dep.versions
-                            .iter()
-                            .any(|v| v.version == *pin && v.format == writer.format)
-                    );
-                    if writer.format == "protobuf" {
-                        assert!(writer.schema.contains(&format!("import \"{file}\";")));
+                let detail = reg.detail(&s.name, true).unwrap();
+                assert_eq!(detail.versions.len(), s.latest as usize);
+                for writer in &detail.versions {
+                    assert!(ids.insert(writer.id), "duplicate writer ID {}", writer.id);
+                    assert_eq!(writer.references.len(), s.refs);
+                    for (file, subject, pin) in &writer.references {
+                        let dep = reg.detail(subject, false).unwrap();
+                        assert!(dep.versions.iter().any(|v| {
+                            v.version == *pin && v.format == writer.format && !v.deleted
+                        }));
+                        if writer.format == "protobuf" {
+                            assert!(writer.schema.contains(&format!("import \"{file}\";")));
+                        }
+                        if !writer.deleted {
+                            generated_edge |= s.id >= 1000;
+                            incoming
+                                .entry((subject.clone(), *pin))
+                                .or_default()
+                                .push(writer.id);
+                        }
                     }
                 }
             }
+            if size == 10 {
+                assert_eq!(incoming[&("money.avsc".into(), 5)], [101, 102, 103]);
+                // payments.settled-value v2 (ID 209) is soft-deleted.
+                assert_eq!(incoming[&("customer.proto".into(), 2)], [208, 210, 211]);
+            }
+            if size == 128 {
+                assert!(generated_edge, "expected generated imports");
+            }
+            for s in &reg.subjects {
+                for writer in reg.detail(&s.name, true).unwrap().versions {
+                    let key = (s.name.clone(), writer.version);
+                    let mut expected = incoming.remove(&key).unwrap_or_default();
+                    let ReverseReferences::Loaded(Ok(mut actual)) = writer.referenced_by else {
+                        panic!("missing incoming references for {key:?}");
+                    };
+                    expected.sort_unstable();
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected, "wrong incoming IDs for {key:?}");
+                }
+            }
+            assert!(incoming.is_empty());
         }
     }
 

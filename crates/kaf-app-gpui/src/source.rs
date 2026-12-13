@@ -134,6 +134,13 @@ pub enum Msg {
         name: String,
         result: Result<SubjectDetail, Failure>,
     },
+    ReferencedBy {
+        cluster: usize,
+        req: u64,
+        name: String,
+        version: i32,
+        result: Result<Vec<i32>, Failure>,
+    },
 }
 
 #[derive(Debug)]
@@ -165,6 +172,7 @@ pub enum Cmd {
     ListSubjects(usize, u64, Option<String>),
     EnrichSubjects(usize, Vec<String>, u64),
     SubjectDetail(usize, u64, String, bool, Option<i32>),
+    ReferencedBy(usize, u64, String, i32),
 }
 
 /// Why a record stream stopped without failing. Never used for errors
@@ -509,6 +517,12 @@ async fn run(
             Cmd::EnrichSubjects(i, names, g) => {
                 spawn_admin(&state, i, move |c| {
                     Box::pin(admin::enrich_subjects(c, names, g))
+                })
+                .await
+            }
+            Cmd::ReferencedBy(i, req, n, version) => {
+                spawn_admin(&state, i, move |c| {
+                    Box::pin(admin::referenced_by(c, req, n, version))
                 })
                 .await
             }

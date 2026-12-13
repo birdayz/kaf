@@ -1029,6 +1029,34 @@ pub async fn subject_detail(
         .await;
 }
 
+async fn reverse_ids(
+    registry: &RegistryClient,
+    subject: &Subject,
+    version: i32,
+) -> Result<Vec<i32>, Failure> {
+    registry
+        .referenced_by(subject, Version::Number(version))
+        .await
+        .map_err(|e| registry_failure(&e, registry))
+}
+
+pub async fn referenced_by(ctx: Ctx, req: u64, name: String, version: i32) {
+    let result = match registry_of(&ctx) {
+        Ok(r) => reverse_ids(&r, &Subject::parse(&name, None), version).await,
+        Err(f) => Err(f),
+    };
+    let _ = ctx
+        .tx
+        .send(Msg::ReferencedBy {
+            cluster: ctx.cluster,
+            req,
+            name,
+            version,
+            result,
+        })
+        .await;
+}
+
 /// Number of recent versions shown alongside an optional pinned writer.
 const MAX_VERSIONS: usize = 60;
 
@@ -1075,6 +1103,9 @@ async fn subject_detail_inner(
         all = r.versions(&subject, true).await.map_err(fail)?;
         all.sort_unstable();
     }
+    // Resolve only the requested writer. Other versions load on selection,
+    // not in a fan-out across the entire history window.
+    let selected = want.or_else(|| all.last().copied());
     let skip = all.len().saturating_sub(MAX_VERSIONS);
     // Resolve Previous against the full sorted list, not version - 1 (deleted
     // versions) or the preceding visible row (a pin may be far older).
@@ -1106,6 +1137,11 @@ async fn subject_detail_inner(
                     )
                 })
                 .collect(),
+            referenced_by: if selected == Some(*n) {
+                ReverseReferences::Loaded(reverse_ids(&r, &subject, *n).await)
+            } else {
+                ReverseReferences::Unrequested
+            },
             contract: serde_json::to_string_pretty(&serde_json::json!({
                 "subject": subject.qualified(), "version": v.version, "id": v.id, "guid": v.guid,
                 "references": v.references,
@@ -1138,10 +1174,6 @@ async fn subject_detail_inner(
         versions,
         version_count: all.len(),
         extra_previous,
-        referenced_by: r
-            .referenced_by(&subject, Version::Latest)
-            .await
-            .unwrap_or_default(),
         elapsed: Duration::ZERO,
     })
 }

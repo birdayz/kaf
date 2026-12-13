@@ -339,7 +339,7 @@ struct ReferenceList {
 }
 
 impl ReferenceList {
-    fn new(layout: &mut CodeLayout, writer: &SchemaVersion, incoming: &[i32]) -> Self {
+    fn new(layout: &mut CodeLayout, writer: &SchemaVersion) -> Self {
         let mut rows = Vec::new();
         for (i, (name, subject, version)) in writer.references.iter().enumerate() {
             let label = format!("{name} → {subject} v{version}").replace(['\n', '\r'], " ");
@@ -357,15 +357,22 @@ impl ReferenceList {
                 start = end;
             }
         }
-        rows.extend(incoming.iter().map(|id| ReferenceRow {
+        let mut list = Self {
+            rows,
+            ..Self::default()
+        };
+        if let ReverseReferences::Loaded(Ok(ids)) = &writer.referenced_by {
+            list.append_incoming(ids);
+        }
+        list
+    }
+
+    fn append_incoming(&mut self, ids: &[i32]) {
+        self.rows.extend(ids.iter().map(|id| ReferenceRow {
             target: None,
             continuation: false,
             text: format!("Referenced by schema #{id}"),
         }));
-        Self {
-            rows,
-            ..Self::default()
-        }
     }
 
     fn render_row(&self, row: usize, t: &Theme, cx: &mut Context<KafApp>) -> Option<AnyElement> {
@@ -526,7 +533,7 @@ impl SubjectState {
         if let Some(d) = self.detail.as_ref()
             && let Some(cur) = d.versions.get(self.sel)
         {
-            self.refs = ReferenceList::new(&mut self.layout, cur, &d.referenced_by);
+            self.refs = ReferenceList::new(&mut self.layout, cur);
             let text = pretty(&cur.format, &cur.schema);
             self.schema_lines = self.layout.lines(&cur.format, &text);
             self.contract_lines = self.layout.lines("json", &cur.contract);
@@ -655,7 +662,7 @@ impl SubjectState {
             self.contract_lines.clear();
             return;
         };
-        self.refs = ReferenceList::new(&mut self.layout, &cur, &d.referenced_by);
+        self.refs = ReferenceList::new(&mut self.layout, &cur);
         let cur_text = pretty(&cur.format, &cur.schema);
         self.schema_lines = self.layout.lines(&cur.format, &cur_text);
         self.contract_lines = self.layout.lines("json", &cur.contract);
@@ -1195,9 +1202,61 @@ impl KafApp {
             Ok(d) => {
                 s.error = None;
                 s.apply(d);
+                // The user may have moved during a refresh, or the selected
+                // writer may have disappeared from the new history.
+                self.request_referenced_by();
             }
             Err(f) => s.error = Some(f),
         }
+    }
+
+    fn request_referenced_by(&mut self) {
+        let Some(s) = &mut self.subject else { return };
+        let Some(v) = s.detail.as_mut().and_then(|d| d.versions.get_mut(s.sel)) else {
+            return;
+        };
+        if v.referenced_by != ReverseReferences::Unrequested {
+            return;
+        }
+        self.next_req += 1;
+        v.referenced_by = ReverseReferences::Loading(self.next_req);
+        let _ = self.tx.send(Cmd::ReferencedBy(
+            self.cluster,
+            self.next_req,
+            s.name.clone(),
+            v.version,
+        ));
+    }
+
+    pub(super) fn on_referenced_by(
+        &mut self,
+        cluster: usize,
+        req: u64,
+        name: String,
+        version: i32,
+        result: Result<Vec<i32>, Failure>,
+    ) {
+        if cluster != self.cluster || self.view != View::Subject {
+            return;
+        }
+        let Some(s) = self.subject.as_mut().filter(|s| s.name == name) else {
+            return;
+        };
+        let Some(d) = &mut s.detail else { return };
+        // Request IDs belong to this snapshot. Cache late replies for other
+        // versions, but never let a previous snapshot populate a new one.
+        let Some((i, writer)) = d.versions.iter_mut().enumerate().find(|(_, v)| {
+            v.version == version && v.referenced_by == ReverseReferences::Loading(req)
+        }) else {
+            return;
+        };
+        if i == s.sel
+            && let Ok(ids) = &result
+        {
+            // Preserve text scroll and the selected outgoing reference.
+            s.refs.append_incoming(ids);
+        }
+        writer.referenced_by = ReverseReferences::Loaded(result);
     }
 
     pub(super) fn schemas_move(&mut self, delta: isize) {
@@ -1224,6 +1283,7 @@ impl KafApp {
                 }
                 s.sel = (s.sel as isize - delta).clamp(0, n - 1) as usize;
                 s.recompute();
+                self.request_referenced_by();
             }
             _ => {}
         }
@@ -1996,6 +2056,7 @@ impl KafApp {
                         let is_latest = Some(v.version) == latest;
                         div()
                             .id(("ver", i))
+                            .debug_selector(|| format!("schema-version-{}", v.version))
                             .role(Role::ListItem)
                             .aria_label(format!("Version {}, schema id {}", v.version, v.id))
                             .aria_selected(selected)
@@ -2012,6 +2073,7 @@ impl KafApp {
                                 if let Some(s) = this.subject.as_mut() {
                                     s.sel = i;
                                     s.recompute();
+                                    this.request_referenced_by();
                                 }
                                 cx.notify();
                             }))
@@ -2364,59 +2426,66 @@ impl KafApp {
         // Keep the text viewport available even at 900×560. Page keys stay
         // with the text; the independently scrollable list uses Left/Right.
         let n = st.refs.rows.len();
-        let refs_panel = (n > 0).then(|| {
-            let count = cur.as_ref().map_or(0, |v| v.references.len());
-            let incoming = d.referenced_by.len();
-            div()
-                .id("subject-refs")
-                .debug_selector(|| "subject-refs".into())
-                .flex_none()
-                .flex()
-                .flex_col()
-                .border_t_1()
-                .border_color(t.border)
-                .bg(t.surface)
-                .on_scroll(cx.listener(|this, _, _, cx| {
-                    this.update_subject(cx, |s| s.refs.selected = None);
-                }))
-                .child(
-                    div()
-                        .h(px(26.))
-                        .px_4()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(px(size::XS))
-                        .text_color(t.text_muted)
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .child(format!("References {count}  ·  Referenced by {incoming}")),
-                        )
-                        .child(kbd(t, "←"))
-                        .child(kbd(t, "→"))
-                        .when(count > 0, |el| el.child(kbd(t, "Enter"))),
-                )
-                .child(
-                    uniform_list(
-                        "reference-lines",
-                        n,
-                        cx.processor(|this, range: Range<usize>, _, cx| {
-                            let t = cx.global::<Theme>().clone();
-                            let Some(st) = &this.subject else {
-                                return Vec::new();
-                            };
-                            range
-                                .filter_map(|row| st.refs.render_row(row, &t, cx))
-                                .collect::<Vec<_>>()
-                        }),
+        let refs_panel = cur
+            .filter(|v| n > 0 || !matches!(v.referenced_by, ReverseReferences::Loaded(Ok(_))))
+            .map(|writer| {
+                let count = writer.references.len();
+                let incoming = match &writer.referenced_by {
+                    ReverseReferences::Loaded(Ok(ids)) => format!("Referenced by {}", ids.len()),
+                    ReverseReferences::Loaded(Err(_)) => "Incoming references unavailable".into(),
+                    _ => "Loading incoming references…".into(),
+                };
+                let title = format!("References {count}  ·  {incoming}");
+                div()
+                    .id("subject-refs")
+                    .debug_selector(|| "subject-refs".into())
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.update_subject(cx, |s| s.refs.selected = None);
+                    }))
+                    .child(
+                        div()
+                            .h(px(26.))
+                            .px_4()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(size::XS))
+                            .text_color(t.text_muted)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .debug_selector(|| title.clone())
+                                    .child(title),
+                            )
+                            .when(n > 0, |el| el.child(kbd(t, "←")).child(kbd(t, "→")))
+                            .when(count > 0, |el| el.child(kbd(t, "Enter"))),
                     )
-                    .track_scroll(&st.refs.scroll)
-                    .h(px(CODE_LINE_H * n.min(3) as f32))
-                    .flex_none(),
-                )
-        });
+                    .children((n > 0).then(|| {
+                        uniform_list(
+                            "reference-lines",
+                            n,
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                let t = cx.global::<Theme>().clone();
+                                let Some(st) = &this.subject else {
+                                    return Vec::new();
+                                };
+                                range
+                                    .filter_map(|row| st.refs.render_row(row, &t, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&st.refs.scroll)
+                        .h(px(CODE_LINE_H * n.min(3) as f32))
+                        .flex_none()
+                    }))
+            });
 
         div()
             .id("subject-detail")
@@ -2571,6 +2640,63 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn wrapped_reference_text_preserves_the_full_pin_after_resize(cx: &mut gpui::TestAppContext) {
+        let (rig, cx) = crate::app::tests::setup(cx, "dev");
+        let path: String = (0..24).map(|i| format!("region{i}/")).collect();
+        let import = format!("{path}tracking.proto");
+        let target = format!(":.shared:{}tracking-value", path.replace('/', "."));
+        let label = format!("{import} → {target} v42");
+        let mut d = detail(1, false);
+        d.versions[0].references.push((import, target, 42));
+        d.versions[0].referenced_by = ReverseReferences::Loaded(Ok(Vec::new()));
+        rig.view.update_in(cx, |app, w, cx| {
+            app.open_subject("orders", None, w, cx);
+            let req = app.subject.as_ref().unwrap().req;
+            app.on_subject_detail(1, req, "orders".into(), Ok(d));
+        });
+        let mut counts = Vec::new();
+        for width in [900., 1480., 900.] {
+            cx.simulate_resize(gpui::size(px(width), px(560.)));
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("subject-refs").unwrap();
+            assert!(panel.right() <= px(width));
+            let rows = rig.view.update_in(cx, |app, _, _| {
+                app.subject.as_ref().unwrap().refs.rows.len()
+            });
+            counts.push(rows);
+            let mut shown = String::new();
+            for i in 0..rows {
+                cx.simulate_keystrokes("right");
+                let piece = rig.view.update_in(cx, |app, _, _| {
+                    let refs = &app.subject.as_ref().unwrap().refs;
+                    assert_eq!(refs.selected, Some(i));
+                    let row = &refs.rows[i];
+                    assert_eq!(row.continuation, i != 0);
+                    row.text.clone()
+                });
+                assert!(!piece.is_empty());
+                shown.push_str(&piece);
+                // GPUI takes a static selector. Measure the non-shrinking text
+                // child itself, not just its fixed-width row.
+                let selector = Box::leak(format!("ref:{piece}").into_boxed_str());
+                let text = cx.debug_bounds(selector).expect("visible reference text");
+                let row = cx.debug_bounds("selected-reference").unwrap();
+                assert!(row.top() >= panel.top() && row.bottom() <= panel.bottom());
+                assert!(text.size.width > px(0.));
+                assert!(text.top() >= row.top() && text.bottom() <= row.bottom());
+                assert!(
+                    text.left() >= panel.left() && text.right() <= panel.right(),
+                    "{piece:?}: {text:?} outside {panel:?}"
+                );
+            }
+            assert_eq!(shown, label);
+        }
+        assert!(counts[0] > 3 && counts[0] > counts[1]);
+        assert_eq!(counts[0], counts[2]);
     }
 
     #[gpui::test]

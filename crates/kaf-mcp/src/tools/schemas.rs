@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use futures::stream::{self, StreamExt};
 use kaf_core::codec::SchemaType;
-use kaf_core::codec::registry::{NewSchema, Reference, RegistryClient};
+use kaf_core::codec::registry::{NewSchema, Reference, RegistryClient, RegistryError};
 use kaf_core::codec::{Subject, Version};
 use kaf_core::schema_registry::{display_metadata, display_rules};
 use schemars::JsonSchema;
@@ -384,7 +384,21 @@ pub async fn get_schema(ctx: &Ctx, args: GetSchemaArgs) -> Result<GetSchemaOutpu
     }
     let ver = version(args.version.as_deref())?;
     let (c, reg) = ctx.registry(args.cluster.as_deref(), Tier::Read)?;
-    let err = |e| ToolError::from_registry(e, &c.name);
+    let err = |e: RegistryError| {
+        let hint = if args.id.is_some() && e.is_schema_not_found() {
+            "no such schema ID; call list_schemas to see the subjects"
+        } else if args.subject.is_some() && e.is_subject_not_found() {
+            "no such subject; call list_schemas to see the subjects"
+        } else if matches!(ver, Version::Number(_))
+            && e.is_not_found()
+            && e.error_code() == Some(40402)
+        {
+            "no such version; call get_schema without a version for the latest"
+        } else {
+            return ToolError::from_registry(e, &c.name);
+        };
+        ToolError::new(ErrorKind::NotFound, format!("cluster {}: {e}", c.name)).hint(hint)
+    };
     if let Some(id) = args.id {
         let (context, s) = reg.schema_by_id_any_context(id).await.map_err(err)?;
         let used_by = reg
