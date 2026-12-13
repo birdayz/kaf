@@ -4597,7 +4597,7 @@ version = "2.0.0-alpha.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "hmac 0.13.0",
  "kaf-codec",
  "kaf-core",

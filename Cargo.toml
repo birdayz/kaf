@@ -56,7 +56,7 @@ crc32fast = "1.5"
 dirs = "7"
 fastrand = "2"
 futures = "0.3"
-getrandom = "0.3"
+getrandom = "0.4"
 hmac = "0.13"
 image = { version = "0.25", default-features = false, features = ["png"] }
 inquire = { version = "0.9", features = ["editor"] }
