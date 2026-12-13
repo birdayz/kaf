@@ -1293,6 +1293,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4092,7 +4102,7 @@ dependencies = [
  "console",
  "once_cell",
  "serde",
- "similar",
+ "similar 2.7.0",
  "tempfile",
 ]
 
@@ -4462,7 +4472,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "similar",
+ "similar 3.3.0",
  "tempfile",
  "terminal_size",
  "tokio",
@@ -4488,7 +4498,7 @@ dependencies = [
  "krafka",
  "regex",
  "serde_json",
- "similar",
+ "similar 3.3.0",
  "tempfile",
  "tokio",
 ]
@@ -4678,7 +4688,7 @@ dependencies = [
  "ratatui",
  "regex",
  "serde_json",
- "similar",
+ "similar 3.3.0",
  "tokio",
  "unicode-width 0.2.3",
 ]
@@ -8060,6 +8070,15 @@ name = "similar"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
+name = "similar"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "simplecss"
