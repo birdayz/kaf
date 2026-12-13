@@ -29,7 +29,7 @@ function Test-KafAlias {
     (Test-Path -LiteralPath $aliasDir) -and
         [bool](Get-ChildItem -LiteralPath $aliasDir -Filter 'kaf.exe' -Force | Select-Object -First 1)
 }
-if ((Get-AppxPackage -AllUsers -Name $name) -or (Get-Command kaf.exe -ErrorAction SilentlyContinue) -or (Test-KafAlias)) {
+if ((Get-AppxPackage -AllUsers -Name $name) -or (Get-Command -Name kaf,kaf.exe -ErrorAction SilentlyContinue) -or (Test-KafAlias)) {
     throw 'The pilot package or kaf.exe already exists; refusing to run.'
 }
 $null = Get-Command Get-StartApps, New-SelfSignedCertificate, Add-AppxPackage, Remove-AppxPackage
@@ -183,14 +183,23 @@ public static class KafConsoleProbe {
     & $probe $activatedPid
     if ($LASTEXITCODE -ne 0) { throw "Console probe failed ($LASTEXITCODE; 2 means a console was attached)." }
 
-    Wait-For 'the native kaf.exe execution alias' {
-        $command = Get-Command kaf.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        $command -and $command.Source -eq $aliasPath
+    Wait-For 'the native kaf execution alias on PATH' {
+        $command = Get-Command kaf -ErrorAction SilentlyContinue
+        $command -and $command.CommandType -eq 'Application' -and $command.Source -eq $aliasPath
     }
-    $version = & kaf.exe --version | Out-String
+    $version = & kaf --version | Out-String
     if ($LASTEXITCODE -ne 0 -or $version.Trim() -notmatch '^kaf \d+\.\d+\.\d+\S*$') { throw 'Alias version pipe failed.' }
-    $help = & kaf.exe --help | Out-String
+    $help = & kaf --help | Out-String
     if ($LASTEXITCODE -ne 0 -or $help -notmatch '(?m)^Usage: kaf\b') { throw 'Alias help pipe failed.' }
+
+    # The runner pipes are not a TTY. Check the TUI entry point without injecting desktop input.
+    $uiHelp = & kaf ui --help | Out-String
+    if ($LASTEXITCODE -ne 0 -or $uiHelp -notmatch '(?m)^Usage: kaf ui\b') { throw 'Alias TUI help pipe failed.' }
+    foreach ($option in @('--demo', '--theme', '--icons')) {
+        if ($uiHelp -notmatch ('(?m)^[ \t]+' + [regex]::Escape($option) + '\b')) {
+            throw "Alias TUI help is missing $option."
+        }
+    }
 } finally {
     Cleanup 'desktop process' {
         if ($desktopPath) {
@@ -206,7 +215,7 @@ public static class KafConsoleProbe {
             }
             Wait-For 'pilot registration and alias removal' {
                 -not ((Get-AppxPackage -AllUsers -Name $name) -or (Test-KafAlias) -or
-                    (Get-Command kaf.exe -ErrorAction SilentlyContinue) -or
+                    (Get-Command -Name kaf,kaf.exe -ErrorAction SilentlyContinue) -or
                     ($aumid -and (Get-StartApps -Name Kaf | Where-Object AppID -eq $aumid)))
             }
         }
@@ -229,4 +238,4 @@ public static class KafConsoleProbe {
     }
     if ($cleanupErrors.Count) { throw ('Activation cleanup incomplete: ' + ($cleanupErrors -join ', ')) }
 }
-Write-Output 'Pilot registration, Start activation without a console, alias stdout pipes, and uninstall verified.'
+Write-Output 'Pilot registration, Start activation without a console, bare kaf alias with CLI and TUI help, and uninstall verified.'
