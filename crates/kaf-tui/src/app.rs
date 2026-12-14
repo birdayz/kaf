@@ -7,7 +7,7 @@ mod clusters;
 mod mutations;
 mod schemas;
 
-pub use clusters::{ClusterItem, Disc, Manage, ProviderItem, found_key};
+pub use clusters::{ClusterItem, Disc, Manage, ProviderItem, SPINNER_DELAY, found_key};
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -579,7 +579,7 @@ impl App {
             || self.topics.loading()
             || self.topic.as_ref().is_some_and(|(_, l)| l.loading())
             || self.group.as_ref().is_some_and(|(_, l)| l.loading())
-            || self.manage.discovering(self.now)
+            || self.manage.discovering(self.now, SPINNER_DELAY)
     }
 
     /// Records the topics the topic list shows (or is about to scroll to).

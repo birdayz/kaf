@@ -348,7 +348,7 @@ impl Demo {
         let Op::Discover { only } = &job.op else {
             return vec![Event::Done(
                 job.id,
-                Err(Failure::error(
+                Err(crate::manage::Failure::error(
                     "kaf ui --demo doesn't change the config",
                     vec!["Run kaf ui without --demo to manage your clusters.".into()],
                 )),
@@ -412,8 +412,8 @@ impl Demo {
         }]
     }
 
-    pub fn forbidden() -> Failure {
-        Failure::error(
+    pub fn forbidden() -> crate::manage::Failure {
+        crate::manage::Failure::error(
             "provider \"prod-k8s\": kafkas.kafka.strimzi.io is forbidden: User \"dev\" cannot list resource \"kafkas\" in namespace \"kafka\"",
             vec!["Your kube user may not list these resources; limit the namespaces (P, then e) or ask for read access in prod-eu-k8s.".into()],
         )

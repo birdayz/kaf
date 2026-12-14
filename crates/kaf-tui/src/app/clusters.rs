@@ -4,55 +4,24 @@
 //! this is state and keys only.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use kaf_core::config::Config;
-use kaf_core::provider::suggest::Suggestion;
+pub use kaf_core::manage::view::{Disc, Item as ClusterItem, found_key};
+use kaf_core::manage::view::{Providers, Source};
 use kaf_core::provider::{Caps, Login};
 
 use super::{App, Effect, ListId, Overlay, Page, Tab, ToastKind};
 use crate::form::Form;
-use crate::manage::{self, DiscKey, Done, Event, Found, Job, Op, SyncTarget};
-use crate::model::{ClusterRow, Failure, ProviderRow};
+use crate::manage::{self, DiscKey, Done, Event, Failure, Job, Op, SyncTarget};
+use crate::model::{ClusterRow, ProviderRow};
 use kaf_core::provider::EntryCredentials;
 
-/// Discovery results are reused for this long when the view opens again.
-pub const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 /// No spinner for work shorter than this (RFC 0003).
-const SPINNER_DELAY: Duration = Duration::from_millis(kaf_design::motion::SPINNER_DELAY_MS);
-
-/// One provider's discovery. A new run keeps the last result on screen
-/// until its answer is in (refresh in place, RFC 0003).
-#[derive(Clone, Debug)]
-pub struct Disc {
-    pub since: Instant,
-    pub running: bool,
-    pub result: Option<Result<Found, Failure>>,
-}
-
-impl Disc {
-    /// Running for long enough to show a spinner.
-    pub fn slow(&self, now: Instant) -> bool {
-        self.running && now.duration_since(self.since) >= SPINNER_DELAY
-    }
-}
-
-/// A row of the Clusters view.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClusterItem {
-    /// The heading of the suggested providers.
-    Suggested,
-    Suggestion(usize),
-    /// A provider's heading; `None` heads the hand-written entries.
-    Group(Option<String>),
-    /// What went wrong discovering a provider, and what to do.
-    Note(String),
-    Cluster(usize),
-    /// A cluster the provider found that is not in the config.
-    Found(String, usize),
-}
+pub const SPINNER_DELAY: Duration = Duration::from_millis(kaf_design::motion::SPINNER_DELAY_MS);
 
 /// A row of the Providers screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,13 +32,7 @@ pub enum ProviderItem {
 
 #[derive(Debug, Default)]
 pub struct Manage {
-    pub rows: Vec<ProviderRow>,
-    pub suggestions: Vec<Suggestion>,
-    /// Local files that could not be read for suggestions.
-    pub warnings: Vec<String>,
-    pub discovery: HashMap<String, Disc>,
-    /// When the last full discovery started.
-    pub discovered_at: Option<Instant>,
+    pub providers: Providers,
     /// Marked discovered clusters (item keys), for importing several.
     pub marked: BTreeSet<String>,
     /// Imports started from the list, by job id: their item keys.
@@ -80,101 +43,40 @@ pub struct Manage {
     pub provider_items: Vec<ProviderItem>,
 }
 
+impl Deref for Manage {
+    type Target = Providers;
+    fn deref(&self) -> &Providers {
+        &self.providers
+    }
+}
+
+impl DerefMut for Manage {
+    fn deref_mut(&mut self) -> &mut Providers {
+        &mut self.providers
+    }
+}
+
 impl Manage {
     pub fn busy(&self, key: &str) -> bool {
         self.importing.values().flatten().any(|k| k == key)
     }
-
-    pub fn discovering(&self, now: Instant) -> bool {
-        self.discovery.values().any(|d| d.slow(now))
-    }
-
-    pub fn found(&self, provider: &str) -> Option<&Found> {
-        self.discovery.get(provider)?.result.as_ref()?.as_ref().ok()
-    }
-}
-
-fn suggestion_key(s: &Suggestion) -> String {
-    format!("s:{}:{}", s.type_id, s.name)
-}
-
-pub fn found_key(provider: &str, d: &kaf_core::provider::Discovered) -> String {
-    format!("f:{provider}:{}:{}", d.kind, d.id)
-}
-
-/// True if the entry `c` was imported from `d` of provider `provider`.
-fn imported_as(c: &ClusterRow, provider: &str, d: &kaf_core::provider::Discovered) -> bool {
-    c.source.as_ref().is_some_and(|s| {
-        s.provider == provider && s.id == d.id && (s.kind.is_empty() || s.kind == d.kind)
-    })
 }
 
 impl App {
     /// Recomputes the rows of the Clusters view and the Providers screen.
     pub(super) fn rebuild(&mut self) {
-        let m = &self.manage;
-        let mut items = Vec::new();
-        let grouped = !m.rows.is_empty()
-            || !m.suggestions.is_empty()
-            || self.clusters.iter().any(|c| c.source.is_some());
-        if !grouped {
-            items.extend((0..self.clusters.len()).map(ClusterItem::Cluster));
-        } else {
-            if !m.suggestions.is_empty() {
-                items.push(ClusterItem::Suggested);
-                items.extend((0..m.suggestions.len()).map(ClusterItem::Suggestion));
-            }
-            // Configured providers in config order, then other sources
-            // (implicit kube contexts) as they appear, then hand-written
-            // entries: the order of `kaf clusters ls`.
-            let mut groups: Vec<String> = m
-                .rows
-                .iter()
-                .filter(|r| !r.implicit)
-                .map(|r| r.name.clone())
-                .collect();
-            for c in &self.clusters {
-                if let Some(s) = &c.source
-                    && !groups.contains(&s.provider)
-                {
-                    groups.push(s.provider.clone());
-                }
-            }
-            for r in m.rows.iter().filter(|r| r.implicit) {
-                if !groups.contains(&r.name) {
-                    groups.push(r.name.clone());
-                }
-            }
-            for g in groups {
-                items.push(ClusterItem::Group(Some(g.clone())));
-                let failed = matches!(
-                    m.discovery.get(&g).and_then(|d| d.result.as_ref()),
-                    Some(Err(_))
-                );
-                if failed || m.found(&g).is_some_and(|f| !f.warnings.is_empty()) {
-                    items.push(ClusterItem::Note(g.clone()));
-                }
-                for (i, c) in self.clusters.iter().enumerate() {
-                    if c.source.as_ref().is_some_and(|s| s.provider == g) {
-                        items.push(ClusterItem::Cluster(i));
-                    }
-                }
-                if let Some(f) = m.found(&g) {
-                    for (i, d) in f.clusters.iter().enumerate() {
-                        if !self.clusters.iter().any(|c| imported_as(c, &g, d)) {
-                            items.push(ClusterItem::Found(g.clone(), i));
-                        }
-                    }
-                }
-            }
-            let manual: Vec<usize> = (0..self.clusters.len())
-                .filter(|&i| self.clusters[i].source.is_none())
-                .collect();
-            if !manual.is_empty() {
-                items.push(ClusterItem::Group(None));
-                items.extend(manual.into_iter().map(ClusterItem::Cluster));
-            }
-        }
+        let sources: Vec<Option<Source<'_>>> = self
+            .clusters
+            .iter()
+            .map(|c| {
+                c.source.as_ref().map(|s| Source {
+                    provider: &s.provider,
+                    id: &s.id,
+                    kind: &s.kind,
+                })
+            })
+            .collect();
+        let items = self.manage.items(&sources);
         let live: HashSet<String> = items.iter().map(|it| self.item_key(it)).collect();
         self.manage.marked.retain(|k| live.contains(k));
         self.manage.items = items;
@@ -187,25 +89,8 @@ impl App {
     }
 
     pub fn item_key(&self, it: &ClusterItem) -> String {
-        let m = &self.manage;
-        match it {
-            ClusterItem::Suggested => "s".into(),
-            ClusterItem::Suggestion(i) => m
-                .suggestions
-                .get(*i)
-                .map_or_else(String::new, suggestion_key),
-            ClusterItem::Group(Some(p)) => format!("g:{p}"),
-            ClusterItem::Group(None) => "g:".into(),
-            ClusterItem::Note(p) => format!("n:{p}"),
-            ClusterItem::Cluster(i) => self
-                .clusters
-                .get(*i)
-                .map_or_else(String::new, |c| format!("c:{}", c.name)),
-            ClusterItem::Found(p, i) => m
-                .found(p)
-                .and_then(|f| f.clusters.get(*i))
-                .map_or_else(String::new, |d| found_key(p, d)),
-        }
+        let names: Vec<&str> = self.clusters.iter().map(|c| c.name.as_str()).collect();
+        self.manage.key(it, &names)
     }
 
     pub fn provider_item_key(&self, it: &ProviderItem) -> String {
@@ -214,7 +99,7 @@ impl App {
                 .manage
                 .suggestions
                 .get(*i)
-                .map_or_else(String::new, suggestion_key),
+                .map_or_else(String::new, kaf_core::manage::view::suggestion_key),
             ProviderItem::Provider(i) => self
                 .manage
                 .rows
@@ -312,11 +197,7 @@ impl App {
 
     /// Starts a discovery of every provider unless a recent one is cached.
     pub(super) fn discover_if_stale(&mut self) -> Vec<Effect> {
-        let fresh = self
-            .manage
-            .discovered_at
-            .is_some_and(|t| self.now.duration_since(t) < DISCOVERY_TTL);
-        if fresh {
+        if !self.manage.stale(self.now) {
             return Vec::new();
         }
         self.discover(None)
@@ -336,6 +217,10 @@ impl App {
 
     pub(super) fn on_manage(&mut self, e: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let Some(e) = self.manage.providers.apply(e, self.now) else {
+            self.rebuild();
+            return effects;
+        };
         match e {
             Event::Config { config, reloaded } => effects = self.on_config(config, reloaded),
             Event::ConfigInvalid(e) => {
@@ -344,37 +229,10 @@ impl App {
                     format!("The config file is invalid now; kaf ui keeps the last valid one: {e}"),
                 );
             }
-            Event::Providers(rows) => {
-                let names: HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-                self.manage
-                    .discovery
-                    .retain(|p, _| names.contains(p.as_str()));
-                self.manage.rows = rows;
-            }
-            Event::Suggestions(s, warnings) => {
-                self.manage.suggestions = s;
-                self.manage.warnings = warnings;
-            }
-            Event::Discovering(p) => {
-                let now = self.now;
-                let d = self.manage.discovery.entry(p).or_insert(Disc {
-                    since: now,
-                    running: true,
-                    result: None,
-                });
-                d.since = now;
-                d.running = true;
-            }
-            Event::Discovered(p, result) => {
-                let now = self.now;
-                let d = self.manage.discovery.entry(p).or_insert(Disc {
-                    since: now,
-                    running: false,
-                    result: None,
-                });
-                d.running = false;
-                d.result = Some(result);
-            }
+            Event::Providers(_)
+            | Event::Suggestions(..)
+            | Event::Discovering(_)
+            | Event::Discovered(..) => {}
             Event::Done(id, result) => effects = self.on_done(id, result),
             Event::NeedsCredentials {
                 id,

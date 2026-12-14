@@ -1,5 +1,6 @@
 //! Top-level list views: Topics, Groups, Nodes, Clusters.
 
+use kaf_core::manage::view::{origin_label, type_label};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -588,33 +589,9 @@ pub fn nodes(app: &mut App, area: Rect, buf: &mut Buffer) {
 
 // ---- Clusters ----
 
-fn type_label(type_id: &str) -> &str {
-    match type_id {
-        "k8s" => "Kubernetes",
-        "redpanda-cloud" => "Redpanda Cloud",
-        "msk" => "Amazon MSK",
-        other => other,
-    }
-}
-
-fn origin_label(origin: &str) -> &str {
-    match origin {
-        "kubeconfig" => "kubeconfig",
-        "rpk" => "rpk login",
-        "aws" => "AWS config",
-        other => other,
-    }
-}
-
 /// Short form of a discovery error for a table cell.
 fn short(message: &str) -> String {
-    match crate::manage::Problem::of(message) {
-        Some(p) => p.label().to_string(),
-        None => {
-            let first = message.split(['\n', ';']).next().unwrap_or(message).trim();
-            fmt::truncate(first, 32)
-        }
-    }
+    fmt::truncate(kaf_core::manage::view::short_error(message), 32)
 }
 
 /// The discovery state of provider `p` for its heading: nothing while it is
@@ -625,7 +602,7 @@ fn disc_status(app: &App, p: &str) -> Line<'static> {
     let Some(d) = app.manage.discovery.get(p) else {
         return Line::raw("");
     };
-    if d.slow(app.now) {
+    if d.slow(app.now, crate::app::SPINNER_DELAY) {
         return Line::from(vec![
             Span::styled(spinner(app), s.muted()),
             Span::styled(" discovering", s.subtle()),

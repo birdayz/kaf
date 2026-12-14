@@ -8,9 +8,10 @@ use super::*;
 use crate::app::{Init, Page};
 use crate::demo::Demo;
 use crate::form::FormKind;
-use crate::manage::ClusterEdit;
+use crate::manage::{ClusterEdit, Found};
 use crate::source::{Envelope, Update};
 use crate::theme::Styles;
+use kaf_core::manage::view::DISCOVERY_TTL;
 
 const CONFIG: &str = "current-cluster: local\nproviders:\n  - {name: prod-k8s, type: k8s, context: prod-eu-k8s}\nclusters:\n  - {name: local, brokers: ['localhost:9092']}\n  - name: k8s-dev\n    brokers: ['my-cluster-kafka-bootstrap.kafka:9092']\n    via: 'k8s://kind-dev/kafka'\n    source: {provider: kind-dev, id: kafka/my-cluster, kind: strimzi}\n";
 
@@ -163,9 +164,9 @@ fn no_spinner_for_fast_discovery() {
     ev(&mut a, Event::Providers(Demo::providers()));
     ev(&mut a, Event::Discovering("kind-dev".into()));
     a.tick(t0 + Duration::from_millis(100));
-    assert!(!a.manage.discovering(a.now));
+    assert!(!a.manage.discovering(a.now, crate::app::SPINNER_DELAY));
     a.tick(t0 + Duration::from_millis(150));
-    assert!(a.manage.discovery["kind-dev"].slow(a.now));
+    assert!(a.manage.discovery["kind-dev"].slow(a.now, crate::app::SPINNER_DELAY));
     assert!(a.animating(), "the spinner animates");
     ev(
         &mut a,
@@ -177,7 +178,7 @@ fn no_spinner_for_fast_discovery() {
             }),
         ),
     );
-    assert!(!a.manage.discovering(a.now));
+    assert!(!a.manage.discovering(a.now, crate::app::SPINNER_DELAY));
     // A new run keeps showing the last result until it answers.
     ev(&mut a, Event::Discovering("kind-dev".into()));
     assert!(keys(&a).contains(&"f:kind-dev:redpanda:redpanda/rp".to_string()));

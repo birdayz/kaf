@@ -1,32 +1,13 @@
 //! Forms for cluster and provider management (RFC 0011 "TUI and desktop").
 
+use kaf_core::manage::input::{self, ClusterFields, NewCluster, joined, opt};
 use kaf_core::provider::Missing;
-use serde_yaml_ng::{Mapping, Value};
+use serde_yaml_ng::Mapping;
 
 use super::{Field, Form, FormKind, Submit};
-use kaf_core::provider::EntryCredentials;
 
-use crate::manage::{ClusterEdit, ClusterSpec, DiscKey, Op};
+use crate::manage::{ClusterEdit, DiscKey, Op};
 use crate::model::ClusterRow;
-
-const K8S_SETTINGS: [&str; 3] = ["context", "namespaces", "kinds"];
-
-/// `a, b c` → `[a, b, c]`.
-fn list(s: &str) -> Vec<String> {
-    s.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn opt(s: String) -> Option<String> {
-    let t = s.trim();
-    (!t.is_empty()).then(|| t.to_string())
-}
-
-fn seq(items: Vec<String>) -> Value {
-    Value::Sequence(items.into_iter().map(Value::String).collect())
-}
 
 /// The k8s settings fields, prefilled from `settings`.
 fn k8s_fields(settings: &Mapping) -> Vec<Field> {
@@ -52,32 +33,12 @@ fn k8s_fields(settings: &Mapping) -> Vec<Field> {
 /// `base` with the k8s settings of `k8s_fields` at `first` (context,
 /// namespaces, kinds); other keys stay.
 fn k8s_settings(f: &Form, first: usize, base: &Mapping) -> Mapping {
-    let mut next = base.clone();
-    for key in K8S_SETTINGS {
-        next.remove(key);
-    }
-    if let Some(c) = opt(f.text_of(first)) {
-        next.insert("context".into(), c.into());
-    }
-    for (i, key) in [(first + 1, "namespaces"), (first + 2, "kinds")] {
-        let items = list(&f.text_of(i));
-        if !items.is_empty() {
-            next.insert(key.into(), seq(items));
-        }
-    }
-    next
-}
-
-fn joined(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::Sequence(s)) => s
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    }
+    input::k8s_settings(
+        base,
+        &f.text_of(first),
+        &f.text_of(first + 1),
+        &f.text_of(first + 2),
+    )
 }
 
 impl Form {
@@ -250,15 +211,10 @@ impl Form {
                 .chain(k8s_fields(settings))
                 .collect()
         } else {
-            let editable = crate::manage::editable(settings);
-            let yaml = if editable.is_empty() {
-                String::new()
-            } else {
-                serde_yaml_ng::to_string(&editable).unwrap_or_default()
-            };
+            let yaml = input::settings_yaml(settings);
             vec![
                 Field::text("Name", "provider name", name),
-                Field::area("Settings", "YAML, as under providers:", yaml.trim_end(), 6),
+                Field::area("Settings", "YAML, as under providers:", &yaml, 6),
             ]
         };
         let mut f = Self::new(
@@ -310,121 +266,61 @@ impl Form {
                 key,
                 missing,
             } => {
-                let creds = match missing {
-                    Missing::Password { .. } => {
-                        let username = text(0).trim().to_string();
-                        let password = text(1);
-                        if username.is_empty() {
-                            return Err("Enter the username.".into());
-                        }
-                        if password.is_empty() {
-                            return Err(
-                                "Enter the password, or a reference like env:KAFKA_PASSWORD."
-                                    .into(),
-                            );
-                        }
-                        EntryCredentials::Password { username, password }
-                    }
-                    Missing::User { users } => {
-                        let user = text(0).trim().to_string();
-                        if !users.contains(&user) {
-                            return Err(format!("Pick one of: {}.", users.join(", ")));
-                        }
-                        EntryCredentials::User(user)
-                    }
+                let second = if matches!(missing, Missing::Password { .. }) {
+                    text(1)
+                } else {
+                    String::new()
                 };
                 Op::Import {
                     provider: provider.clone(),
                     clusters: vec![key.clone()],
-                    creds,
+                    creds: input::credentials(missing, &text(0), &second)?,
                 }
             }
-            FormKind::AddCluster => {
-                let name = text(0).trim().to_string();
-                if name.is_empty() {
-                    return Err("Enter a name for the cluster.".into());
-                }
-                let brokers = list(&text(1));
-                if brokers.is_empty() {
-                    return Err("Enter at least one broker, e.g. localhost:9092.".into());
-                }
-                if let Some(b) = brokers.iter().find(|b| !b.contains(':')) {
-                    return Err(format!("Brokers are HOST:PORT, got {b:?}."));
-                }
-                let username = opt(text(4));
-                let password = Some(text(5)).filter(|p| !p.is_empty());
-                if password.is_some() && username.is_none() {
-                    return Err("A password needs a username.".into());
-                }
-                Op::AddCluster(ClusterSpec {
-                    name,
-                    brokers,
-                    security_protocol: opt(text(2)).map(|s| s.to_ascii_uppercase()),
-                    mechanism: opt(text(3)).map(|s| s.to_ascii_uppercase()),
-                    username,
-                    password,
-                    schema_registry: opt(text(6)),
+            FormKind::AddCluster => Op::AddCluster(
+                NewCluster {
+                    name: &text(0),
+                    brokers: &text(1),
+                    security: &text(2),
+                    mechanism: &text(3),
+                    username: &text(4),
+                    password: &text(5),
+                    registry: &text(6),
                     read_only: self.fields[7].checked(),
-                })
-            }
+                }
+                .spec()?,
+            ),
             FormKind::EditCluster { name, orig, sasl } => {
-                let changed = |i: usize| (self.fields[i].value() != orig[i]).then(|| text(i));
-                let new_name = changed(0).map(|n| n.trim().to_string());
-                if new_name.as_deref() == Some("") {
-                    return Err("The name can't be empty.".into());
-                }
-                let brokers = changed(1).map(|b| list(&b));
-                if brokers.as_ref().is_some_and(Vec::is_empty) {
-                    return Err("Enter at least one broker.".into());
-                }
-                let edit = ClusterEdit {
-                    name: new_name,
-                    brokers,
-                    schema_registry_url: changed(2).map(|u| u.trim().to_string()),
-                    color: changed(3).map(opt),
-                    read_only: (self.fields[4].value() != orig[4])
-                        .then(|| self.fields[4].checked()),
-                    username: if *sasl {
-                        changed(5).map(|u| u.trim().to_string())
-                    } else {
-                        None
-                    },
-                    password: if *sasl {
-                        Some(text(6)).filter(|p| !p.is_empty())
-                    } else {
-                        None
-                    },
+                let fields = |v: &dyn Fn(usize) -> String| ClusterFields {
+                    name: v(0),
+                    brokers: v(1),
+                    registry: v(2),
+                    color: v(3),
+                    read_only: v(4) == "true",
+                    username: sasl.then(|| v(5)),
                 };
-                if edit == ClusterEdit::default() {
-                    return Err("Nothing changed.".into());
-                }
+                let before = fields(&|i| orig[i].clone());
+                let now = fields(&|i| self.fields[i].value());
+                let password = if *sasl { text(6) } else { String::new() };
                 Op::EditCluster {
                     name: name.clone(),
-                    edit,
+                    edit: before.edit(&now, &password)?,
                 }
             }
-            FormKind::RenameCluster { name } => {
-                let new = text(0).trim().to_string();
-                if new.is_empty() || new == *name {
-                    return Err("Enter a new name.".into());
-                }
-                Op::EditCluster {
-                    name: name.clone(),
-                    edit: ClusterEdit {
-                        name: Some(new),
-                        ..Default::default()
-                    },
-                }
-            }
+            FormKind::RenameCluster { name } => Op::EditCluster {
+                name: name.clone(),
+                edit: ClusterEdit {
+                    name: Some(input::rename(name, &text(0))?),
+                    ..Default::default()
+                },
+            },
             FormKind::RemoveCluster { name } => {
-                if text(0).trim() != name {
-                    return Err(format!("Type {name} exactly to confirm."));
-                }
+                input::confirm(name, &text(0))?;
                 Op::RemoveCluster { name: name.clone() }
             }
             FormKind::AddProvider => Op::AddProvider {
                 type_id: kaf_core::provider::k8s::TYPE_ID.into(),
-                name: opt(text(0)),
+                name: opt(&text(0)),
                 settings: k8s_settings(self, 1, &Mapping::new()),
             },
             FormKind::EditProvider {
@@ -432,21 +328,11 @@ impl Form {
                 type_id,
                 settings,
             } => {
-                let new_name = text(0).trim().to_string();
-                if new_name.is_empty() {
-                    return Err("The name can't be empty.".into());
-                }
+                let new_name = input::provider_name(&text(0))?;
                 let next = if type_id == kaf_core::provider::k8s::TYPE_ID {
                     k8s_settings(self, 1, settings)
                 } else {
-                    let yaml = text(1);
-                    let edited: Mapping = if yaml.trim().is_empty() {
-                        Mapping::new()
-                    } else {
-                        serde_yaml_ng::from_str(&yaml)
-                            .map_err(|e| format!("Settings are not a YAML mapping: {e}"))?
-                    };
-                    crate::manage::merged(settings, edited)
+                    input::provider_settings(settings, &text(1))?
                 };
                 Op::EditProvider {
                     name: name.clone(),
@@ -455,9 +341,7 @@ impl Form {
                 }
             }
             FormKind::RemoveProvider { name } => {
-                if text(0).trim() != name {
-                    return Err(format!("Type {name} exactly to confirm."));
-                }
+                input::confirm(name, &text(0))?;
                 Op::RemoveProvider {
                     name: name.clone(),
                     with_clusters: self.fields.get(1).is_some_and(Field::checked),

@@ -39,7 +39,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 criterion.workspace = true

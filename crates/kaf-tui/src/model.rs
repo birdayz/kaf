@@ -39,19 +39,7 @@ pub struct SourceRow {
 
 /// A provider instance (Providers screen, Clusters view groups): what the
 /// config and local files say, no network.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProviderRow {
-    pub name: String,
-    pub type_id: String,
-    /// Not in the config: the current kube context while no k8s provider is.
-    pub implicit: bool,
-    pub identity: String,
-    pub login: Option<kaf_core::provider::Login>,
-    pub expires: Option<String>,
-    pub caps: kaf_core::provider::Caps,
-    /// The configured settings (empty for implicit providers).
-    pub settings: serde_yaml_ng::Mapping,
-}
+pub use kaf_core::manage::ProviderRow;
 
 /// Whether a configured cluster answers (TCP connect to the first broker).
 #[derive(Clone, Debug, PartialEq)]

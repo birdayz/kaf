@@ -1,9 +1,9 @@
 use std::sync::OnceLock;
 
-use kaf_core::provider::DeviceCode;
+use crate::provider::DeviceCode;
 
-use kaf_core::config::{ClusterSource, Sasl};
-use kaf_core::provider::{
+use crate::config::{ClusterSource, Sasl};
+use crate::provider::{
     Delegated, Discovery, Entry, LoginFlow, Provider, ProviderType, Refresh, Status, Summary,
     TokenSource,
 };
@@ -11,6 +11,15 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
+
+const WORDS: Words = Words {
+    app: "kaf ui",
+    refresh: "press r",
+    login: "P, then L",
+    edit_provider: "P, then e",
+    providers: "P",
+    remove_cluster: "d removes it",
+};
 
 /// Discovery of providers with `gate: NAME` waits for a permit of gate NAME.
 fn gate(name: &str) -> Arc<Semaphore> {
@@ -250,7 +259,7 @@ struct Harness {
     _dir: tempfile::TempDir,
     at: ConfigPath,
     worker: Worker,
-    rx: UnboundedReceiver<Envelope>,
+    rx: UnboundedReceiver<Event>,
 }
 
 const CONFIG: &str = "providers:\n  - {name: f1, type: fake, clusters: [a, b, needs-c, bad-d]}\n  - {name: f2, type: fake, fail: 'pods is forbidden: User \"dev\" cannot list'}\nclusters:\n  - {name: local, brokers: ['localhost:9092']}\n";
@@ -277,6 +286,7 @@ fn harness_with(text: &str, secret_store: SecretStore) -> Harness {
         probe: None,
         secret_store,
         discover_timeout: Duration::from_secs(30),
+        words: WORDS,
         before_check: None,
     };
     let (tx, rx) = unbounded_channel();
@@ -297,10 +307,7 @@ impl Harness {
     }
 
     async fn next(&mut self) -> Event {
-        match self.rx.recv().await.expect("manager event").update {
-            Update::Manage(e) => e,
-            other => panic!("not a manager event: {other:?}"),
-        }
+        self.rx.recv().await.expect("manager event")
     }
 
     /// Events until (and with) the first one `stop` matches.
@@ -318,10 +325,8 @@ impl Harness {
 
     fn pending(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
-        while let Ok(env) = self.rx.try_recv() {
-            if let Update::Manage(e) = env.update {
-                out.push(e);
-            }
+        while let Ok(e) = self.rx.try_recv() {
+            out.push(e);
         }
         out
     }
@@ -1007,7 +1012,7 @@ fn discovery_failures_say_what_to_do_per_problem() {
         type_id: "k8s".into(),
         settings: serde_yaml_ng::from_str("{context: prod-eu}").unwrap(),
     };
-    let hint = |m: &str| discover_failure(&k8s, m).hints[0].clone();
+    let hint = |m: &str| discover_failure(&k8s, m, &WORDS).hints[0].clone();
     for (message, problem, says) in [
         (
             "kafkas is forbidden: User \"dev\" cannot list",
@@ -1046,7 +1051,7 @@ fn discovery_failures_say_what_to_do_per_problem() {
         type_id: "redpanda-cloud".into(),
         settings: Mapping::new(),
     };
-    assert!(discover_failure(&other, "token expired").hints[0].contains("P, then L"));
+    assert!(discover_failure(&other, "token expired", &WORDS).hints[0].contains("P, then L"));
 }
 
 #[tokio::test]
@@ -1085,12 +1090,13 @@ async fn a_file_that_differs_from_the_ui_is_sent_at_start() {
         probe: None,
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(30),
+        words: WORDS,
         before_check: None,
     };
     let (tx, mut rx) = unbounded_channel();
     let mut w = Worker::new(env, Arc::new(Config::default()), tx);
     w.start();
-    let Update::Manage(Event::Config { config, reloaded }) = rx.try_recv().unwrap().update else {
+    let Event::Config { config, reloaded } = rx.try_recv().unwrap() else {
         panic!()
     };
     assert!(reloaded && config.cluster("local").is_some());
@@ -1354,13 +1360,14 @@ async fn a_first_add_creates_the_default_config_but_a_deleted_one_is_not_recreat
         probe: None,
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(30),
+        words: WORDS,
         before_check: None,
     };
     let (tx, mut rx) = unbounded_channel();
     let mut w = Worker::new(env, Arc::new(Config::default()), tx);
     w.start();
     let mut done = move || loop {
-        if let Update::Manage(Event::Done(_, r)) = rx.try_recv().expect("an answer").update {
+        if let Event::Done(_, r) = rx.try_recv().expect("an answer") {
             break r;
         }
     };
@@ -1419,7 +1426,7 @@ async fn a_first_add_creates_the_default_config_but_a_deleted_one_is_not_recreat
 }
 
 fn with_keychain(test: impl AsyncFnOnce()) {
-    kaf_core::secret::memory::with(|| {
+    crate::secret::memory::with(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1429,8 +1436,8 @@ fn with_keychain(test: impl AsyncFnOnce()) {
 }
 
 fn keychain(name: &str) -> Option<String> {
-    let r = kaf_core::secret::KeyringRef::for_cluster(name, "sasl");
-    kaf_core::secret::resolve(&r.reference()).ok()
+    let r = crate::secret::KeyringRef::for_cluster(name, "sasl");
+    crate::secret::resolve(&r.reference()).ok()
 }
 
 /// A password edit writes the keychain before the stale-file check; a
