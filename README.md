@@ -22,49 +22,23 @@
 
 ## Install
 
-The kaf CLI includes the terminal UI and MCP server.
-The [desktop app](docs/gui-spikes/gpui.md#run-it) is optional.
-
-### Install script
-
-Install the CLI on Linux (x86_64 or ARM64) or macOS:
+### Linux and macOS
 
 ```sh
-curl -fsSL -o kaf-installer.sh https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.sh && sh ./kaf-installer.sh --version v1.0.0
+curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. For the CLI and desktop app together,
-[install with `--desktop`](docs/gui-spikes/gpui.md#run-it) on Linux x86_64 or macOS.
+[Install the desktop app too](docs/gui-spikes/gpui.md#run-it) on Linux x86_64 or macOS.
 
-On Windows x86_64, if your PowerShell execution policy allows unsigned scripts from the web,
-download [`kaf-installer.ps1`](https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.ps1)
-and run `.\kaf-installer.ps1 -Version v1.0.0`. Open a new PowerShell window to use `kaf`.
+### Windows
 
-Otherwise, download [the ZIP](https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf_v1.0.0_windows_amd64.zip)
-and [`SHA256SUMS`](https://github.com/birdayz/kaf/releases/download/v1.0.0/SHA256SUMS).
-In that directory, paste this block into PowerShell to verify and extract the ZIP without
-running a script or changing your policy:
+Run in PowerShell on Windows x86_64:
 
 ```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $zip = 'kaf_v1.0.0_windows_amd64.zip'
-    $sha = [Security.Cryptography.SHA256]::Create()
-    $digest = $sha.ComputeHash([IO.File]::ReadAllBytes("$PWD\$zip"))
-    $hash = [BitConverter]::ToString($digest).Replace('-', '')
-    $sums = [IO.File]::ReadAllLines("$PWD\SHA256SUMS")
-    if ($sums -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
-    if ([IO.Directory]::Exists("$PWD\kaf")) { throw 'Choose a directory without a kaf folder' }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::ExtractToDirectory("$PWD\$zip", "$PWD\kaf")
-    .\kaf\kaf.exe --version
-}
+irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex
 ```
 
-Run `.\kaf\kaf.exe` or add the extracted folder to your `PATH`.
-
-Both installers check SHA-256 checksums. See [Verifying a download](docs/releasing.md#verifying-a-download)
-for signature and provenance checks.
+Open a new PowerShell window to use `kaf`. [Install from ZIP](docs/user-guide.md#windows-zip-installation) · [Verify downloads](docs/releasing.md#verifying-a-download)
 
 ### Package managers
 

@@ -64,6 +64,7 @@ EOF
 }
 pack_fixture "$tag"
 rm -rf "$release/src"
+cp "$installer" "$release/kaf-installer.ps1"
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" > "$work/server.log" 2>&1 &
@@ -198,7 +199,7 @@ EOF
 latest_pid=$!
 for _ in $(seq 50); do [ -s "$work/latest.port" ] && break; sleep 0.1; done
 [ -s "$work/latest.port" ] || fail "redirect server did not start"
-out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" run_ps "& '$ps_installer' -InstallDir '$ps_work/latest' 2>&1") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
+out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" KAF_INSTALL_DIR="$ps_work/latest" run_ps "irm $KAF_BASE_URL/kaf-installer.ps1 | iex") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
 kill "$latest_pid" 2> /dev/null || true
 latest_pid=""
 grep -q "kaf $tag for windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "latest tag not resolved"; }

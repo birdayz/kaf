@@ -8,7 +8,7 @@ job in `ci.yml` runs `actionlint` and `zizmor`.
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
-| `packaging.yml` | changes to `README.md`, `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, `.dockerignore`, the packaging and release workflows (push to `master` and pull requests), manual | template rendering, local Homebrew tap update, Krew bot comparison and plugin install, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage packaging and launch (see [Desktop app](#desktop-app-gpui)) |
+| `packaging.yml` | changes to `README.md`, `docs/user-guide.md`, `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, `.dockerignore`, the packaging and release workflows (push to `master` and pull requests), manual | template rendering, local Homebrew tap update, Krew bot comparison and plugin install, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage packaging and launch (see [Desktop app](#desktop-app-gpui)) |
 | `pages.yml` | pull requests, site changes on `master`, manual | build the documentation, test in Chrome and check links; only `master` deploys to [GitHub Pages](https://nerden.de/kaf/) |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
@@ -189,7 +189,7 @@ The smoke test launches the extracted `AppRun` under Xvfb with Mesa’s software
 
 Windows runs Clippy and unit tests on library and binary targets because some integration tests use
 Unix-only APIs. Packaging tests the installer against a local fixture on Windows and Linux.
-On Windows it also runs the README ZIP instructions under Restricted execution policy with
+On Windows it also runs the [ZIP instructions](user-guide.md#windows-zip-installation) under Restricted execution policy with
 Windows PowerShell 5.1 and PowerShell 7. The Release workflow tests the actual CLI archive
 and user PATH changes in both shells on a disposable GitHub-hosted Windows runner.
 

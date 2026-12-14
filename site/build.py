@@ -115,14 +115,10 @@ def build():
         (OUT / filename).write_text(html, encoding="utf-8")
     (OUT / "search.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("### Install script\n", 1)[1].split("### Package managers\n", 1)[0]
+    section = readme.split("### Linux and macOS\n", 1)[1].split("### Windows\n", 1)[0]
     install = re.search(r"^```sh\n(.+)\n```$", section, re.M)[1]
-    installer = re.search(r"(https://\S+/releases/download/v(\d+\.\d+\.\d+)/kaf-installer\.sh)\s", install)
-    if not installer:
-        raise ValueError("README install command needs a stable, versioned kaf-installer.sh URL")
     (OUT / "index.html").write_text(env.get_template("home.html").render(
-        title="Apache Kafka in your terminal and on your desktop", filename="index.html", install=install,
-        installer_url=installer[1], stable_version=installer[2]), encoding="utf-8")
+        title="Apache Kafka in your terminal and on your desktop", filename="index.html", install=install), encoding="utf-8")
     print(f"Built {len(PAGES) + 1} pages and indexed {len(index)} sections in {OUT}")
 
 

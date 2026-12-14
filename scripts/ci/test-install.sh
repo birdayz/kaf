@@ -36,6 +36,7 @@ printf '#!/bin/sh\necho "kaf-desktop 9.9.9"\n' > "$release/kaf-desktop_${tag}_li
 printf '[Desktop Entry]\nName=Kaf\nExec=kaf-desktop\nIcon=kaf-desktop\n' > "$release/kaf-desktop_${tag}.desktop"
 printf 'not a real png' > "$release/kaf-desktop_${tag}.png"
 (cd "$release" && sha256sum -- * > SHA256SUMS)
+cp "$installer" "$release/kaf-installer.sh"
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" > "$work/server.log" 2>&1 &
@@ -67,6 +68,13 @@ run() {
 }
 EXTRA_ENV=()
 rm -rf "${work:?}/home"; mkdir -p "$work/home"
+
+# The README pipeline, with the version and download location set to the fixture.
+curl -fsSL "$base/kaf-installer.sh" | env -i PATH="$work/shims:$PATH" HOME="$work/home" \
+  KAF_VERSION=$tag KAF_BASE_URL="$base" KAF_INSTALL_DIR="$work/home/pipe" "${INSTALL_SHELL:-sh}" \
+  > "$work/out.log" 2>&1 || fail "piped install failed"
+[ "$("$work/home/pipe/kaf" --version)" = "kaf 9.9.9 (linux-amd64)" ] || fail "wrong binary from pipe"
+ok "curl | sh"
 
 # 1. CLI, explicit version and directory (Linux x86_64)
 run --version $tag --install-dir "$work/home/bin" || fail "install failed"

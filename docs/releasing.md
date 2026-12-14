@@ -177,21 +177,16 @@ with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`
 
 Packaging also updates a local Git tap and loads the formula and cask with Homebrew on macOS.
 It compares the rendered Krew manifest with the pinned bot’s output, installs a local fixture
-with Krew and runs the plugin. On Windows it tests the README ZIP instructions under Restricted
+with Krew and runs the plugin. On Windows it tests the [ZIP instructions](user-guide.md#windows-zip-installation) under Restricted
 execution policy in both PowerShell versions. None of these checks publishes a package.
 
-After publication, test both installers against the public downloads. For a stable release:
-
-1. Update [Install](../README.md#install): both installer URLs and version arguments,
-   the Windows ZIP and `SHA256SUMS` links, and the ZIP filename in the PowerShell block.
-   The [homepage](../site/home.html) takes its version, download link and command from the README.
-2. Update the [desktop guide](gui-spikes/gpui.md#run-it): the installer URL,
-   `--version` argument and expected `kaf --version` output.
-3. Update the expected version, links and commands in [the browser tests](../site/test.py).
-   [Rebuild and test the site](ci.md#documentation-site) to check the copy buttons.
-
-Keep installers first, package managers second and Cargo under developer builds.
-For prereleases, use versioned URLs without changing the stable install instructions.
+After publishing a stable release, test the [CLI](../README.md#install) and
+[desktop](gui-spikes/gpui.md#run-it) commands against the public downloads. They use
+`releases/latest/download`. The homepage copies the Linux and macOS command from the README.
+Update the [Windows ZIP instructions](user-guide.md#windows-zip-installation) (both download
+links and the filename) and the expected ZIP command in [the browser tests](../site/test.py).
+[Rebuild and test the site](ci.md#documentation-site) to check the copy buttons.
+For prereleases, use versioned URLs and pass the tag with `--version` or `-Version`.
 
 | Channel | Source | Notes |
 |---|---|---|

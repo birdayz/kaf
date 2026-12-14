@@ -11,14 +11,14 @@ The native app uses [GPUI](https://gpui.rs) and shares cluster profiles with the
 Install both the CLI and the desktop app on Linux x86_64 or macOS:
 
 ```sh
-curl -fsSL -o kaf-installer.sh https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.sh && sh ./kaf-installer.sh --version v1.0.0 --desktop
+curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh -s -- --desktop
 ```
 
 The installer puts the CLI in `~/.local/bin`. Add this directory to your `PATH` if needed.
 On Linux it installs an AppImage and a menu entry. On macOS it installs `Kaf.app` in
 `~/Applications`. There is no Windows desktop package.
 
-`kaf --version` should show 1.0.0. Run `kaf desktop --help` for launch options.
+Run `kaf desktop --help` for launch options.
 
 Open the sample `orders` topic without a broker:
 

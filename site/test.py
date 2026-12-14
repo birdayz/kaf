@@ -12,9 +12,9 @@ from playwright.sync_api import expect, sync_playwright
 from build import OUT as OUTPUT, ROOT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "brokers.html", "changelog.html"}
-SH_INSTALLER = "https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.sh"
-INSTALL = f"curl -fsSL -o kaf-installer.sh {SH_INSTALLER} && sh ./kaf-installer.sh --version v1.0.0"
-WINDOWS_INSTALL = r"""& {
+INSTALL = "curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh"
+WINDOWS_INSTALL = "irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex"
+WINDOWS_ZIP = r"""& {
     $ErrorActionPreference = 'Stop'
     $zip = 'kaf_v1.0.0_windows_amd64.zip'
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -28,7 +28,7 @@ WINDOWS_INSTALL = r"""& {
     .\kaf\kaf.exe --version
 }"""
 DEV_INSTALL = "cargo install --git https://github.com/birdayz/kaf --locked kaf"
-DESKTOP_INSTALL = INSTALL + " --desktop"
+DESKTOP_INSTALL = INSTALL + " -s -- --desktop"
 DESKTOP_DEMO = "kaf desktop --synthetic --cluster staging --open orders"
 V1 = re.compile(r"^1\.0\.0(?:\s|$)")
 QUICK_START = """kaf topic create demo-orders
@@ -146,6 +146,7 @@ def check_articles(page, url):
     expect(page.locator("article")).not_to_contain_text("Historical performance and design notes")
     page.goto(url + "guide.html#consumer-groups")
     expect(page.locator("article")).to_contain_text("Lag is measured against the last stable offset.")
+    copy(page, page.locator(".snippet:has(.language-powershell)"), WINDOWS_ZIP)
     page.goto(url + "changelog.html")
     expect(page.locator("#unreleased")).to_be_visible()
     expect(page.locator("h2").filter(has_text=V1)).to_be_visible()
@@ -153,9 +154,8 @@ def check_articles(page, url):
     expect(page.locator('h2:has-text("Unreleased") a')).to_have_count(0)
     page.goto(url + "start.html")
     expect(page.locator("article")).to_contain_text(INSTALL)
-    expect(page.locator("article h3").nth(0)).to_have_text("Install script")
-    expect(page.locator("article h3").nth(1)).to_have_text("Package managers")
-    expect(page.locator("article h3").nth(2)).to_have_text("Developers")
+    expect(page.locator("article h3")).to_have_text(["Linux and macOS", "Windows", "Package managers", "Developers"])
+    expect(page.locator('article a[href="guide.html#windows-zip-installation"]')).to_be_visible()
     assert page.locator("article table code").all_text_contents() == [
         "yay -S kaf-bin", "brew install birdayz/kaf/kaf"
     ]
@@ -182,8 +182,8 @@ def check_home(page, url):
             expect(page.locator('#desktop a[href="desktop.html"] code')).to_have_text("kaf desktop --synthetic")
             expect(page.locator('#desktop img[src="gpui-messages-chips-dark.png"]')).to_be_visible()
     expect(page.locator('.install a[href="desktop.html#run-it"]')).to_have_text("Desktop app")
-    expect(page.locator(".install h2")).to_have_text("Install kaf 1.0.0")
-    expect(page.locator(".install a").first).to_have_attribute("href", SH_INSTALLER)
+    expect(page.locator(".install h2")).to_have_text("Install on Linux or macOS")
+    expect(page.locator('.install a[href="start.html#windows"]')).to_have_text("Windows")
     expect(page.locator(".install")).not_to_contain_text("cargo install")
     copy(page, page.locator(".install"), INSTALL)
     check_theme(page, "dark")

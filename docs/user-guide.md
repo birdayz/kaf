@@ -497,6 +497,31 @@ Add the line for your shell to its startup file:
 | `~/.zshrc` | `source <(kaf completion zsh)` |
 | `~/.config/fish/config.fish` | `kaf completion fish \| source` |
 
+## Windows ZIP installation
+
+On Windows x86_64, download [the ZIP](https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf_v1.0.0_windows_amd64.zip)
+and [`SHA256SUMS`](https://github.com/birdayz/kaf/releases/download/v1.0.0/SHA256SUMS).
+In that directory, paste this block into PowerShell to verify and extract the ZIP without
+running a script or changing your policy:
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $zip = 'kaf_v1.0.0_windows_amd64.zip'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $digest = $sha.ComputeHash([IO.File]::ReadAllBytes("$PWD\$zip"))
+    $hash = [BitConverter]::ToString($digest).Replace('-', '')
+    $sums = [IO.File]::ReadAllLines("$PWD\SHA256SUMS")
+    if ($sums -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
+    if ([IO.Directory]::Exists("$PWD\kaf")) { throw 'Choose a directory without a kaf folder' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory("$PWD\$zip", "$PWD\kaf")
+    .\kaf\kaf.exe --version
+}
+```
+
+Run `.\kaf\kaf.exe` or add the extracted folder to your `PATH`.
+
 ## Compatibility
 
 - **Brokers:** developed against Apache Kafka 4.1 and Redpanda. The compatibility matrix covers
