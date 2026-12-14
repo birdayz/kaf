@@ -118,7 +118,11 @@ fn the_current_kube_context_is_listed_until_a_k8s_provider_is_added() {
     assert_eq!(ls[0]["implicit"], true);
     assert_eq!(ls[0]["type"], "k8s");
     assert_eq!(ls[0]["login"], "delegated");
-    assert_eq!(ls[0]["reachable"], false);
+    assert_eq!(ls[0]["identity"], "context ctx-a, all namespaces");
+    assert!(
+        ls[0].get("reachable").is_none() && ls[0].get("expires_at").is_none(),
+        "{ls}"
+    );
     assert_eq!(
         ls[0]["caps"],
         serde_json::json!(["login", "discover", "refresh", "route"])
@@ -439,4 +443,47 @@ fn import_flags_and_a_missing_config() {
         "cannot list services",
     );
     assert!(!r.err.contains("does not exist"), "{}", r.err);
+}
+
+/// `provider ls` is offline (kaf: fast); `provider status` asks the platform.
+#[test]
+fn provider_ls_never_connects() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sb = Sandbox::new("providers:\n- {name: eu, type: k8s, context: ctx-a}\n");
+    std::fs::write(
+        sb.dir.path().join("kubeconfig"),
+        KUBECONFIG.replace("https://127.0.0.1:1", &format!("https://127.0.0.1:{port}")),
+    )
+    .unwrap();
+    let ls = sb.ok(&["provider", "ls", "-o", "json"]).json();
+    assert_eq!(names(&ls), ["eu"]);
+    let table = sb.ok(&["provider", "ls"]).out;
+    assert!(
+        table.starts_with("NAME") && table.contains("delegated"),
+        "{table}"
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "provider ls opened a connection to the API server"
+    );
+}
+
+#[test]
+fn provider_ls_lists_providers_it_cannot_open() {
+    let sb = Sandbox::new(
+        "providers:\n- {name: eu, type: k8s, context: ctx-a}\n- {name: future, type: msk, profile: prod}\n",
+    );
+    let ls = sb.ok(&["provider", "ls", "-o", "json"]).json();
+    assert_eq!(names(&ls), ["eu", "future"]);
+    assert_eq!(ls[1]["identity"], "-");
+    assert_eq!(ls[1]["login"], Value::Null);
+    assert_eq!(ls[1]["caps"], serde_json::json!([]));
+    let table = sb.ok(&["provider", "ls"]).out;
+    let row = table.lines().find(|l| l.starts_with("future")).unwrap();
+    assert!(
+        row.split_whitespace().collect::<Vec<_>>() == ["future", "msk", "-", "-", "-", "0"],
+        "{table}"
+    );
 }

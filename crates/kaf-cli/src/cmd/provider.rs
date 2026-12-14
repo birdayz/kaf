@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
 use kaf_core::provider::{
-    self, Caps, Login, LoginFlow, LoginStep, ProviderConfig, Registry, SetupInput, Status,
+    self, Caps, Login, LoginFlow, LoginStep, ProviderConfig, Registry, SetupInput, Status, Summary,
 };
 use serde::Serialize;
 use serde_yaml_ng::{Mapping, Value};
@@ -19,7 +19,7 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand)]
 pub enum ProviderCmd {
-    /// List providers: configured ones and the implicit Kubernetes context
+    /// List providers (offline; `status` checks reachability)
     #[command(visible_alias = "list")]
     Ls,
     /// Add a provider (more types follow: redpanda-cloud, msk)
@@ -99,7 +99,7 @@ pub struct RemoveArgs {
 
 pub async fn run(ctx: &mut Ctx, cmd: ProviderCmd) -> anyhow::Result<()> {
     match cmd {
-        ProviderCmd::Ls => ls(ctx).await,
+        ProviderCmd::Ls => ls(ctx),
         ProviderCmd::Add(AddCmd::K8s(a)) => add_k8s(ctx, a).await,
         ProviderCmd::Status { name } => status(ctx, name).await,
         ProviderCmd::Edit(a) => edit(ctx, a),
@@ -116,6 +116,7 @@ pub fn find(ctx: &Ctx, name: &str) -> anyhow::Result<ProviderConfig> {
     })
 }
 
+/// A row of `provider ls`: what the config and local files say, no network.
 #[derive(Serialize)]
 struct ProviderRow {
     name: String,
@@ -123,9 +124,9 @@ struct ProviderRow {
     type_id: String,
     /// Not in the config: a kube context while no k8s provider is configured.
     implicit: bool,
-    identity: String,
-    login: Option<Login>,
-    reachable: Option<bool>,
+    /// Identity, and login state and token expiry only where known locally.
+    #[serde(flatten)]
+    summary: Summary,
     clusters: usize,
     caps: Caps,
 }
@@ -148,7 +149,7 @@ fn login_label(l: Option<Login>) -> &'static str {
         Some(Login::LoggedOut) => "logged-out",
         Some(Login::Expired) => "expired",
         Some(Login::Delegated) => "delegated",
-        None => "unknown",
+        None => "-",
     }
 }
 
@@ -160,25 +161,25 @@ fn reachable_cell(r: Option<bool>) -> Cell {
     }
 }
 
-async fn ls(ctx: &Ctx) -> anyhow::Result<()> {
+/// Offline and instant: `provider status` asks the platforms.
+fn ls(ctx: &Ctx) -> anyhow::Result<()> {
     let registry = Registry::builtin();
-    let cfgs = provider::instances(&ctx.config);
-    let found = statuses(&registry, &cfgs).await;
-    let rows: Vec<ProviderRow> = cfgs
+    let rows: Vec<ProviderRow> = provider::instances(&ctx.config)
         .iter()
-        .zip(found)
-        .map(|(cfg, s)| {
-            let (identity, login, reachable) = match s {
-                Ok(s) => (s.identity, Some(s.login), s.reachable),
-                Err(_) => ("-".into(), None, None),
-            };
+        .map(|cfg| {
+            let summary = registry.open(cfg).map_or_else(
+                |_| Summary {
+                    identity: "-".into(),
+                    login: None,
+                    expires_at: None,
+                },
+                |p| p.summary(),
+            );
             ProviderRow {
                 name: cfg.name.clone(),
                 type_id: cfg.type_id.clone(),
                 implicit: ctx.config.provider(&cfg.name).is_none(),
-                identity,
-                login,
-                reachable,
+                summary,
                 clusters: provider::imported(&ctx.config, &cfg.name).count(),
                 caps: registry
                     .get(&cfg.type_id)
@@ -192,8 +193,8 @@ async fn ls(ctx: &Ctx) -> anyhow::Result<()> {
         Column::left("TYPE"),
         Column::left("IDENTITY").priority(2),
         Column::left("LOGIN").priority(1),
+        Column::left("EXPIRES").priority(3),
         Column::right("CLUSTERS"),
-        Column::left("REACHABLE").wide_only(),
         Column::left("CAPABILITIES").wide_only(),
     ]);
     for r in &rows {
@@ -205,10 +206,14 @@ async fn ls(ctx: &Ctx) -> anyhow::Result<()> {
         t.row(vec![
             name.style(Style::Strong),
             Cell::text(r.type_id.clone()),
-            Cell::text(r.identity.clone()),
-            Cell::text(login_label(r.login)),
+            Cell::text(r.summary.identity.clone()),
+            Cell::text(login_label(r.summary.login)),
+            Cell::text(
+                r.summary
+                    .expires_at
+                    .map_or_else(|| "-".to_string(), |t| t.to_string()),
+            ),
             Cell::int(r.clusters as i64),
-            reachable_cell(r.reachable),
             Cell::text(r.caps.names().join(",")),
         ]);
     }

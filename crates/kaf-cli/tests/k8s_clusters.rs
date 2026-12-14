@@ -108,6 +108,103 @@ fn discover_import_and_sync_through_the_cli() {
     let path = format!("{ns}/my-cluster");
     let entry = format!("k8s/{ns}/my-cluster");
 
+    // `config add k8s` links the entry to the kube context's provider.
+    let added = Sandbox::new();
+    let r = added.ok(&[
+        "config",
+        "add",
+        "k8s",
+        &path,
+        "--listener",
+        "tls",
+        "--no-check",
+    ]);
+    assert!(r.out.is_empty(), "{}", r.out);
+    assert_eq!(
+        r.err,
+        format!(
+            "Using strimzi cluster {path}, listener tls ({}), via k8s://{context}/{ns}.\nAdded cluster {entry:?} and made it current.\n",
+            added
+                .config()
+                .lines()
+                .find(|l| l.contains(":19095"))
+                .map(|l| l.trim().trim_start_matches("- ").to_string())
+                .unwrap_or_default()
+        )
+    );
+    let c = added.config();
+    assert!(
+        c.contains(&format!(
+            "source:\n    provider: {context}\n    id: {path}\n    kind: strimzi\n"
+        )),
+        "{c}"
+    );
+    let rows = added.json(&["clusters", "discover", &context, "-o", "json"]);
+    assert_eq!(row(&rows, &path)["added"], entry.as_str());
+    let synced = added.json(&["clusters", "sync", "-o", "json"]);
+    assert_eq!(synced[0]["result"], "unchanged", "{synced}");
+    let ls = added.json(&["provider", "ls", "-o", "json"]);
+    assert_eq!(ls[0]["name"], context.as_str());
+    assert_eq!(ls[0]["clusters"], 1);
+
+    // With a k8s provider of the context, the entry belongs to it.
+    let owned = Sandbox::new();
+    owned.ok(&[
+        "provider",
+        "add",
+        "k8s",
+        "mine",
+        "--context",
+        &context,
+        "-n",
+        &ns,
+    ]);
+    owned.ok(&[
+        "config",
+        "add",
+        "k8s",
+        &path,
+        "--listener",
+        "tls",
+        "--no-check",
+    ]);
+    assert!(
+        owned
+            .config()
+            .contains(&format!("source:\n    provider: mine\n    id: {path}\n")),
+        "{}",
+        owned.config()
+    );
+    let rows = owned.json(&["clusters", "discover", "mine", "-o", "json"]);
+    assert_eq!(row(&rows, &path)["added"], entry.as_str());
+    let synced = owned.json(&["clusters", "sync", "--provider", "mine", "-o", "json"]);
+    assert_eq!(synced[0]["result"], "unchanged", "{synced}");
+
+    // A provider without --context follows the current context.
+    let floating = Sandbox::new();
+    floating.ok(&["provider", "add", "k8s", "floating", "-n", &ns]);
+    floating.ok(&["provider", "edit", "floating", "--unset", "context"]);
+    floating.ok(&[
+        "--kube-context",
+        &context,
+        "config",
+        "add",
+        "k8s",
+        &path,
+        "--listener",
+        "tls",
+        "--no-check",
+    ]);
+    assert!(
+        floating
+            .config()
+            .contains("source:\n    provider: floating\n"),
+        "{}",
+        floating.config()
+    );
+    let synced = floating.json(&["clusters", "sync", "--provider", "floating", "-o", "json"]);
+    assert_eq!(synced[0]["result"], "unchanged", "{synced}");
+
     // Without a configured provider: the kube context is one.
     let implicit = Sandbox::new();
     let rows = implicit.json(&[

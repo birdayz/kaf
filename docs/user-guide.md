@@ -396,9 +396,9 @@ kaf clusters sync --dry-run                    # what changed in the cluster sin
 ```
 
 The `config` commands keep working: `config add-cluster`, `use-cluster` and `remove-cluster`
-do the same as `clusters add NAME -b ...`, `clusters use` and `clusters remove`. Entries
-saved with `config add k8s` have no link to their provider; import them with
-`clusters import ... --force` to make them syncable.
+do the same as `clusters add NAME -b ...`, `clusters use` and `clusters remove`, and
+`config add k8s` links its entry to the context's provider like `clusters import`, so
+`clusters sync` refreshes it too (unless another provider has the context's name).
 
 To use kaf as a [kubectl plugin](krew.md), put a link named `kubectl-kaf` to the `kaf`
 executable on your `PATH`. Then `kubectl kaf topics` uses kubectl’s current context and namespace.

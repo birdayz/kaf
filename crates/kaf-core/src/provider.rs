@@ -132,6 +132,9 @@ pub trait Provider: Send + Sync {
     /// The instance name (`source.provider` of its entries).
     fn name(&self) -> &str;
     fn type_id(&self) -> &'static str;
+    /// Identity and the login state known locally (e.g. a cached token's
+    /// expiry); no network, for `kaf provider ls`.
+    fn summary(&self) -> Summary;
     /// Identity, login state and reachability; never a token.
     fn status(&self) -> BoxFuture<'_, Result<Status>>;
     fn discover(&self) -> BoxFuture<'_, Result<Discovery>>;
@@ -243,6 +246,16 @@ pub enum Login {
     Expired,
     /// Another tool owns the login (kubeconfig, AWS credential chain).
     Delegated,
+}
+
+/// What a provider knows about itself without asking its platform.
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub identity: String,
+    /// `None` when only the platform could tell.
+    pub login: Option<Login>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "timestamp")]
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Clone, Debug, Serialize)]

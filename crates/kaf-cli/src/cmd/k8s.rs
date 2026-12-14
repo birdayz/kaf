@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail};
 use clap::{Args, Subcommand};
 use kaf_core::config::Cluster;
 use kaf_core::k8s::{Credentials, cluster_entry, select_listener};
+use kaf_core::provider::k8s::discover_in;
 use kaf_k8s::access::{self, Permission};
 use kaf_k8s::{Auth, DiscoveredCluster, KubeContext, Listener, Scope};
 
@@ -59,7 +60,7 @@ async fn ls(ctx: &Ctx, a: LsArgs) -> anyhow::Result<()> {
     } else {
         Scope::Namespace(kube.namespace().to_string())
     };
-    let found = kaf_k8s::discover(&kube, &scope).await?;
+    let found = discover_in(&kube, std::slice::from_ref(&scope)).await?;
     for w in &found.warnings {
         eprintln!("warning: {w}");
     }
@@ -198,7 +199,7 @@ pub async fn add(ctx: &mut Ctx, a: AddArgs) -> anyhow::Result<()> {
     let context = kube.context().ok_or_else(|| {
         anyhow!("in-cluster configuration has no kube context name; use --context")
     })?;
-    let entry = cluster_entry(&cluster, listener, context, a.name.as_deref(), &creds)?;
+    let entry = linked_entry(ctx, &cluster, listener, context, a.name.as_deref(), &creds)?;
     for note in &entry.notes {
         eprintln!("note: {note}");
     }
@@ -230,6 +231,23 @@ pub async fn add(ctx: &mut Ctx, a: AddArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The entry `config add k8s` and the wizard save: today's entry plus the
+/// `source:` of the context's provider, as `clusters import` writes it, so
+/// `clusters sync` refreshes it; unlinked when another provider has the
+/// context's name.
+pub fn linked_entry(
+    ctx: &Ctx,
+    cluster: &DiscoveredCluster,
+    listener: &Listener,
+    context: &str,
+    name: Option<&str>,
+    creds: &Credentials,
+) -> anyhow::Result<kaf_core::k8s::Entry> {
+    let mut entry = cluster_entry(cluster, listener, context, name, creds)?;
+    entry.cluster.source = kaf_core::provider::k8s::link(&ctx.config, context, cluster);
+    Ok(entry)
+}
+
 /// Names every missing RBAC permission up front (RFC 0007): what the tunnel
 /// needs plus `get` on each Secret the entry references.
 pub async fn check_rbac(
@@ -252,12 +270,12 @@ pub async fn pick_cluster(
     ns_given: bool,
     name: Option<&str>,
 ) -> anyhow::Result<DiscoveredCluster> {
-    let local = kaf_k8s::discover(kube, &Scope::Namespace(kube.namespace().to_string())).await?;
+    let local = discover_in(kube, &[Scope::Namespace(kube.namespace().to_string())]).await?;
     let mut found = local.clusters;
     let mut warnings = local.warnings;
     let matches = |c: &DiscoveredCluster| name.is_none_or(|n| c.name == n);
     if !ns_given && !found.iter().any(matches) {
-        let all = kaf_k8s::discover(kube, &Scope::All).await?;
+        let all = discover_in(kube, &[Scope::All]).await?;
         found = all.clusters;
         warnings.extend(all.warnings);
     }

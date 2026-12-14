@@ -473,26 +473,33 @@ fn clusters_of_different_kinds_may_share_a_name() {
     let p = provider("context: prod-eu");
     let mut rp = strimzi();
     rp.source = Source::Redpanda;
-    let mut out = Discovery::default();
-    p.merge(
-        &mut out,
-        listing(vec![strimzi(), rp.clone()], &["w"]),
-        "prod-eu",
-    );
-    p.merge(&mut out, listing(vec![strimzi()], &[]), "prod-eu");
+    let mut found = kaf_k8s::Discovery::default();
+    merge(&mut found, listing(vec![strimzi(), rp.clone()], &["w"]));
+    merge(&mut found, listing(vec![strimzi()], &["w"]));
+    let out = p.discovery(found, "prod-eu");
     let kinds: Vec<&str> = out.clusters.iter().map(|d| d.kind.as_str()).collect();
     assert_eq!(kinds, ["strimzi", "redpanda"]);
     assert_eq!(out.warnings, ["w"]);
 
     let only = provider("{context: prod-eu, kinds: [redpanda]}");
-    let mut out = Discovery::default();
-    only.merge(
-        &mut out,
+    let out = only.discovery(
         listing(vec![strimzi(), rp.clone(), service()], &[]),
         "prod-eu",
     );
     let kinds: Vec<&str> = out.clusters.iter().map(|d| d.kind.as_str()).collect();
     assert_eq!(kinds, ["redpanda"]);
+    assert_eq!(
+        source("ctx", &rp),
+        ClusterSource {
+            provider: "ctx".into(),
+            id: "kafka/my-cluster".into(),
+            kind: "redpanda".into(),
+            extra: Mapping::new(),
+        }
+    );
+    let s = only.summary();
+    assert_eq!(s.identity, "context prod-eu, all namespaces");
+    assert_eq!(s.login, Some(Login::Delegated));
 
     // A Strimzi entry is not refreshed from the Redpanda cluster of its name.
     let s = saved(&p, &strimzi(), None);
@@ -505,4 +512,71 @@ fn clusters_of_different_kinds_may_share_a_name() {
         "prod-eu",
     );
     assert!(matches!(r, Ok(Refresh::Gone)));
+}
+
+#[test]
+fn hand_added_entries_link_to_the_provider_of_their_context() {
+    let cfg = |text: &str| crate::config::Config::parse(text).unwrap();
+    let d = strimzi();
+    let linked = |c: &crate::config::Config, ctx: &str| link(c, ctx, &d).map(|s| s.provider);
+    let none = cfg("clusters: []\n");
+    assert_eq!(linked(&none, "prod-eu").as_deref(), Some("prod-eu"));
+    let s = link(&none, "prod-eu", &d).unwrap();
+    assert_eq!(
+        (s.id.as_str(), s.kind.as_str()),
+        ("kafka/my-cluster", "strimzi")
+    );
+    // A configured provider of the context wins over the implicit one.
+    let eu = cfg(
+        "providers:\n- {name: other, type: k8s, context: dev}\n- {name: eu, type: k8s, context: prod-eu}\n",
+    );
+    assert_eq!(linked(&eu, "prod-eu").as_deref(), Some("eu"));
+    assert_eq!(linked(&eu, "staging").as_deref(), Some("staging"));
+    // The context's name is taken by a provider of another context or type.
+    let taken = cfg(
+        "providers:\n- {name: prod, type: k8s, context: prod-admin}\n- {name: acme, type: redpanda-cloud}\n",
+    );
+    assert_eq!(linked(&taken, "prod"), None);
+    assert_eq!(linked(&taken, "acme"), None);
+    assert_eq!(linked(&taken, "prod-admin").as_deref(), Some("prod"));
+
+    // A provider without context: follows the current context, even when it
+    // is named after it.
+    let floating = cfg("providers:
+- {name: prod-eu, type: k8s}
+- {name: mine, type: k8s, namespaces: [kafka]}
+");
+    let with = |ctx: &str, current: Option<&str>| {
+        provider_for_context_with(&floating, ctx, "kafka", current)
+    };
+    assert_eq!(with("prod-eu", Some("prod-eu")).as_deref(), Some("prod-eu"));
+    assert_eq!(with("dev", Some("dev")).as_deref(), Some("prod-eu"));
+    assert_eq!(with("dev", Some("other")).as_deref(), Some("dev"));
+    assert_eq!(with("prod-eu", None), None);
+    let pinned = cfg("providers:
+- {name: any, type: k8s}
+- {name: eu, type: k8s, context: dev}
+");
+    assert_eq!(
+        provider_for_context_with(&pinned, "dev", "kafka", Some("dev")).as_deref(),
+        Some("eu")
+    );
+
+    // Only a provider that discovers in the cluster's namespace owns it.
+    let scoped = cfg(
+        "providers:\n- {name: teams, type: k8s, context: prod, namespaces: [team-a]}\n- {name: all, type: k8s, context: prod}\n",
+    );
+    assert_eq!(
+        provider_for_context_with(&scoped, "prod", "team-a", None).as_deref(),
+        Some("teams")
+    );
+    assert_eq!(
+        provider_for_context_with(&scoped, "prod", "kafka", None).as_deref(),
+        Some("all")
+    );
+    let only = cfg("providers:\n- {name: teams, type: k8s, context: prod, namespaces: [team-a]}\n");
+    assert_eq!(
+        provider_for_context_with(&only, "prod", "kafka", None).as_deref(),
+        Some("prod")
+    );
 }

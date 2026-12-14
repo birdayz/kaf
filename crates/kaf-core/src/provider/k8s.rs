@@ -13,7 +13,7 @@ use serde_yaml_ng::{Mapping, Value};
 use super::{
     Caps, Delegated, Discovered, Discovery, Entry, EntryChoice, EntryCredentials, Error, Login,
     LoginFlow, Provider, ProviderConfig, ProviderType, Refresh, Result, SetupInput, Status,
-    TokenSource, refreshed,
+    Summary, TokenSource, refreshed,
 };
 use crate::config::{Cluster, ClusterSource};
 use crate::k8s::{Credentials, cluster_entry, select_listener};
@@ -245,12 +245,7 @@ impl K8sProvider {
     }
 
     fn source(&self, d: &DiscoveredCluster) -> ClusterSource {
-        ClusterSource {
-            provider: self.name.clone(),
-            id: source_id(d),
-            kind: d.source.as_str().into(),
-            extra: Mapping::new(),
-        }
+        source(&self.name, d)
     }
 
     fn build(
@@ -301,26 +296,24 @@ impl K8sProvider {
                 .map(|n| Scope::Namespace(n.clone()))
                 .collect()
         };
-        let mut out = Discovery::default();
-        for scope in &scopes {
-            let found = kaf_k8s::discover(&kube, scope)
-                .await
-                .map_err(|e| self.backend(e))?;
-            self.merge(&mut out, found, &context);
-        }
-        out.warnings.dedup();
-        Ok(out)
+        let found = discover_in(&kube, &scopes)
+            .await
+            .map_err(|e| self.backend(e))?;
+        Ok(self.discovery(found, &context))
     }
 
-    /// Adds the wanted kinds of one namespace listing. Clusters of different
-    /// kinds may share a name (e.g. a Strimzi and a Redpanda cluster).
-    fn merge(&self, out: &mut Discovery, found: kaf_k8s::Discovery, context: &str) {
-        out.warnings.extend(found.warnings);
-        for c in found.clusters {
-            let seen = |d: &Discovered| d.id == source_id(&c) && d.kind == c.source.as_str();
-            if self.wanted(&c) && !out.clusters.iter().any(seen) {
-                out.clusters.push(self.discovered(c, context));
-            }
+    /// The wanted kinds of a listing, as provider rows.
+    fn discovery(&self, found: kaf_k8s::Discovery, context: &str) -> Discovery {
+        let mut warnings = found.warnings;
+        warnings.dedup();
+        Discovery {
+            clusters: found
+                .clusters
+                .into_iter()
+                .filter(|c| self.wanted(c))
+                .map(|c| self.discovered(c, context))
+                .collect(),
+            warnings,
         }
     }
 
@@ -349,7 +342,7 @@ impl K8sProvider {
             })?;
         let context = self.refresh_context(saved)?;
         let kube = self.connect_to(&context).await?;
-        let found = kaf_k8s::discover(&kube, &Scope::Namespace(ns.to_string()))
+        let found = discover_in(&kube, &[Scope::Namespace(ns.to_string())])
             .await
             .map_err(|e| self.backend(e))?;
         refresh_from(self, saved, ns, name, &found, &context)
@@ -425,6 +418,99 @@ fn refresh_from(
         )));
     };
     Ok(refreshed(saved, &p.fresh(d, saved, context)?.cluster))
+}
+
+/// The Kafka clusters in `scopes` of `kube`, each once. Clusters of different
+/// kinds may share a name (e.g. a Strimzi and a Redpanda cluster). `kaf k8s ls`
+/// and the k8s provider's discovery share this.
+pub async fn discover_in(
+    kube: &KubeContext,
+    scopes: &[Scope],
+) -> kaf_k8s::Result<kaf_k8s::Discovery> {
+    let mut out = kaf_k8s::Discovery::default();
+    for scope in scopes {
+        merge(&mut out, kaf_k8s::discover(kube, scope).await?);
+    }
+    Ok(out)
+}
+
+fn merge(out: &mut kaf_k8s::Discovery, found: kaf_k8s::Discovery) {
+    out.warnings.extend(found.warnings);
+    for c in found.clusters {
+        let seen = |d: &DiscoveredCluster| {
+            d.namespace == c.namespace && d.name == c.name && d.source == c.source
+        };
+        if !out.clusters.iter().any(seen) {
+            out.clusters.push(c);
+        }
+    }
+}
+
+/// The `source:` block of an entry built for `d` by provider `provider`; for
+/// the implicit provider of a kube context, `provider` is the context name.
+pub fn source(provider: &str, d: &DiscoveredCluster) -> ClusterSource {
+    ClusterSource {
+        provider: provider.to_string(),
+        id: source_id(d),
+        kind: d.source.as_str().into(),
+        extra: Mapping::new(),
+    }
+}
+
+/// The provider an entry for a cluster in namespace `namespace` of kube
+/// context `context` belongs to, as `clusters import` would pick it: a
+/// configured k8s provider of that context, or one without `context:` while
+/// it is the current context, that discovers in the namespace; else the
+/// implicit provider named after the context. `None` when that name is
+/// taken by another provider.
+pub fn provider_for_context(
+    config: &crate::config::Config,
+    context: &str,
+    namespace: &str,
+) -> Option<String> {
+    let current = kaf_k8s::contexts().ok().and_then(|k| k.current);
+    provider_for_context_with(config, context, namespace, current.as_deref())
+}
+
+fn provider_for_context_with(
+    config: &crate::config::Config,
+    context: &str,
+    namespace: &str,
+    current: Option<&str>,
+) -> Option<String> {
+    let k8s = || {
+        config
+            .providers
+            .iter()
+            .filter(|p| p.type_id == TYPE_ID)
+            .filter_map(|p| {
+                K8sSettings::parse(&p.name, &p.settings)
+                    .ok()
+                    .map(|s| (p.name.clone(), s))
+            })
+            .filter(|(_, s)| s.namespaces.is_empty() || s.namespaces.iter().any(|n| n == namespace))
+    };
+    k8s()
+        .find(|(_, s)| s.context.as_deref() == Some(context))
+        .or_else(|| k8s().find(|(_, s)| s.context.is_none() && current == Some(context)))
+        .map(|(name, _)| name)
+        .or_else(|| {
+            config
+                .provider(context)
+                .is_none()
+                .then(|| context.to_string())
+        })
+}
+
+/// The `source:` block of an entry `config add k8s` or the wizard builds for
+/// `d` in kube context `context` ([`provider_for_context`]); `None` leaves
+/// the entry unlinked.
+pub fn link(
+    config: &crate::config::Config,
+    context: &str,
+    d: &DiscoveredCluster,
+) -> Option<ClusterSource> {
+    provider_for_context(config, context, &d.namespace).map(|p| source(&p, d))
 }
 
 /// [`Discovered::detail`] of the k8s type.
@@ -541,6 +627,14 @@ impl Provider for K8sProvider {
 
     fn credentials(&self) -> Option<Arc<dyn TokenSource>> {
         None
+    }
+
+    fn summary(&self) -> Summary {
+        Summary {
+            identity: self.identity(),
+            login: Some(Login::Delegated),
+            expires_at: None,
+        }
     }
 }
 
