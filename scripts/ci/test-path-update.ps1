@@ -7,7 +7,7 @@ $installer = Join-Path (Join-Path $PSScriptRoot '../..') 'packaging/install.ps1'
 $tokens = $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in @('Fail', 'Read-UserPath', 'Test-InstallPathEntry', 'Update-UserPath',
+foreach ($name in @('Fail', 'Read-UserPath', 'Test-InstallPathEntry', 'Test-RegistryValue', 'Test-PathSnapshot', 'Update-UserPath',
     'New-KafSibling', 'Set-KafExecutable', 'Restore-KafExecutable', 'Invoke-KafTransaction')) {
     $definitions = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
@@ -27,12 +27,14 @@ class RegistryKeyFixture {
     [int]$DeleteCalls
     [int]$ValueCount
     [scriptblock]$BeforeSet
+    [string]$SetFaultName
+    [bool]$MatchSetFaultName
     [scriptblock]$BeforeDelete
 
-    [object]GetValue([string]$name) { return $this.Values[$name] }
     [string[]]GetValueNames() { return @($this.Values.Keys) }
     [string]GetValueKind([string]$name) { return $this.Kinds[$name] }
     [object]GetValue([string]$name, [object]$fallback, [string]$options) {
+        if ($options -cne 'DoNotExpandEnvironmentNames') { throw 'Fixture requires raw registry reads.' }
         if (!$this.Values.ContainsKey($name)) { return $fallback }
         $snapshot = $this.Values[$name]
         if ($name -eq 'Path') {
@@ -47,10 +49,10 @@ class RegistryKeyFixture {
     }
     [void]SetValue([string]$name, [object]$value, [string]$kind) {
         $this.SetCalls++
-        if ($this.BeforeSet) {
+        if ($this.BeforeSet -and (-not $this.MatchSetFaultName -or $name -ceq $this.SetFaultName)) {
             $callback = $this.BeforeSet
             $this.BeforeSet = $null # Inject a single failure, not a failure of the rollback too.
-            & $callback
+            & $callback $name
         }
         $this.Values[$name] = $value
         $this.Kinds[$name] = $kind
@@ -85,8 +87,12 @@ class RegistryRootFixture {
 }
 
 function Assert-Equal($actual, $expected, [string]$what) {
-    if ($actual -cne $expected) { throw ("{0}: expected '{1}', got '{2}'." -f $what, $expected, $actual) }
+    $equal = if ($expected -is [string]) { [StringComparer]::Ordinal.Equals($actual, $expected) } else { $actual -ceq $expected }
+    if (-not $equal) { throw ("{0}: expected '{1}', got '{2}'." -f $what, $expected, $actual) }
 }
+
+# The transaction checks the file, but fixtures never execute their dummy binaries.
+function Get-KafVersion { return 'kaf fixture' }
 
 function Assert-Throws([scriptblock]$action, [string]$message) {
     try { $null = & $action } catch {
@@ -97,6 +103,11 @@ function Assert-Throws([scriptblock]$action, [string]$message) {
 }
 
 $InstallDir = 'C:\kaf test'
+$owners = [RegistryKeyFixture]::new()
+$owners.SetValue(('C:\caf' + [char]0x00e9), 'owned', 'String')
+Assert-Equal (Test-RegistryValue $owners ('c:\CAF' + [char]0x00e9)) $true 'owner name ignores case'
+Assert-Equal (Test-RegistryValue $owners ('C:\cafe' + [char]0x0301)) $false 'owner name preserves code units'
+
 $owners = [RegistryKeyFixture]::new()
 $key = [RegistryKeyFixture]::new()
 $key.Values['Path'] = 'original;;'
@@ -148,6 +159,33 @@ Assert-Equal $key.Kinds['Path'] 'String' 'owner write race: external PATH kind p
 Assert-Equal $owners.ValueCount 1 'owner write race: speculative created marker rolled back'
 Assert-Equal $owners.Values[$InstallDir] $InstallDir 'owner write race: final token owned'
 
+foreach ($race in @('unicode', 'kind', 'external owner')) {
+    $key = [RegistryKeyFixture]::new()
+    $owners = [RegistryKeyFixture]::new()
+    $original = 'C:\caf' + [char]0x00e9
+    $outside = 'C:\cafe' + [char]0x0301
+    if ($race -eq 'kind') { $original = $outside = '%USERPROFILE%\bin' }
+    if ($race -eq 'external owner') { $outside = "external;;$InstallDir" }
+    $kind = if ($race -eq 'kind') { 'ExpandString' } else { 'String' }
+    if ($race -ne 'external owner') { $key.SetValue('Path', $original, 'String') }
+    $key.SetCalls = 0
+    $owners.BeforeSet = {
+        $key.Values['Path'] = $outside
+        $key.Kinds['Path'] = $kind
+    }.GetNewClosure()
+    $append = $race -ne 'external owner'
+    $expected = if ($append) { "$outside;$InstallDir" } else { $outside }
+    Assert-Equal (Update-UserPath $key $owners) $append "$race race: PATH change status"
+    Assert-Equal $key.SetCalls ([int]$append) "$race race: no stale PATH write"
+    Assert-Equal $key.Values['Path'] $expected "$race race: raw external edit preserved"
+    Assert-Equal $key.Kinds['Path'] $kind "$race race: external kind preserved"
+    Assert-Equal $owners.ValueCount ([int]$append) "$race race: only actual appends are owned"
+    if (-not $append) {
+        Assert-Equal (Update-UserPath $key $owners -Remove) $false 'outside token cannot be uninstalled'
+        Assert-Equal $key.Values['Path'] $outside 'outside token remains after uninstall'
+    }
+}
+
 # An external writer appends a token just as kaf removes the last owned directory.
 $owners = [RegistryKeyFixture]::new()
 $key = [RegistryKeyFixture]::new()
@@ -190,6 +228,67 @@ foreach ($ambiguous in @($false, $true)) {
     Assert-Equal ([Convert]::ToBase64String($owners.Values[''])) ([Convert]::ToBase64String($defaultBytes)) 'unnamed value bytes preserved'
 }
 
+foreach ($foreign in @('named kind', 'named text', 'unnamed kind', 'unnamed text')) {
+    $key = [RegistryKeyFixture]::new()
+    $owners = [RegistryKeyFixture]::new()
+    $named = $foreign.StartsWith('named')
+    $name = if ($named) { $InstallDir } else { '' }
+    $value = if ($named) { $InstallDir } else { 'created' }
+    $kind = if ($foreign.EndsWith('kind')) { 'ExpandString' } else { 'String' }
+    if ($foreign -eq 'named text') { $value += '-foreign' }
+    if ($foreign -eq 'unnamed text') { $value = 'creat' + [char]0x00ad + 'ed' }
+    $owners.SetValue($name, $value, $kind)
+    $owners.SetCalls = 0
+    Assert-Throws { Update-UserPath $key $owners } 'unexpected kaf PATH ownership marker'
+    Assert-Equal ($owners.SetCalls + $owners.DeleteCalls + $key.SetCalls) 0 "$foreign - no writes on rejection"
+    $key.SetValue('Path', $InstallDir, 'ExpandString')
+    Assert-Equal (Update-UserPath $key $owners) $false "$foreign - already-present token is not adopted"
+    if (-not $named) { $owners.SetValue($InstallDir, $InstallDir, 'String') }
+    Assert-Equal (Update-UserPath $key $owners -Remove) (-not $named) "$foreign - only real ownership permits removal"
+    $expected = if ($named) { $InstallDir } else { '' }
+    Assert-Equal $key.Values['Path'] $expected "$foreign - raw PATH preserved or emptied"
+    Assert-Equal $key.Kinds['Path'] 'ExpandString' "$foreign - PATH kind unchanged"
+    Assert-Equal $owners.Values[$name] $value "$foreign - metadata preserved"
+    Assert-Equal $owners.Kinds[$name] $kind "$foreign - metadata kind preserved"
+}
+
+# A retry can refresh a stale directory marker using a different spelling.
+# If PATH cannot be written, restore the spelling and keep the original marker.
+$key = [RegistryKeyFixture]::new()
+$owners = [RegistryKeyFixture]::new()
+$owners.SetValue($InstallDir, $InstallDir.ToUpperInvariant(), 'String')
+$owners.SetValue('', 'created', 'String')
+$key.BeforeSet = { throw 'original PATH write failure' }
+Assert-Throws { Update-UserPath $key $owners } 'original PATH write failure'
+Assert-Equal $owners.Values[$InstallDir] $InstallDir.ToUpperInvariant() 'original owner spelling restored'
+Assert-Equal $owners.Values[''] 'created' 'pre-existing creation marker retained'
+Assert-Equal $key.ValueCount 0 'failed write leaves PATH absent'
+
+foreach ($rollbackFault in @('write', 'both', 'conflict')) {
+    $conflict = $rollbackFault -eq 'conflict'
+    $both = $rollbackFault -eq 'both'
+    $key = [RegistryKeyFixture]::new()
+    $owners = [RegistryKeyFixture]::new()
+    if ($conflict) {
+        $owners.BeforeSet = { $key.Values['Path'] = 'outside'; $key.Kinds['Path'] = 'String' }.GetNewClosure()
+    } else {
+        $key.BeforeSet = { throw 'original PATH write failure' }
+    }
+    $owners.BeforeDelete = {
+        param($name)
+        if ($both -or $name -eq $InstallDir) { throw 'simulated ownership undo failure' }
+    }.GetNewClosure()
+    $output = @(& {
+        $message = if ($conflict) { 'could not roll back kaf PATH ownership' } else { 'original PATH write failure' }
+        Assert-Throws { Update-UserPath $key $owners } $message
+    } 3>&1)
+    Assert-Equal $key.SetCalls ([int](-not $conflict)) 'failed undo: never retry a PATH write'
+    Assert-Equal $owners.DeleteCalls 2 'failed first undo does not prevent second undo'
+    Assert-Equal ($owners.Values.ContainsKey('')) $both 'creation marker survives only if its undo fails'
+    $warnings = @($output | Where-Object { $_ -is [Management.Automation.WarningRecord] -and $_.Message.Contains('Could not roll back') })
+    Assert-Equal $warnings.Count (1 + [int]$both) 'each failed undo warns'
+}
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ('kaf-path-test-' + [guid]::NewGuid().ToString('N'))
 try {
     $null = [IO.Directory]::CreateDirectory($work)
@@ -199,22 +298,35 @@ try {
     [IO.File]::WriteAllBytes($replacement, $newBytes)
     # Reproduce Windows error 1177: ReplaceFile moved the old executable to
     # the backup but failed before putting the staged replacement in place.
-    & {
+    foreach ($blocked in @($false, $true)) { & {
+        $recovery = @{ Backup = $null }
         function Set-KafExecutable($staged, $backup) {
             [IO.File]::Move($exe, $backup)
+            $recovery.Backup = $backup
+            if ($blocked) { $null = [IO.Directory]::CreateDirectory($exe) }
             throw [IO.IOException]::new('partial replacement')
         }
-        $InstallDir = Join-Path $work 'partial'
+        $InstallDir = Join-Path $work "partial $blocked"
         $null = [IO.Directory]::CreateDirectory($InstallDir)
         $exe = Join-Path $InstallDir 'kaf.exe'
         [IO.File]::WriteAllBytes($exe, $oldBytes)
         $registry = [RegistryRootFixture]::new()
-        Assert-Throws { Invoke-KafTransaction $registry $replacement } 'partial replacement'
-        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($oldBytes)) 'partial replacement: original restored'
-        Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) 1 'partial replacement: no leftover files'
+        if ($blocked) {
+            try {
+                $null = Invoke-KafTransaction $registry $replacement
+                throw 'Expected executable recovery failure.'
+            } catch {
+                if (!$recovery.Backup -or !$_.Exception.Message.Contains("recover the previous executable from $($recovery.Backup)")) { throw }
+            }
+        } else {
+            Assert-Throws { Invoke-KafTransaction $registry $replacement } 'partial replacement'
+        }
+        $survivingExe = if ($blocked) { $recovery.Backup } else { $exe }
+        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($survivingExe))) ([Convert]::ToBase64String($oldBytes)) 'partial replacement: original survives'
+        Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) (1 + [int]$blocked) 'partial replacement: no staged file'
         Assert-Equal $registry.Environment.SetCalls 0 'partial replacement: PATH untouched'
         Assert-Equal $registry.Owners.SetCalls 0 'partial replacement: ownership untouched'
-    }
+    } }
 
     foreach ($case in @('fresh install', 'replacement', 'uninstall', 'owner preflight')) {
         $remove = $case -eq 'uninstall'
@@ -273,6 +385,49 @@ try {
         Assert-Equal $owners.Values[$other] $other "$case - unrelated ownership preserved"
         if ($remove) { Assert-Equal $owners.Values[$InstallDir] $InstallDir "$case - existing ownership preserved" }
     }
+    foreach ($fault in @('owner write', 'marker write', 'fresh version', 'upgrade version')) {
+        $InstallDir = Join-Path $work $fault
+        $null = [IO.Directory]::CreateDirectory($InstallDir)
+        $exe = Join-Path $InstallDir 'kaf.exe'
+        $hadExe = $fault -ne 'fresh version'
+        if ($hadExe) { [IO.File]::WriteAllBytes($exe, $oldBytes) }
+        $registry = [RegistryRootFixture]::new()
+        $owners = $registry.Owners
+        $key = $registry.Environment
+        $failure = "simulated $fault failure"
+        if ($fault.EndsWith('write')) {
+            $owners.MatchSetFaultName = $true
+            $owners.SetFaultName = if ($fault -eq 'owner write') { $InstallDir } else { '' }
+            $owners.BeforeSet = {
+                param($name)
+                if ($name -eq '' -and $owners.Values[$InstallDir] -cne $InstallDir) { throw 'The directory owner must already be written.' }
+                throw [IO.IOException]::new($failure)
+            }.GetNewClosure()
+        }
+        & {
+            if ($fault.EndsWith('version')) {
+                function Get-KafVersion {
+                    Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'version check sees replacement'
+                    throw [IO.IOException]::new($failure)
+                }
+            }
+            Assert-Throws { Invoke-KafTransaction $registry $replacement } $failure
+        }
+        Assert-Equal ($key.SetCalls + $key.DeleteCalls) 0 "$fault - no PATH writes"
+        Assert-Equal $owners.ValueCount 0 "$fault - no leaked ownership"
+        if ($fault.EndsWith('version')) { Assert-Equal ($owners.SetCalls + $owners.DeleteCalls) 0 "$fault - before ownership writes" }
+        Assert-Equal ([IO.File]::Exists($exe)) $hadExe "$fault - original presence restored"
+        if ($hadExe) {
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($oldBytes)) "$fault - original bytes restored"
+        }
+        Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) ([int]$hadExe) "$fault - no leftover files"
+        $result = Invoke-KafTransaction $registry $replacement
+        Assert-Equal $result.PathChanged $true "$fault - retry updates PATH"
+        Assert-Equal $result.Version 'kaf fixture' "$fault - retry reports verified version"
+        Assert-Equal $key.Values['Path'] $InstallDir "$fault - retry installs PATH"
+        Assert-Equal $owners.Values[''] 'created' "$fault - retry records created PATH"
+    }
+
     # A sole token in an originally absent PATH takes the DeleteValue path, not SetValue.
     foreach ($failureAt in @('owner', 'marker', 'Path', 'ambiguous marker')) {
         $InstallDir = Join-Path $work "delete $failureAt"
@@ -280,7 +435,7 @@ try {
         $registry = [RegistryRootFixture]::new()
         $key = $registry.Environment
         $owners = $registry.Owners
-        Assert-Equal (Invoke-KafTransaction $registry $replacement) $true 'install into absent PATH'
+        Assert-Equal (Invoke-KafTransaction $registry $replacement).PathChanged $true 'install into absent PATH'
         Assert-Equal $owners.Values[''] 'created' 'install marks originally absent PATH'
 
         $ambiguous = $failureAt -eq 'ambiguous marker'
@@ -306,7 +461,9 @@ try {
         Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) "$failureAt failure: original exe bytes"
         Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) 1 "$failureAt failure: no leftover files"
 
-        Assert-Equal (Invoke-KafTransaction $registry -Remove) (-not $ambiguous) "$failureAt retry: changes PATH only if unique"
+        $result = Invoke-KafTransaction $registry -Remove
+        Assert-Equal $result.PathChanged (-not $ambiguous) "$failureAt retry: changes PATH only if unique"
+        Assert-Equal $result.Version $null "$failureAt retry: uninstall does not check version"
         if ($ambiguous) {
             Assert-Equal $key.Values['Path'] $original "$failureAt retry: duplicate PATH untouched"
         } else {

@@ -47,8 +47,9 @@ else
   printf '#!/bin/sh\necho "kaf 9.9.9 (windows-fake)"\n' > "$release/src/kaf.exe"
   want_version="Installed kaf 9.9.9 (windows-fake) to "
 fi
-chmod +x "$release/src/kaf.exe"
-python3 - "$release" "$tag" << 'EOF'
+pack_fixture() {
+  chmod +x "$release/src/kaf.exe"
+  python3 - "$release" "$1" << 'EOF'
 import hashlib, sys, zipfile
 release, tag = sys.argv[1:]
 name = f"kaf_{tag}_windows_amd64.zip"
@@ -60,6 +61,8 @@ with zipfile.ZipFile(f"{release}/{name}", "w", zipfile.ZIP_DEFLATED) as z:
 digest = hashlib.sha256(open(f"{release}/{name}", "rb").read()).hexdigest()
 open(f"{release}/SHA256SUMS", "w", newline="\n").write(f"{digest}  {name}\n")
 EOF
+}
+pack_fixture "$tag"
 rm -rf "$release/src"
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -106,7 +109,8 @@ if command -v cygpath > /dev/null 2>&1; then
       if (\$owners -and \$owners.ValueCount -gt 0 -and (
           -not \$environment -or \$environment.GetValueNames() -notcontains 'Path' -or
           (\$owners.GetValueNames() -contains '' -and
-           (\$owners.ValueCount -eq 1 -or \$owners.GetValue('') -cne 'created')))) {
+           (\$owners.ValueCount -eq 1 -or \$owners.GetValueKind('') -ne 'String' -or
+            -not [StringComparer]::Ordinal.Equals(\$owners.GetValue('', \$null, 'DoNotExpandEnvironmentNames'), 'created'))))) {
         throw 'Inconsistent kaf PATH ownership; run the installer tests in a disposable Windows account.'
       }
     } finally {
@@ -290,6 +294,87 @@ done
 out=$(run_ps "& '$ps_installer' -Version 9.9.9 -InstallDir '$ps_work/baretag' 2>&1") || { echo "$out" | head -c 1500; fail "a bare version must be accepted"; }
 grep -q "kaf v9.9.9 for windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "bare version not turned into a tag"; }
 echo "ok   release tag validation"
+
+# A valid archive can contain an executable that prints a plausible version
+# but exits unsuccessfully. Check both file rollback and the user PATH.
+mkdir -p "$release/src"
+if command -v cygpath > /dev/null 2>&1; then
+  cat > "$work/broken-version.cs" << 'EOF'
+class Program {
+    static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--version") return 43;
+        System.Console.WriteLine("kaf 9.9.8");
+        return 42;
+    }
+}
+EOF
+  ps_broken=$(ps_path "$release/src/kaf.exe")
+  out=$(run_ps "\$ErrorActionPreference = 'Stop';
+    \$csc = Join-Path \$env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe';
+    & \$csc /nologo /target:exe '/out:$ps_broken' '$ps_work/broken-version.cs';
+    if (\$LASTEXITCODE -ne 0) { exit 1 }") || fail "cannot compile the nonzero version fixture: $out"
+else
+  cat > "$release/src/kaf.exe" << 'EOF'
+#!/bin/sh
+[ "$1" = --version ] || exit 43
+echo "kaf 9.9.8"
+exit 42
+EOF
+fi
+bad_version=v9.9.8
+pack_fixture "$bad_version"
+# Prove the fixture launches and returns the intended nonzero code, not just
+# an error starting a shell script or invalid PE file.
+fixture_exe=$(ps_path "$release/src/kaf.exe")
+out=$(run_ps "\$ErrorActionPreference = 'Stop';
+  \$p = Start-Process -FilePath '$fixture_exe' -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput '$ps_work/probe.out';
+  if (\$p.ExitCode -ne 42 -or (Get-Content -LiteralPath '$ps_work/probe.out') -cne 'kaf 9.9.8') {
+    throw ('Bad version fixture: exit ' + \$p.ExitCode)
+  }") || fail "nonzero version fixture did not run: $out"
+
+path_state() {
+  run_ps "
+    \$ErrorActionPreference = 'Stop'
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') { return }
+    foreach (\$name in 'Environment', 'Software\Kaf\Installer\Path') {
+      \$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(\$name)
+      if (-not \$key) { continue }
+      try {
+        \$names = if (\$name -eq 'Environment') { 'Path' } else { \$key.GetValueNames() | Sort-Object }
+        foreach (\$value in \$names) {
+          if (\$key.GetValueNames() -contains \$value) {
+            ConvertTo-Json -Compress -InputObject @(
+              \$name, \$value, [string]\$key.GetValueKind(\$value),
+              \$key.GetValue(\$value, \$null, 'DoNotExpandEnvironmentNames'))
+          }
+        }
+      } finally { \$key.Dispose() }
+    }
+  "
+}
+cp "$work/$install_name/kaf.exe" "$work/previous.exe"
+state=$(path_state) || fail "cannot snapshot PATH ownership: $state"
+for target in broken-version "$install_name"; do
+  if out=$(run_ps "& '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$target' 2>&1"); then
+    fail "a nonzero version probe succeeded: $out"
+  fi
+  grep -qi 'version check failed' <<< "$(flat "$out")" || fail "wrong version failure: $out"
+  if grep -Eq '(^| )Installed |Added .* to your PATH' <<< "$(flat "$out")"; then
+    fail "a nonzero version probe reported success: $out"
+  fi
+  after=$(path_state) || fail "cannot read PATH ownership after failure: $after"
+  [ "$after" = "$state" ] || fail "a nonzero version probe changed PATH or ownership"
+  if [ "$target" = broken-version ]; then
+    [ ! -e "$work/$target/kaf.exe" ] || fail "failed fresh version probe left kaf.exe"
+  else
+    cmp -s "$work/previous.exe" "$work/$target/kaf.exe" || fail "failed upgrade did not restore the executable"
+  fi
+  if [ -d "$work/$target" ]; then
+    leftovers=$(find "$work/$target" -mindepth 1 ! -name kaf.exe -print)
+    [ -z "$leftovers" ] || fail "failed version probe left staged files: $leftovers"
+  fi
+done
+echo "ok   nonzero version probe rolls back fresh install and upgrade"
 
 # 5. Uninstall
 run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/$install_name' 2>&1" > /dev/null || fail "uninstall failed"

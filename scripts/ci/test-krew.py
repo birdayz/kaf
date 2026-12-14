@@ -114,6 +114,11 @@ with tempfile.TemporaryDirectory() as work:
     ]
     reject_manifest(bad, f"{selector(platform)}: selector must match only os and arch")
 
+    bad = copy.deepcopy(manifest)
+    platform = bad["spec"]["platforms"][0]
+    platform["selector"]["matchLabels"]["distribution"] = "ubuntu"
+    reject_manifest(bad, f"{selector(platform)}: selector must match only os and arch")
+
     for i, platform in enumerate(platforms):
         bad = copy.deepcopy(manifest)
         del bad["spec"]["platforms"][i]

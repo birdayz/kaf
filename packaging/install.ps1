@@ -61,10 +61,19 @@ if (-not $Uninstall -and [Environment]::OSVersion.Platform -eq 'Win32NT' -and $I
 }
 $exe = Join-Path $InstallDir 'kaf.exe'
 
+# Registry names are case insensitive. PowerShell's -contains also ignores
+# differences such as composed versus decomposed Unicode characters.
+function Test-RegistryValue($key, [string]$name) {
+    foreach ($valueName in $key.GetValueNames()) {
+        if ([StringComparer]::OrdinalIgnoreCase.Equals($valueName, $name)) { return $true }
+    }
+    return $false
+}
+
 # Preserve both the raw separators and literal %VARIABLE% references. The
 # Environment API expands REG_EXPAND_SZ when reading and writes REG_SZ.
 function Read-UserPath($key) {
-    if ($key.GetValueNames() -notcontains 'Path') { return [pscustomobject]@{ Value = $null; Kind = $null } }
+    if (-not (Test-RegistryValue $key 'Path')) { return [pscustomobject]@{ Value = $null; Kind = $null } }
     $kind = $key.GetValueKind('Path')
     if ($kind -notin 'String', 'ExpandString') { Fail 'unexpected user PATH registry type' }
     [pscustomobject]@{ Value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'); Kind = $kind }
@@ -81,16 +90,27 @@ function Test-InstallPathEntry([string]$entry, $kind) {
     } catch [ArgumentException], [NotSupportedException], [IO.PathTooLongException] { $false }
 }
 
+function Test-PathSnapshot($key, $state) {
+    $current = Read-UserPath $key
+    return $current.Kind -eq $state.Kind -and [StringComparer]::Ordinal.Equals($current.Value, $state.Value)
+}
+
 function Update-UserPath($key, $owners, [switch]$Remove) {
+    $ownerKey = 'HKCU\Software\Kaf\Installer\Path'
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         $state = Read-UserPath $key
         $entries = @()
         if ($null -ne $state.Kind) { $entries = $state.Value -split ';' }
-        $owned = if ($owners) { $owners.GetValue($InstallDir, $null, 'DoNotExpandEnvironmentNames') }
+        $hasOwner = $owners -and (Test-RegistryValue $owners $InstallDir)
+        $owned = $null
+        if ($hasOwner -and $owners.GetValueKind($InstallDir) -eq 'String') {
+            $value = $owners.GetValue($InstallDir, $null, 'DoNotExpandEnvironmentNames')
+            if ($value -is [string] -and [StringComparer]::OrdinalIgnoreCase.Equals($value, $InstallDir)) { $owned = $value }
+        }
         if ($Remove) {
-            if ($owned -isnot [string] -or -not [StringComparer]::OrdinalIgnoreCase.Equals($owned, $InstallDir)) { return $false }
+            if ($null -eq $owned) { return $false }
             $indices = @(for ($i = 0; $i -lt $entries.Count; $i++) {
-                if ([string]::Equals($entries[$i], $owned, [StringComparison]::Ordinal)) { $i }
+                if ([StringComparer]::Ordinal.Equals($entries[$i], $owned)) { $i }
             })
             if ($indices.Count -eq 1) {
                 $remaining = @(for ($i = 0; $i -lt $entries.Count; $i++) {
@@ -102,59 +122,88 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
                 if ([StringComparer]::OrdinalIgnoreCase.Equals($entry, $InstallDir) -or
                     (Test-InstallPathEntry $entry $state.Kind)) { return $false }
             }
+            if ($hasOwner -and $null -eq $owned) {
+                Fail "unexpected kaf PATH ownership marker for $InstallDir; inspect the value in $ownerKey or choose another directory"
+            }
         }
 
         # The mutex serializes kaf, not Registry Editor or other installers.
         # Recompute if an outside writer changed PATH during this calculation.
-        $current = Read-UserPath $key
-        if ($current.Kind -ne $state.Kind -or $current.Value -cne $state.Value) { continue }
-        $marker = $owners.GetValue('', $null, 'DoNotExpandEnvironmentNames')
-        $created = $marker -is [string] -and $marker -ceq 'created' -and $owners.GetValueKind('') -eq 'String'
+        if (-not (Test-PathSnapshot $key $state)) { continue }
+        $hasMarker = Test-RegistryValue $owners ''
+        $created = $hasMarker -and $owners.GetValueKind('') -eq 'String' -and
+            [StringComparer]::Ordinal.Equals($owners.GetValue('', $null, 'DoNotExpandEnvironmentNames'), 'created')
         $create = -not $Remove -and $null -eq $state.Kind
-        if ($create -and $null -ne $marker -and -not $created) { Fail 'unexpected kaf PATH ownership marker' }
-        $committed = $false
+        if ($create -and $hasMarker -and -not $created) {
+            Fail "unexpected kaf PATH ownership marker; inspect the default value in $ownerKey before retrying"
+        }
+        $failure = $null
+        $changedOwner = $changedMarker = $false
         try {
             # Update ownership first. Even a missing or duplicated token must
             # relinquish its marker, without changing PATH in those cases.
             if ($Remove) {
                 $owners.DeleteValue($InstallDir)
-                if ($created -and $owners.ValueCount -eq 1) { $owners.DeleteValue('') }
+                $changedOwner = $true
+                if ($created -and $owners.ValueCount -eq 1) {
+                    $owners.DeleteValue('')
+                    $changedMarker = $true
+                }
                 if ($indices.Count -ne 1) {
                     if ($indices.Count -gt 1) { Write-Warning 'Multiple identical user PATH entries; leaving them untouched.' }
-                    $committed = $true
                     return $false
                 }
             } else {
                 $owners.SetValue($InstallDir, $InstallDir, 'String')
-                if ($create) { $owners.SetValue('', 'created', 'String') }
+                $changedOwner = $true
+                if ($create -and -not $created) {
+                    $owners.SetValue('', 'created', 'String')
+                    $changedMarker = $true
+                }
             }
 
             # Another writer can run during the ownership updates. Recheck
             # immediately before writing PATH; registry reads and writes are
             # separate calls, so the final read/write pair is not atomic.
-            $current = Read-UserPath $key
-            if ($current.Kind -ne $state.Kind -or $current.Value -cne $state.Value) { continue }
-            if ($Remove) {
-                if ($remaining.Count -eq 0 -and $state.Kind -eq 'ExpandString' -and $created) {
-                    $key.DeleteValue('Path')
+            if (Test-PathSnapshot $key $state) {
+                if ($Remove) {
+                    if ($remaining.Count -eq 0 -and $state.Kind -eq 'ExpandString' -and $created) {
+                        $key.DeleteValue('Path')
+                    } else {
+                        $key.SetValue('Path', ($remaining -join ';'), $state.Kind)
+                    }
+                } elseif ($create) {
+                    $key.SetValue('Path', $InstallDir, 'ExpandString')
                 } else {
-                    $key.SetValue('Path', ($remaining -join ';'), $state.Kind)
+                    $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
                 }
-            } elseif ($create) {
-                $key.SetValue('Path', $InstallDir, 'ExpandString')
-            } else {
-                $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
+                return $true
             }
-            $committed = $true
-            return $true
-        } finally {
-            if (-not $committed) {
+        } catch { $failure = $_ }
+
+        # Undo each completed change independently. Only retry a PATH conflict
+        # if both undos succeeded; never hide a registry error behind an undo.
+        $undoFailed = $false
+        if ($changedOwner) {
+            try {
                 if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
                 else { $owners.SetValue($InstallDir, $owned, 'String') }
-                if ($created) { $owners.SetValue('', 'created', 'String') }
-                elseif ($create) { $owners.DeleteValue('', $false) }
+            } catch {
+                $undoFailed = $true
+                Write-Warning "Could not roll back the $InstallDir value in $ownerKey."
             }
         }
+        if ($changedMarker) {
+            try {
+                if ($created) { $owners.SetValue('', 'created', 'String') }
+                else { $owners.DeleteValue('', $false) }
+            } catch {
+                $undoFailed = $true
+                Write-Warning "Could not roll back the default value in $ownerKey."
+            }
+        }
+        if ($failure) { throw $failure }
+        if ($undoFailed) { Fail "could not roll back kaf PATH ownership; inspect $ownerKey before retrying" }
     }
     Fail 'user PATH kept changing; retry the operation'
 }
@@ -177,7 +226,27 @@ function Restore-KafExecutable($backup) {
     } catch { Fail "could not restore $exe; recover the previous executable from $backup" }
 }
 
-# Keep the old binary on the same volume until PATH and its ownership are recorded.
+# Windows PowerShell can expand brackets in a command path as wildcards.
+# Give Windows the literal filename, even if a sibling matches the pattern.
+function Get-KafVersion {
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        $versionText = & $exe --version
+        if ($LASTEXITCODE -ne 0) { Fail "version check failed for $exe" }
+        return $versionText
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $versionText = $process.StandardOutput.ReadToEnd().Trim()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { Fail "version check failed for $exe" }
+        return $versionText
+    } finally { $process.Dispose() }
+}
+
+# Keep the old binary until the new one runs and PATH and ownership are recorded.
 function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
     $key = $owners = $null
     $backup = $null
@@ -211,7 +280,8 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             } finally { [IO.File]::Delete($staged) }
         }
         try {
-            if ($registry) { Update-UserPath $key $owners -Remove:$Remove }
+            $versionText = if (-not $Remove) { Get-KafVersion }
+            $changed = $registry -and (Update-UserPath $key $owners -Remove:$Remove)
         } catch {
             if (-not $Remove) { [IO.File]::Delete($exe) }
             if ($backup) { Restore-KafExecutable $backup }
@@ -221,6 +291,7 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             try { [IO.File]::Delete($backup) } catch { Write-Warning "Could not remove backup $backup" }
             if ($Remove) { Write-Host "removed $exe" }
         }
+        return [pscustomobject]@{ PathChanged = $changed; Version = $versionText }
     } finally {
         if ($owners) { $owners.Dispose() }
         if ($key) { $key.Dispose() }
@@ -229,8 +300,7 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
 
 function Invoke-KafChange([string]$Source, [switch]$Remove) {
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
-        Invoke-KafTransaction $null $Source -Remove:$Remove
-        return
+        return (Invoke-KafTransaction $null $Source -Remove:$Remove).Version
     }
 
     # Initialize the notifier before reading PATH, then notify Explorer after releasing the lock.
@@ -248,16 +318,17 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
     try {
         try { $held = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { Fail 'another kaf installation is in progress; retry the operation' }
-        $changed = Invoke-KafTransaction ([Microsoft.Win32.Registry]::CurrentUser) $Source -Remove:$Remove
+        $transaction = Invoke-KafTransaction ([Microsoft.Win32.Registry]::CurrentUser) $Source -Remove:$Remove
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
-    if ($changed) {
+    if ($transaction.PathChanged) {
         $result = [IntPtr]::Zero
         [void][Kaf.Setup]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
         if (-not $Remove) { Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf." }
     }
+    return $transaction.Version
 }
 
 if ($Uninstall) {
@@ -335,26 +406,11 @@ try {
     if ($want -ne $got) { Fail "checksum mismatch for $name (expected $want, got $got)" }
 
     Expand-Archive -Path (Join-Path $tmp $name) -DestinationPath $tmp -Force
-    Invoke-KafChange -Source (Join-Path $tmp 'kaf.exe')
+    $installedVersion = Invoke-KafChange -Source (Join-Path $tmp 'kaf.exe')
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-# Windows PowerShell can expand brackets in a command path as wildcards.
-# Give Windows the literal filename, even if a sibling matches the pattern.
-if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
-    $start = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
-    $start.UseShellExecute = $false
-    $start.RedirectStandardOutput = $true
-    $process = [Diagnostics.Process]::Start($start)
-    try {
-        $installedVersion = $process.StandardOutput.ReadToEnd().Trim()
-        $process.WaitForExit()
-        if ($process.ExitCode -ne 0) { Fail "version check failed for $exe" }
-    } finally { $process.Dispose() }
-} else {
-    $installedVersion = & $exe --version
-}
 Write-Host "Installed $installedVersion to $InstallDir"
 Write-Host 'Next: kaf topics   (local broker on localhost:9092, no config needed)'
 Write-Host 'Uninstall: run this script with -Uninstall'

@@ -120,6 +120,9 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
 
 Running `release.yml` by hand (Actions → Release → Run workflow) is a dry run, even on a tag:
 it builds and renders, uploads everything as a workflow artifact, and signs and publishes nothing.
+Both dry runs and tag builds test the built Windows ZIP and user PATH on a disposable hosted runner.
+The regular Packaging workflow also tests the installers against a fake release, including Windows
+registry behavior, without building the release ZIP.
 
 Secrets, once: `HOMEBREW_TAP_GITHUB_TOKEN` (push access to `birdayz/homebrew-kaf`), `AUR_KEY` (the AUR
 account that maintains the three packages) and, optionally, the Apple secrets above. The Krew bot, the image
@@ -256,8 +259,8 @@ cargo-dist (RFC 0001's original plan) was considered but not used; a hand-writte
   binary needs a `lipo` step, and the desktop app (AppImage in an old-glibc container, dmg) is not a
   cargo-dist artifact at all. Each is a place where a generated, version-pinned workflow gets harder to
   read than the YAML here.
-- Run the `xtask` tests, installer fixtures and containerized AUR builds locally. Use a manual
-  [Release dry run](#cutting-a-release) for the real Windows ZIP and registry tests, which require
-  a disposable GitHub-hosted runner.
+- The hand-written workflow calls scripts and `xtask` commands that can be run independently of
+  a tag or draft release. That makes template rendering, installer fixtures, and containerized AUR
+  builds reproducible locally.
 - The cost is that we maintain the matrix and the scripts ourselves. If that becomes a burden, switching is
   mechanical: `dist init`, point `include` at the xtask output, and drop `release.yml`.
