@@ -16,9 +16,12 @@ INSTALL = "sh kaf-installer.sh --version v1.0.0"
 WINDOWS_INSTALL = r"""& {
     $ErrorActionPreference = 'Stop'
     $zip = 'kaf_v1.0.0_windows_amd64.zip'
-    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-    if ((Get-Content .\SHA256SUMS) -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
-    if (Test-Path .\kaf) { throw 'Choose a directory without a kaf folder' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $digest = $sha.ComputeHash([IO.File]::ReadAllBytes("$PWD\$zip"))
+    $hash = [BitConverter]::ToString($digest).Replace('-', '')
+    $sums = [IO.File]::ReadAllLines("$PWD\SHA256SUMS")
+    if ($sums -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
+    if ([IO.Directory]::Exists("$PWD\kaf")) { throw 'Choose a directory without a kaf folder' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory("$PWD\$zip", "$PWD\kaf")
     .\kaf\kaf.exe --version

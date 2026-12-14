@@ -1,6 +1,7 @@
 """Compare rendered manifests and exercise the release checker's failure paths."""
 
 import copy
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import yaml
 
 rendered, bot, tag, sums = sys.argv[1:]
 checker = Path(__file__).with_name("check-krew.py")
+gate = Path(__file__).with_name("krew_index.py")
 manifest = yaml.safe_load(Path(rendered).read_text(encoding="utf-8"))
 if manifest != yaml.safe_load(Path(bot).read_text(encoding="utf-8")):
     sys.exit("xtask and krew-release-bot rendered different manifests")
@@ -39,16 +41,66 @@ def rejects(path, checksums, expected):
         sys.exit(f"expected {expected!r}, got exit {result.returncode}: {result.stderr}")
 
 
-def mismatch(platform):
+def selector(platform):
     labels = platform["selector"]["matchLabels"]
+    return labels["os"], labels["arch"]
+
+
+def mismatch(platform):
     name = platform["uri"].rsplit("/", 1)[-1]
-    key = labels["os"], labels["arch"]
-    return f"{key}: checksum for {name} does not match SHA256SUMS"
+    return f"{selector(platform)}: checksum for {name} does not match SHA256SUMS"
 
 
 with tempfile.TemporaryDirectory() as work:
     altered = Path(work) / "kaf.yaml"
     incomplete = Path(work) / "SHA256SUMS"
+    output = Path(work) / "output"
+    result = subprocess.run(
+        [sys.executable, gate, "200", rendered],
+        env=dict(os.environ, GITHUB_OUTPUT=str(output)),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode or output.read_text(encoding="utf-8") != "indexed=true\n":
+        sys.exit(f"index gate rejected rendered plugin: exit {result.returncode}: {result.stderr}")
+
+    def reject_manifest(doc, expected, checksums=sums):
+        altered.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        rejects(altered, checksums, [expected])
+
+    other_tag = "v0.0.0-other" if tag != "v0.0.0-other" else "v0.0.0-wrong"
+    bad = copy.deepcopy(manifest)
+    bad["spec"]["version"] = other_tag
+    reject_manifest(bad, f"expected plugin version {tag}")
+    del bad["spec"]["version"]
+    reject_manifest(bad, f"expected plugin version {tag}")
+
+    bad = copy.deepcopy(manifest)
+    bad["spec"]["homepage"] += "/"
+    reject_manifest(bad, "expected Plugin/kaf with homepage https://github.com/birdayz/kaf")
+
+    bad = copy.deepcopy(manifest)
+    platform = bad["spec"]["platforms"][0]
+    name = platform["uri"].rsplit("/", 1)[-1]
+    platform["uri"] = platform["uri"].replace(f"/download/{tag}/", f"/download/{other_tag}/")
+    reject_manifest(bad, f"{selector(platform)}: expected archive {name} under {tag}, got {platform['uri']}")
+
+    bad = copy.deepcopy(manifest)
+    # Use an unshared archive so only the digest format is at issue.
+    platform = next(p for p in bad["spec"]["platforms"] if selector(p) == ("linux", "amd64"))
+    platform["sha256"] = "z" * 64
+    name = platform["uri"].rsplit("/", 1)[-1]
+    incomplete.write_text(
+        "\n".join(f"{platform['sha256']}  {name}" if line.split()[1] == name else line for line in lines) + "\n",
+        encoding="utf-8",
+    )
+    reject_manifest(bad, f"{selector(platform)}: sha256 missing or invalid", incomplete)
+
+    bad = copy.deepcopy(manifest)
+    platform = bad["spec"]["platforms"][0]
+    bad["spec"]["platforms"].append(platform.copy())
+    reject_manifest(bad, f"{selector(platform)}: duplicate platform entry")
+
     for i, platform in enumerate(platforms):
         bad = copy.deepcopy(manifest)
         changed = bad["spec"]["platforms"][i]
@@ -59,11 +111,15 @@ with tempfile.TemporaryDirectory() as work:
 
         bad = copy.deepcopy(manifest)
         changed = bad["spec"]["platforms"][i]
-        next(mapping for mapping in changed["files"] if mapping["from"] == changed["bin"])["to"] = "elsewhere"
-        altered.write_text(yaml.safe_dump(bad), encoding="utf-8")
-        result = check(altered, sums)
-        if result.returncode != 1 or "files should map" not in result.stderr:
-            sys.exit(f"incorrect file destination accepted: exit {result.returncode}: {result.stderr}")
+        executable = next(m for m in changed["files"] if m["from"] == changed["bin"])
+        changed["files"].append(executable.copy())
+        mappings = [(m["from"], m["to"]) for m in changed["files"]]
+        prefix = f"{selector(platform)}: files should map {changed['bin']} and LICENSE to ., got "
+        reject_manifest(bad, prefix + str(mappings))
+        changed["files"].pop()
+        executable["to"] = "elsewhere"
+        mappings = [(m["from"], m["to"]) for m in changed["files"]]
+        reject_manifest(bad, prefix + str(mappings))
 
     for uri in {platform["uri"] for platform in platforms}:
         name = uri.rsplit("/", 1)[-1]
@@ -73,4 +129,4 @@ with tempfile.TemporaryDirectory() as work:
         )
         rejects(rendered, incomplete, [mismatch(p) for p in platforms if p["uri"] == uri])
 
-print("Krew manifests match; all platform checksum and file-mapping controls passed")
+print("Krew manifests match; index identity and negative manifest checks passed")

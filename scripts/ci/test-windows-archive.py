@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import csv
 from functools import partial
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -35,11 +36,21 @@ if ($env:KAF_TEST_ACTION -eq 'download') {
     }
     return
 }
-if ($env:KAF_TEST_ACTION -eq 'uninstall') {
-    & $download -Uninstall -InstallDir $env:KAF_TEST_INSTALL_DIR
-    return
+try {
+    if ($env:KAF_TEST_ACTION -eq 'uninstall') {
+        & $download -Uninstall -InstallDir $env:KAF_TEST_INSTALL_DIR 3>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.WarningRecord]) {
+                [Console]::Error.WriteLine($_.Message)
+            } else { $_ }
+        }
+        return
+    }
+    & $download -Version $env:KAF_TEST_TAG -InstallDir $env:KAF_TEST_INSTALL_DIR
+} catch {
+    # Assert the original message, not PowerShell's width-dependent rendering.
+    [Console]::Error.WriteLine($_.Exception.Message)
+    throw
 }
-& $download -Version $env:KAF_TEST_TAG -InstallDir $env:KAF_TEST_INSTALL_DIR
 if ($env:KAF_TEST_ACTION -eq 'smoke') {
     $exe = Join-Path $env:KAF_TEST_INSTALL_DIR 'kaf.exe'
     $version = (& $exe --version) -join ' '
@@ -98,7 +109,7 @@ def preserve_user_path():
 
 
 @contextmanager
-def path_notifications():
+def path_notifications(read_path):
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -133,7 +144,10 @@ def path_notifications():
     @proc
     def receive(hwnd, message, wparam, lparam):
         if message == 0x1a and lparam and c.wstring_at(lparam) == 'Environment':
-            messages.put(None)
+            try:
+                messages.put(read_path())
+            except OSError as error:
+                messages.put(error)
         return user32.DefWindowProcW(hwnd, message, wparam, lparam)
 
     def listen():
@@ -211,6 +225,82 @@ def serve_release(directory):
             thread.join()
 
 
+@contextmanager
+def hold_path_mutex():
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    identity = subprocess.check_output(['whoami.exe', '/user', '/fo', 'csv', '/nh'],
+                                       text=True, errors='replace', timeout=10)
+    sid = next(csv.reader(identity.strip().splitlines()))[1]
+    if not re.fullmatch(r'S-\d+(?:-\d+)+', sid):
+        raise AssertionError('Could not determine the runner user SID')
+    kernel32 = c.WinDLL('kernel32', use_last_error=True)
+    for name, result, args in [
+        ('CreateMutexW', w.HANDLE, [w.LPVOID, w.BOOL, w.LPCWSTR]),
+        ('WaitForSingleObject', w.DWORD, [w.HANDLE, w.DWORD]),
+        ('ReleaseMutex', w.BOOL, [w.HANDLE]),
+        ('CloseHandle', w.BOOL, [w.HANDLE]),
+    ]:
+        function = getattr(kernel32, name)
+        function.restype, function.argtypes = result, args
+    handle = kernel32.CreateMutexW(None, False, rf'Global\kaf-installer-path-{sid}')
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    try:
+        waited = kernel32.WaitForSingleObject(handle, 5000)
+        if waited not in (0, 0x80):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+            raise AssertionError(f'Could not acquire the installer mutex: {waited:#x}')
+        try:
+            yield
+        finally:
+            if not kernel32.ReleaseMutex(handle):
+                raise c.WinError(c.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@contextmanager
+def preserve_path_owners(targets):
+    import winreg
+
+    names = ['', *(str(target) for target in targets)]
+    path = r'Software\Kaf\Installer\Path'
+
+    def snapshot():
+        values = {}
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path)
+        except FileNotFoundError:
+            return values
+        with key:
+            for name in names:
+                try:
+                    values[name] = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    pass
+        return values
+
+    original = snapshot()
+
+    def unchanged(action):
+        actual = snapshot()
+        if actual != original:
+            raise AssertionError(f'{action}: PATH ownership changed: {actual!r}, expected {original!r}')
+
+    try:
+        yield unchanged
+    finally:
+        actual = snapshot()
+        if actual != original:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+                for name in actual.keys() - original.keys():
+                    winreg.DeleteValue(key, name)
+                for name, (value, kind) in original.items():
+                    if actual.get(name) != (value, kind):
+                        winreg.SetValueEx(key, name, 0, kind, value)
+
+
 def test_shell(shell, directory, env):
     import winreg
 
@@ -219,16 +309,17 @@ def test_shell(shell, directory, env):
     command = [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
                '-Command', POWERSHELL]
 
-    def run(action, install_dir=directory, *, diagnostic=None, parallel=False):
+    def run(action, install_dir=directory, *, diagnostic=None, warning=None, parallel=False):
         location = env['KAF_BASE_URL'] + ('/parallel' if parallel else '')
-        result = subprocess.run(command, cwd=directory, check=diagnostic is None, timeout=180,
+        result = subprocess.run(command, cwd=directory, check=not (diagnostic or warning), timeout=180,
                                 env=dict(env, KAF_TEST_ACTION=action, KAF_BASE_URL=location,
                                          KAF_TEST_INSTALL_DIR=str(install_dir)),
-                                capture_output=diagnostic is not None, text=True, errors='replace')
-        if diagnostic is not None:
+                                capture_output=bool(diagnostic or warning), text=True, errors='replace')
+        expected = diagnostic or warning
+        if expected:
             output = result.stdout + result.stderr
-            if not result.returncode or diagnostic not in output:
-                raise AssertionError(f'Expected {diagnostic!r}, got exit {result.returncode}: {output}')
+            if bool(result.returncode) != bool(diagnostic) or expected not in output:
+                raise AssertionError(f'Expected {expected!r}, got exit {result.returncode}: {output}')
 
     def installed_bytes(install_dir):
         if sha256(install_dir / 'kaf.exe') != env['KAF_TEST_EXE_HASH']:
@@ -240,20 +331,39 @@ def test_shell(shell, directory, env):
     sentinel = shared / 'other-tool.txt'
     sentinel.write_text('leave me alone', encoding='utf-8')
     plain = (r';C:\Tools;;C:\Tools;', winreg.REG_SZ)
-    fixtures = [
-        ('expandable', (r';%USERPROFILE%\bin;;%LOCALAPPDATA%\Tools;', winreg.REG_EXPAND_SZ)),
-        ('plain', plain),
-        ('empty', ('', winreg.REG_SZ)),
-        ('missing', None),
-        ('shared', (f'{shared};;{shared};', winreg.REG_SZ)),
+    env['KAF_TEST_PATH_TARGET'] = str(shared)
+    alias = r'"%KAF_TEST_PATH_TARGET%\"'
+    shared_fixtures = [
+        ('shared-single', (str(shared), winreg.REG_SZ), True),
+        ('shared-duplicates', (f'{shared};;{shared};', winreg.REG_SZ), True),
+        ('shared-expandable', (alias, winreg.REG_EXPAND_SZ), True),
+        ('shared-literal', (alias, winreg.REG_SZ), False),
+        ('shared-relative', (shared.name, winreg.REG_SZ), False),
     ]
-    with path_notifications() as messages, preserve_user_path() as (read, seed):
+    fixtures = [
+        (label, before, directory / 'nested path' / label, False)
+        for label, before in [
+            ('expandable', (r';%USERPROFILE%\bin;;%LOCALAPPDATA%\Tools;', winreg.REG_EXPAND_SZ)),
+            ('plain', plain),
+            ('empty', ('', winreg.REG_SZ)),
+            ('missing', None),
+        ]
+    ] + [(label, before, shared, existing) for label, before, existing in shared_fixtures]
+    first, second, duplicated, blocked = (directory / name for name in (
+        'concurrent A', 'concurrent B', 'duplicated after install', 'contended install'))
+    bracketed = directory / 'literal [ab]'
+    targets = {target for _, _, target, _ in fixtures} | {first, second, duplicated, blocked,
+                                                         bracketed, directory / 'unsupported',
+                                                         directory / '%USERNAME%'}
+    with (preserve_user_path() as (read, seed),
+          path_notifications(read) as messages,
+          preserve_path_owners(sorted(targets)) as owners_unchanged):
         def same_path(expected, action):
             actual = read()
             if actual != expected:
                 raise AssertionError(f'{action}: raw PATH {actual!r}, expected {expected!r}')
 
-        def notified(action, install_dir):
+        def notified(action, install_dir, expected):
             # Discard earlier notifications before observing this operation.
             while True:
                 try:
@@ -262,48 +372,118 @@ def test_shell(shell, directory, env):
                     break
             run(action, install_dir)
             try:
-                messages.get(timeout=10)
+                observed = messages.get(timeout=10)
             except Empty:
                 raise AssertionError(f'{action}: no WM_SETTINGCHANGE for Environment') from None
+            if isinstance(observed, Exception):
+                raise observed
+            if observed != expected:
+                raise AssertionError(f'{action}: notification saw raw PATH {observed!r}, expected {expected!r}')
 
-        for label, before in fixtures:
+        for label, before, target, existing in fixtures:
             print(f'PATH fixture: {label}', flush=True)
             seed(before)
-            target = shared if label == 'shared' else directory / 'nested path' / label
-            expected = before if label == 'shared' else (
+            # PowerShell resolves the relative argument from the test's cwd;
+            # it must not confuse it with the relative token in PATH.
+            argument = Path(target.name) if label == 'shared-relative' else target
+            expected = before if existing else (
                 (str(target), winreg.REG_EXPAND_SZ) if before is None
                 else (f'{before[0]};{target}', before[1]))
             if label == 'expandable':
-                notified('smoke', target)
+                notified('smoke', target, expected)
             else:
-                run('install', target)
+                run('install', argument)
             installed_bytes(target)
             same_path(expected, f'{label} install')
-            run('install', target)
+            run('install', argument)
             installed_bytes(target)
             same_path(expected, f'{label} reinstall')
             if label == 'expandable':
-                notified('uninstall', target)
+                notified('uninstall', target, before)
             else:
-                run('uninstall', target)
+                run('uninstall', argument)
             if (target / 'kaf.exe').exists():
                 raise AssertionError(f'{label}: uninstall left kaf.exe behind')
             same_path(before, f'{label} uninstall')
+            owners_unchanged(f'{label} uninstall')
+            if label == 'missing':
+                user_readded = (str(target), winreg.REG_EXPAND_SZ)
+                seed(user_readded)
+                run('uninstall', target)
+                same_path(user_readded, 'uninstall after user re-added the former token')
+                owners_unchanged('uninstall after user re-added the former token')
         if sentinel.read_text(encoding='utf-8') != 'leave me alone':
             raise AssertionError('Uninstall modified a shared directory’s unrelated file')
 
         for before, dest, diagnostic in [
             (plain, 'split;entry', 'without semicolons'),
+            ((r'%USERPROFILE%\bin', winreg.REG_EXPAND_SZ), '%USERNAME%', 'without %VARIABLE%'),
+            (None, '%USERNAME%', 'without %VARIABLE%'),
             ((42, winreg.REG_DWORD), 'unsupported', 'unexpected user PATH registry type'),
         ]:
             seed(before)
             run('install', directory / dest, diagnostic=diagnostic)
             same_path(before, dest)
+            owners_unchanged(dest)
             if (directory / dest / 'kaf.exe').exists():
                 raise AssertionError(f'{dest}: rejected installation left an executable')
 
+        # Install through a relative spelling with a trailing separator,
+        # then uninstall through the canonical absolute path, not a glob.
+        sibling = bracketed.with_name('literal a')
+        sibling.mkdir()
+        sibling_exe = sibling / 'kaf.exe'
+        sibling_exe.write_bytes(b'other kaf binary')
         seed(plain)
-        first, second = (directory / name for name in ('concurrent A', 'concurrent B'))
+        run('install', bracketed.name + '\\')
+        installed_bytes(bracketed)
+        same_path((f'{plain[0]};{bracketed}', plain[1]), 'bracketed install')
+        run('uninstall', bracketed)
+        if (bracketed / 'kaf.exe').exists() or sibling_exe.read_bytes() != b'other kaf binary':
+            raise AssertionError('Uninstall did not remove only the literal bracketed executable')
+        same_path(plain, 'bracketed uninstall')
+        owners_unchanged('bracketed uninstall')
+
+        run('install', r'HKCU:\Environment', diagnostic='choose a filesystem install directory')
+        same_path(plain, 'non-filesystem install directory')
+        owners_unchanged('non-filesystem install directory')
+
+        # Simulate another PATH editor copying the token that kaf appended.
+        seed(plain)
+        run('install', duplicated)
+        installed_bytes(duplicated)
+        single = (f'{plain[0]};{duplicated}', plain[1])
+        same_path(single, 'install before user duplication')
+        doubled = (f'{single[0]};{duplicated}', single[1])
+        seed(doubled)
+        run('uninstall', duplicated, warning='Multiple identical user PATH entries')
+        same_path(doubled, 'ambiguous removal')
+        if (duplicated / 'kaf.exe').exists():
+            raise AssertionError('Ambiguous PATH removal left kaf.exe behind')
+        owners_unchanged('ambiguous removal')
+        seed(single)
+        run('uninstall', duplicated)
+        same_path(single, 'uninstall after user kept just one token')
+        owners_unchanged('uninstall after user kept just one token')
+
+        seed(plain)
+        # Hold the same OS mutex longer than the installer's bounded wait.
+        # A scheduler that happens to serialize the HTTP case cannot hide
+        # the removal of real mutual exclusion here.
+        with hold_path_mutex():
+            run('install', blocked, diagnostic='another kaf installation is in progress')
+            same_path(plain, 'contended installation')
+            if (blocked / 'kaf.exe').exists():
+                raise AssertionError('Contended installation wrote kaf.exe')
+            owners_unchanged('contended installation')
+        run('install', blocked)
+        installed_bytes(blocked)
+        same_path((f'{plain[0]};{blocked}', plain[1]), 'install after releasing mutex')
+        run('uninstall', blocked)
+        same_path(plain, 'uninstall after releasing mutex')
+        owners_unchanged('uninstall after releasing mutex')
+
+        seed(plain)
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(run, 'install', target, parallel=True) for target in (first, second)]
             for job in jobs:
@@ -317,6 +497,7 @@ def test_shell(shell, directory, env):
         same_path((f'{plain[0]};{second}', plain[1]), 'first concurrent uninstall')
         run('uninstall', second)
         same_path(plain, 'second concurrent uninstall')
+        owners_unchanged('second concurrent uninstall')
         if any((target / 'kaf.exe').exists() for target in (first, second)):
             raise AssertionError('Uninstall left a concurrently installed kaf.exe behind')
 
@@ -340,7 +521,9 @@ def main():
                KAF_TEST_EXE_HASH=sha256(args.exe), NO_PROXY='127.0.0.1')
 
     with TemporaryDirectory(prefix='kaf archive test ') as temp:
-        work = Path(temp)
+        # Windows TEMP can contain an 8.3 alias (RUNNER~1). Use the same long
+        # name as the installer without normalizing any pre-existing PATH token.
+        work = Path(temp).resolve(strict=True)
         release = work / 'release'
         release.mkdir()
         shutil.copyfile(archive, release / archive.name)

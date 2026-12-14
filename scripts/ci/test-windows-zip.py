@@ -33,6 +33,15 @@ def main():
             raise AssertionError(f"expected rejection before extraction: {bad}")
         digest = hashlib.sha256((work / name).read_bytes()).hexdigest()
         sums.write_text(f"{digest}  {name}\n", encoding="ascii")
+        dest.mkdir()
+        sentinel = dest / "keep.txt"
+        sentinel.write_bytes(b"unrelated")
+        collision = subprocess.run(cmd, cwd=work, capture_output=True, timeout=30)
+        if (collision.returncode == 0 or b"Choose a directory without a kaf folder" not in collision.stderr
+                or list(dest.iterdir()) != [sentinel] or sentinel.read_bytes() != b"unrelated"):
+            raise AssertionError(f"expected to leave an existing directory alone: {collision}")
+        sentinel.unlink()
+        dest.rmdir()
         output = subprocess.check_output(cmd, cwd=work, timeout=30)
         if b"curl " not in output or (dest / "kaf.exe").read_bytes() != exe.read_bytes():
             raise AssertionError(f"expected the fixture executable, got {output!r}")

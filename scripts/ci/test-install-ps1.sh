@@ -16,11 +16,19 @@ pwsh=${PWSH:-pwsh}
 work=$(mktemp -d)
 server_pid=""
 latest_pid=""
+cleanup_path=false
 cleanup() {
+  local status=$?
+  trap - EXIT
   [ -z "${flaky_pid:-}" ] || kill "$flaky_pid" 2> /dev/null || true
   [ -z "$latest_pid" ] || kill "$latest_pid" 2> /dev/null || true
   [ -z "$server_pid" ] || kill "$server_pid" 2> /dev/null || true
-  rm -rf "$work"
+  if "$cleanup_path" && ! clean_windows_path; then
+    echo "FAIL: Windows fixture PATH cleanup failed for $ps_work" >&2
+    status=1
+  fi
+  rm -rf -- "$work" || status=1
+  exit "$status"
 }
 trap cleanup EXIT
 ps_work=$(ps_path "$work")
@@ -63,6 +71,51 @@ for _ in $(seq 50); do curl -fsS "$KAF_BASE_URL/SHA256SUMS" > /dev/null 2>&1 && 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # shellcheck disable=SC2086  # $pwsh may be a command with arguments
 run_ps() { $pwsh -NoProfile -NonInteractive -Command "if (\$PSStyle) { \$PSStyle.OutputRendering = 'PlainText' }; $1" 2>&1; }
+
+# Let the installer undo its own exact PATH tokens; never restore a user PATH
+# snapshot over concurrent edits. Restrict cleanup to owned children of this run.
+clean_windows_path() {
+  run_ps "
+    \$ErrorActionPreference = 'Stop'
+    \$owners = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Kaf\Installer\Path')
+    if (-not \$owners) { return }
+    \$failed = \$false
+    try {
+      foreach (\$dir in Get-ChildItem -LiteralPath '$ps_work' -Directory -Force) {
+        \$name = \$dir.FullName
+        if (\$owners.GetValueNames() -notcontains \$name) { continue }
+        try {
+          & '$ps_installer' -Uninstall -InstallDir \$name
+          if (\$owners.GetValueNames() -contains \$name) { throw 'installer did not remove the fixture owner' }
+        } catch { Write-Warning \$_; \$failed = \$true }
+      }
+    } finally { \$owners.Dispose() }
+    if (\$failed) { exit 1 }
+  "
+}
+
+if command -v cygpath > /dev/null 2>&1; then
+  # Inconsistent ownership metadata can make an absent PATH round trip lossy,
+  # or make uninstall remove an existing default value that is not its marker.
+  run_ps "
+    \$ErrorActionPreference = 'Stop'
+    \$hkcu = [Microsoft.Win32.Registry]::CurrentUser
+    \$owners = \$hkcu.OpenSubKey('Software\Kaf\Installer\Path')
+    \$environment = \$hkcu.OpenSubKey('Environment')
+    try {
+      if (\$owners -and \$owners.ValueCount -gt 0 -and (
+          -not \$environment -or \$environment.GetValueNames() -notcontains 'Path' -or
+          (\$owners.GetValueNames() -contains '' -and
+           (\$owners.ValueCount -eq 1 -or \$owners.GetValue('') -cne 'created')))) {
+        throw 'Inconsistent kaf PATH ownership; run the installer tests in a disposable Windows account.'
+      }
+    } finally {
+      if (\$owners) { \$owners.Dispose() }
+      if (\$environment) { \$environment.Dispose() }
+    }
+  " || fail 'cannot safely test Windows PATH ownership'
+  cleanup_path=true
+fi
 
 # Windows consoles wrap and decorate (" | ") error text; match against one flattened line.
 flat() { tr '\r\n|' '   ' <<< "$1" | tr -s ' '; }

@@ -56,6 +56,9 @@ if ($provider.Name -ne 'FileSystem') { Fail 'choose a filesystem install directo
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 if ($InstallDir -ne [IO.Path]::GetPathRoot($InstallDir)) { $InstallDir = $InstallDir.TrimEnd([char[]]'\/') }
 if ($InstallDir.Contains(';')) { Fail 'choose an install directory without semicolons for PATH' }
+if (-not $Uninstall -and [Environment]::OSVersion.Platform -eq 'Win32NT' -and $InstallDir -match '%[^%]+%') {
+    Fail 'choose an install directory without %VARIABLE% references; Windows can expand them in PATH'
+}
 $exe = Join-Path $InstallDir 'kaf.exe'
 
 # Preserve both the raw separators and literal %VARIABLE% references. The
@@ -78,79 +81,122 @@ function Test-InstallPathEntry([string]$entry, $kind) {
     } catch [ArgumentException], [NotSupportedException], [IO.PathTooLongException] { $false }
 }
 
-function Update-UserPath($key, [switch]$Remove) {
-    # This per-user state lives outside the install directory, which may be shared.
-    # Values are the exact token appended by kaf, keyed by absolute install directory.
-    $registry = [Microsoft.Win32.Registry]::CurrentUser
-    $ownerKey = 'Software\Kaf\Installer\Path'
-    $owners = $registry.OpenSubKey($ownerKey, $true)
-    try {
-        for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            $state = Read-UserPath $key
-            $entries = @()
-            if ($null -ne $state.Kind) { $entries = $state.Value -split ';' }
-            $owned = if ($owners) { $owners.GetValue($InstallDir, $null, 'DoNotExpandEnvironmentNames') }
-            if ($Remove) {
-                if ($owned -isnot [string] -or -not [StringComparer]::OrdinalIgnoreCase.Equals($owned, $InstallDir)) { return $false }
-                $indices = @(for ($i = 0; $i -lt $entries.Count; $i++) {
-                    if ([string]::Equals($entries[$i], $owned, [StringComparison]::Ordinal)) { $i }
-                })
-                if ($indices.Count -ne 1) {
-                    if ($indices.Count -gt 1) { Write-Warning 'Multiple identical user PATH entries; leaving them untouched.' }
-                    $owners.DeleteValue($InstallDir)
-                    if ($owners.ValueCount -eq 1) { $owners.DeleteValue('', $false) }
-                    return $false
-                }
-                $remaining = @(for ($i = 0; $i -lt $entries.Count; $i++) {
-                    if ($i -ne $indices[0]) { $entries[$i] }
-                })
-            } else {
-                foreach ($entry in $entries) {
-                    if ([StringComparer]::OrdinalIgnoreCase.Equals($entry, $InstallDir) -or
-                        (Test-InstallPathEntry $entry $state.Kind)) { return $false }
-                }
+function Update-UserPath($key, $owners, [switch]$Remove) {
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $state = Read-UserPath $key
+        $entries = @()
+        if ($null -ne $state.Kind) { $entries = $state.Value -split ';' }
+        $owned = if ($owners) { $owners.GetValue($InstallDir, $null, 'DoNotExpandEnvironmentNames') }
+        if ($Remove) {
+            if ($owned -isnot [string] -or -not [StringComparer]::OrdinalIgnoreCase.Equals($owned, $InstallDir)) { return $false }
+            $indices = @(for ($i = 0; $i -lt $entries.Count; $i++) {
+                if ([string]::Equals($entries[$i], $owned, [StringComparison]::Ordinal)) { $i }
+            })
+            if ($indices.Count -ne 1) {
+                if ($indices.Count -gt 1) { Write-Warning 'Multiple identical user PATH entries; leaving them untouched.' }
+                $owners.DeleteValue($InstallDir)
+                if ($owners.ValueCount -eq 1 -and $owners.GetValue('') -ceq 'created') { $owners.DeleteValue('') }
+                return $false
             }
+            $remaining = @(for ($i = 0; $i -lt $entries.Count; $i++) {
+                if ($i -ne $indices[0]) { $entries[$i] }
+            })
+        } else {
+            foreach ($entry in $entries) {
+                if ([StringComparer]::OrdinalIgnoreCase.Equals($entry, $InstallDir) -or
+                    (Test-InstallPathEntry $entry $state.Kind)) { return $false }
+            }
+        }
 
-            # The mutex serializes kaf, not Registry Editor or other installers.
-            # Recompute if an outside writer changed PATH during this calculation.
-            $current = Read-UserPath $key
-            if ($current.Kind -ne $state.Kind -or $current.Value -cne $state.Value) { continue }
+        # The mutex serializes kaf, not Registry Editor or other installers.
+        # Recompute if an outside writer changed PATH during this calculation.
+        $current = Read-UserPath $key
+        if ($current.Kind -ne $state.Kind -or $current.Value -cne $state.Value) { continue }
+        # Write PATH last: an ownership failure must not leave the user's PATH
+        # half-updated. Undo just our markers if the final write fails.
+        $created = $owners.GetValue('') -ceq 'created'
+        $create = $null -eq $state.Kind
+        try {
             if ($Remove) {
-                if ($remaining.Count -eq 0 -and $state.Kind -eq 'ExpandString' -and $owners.GetValue('') -ceq 'created') {
+                $owners.DeleteValue($InstallDir)
+                if ($created -and $owners.ValueCount -eq 1) { $owners.DeleteValue('') }
+                if ($remaining.Count -eq 0 -and $state.Kind -eq 'ExpandString' -and $created) {
                     $key.DeleteValue('Path')
                 } else {
                     $key.SetValue('Path', ($remaining -join ';'), $state.Kind)
                 }
-                $owners.DeleteValue($InstallDir)
-                if ($owners.ValueCount -eq 1) { $owners.DeleteValue('', $false) }
             } else {
-                if (-not $owners) { $owners = $registry.CreateSubKey($ownerKey) }
-                $create = $null -eq $state.Kind
-                try {
-                    $owners.SetValue($InstallDir, $InstallDir, 'String')
-                    if ($create) {
-                        $owners.SetValue('', 'created', 'String')
-                        $key.SetValue('Path', $InstallDir, 'ExpandString')
-                    } else {
-                        $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
-                    }
-                } catch {
-                    $failure = $_
-                    try {
-                        $owners.DeleteValue($InstallDir, $false)
-                        if ($create) { $owners.DeleteValue('', $false) }
-                    } catch { Write-Warning 'Could not roll back kaf PATH ownership metadata.' }
-                    throw $failure
+                $owners.SetValue($InstallDir, $InstallDir, 'String')
+                if ($create) {
+                    $owners.SetValue('', 'created', 'String')
+                    $key.SetValue('Path', $InstallDir, 'ExpandString')
+                } else {
+                    $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
                 }
             }
-            return $true
+        } catch {
+            $failure = $_
+            try {
+                if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
+                else { $owners.SetValue($InstallDir, $owned, 'String') }
+                if ($created) { $owners.SetValue('', 'created', 'String') }
+                elseif ($create) { $owners.DeleteValue('', $false) }
+            } catch { Write-Warning 'Could not roll back kaf PATH ownership metadata.' }
+            throw $failure
         }
-        Fail 'user PATH kept changing; retry the operation'
-    } finally { if ($owners) { $owners.Dispose() } }
+        return $true
+    }
+    Fail 'user PATH kept changing; retry the operation'
 }
 
-function Invoke-KafChange([scriptblock]$Change, [switch]$Remove) {
-    if ([Environment]::OSVersion.Platform -ne 'Win32NT') { & $Change; return }
+# Keep the old binary on the same volume until PATH and its ownership are recorded.
+# The Linux installer fixture runs the file operations without a Windows registry.
+function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
+    $key = $owners = $null
+    $backup = $null
+    try {
+        if ($registry) {
+            $key = $registry.CreateSubKey('Environment')
+            $null = Read-UserPath $key
+            # Open both keys for writing before touching kaf.exe. Ownership lives
+            # outside the install directory, which may contain unrelated files.
+            $ownerKey = 'Software\Kaf\Installer\Path'
+            $owners = if ($Remove) { $registry.OpenSubKey($ownerKey, $true) } else { $registry.CreateSubKey($ownerKey) }
+        }
+        if ([IO.File]::Exists($exe)) { $backup = "$exe.$([guid]::NewGuid()).bak" }
+        if ($Remove) {
+            if ($backup) { [IO.File]::Move($exe, $backup) }
+        } else {
+            [void][IO.Directory]::CreateDirectory($InstallDir)
+            $staged = "$exe.$([guid]::NewGuid()).tmp"
+            try {
+                [IO.File]::Copy($Source, $staged)
+                if ($backup) { [IO.File]::Replace($staged, $exe, $backup) }
+                else { [IO.File]::Move($staged, $exe) }
+            } finally { [IO.File]::Delete($staged) }
+        }
+        try {
+            if ($registry) { Update-UserPath $key $owners -Remove:$Remove }
+        } catch {
+            if (-not $Remove) { [IO.File]::Delete($exe) }
+            if ($backup) { [IO.File]::Move($backup, $exe) }
+            throw
+        }
+        if ($backup) {
+            try { [IO.File]::Delete($backup) } catch { Write-Warning "Could not remove backup $backup" }
+            if ($Remove) { Write-Host "removed $exe" }
+        }
+    } finally {
+        if ($owners) { $owners.Dispose() }
+        if ($key) { $key.Dispose() }
+    }
+}
+
+function Invoke-KafChange([string]$Source, [switch]$Remove) {
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        Invoke-KafTransaction $null $Source -Remove:$Remove
+        return
+    }
 
     # Initialize the notifier before reading PATH, then notify Explorer after releasing the lock.
     if (-not ('Kaf.Setup' -as [type])) {
@@ -167,12 +213,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
     try {
         try { $held = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { Fail 'another kaf installation is in progress; retry the operation' }
-        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-        try {
-            $null = Read-UserPath $key # Reject unsupported types before modifying the executable.
-            & $Change
-            $changed = Update-UserPath $key -Remove:$Remove
-        } finally { $key.Dispose() }
+        $changed = Invoke-KafTransaction ([Microsoft.Win32.Registry]::CurrentUser) $Source -Remove:$Remove
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -185,9 +226,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
 }
 
 if ($Uninstall) {
-    Invoke-KafChange -Remove {
-        if (Test-Path -LiteralPath $exe -PathType Leaf) { Remove-Item -LiteralPath $exe -Force; Write-Host "removed $exe" }
-    }
+    Invoke-KafChange -Remove
     Write-Host 'Your clusters in ~/.kaf/config were left alone.'
     return
 }
@@ -261,10 +300,7 @@ try {
     if ($want -ne $got) { Fail "checksum mismatch for $name (expected $want, got $got)" }
 
     Expand-Archive -Path (Join-Path $tmp $name) -DestinationPath $tmp -Force
-    Invoke-KafChange {
-        [void][IO.Directory]::CreateDirectory($InstallDir)
-        Copy-Item -LiteralPath (Join-Path $tmp 'kaf.exe') -Destination $exe -Force
-    }
+    Invoke-KafChange -Source (Join-Path $tmp 'kaf.exe')
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

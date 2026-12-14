@@ -9,6 +9,7 @@ on:
   push:
     branches: [master]
     paths:
+      - "README.md"
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
@@ -23,6 +24,7 @@ on:
       - ".github/workflows/publish.yml"
   pull_request:
     paths:
+      - "README.md"
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
@@ -79,16 +81,27 @@ jobs:
       - name: The Krew manifest has what the index requires
         run: |
           python3 scripts/ci/test-krew-index.py
-          python3 scripts/ci/check-krew.py packaging/krew/kaf.yaml
           python3 scripts/ci/check-krew.py rendered/kaf.yaml --release v0.0.0-ci rendered/SHA256SUMS
-      - name: Compare with the pinned Krew bot and install a local plugin
-        run: bash scripts/ci/test-krew.sh target/debug/xtask
       - name: Update an existing Homebrew tap (local Git remote)
         run: bash scripts/ci/test-update-tap.sh rendered v0.0.0-ci
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rendered
           path: rendered
+
+  # Do not make AUR and Homebrew checks wait for the external Krew tools.
+  krew:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p xtask
+      - name: Fetch pinned Krew tools and Go dependencies
+        run: bash scripts/ci/test-krew.sh --prepare "$RUNNER_TEMP/krew"
+      - name: Compare with the pinned Krew bot and install a local plugin
+        run: bash scripts/ci/test-krew.sh target/debug/xtask "$RUNNER_TEMP/krew"
 
   aur:
     name: aur (${{ matrix.package }})
@@ -204,7 +217,9 @@ jobs:
           # The installer is POSIX sh: run the same checks under dash.
           INSTALL_SHELL=dash scripts/ci/test-install.sh
       - name: install.ps1 (PowerShell on Linux)
-        run: scripts/ci/test-install-ps1.sh
+        run: |
+          pwsh -NoProfile -NonInteractive -File scripts/ci/test-path-update.ps1
+          scripts/ci/test-install-ps1.sh
 
   install-alpine:
     runs-on: ubuntu-24.04
@@ -259,7 +274,9 @@ jobs:
         shell: bash
         env:
           PWSH: ${{ matrix.shell }}
-        run: scripts/ci/test-install-ps1.sh
+        run: |
+          "$PWSH" -NoProfile -NonInteractive -File scripts/ci/test-path-update.ps1
+          scripts/ci/test-install-ps1.sh
 
   docker:
     runs-on: ubuntu-24.04

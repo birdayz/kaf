@@ -8,11 +8,12 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
-| `packaging.yml` | changes to `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, the release workflows (push to `master` and pull requests) | template rendering, Homebrew/Krew checks, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
+| `packaging.yml` | changes to `README.md`, `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, `.dockerignore`, the packaging and release workflows (push to `master` and pull requests), manual | template rendering, local Homebrew tap update, Krew bot comparison and plugin install, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
 | `pages.yml` | pull requests, site changes on `master`, manual | build the documentation, test in Chrome and check links; only `master` deploys to [GitHub Pages](https://nerden.de/kaf/) |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
-| `release.yml`, `publish.yml` | tags, published releases | [releasing.md](releasing.md) |
+| `release.yml` | version tags, manual dry runs | build and test release artifacts, including the Windows ZIP and macOS dmg; only tag pushes sign and draft a release |
+| `publish.yml` | published releases | [package channels](releasing.md#channels) |
 
 ## Documentation site
 
@@ -183,10 +184,13 @@ it requires the `kaf-app-gpui` build and also runs when `Cargo.toml`, `Cargo.loc
 ## Windows
 
 Windows runs Clippy and unit tests on library and binary targets because some integration tests use
-Unix-only APIs. Packaging also runs the PowerShell installer tests on Windows and Linux.
+Unix-only APIs. Packaging tests the installer against a local fixture on Windows and Linux.
+On Windows it also runs the README ZIP instructions under Restricted execution policy with
+Windows PowerShell 5.1 and PowerShell 7. The Release workflow tests the actual CLI archive
+and user PATH changes in both shells on a disposable GitHub-hosted Windows runner.
 
 ## Things CI cannot check
 
-First real releases: the signing and attestation steps, the publish workflow (tap, AUR, Krew, ghcr.io) and
-the macOS dmg on a real Mac need a real tag and the repository secrets (see releasing.md). The workflows
-are linted and the scripts they call are tested, but a workflow only proves itself by running.
+A [Release dry run](releasing.md#cutting-a-release) mounts the dmg on macOS and checks the app
+inside it. Launch the app and check its appearance manually. Signing, provenance and drafting
+require a tag push; the package channels run only after publication.

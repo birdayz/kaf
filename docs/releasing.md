@@ -102,8 +102,10 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
    `CHANGELOG.md` under `## [X.Y.Z] - DATE`. Commit. (CI's `packaging` and `ci` workflows must be green.)
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. `.github/workflows/release.yml`: `plan` checks that the tag, CLI and desktop versions and changelog agree;
-   `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts;
-   `release` renders `SHA256SUMS` and the package files (`xtask render`), signs, attests and drafts the
+   `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts. The Windows job installs
+   the CLI ZIP with PowerShell 5.1 and 7. The macOS desktop job mounts the dmg and checks the app.
+   `release` renders `SHA256SUMS` and the package files (`xtask render`), checks `kaf.yaml` against the
+   tag and checksums, then signs, attests and drafts the
    release with the changelog section plus the verification snippet as notes. Versions with a `-`
    (`1.0.0-rc.1`) are marked pre-release.
 4. Check the draft: download an archive, run `kaf --version` and `man ./man/kaf.1`, inspect the AppImage
@@ -162,12 +164,17 @@ the first push for unclaimed names. The publishing account must maintain any exi
    Then check `https://aur.archlinux.org/packages/<pkg>` and `yay -S <pkg>` in a clean container.
 5. If the AUR rejects a push, check package ownership and the remote history before retrying.
 
-What CI proves before any of this: `packaging.yml` renders the PKGBUILDs, runs `makepkg --printsrcinfo` and
+Before publication, `packaging.yml` renders the PKGBUILDs, runs `makepkg --printsrcinfo` and
 `namcap` on all three, **builds `kaf-git` from the checkout** and builds, installs and runs `kaf-bin` and
 `kaf-desktop-bin` from a locally served fake release (`scripts/ci/test-aur-bin.sh`). Run the latter yourself
 with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`.
 
 ## Channels
+
+Packaging also updates a local Git tap and loads the formula and cask with Homebrew on macOS.
+It compares the rendered Krew manifest with the pinned bot’s output, installs a local fixture
+with Krew and runs the plugin. On Windows it tests the README ZIP instructions under Restricted
+execution policy in both PowerShell versions. None of these checks publishes a package.
 
 After publication, test both installers against the public downloads. Link to the
 verified scripts in [Install](../README.md#install), update the stable version on
@@ -178,12 +185,12 @@ second and Cargo under developer builds. Use a versioned URL for prereleases:
 
 | Channel | Source | Notes |
 |---|---|---|
-| install script | `packaging/install.sh` / `install.ps1` (release assets `kaf-installer.*`) | options: `--version`, `--install-dir`, `--desktop`, `--no-cli`, `--kubectl-plugin`, `--require-signature`, `--uninstall`; tested against a fake release on every PR |
+| install script | `packaging/install.sh` / `install.ps1` (release assets `kaf-installer.*`) | options: `--version`, `--install-dir`, `--desktop`, `--no-cli`, `--kubectl-plugin`, `--require-signature`, `--uninstall`; tested against a fake release in Packaging |
 | Homebrew | `packaging/homebrew/kaf.rb.in` (formula), `kaf-desktop.rb.in` (cask) | tap `birdayz/homebrew-kaf`; installs man pages, completions and the `kubectl-kaf` link |
 | AUR `kaf-bin` | `packaging/aur/kaf-bin.PKGBUILD.in` | the release archives |
 | AUR `kaf-desktop-bin` | `packaging/aur/kaf-desktop-bin.PKGBUILD.in` | unpacks the AppImage into `/usr/lib/kaf-desktop` and uses the system libraries (see its `depends`) |
 | AUR `kaf-git` | `packaging/aur/kaf-git/PKGBUILD` | builds the default branch from source; `pkgver()` from `git describe` |
-| Krew | `packaging/krew/kaf.yaml` | krew-release-bot fills it in; [krew.md](krew.md) |
+| Krew | `packaging/krew/kaf.yaml` | `xtask` renders `kaf.yaml` for the release; the bot proposes updates only after [initial submission and indexing](krew.md#packaging) |
 | container | `Dockerfile` | below |
 | `cargo binstall` | `[package.metadata.binstall]` in `crates/kaf-cli/Cargo.toml` | the archives above |
 
@@ -216,6 +223,12 @@ cargo run -p xtask -- package --tag v1.0.0 --target x86_64-unknown-linux-musl \
 cargo run -p xtask -- render --tag v1.0.0 --dist dist --out dist
 # ...or only to check the templates (zero checksums for what is missing):
 cargo run -p xtask -- render --tag v0.0.0-test --dist /tmp/d --out /tmp/r --placeholder
+
+# Krew on Linux amd64 (Go 1.23+, curl and Python with PyYAML).
+# Only --prepare needs the network once xtask is built.
+cargo build --locked -p xtask
+bash scripts/ci/test-krew.sh --prepare target/krew-tools
+bash scripts/ci/test-krew.sh target/debug/xtask target/krew-tools
 
 # The installers against a fake release on localhost
 scripts/ci/test-install.sh && scripts/ci/test-install-ps1.sh

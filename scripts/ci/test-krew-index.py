@@ -18,7 +18,7 @@ spec:
 
 
 class KrewIndex(unittest.TestCase):
-    def gate(self, status, body, *, success):
+    def gate(self, status, body, *, error=None):
         with tempfile.TemporaryDirectory() as tmp:
             index, output, summary = (Path(tmp) / s for s in ("index.yaml", "output", "summary"))
             index.write_text(body, encoding="utf-8")
@@ -28,32 +28,39 @@ class KrewIndex(unittest.TestCase):
                 [sys.executable, GATE, str(status), index], capture_output=True, text=True,
                 env=dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary)),
             )
-            self.assertEqual(run.returncode == 0, success, run.stderr)
-            if not success:
+            self.assertEqual(run.returncode, int(error is not None), run.stderr)
+            self.assertEqual(run.stderr, f"{error}\n" if error else "")
+            if error:
                 self.assertEqual(output.read_text(), "")
                 self.assertEqual(summary.read_text(), "")
             return output.read_text(), summary.read_text(), run.stdout + run.stderr
 
     def test_update_only_our_plugin(self):
         for body in (PLUGIN, PLUGIN.replace('"', '')):
-            output, summary, _ = self.gate(200, body, success=True)
+            output, summary, _ = self.gate(200, body)
             self.assertEqual(output, "indexed=true\n")
             self.assertEqual(summary, "")
-        for body in (PLUGIN.replace("birdayz", "other"), PLUGIN.replace("name: kaf", "name: other"),
-                     PLUGIN.replace("Plugin", "List"), "not YAML: [", "", "{}"):
+        for body in (
+            PLUGIN.replace("birdayz", "other"),
+            PLUGIN.replace('kaf"', 'kaf/"'),
+            PLUGIN.replace("name: kaf", "name: other"),
+            PLUGIN.replace("Plugin", "List"),
+        ):
             with self.subTest(body=body):
-                self.gate(200, body, success=False)
+                self.gate(200, body, error="::error::The indexed kaf plugin does not point to this repository")
+        for body in ("not YAML: [", "", "{}", "metadata: [kaf]", PLUGIN.replace("spec:", "wrong:")):
+            with self.subTest(body=body):
+                self.gate(200, body, error="::error::Invalid kaf plugin in the Krew index")
 
     def test_first_submission(self):
-        output, summary, log = self.gate(404, "Not Found", success=True)
+        output, summary, log = self.gate(404, "Not Found")
         self.assertEqual(output, "")
         self.assertIn("plugins/kaf.yaml", summary)
         self.assertIn("::notice::", log)
 
     def test_other_status_is_not_a_missing_plugin(self):
         for status in (403, 429, 500, 503):
-            _, _, log = self.gate(status, PLUGIN, success=False)
-            self.assertIn(f"HTTP {status}", log)
+            self.gate(status, PLUGIN, error=f"::error::Cannot check Krew index (HTTP {status})")
 
 
 if __name__ == "__main__":

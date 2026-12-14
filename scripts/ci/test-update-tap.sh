@@ -18,13 +18,14 @@ export GIT_TERMINAL_PROMPT=0
 mirror="$tmp/mirror.git"
 seed="$tmp/seed"
 tap="$tmp/tap"
-git init --quiet --bare --initial-branch=main "$mirror"
-git init --quiet --initial-branch=main "$seed"
+branch=package-updates
+git init --quiet --bare --initial-branch="$branch" "$mirror"
+git init --quiet --initial-branch="$branch" "$seed"
 printf '# old Go formula\n' > "$seed/kaf.rb"
 printf 'unchanged\n' > "$seed/README.md"
 git -C "$seed" add -- kaf.rb README.md
 git -C "$seed" -c user.name=Tests -c user.email=tests@example.invalid commit -qm seed
-git -C "$seed" push "$mirror" main
+git -C "$seed" push "$mirror" "$branch"
 git clone --quiet "$mirror" "$tap"
 
 update() {
@@ -42,23 +43,50 @@ noop=$(update "$rendered")
 [[ $(git -C "$tap" rev-parse HEAD) == "$published" ]]
 [[ $(git --git-dir="$mirror" rev-parse HEAD) == "$published" ]]
 
+# The remote must contain only the checked-out, non-main branch.
+[[ $(git --git-dir="$mirror" show-ref --heads) == "$published refs/heads/$branch" ]]
+
+reject_update() {
+  local target=$1 diagnostic=$2
+  if LC_ALL=C bash "$script_dir/update-tap.sh" "$target" "$tmp/next" "$tag" > "$tmp/update.log" 2>&1; then
+    cat "$tmp/update.log" >&2
+    echo "Tap update incorrectly accepted $target ($diagnostic expected)." >&2
+    exit 1
+  fi
+  grep -F "$diagnostic" "$tmp/update.log"
+  [[ $(git -C "$tap" rev-parse HEAD) == "$published" ]]
+  [[ $(git --git-dir="$mirror" show-ref --heads) == "$published refs/heads/$branch" ]]
+  cmp "$tap/Casks/kaf-desktop.rb" "$rendered/kaf-desktop.rb"
+}
+mkdir -p "$tmp/next"
+cp -- "$rendered/kaf.rb" "$rendered/kaf-desktop.rb" "$tmp/next/"
+printf '\n# changed for the rejected updates\n' >> "$tmp/next/kaf.rb"
+
+# An unstaged edit must survive a rejected update byte for byte.
+printf '\n# local edit\n' >> "$tap/kaf.rb"
+cp -- "$tap/kaf.rb" "$tmp/edited.rb"
+reject_update "$tap" 'The tap checkout has tracked changes'
+cmp "$tap/kaf.rb" "$tmp/edited.rb"
+[[ $(git -C "$tap" status --porcelain) == ' M kaf.rb' ]]
+cp -- "$rendered/kaf.rb" "$tap/kaf.rb"
+
+reject_update "$tap/Casks" 'Pass the root of the tap checkout.'
+[[ -z $(git -C "$tap" status --porcelain) ]]
+
+git -C "$tap" switch --detach --quiet
+reject_update "$tap" 'HEAD is not a symbolic ref'
+[[ -z $(git -C "$tap" status --porcelain) ]]
+git -C "$tap" switch --quiet "$branch"
+
 # Do not commit unrelated changes waiting in the index.
 printf 'unrelated staged change\n' >> "$tap/README.md"
 git -C "$tap" add -- README.md
-if update "$rendered" > "$tmp/update.log" 2>&1; then
-  cat "$tmp/update.log" >&2
-  echo 'Tap update incorrectly accepted a dirty checkout.' >&2
-  exit 1
-fi
-grep -Fx 'The tap checkout has tracked changes; use a clean checkout.' "$tmp/update.log"
-[[ $(git -C "$tap" diff --cached --name-only) == README.md ]]
-[[ $(git --git-dir="$mirror" rev-parse HEAD) == "$published" ]]
+reject_update "$tap" 'The tap checkout has tracked changes'
+[[ $(git -C "$tap" status --porcelain) == 'M  README.md' ]]
 git -C "$tap" restore --source=HEAD --staged --worktree -- README.md
 
 # A hook failure must not look like the successful no-op above.
-mkdir -p "$tmp/hooks" "$tmp/next"
-cp -- "$rendered/kaf.rb" "$rendered/kaf-desktop.rb" "$tmp/next/"
-printf '\n# changed for the failing commit\n' >> "$tmp/next/kaf.rb"
+mkdir -p "$tmp/hooks"
 printf '#!/bin/sh\necho "tap test rejected commit" >&2\nexit 1\n' > "$tmp/hooks/pre-commit"
 chmod +x "$tmp/hooks/pre-commit"
 git -C "$tap" config core.hooksPath "$tmp/hooks"
@@ -70,6 +98,23 @@ fi
 grep -Fx 'tap test rejected commit' "$tmp/update.log"
 [[ $(git -C "$tap" rev-parse HEAD) == "$published" ]]
 [[ $(git --git-dir="$mirror" rev-parse HEAD) == "$published" ]]
+
+# A successful local commit can still be rejected by the remote. Use a fresh
+# checkout so this exercises push, not the dirty index or pre-commit guard.
+push_tap="$tmp/push-tap"
+git clone --quiet "$mirror" "$push_tap"
+printf '#!/bin/sh\necho "tap test rejected push" >&2\nexit 1\n' > "$tmp/hooks/pre-receive"
+chmod +x "$tmp/hooks/pre-receive"
+git --git-dir="$mirror" config core.hooksPath "$tmp/hooks"
+if bash "$script_dir/update-tap.sh" "$push_tap" "$tmp/next" "$tag" > "$tmp/update.log" 2>&1; then
+  cat "$tmp/update.log" >&2
+  echo 'Tap update incorrectly succeeded after a push rejection.' >&2
+  exit 1
+fi
+grep -F 'tap test rejected push' "$tmp/update.log"
+[[ $(git -C "$push_tap" rev-parse HEAD^) == "$published" ]]
+git -C "$push_tap" show HEAD:kaf.rb | cmp - "$tmp/next/kaf.rb"
+[[ $(git --git-dir="$mirror" show-ref --heads) == "$published refs/heads/$branch" ]]
 
 if [[ $(uname -s) == Darwin ]]; then
   # Copy only the Brew checkout and its existing Ruby runtime. Never tap into
