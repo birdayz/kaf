@@ -135,6 +135,16 @@ impl KubeContext {
         &self.namespace
     }
 
+    /// The API server's version (e.g. `v1.33.1+k3s1`): proves that the
+    /// server is reachable and accepts the context's credentials.
+    pub async fn server_version(&self) -> Result<String> {
+        self.client
+            .apiserver_version()
+            .await
+            .map(|info| info.git_version)
+            .map_err(|e| Error::api("read the Kubernetes API server version", e))
+    }
+
     /// Human description: `context kind-dev, namespace kafka`.
     pub fn describe(&self) -> String {
         format!(

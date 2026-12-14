@@ -10,14 +10,19 @@
 //!   as `keyring:kaf/CLUSTER/FIELD`;
 //! - `k8s-secret:NAMESPACE/NAME#KEY` reads a key of a Kubernetes Secret at
 //!   connect time (RFC 0007). TLS settings (`cafile`, `clientfile`,
-//!   `clientkeyfile`) accept it too and hold the PEM in memory only.
+//!   `clientkeyfile`) accept it too and hold the PEM in memory only;
+//! - `provider:NAME` is a token of the provider instance `NAME` (RFC 0011),
+//!   resolved through its token source ([`crate::provider::resolve_token`]).
 
 use std::process::Command;
 
 /// Service name of secrets kaf writes to the keychain.
 pub const KEYRING_SERVICE: &str = "kaf";
 
-const REFERENCE_PREFIXES: [&str; 4] = ["env:", "cmd:", "keyring:", "k8s-secret:"];
+/// Prefix of `provider:NAME` references.
+pub const PROVIDER_PREFIX: &str = "provider:";
+
+const REFERENCE_PREFIXES: [&str; 5] = ["env:", "cmd:", "keyring:", "k8s-secret:", PROVIDER_PREFIX];
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
@@ -41,11 +46,28 @@ pub enum SecretError {
     KeyringUnavailable { reference: String, reason: String },
     #[error("{0}")]
     K8s(String),
+    #[error(
+        "provider:{0} is a provider token, which this setting can't use yet; use an env:, cmd: or keyring: reference"
+    )]
+    ProviderToken(String),
+    #[error("invalid provider reference {0:?}; expected provider:NAME, e.g. provider:acme")]
+    InvalidProviderRef(String),
 }
 
 /// True for values that point to a secret instead of containing it.
 pub fn is_reference(value: &str) -> bool {
     REFERENCE_PREFIXES.iter().any(|p| value.starts_with(p))
+}
+
+/// The provider name of a `provider:NAME` reference; `None` for other values.
+pub fn provider_reference(value: &str) -> Option<Result<&str, SecretError>> {
+    value.strip_prefix(PROVIDER_PREFIX).map(|name| {
+        if name.trim().is_empty() || name.trim() != name {
+            Err(SecretError::InvalidProviderRef(value.to_string()))
+        } else {
+            Ok(name)
+        }
+    })
 }
 
 pub fn resolve(value: &str) -> Result<String, SecretError> {
@@ -90,6 +112,10 @@ fn resolve_plain(value: &str) -> Result<String, SecretError> {
     }
     if let Some(r) = value.strip_prefix("keyring:") {
         return keyring_get(&KeyringRef::parse(r)?);
+    }
+    // Never sent as the literal value: the provider resolves it per connection.
+    if let Some(name) = provider_reference(value) {
+        return Err(SecretError::ProviderToken(name?.to_string()));
     }
     Ok(value.to_string())
 }
@@ -259,6 +285,36 @@ mod tests {
             assert!(err.to_string().contains('3'));
             assert!(!format!("{err} {err:?}").contains("hidden"));
         }
+    }
+
+    /// RFC 0011: `provider:NAME` is a reference, never sent as the value.
+    #[test]
+    fn provider_references() {
+        assert!(is_reference("provider:acme"));
+        assert_eq!(
+            provider_reference("provider:acme").unwrap().unwrap(),
+            "acme"
+        );
+        assert!(provider_reference("env:X").is_none());
+        for bad in ["provider:", "provider: acme", "provider:acme "] {
+            assert!(
+                matches!(
+                    provider_reference(bad),
+                    Some(Err(SecretError::InvalidProviderRef(_)))
+                ),
+                "{bad}"
+            );
+        }
+        let err = resolve("provider:acme").unwrap_err();
+        assert!(
+            matches!(&err, SecretError::ProviderToken(n) if n == "acme"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("provider:acme"), "{err}");
+        assert!(matches!(
+            resolve_in("provider:", Some("ctx")),
+            Err(SecretError::InvalidProviderRef(_))
+        ));
     }
 
     #[test]
