@@ -143,6 +143,12 @@ enum Command {
     /// Manage kaf configuration and clusters
     #[command(subcommand)]
     Config(cmd::config::ConfigCmd),
+    /// Manage clusters: list, discover, import, add, edit, sync
+    #[command(alias = "cluster")]
+    Clusters(cmd::clusters::ClustersArgs),
+    /// Set up cluster providers (Kubernetes contexts)
+    #[command(subcommand, alias = "providers")]
+    Provider(cmd::provider::ProviderCmd),
     /// List brokers
     Nodes,
     /// Inspect brokers
@@ -393,6 +399,8 @@ fn init_logging(verbose: u8) {
 fn needs_cluster(c: &Command) -> bool {
     match c {
         Command::Config(_)
+        | Command::Clusters(_)
+        | Command::Provider(_)
         | Command::K8s(_)
         | Command::Completion { .. }
         | Command::Generate(_) => false,
@@ -400,6 +408,16 @@ fn needs_cluster(c: &Command) -> bool {
         #[cfg(feature = "mcp")]
         Command::Mcp(_) => false,
         _ => true,
+    }
+}
+
+/// Commands that may create a config file given with --config that doesn't exist yet.
+fn creates_config(c: &Command) -> bool {
+    match c {
+        Command::Config(c) => c.creates_config(),
+        Command::Clusters(c) => c.creates_config(),
+        Command::Provider(c) => c.creates_config(),
+        _ => false,
     }
 }
 
@@ -417,7 +435,7 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
     let config_path = ConfigPath::resolve(cli.config)?;
     let config = match Config::load(&config_path) {
         // Adding the first cluster creates an explicit --config file (audit S6).
-        Err(kaf_core::config::ConfigError::NotFound { .. }) if matches!(&cli.command, Command::Config(c) if c.creates_config()) => {
+        Err(kaf_core::config::ConfigError::NotFound { .. }) if creates_config(&cli.command) => {
             Config::default()
         }
         other => other?,
@@ -465,6 +483,8 @@ fn run(cli: Cli, plugin: bool) -> anyhow::Result<()> {
     let result = rt.block_on(async {
         match cli.command {
             Command::Config(c) => cmd::config::run(&mut ctx, c).await,
+            Command::Clusters(c) => cmd::clusters::run(&mut ctx, c).await,
+            Command::Provider(c) => cmd::provider::run(&mut ctx, c).await,
             Command::K8s(c) => cmd::k8s::run(&ctx, c).await,
             Command::Nodes => cmd::cluster::nodes(&ctx).await,
             Command::Node(c) => cmd::cluster::run(&ctx, c).await,

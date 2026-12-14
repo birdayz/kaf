@@ -442,6 +442,11 @@ impl Out {
         self.table(&mut &mut *w, t, self.format == Some(Format::Wide))
     }
 
+    /// A table for a person: on a terminal, without -o (or -o table).
+    pub fn human_table(&self) -> bool {
+        self.tty && matches!(self.format, None | Some(Format::Table))
+    }
+
     pub fn paint(&self, s: &str, style: Style) -> String {
         if self.color && style != Style::Normal && !s.is_empty() {
             format!("{}{s}\x1b[0m", style.ansi())

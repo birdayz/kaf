@@ -672,6 +672,23 @@ impl Config {
         Ok(self.clusters.remove(pos))
     }
 
+    /// Renames an entry, and the current cluster with it.
+    pub fn rename_cluster(&mut self, old: &str, new: &str) -> Result<(), ConfigError> {
+        if self.cluster(new).is_some() {
+            return Err(ConfigError::DuplicateCluster(new.to_string()));
+        }
+        let c = self
+            .clusters
+            .iter_mut()
+            .find(|c| c.name == old)
+            .ok_or_else(|| ConfigError::UnknownCluster(old.to_string()))?;
+        c.name = new.to_string();
+        if self.current_cluster == old {
+            self.current_cluster = new.to_string();
+        }
+        Ok(())
+    }
+
     pub fn use_cluster(&mut self, name: &str) -> Result<(), ConfigError> {
         if self.cluster(name).is_none() {
             return Err(ConfigError::UnknownCluster(name.to_string()));
@@ -904,6 +921,25 @@ clusters:
         )
         .unwrap();
         assert!(!c.has_inline_secrets());
+    }
+
+    #[test]
+    fn rename_cluster_moves_the_current_cluster() {
+        let mut c =
+            Config::parse("current-cluster: a\nclusters: [{name: a}, {name: b}]\n").unwrap();
+        assert!(matches!(
+            c.rename_cluster("a", "b"),
+            Err(ConfigError::DuplicateCluster(_))
+        ));
+        assert!(matches!(
+            c.rename_cluster("x", "y"),
+            Err(ConfigError::UnknownCluster(_))
+        ));
+        c.rename_cluster("a", "z").unwrap();
+        assert_eq!(c.current_cluster, "z");
+        assert_eq!(c.clusters[0].name, "z");
+        c.rename_cluster("b", "y").unwrap();
+        assert_eq!(c.current_cluster, "z");
     }
 
     #[test]

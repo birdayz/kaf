@@ -218,6 +218,58 @@ Examples:
   kaf config get-clusters",
     ),
     (
+        "provider",
+        "\
+Examples:
+  # A kube context as a provider; its clusters are kinds (strimzi, redpanda, ...)
+  kaf provider add k8s prod-eu --context prod-eu -n kafka
+  kaf provider ls
+  kaf provider status prod-eu
+  kaf provider edit prod-eu --set 'namespaces=[kafka,redpanda]'
+  kaf provider remove prod-eu",
+    ),
+    (
+        "provider add k8s",
+        "\
+Examples:
+  kaf provider add k8s
+  kaf provider add k8s prod-eu --context prod-eu -n kafka --kind strimzi",
+    ),
+    (
+        "clusters",
+        "\
+Examples:
+  # Configured clusters, grouped by provider
+  kaf clusters
+
+  # What the providers see, and import it (the current kube context needs no setup)
+  kaf clusters discover
+  kaf clusters import prod-eu kafka/my-cluster
+  kaf clusters import prod-eu --all
+
+  # By hand, and housekeeping
+  kaf clusters add local -b localhost:9092
+  kaf clusters rename local dev
+  kaf clusters sync --dry-run",
+    ),
+    (
+        "clusters import",
+        "\
+Examples:
+  kaf clusters import prod-eu kafka/my-cluster
+  kaf clusters import prod-eu my-cluster --listener tls --user app
+  kaf clusters import prod-eu --all --kind strimzi",
+    ),
+    (
+        "clusters sync",
+        "\
+Examples:
+  # Refresh imported entries from their providers; gone clusters are only reported
+  kaf clusters sync --dry-run
+  kaf clusters sync k8s/kafka/my-cluster
+  kaf clusters sync --provider prod-eu -o json",
+    ),
+    (
         "k8s ls",
         "\
 Examples:
@@ -373,7 +425,22 @@ fn polish_at(cmd: Command, path: String) -> Command {
             "topic" | "topics" => arg.add(ArgValueCompleter::new(completion::topics)),
             "group" => arg.add(ArgValueCompleter::new(completion::groups)),
             "cluster" => arg.add(ArgValueCompleter::new(completion::clusters)),
-            "name" if path == "config use-cluster" || path == "config remove-cluster" => {
+            "name"
+                if matches!(
+                    path.as_str(),
+                    "config use-cluster"
+                        | "config remove-cluster"
+                        | "clusters use"
+                        | "clusters remove"
+                        | "clusters edit"
+                ) =>
+            {
+                arg.add(ArgValueCompleter::new(completion::clusters))
+            }
+            "old" if path == "clusters rename" => {
+                arg.add(ArgValueCompleter::new(completion::clusters))
+            }
+            "names" if path == "clusters sync" => {
                 arg.add(ArgValueCompleter::new(completion::clusters))
             }
             _ => arg,

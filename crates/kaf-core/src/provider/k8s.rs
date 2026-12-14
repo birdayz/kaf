@@ -92,15 +92,28 @@ impl ProviderType for K8sType {
     /// the instance at once.
     fn setup(&self, how: SetupInput) -> Result<Box<dyn LoginFlow>> {
         let kube = kaf_k8s::contexts().map_err(|e| Error::Backend {
-            provider: how.name.clone().unwrap_or_else(|| TYPE_ID.into()),
+            provider: label(&how),
             message: e.to_string(),
         })?;
         Ok(Box::new(Delegated(setup_with(how, &kube)?)))
     }
 }
 
+/// The name the new provider will get, for errors before it has one.
+fn label(how: &SetupInput) -> String {
+    how.name
+        .clone()
+        .or_else(|| {
+            how.settings
+                .get("context")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| TYPE_ID.into())
+}
+
 fn setup_with(how: SetupInput, kube: &kaf_k8s::KubeContexts) -> Result<ProviderConfig> {
-    let label = how.name.clone().unwrap_or_else(|| TYPE_ID.into());
+    let label = label(&how);
     let mut settings = K8sSettings::parse(&label, &how.settings)?;
     settings.kinds(&label)?;
     let Some(context) = settings.context.clone().or_else(|| kube.current.clone()) else {

@@ -15,7 +15,7 @@ use crate::output::{Cell, Column, Style, Table};
 
 #[derive(Subcommand)]
 pub enum K8sCmd {
-    /// List Kafka clusters discovered in Kubernetes
+    /// List Kafka clusters discovered in Kubernetes (also: kaf clusters discover)
     #[command(visible_alias = "list")]
     Ls(LsArgs),
 }
@@ -101,8 +101,7 @@ async fn ls(ctx: &Ctx, a: LsArgs) -> anyhow::Result<()> {
         }
     }
     // On a terminal, an empty table is just noise; the hint below says it.
-    let human_table =
-        ctx.out.tty && matches!(ctx.out.format, None | Some(crate::output::Format::Table));
+    let human_table = ctx.out.human_table();
     if !(found.clusters.is_empty() && human_table) {
         ctx.out
             .list(&found.clusters, t, DiscoveredCluster::config_name)?;

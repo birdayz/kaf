@@ -383,6 +383,23 @@ kaf config add k8s kafka/my-cluster    # saves k8s/kafka/my-cluster; credentials
 kaf -c k8s/kafka/my-cluster topics
 ```
 
+A kube context is a cluster provider ([RFC 0011](rfc/0011-cluster-providers.md)). `kaf clusters`
+lists your entries grouped by provider. Imported entries remember where they came from, so
+`clusters sync` can refresh them:
+
+```sh
+kaf clusters discover                          # every provider; ADDED names the entry, if any
+kaf clusters import my-context kafka/my-cluster   # works without setup for any kube context
+kaf provider add k8s prod-eu --context prod-eu -n kafka
+kaf clusters import prod-eu --all
+kaf clusters sync --dry-run                    # what changed in the cluster since the import
+```
+
+The `config` commands keep working: `config add-cluster`, `use-cluster` and `remove-cluster`
+do the same as `clusters add NAME -b ...`, `clusters use` and `clusters remove`. Entries
+saved with `config add k8s` have no link to their provider; import them with
+`clusters import ... --force` to make them syncable.
+
 To use kaf as a [kubectl plugin](krew.md), put a link named `kubectl-kaf` to the `kaf`
 executable on your `PATH`. Then `kubectl kaf topics` uses kubectl’s current context and namespace.
 For an SSH tunnel instead of Kubernetes, use `kaf --via ssh://bastion topics`.

@@ -6,6 +6,7 @@
 //! [`Discovery`], [`Refresh`] and drive [`LoginFlow`].
 
 pub mod k8s;
+mod manage;
 
 use std::any::Any;
 use std::fmt;
@@ -22,6 +23,10 @@ use crate::config::{Cluster, ClusterSource, Config, SchemaRegistry, Tls};
 pub use crate::k8s::Entry;
 use crate::secret::{self, SecretError};
 use crate::via::Via;
+pub use manage::{
+    Outcome, Removed, SyncScope, Synced, add, added, apply, duplicate_name, imported, is_source_of,
+    remove, same_import, select, sync, update,
+};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -43,6 +48,8 @@ pub enum Error {
     UnknownSource { cluster: String, provider: String },
     #[error("provider {0:?} is not configured")]
     NotConfigured(String),
+    #[error("provider {0:?} already exists; pick another name")]
+    Exists(String),
     #[error("provider {provider:?}: {message}")]
     Settings { provider: String, message: String },
     #[error(

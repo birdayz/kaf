@@ -141,6 +141,8 @@ Dropped without a replacement: sarama logging (`-v` is now kaf's own debug log),
 | `schemas` | `schemas, schema ...` | + | Schema Registry management (RFC 0005). | help |
 | `topic truncate` | `topic truncate, partition-for, partition-check` | + | DeleteRecords with a plan; RFC 0006 partition tools. | help |
 | `config` | `config add, edit, view` | + | Onboarding wizard, editor and redacted view. | help |
+| `clusters` | `clusters [ls], discover, import, add, edit, rename, remove, use, sync` | + | Cluster management (RFC 0011). `clusters add`, `use` and `remove` run the code of `config add`/`add-cluster`, `use-cluster` and `remove-cluster`, which stay. | help, `clusters_aliases` |
+| `provider` | `provider ls, add k8s, status, edit, remove` | + | Cluster providers (RFC 0011); a kube context acts as one without setup. `remove` confirms like `remove-cluster`. | help |
 | `kaf` | `--via, --kube-context, --kube-namespace, --no-headers, --color, -o/--output, -y/--yes` | + | Global flags (RFC 0002); `--no-headers` was per command in 0.2. | help |
 
 ## README examples of kaf 0.2

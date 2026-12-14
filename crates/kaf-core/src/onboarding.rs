@@ -983,6 +983,100 @@ pub fn store_secrets(c: &mut Cluster, store: SecretStore) -> Result<Stored, Onbo
     Ok(Stored::Keyring(stored.len()))
 }
 
+/// Moves the keychain secrets kaf stored for an entry named `old`
+/// (`keyring:kaf/OLD/FIELD`) to `kaf/NEW/FIELD` and rewrites the references
+/// in `c`, so a renamed entry keeps owning them. Returns `(old, new)` pairs:
+/// delete the old ones once the config is saved (or the new ones if saving
+/// fails). On error nothing changes and copies made so far are removed.
+pub fn rename_secrets(
+    c: &mut Cluster,
+    old: &str,
+    new: &str,
+) -> Result<Vec<(KeyringRef, KeyringRef)>, OnboardingError> {
+    let prefix = format!("{old}/");
+    let mut work = c.clone();
+    let mut moved: Vec<(KeyringRef, KeyringRef)> = Vec::new();
+    for (_, v) in secret_fields(&mut work) {
+        let Some(r) = KeyringRef::from_value(v) else {
+            continue;
+        };
+        let Some(field) = r
+            .account
+            .strip_prefix(&prefix)
+            .filter(|_| r.service == secret::KEYRING_SERVICE)
+        else {
+            continue;
+        };
+        let target = KeyringRef::for_cluster(new, field);
+        let copied = secret::resolve(&r.reference())
+            .and_then(|s| secret::keyring_store(&target, &s).map(drop));
+        if let Err(e) = copied {
+            for (_, t) in &moved {
+                let _ = secret::keyring_delete(t);
+            }
+            return Err(e.into());
+        }
+        *v = target.reference();
+        moved.push((r, target));
+    }
+    *c = work;
+    Ok(moved)
+}
+
+/// What [`replace_cluster`] did besides saving.
+#[derive(Debug, Default)]
+pub struct Replaced {
+    /// Keychain secrets moved to the new name.
+    pub moved: usize,
+    /// Old keychain entries that could not be deleted, with the reason.
+    pub leftover: Vec<(KeyringRef, String)>,
+}
+
+/// Replaces the entry `old` with `cluster` and saves. A new name takes the
+/// current cluster and the keychain secrets kaf stored under the old name
+/// along ([`rename_secrets`]). On failure the config, the file and the
+/// keychain are as before.
+pub fn replace_cluster(
+    config: &mut crate::config::Config,
+    at: &crate::config::ConfigPath,
+    old: &str,
+    mut cluster: Cluster,
+) -> Result<Replaced, AddError> {
+    let pos = config
+        .clusters
+        .iter()
+        .position(|c| c.name == old)
+        .ok_or_else(|| crate::config::ConfigError::UnknownCluster(old.to_string()))?;
+    let new = cluster.name.clone();
+    let mut next = config.clone();
+    let moved = if new == old {
+        Vec::new()
+    } else {
+        next.rename_cluster(old, &new)?;
+        rename_secrets(&mut cluster, old, &new)?
+    };
+    next.clusters[pos] = cluster;
+    if let Err(e) = next.save(at) {
+        for (_, n) in &moved {
+            let _ = secret::keyring_delete(n);
+        }
+        return Err(e.into());
+    }
+    *config = next;
+    let leftover = moved
+        .iter()
+        .filter_map(|(o, _)| {
+            secret::keyring_delete(o)
+                .err()
+                .map(|e| (o.clone(), e.to_string()))
+        })
+        .collect();
+    Ok(Replaced {
+        moved: moved.len(),
+        leftover,
+    })
+}
+
 /// Keychain entries kaf created for this cluster (`keyring:kaf/NAME/...`).
 pub fn owned_keyring_refs(c: &Cluster) -> Vec<KeyringRef> {
     let mut c = c.clone();
@@ -998,6 +1092,154 @@ pub fn owned_keyring_refs(c: &Cluster) -> Vec<KeyringRef> {
 mod tests {
     use super::*;
     use crate::profile::{Overrides, Profile};
+
+    #[test]
+    fn renaming_moves_only_owned_secrets_and_fails_without_a_keychain() {
+        let mut c = Cluster {
+            name: "a".into(),
+            sasl: Some(Sasl {
+                password: "env:PW".into(),
+                token: "keyring:other/a/sasl-token".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let before = format!("{c:?}");
+        assert!(rename_secrets(&mut c, "a", "b").unwrap().is_empty());
+        assert_eq!(format!("{c:?}"), before);
+        // Without a keychain (or without the secret) the copy fails and the
+        // entry keeps its references.
+        c.sasl.as_mut().unwrap().password = "keyring:kaf/a/sasl".into();
+        let unchanged = c.sasl.as_ref().unwrap().password.clone();
+        let e = rename_secrets(&mut c, "a", "b-kaf-test-none")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("kaf/a/sasl"), "{e}");
+        assert_eq!(c.sasl.as_ref().unwrap().password, unchanged);
+    }
+
+    fn owned(name: &str) -> Cluster {
+        Cluster {
+            name: name.into(),
+            brokers: vec!["x:1".into()],
+            security_protocol: "SASL_PLAINTEXT".into(),
+            sasl: Some(Sasl {
+                mechanism: "PLAIN".into(),
+                username: "u".into(),
+                password: format!("keyring:kaf/{name}/sasl"),
+                ..Default::default()
+            }),
+            schema_registry_credentials: Some(Credentials {
+                username: "s".into(),
+                password: format!("keyring:kaf/{name}/schema-registry"),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn seeded(name: &str) {
+        for (field, v) in [("sasl", "pw1"), ("schema-registry", "pw2")] {
+            secret::keyring_store(&KeyringRef::for_cluster(name, field), v).unwrap();
+        }
+    }
+
+    #[test]
+    fn replace_cluster_moves_owned_secrets_with_the_name() {
+        secret::memory::with(|| {
+            seeded("a");
+            let dir = tempfile::tempdir().unwrap();
+            let at = crate::config::ConfigPath {
+                path: dir.path().join("config"),
+                explicit: true,
+            };
+            let mut config = crate::config::Config::default();
+            config.add_cluster(owned("a")).unwrap();
+            config
+                .add_cluster(Cluster {
+                    name: "z".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            config.use_cluster("a").unwrap();
+            let mut c = owned("a");
+            c.name = "b".into();
+            let r = replace_cluster(&mut config, &at, "a", c).unwrap();
+            assert_eq!((r.moved, r.leftover.len()), (2, 0));
+            assert_eq!(
+                secret::memory::accounts("kaf"),
+                ["b/sasl", "b/schema-registry"]
+            );
+            let b = config.cluster("b").unwrap();
+            assert_eq!(b.sasl.as_ref().unwrap().password, "keyring:kaf/b/sasl");
+            assert_eq!(
+                secret::resolve(&b.sasl.as_ref().unwrap().password).unwrap(),
+                "pw1"
+            );
+            assert_eq!(
+                b.schema_registry_credentials.as_ref().unwrap().password,
+                "keyring:kaf/b/schema-registry"
+            );
+            assert_eq!(config.current_cluster, "b");
+            assert_eq!(config.clusters[0].name, "b");
+            let saved = crate::config::Config::load(&at).unwrap();
+            assert_eq!(
+                saved.cluster("b").unwrap().sasl.as_ref().unwrap().password,
+                "keyring:kaf/b/sasl"
+            );
+            // Same name: nothing moves.
+            let r = replace_cluster(&mut config, &at, "b", owned("b")).unwrap();
+            assert_eq!(r.moved, 0);
+            assert!(matches!(
+                replace_cluster(&mut config, &at, "nope", owned("x")),
+                Err(AddError::Config(_))
+            ));
+            let mut taken = owned("b");
+            taken.name = "z".into();
+            assert!(matches!(
+                replace_cluster(&mut config, &at, "b", taken),
+                Err(AddError::Config(_))
+            ));
+            assert_eq!(
+                secret::memory::accounts("kaf"),
+                ["b/sasl", "b/schema-registry"]
+            );
+        });
+    }
+
+    #[test]
+    fn a_failed_save_or_copy_leaves_the_keychain_as_it_was() {
+        secret::memory::with(|| {
+            seeded("a");
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("config");
+            std::fs::create_dir(&target).unwrap();
+            let at = crate::config::ConfigPath {
+                path: target,
+                explicit: true,
+            };
+            let mut config = crate::config::Config::default();
+            config.add_cluster(owned("a")).unwrap();
+            let mut c = owned("a");
+            c.name = "b".into();
+            assert!(matches!(
+                replace_cluster(&mut config, &at, "a", c),
+                Err(AddError::Config(_))
+            ));
+            assert_eq!(
+                secret::memory::accounts("kaf"),
+                ["a/sasl", "a/schema-registry"]
+            );
+            assert!(config.cluster("a").is_some());
+
+            // The second secret is missing: the first copy is rolled back.
+            secret::keyring_delete(&KeyringRef::for_cluster("a", "schema-registry")).unwrap();
+            let mut c = owned("a");
+            let e = rename_secrets(&mut c, "a", "b").unwrap_err().to_string();
+            assert!(e.contains("kaf/a/schema-registry"), "{e}");
+            assert_eq!(secret::memory::accounts("kaf"), ["a/sasl"]);
+            assert_eq!(c.sasl.as_ref().unwrap().password, "keyring:kaf/a/sasl");
+        });
+    }
 
     fn validate(c: &Cluster) {
         let mut cfg = crate::config::Config::default();
