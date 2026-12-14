@@ -22,7 +22,7 @@ pub enum ProviderCmd {
     /// List providers (offline; `status` checks reachability)
     #[command(visible_alias = "list")]
     Ls,
-    /// Add a provider (more types follow: redpanda-cloud, msk)
+    /// Add a provider: k8s or redpanda-cloud (msk follows)
     #[command(subcommand)]
     Add(AddCmd),
     /// Identity, login state and reachability; never a token
@@ -48,6 +48,24 @@ impl ProviderCmd {
 pub enum AddCmd {
     /// A kube context: Strimzi, Redpanda Operator, Confluent for Kubernetes and Kafka Services
     K8s(K8sArgs),
+    /// A Redpanda Cloud organization's serverless clusters, through your rpk login
+    #[command(
+        name = "redpanda-cloud",
+        after_help = "Log in with `rpk cloud login` first; kaf asks rpk for the token (`rpk cloud auth token`, KAF_RPK sets the rpk binary).\nDedicated and BYOC clusters are not listed: add them by hand with a SCRAM user,\n  kaf config add redpanda NAME --bootstrap HOST:PORT --user USER --password PASSWORD"
+    )]
+    RedpandaCloud(RedpandaArgs),
+}
+
+#[derive(Args)]
+pub struct RedpandaArgs {
+    /// Provider name [default: from the organization name]
+    name: Option<String>,
+    /// Organization ID or name [default: picked on a terminal, else rpk's current login]
+    #[arg(long, value_name = "ID|NAME")]
+    org: Option<String>,
+    /// Browser login (not available yet: kaf has no Redpanda Cloud OAuth client)
+    #[arg(long)]
+    sso: bool,
 }
 
 #[derive(Args)]
@@ -101,6 +119,7 @@ pub async fn run(ctx: &mut Ctx, cmd: ProviderCmd) -> anyhow::Result<()> {
     match cmd {
         ProviderCmd::Ls => ls(ctx),
         ProviderCmd::Add(AddCmd::K8s(a)) => add_k8s(ctx, a).await,
+        ProviderCmd::Add(AddCmd::RedpandaCloud(a)) => add_redpanda(ctx, a).await,
         ProviderCmd::Status { name } => status(ctx, name).await,
         ProviderCmd::Edit(a) => edit(ctx, a),
         ProviderCmd::Remove(a) => remove(ctx, a),
@@ -287,6 +306,69 @@ async fn add_k8s(ctx: &mut Ctx, a: K8sArgs) -> anyhow::Result<()> {
         },
     )
     .await
+}
+
+async fn add_redpanda(ctx: &mut Ctx, a: RedpandaArgs) -> anyhow::Result<()> {
+    let mut settings = Mapping::new();
+    let login = if a.sso { "sso" } else { "rpk" };
+    settings.insert("login".into(), login.into());
+    let org = match a.org {
+        Some(o) => Some(o),
+        None if login == "rpk"
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal() =>
+        {
+            pick_rpk_org()?
+        }
+        None => None,
+    };
+    if let Some(org) = org {
+        settings.insert("org".into(), org.into());
+    }
+    add(
+        ctx,
+        "redpanda-cloud",
+        SetupInput {
+            name: a.name,
+            settings,
+        },
+    )
+    .await
+}
+
+/// Asks which of rpk's organizations to add when rpk is logged in to several;
+/// `None` leaves the choice to the provider type (rpk's current login).
+fn pick_rpk_org() -> anyhow::Result<Option<String>> {
+    let Some(path) = kaf_core::onboarding::rpk_config_path() else {
+        return Ok(None);
+    };
+    let Ok(orgs) = provider::redpanda::rpk_orgs(&path) else {
+        return Ok(None);
+    };
+    if orgs.len() < 2 {
+        return Ok(None);
+    }
+    let labels: Vec<String> = orgs
+        .iter()
+        .map(|o| {
+            let current = if o.current {
+                ", rpk's current login"
+            } else {
+                ""
+            };
+            format!("{} ({}{current})", o.name, o.id)
+        })
+        .collect();
+    match inquire::Select::new("Redpanda Cloud organization", labels.clone()).prompt() {
+        Ok(picked) => {
+            let i = labels.iter().position(|l| *l == picked).unwrap_or_default();
+            Ok(Some(orgs[i].id.clone()))
+        }
+        Err(
+            inquire::InquireError::OperationCanceled | inquire::InquireError::OperationInterrupted,
+        ) => bail!("cancelled; nothing was added"),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Runs the type's login and saves the instance it yields.

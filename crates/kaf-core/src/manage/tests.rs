@@ -233,7 +233,7 @@ impl Local for Files {
 struct Checks;
 
 impl Check for Checks {
-    fn check(&self, c: Cluster) -> BoxFuture<'static, Result<String, String>> {
+    fn check(&self, _: Arc<Config>, c: Cluster) -> BoxFuture<'static, Result<String, String>> {
         Box::pin(async move {
             if c.name.contains("down") {
                 Err("connection refused".into())

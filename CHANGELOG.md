@@ -19,6 +19,14 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
   clusters can be added, edited, renamed, removed, made read-only and synced. Changes go to the
   config file at once; the UI reloads it when another kaf process writes it.
 
+- **Redpanda Cloud provider** (RFC 0011): `kaf provider add redpanda-cloud` reuses your rpk
+  login (`rpk cloud auth token`) per organization, and `kaf clusters import` brings in its
+  serverless clusters with no credentials: Kafka and the Schema Registry use the Cloud token
+  (`provider:NAME`, fetched per connection). kaf only reads from Redpanda Cloud. `kaf doctor`
+  checks the provider login and the cluster first; `config import rpk` links serverless profiles
+  to a matching provider; `kaf ui` and the desktop app suggest rpk's organizations. Dedicated and
+  BYOC clusters are added by hand with `kaf config add redpanda`.
+
 ### Fixed
 
 - `kaf ui` connects through a cluster's `via` tunnel, so tunneled and Kubernetes clusters open.

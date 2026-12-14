@@ -465,7 +465,13 @@ impl KafApp {
     fn add_slot(&mut self, c: &Cluster) -> usize {
         let i = self.clusters.len();
         let entry = entry_of(c);
-        let profile = profile_of(c, self.via.as_deref());
+        let providers = self
+            .manage
+            .config
+            .as_ref()
+            .map(|c| c.providers.clone())
+            .unwrap_or_default();
+        let profile = profile_of(c, &providers, self.via.as_deref());
         self.clusters.push(entry.clone());
         self.statuses.push(match &profile {
             Ok(_) => Status::Connecting,

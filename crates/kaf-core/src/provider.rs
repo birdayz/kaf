@@ -7,6 +7,8 @@
 
 pub mod k8s;
 mod manage;
+#[cfg(feature = "redpanda-cloud")]
+pub mod redpanda;
 pub mod suggest;
 
 use std::any::Any;
@@ -20,7 +22,7 @@ use serde::{Serialize, Serializer};
 use serde_yaml_ng::{Mapping, Value};
 
 pub use crate::config::ProviderConfig;
-use crate::config::{Cluster, ClusterSource, Config, SchemaRegistry, Tls};
+use crate::config::{Cluster, ClusterSource, Config, Tls};
 pub use crate::k8s::Entry;
 use crate::secret::{self, SecretError};
 use crate::via::Via;
@@ -150,6 +152,83 @@ pub trait Provider: Send + Sync {
     fn refresh<'a>(&'a self, saved: &'a Cluster) -> BoxFuture<'a, Result<Refresh>>;
     /// The token source behind `provider:NAME` references, if any.
     fn credentials(&self) -> Option<Arc<dyn TokenSource>>;
+    /// The cluster of an imported entry, looked up by `source.id` (doctor).
+    fn describe<'a>(&'a self, saved: &'a Cluster) -> BoxFuture<'a, Result<Lookup>> {
+        let _ = saved;
+        Box::pin(async { Ok(Lookup::Unknown) })
+    }
+}
+
+/// What [`Provider::describe`] found.
+#[derive(Debug)]
+pub enum Lookup {
+    Exists(Box<Discovered>),
+    Gone,
+    /// The type can't look clusters up by ID.
+    Unknown,
+}
+
+/// What `kaf doctor` checks about an imported entry's provider before Kafka
+/// (RFC 0011): its login and whether the cluster still exists.
+#[derive(Debug)]
+pub struct SourceCheck {
+    pub provider: String,
+    pub status: std::result::Result<Status, String>,
+    pub cluster: std::result::Result<Lookup, String>,
+}
+
+/// Whether doctor checks `saved`'s provider: entries with `source:`, except
+/// those of an implicit kube-context provider that isn't configured.
+pub fn checks_source(providers: &[ProviderConfig], saved: &Cluster) -> bool {
+    saved.source.as_ref().is_some_and(|s| {
+        providers.iter().any(|p| p.name == s.provider) || !is_implicit_k8s_source(saved, s)
+    })
+}
+
+/// [`SourceCheck`] of `saved`; `None` when [`checks_source`] says no.
+pub async fn check_source(
+    providers: &[ProviderConfig],
+    saved: &Cluster,
+    timeout: Duration,
+) -> Option<SourceCheck> {
+    if !checks_source(providers, saved) {
+        return None;
+    }
+    let source = saved.source.as_ref()?;
+    let mut check = SourceCheck {
+        provider: source.provider.clone(),
+        status: Err(String::new()),
+        cluster: Err(String::new()),
+    };
+    let Some(cfg) = providers.iter().find(|p| p.name == source.provider) else {
+        let m = format!(
+            "{}; add it with `kaf provider add`",
+            Error::NotConfigured(source.provider.clone())
+        );
+        check.status = Err(m.clone());
+        check.cluster = Err(m);
+        return Some(check);
+    };
+    let p = match Registry::builtin().open(cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            check.status = Err(e.to_string());
+            check.cluster = Err(e.to_string());
+            return Some(check);
+        }
+    };
+    let late = || format!("no answer within {}s", timeout.as_secs());
+    let (status, cluster) = futures::join!(
+        tokio::time::timeout(timeout, p.status()),
+        tokio::time::timeout(timeout, p.describe(saved))
+    );
+    check.status = status
+        .map_err(|_| late())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    check.cluster = cluster
+        .map_err(|_| late())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    Some(check)
 }
 
 /// Input of [`ProviderType::setup`]: the instance name (default chosen
@@ -209,39 +288,7 @@ impl LoginFlow for Delegated {
     }
 }
 
-/// A credential, e.g. an OAuth access token. Debug never shows it.
-#[derive(Clone)]
-pub struct Token {
-    secret: String,
-    pub expires_at: Option<jiff::Timestamp>,
-}
-
-impl Token {
-    pub fn new(secret: impl Into<String>, expires_at: Option<jiff::Timestamp>) -> Self {
-        Self {
-            secret: secret.into(),
-            expires_at,
-        }
-    }
-
-    pub fn secret(&self) -> &str {
-        &self.secret
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Token")
-            .field("secret", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
-/// Yields a valid token per call, refreshing it before expiry (audit S4).
-pub trait TokenSource: Send + Sync {
-    fn token(&self) -> BoxFuture<'_, Result<Token>>;
-}
+pub use kaf_client::token::{Token, TokenError, TokenSource};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -426,14 +473,24 @@ pub fn refreshed(saved: &Cluster, fresh: &Cluster) -> Refresh {
         .and_then(|s| s.tls.clone())
         .map(|t| keep_tls(t, saved_sr_tls));
     match (&mut c.schema_registry, sr_tls) {
-        (Some(sr), tls) => sr.tls = tls,
-        (None, Some(tls)) => {
-            c.schema_registry = Some(SchemaRegistry {
-                tls: Some(tls),
-                ..Default::default()
+        (Some(sr), tls) => {
+            sr.tls = tls;
+            if let Some(f) = fresh.schema_registry.as_ref()
+                && sr.auth.is_none()
+                && sr.token.is_none()
+            {
+                sr.auth = f.auth.clone();
+                sr.token = f.token.clone();
+            }
+        }
+        (None, tls) => {
+            // A registry the saved entry had no block for keeps the fresh
+            // entry's auth (e.g. a bearer provider token), not just its TLS.
+            c.schema_registry = fresh.schema_registry.clone().map(|mut f| {
+                f.tls = tls;
+                f
             });
         }
-        (None, None) => {}
     }
     if c.schema_registry.as_ref().is_some_and(is_empty) {
         c.schema_registry = None;
@@ -505,7 +562,11 @@ pub struct Registry {
 
 impl Registry {
     pub fn builtin() -> Self {
-        Self::new(vec![Box::new(k8s::K8sType)])
+        Self::new(vec![
+            Box::new(k8s::K8sType),
+            #[cfg(feature = "redpanda-cloud")]
+            Box::new(redpanda::RedpandaType),
+        ])
     }
 
     pub fn new(types: Vec<Box<dyn ProviderType>>) -> Self {
@@ -618,6 +679,17 @@ fn implicit_k8s(name: &str, kube: &kaf_k8s::KubeContexts) -> Option<ProviderConf
         .then(|| k8s::implicit(name))
 }
 
+/// The token source behind `provider:NAME` for provider `cfg`.
+pub fn token_source_of(registry: &Registry, cfg: &ProviderConfig) -> Result<Arc<dyn TokenSource>> {
+    registry
+        .open(cfg)?
+        .credentials()
+        .ok_or_else(|| Error::NoCredentials {
+            provider: cfg.name.clone(),
+            type_id: cfg.type_id.clone(),
+        })
+}
+
 /// Resolves a `provider:NAME` reference through the token source of
 /// provider `NAME`. The token is never logged or part of an error.
 pub async fn resolve_token(config: &Config, registry: &Registry, reference: &str) -> Result<Token> {
@@ -632,12 +704,12 @@ async fn resolve_token_with(
     let name = secret::provider_reference(reference)
         .ok_or_else(|| SecretError::InvalidProviderRef(reference.to_string()))??;
     let cfg = find(name).ok_or_else(|| Error::NotConfigured(name.to_string()))?;
-    let provider = registry.open(&cfg)?;
-    let source = provider.credentials().ok_or_else(|| Error::NoCredentials {
-        provider: cfg.name.clone(),
-        type_id: cfg.type_id.clone(),
-    })?;
-    source.token().await
+    let source = token_source_of(registry, &cfg)?;
+    let name = cfg.name.clone();
+    source.token().await.map_err(|e| Error::Backend {
+        provider: name,
+        message: e.0,
+    })
 }
 
 #[cfg(test)]

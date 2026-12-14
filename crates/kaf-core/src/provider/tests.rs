@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Credentials as SrCredentials, Sasl};
+use crate::config::{Credentials as SrCredentials, Sasl, SchemaRegistry};
 
 fn config(text: &str) -> Config {
     Config::parse(text).unwrap()
@@ -20,7 +20,7 @@ struct FakeProvider(String);
 struct FakeTokens;
 
 impl TokenSource for FakeTokens {
-    fn token(&self) -> BoxFuture<'_, Result<Token>> {
+    fn token(&self) -> BoxFuture<'_, Result<Token, TokenError>> {
         Box::pin(async { Ok(Token::new("tok3n", None)) })
     }
 }
@@ -88,9 +88,18 @@ fn caps_list_their_names() {
         serde_json::to_string(&caps).unwrap(),
         r#"["login","discover","route"]"#
     );
-    let k8s = Registry::builtin();
-    assert_eq!(k8s.ids(), ["k8s"]);
-    assert!(!k8s.get("k8s").unwrap().caps().contains(Caps::CREDENTIALS));
+    let builtin = Registry::builtin();
+    #[cfg(feature = "redpanda-cloud")]
+    assert_eq!(builtin.ids(), ["k8s", "redpanda-cloud"]);
+    #[cfg(not(feature = "redpanda-cloud"))]
+    assert_eq!(builtin.ids(), ["k8s"]);
+    assert!(
+        !builtin
+            .get("k8s")
+            .unwrap()
+            .caps()
+            .contains(Caps::CREDENTIALS)
+    );
 }
 
 #[test]
@@ -464,5 +473,80 @@ fn status_and_discovered_serialize_for_front_ends() {
     assert_eq!(
         serde_json::to_string(&d).unwrap(),
         r#"{"provider":"p","id":"kafka/a","path":"kafka/a","kind":"strimzi","state":"ready","network":"cluster","auth":"scram","bootstrap":"a:9092","name":"k8s/kafka/a"}"#
+    );
+}
+
+#[tokio::test]
+async fn doctor_skips_implicit_kube_context_providers() {
+    let c = config(
+        "clusters:\n- name: k\n  brokers: [b:9092]\n  via: k8s://ctx-a/kafka\n  source: {provider: ctx-a, id: kafka/k, kind: strimzi}\n- name: o\n  brokers: [b:9092]\n  source: {provider: gone, id: x, kind: serverless}\n",
+    );
+    let implicit = c.cluster("k").unwrap();
+    assert!(
+        check_source(&c.providers, implicit, Duration::from_secs(1))
+            .await
+            .is_none()
+    );
+    let orphan = c.cluster("o").unwrap();
+    let check = check_source(&c.providers, orphan, Duration::from_secs(1))
+        .await
+        .unwrap();
+    let err = check.status.unwrap_err();
+    assert!(
+        err.contains("\"gone\" is not configured") && err.contains("kaf provider add"),
+        "{err}"
+    );
+    assert!(
+        check_source(&c.providers, &Cluster::default(), Duration::from_secs(1))
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn refresh_adds_the_fresh_registry_auth_to_a_block_without_one() {
+    let mut saved = Cluster {
+        name: "a".into(),
+        brokers: vec!["b:9092".into()],
+        schema_registry_url: "https://sr".into(),
+        schema_registry: Some(SchemaRegistry {
+            context: Some(".x".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let fresh = Cluster {
+        schema_registry_url: "https://sr".into(),
+        schema_registry: Some(SchemaRegistry {
+            auth: Some("bearer".into()),
+            token: Some("provider:acme".into()),
+            ..Default::default()
+        }),
+        ..saved.clone()
+    };
+    let Refresh::Changed { cluster, .. } = refreshed(&saved, &fresh) else {
+        panic!("the auth is new")
+    };
+    let sr = cluster.schema_registry.unwrap();
+    assert_eq!(
+        sr.context.as_deref(),
+        Some(".x"),
+        "the user's settings stay"
+    );
+    assert_eq!(
+        (sr.auth.as_deref(), sr.token.as_deref()),
+        (Some("bearer"), Some("provider:acme"))
+    );
+
+    saved.schema_registry.as_mut().unwrap().auth = Some("basic".into());
+    let kept = match refreshed(&saved, &fresh) {
+        Refresh::Changed { cluster, .. } => *cluster,
+        _ => saved.clone(),
+    };
+    let sr = kept.schema_registry.unwrap();
+    assert_eq!(
+        (sr.auth.as_deref(), sr.token.as_deref()),
+        (Some("basic"), None),
+        "own auth wins"
     );
 }

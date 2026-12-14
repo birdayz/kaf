@@ -55,6 +55,8 @@ pub(crate) enum AuthError {
     /// The mechanism needs external token providers (OAuth client
     /// credentials, AWS SigV4); the kaf client step authenticates instead.
     Delegated,
+    /// The provider behind a `provider:NAME` token had none to give.
+    Token(String),
 }
 
 impl From<WireError> for AuthError {
@@ -80,13 +82,11 @@ pub(crate) async fn authenticate(
             Ok(round(conn, msg, version).await?.1)
         }
         SaslSpec::OAuthBearerToken { token, extensions } => {
-            // RFC 7628 client response; KIP-342 extensions as key=value fields.
-            let mut msg = format!("n,,\x01auth=Bearer {token}\x01");
-            for (k, v) in extensions {
-                msg.push_str(&format!("{k}={v}\x01"));
-            }
-            msg.push('\x01');
-            Ok(round(conn, msg.into_bytes(), version).await?.1)
+            bearer(conn, token, extensions, version).await
+        }
+        SaslSpec::OAuthBearerProvider { source, extensions } => {
+            let token = provider_token(source.as_ref()).await?;
+            bearer(conn, &token, extensions, version).await
         }
         SaslSpec::OAuthBearerOidc(_) | SaslSpec::AwsMskIam(_) => Err(AuthError::Delegated),
         SaslSpec::ScramSha256 { username, password } => {
@@ -96,6 +96,35 @@ pub(crate) async fn authenticate(
             scram(conn, Hash::Sha512, username, password, version).await
         }
     }
+}
+
+/// The provider's current token, asked for this check (audit S4).
+async fn provider_token(
+    source: &dyn kaf_core::client::token::TokenSource,
+) -> Result<String, AuthError> {
+    let token = source.token().await.map_err(|e| AuthError::Token(e.0))?;
+    Ok(token.secret().to_string())
+}
+
+/// RFC 7628 client response; KIP-342 extensions as key=value fields.
+fn bearer_message(token: &str, extensions: &[(String, String)]) -> Vec<u8> {
+    let mut msg = format!("n,,\x01auth=Bearer {token}\x01");
+    for (k, v) in extensions {
+        msg.push_str(&format!("{k}={v}\x01"));
+    }
+    msg.push('\x01');
+    msg.into_bytes()
+}
+
+async fn bearer(
+    conn: &mut Conn,
+    token: &str,
+    extensions: &[(String, String)],
+    version: i16,
+) -> Result<i64, AuthError> {
+    Ok(round(conn, bearer_message(token, extensions), version)
+        .await?
+        .1)
 }
 
 async fn round(conn: &mut Conn, msg: Vec<u8>, version: i16) -> Result<(Bytes, i64), AuthError> {
@@ -289,6 +318,49 @@ impl Scram {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn provider_tokens_are_asked_and_sent_as_bearer() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use kaf_core::client::token::{Token, TokenError, TokenSource};
+
+        struct Rotating(AtomicUsize);
+        impl TokenSource for Rotating {
+            fn token(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<Token, TokenError>> + Send + '_>> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 1 {
+                        Err(TokenError(
+                            "provider \"acme\": run `rpk cloud login`".into(),
+                        ))
+                    } else {
+                        Ok(Token::new(format!("tok-{n}"), None))
+                    }
+                })
+            }
+        }
+        let source = Rotating(AtomicUsize::new(0));
+        let token = super::provider_token(&source).await.unwrap();
+        let msg = super::bearer_message(&token, &[("logicalCluster".into(), "lkc-1".into())]);
+        assert_eq!(
+            msg,
+            b"n,,\x01auth=Bearer tok-0\x01logicalCluster=lkc-1\x01\x01"
+        );
+        let Err(AuthError::Token(m)) = super::provider_token(&source).await else {
+            panic!("a failing source is a token error")
+        };
+        assert!(m.contains("rpk cloud login"), "{m}");
+        assert_eq!(
+            super::provider_token(&source).await.unwrap(),
+            "tok-2",
+            "asked every time"
+        );
+    }
+
     use super::*;
 
     /// RFC 7677 section 3 test vector.

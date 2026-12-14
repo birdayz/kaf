@@ -133,15 +133,21 @@ a test skipped itself or the exact expected counts changed, so these tests canno
 
 ## Redpanda Cloud live test
 
-`kaf-redpanda-cloud`'s `live` tests log in with a service account and run discovery, which is
-read-only. They skip unless `KAF_TEST_REDPANDA_CLOUD_CLIENT_ID` and `KAF_TEST_REDPANDA_CLOUD_CLIENT_SECRET` are set,
-and no CI lane sets them yet. The org needs at least one cluster. With
-`KAF_TEST_REDPANDA_CLOUD_CLUSTER_ID` (a dedicated or BYOC cluster) they also write: they create a SCRAM
-user and an ACL through the Data Plane API and delete both again, so the service account needs a role
-that manages users and ACLs there. A killed run can leave a `kaf-cloud-it-*` user and its ACL behind. The mock tests pin kaf's own
-reading of the Connect paths and JSON shapes (from the public protos); only these live tests check
-them against Redpanda Cloud, until a secrets-backed lane or recorded real responses exist. Locally:
-`cargo test -p kaf-redpanda-cloud --test live -- --nocapture`.
+The Redpanda Cloud live tests use your rpk login (`rpk cloud login`) and are read-only: they
+create nothing in Redpanda Cloud or on a cluster. They skip unless `KAF_TEST_REDPANDA_CLOUD_RPK=1`,
+and no CI lane sets it. rpk.yaml is only read. `KAF_TEST_REDPANDA_CLOUD_ORG` (ID or name) picks the
+org [default: rpk's current login]; `KAF_TEST_REDPANDA_CLOUD_SERVERLESS_CLUSTER` (name, path or ID)
+picks the cluster [default: the first ready serverless one]. `KAF_REDPANDA_API_URL` and
+`KAF_REDPANDA_AUDIENCE` point them at another Cloud environment; `KAF_RPK` at another rpk.
+
+- `cargo test -p kaf-redpanda-cloud --test live -- --nocapture`: login, org check and discovery.
+- `cargo test -p kaf --test redpanda_cloud_live -- --nocapture`: through the kaf binary
+  (`KAF_TEST_KAF_BIN` to use a prebuilt one): provider add, status, discover, import of a
+  serverless cluster, Kafka Metadata and the registry's subjects. Private brokers that don't
+  answer are reported and skipped.
+
+The mock tests pin kaf's reading of the REST gateway's paths and JSON shapes, and that kaf sends
+nothing but the allowed `GET`s; only these live tests check them against Redpanda Cloud.
 
 ## Broker compatibility
 

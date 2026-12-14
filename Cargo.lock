@@ -4444,6 +4444,7 @@ name = "kaf"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "clap_complete",
  "clap_mangen",
@@ -4569,6 +4570,7 @@ dependencies = [
  "kaf-client",
  "kaf-codec",
  "kaf-k8s",
+ "kaf-redpanda-cloud",
  "kaf-testkit",
  "kaf-tunnel",
  "keyring",

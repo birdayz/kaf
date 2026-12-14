@@ -4,7 +4,11 @@ use kaf_client::{
     AwsIamSpec, ConnectSpec, OidcSpec, PemIdentity, SaslSpec, SecurityProtocol, TlsSpec,
 };
 
-use crate::config::{Cluster, Config};
+use std::sync::Arc;
+
+use kaf_client::token::{Token, TokenError, TokenSource};
+
+use crate::config::{Cluster, Config, ProviderConfig};
 use crate::secret::{self, SecretError};
 use crate::via::Via;
 
@@ -38,15 +42,68 @@ pub struct Overrides {
     pub schema_registry: Option<String>,
 }
 
+/// Resolves `provider:NAME` token references to the provider's token source.
+type Tokens<'a> = dyn Fn(&str) -> Result<Arc<dyn TokenSource>, ProfileError> + 'a;
+
 /// The cluster selected for this invocation.
 #[derive(Debug, Clone)]
 pub struct Profile {
     /// Name from the config, or `None` for the built-in local default.
     pub name: Option<String>,
     pub cluster: Cluster,
+    /// The config's providers, for `provider:NAME` references (RFC 0011).
+    pub providers: Vec<ProviderConfig>,
+}
+
+/// Stands in for a token source while validating: never asked for a token.
+struct Unresolved;
+
+impl TokenSource for Unresolved {
+    fn token(&self) -> futures::future::BoxFuture<'_, Result<Token, TokenError>> {
+        Box::pin(async { Err(TokenError("not resolved while validating".into())) })
+    }
 }
 
 impl Profile {
+    /// `cluster` of `config`, with the config's providers.
+    pub fn of(cluster: &Cluster, config: &Config) -> Self {
+        Self {
+            name: Some(cluster.name.clone()),
+            cluster: cluster.clone(),
+            providers: config.providers.clone(),
+        }
+    }
+
+    /// The token source of the provider a `provider:NAME` reference names.
+    pub fn token_source(&self, value: &str) -> Result<Arc<dyn TokenSource>, ProfileError> {
+        let fail = |message: String| ProfileError::Invalid {
+            cluster: self.display_name().to_string(),
+            message,
+        };
+        let name = match secret::provider_reference(value) {
+            Some(Ok(n)) => n,
+            Some(Err(source)) => {
+                return Err(ProfileError::Secret {
+                    cluster: self.display_name().to_string(),
+                    source,
+                });
+            }
+            None => return Err(fail(format!("{value:?} is not a provider:NAME reference"))),
+        };
+        let cfg = self
+            .providers
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| {
+                fail(format!(
+                    "provider:{name}: {}; add it with `kaf provider add` or change the reference",
+                    crate::provider::Error::NotConfigured(name.to_string())
+                ))
+            })?;
+        crate::provider::token_source_of(&crate::provider::Registry::builtin(), cfg)
+            .map_err(|e| fail(e.to_string()))
+    }
+
     /// Resolution order: --cluster → current-cluster → `localhost:9092`.
     /// --brokers replaces the brokers of whichever cluster was selected.
     pub fn select(config: &Config, o: &Overrides) -> Result<Self, ProfileError> {
@@ -55,22 +112,17 @@ impl Profile {
                 let c = config
                     .cluster(name)
                     .ok_or_else(|| ProfileError::UnknownCluster(name.clone()))?;
-                Self {
-                    name: Some(name.clone()),
-                    cluster: c.clone(),
-                }
+                Self::of(c, config)
             }
             None => match config.cluster(&config.current_cluster) {
-                Some(c) => Self {
-                    name: Some(c.name.clone()),
-                    cluster: c.clone(),
-                },
+                Some(c) => Self::of(c, config),
                 None => Self {
                     name: None,
                     cluster: Cluster {
                         brokers: vec![DEFAULT_BROKER.into()],
                         ..Default::default()
                     },
+                    providers: config.providers.clone(),
                 },
             },
         };
@@ -116,18 +168,28 @@ impl Profile {
             .via()?
             .and_then(|v| v.kube_context().map(str::to_string));
         let ctx = kube_context.as_deref();
-        self.build_spec(&|v| secret::resolve_in(v, ctx), &|f| {
-            secret::read_pem(f, ctx)
-        })
+        self.build_spec(
+            &|v| secret::resolve_in(v, ctx),
+            &|f| secret::read_pem(f, ctx),
+            &|v| self.token_source(v),
+        )
     }
 
     /// Checks that the cluster entry is complete and consistent without
     /// resolving secrets (no commands run, no keychain access).
     pub fn validate(&self) -> Result<(), ProfileError> {
         // k8s-secret: references are not read: they stay "in memory" markers.
-        self.build_spec(&|v| Ok(v.to_string()), &|f| {
-            Ok(f.starts_with("k8s-secret:").then(Vec::new))
-        })
+        self.build_spec(
+            &|v| Ok(v.to_string()),
+            &|f| Ok(f.starts_with("k8s-secret:").then(Vec::new)),
+            &|v| match secret::provider_reference(v) {
+                Some(Err(source)) => Err(ProfileError::Secret {
+                    cluster: self.display_name().to_string(),
+                    source,
+                }),
+                _ => Ok(Arc::new(Unresolved)),
+            },
+        )
         .map(drop)
     }
 
@@ -137,6 +199,7 @@ impl Profile {
         &self,
         resolve: &dyn Fn(&str) -> Result<String, SecretError>,
         read_pem: &PemReader<'_>,
+        tokens: &Tokens<'_>,
     ) -> Result<ConnectSpec, ProfileError> {
         let c = &self.cluster;
         let invalid = |message: String| ProfileError::Invalid {
@@ -271,6 +334,12 @@ impl Profile {
                     "SCRAM-SHA-512" => {
                         let (username, password) = user_pass()?;
                         SaslSpec::ScramSha512 { username, password }
+                    }
+                    "OAUTHBEARER" if secret::provider_reference(&s.token).is_some() => {
+                        SaslSpec::OAuthBearerProvider {
+                            source: tokens(&s.token)?,
+                            extensions: extensions(),
+                        }
                     }
                     "OAUTHBEARER" if !s.token.is_empty() => SaslSpec::OAuthBearerToken {
                         token: secret(&s.token)?,
@@ -472,6 +541,28 @@ mod tests {
         );
     }
 
+    /// audit S4: a provider token is a source asked per connection, never a
+    /// string frozen into the spec.
+    #[cfg(feature = "redpanda-cloud")]
+    #[test]
+    fn provider_tokens_become_a_token_source_for_kafka_and_the_registry() {
+        let yaml = "providers:\n- {name: acme, type: redpanda-cloud, org-id: org-1}\ncurrent-cluster: a\nclusters:\n- name: a\n  brokers: [x:9092]\n  security-protocol: SASL_SSL\n  SASL: {mechanism: OAUTHBEARER, token: 'provider:acme'}\n  schema-registry-url: https://sr\n  schema-registry: {auth: bearer, token: 'provider:acme'}\n";
+        let p = Profile::select(&cfg(yaml), &Overrides::default()).unwrap();
+        let s = p.connect_spec().unwrap();
+        assert!(matches!(s.sasl, Some(SaslSpec::OAuthBearerProvider { .. })));
+        assert_eq!(s.security_protocol, SecurityProtocol::SaslSsl);
+        let registry = p.schema_registry_config().unwrap().unwrap();
+        assert!(
+            matches!(
+                registry.auth,
+                kaf_codec::registry::RegistryAuth::BearerSource(_)
+            ),
+            "asked per request, never a token fixed at startup: {:?}",
+            registry.auth
+        );
+        p.validate().unwrap();
+    }
+
     #[test]
     fn oauth_static_token_and_incomplete_settings() {
         let s = spec(&one(
@@ -484,10 +575,14 @@ mod tests {
         let provider = one("  brokers: [x]
   SASL: {mechanism: OAUTHBEARER, token: 'provider:acme'}
 ");
-        assert!(matches!(
-            spec(&provider),
-            Err(ProfileError::Secret { source: SecretError::ProviderToken(n), .. }) if n == "acme"
-        ));
+        let err = spec(&provider).unwrap_err().to_string();
+        assert!(
+            err.contains("provider \"acme\" is not configured") && err.contains("kaf provider add"),
+            "{err}"
+        );
+        let k8s = format!("providers:\n- {{name: acme, type: k8s}}\n{provider}");
+        let err = spec(&k8s).unwrap_err().to_string();
+        assert!(err.contains("acme") && err.contains("k8s"), "{err}");
         Profile::select(&cfg(&provider), &Overrides::default())
             .unwrap()
             .validate()

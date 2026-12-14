@@ -32,9 +32,14 @@ pub enum Error {
     RpkConfigMissing { path: PathBuf },
 
     #[error(
-        "rpk not found ({program}); install rpk and run `rpk cloud login`, or set KAF_RPK to rpk's path"
+        "rpk not found ({program}){}; install rpk and run `rpk cloud login`, or set KAF_RPK to rpk's path",
+        fallback.as_ref().map(|f| format!(", and rpk.yaml has no usable login: {f}")).unwrap_or_default()
     )]
-    RpkNotFound { program: String },
+    RpkNotFound {
+        program: String,
+        /// Why rpk.yaml's saved login didn't do either.
+        fallback: Option<String>,
+    },
 
     #[error("`{program} cloud auth token` failed: {message}; run `rpk cloud login`")]
     RpkFailed { program: String, message: String },

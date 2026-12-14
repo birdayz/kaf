@@ -16,6 +16,7 @@ pub mod produce;
 pub mod records;
 mod spec;
 pub mod time;
+pub mod token;
 mod topics;
 mod types;
 

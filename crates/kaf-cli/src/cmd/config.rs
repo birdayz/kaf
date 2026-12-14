@@ -515,6 +515,7 @@ fn check_config(text: &str) -> anyhow::Result<Config> {
         Profile {
             name: Some(c.name.clone()),
             cluster: c.clone(),
+            providers: Vec::new(),
         }
         .validate()?;
     }

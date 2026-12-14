@@ -125,13 +125,44 @@ async fn a_missing_or_failing_rpk_is_reported_without_tokens() {
     let (m, _) = server(vec![(ORG_PATH, org_by_sub())]).await;
     let yaml = yaml_for(dir.path(), ORG, &token(ORG, 20_000));
 
+    // Without rpk on PATH (a desktop app from a launcher), rpk.yaml's saved
+    // login for the org is used.
     let gone = dir.path().join("no-such-rpk");
-    let err = cloud_tokens(settings(&m.url, Some(ORG), login(gone, yaml.clone())), &now)
-        .token()
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::RpkNotFound { .. }), "{err:?}");
-    assert!(err.to_string().contains("KAF_RPK"), "{err}");
+    let saved = token(ORG, 20_000);
+    let yaml_ok = dir.path().join("saved.yaml");
+    std::fs::copy(yaml_for(dir.path(), ORG, &saved), &yaml_ok).unwrap();
+    let t = cloud_tokens(
+        settings(&m.url, Some(ORG), login(gone.clone(), yaml_ok)),
+        &now,
+    )
+    .token()
+    .await
+    .unwrap();
+    assert_eq!(t.expose(), saved);
+    let stale = dir.path().join("stale.yaml");
+    std::fs::copy(yaml_for(dir.path(), ORG, &token(ORG, NOW - 5)), &stale).unwrap();
+    for yaml in [stale, dir.path().join("none.yaml")] {
+        let err = cloud_tokens(settings(&m.url, Some(ORG), login(gone.clone(), yaml)), &now)
+            .token()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::RpkNotFound {
+                    fallback: Some(_),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("KAF_RPK") && msg.contains("rpk cloud login"),
+            "{msg}"
+        );
+        never_shown(&err, &[&saved]);
+    }
 
     let leaked = token(ORG, 20_000);
     let failing = fake_rpk(

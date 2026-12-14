@@ -256,17 +256,22 @@ pub struct DesktopCheck {
 }
 
 impl Check for DesktopCheck {
-    fn check(&self, cluster: Cluster) -> BoxFuture<'static, Result<String, String>> {
+    fn check(
+        &self,
+        config: Arc<Config>,
+        cluster: Cluster,
+    ) -> BoxFuture<'static, Result<String, String>> {
         let via = self.via.clone();
         Box::pin(async move {
             // Tunnels live in the routes until the check is done.
             let routes = Arc::new(Routes::default());
             let r = routes.clone();
             let checked = kaf_core::onboarding::check(
+                &config,
                 &cluster,
                 kaf_core::onboarding::CHECK_TIMEOUT,
                 |p| async move {
-                    let profile = profile_of(&p.cluster, via.as_deref())?;
+                    let profile = profile_of(&p.cluster, &p.providers, via.as_deref())?;
                     connect(&profile, &r).await
                 },
             )
@@ -432,7 +437,7 @@ fn load(
     let mut profiles = Vec::new();
     for c in config_clusters(&config) {
         entries.push(entry_of(&c));
-        profiles.push(profile_of(&c, via.as_deref())?);
+        profiles.push(profile_of(&c, &config.providers, via.as_deref())?);
     }
     Ok(Loaded {
         entries,
@@ -491,9 +496,15 @@ pub fn entry_of(c: &Cluster) -> ClusterEntry {
 
 /// How a session connects to `c`: its own `via`, unless `via` (`--via`)
 /// overrides it.
-pub fn profile_of(c: &Cluster, via: Option<&str>) -> Result<Profile, String> {
+/// `providers` resolve the cluster's `provider:NAME` references.
+pub fn profile_of(
+    c: &Cluster,
+    providers: &[kaf_core::config::ProviderConfig],
+    via: Option<&str>,
+) -> Result<Profile, String> {
     let cfg = Config {
         clusters: vec![c.clone()],
+        providers: providers.to_vec(),
         ..Default::default()
     };
     Profile::select(

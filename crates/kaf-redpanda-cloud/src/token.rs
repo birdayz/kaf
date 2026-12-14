@@ -197,23 +197,29 @@ impl CloudTokens {
                         "an rpk login is chosen by org ID; pick one from RpkConfig::logins".into(),
                     )
                 })?;
-                let current = rpk_command_token(command.as_deref()).await?;
-                let other = if current.usable_at(now) {
+                // Without rpk (a desktop app started from a launcher often
+                // lacks the user's PATH), rpk.yaml's saved login for the org.
+                let (current, missing) = match rpk_command_token(command.as_deref()).await {
+                    Ok(t) => (Some(t), None),
+                    Err(Error::RpkNotFound { program, .. }) => (None, Some(program)),
+                    Err(e) => return Err(e),
+                };
+                let mut other = None;
+                if let Some(current) = current.filter(|t| t.usable_at(now)) {
                     self.check_audience(&current)?;
                     let org = self.org_of(&current).await?;
                     if org.id == org_id {
                         return Ok(current);
                     }
-                    Some(org)
-                } else {
-                    None
-                };
-                let hint = match &other {
-                    Some(o) => format!(
+                    other = Some(org);
+                }
+                let hint = match (&other, &missing) {
+                    (Some(o), _) => format!(
                         "rpk's current login is org {} ({}): run `rpk cloud auth use {org_id}` to switch rpk to this org, or `rpk cloud login` to log in to it",
                         o.name, o.id
                     ),
-                    None => format!(
+                    (None, Some(_)) => "run `rpk cloud login`".to_string(),
+                    (None, None) => format!(
                         "rpk's current login has expired: run `rpk cloud login`, or `rpk cloud auth use {org_id}` if rpk is logged in to this org"
                     ),
                 };
@@ -221,7 +227,14 @@ impl CloudTokens {
                     Some(p) => p.clone(),
                     None => RpkConfig::default_path().ok_or(Error::NoConfigDir)?,
                 };
-                match self.rpk_yaml_token(&path, org_id, *kind, now, &hint).await {
+                let saved = self.rpk_yaml_token(&path, org_id, *kind, now, &hint).await;
+                if let Some(program) = missing {
+                    return saved.map_err(|e| Error::RpkNotFound {
+                        program,
+                        fallback: Some(e.to_string()),
+                    });
+                }
+                match saved {
                     Err(Error::RpkConfigMissing { .. } | Error::RpkOrgNotFound { .. })
                         if other.is_some() =>
                     {
@@ -380,7 +393,10 @@ async fn rpk_command_token(command: Option<&std::path::Path>) -> Result<Token, E
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::RpkNotFound { program: shown });
+                return Err(Error::RpkNotFound {
+                    program: shown,
+                    fallback: None,
+                });
             }
             Err(e) => {
                 return Err(Error::RpkFailed {

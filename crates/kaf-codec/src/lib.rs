@@ -30,7 +30,7 @@ pub use error::CodecError;
 pub use prost_reflect;
 pub use protobuf::LocalProtos;
 pub use registry::{
-    OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryError, RegistryProxy,
-    RegistryTls, RetryNotice, SchemaType,
+    BearerSource, OAuthConfig, RegistryAuth, RegistryClient, RegistryConfig, RegistryError,
+    RegistryProxy, RegistryTls, RetryNotice, SchemaType,
 };
 pub use subject::{Subject, SubjectVersion, Version};

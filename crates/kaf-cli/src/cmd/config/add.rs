@@ -517,9 +517,12 @@ fn report_stored(ctx: &Ctx, s: &Stored) {
 pub async fn check(ctx: &Ctx, cluster: &Cluster) {
     let name = &cluster.name;
     // Through the cluster's via tunnel, if any (RFC 0007).
-    let checked = onboarding::check(cluster, onboarding::CHECK_TIMEOUT, |profile| async move {
-        ctx.connect_profile(&profile).await
-    })
+    let checked = onboarding::check(
+        &ctx.config,
+        cluster,
+        onboarding::CHECK_TIMEOUT,
+        |profile| async move { ctx.connect_profile(&profile).await },
+    )
     .await;
     let secs = checked.elapsed.as_secs_f64();
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -612,7 +615,8 @@ pub async fn import(ctx: &mut Ctx, cmd: ImportCmd) -> anyhow::Result<()> {
                 "no rpk config found; create a profile with `rpk profile create` or `rpk cloud login`, or pass --file",
             )?;
             eprintln!("Importing rpk profiles from {}", path.display());
-            let mut imported = onboarding::import_rpk(&text, profile.as_deref())?;
+            let mut imported =
+                onboarding::import_rpk_with(&text, profile.as_deref(), &ctx.config.providers)?;
             if let (Some(n), [one]) = (name, imported.as_mut_slice()) {
                 one.cluster.name = n;
             }

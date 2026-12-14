@@ -17,6 +17,7 @@ kaf-design = { path = "crates/kaf-design" }
 kaf-doctor = { path = "crates/kaf-doctor" }
 kaf-mcp = { path = "crates/kaf-mcp" }
 kaf-k8s = { path = "crates/kaf-k8s" }
+kaf-redpanda-cloud = { path = "crates/kaf-redpanda-cloud" }
 kaf-tunnel = { path = "crates/kaf-tunnel" }
 kaf-codec = { path = "crates/kaf-codec" }
 kaf-tui = { path = "crates/kaf-tui" }

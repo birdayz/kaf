@@ -23,6 +23,7 @@ pub enum Status {
 #[serde(rename_all = "snake_case")]
 pub enum Check {
     Config,
+    Provider,
     Tunnel,
     Dns,
     Tcp,
@@ -44,6 +45,7 @@ impl Check {
     pub fn label(self) -> &'static str {
         match self {
             Self::Config => "Config",
+            Self::Provider => "Provider",
             Self::Tunnel => "Tunnel",
             Self::Dns => "DNS",
             Self::Tcp => "TCP",
@@ -65,6 +67,7 @@ impl Check {
     pub fn id(self) -> &'static str {
         match self {
             Self::Config => "config",
+            Self::Provider => "provider",
             Self::Tunnel => "tunnel",
             Self::Dns => "dns",
             Self::Tcp => "tcp",

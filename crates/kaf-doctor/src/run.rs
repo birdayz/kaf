@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use kaf_codec::registry::RegistryConfig;
 use kaf_core::client::{Client, ConnectSpec, Error as ClientError, SecurityProtocol};
 use kaf_core::profile::Profile;
+use kaf_core::provider;
 use kaf_core::via::{self, Via};
 use kafka_protocol::messages::{ApiVersionsRequest, MetadataRequest};
 use kafka_protocol::protocol::StrBytes;
@@ -89,6 +90,8 @@ fn settings(profile: &Profile, spec: Option<&ConnectSpec>) -> Settings {
 
 struct Ctx {
     spec: ConnectSpec,
+    /// The provider of an imported entry.
+    source: Option<String>,
     /// Schema Registry settings (`None`: no registry configured; `Err`: invalid).
     registry: Option<Result<RegistryConfig, String>>,
     tls: Option<Arc<TlsSetup>>,
@@ -134,6 +137,7 @@ impl Runner<'_> {
         let Some(mut ctx) = self.config(profile, spec) else {
             return;
         };
+        self.provider(profile).await;
         if let Ok(Some(via)) = profile.via() {
             return self.run_tunneled(&mut ctx, &via).await;
         }
@@ -262,13 +266,124 @@ impl Runner<'_> {
             .schema_registry_config()
             .map_err(|e| e.to_string())
             .transpose();
+        let source = profile.cluster.source.as_ref().map(|s| s.provider.clone());
         Some(Ctx {
             spec,
+            source,
             registry,
             tls,
             provider,
             targets,
         })
+    }
+
+    /// An imported entry's provider: its login, and whether the cluster still
+    /// exists, is ready and is reachable from here (RFC 0011 "doctor").
+    async fn provider(&mut self, profile: &Profile) {
+        let Some(source) = &profile.cluster.source else {
+            return;
+        };
+        if !provider::checks_source(&profile.providers, &profile.cluster) {
+            return;
+        }
+        let p = self.begin(Check::Provider, Some(source.provider.as_str()));
+        let Some(check) =
+            provider::check_source(&profile.providers, &profile.cluster, self.opts.timeout).await
+        else {
+            self.record(p.skip("no provider to check"));
+            return;
+        };
+        let name = &check.provider;
+        let status = match check.status {
+            Ok(s) => s,
+            Err(e) => {
+                self.record(p.fail(e).hint(format!(
+                    "Check the provider with `kaf provider status {name}`."
+                )));
+                return;
+            }
+        };
+        let mut summary = status.identity.clone();
+        let mut step_status = Status::Ok;
+        let mut hint = None;
+        match status.login {
+            provider::Login::LoggedIn => {
+                if let Some(exp) = status.expires_at {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let left = exp.as_second() - now;
+                    summary.push_str(&format!(
+                        ", token valid for {}",
+                        human_duration(Duration::from_secs(left.max(0) as u64))
+                    ));
+                }
+            }
+            provider::Login::Delegated => {}
+            provider::Login::Expired | provider::Login::LoggedOut => {
+                step_status = Status::Fail;
+                summary.push_str(if status.login == provider::Login::Expired {
+                    ", login expired"
+                } else {
+                    ", not logged in"
+                });
+                hint = Some(status.notes.first().cloned().unwrap_or_else(|| {
+                    format!("Log in again, then check with `kaf provider status {name}`.")
+                }));
+            }
+        }
+        let mut details = Vec::new();
+        match check.cluster {
+            Ok(provider::Lookup::Exists(d)) => {
+                details.push(format!(
+                    "cluster {} ({}): {}, network {}",
+                    profile.cluster.name, d.kind, d.state, d.network
+                ));
+                if d.state != "ready" {
+                    step_status = step_status.max(Status::Warn);
+                    hint.get_or_insert_with(|| {
+                        format!(
+                            "The cluster is {} in the provider; try again when it is ready.",
+                            d.state
+                        )
+                    });
+                }
+                let private = profile
+                    .cluster
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.extra.get("network"))
+                    .and_then(|v| v.as_str())
+                    == Some("private");
+                if private && profile.via().ok().flatten().is_none() {
+                    step_status = step_status.max(Status::Warn);
+                    hint.get_or_insert_with(|| {
+                        "The entry uses private networking: from outside that network, reach it with --via (e.g. --via ssh://bastion).".to_string()
+                    });
+                }
+            }
+            Ok(provider::Lookup::Gone) => {
+                step_status = Status::Fail;
+                details.push(format!("cluster {} no longer exists in {name}", source.id));
+                hint = Some(format!(
+                    "Remove the entry (`kaf clusters remove {}`), or import the cluster again from `kaf clusters discover {name}`.",
+                    profile.cluster.name
+                ));
+            }
+            Ok(provider::Lookup::Unknown) => {}
+            Err(e) => {
+                step_status = step_status.max(Status::Warn);
+                details.push(format!("cannot look the cluster up: {e}"));
+            }
+        }
+        let mut step = match step_status {
+            Status::Fail => p.fail(summary),
+            Status::Warn => p.warn(summary),
+            _ => p.ok(summary),
+        };
+        step.details = details;
+        step.hint = hint;
+        self.record(step);
     }
 
     async fn bootstrap(&mut self, ctx: &Ctx, target: &Target) -> Option<Session> {
@@ -507,6 +622,9 @@ impl Runner<'_> {
                     | kaf_core::client::SaslSpec::OAuthBearerOidc(_) => {
                         format!("authenticated with an {mechanism} token")
                     }
+                    kaf_core::client::SaslSpec::OAuthBearerProvider { .. } => {
+                        format!("authenticated with the provider's {mechanism} token")
+                    }
                     kaf_core::client::SaslSpec::AwsMskIam(_) => {
                         format!("authenticated with AWS credentials ({mechanism})")
                     }
@@ -527,15 +645,16 @@ impl Runner<'_> {
                 } else {
                     message
                 })
-                .hint(hints::sasl_auth_failed(mechanism, ctx.provider)),
+                .hint(auth_hint(ctx, spec, mechanism)),
             Err(sasl::AuthError::Wire(WireError::Closed)) => p
                 .fail("the broker closed the connection during authentication")
-                .hint(hints::sasl_auth_failed(mechanism, ctx.provider)),
+                .hint(auth_hint(ctx, spec, mechanism)),
             Err(sasl::AuthError::Wire(e)) => p.fail(format!("authentication failed: {e}")),
             Err(sasl::AuthError::Protocol(m)) => p.fail(format!("authentication failed: {m}")),
             Err(sasl::AuthError::Delegated) => p.skip(format!(
                 "{mechanism} is verified by the kaf client step below"
             )),
+            Err(sasl::AuthError::Token(m)) => p.fail(format!("no token from the provider: {m}")),
         };
         self.record(step) != Status::Fail
     }
@@ -1305,6 +1424,17 @@ fn abbreviate(items: &[&str], max: usize) -> String {
     }
 }
 
+/// Why authentication may have failed: the provider's token, or the
+/// configured credentials.
+fn auth_hint(ctx: &Ctx, spec: &kaf_core::client::SaslSpec, mechanism: &str) -> String {
+    match spec {
+        kaf_core::client::SaslSpec::OAuthBearerProvider { .. } => {
+            hints::provider_token_rejected(ctx.source.as_deref(), ctx.provider)
+        }
+        _ => hints::sasl_auth_failed(mechanism, ctx.provider),
+    }
+}
+
 fn human_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 && s.is_multiple_of(3600) {
@@ -1313,5 +1443,61 @@ fn human_duration(d: Duration) -> String {
         format!("{}m", s / 60)
     } else {
         format!("{s}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use kaf_core::client::token::{Token, TokenError, TokenSource};
+
+    use super::*;
+
+    struct NoToken;
+
+    impl TokenSource for NoToken {
+        fn token(&self) -> Pin<Box<dyn Future<Output = Result<Token, TokenError>> + Send + '_>> {
+            Box::pin(async { Err(TokenError("unused".into())) })
+        }
+    }
+
+    #[test]
+    fn a_rejected_provider_token_points_at_the_provider() {
+        let config = kaf_core::config::Config::parse(
+            "current-cluster: a\nclusters:\n- name: a\n  brokers: [x:9092]\n",
+        )
+        .unwrap();
+        let spec = Profile::select(&config, &Default::default())
+            .unwrap()
+            .connect_spec()
+            .unwrap();
+        let ctx = Ctx {
+            spec,
+            source: Some("acme".into()),
+            registry: None,
+            tls: None,
+            provider: Some(Provider::Redpanda),
+            targets: Vec::new(),
+        };
+        let token = kaf_core::client::SaslSpec::OAuthBearerProvider {
+            source: Arc::new(NoToken),
+            extensions: Vec::new(),
+        };
+        let h = auth_hint(&ctx, &token, "OAUTHBEARER");
+        assert!(
+            h.contains("kaf provider status acme") && h.contains("serverless"),
+            "{h}"
+        );
+        let scram = kaf_core::client::SaslSpec::ScramSha256 {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let h = auth_hint(&ctx, &scram, "SCRAM-SHA-256");
+        assert!(
+            h.contains("SASL.username") && !h.contains("provider status"),
+            "{h}"
+        );
     }
 }
