@@ -56,7 +56,8 @@ share the cluster profiles in `~/.kaf/config`.
 - The [quick start](https://github.com/birdayz/kaf/blob/v1.0.0/README.md#quick-start) includes a
   new terminal recording and examples you can run against a local broker.
 - Piped `consume` prints one value per line; on a terminal records are highlighted.
-  Use `-o json-each-row` for replay with `produce --input json-each-row`.
+  To copy original key, value and header bytes, use
+  `kaf consume src --exact -o jsonl | kaf produce dst --input jsonl` with matching partition counts.
 - Default partitioner is Java's (murmur2), keyless records use a null key and are spread
   over partitions (audit P1, P3). `--partitioner sarama` selects FNV-1a.
 - `topic create` uses broker defaults for partitions and replication (T4).
@@ -66,7 +67,7 @@ share the cluster profiles in `~/.kaf/config`.
 
 ### Fixed
 
-Highlights from the behavior audit:
+Highlights from the [behavior audit](https://github.com/birdayz/kaf/blob/master/docs/kaf-audit.md):
 
 - **Data loss and wrong data**: `topic add-config` reset all other configs, `rm-config` wrote back
   defaults (T1, T2); `group commit` joined the group with a fake member and defaulted to partition 0

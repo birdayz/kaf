@@ -478,7 +478,7 @@ stay read-only. `kaf mcp tools [--allow-write]` shows what an agent would see. S
 | `tsv`, `name` | Tab-separated rows for `awk` and `cut`; one name per line for `xargs` |
 | `pretty`, `value` | Records: metadata and highlighted value (terminal default); value only, one per line (pipe default) |
 | `raw`, `hex`, `base64` | Record values as unchanged bytes, hexadecimal or Base64 |
-| `json-each-row` | One record per line for `kaf produce --input json-each-row` |
+| `json-each-row` | One record per line without schema or masking metadata. To copy original bytes, use [JSONL with `--exact`](#pipelines). |
 
 Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 general error, 2 usage error,
 3 not found, 4 authentication or authorization failure, 5 partial failure.

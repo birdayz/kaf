@@ -62,8 +62,10 @@ built-in default (`localhost:9092`, no auth).
 
 ## Command tree
 
-Existing commands, aliases and flags remain supported unless an error explicitly
-names their replacement. The tables summarize the current CLI contract.
+Commands, aliases and flags from the preceding implementation remain supported
+unless an error explicitly names their replacement. The [CLI compatibility tests](../../crates/kaf-cli/tests/)
+check the command set against a snapshot of the original registrations. The tables
+summarize the current CLI contract.
 
 ### Topics
 

@@ -119,7 +119,7 @@ orders                                            12 partitions · RF 3 · compa
 | `pretty` | stdout is a TTY | per record: dim metadata line (topic/partition@offset, time, key, header count), headers, then the value: highlighted pretty JSON, text, or a hex dump for binary; `∅ null (tombstone)` marker |
 | `value` | stdout is a pipe | the value only, one record per line; JSON compacted to one line |
 | `jsonl` | | kaf record schema (below), one object per line |
-| `json-each-row` | | stable record schema for replay with `produce --input json-each-row` |
+| `json-each-row` | | compatibility format without schema or masking metadata. Use `--exact -o jsonl` to copy original bytes |
 | `json` | | one object per line with headers as strings |
 | `raw` | | value bytes unchanged, followed by the delimiter |
 | `hex`, `base64` | | value encoded, one per line |
