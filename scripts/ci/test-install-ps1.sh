@@ -349,14 +349,33 @@ class Program {
         return 0;
     }
 
+    static void RecordProbe() {
+        File.WriteAllText(Marker(".pending"), Process.GetCurrentProcess().Id.ToString());
+        File.Move(Marker(".pending"), Marker(""));
+    }
+
+    static void WaitForTermination() {
+        Thread.Sleep(25000);
+        File.WriteAllText(Marker(".expired"), "probe expired");
+    }
+
     static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "--hold-output") return HoldOutput();
         if (args.Length != 1 || args[0] != "--version") return 43;
         string mode = Environment.GetEnvironmentVariable("KAF_TEST_PROBE_MODE");
         if (mode == "burst" || mode == "oversize") {
-            string chunk = new string('x', 8192);
-            for (int i = 0; i < (mode == "burst" ? 16 : 129); ++i) Console.Write(chunk);
-            Console.WriteLine("kaf-burst-end");
+            const string trailer = "kaf-burst-end";
+            if (mode == "oversize") RecordProbe();
+            for (int i = 0; i < 128; ++i) {
+                int size = 8192 - (i == 127 ? trailer.Length : 0);
+                Console.Write(new string((char)('a' + i % 26), size));
+            }
+            Console.Write(trailer);
+            if (mode == "oversize") {
+                Console.Write('!');
+                Console.Out.Flush();
+                WaitForTermination();
+            }
             return 0;
         }
         Console.WriteLine("kaf 9.9.8");
@@ -372,9 +391,8 @@ class Program {
         if (mode == "open" || mode == "closed") {
             Console.Out.Flush();
             if (mode == "closed" && !CloseHandle(GetStdHandle(-11))) return 44;
-            File.WriteAllText(Marker(""), Process.GetCurrentProcess().Id.ToString());
-            Thread.Sleep(25000);
-            File.WriteAllText(Marker(".expired"), "probe expired");
+            RecordProbe();
+            WaitForTermination();
         }
         return 42;
     }
@@ -483,6 +501,23 @@ if command -v cygpath > /dev/null 2>&1; then
       }
       exit \$status"
   }
+  check_probe_pid() {
+    local mode=$1 probe_pid
+    [ -s "$work/probe.pid" ] || fail "fixture did not start ($mode)"
+    probe_pid=$(cat "$work/probe.pid")
+    [[ "$probe_pid" =~ ^[0-9]+$ ]] || fail 'invalid probe PID'
+    if [[ "$mode" == inherited* ]]; then
+      run_ps "\$ErrorActionPreference = 'Stop';
+        \$child = Get-Process -Id $probe_pid -ErrorAction SilentlyContinue;
+        if (\$child -and -not \$child.WaitForExit(5000)) { exit 1 }
+        exit 0" || fail "output holder did not exit ($mode)"
+      grep -Exq '109|232' "$work/probe.pid.pipe" || fail "stdout was not closed on return ($mode)"
+    else
+      run_ps "if (Get-Process -Id $probe_pid -ErrorAction SilentlyContinue) { exit 1 }; exit 0" \
+        || fail "probe is still running ($mode, PID $probe_pid)"
+    fi
+    [ ! -e "$work/probe.pid.expired" ] || fail "fixture expired before the installer returned ($mode)"
+  }
   for mode in open closed inherited inherited-error oversize; do
     rm -f "$work/probe.pid" "$work/probe.pid."{returned,pipe,expired}
     if out=$(version_fixture "$mode" "$install_name"); then
@@ -496,35 +531,76 @@ if command -v cygpath > /dev/null 2>&1; then
     esac
     grep -qi "$diagnostic" <<< "$(flat "$out")" || fail "wrong probe failure ($mode): $out"
     check_probe_rollback "$install_name" "$out"
-    if [ "$mode" != oversize ]; then
-      [ -s "$work/probe.pid" ] || fail "fixture did not start ($mode)"
-      probe_pid=$(cat "$work/probe.pid")
-      [[ "$probe_pid" =~ ^[0-9]+$ ]] || fail 'invalid probe PID'
-      if [[ "$mode" == inherited* ]]; then
-        run_ps "\$ErrorActionPreference = 'Stop';
-          \$child = Get-Process -Id $probe_pid -ErrorAction SilentlyContinue;
-          if (\$child -and -not \$child.WaitForExit(5000)) { exit 1 }
-          exit 0" || fail "output holder did not exit ($mode)"
-        # ERROR_BROKEN_PIPE or ERROR_NO_DATA (a closing pipe).
-        grep -Exq '109|232' "$work/probe.pid.pipe" || fail "stdout was not closed on return ($mode)"
-      else
-        run_ps "if (Get-Process -Id $probe_pid -ErrorAction SilentlyContinue) { exit 1 }; exit 0" \
-          || fail "timed-out version probe is still running ($mode, PID $probe_pid)"
-      fi
-      [ ! -e "$work/probe.pid.expired" ] || fail "fixture expired before the installer returned ($mode)"
-    fi
+    check_probe_pid "$mode"
   done
   echo "ok   failed probes close stdout, exit, and roll back"
 
-  if ! version_fixture burst version-burst > "$work/burst.log"; then
-    tail -c 1500 "$work/burst.log" >&2
-    fail 'version output burst did not complete'
-  fi
-  grep -q 'kaf-burst-end to ' "$work/burst.log" || fail 'successful install truncated version output'
+  for target in broken-version "$install_name"; do
+    rm -f "$work/probe.pid" "$work/probe.pid."{expired,pending}
+    out=$(run_ps "\$ErrorActionPreference = 'Stop';
+      \$env:KAF_TEST_PROBE_MODE = 'open';
+      \$env:KAF_TEST_PROBE_PID = '$ps_work/probe.pid';
+      \$pipeline = [PowerShell]::Create()
+      try {
+        \$null = \$pipeline.AddScript({
+          & '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$target'
+        }.ToString())
+        \$invocation = \$pipeline.BeginInvoke()
+        \$clock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists('$ps_work/probe.pid')) {
+          if (\$invocation.IsCompleted) {
+            \$null = \$pipeline.EndInvoke(\$invocation)
+            throw 'Installer exited before launching the cancellable probe'
+          }
+          if (\$clock.ElapsedMilliseconds -gt 30000) { throw 'Probe did not start' }
+          Start-Sleep -Milliseconds 20
+        }
+        \$stop = \$pipeline.BeginStop(\$null, \$null)
+        if (-not \$stop.AsyncWaitHandle.WaitOne(12000)) { throw 'Stopping the installer took too long' }
+        \$pipeline.EndStop(\$stop)
+        if (\$pipeline.InvocationStateInfo.State -ne 'Stopped') { throw 'Installer was not stopped' }
+        foreach (\$record in \$pipeline.Streams.Information) { Write-Output \$record.MessageData.Message }
+      } finally { \$pipeline.Dispose() }") || fail "could not cancel the version probe ($target): $out"
+    check_probe_pid "cancel $target"
+    check_probe_rollback "$target" "$out"
+  done
+
+  out=$(run_ps "\$ErrorActionPreference = 'Stop';
+    \$env:KAF_TEST_PROBE_MODE = 'burst';
+    \$prefix = 'Installed ';
+    \$suffix = ' to ';
+    & '$ps_installer' -Version $bad_version -InstallDir '$ps_work/version-burst' 6>&1 | ForEach-Object {
+      \$message = \$_.MessageData.Message
+      if (\$message -and \$message.StartsWith(\$prefix, [StringComparison]::Ordinal)) {
+        \$end = \$message.LastIndexOf(\$suffix, [StringComparison]::Ordinal)
+        [IO.File]::WriteAllText('$ps_work/burst.out', \$message.Substring(\$prefix.Length, \$end - \$prefix.Length))
+      }
+    }") || fail "version output burst did not complete: $out"
+  python3 - "$work/burst.out" << 'EOF'
+from pathlib import Path
+import sys
+
+trailer = b'kaf-burst-end'
+expected = b''.join(bytes([ord('a') + i % 26]) * (8192 - (len(trailer) if i == 127 else 0))
+                    for i in range(128)) + trailer
+actual = Path(sys.argv[1]).read_bytes()
+if actual != expected:
+    raise SystemExit(f'Incorrect version output ({len(actual)} bytes; expected exact 1 MiB payload)')
+EOF
   cmp -s "$release/src/kaf.exe" "$work/version-burst/kaf.exe" || fail 'burst fixture installed wrong bytes'
   run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/version-burst' 2>&1" > /dev/null \
     || fail 'burst fixture uninstall failed'
   echo "ok   successful probe drains a full stdout pipe"
+
+  cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
+  for target in broken-version "$install_name"; do
+    out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/$target'") \
+      || fail "could not retry after cancellation ($target): $out"
+    cmp -s "$work/previous.exe" "$work/$target/kaf.exe" || fail "retry installed wrong bytes ($target)"
+  done
+  run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/broken-version'" > /dev/null \
+    || fail 'could not uninstall the retried fresh install'
+  echo "ok   stopped probes roll back and allow retry"
 fi
 
 # 5. Uninstall

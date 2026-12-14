@@ -220,17 +220,30 @@ function Set-KafExecutable($staged, $backup) {
     else { [IO.File]::Move($staged, $exe) }
 }
 
-function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement) {
+function Get-KafFileId([string]$path) {
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') { return [Kaf.InstallerV1]::FileIdentity($path) }
+}
+
+function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [string]$FileId) {
+    $reason = if ($failure) { $failure.Exception.Message } else { 'installation interrupted' }
+    $occupied = $false
     try {
-        if ($RemoveReplacement) { [IO.File]::Delete($exe) }
-        if ($backup) { [IO.File]::Move($backup, $exe) }
+        if ($RemoveReplacement) {
+            if ($FileId) { $occupied = -not [Kaf.InstallerV1]::DeleteIfSame($exe, $FileId) }
+            else { [IO.File]::Delete($exe) }
+        }
+        if ($backup -and -not $occupied) { [IO.File]::Move($backup, $exe) }
     } catch {
-        $reason = $failure.Exception.Message
         $detail = $_.Exception.Message
         if ($backup) {
             Fail "$reason; could not restore $exe ($detail); recover the previous executable from $backup"
         }
         Fail "$reason; could not remove $exe ($detail); close any running copy and remove the failed installation"
+    }
+    if ($occupied) {
+        $message = "$reason; another file now occupies $exe; left it untouched"
+        if ($backup) { $message += "; recover the previous executable from $backup" }
+        Fail $message
     }
 }
 
@@ -250,13 +263,23 @@ function Get-KafVersion {
     $start = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    return Wait-KafProbe $process ([Diagnostics.Stopwatch]::StartNew())
+}
+
+function Read-KafProbe($reader, $buffer) {
+    return [Kaf.InstallerV1]::ReadAvailable($reader.BaseStream, $buffer)
+}
+
+function Wait-KafProbe($process, $clock) {
     $buffer = [byte[]]::new(8192)
     $output = [IO.MemoryStream]::new()
-    $process = [Diagnostics.Process]::Start($start)
-    $reader = $null
+    $reader = $failure = $null
+    $started = $false
     try {
+        $started = $process.Start()
         $reader = $process.StandardOutput
-        $clock = [Diagnostics.Stopwatch]::StartNew()
         $exitTime = $null
         $eof = $false
         while ($true) {
@@ -275,7 +298,7 @@ function Get-KafVersion {
             # A descendant may keep stdout open after kaf exits. Never leave a
             # pending read in the caller's PowerShell session, even on failure.
             if (-not $eof) {
-                $count = [Kaf.InstallerV1]::ReadAvailable($reader.BaseStream, $buffer)
+                $count = Read-KafProbe $reader $buffer
                 if ($count -gt 0) {
                     if ($output.Length + $count -gt 1MB) { Fail "version output exceeds 1 MiB for $exe" }
                     $output.Write($buffer, 0, $count)
@@ -287,12 +310,20 @@ function Get-KafVersion {
         }
         return $reader.CurrentEncoding.GetString($output.ToArray()).Trim()
     } catch {
-        if (-not $process.HasExited) { Stop-KafProbe $process }
+        $failure = $_
         throw
     } finally {
-        if ($reader) { $reader.Dispose() }
-        $process.Dispose()
-        $output.Dispose()
+        # Pipeline cancellation bypasses catch but still runs finally.
+        try {
+            if ($started -and -not $process.HasExited) { Stop-KafProbe $process }
+        } catch {
+            $reason = if ($failure) { $failure.Exception.Message } else { 'version check interrupted' }
+            Fail "$reason; could not stop $exe ($($_.Exception.Message))"
+        } finally {
+            if ($reader) { $reader.Dispose() }
+            $process.Dispose()
+            $output.Dispose()
+        }
     }
 }
 
@@ -309,36 +340,44 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             $ownerKey = 'Software\Kaf\Installer\Path'
             $owners = if ($Remove) { $registry.OpenSubKey($ownerKey, $true) } else { $registry.CreateSubKey($ownerKey) }
         }
-        if ($Remove) {
-            if ([IO.File]::Exists($exe)) {
-                $backup = New-KafSibling
-                [IO.File]::Move($exe, $backup)
-            }
-        } else {
-            [void][IO.Directory]::CreateDirectory($InstallDir)
-            $staged = New-KafSibling
-            try {
-                [IO.File]::Copy($Source, $staged)
-                if ([IO.File]::Exists($exe)) { $backup = New-KafSibling }
-                Set-KafExecutable $staged $backup
-            } catch {
-                # ReplaceFile can move the original before failing (Win32 1177).
-                if ($backup -and [IO.File]::Exists($backup)) {
-                    Restore-KafExecutable $backup $_
-                }
-                throw
-            } finally {
-                try { [IO.File]::Delete($staged) } catch {
-                    Write-Warning -WarningAction Continue "Could not remove staged file $staged"
-                }
-            }
-        }
+        $swapped = $committed = $false
+        $fileId = $failure = $null
         try {
+            if ($Remove) {
+                if ([IO.File]::Exists($exe)) {
+                    $backup = New-KafSibling
+                    [IO.File]::Move($exe, $backup)
+                }
+            } else {
+                [void][IO.Directory]::CreateDirectory($InstallDir)
+                $staged = New-KafSibling
+                try {
+                    [IO.File]::Copy($Source, $staged)
+                    $fileId = Get-KafFileId $staged
+                    if ([IO.File]::Exists($exe)) { $backup = New-KafSibling }
+                    Set-KafExecutable $staged $backup
+                    $swapped = $true
+                } finally {
+                    if (-not $swapped) {
+                        try { [IO.File]::Delete($staged) } catch {
+                            Write-Warning -WarningAction Continue "Could not remove staged file $staged"
+                        }
+                    }
+                }
+            }
             $versionText = if (-not $Remove) { Get-KafVersion }
+            if ($fileId -and (Get-KafFileId $exe) -ne $fileId) { Fail "installation changed during version check; retry in another directory" }
             $changed = $registry -and (Update-UserPath $key $owners -Remove:$Remove)
+            $committed = $true
         } catch {
-            Restore-KafExecutable $backup $_ -RemoveReplacement:(-not $Remove)
+            $failure = $_
             throw
+        } finally {
+            # ReplaceFile can move the original before failing (Win32 1177).
+            # Restore even on Ctrl+C, before releasing the installer mutex.
+            if (-not $committed -and ($swapped -or ($backup -and [IO.File]::Exists($backup)))) {
+                Restore-KafExecutable $backup $failure -RemoveReplacement:$swapped -FileId $fileId
+            }
         }
         if ($backup) {
             try { [IO.File]::Delete($backup) } catch { Write-Warning -WarningAction Continue "Could not remove backup $backup" }
@@ -351,12 +390,7 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
     }
 }
 
-function Invoke-KafChange([string]$Source, [switch]$Remove) {
-    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
-        return (Invoke-KafTransaction $null $Source -Remove:$Remove).Version
-    }
-
-    # Initialize the notifier before reading PATH, then notify Explorer after releasing the lock.
+function Initialize-KafSetup {
     if (-not ('Kaf.InstallerV1' -as [type])) {
         Add-Type -Namespace Kaf -Name InstallerV1 -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
@@ -380,8 +414,58 @@ public static int ReadAvailable(System.IO.FileStream pipe, byte[] buffer) {
     }
     return available == 0 ? 0 : pipe.Read(buffer, 0, buffer.Length);
 }
+// ReplaceFile retains the replacement file's ID. Delete by the same handle
+// used to check that ID: a later installation in a shared directory may
+// have replaced kaf.exe while this user's version probe was running.
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct FileId {
+    public ulong Volume;
+    public System.Guid Identifier;
+}
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+    int kind, out FileId id, int size);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path, uint access,
+    uint share, System.IntPtr security, uint mode, uint flags, System.IntPtr template);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+    int kind, ref byte delete, int size);
+
+private static string Identity(Microsoft.Win32.SafeHandles.SafeFileHandle handle) {
+    FileId id;
+    if (!GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out id, 24))
+        throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+    return id.Volume.ToString("X16") + id.Identifier.ToString("N");
+}
+public static string FileIdentity(string path) {
+    using (var file = System.IO.File.OpenRead(path)) return Identity(file.SafeFileHandle);
+}
+public static bool DeleteIfSame(string path, string expected) {
+    // DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
+    using (var file = CreateFile(path, 0x10080, 1, System.IntPtr.Zero, 3, 0x00200000, System.IntPtr.Zero)) {
+        if (file.IsInvalid) {
+            int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (error == 2) return true; // Already gone.
+            throw new System.ComponentModel.Win32Exception(error);
+        }
+        if (Identity(file) != expected) return false;
+        byte remove = 1;
+        if (!SetFileInformationByHandle(file, 4 /* FileDispositionInfo */, ref remove, 1))
+            throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+        return true;
+    }
+}
 '@
     }
+}
+
+function Invoke-KafChange([string]$Source, [switch]$Remove) {
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        return (Invoke-KafTransaction $null $Source -Remove:$Remove).Version
+    }
+
+    Initialize-KafSetup
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $sid = $identity.User.Value } finally { $identity.Dispose() }
     $mutex = [Threading.Mutex]::new($false, "Global\kaf-installer-path-$sid")

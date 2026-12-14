@@ -8,7 +8,8 @@ $tokens = $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Fail', 'Read-UserPath', 'Test-InstallPathEntry', 'Test-RegistryValue', 'Test-PathSnapshot', 'Update-UserPath',
-    'New-KafSibling', 'Set-KafExecutable', 'Restore-KafExecutable', 'Stop-KafProbe', 'Invoke-KafTransaction')) {
+    'New-KafSibling', 'Set-KafExecutable', 'Restore-KafExecutable', 'Stop-KafProbe', 'Read-KafProbe', 'Wait-KafProbe',
+    'Initialize-KafSetup', 'Get-KafFileId', 'Invoke-KafTransaction')) {
     $definitions = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     })
@@ -109,6 +110,12 @@ class ProbeProcessFixture {
     [int]$KillCalls
     [int]$WaitCalls
     [int]$WaitMs
+    [int]$ExitCode
+    [int]$DisposeCalls
+    [IO.StreamReader]$StandardOutput
+
+    [bool]Start() { return $true }
+    [void]Dispose() { $this.DisposeCalls++ }
 
     [void]Kill() {
         $this.KillCalls++
@@ -137,6 +144,86 @@ class ProbeProcessFixture {
         Assert-Equal $process.KillCalls 1 "$case - attempted kill"
         Assert-Equal $process.WaitCalls $waits "$case - post-kill wait count"
         Assert-Equal $process.WaitMs (5000 * $waits) "$case - bounded post-kill wait"
+    }
+}
+
+& {
+    $exe = 'C:\kaf probe test\kaf.exe'
+    foreach ($case in @('running deadline', 'grace deadline', 'late success', 'overflow and kill failure', 'overflow and reap timeout')) {
+        $clock = [pscustomobject]@{ ElapsedMilliseconds = 9999; Reads = 0 }
+        $process = [ProbeProcessFixture]::new()
+        $stream = [IO.MemoryStream]::new()
+        $process.StandardOutput = [IO.StreamReader]::new($stream)
+        $process.FailKill = $case -eq 'overflow and kill failure'
+        $process.Reaped = $case -ne 'overflow and reap timeout'
+        if ($case -eq 'grace deadline') { $process.HasExited = $true }
+        if ($case -eq 'late success') { $clock.ElapsedMilliseconds = 9998 }
+
+        function Read-KafProbe($reader, $buffer) {
+            $clock.Reads++
+            switch ($case) {
+                'running deadline' {
+                    if ($clock.Reads -ne 1) { throw 'Read at the running deadline.' }
+                    $clock.ElapsedMilliseconds = 10000
+                    return 0
+                }
+                'grace deadline' {
+                    if ($clock.Reads -gt 2) { throw 'Read at the grace deadline.' }
+                    $clock.ElapsedMilliseconds = 11997 + $clock.Reads
+                    return 0
+                }
+                'late success' {
+                    if ($clock.Reads -eq 1) {
+                        $clock.ElapsedMilliseconds = 9999
+                        $process.HasExited = $true
+                        return 0
+                    }
+                    if ($clock.Reads -eq 2) {
+                        $clock.ElapsedMilliseconds = 11998
+                        $bytes = [Text.Encoding]::UTF8.GetBytes('kaf fixture' + [Environment]::NewLine)
+                        [Array]::Copy($bytes, $buffer, $bytes.Length)
+                        return $bytes.Length
+                    }
+                    return -1
+                }
+                default {
+                    if ($clock.Reads -gt 1024) { throw 'Expected the output cap to stop the probe.' }
+                    return $buffer.Length
+                }
+            }
+        }
+        switch ($case) {
+            'running deadline' {
+                Assert-Throws { Wait-KafProbe $process $clock } "version check timed out for $exe"
+                Assert-Equal $clock.Reads 1 'running deadline: reads just before 10s'
+                Assert-Equal $process.WaitMs 5000 'running deadline: reaps with a bound'
+            }
+            'grace deadline' {
+                Assert-Throws { Wait-KafProbe $process $clock } "version check timed out reading output from $exe"
+                Assert-Equal $clock.Reads 2 'grace deadline: reads just before 2s'
+                Assert-Equal $process.KillCalls 0 'grace deadline: already exited'
+            }
+            'late success' {
+                Assert-Equal (Wait-KafProbe $process $clock) 'kaf fixture' 'late exit gets a separate grace period'
+                Assert-Equal $clock.Reads 3 'late exit: reads output and EOF in grace period'
+            }
+            default {
+                $shutdown = if ($process.FailKill) { 'simulated kill failure' } else { "version check timed out; close $exe and retry" }
+                try {
+                    $null = Wait-KafProbe $process $clock
+                    throw 'Expected combined probe failure.'
+                } catch {
+                    $message = $_.Exception.Message
+                    $original = $message.IndexOf("version output exceeds 1 MiB for $exe", [StringComparison]::Ordinal)
+                    $stop = $message.IndexOf('could not stop', [StringComparison]::Ordinal)
+                    if ($original -lt 0 -or $stop -le $original -or $message.IndexOf($shutdown, [StringComparison]::Ordinal) -le $stop) { throw }
+                }
+                Assert-Equal $process.KillCalls 1 'overflow: attempts shutdown'
+                Assert-Equal $process.WaitCalls ([int](-not $process.FailKill)) 'overflow: waits only after successful kill'
+            }
+        }
+        Assert-Equal $process.DisposeCalls 1 "$case - process disposed"
+        Assert-Equal $stream.CanRead $false "$case - reader disposed"
     }
 }
 
@@ -372,6 +459,7 @@ try {
     $oldBytes = [byte[]](0x4d, 0x5a, 0, 255, 10)
     $newBytes = [byte[]](0x4d, 0x5a, 0, 254, 13)
     [IO.File]::WriteAllBytes($replacement, $newBytes)
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') { Initialize-KafSetup }
     # Reproduce Windows error 1177: ReplaceFile moved the old executable to
     # the backup but failed before putting the staged replacement in place.
     foreach ($occupied in @('no', 'directory', 'file and staged lock')) { & {
@@ -532,7 +620,7 @@ try {
             if ($fault.EndsWith('version')) {
                 function Get-KafVersion {
                     Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'version check sees replacement'
-                    throw [IO.IOException]::new($failure)
+                    throw [IO.IOException]::new("simulated $fault failure")
                 }
             }
             Assert-Throws { Invoke-KafTransaction $registry $replacement } $failure
@@ -560,17 +648,10 @@ try {
         $exe = Join-Path $InstallDir 'kaf.exe'
         if ($upgrade) { [IO.File]::WriteAllBytes($exe, $oldBytes) }
         $registry = [RegistryRootFixture]::new()
-        $windows = [Environment]::OSVersion.Platform -eq 'Win32NT'
         $blocker = @{ Handle = $null }
-        $replacementPath = if ($windows) { $exe } else { Join-Path $work "blocked replacement $upgrade" }
         function Get-KafVersion {
             Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'blocked rollback sees replacement'
-            if ($windows) {
-                $blocker.Handle = [IO.File]::Open($exe, 'Open', 'Read', 'Read') # No FILE_SHARE_DELETE.
-            } else {
-                [IO.File]::Move($exe, $replacementPath)
-                $null = [IO.Directory]::CreateDirectory($exe)
-            }
+            Block-FileDeletion $exe $blocker
             throw [IO.IOException]::new('simulated version probe failure')
         }
         try {
@@ -581,7 +662,7 @@ try {
                 $message = $_.Exception.Message
                 if (!$message.Contains('simulated version probe failure')) { throw }
             }
-            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($replacementPath))) ([Convert]::ToBase64String($newBytes)) 'blocked rollback preserves replacement bytes'
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($blocker.BytesPath))) ([Convert]::ToBase64String($newBytes)) 'blocked rollback preserves replacement bytes'
             $backup = @([IO.Directory]::GetFiles($InstallDir) | Where-Object { $_ -ne $exe })
             Assert-Equal $backup.Count ([int]$upgrade) 'blocked rollback leaves only the previous executable as backup'
             if ($upgrade) {
@@ -594,6 +675,79 @@ try {
             if ($blocker.Handle) { $blocker.Handle.Dispose() }
         }
     } }
+
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+        foreach ($swapCase in @('fresh failure', 'upgrade failure', 'upgrade success')) { & {
+            $upgrade = $swapCase.StartsWith('upgrade')
+            $probeSucceeds = $swapCase.EndsWith('success')
+            $primary = if ($probeSucceeds) { 'installation changed during version check' } else { 'simulated version probe failure' }
+            $InstallDir = Join-Path $work "outside replacement $swapCase"
+            $null = [IO.Directory]::CreateDirectory($InstallDir)
+            $exe = Join-Path $InstallDir 'kaf.exe'
+            if ($upgrade) { [IO.File]::WriteAllBytes($exe, $oldBytes) }
+            $registry = [RegistryRootFixture]::new()
+            $outside = Join-Path $work "outside binary $swapCase"
+            $displaced = Join-Path $work "displaced binary $swapCase"
+            [IO.File]::WriteAllBytes($outside, $newBytes)
+            $outsideId = Get-KafFileId $outside
+            function Get-KafVersion {
+                # Identical bytes but a separately created file. Keep the displaced
+                # file alive to prevent reuse of its file ID during the fixture.
+                [IO.File]::Move($exe, $displaced)
+                [IO.File]::Move($outside, $exe)
+                if ($probeSucceeds) { return 'kaf fixture' }
+                throw [IO.IOException]::new($primary)
+            }
+            try {
+                $null = Invoke-KafTransaction $registry $replacement
+                throw 'Expected failure with a later writer occupying the path.'
+            } catch {
+                $message = $_.Exception.Message
+                if (!$message.Contains($primary) -or !$message.Contains("another file now occupies $exe") -or
+                    !$message.Contains('left it untouched')) { throw }
+            }
+            Assert-Equal (Get-KafFileId $exe) $outsideId 'rollback does not replace the later writer'
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'later writer bytes intact'
+            $backups = @([IO.Directory]::GetFiles($InstallDir) | Where-Object { $_ -ne $exe })
+            Assert-Equal $backups.Count ([int]$upgrade) 'only upgrade has a surviving backup'
+            if ($upgrade) {
+                if (!$message.Contains("recover the previous executable from $($backups[0])")) { throw $message }
+                Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($backups[0]))) ([Convert]::ToBase64String($oldBytes)) 'later writer: old backup bytes intact'
+            }
+            Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'later writer: no PATH writes'
+            Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 'later writer: no ownership writes'
+        } }
+
+        & {
+            $InstallDir = Join-Path $work 'non-pipe probe'
+            $null = [IO.Directory]::CreateDirectory($InstallDir)
+            $exe = Join-Path $InstallDir 'kaf.exe'
+            [IO.File]::WriteAllBytes($exe, $oldBytes)
+            $registry = [RegistryRootFixture]::new()
+            $registry.Environment.SetValue('Path', 'original;;', 'ExpandString')
+            $registry.Environment.SetCalls = 0
+            $process = [ProbeProcessFixture]::new()
+            $process.HasExited = $true # If a regression returns EOF, fail immediately instead of waiting.
+            function Get-KafVersion {
+                $process.StandardOutput = [IO.StreamReader]::new([IO.File]::OpenRead($replacement))
+                Wait-KafProbe $process ([pscustomobject]@{ ElapsedMilliseconds = 0 })
+            }
+            try {
+                $null = Invoke-KafTransaction $registry $replacement
+                throw 'Expected PeekNamedPipe to reject a regular file.'
+            } catch {
+                $cause = $_.Exception
+                while ($cause -and $cause -isnot [ComponentModel.Win32Exception]) { $cause = $cause.InnerException }
+                if (!$cause -or $cause.NativeErrorCode -in @(0, 109)) { throw }
+            }
+            Assert-Equal $process.DisposeCalls 1 'non-pipe probe disposed'
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($oldBytes)) 'non-pipe probe restores original executable'
+            Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) 1 'non-pipe probe leaves no staging files'
+            Assert-Equal $registry.Environment.Values['Path'] 'original;;' 'non-pipe probe preserves PATH'
+            Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'non-pipe probe never writes PATH'
+            Assert-Equal $registry.Owners.ValueCount 0 'non-pipe probe never claims ownership'
+        }
+    }
 
     # A sole token in an originally absent PATH takes the DeleteValue path, not SetValue.
     foreach ($failureAt in @('owner', 'marker', 'Path', 'ambiguous marker')) {
