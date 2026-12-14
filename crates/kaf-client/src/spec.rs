@@ -183,6 +183,8 @@ pub struct OidcSpec {
     pub client_secret: String,
     /// Requested scopes, sent space-separated.
     pub scopes: Vec<String>,
+    /// OAuth 2.0 audience sent as a form parameter of the token request.
+    pub audience: Option<String>,
     /// SASL extensions sent to Kafka with every token.
     pub extensions: Vec<(String, String)>,
 }

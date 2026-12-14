@@ -89,6 +89,13 @@ pub struct AuthArgs {
     /// OAUTHBEARER token endpoint (https://...)
     #[arg(long, value_name = "URL")]
     pub token_url: Option<String>,
+    /// OAUTHBEARER audience for the token request
+    #[arg(
+        long,
+        value_name = "AUDIENCE",
+        requires_all = ["client_id", "client_secret", "token_url"]
+    )]
+    pub oauth_audience: Option<String>,
     /// OAUTHBEARER scopes
     #[arg(long, value_delimiter = ',')]
     pub scopes: Vec<String>,
@@ -124,6 +131,7 @@ impl AuthArgs {
             client_id: self.client_id,
             client_secret: self.client_secret,
             token_url: self.token_url,
+            audience: self.oauth_audience,
             scopes: self.scopes,
             ca_file: self.ca_file,
             client_cert: self.client_cert,
@@ -707,5 +715,90 @@ fn render_import(ctx: &Ctx, entries: Vec<ImportEntry>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        auth: AuthArgs,
+    }
+
+    #[test]
+    fn oauth_audience_flag_sets_the_sasl_audience() {
+        let cli = TestCli::try_parse_from([
+            "test",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "secret",
+            "--token-url",
+            "https://idp/token",
+            "--security-protocol",
+            "SASL_SSL",
+            "--oauth-audience",
+            "cloudv2-production.redpanda.cloud",
+        ])
+        .unwrap();
+        let mut c = Cluster::default();
+        cli.auth.apply(&mut c);
+        let sasl = c.sasl.unwrap();
+        assert_eq!(sasl.mechanism, "OAUTHBEARER");
+        assert_eq!(sasl.audience, "cloudv2-production.redpanda.cloud");
+        assert_eq!(c.security_protocol, "SASL_SSL");
+    }
+
+    #[test]
+    fn oauth_audience_requires_client_credentials() {
+        let err = match TestCli::try_parse_from(["test", "--oauth-audience", "aud.example"]) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("--oauth-audience without client credentials must be rejected"),
+        };
+        assert!(err.contains("--client-id"), "{err}");
+        assert!(err.contains("--client-secret"), "{err}");
+        assert!(err.contains("--token-url"), "{err}");
+    }
+
+    #[test]
+    fn oauth_audience_with_client_credentials_reaches_the_profile() {
+        let cli = TestCli::try_parse_from([
+            "test",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "secret",
+            "--token-url",
+            "https://idp/token",
+            "--security-protocol",
+            "SASL_SSL",
+            "--oauth-audience",
+            "cloudv2-production.redpanda.cloud",
+        ])
+        .unwrap();
+        let mut c = Cluster {
+            brokers: vec!["b:9092".into()],
+            ..Default::default()
+        };
+        cli.auth.apply(&mut c);
+        let spec = kaf_core::profile::Profile {
+            name: Some("c".into()),
+            cluster: c,
+            providers: Vec::new(),
+        }
+        .connect_spec()
+        .unwrap();
+        let Some(kaf_core::client::SaslSpec::OAuthBearerOidc(o)) = spec.sasl else {
+            panic!("expected client credentials");
+        };
+        assert_eq!(
+            o.audience.as_deref(),
+            Some("cloudv2-production.redpanda.cloud")
+        );
     }
 }

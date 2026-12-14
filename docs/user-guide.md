@@ -351,6 +351,17 @@ clusters:
       cafile: /etc/ssl/kafka-ca.pem
     schema-registry-url: https://registry.example.com
     read-only: true                    # kaf ui, kaf desktop and kaf mcp refuse writes on this cluster
+  - name: cloud-serverless
+    brokers: [example.redpanda.com:9092]
+    security-protocol: SASL_SSL
+    SASL:
+      mechanism: OAUTHBEARER
+      clientID: my-client
+      clientSecret: env:OAUTH_CLIENT_SECRET
+      tokenURL: https://idp.example.com/oauth/token
+      # Optional; sent as the token request's `audience` form parameter.
+      audience: cloudv2-production.redpanda.cloud
+      scopes: [kafka]
 ```
 
 More flavors (SASL_PLAINTEXT, OAuth, MSK IAM, client certificates, Schema Registry basic auth):

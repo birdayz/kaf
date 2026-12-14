@@ -364,6 +364,7 @@ impl Profile {
                             client_id: s.client_id.clone(),
                             client_secret: secret(&s.client_secret)?,
                             scopes: s.scopes.clone(),
+                            audience: Some(s.audience.clone()).filter(|a| !a.is_empty()),
                             extensions: extensions(),
                         })
                     }
@@ -520,7 +521,7 @@ mod tests {
             })
         ));
         let s = spec(&one(
-            "  brokers: [x:9093]\n  security-protocol: SASL_SSL\n  SASL:\n    mechanism: OAUTHBEARER\n    clientID: cid\n    clientSecret: shh\n    tokenURL: https://idp/token\n    scopes: [s1, s2]\n    extensions: {logicalCluster: lkc-1}\n",
+            "  brokers: [x:9093]\n  security-protocol: SASL_SSL\n  SASL:\n    mechanism: OAUTHBEARER\n    clientID: cid\n    clientSecret: shh\n    tokenURL: https://idp/token\n    scopes: [s1, s2]\n    extensions: {logicalCluster: lkc-1}\n    audience: cloudv2-production.redpanda.cloud\n",
         ))
         .unwrap();
         let Some(SaslSpec::OAuthBearerOidc(o)) = s.sasl else {
@@ -535,6 +536,10 @@ mod tests {
             ("https://idp/token", "cid", "shh")
         );
         assert_eq!(o.scopes, vec!["s1", "s2"]);
+        assert_eq!(
+            o.audience.as_deref(),
+            Some("cloudv2-production.redpanda.cloud")
+        );
         assert_eq!(
             o.extensions,
             vec![("logicalCluster".into(), "lkc-1".into())]

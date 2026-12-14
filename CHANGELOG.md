@@ -26,6 +26,9 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
   checks the provider login and the cluster first; `config import rpk` links serverless profiles
   to a matching provider; `kaf ui` and the desktop app suggest rpk's organizations. Dedicated and
   BYOC clusters are added by hand with `kaf config add redpanda`.
+- OAUTHBEARER client credentials can request an OAuth audience: `SASL.audience` and
+  `--oauth-audience` for `config add-cluster` / `config add generic` (required by
+  Redpanda Cloud).
 
 ### Fixed
 

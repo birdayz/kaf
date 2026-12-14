@@ -4523,9 +4523,11 @@ dependencies = [
  "jiff 1.1.0",
  "kaf-testkit",
  "krafka",
+ "rustls",
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

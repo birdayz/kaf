@@ -139,7 +139,7 @@ Implementation notes (records, amended with the implementation):
 | `node describe ID [--all-configs]` | broker configs (non-default ones unless `--all-configs`); implemented in the 2026-12 review |
 | `cluster info` | cluster ID, controller, broker version/flavor (Kafka / Redpanda / MSK / Confluent). *Not implemented yet*: `kaf nodes -o json` and `kaf doctor` (flavor) cover the pieces; the MCP `cluster` tool has the combined view |
 | `doctor` | connectivity diagnosis, see below |
-| `config add-cluster N -b ... [--broker-version]` | supports auth flags (`--security-protocol --sasl-mechanism --username --password --token --client-id --client-secret --token-url --scopes --ca-file --client-cert --client-key --insecure --aws-profile --aws-region`); `--broker-version` accepted and ignored (ApiVersions negotiation); runs the connectivity check |
+| `config add-cluster N -b ... [--broker-version]` | supports auth flags (`--security-protocol --sasl-mechanism --username --password --token --client-id --client-secret --token-url --oauth-audience --scopes --ca-file --client-cert --client-key --insecure --aws-profile --aws-region`); `--broker-version` accepted and ignored (ApiVersions negotiation); runs the connectivity check |
 | `config add-eventhub N --eh-connstring` | |
 | `config use-cluster N` | |
 | `config select-cluster` (alias `ls`) | fuzzy picker; lists clusters instead when stdout is not a TTY or `-o` is given |
@@ -209,7 +209,8 @@ Base profile keys and spellings: `current-cluster`, `clusters[].name`, `brokers`
 `clientfile`, `clientkeyfile`, `insecure`), `security-protocol`,
 `schema-registry-url`, `schema-registry-credentials`.
 
-Additional keys: `provider`, `read-only`, `aws` (`profile`, `region`), and
+Additional keys: `provider`, `read-only`, `aws` (`profile`, `region`),
+`SASL.audience` (new-only, inside the `SASL` block, below) and
 `SASL.extensions` (map of OAUTHBEARER SASL extensions, e.g. Confluent Cloud's
 `logicalCluster` and `identityPoolId`).
 
@@ -228,7 +229,13 @@ Behavioral notes:
   SASL, audit S3).
 - OAUTHBEARER: `token` is a static token; otherwise `clientID`, `clientSecret` and an
   `https://` `tokenURL` use the OAuth 2.0 client credentials grant (KIP-768), scopes
-  sent space-separated. Tokens are cached per client and refreshed before expiry.
+  sent space-separated. The optional `audience` is sent as the `audience` form
+  parameter of the token request (Auth0-style providers such as Redpanda Cloud
+  require it). `config import properties` maps no equivalent: librdkafka's
+  `sasl.oauthbearer.config` belongs to its unsecure JWT and
+  `sasl.oauthbearer.assertion.claim.aud` to its client assertion, and the Java
+  client-credentials retriever has clientId, clientSecret and scope only.
+  Tokens are cached per client and refreshed before expiry.
 - `AWS_MSK_IAM` uses the native MSK IAM SASL mechanism. Credentials come from the AWS default chain or
   `aws.profile` and are fetched per connection (cached until 5 minutes before
   expiry, audit S4). Region: `aws.region` → broker hostname
