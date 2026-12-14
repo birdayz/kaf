@@ -10,6 +10,8 @@ on:
     branches: [master]
     paths:
       - "README.md"
+      - "docs/user-guide.md"
+      - "docs/releasing.md"
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
@@ -25,6 +27,8 @@ on:
   pull_request:
     paths:
       - "README.md"
+      - "docs/user-guide.md"
+      - "docs/releasing.md"
       - "packaging/**"
       - "scripts/ci/**"
       - "crates/xtask/**"
@@ -268,7 +272,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: README ZIP install with Restricted execution policy
+      - name: User guide ZIP install with Restricted execution policy
         run: python scripts/ci/test-windows-zip.py ${{ matrix.shell }}
       - name: install.ps1 on Windows
         shell: bash

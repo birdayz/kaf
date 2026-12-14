@@ -21,7 +21,6 @@ PAGES = {
     "README.md": ("start.html", "Getting started"),
     "docs/gui-spikes/gpui.md": ("desktop.html", "Desktop app"),
     "docs/user-guide.md": ("guide.html", "User guide"),
-    "docs/migrating-from-0.2.md": ("migration.html", "Migrating from 0.2"),
     "docs/broker-compat.md": ("brokers.html", "Broker compatibility"),
     "CHANGELOG.md": ("changelog.html", "Changelog"),
 }
@@ -116,7 +115,7 @@ def build():
         (OUT / filename).write_text(html, encoding="utf-8")
     (OUT / "search.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("### Install script\n", 1)[1].split("### Package managers\n", 1)[0]
+    section = readme.split("### Linux and macOS\n", 1)[1].split("### Windows\n", 1)[0]
     install = re.search(r"^```sh\n(.+)\n```$", section, re.M)[1]
     (OUT / "index.html").write_text(env.get_template("home.html").render(
         title="Apache Kafka in your terminal and on your desktop", filename="index.html", install=install), encoding="utf-8")

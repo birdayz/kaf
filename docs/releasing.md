@@ -1,6 +1,5 @@
 # Releasing kaf
 
-This describes the release process for kaf 1.0 (RFC 0001, "Distribution and migration").
 A tag push builds the artifacts and **drafts** a GitHub release. Publishing the draft
 triggers the package channels.
 For the checks that run on every change see [ci.md](ci.md).
@@ -26,8 +25,8 @@ Homebrew, the AUR packages, `cargo binstall` and the install scripts expect; `xt
 the templates and `packaging/install.sh` agree with it. Change them in all places or none.
 The archived README links to the user guide on GitHub at the release tag.
 
-Every kaf 1.0 release requires both desktop packages, but the CLI archive stays independent
-of the app and its graphics libraries. The kaf 1.0 installer, `kaf-installer.sh`, defaults to the CLI.
+Every release requires both desktop packages, but the CLI archive stays independent
+of the app and its graphics libraries. `kaf-installer.sh` installs only the CLI by default.
 Use `--desktop` to install both, or `--desktop --no-cli` for just the app. With both installed,
 `kaf desktop` launches the app; `kaf desktop --synthetic` opens sample data.
 Windows on ARM and a Windows desktop app are not built.
@@ -97,11 +96,28 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
 (`--require-signature` makes that mandatory). The container image is signed with cosign as well:
 `cosign verify ghcr.io/birdayz/kaf:X.Y.Z --certificate-identity-regexp '^https://github.com/birdayz/kaf/.github/workflows/publish.yml@' --certificate-oidc-issuer https://token.actions.githubusercontent.com`.
 
+### Scripted installs
+
+The [quick install](../README.md#install) is for an interactive terminal. For Bash scripts
+and CI, enable `pipefail` so a failed download fails the pipeline even if `sh` receives
+no input. Check the exit status before continuing.
+
+```bash
+set -eo pipefail
+curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh
+```
+
 ## Cutting a release
 
-1. Set `workspace.package.version` in `Cargo.toml` to `X.Y.Z`; move the `[Unreleased]` notes of
-   `CHANGELOG.md` under `## [X.Y.Z] - DATE`. Commit. (CI's `packaging` and `ci` workflows must be green.)
-2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
+1. On a release branch based on `master`, set `workspace.package.version` in `Cargo.toml` to
+   `X.Y.Z`, refresh `Cargo.lock` with `cargo check` and move the `[Unreleased]` notes in
+   `CHANGELOG.md` under `## [X.Y.Z] - DATE`. For stable releases, update the
+   [Windows ZIP instructions](user-guide.md#windows-zip-installation) (both links and the ZIP
+   filename) and the expected ZIP command in [the browser tests](../site/test.py).
+2. Open a pull request. Wait for review, CI, Packaging and the Pages build to pass. Tag the
+   reviewed PR head: `git tag vX.Y.Z <reviewed-commit> && git push origin vX.Y.Z`. Keep the
+   PR open until publication: merging to `master` deploys the guide, but a draft’s assets
+   are not public.
 3. `.github/workflows/release.yml`: `plan` checks that the tag, CLI and desktop versions and changelog agree;
    `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts. The Windows job installs
    the CLI ZIP with PowerShell 5.1 and 7. The Linux desktop job launches the packaged app.
@@ -119,6 +135,9 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
    `makepkg --printsrcinfo`, so `.SRCINFO` is generated from the pushed PKGBUILD). The plugin author must
    [submit the first Krew manifest](krew.md#packaging). Once it is indexed, the Krew bot
    opens an update pull request for each stable release. Pre-releases only get the image.
+6. Once the release is public, verify the [downloads](#channels) from the tagged guide.
+   Merge the reviewed release PR with a merge commit so the tag stays in the history of
+   `master`. Check the deployed guide after Pages finishes.
 
 Running `release.yml` by hand (Actions → Release → Run workflow) is a dry run, even on a tag:
 it builds and renders, uploads everything as a workflow artifact, and signs and publishes nothing.
@@ -139,11 +158,10 @@ the first push for unclaimed names. The publishing account must maintain any exi
 2. **Key.** Make a key just for the bot: `ssh-keygen -t ed25519 -C "kaf release bot" -f aur_kaf -N ""`. Paste
    `aur_kaf.pub` into *My Account → SSH Public Key* on the AUR. Add the private key (`aur_kaf`, the whole
    file) as the repository secret `AUR_KEY`; delete the local copy of it.
-3. **The name `kaf-bin` may already be taken**: the AUR has a [kaf-bin](https://aur.archlinux.org/packages/kaf-bin)
-   for the Go versions. If you do not maintain it, ask its maintainer to add you as co-maintainer or to
-   disown it, or file an orphan/adoption request; the package keeps its history and its users, and the new
-   PKGBUILD simply replaces the old one (`pkgver` 1.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
-   are created by their first push.
+3. **Package ownership.** Check the maintainer of each existing package, including
+   [`kaf-bin`](https://aur.archlinux.org/packages/kaf-bin). If necessary, request co-maintainer
+   access or adoption. Update the existing package with a higher version to preserve its history
+   and upgrade path. The first push creates an unclaimed package.
 4. **Manual fallback** if a package did not publish. After the release is public, on a machine
    with `makepkg` and your key, run the following for the affected package only:
 
@@ -178,15 +196,15 @@ with `KAF=target/x86_64-unknown-linux-musl/debug/kaf scripts/ci/test-aur-bin.sh`
 
 Packaging also updates a local Git tap and loads the formula and cask with Homebrew on macOS.
 It compares the rendered Krew manifest with the pinned bot’s output, installs a local fixture
-with Krew and runs the plugin. On Windows it tests the README ZIP instructions under Restricted
+with Krew and runs the plugin. On Windows it tests the [ZIP instructions](user-guide.md#windows-zip-installation) under Restricted
 execution policy in both PowerShell versions. None of these checks publishes a package.
 
-After publication, test both installers against the public downloads. Link to the
-verified scripts in [Install](../README.md#install), update the stable version on
-the [homepage](../site/home.html) and in the [user guide](user-guide.md), and check
-[the copy buttons](../site/test.py). Keep installers first, package managers
-second and Cargo under developer builds. Use a versioned URL for prereleases:
-`releases/latest` can still point at an older stable release.
+After publishing a stable release, test the [CLI](../README.md#install) and
+[desktop](gui-spikes/gpui.md#run-it) commands against the public downloads. They use
+`releases/latest/download`. The homepage copies the Linux and macOS command from the README.
+Verify the ZIP and checksum links in the [user guide](user-guide.md#windows-zip-installation).
+[Rebuild and test the site](ci.md#documentation-site) to check the copy buttons.
+For prereleases, use versioned URLs and pass the tag with `--version` or `-Version`.
 
 | Channel | Source | Notes |
 |---|---|---|

@@ -8,19 +8,19 @@ The native app uses [GPUI](https://gpui.rs) and shares cluster profiles with the
 
 ## Run it
 
-On Linux x86_64 and macOS, download `kaf-installer.sh` from a [kaf 1.0 release](https://github.com/birdayz/kaf/releases).
-In the download directory, install both the CLI and the app:
+Install both the CLI and the desktop app on Linux x86_64 or macOS:
 
 ```sh
-sh kaf-installer.sh --version v1.0.0 --desktop
+curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh -s -- --desktop
 ```
 
 The installer puts the CLI in `~/.local/bin`. Add this directory to your `PATH` if needed.
 On Linux it installs an AppImage and a menu entry. On macOS it installs `Kaf.app` in
 `~/Applications`. There is no Windows desktop package.
 
-If the installer isn't listed, [build from source](#build-from-source). Check that
-`kaf --version` shows 1.0 and `kaf desktop --help` lists the app options.
+In Bash scripts, [enable `pipefail`](../releasing.md#scripted-installs) to catch download failures.
+
+Run `kaf desktop --help` for launch options.
 
 Open the sample `orders` topic without a broker:
 

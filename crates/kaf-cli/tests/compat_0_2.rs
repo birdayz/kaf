@@ -1,4 +1,4 @@
-//! kaf 0.2 compatibility suite (RFC 0001 principle 2, RFC 0002 parity tables).
+//! kaf 0.2 compatibility suite (RFC 0001 principle 2, RFC 0002 command tree).
 //!
 //! Every command, alias, flag and argument form of kaf 0.2 (git history,
 //! fd9c0ca) is a row of [rows] with its status in kaf 1.0 and a machine check:
@@ -8,7 +8,7 @@
 //! * [Check::Test] names a test in this file that exercises the behavior
 //!   against a real broker (KAF_TEST_BROKERS; skipped when unset).
 //!
-//! docs/compat-0.2.md is generated from [rows] (test compat_doc_is_current;
+//! tests/fixtures/compat-0.2.md is generated from [rows] (test compat_doc_is_current;
 //! regenerate with KAF_UPDATE_COMPAT_DOC=1), and
 //! table_covers_the_kaf_0_2_source ties the table to the cobra registrations
 //! extracted from the Go source (fixtures/kaf-0.2-cobra.txt), so a flag cannot
@@ -584,7 +584,7 @@ Change the table there and run:\n\
 KAF_UPDATE_COMPAT_DOC=1 cargo test -p kaf --test compat_0_2 compat_doc_is_current -->\n\n\
 Every command, alias, flag and argument form of kaf 0.2 (the Go source at commit fd9c0ca) and what \
 it does in kaf 1.0. Each row is checked by the executable suite in \
-`crates/kaf-cli/tests/compat_0_2.rs` (RFC 0001 principle 2, RFC 0002 parity tables); the suite \
+`crates/kaf-cli/tests/compat_0_2.rs` (RFC 0001 principle 2, RFC 0002 command tree); the suite \
 also fails when a flag registered in the 0.2 source has no row.\n\n\
 Legend: **=** same behavior, **Δ** intentional change (the reason is in the notes; where kaf 1.0 rejects \
 a 0.2 form, the error names the replacement), **+** new in kaf 1.0.\n\n\
@@ -657,16 +657,16 @@ prompt, kaf 1.0 refuses without a terminal, so the suite also runs them with `--
 
 #[test]
 fn compat_doc_is_current() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/compat-0.2.md");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat-0.2.md");
     let want = render_doc();
     if std::env::var_os("KAF_UPDATE_COMPAT_DOC").is_some() {
-        std::fs::write(&path, &want).expect("write docs/compat-0.2.md");
+        std::fs::write(&path, &want).expect("write tests/fixtures/compat-0.2.md");
         return;
     }
     let have = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(
         have == want,
-        "docs/compat-0.2.md is out of date; regenerate with \
+        "tests/fixtures/compat-0.2.md is out of date; regenerate with \
          KAF_UPDATE_COMPAT_DOC=1 cargo test -p kaf --test compat_0_2 compat_doc_is_current"
     );
 }

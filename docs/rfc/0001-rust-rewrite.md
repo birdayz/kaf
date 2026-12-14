@@ -23,33 +23,24 @@ First-class, near-zero-effort setup for Confluent Cloud, Redpanda Cloud and Amaz
 
 ## Motivation
 
-kaf is liked because it is small, fast and feels like `kubectl`/`docker` for Kafka.
-The Go code base (~4.5k lines) has aged:
+kaf should be small, fast and familiar to users of `kubectl` and `docker`. The CLI,
+TUI, desktop app and MCP server need an async core that can run without a terminal.
+Keep cluster configuration, flags and schema caches out of global state. Return
+structured errors so each front end can handle cleanup and diagnostics. Offer
+machine-readable output so scripts do not have to parse tables.
 
-- **Global mutable state.** Flags, config, the schema cache and the proto registry are
-  package globals shared across cobra commands (`currentCluster`, `protoType`, `reg`...).
-  Commands cannot be reused as a library, tested in isolation, or driven from a TUI/GUI.
-- **`errorExit` everywhere.** Library-level code calls `os.Exit`, including inside
-  goroutines. No structured errors, no cleanup, no hints.
-- **Output is only tabwriter text.** No `-o json` for most commands, so scripting means
-  parsing tables.
-- **Protocol and correctness bugs.** The full list, verified against the sarama
-  source, is in [the kaf 0.2 audit](../kaf-0.2-audit.md). Highlights:
-  - `produce` without `-k` sends an empty, non-null key, so **all keyless records go
-    to one partition** (P1); tombstones are impossible (P2).
-  - `topic add-config` uses non-incremental AlterConfigs and **resets all other topic
-    configs** (T1); `rm-config` writes back defaults and sensitive values (T2).
-  - `consume` without `-f` and `query` can **hang forever** (C1, C2).
-  - `group commit` joins the group with a fake member and silently defaults to
-    partition 0 (G1, G2); lag is wrong for uncommitted partitions (G5).
-  - `security-protocol: SSL` without a `TLS:` block connects in **plaintext**;
-    SCRAM can be downgraded to PLAIN (S1, S2); the config file is world-readable (S5).
-- **Duplicated, ad hoc TLS/SASL setup** and a process-wide singleton token provider.
-- **Templates are Go templates + sprig**, a Go-only dependency we can't carry over 1:1.
+The [behavior audit](../kaf-audit.md) records the protocol and correctness issues
+that the shared implementation must prevent. For example:
 
-A rewrite (rather than refactor) is justified because we also want a TUI, a GUI and an
-MCP server. All of them need a clean, async, embeddable core, which the current
-structure cannot provide.
+- Distinguish null keys from empty keys, distribute keyless records and support
+  tombstones (P1, P2).
+- Change only the named topic configs (T1, T2).
+- Terminate finite reads at the end of the log, including when there are gaps
+  in the offsets (C1, C2).
+- Commit offsets without joining a consumer group, require an explicit partition
+  selection and account for uncommitted partitions in lag (G1, G2, G5).
+- Share TLS and SASL configuration across front ends. Never downgrade SSL to
+  plaintext or SCRAM to PLAIN. Restrict access to new config files (S1, S2, S5).
 
 ## The kaf vibe (design principles)
 
@@ -57,14 +48,16 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 
 1. **Zero config to start.** With no config file, kaf talks to `localhost:9092`.
    `kaf topics` must work on a fresh machine with a local broker.
-2. **Muscle memory is preserved.** Every kaf 0.2 command and flag keeps working or
-   fails with a message naming its replacement (RFC 0002 has the parity table).
+2. **Muscle memory is preserved.** Every existing command and flag keeps working or
+   fails with a message naming its replacement (RFC 0002).
 3. **kubectl-like verbs and nouns.** `kaf topics`, `kaf topic describe X`,
    `kaf groups`, `kaf group describe X`, `kaf config use-cluster X`.
 4. **Unix pipes are first class.** `produce` reads stdin, `consume` writes stdout,
-   diagnostics go to stderr, `json-each-row` round-trips between them.
+   diagnostics go to stderr. `produce --input jsonl` accepts the output of
+   `consume -o jsonl`. Use `consume --exact -o jsonl` for original bytes.
 5. **Human output by default, machine output on request.** Every listing/describe
-   command supports `-o table|json|yaml` (plus `json-each-row` for records).
+   command supports `-o table|json|yaml` (plus `jsonl` and the compatibility format
+   `json-each-row` for records).
 6. **Fast.** Startup under 20 ms; `kaf topics` on a local broker under 100 ms.
    Single static CLI binary, no runtime dependencies, no JVM, no C toolchain to build.
    Measurements, the release profile and how to reproduce them: [performance](../performance.md).
@@ -80,7 +73,7 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 
 - Kubernetes is first class: discover Strimzi/Redpanda/CFK clusters from the kube
   context and connect through built-in tunnels with zero manual setup (RFC 0007).
-- Feature parity with kaf 0.2 (RFC 0002, parity table), fixing the bugs above.
+- Preserve the CLI contract (RFC 0002) and prevent the regressions listed above.
 - One-command onboarding for Confluent Cloud, Redpanda Cloud, Amazon MSK (incl.
   Serverless and IAM), Azure Event Hubs, and local/self-hosted clusters.
 - `kaf doctor`: step-by-step connectivity diagnosis (DNS → TCP → TLS → SASL →
@@ -96,7 +89,7 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 
 ## Non-goals (for 1.0)
 
-- Kerberos/GSSAPI authentication (kaf 0.2 never exposed it). Revisit on demand.
+- Kerberos/GSSAPI authentication. Revisit on demand.
 - Managing Kafka Connect, ksqlDB, or cloud control planes beyond what onboarding
   needs (listing clusters, fetching bootstrap URLs, creating credentials).
 - ACL management and quotas (candidates for 1.x).
@@ -229,7 +222,7 @@ Using krafka through the facade, verify against real clusters:
 2. **Older brokers.** krafka targets 3.9+. kaf must at least list/describe/consume/
    produce on 2.8 and 3.x (still common on MSK and self-hosted). Measure what breaks;
    fixing it upstream is acceptable, abandoning those users is not.
-3. Every admin call in the RFC 0002 parity table, incl. KIP-848 group describe.
+3. Every admin call in the RFC 0002 command tree, incl. KIP-848 group describe.
 4. Consume semantics kaf needs: assign-without-group, seek by offset/timestamp,
    stop at high watermark, `read_committed`, raw access to headers and key/value bytes.
 5. Startup cost and binary size (`ring` needs a C compiler; `aws-msk` pulls
@@ -285,7 +278,7 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
   Kafka 3.x, and Redpanda (latest), with an auth matrix: plaintext, TLS, mTLS,
   SASL PLAIN, SCRAM-256/512, OAUTHBEARER (with a mock IdP).
 - CLI golden tests (`assert_cmd` + `insta` snapshots) for every command and output
-  format; json-each-row compatibility tests against kaf 0.2 output fixtures.
+  format; json-each-row compatibility tests against recorded output fixtures.
 - TUI snapshot tests via ratatui's `TestBackend`; desktop view tests via GPUI's
   `TestAppContext`; MCP tests via an `rmcp` client.
 - Nightly cloud smoke tests (Confluent Cloud, Redpanda Cloud, MSK Serverless) with CI
@@ -294,8 +287,7 @@ clients, per-cluster default, `kaf topic partition-for` and key-routed lookups.
 
 ## Distribution and migration
 
-**Version decision (2026-12-13).** The Rust rewrite is the first stable release after
-the 0.2 series. It ships as `v1.0.0`, not a second major release.
+**Version decision (2026-12-13).** The first stable release is `v1.0.0`.
 
 - Binary name stays `kaf`; version `1.0.0`. Config path stays `~/.kaf/config`
   (env `KAF_CONFIG` overrides; XDG path considered, see open questions).
@@ -311,12 +303,7 @@ the 0.2 series. It ships as `v1.0.0`, not a second major release.
   crates are internal (open question 5); `cargo install --git` and `cargo binstall`
   work. The desktop release targets are a Linux x86_64 AppImage and a universal
   macOS disk image containing `Kaf.app`. No Windows desktop package is built.
-- The Go code stays on the branch until CLI parity (M2), then `cmd/`, `pkg/`,
-  `go.mod` and `godownloader.sh` are deleted. The last Go release is tagged
-  `v0.2.14` and remains installable.
-- `kaf 0.2 → 1.0` migration notes for the intentional behavior changes (partitioner
-  default, header filter semantics, templates, ...): [migrating-from-0.2](../migrating-from-0.2.md)
-  (a page of its own instead of the README, since the list grew past "a few").
+- Document intentional changes to defaults and script behavior in the release notes.
 
 ## Milestones
 
@@ -324,12 +311,12 @@ the 0.2 series. It ships as `v1.0.0`, not a second major release.
 |-|-----------|---------------|
 | M0 | RFCs accepted | 0001–0004 Accepted, open questions resolved or deferred |
 | M1 | Client foundation | krafka spike passed (or fallback chosen); connect + TLS + SASL (PLAIN/SCRAM/OAuth/IAM), metadata; `kaf nodes`, `kaf topics`, `kaf doctor` against all test clusters |
-| M2 | CLI parity | every row of the RFC 0002 parity table green; Go code removed |
+| M2 | CLI parity | all RFC 0002 commands, aliases and flags covered by compatibility tests |
 | M3 | Cloud onboarding | `kaf config add` flows for Confluent, Redpanda, MSK verified on real accounts |
 | M4 | MCP | `kaf mcp` with read tools, write tiers, install helpers |
 | M5 | TUI | `kaf ui` screens per RFC 0003 |
 | M6 | Desktop app | `kaf desktop` launches the GPUI app with topics, messages, groups and schemas (RFC 0003) |
-| M7 | 1.0 release | packaging, docs, migration notes |
+| M7 | 1.0 release | packaging, docs, release notes |
 
 M4, M5 and M6 can run in parallel once M2's core API is stable.
 

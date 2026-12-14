@@ -3,7 +3,7 @@
 Installs kaf from a GitHub release (Windows x86_64).
 
 .DESCRIPTION
-  irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex
+  & { irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex }
 
 With options, run it as a script block:
 

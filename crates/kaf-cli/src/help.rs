@@ -145,8 +145,9 @@ Examples:
   kaf consume orders -f --offset -1h --grep 'ERROR|WARN'
   kaf consume orders --key customer-42
 
-  # Copy a topic without decoding keys, values or headers
-  kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl",
+  # Copy committed records to a topic with the same partition count
+  # Use a byte-preserving pipe (PowerShell 7.4+ on Windows)
+  kaf consume orders --read-committed --exact -o jsonl | kaf produce orders-copy --input jsonl",
     ),
     (
         "produce",

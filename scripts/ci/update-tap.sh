@@ -20,7 +20,7 @@ if [[ -n "$status" ]]; then
   exit 1
 fi
 
-# Replace the Go formula at the tap root, rather than adding a second definition.
+# Replace the formula at the tap root, rather than adding a second definition.
 mkdir -p "$tap/Casks"
 cp -- "$rendered/kaf.rb" "$tap/kaf.rb"
 cp -- "$rendered/kaf-desktop.rb" "$tap/Casks/kaf-desktop.rb"

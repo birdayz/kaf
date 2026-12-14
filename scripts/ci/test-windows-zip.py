@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the README's Windows ZIP instructions under Restricted, without a .ps1."""
+"""Run the user guide's Windows ZIP instructions under Restricted, without a .ps1."""
 
 import argparse
 import hashlib
@@ -15,8 +15,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shell", choices=("powershell", "pwsh"))
     args = parser.parse_args()
-    readme = Path("README.md").read_text(encoding="utf-8")
-    block, = re.findall(r"^```powershell\n(.+?)\n```$", readme, re.M | re.S)
+    guide = Path("docs/user-guide.md").read_text(encoding="utf-8")
+    block, = re.findall(r"^```powershell\n(.+?)\n```$", guide, re.M | re.S)
     name, = re.findall(r"kaf_v[0-9.]+_windows_amd64\.zip", block)
     cmd = [args.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Restricted", "-Command", block]
     # Like test-install-ps1.sh, use an inbox executable with an offline --version.

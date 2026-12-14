@@ -21,7 +21,7 @@ kaf output has two audiences with different needs, and kaf serves both properly:
 The rule that decides between them is whether **stdout is a terminal**, overridable
 with `-o` and `--color`.
 
-## What kaf 0.2 got wrong
+## Output regressions to prevent
 
 - `consume` always pretty-printed JSON values over multiple lines, also into pipes,
   breaking every line-oriented tool.
@@ -119,8 +119,8 @@ orders                                            12 partitions · RF 3 · compa
 | `pretty` | stdout is a TTY | per record: dim metadata line (topic/partition@offset, time, key, header count), headers, then the value: highlighted pretty JSON, text, or a hex dump for binary; `∅ null (tombstone)` marker |
 | `value` | stdout is a pipe | the value only, one record per line; JSON compacted to one line |
 | `jsonl` | | kaf record schema (below), one object per line |
-| `json-each-row` | | exact kaf 0.2 schema, for existing pipelines |
-| `json` | | kaf 0.2 `json` format (one object per line), headers as strings |
+| `json-each-row` | | compatibility format without schema or masking metadata |
+| `json` | | one object per line with headers as strings |
 | `raw` | | value bytes unchanged, followed by the delimiter |
 | `hex`, `base64` | | value encoded, one per line |
 | `--format STR` | | kcat-style template: `%t` topic, `%p` partition, `%o` offset, `%k` key, `%s` value, `%T` timestamp (ms), `%h` headers, `%K`/`%S` key/value length, `\n`, `\t`, `\0` |
@@ -147,8 +147,10 @@ orders                                            12 partitions · RF 3 · compa
   `utf8` or `base64` and tells which. An unencoded `null` means a missing key,
   tombstone or null header. With `*_encoding: "json"`, `null` is a JSON document
   (including a schema-decoded null), not a tombstone. `""` means empty.
-- `--exact` never embeds JSON: values are the original bytes as `utf8`/`base64`
-  strings, for byte-exact copies (embedded JSON is re-serialized compactly on produce).
+- `consume --exact -o jsonl` never embeds JSON: values are the original bytes as
+  `utf8`/`base64` strings. To copy committed records for a key, scan all partitions:
+  `kaf consume T --key K --all-partitions --read-committed --exact -o jsonl`.
+  `query` does not accept `--exact`. Use a [byte-preserving pipe](../user-guide.md#pipelines).
 - `value_schema`/`key_schema` (RFC 0005) let produce re-encode decoded values with
   the same schema.
 
@@ -175,7 +177,7 @@ Input formats (`--input`):
 
 ```sh
 kaf consume orders -o jsonl | jq -c 'select(.value.amount > 100)' | kaf produce big-orders --input jsonl
-kaf consume orders -c prod -o jsonl --exact | kaf produce orders -c staging --input jsonl
+kaf consume orders -c prod --read-committed -o jsonl --exact | kaf produce orders -c staging --input jsonl
 kaf consume logs -f | grep -i error                       # one value per line
 kaf topics -o name | grep '^tmp-' | xargs -n1 kaf topic delete -y
 kaf groups -o jsonl | jq -r 'select(.lag > 10000) | .name'
@@ -194,6 +196,6 @@ kaf consume events -n 100 --format '%p\t%o\t%k\n' | sort -n | uniq -c
 
 ## Open questions
 
-1. `value` as the piped default (proposed) vs. keeping 0.2's "value on stdout,
+1. `value` as the piped default (proposed) vs. sending "value on stdout,
    metadata on stderr" even when piped.
 2. Digit grouping in TTY tables: always (proposed), or locale-dependent?

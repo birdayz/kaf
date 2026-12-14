@@ -15,7 +15,7 @@ both **Confluent Schema Registry** (Platform and Cloud) and **Redpanda Schema
 Registry** (built into Redpanda, self-hosted and Cloud), plus anything speaking the
 Confluent REST API (Apicurio `ccompat`, Karapace).
 
-kaf 0.2 only decoded Avro with 4-byte IDs (audit C10).
+Decoding must support the full set of schema identifiers, not just 4-byte IDs (audit C10).
 
 ## Wire formats
 
@@ -252,8 +252,8 @@ Destructive commands confirm on a TTY and support `--dry-run`. All support `-o j
 ```yaml
 clusters:
   - name: prod
-    schema-registry-url: https://psrc-xyz.eu-central-1.aws.confluent.cloud   # 0.2 key
-    schema-registry-credentials: {username: K, password: keyring:kaf/prod/sr}  # 0.2 key
+    schema-registry-url: https://psrc-xyz.eu-central-1.aws.confluent.cloud
+    schema-registry-credentials: {username: K, password: keyring:kaf/prod/sr}
     schema-registry:                     # new, optional
       context: .billing
       auth: basic | bearer | oauth       # oauth: client credentials, e.g. Confluent Cloud

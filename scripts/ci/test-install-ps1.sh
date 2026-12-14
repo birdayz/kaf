@@ -64,6 +64,7 @@ EOF
 }
 pack_fixture "$tag"
 rm -rf "$release/src"
+cp "$installer" "$release/kaf-installer.ps1"
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" > "$work/server.log" 2>&1 &
@@ -150,7 +151,7 @@ grep -qF "$want_version" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; f
 [ -f "$work/$install_name/kaf.exe" ] || fail "kaf.exe missing"
 echo "ok   -Version/-InstallDir"
 
-# 2. The documented one-liner forms: irm | iex (environment variables) and a script block with options
+# 2. Backward compatibility with bare iex (environment variables) and a script block with options
 out=$(KAF_VERSION=$tag KAF_INSTALL_DIR="$ps_work/b" run_ps "Get-Content -Raw '$ps_installer' | Invoke-Expression 2>&1") || { echo "$out" | head -c 1500; fail "iex form failed"; }
 [ -f "$work/b/kaf.exe" ] || fail "iex form: kaf.exe missing"
 out=$(run_ps "& ([scriptblock]::Create((Get-Content -Raw '$ps_installer'))) -Version $tag -InstallDir '$ps_work/c' 2>&1") || { echo "$out" | head -c 1500; fail "scriptblock form failed"; }
@@ -198,7 +199,15 @@ EOF
 latest_pid=$!
 for _ in $(seq 50); do [ -s "$work/latest.port" ] && break; sleep 0.1; done
 [ -s "$work/latest.port" ] || fail "redirect server did not start"
-out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" run_ps "& '$ps_installer' -InstallDir '$ps_work/latest' 2>&1") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
+out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" KAF_INSTALL_DIR="$ps_work/latest" run_ps "
+  \$repo = 'example/project'
+  \$ErrorActionPreference = 'Continue'
+  \$ProgressPreference = 'Continue'
+  & { irm $KAF_BASE_URL/kaf-installer.ps1 | iex }
+  if (\$repo -ne 'example/project' -or \$ErrorActionPreference -ne 'Continue' -or \$ProgressPreference -ne 'Continue') {
+    throw 'installer changed the calling session'
+  }
+") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
 kill "$latest_pid" 2> /dev/null || true
 latest_pid=""
 grep -q "kaf $tag for windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "latest tag not resolved"; }
