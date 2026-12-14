@@ -21,7 +21,7 @@ pub use add::{
 };
 pub use entry::{AuthInput, ConfluentOverrides, confluent_from_properties};
 
-use crate::config::{Aws, Cluster, Credentials, Sasl, Tls};
+use crate::config::{Aws, Cluster, Credentials, Sasl, SchemaRegistry, Tls};
 use crate::secret::{self, KeyringRef, SecretError};
 
 #[derive(Debug, thiserror::Error)]
@@ -741,7 +741,20 @@ struct RpkYaml {
     #[serde(default)]
     current_profile: String,
     #[serde(default)]
+    current_cloud_auth_org_id: String,
+    #[serde(default, rename = "cloud_auth", alias = "cloud_auths")]
+    cloud_auths: Vec<RpkCloudAuth>,
+    #[serde(default)]
     profiles: Vec<RpkProfile>,
+}
+
+/// An rpk Cloud login's identity (never its token).
+#[derive(Debug, Deserialize)]
+struct RpkCloudAuth {
+    #[serde(default)]
+    organization: String,
+    #[serde(default)]
+    org_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -750,7 +763,6 @@ struct RpkProfile {
     #[serde(default)]
     from_cloud: bool,
     #[serde(default)]
-    #[cfg_attr(not(feature = "redpanda-cloud"), allow(dead_code))]
     cloud_cluster: Option<RpkCloudCluster>,
     #[serde(default)]
     kafka_api: RpkKafkaApi,
@@ -850,10 +862,52 @@ pub fn import_rpk_with(
         });
     }
     profiles.sort_by_key(|p| p.name != y.current_profile);
+    let current_org = y.current_cloud_auth_org_id.as_str();
     profiles
         .into_iter()
-        .map(|p| rpk_profile(p, providers))
+        .map(|p| rpk_profile(p, providers, current_org, &y.cloud_auths))
         .collect()
+}
+
+/// The stopgap token of serverless profiles without a redpanda-cloud
+/// provider: rpk's current Cloud login.
+const RPK_CLOUD_TOKEN: &str = "cmd:rpk cloud auth token";
+
+fn rpk_tls(t: &RpkTls) -> Tls {
+    Tls {
+        cafile: t.ca_file.clone(),
+        clientfile: t.cert_file.clone(),
+        clientkeyfile: t.key_file.clone(),
+        insecure: t.insecure_skip_verify,
+        ..Default::default()
+    }
+}
+
+fn rpk_org_label(auths: &[RpkCloudAuth], org_id: &str) -> String {
+    match auths
+        .iter()
+        .find(|a| a.org_id == org_id)
+        .map(|a| a.organization.as_str())
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("{name} ({org_id})"),
+        None => org_id.to_string(),
+    }
+}
+
+/// A serverless rpk Cloud profile: `CLOUD-OIDC` and rpk's `TYPE_SERVERLESS`
+/// (or no type, in profiles older than rpk's cluster types).
+fn rpk_serverless(p: &RpkProfile) -> bool {
+    let oidc = p
+        .kafka_api
+        .sasl
+        .as_ref()
+        .is_some_and(|s| s.mechanism.eq_ignore_ascii_case("CLOUD-OIDC"));
+    let typ = p
+        .cloud_cluster
+        .as_ref()
+        .map_or("", |c| c.cluster_type.as_str());
+    oidc && (typ.is_empty() || typ.eq_ignore_ascii_case("TYPE_SERVERLESS"))
 }
 
 /// The redpanda-cloud provider for an rpk Cloud profile's org, for a
@@ -863,16 +917,8 @@ fn cloud_login<'a>(
     p: &RpkProfile,
     providers: &'a [crate::config::ProviderConfig],
 ) -> Option<&'a crate::config::ProviderConfig> {
-    let oidc = p
-        .kafka_api
-        .sasl
-        .as_ref()
-        .is_some_and(|s| s.mechanism.eq_ignore_ascii_case("CLOUD-OIDC"));
-    let cc = p.cloud_cluster.as_ref()?;
-    let serverless =
-        cc.cluster_type.is_empty() || cc.cluster_type.eq_ignore_ascii_case("TYPE_SERVERLESS");
-    let org = cc.auth_org_id.as_str();
-    if !oidc || !serverless || org.is_empty() {
+    let org = p.cloud_cluster.as_ref()?.auth_org_id.as_str();
+    if !rpk_serverless(p) || org.is_empty() {
         return None;
     }
     providers.iter().find(|q| {
@@ -888,18 +934,8 @@ fn cloud_oidc_entry(
     p: &RpkProfile,
     q: &crate::config::ProviderConfig,
     tls: Option<Tls>,
+    warnings: &mut Vec<String>,
 ) -> Cluster {
-    let sr = p
-        .schema_registry
-        .as_ref()
-        .and_then(|sr| sr.addresses.first())
-        .map(|a| {
-            if a.contains("://") {
-                a.clone()
-            } else {
-                format!("https://{a}")
-            }
-        });
     let id = p
         .cloud_cluster
         .as_ref()
@@ -910,17 +946,54 @@ fn cloud_oidc_entry(
             provider: &q.name,
             name: &p.name,
             brokers: p.kafka_api.brokers.clone(),
-            registry: sr.as_deref(),
+            registry: None,
             id,
             network: None,
         });
     c.tls = tls;
+    let token = format!("{}{}", crate::secret::PROVIDER_PREFIX, q.name);
+    if let Some((url, block)) = rpk_serverless_registry(p, &token, warnings) {
+        c.schema_registry_url = url;
+        c.schema_registry = block;
+    }
     c
+}
+
+/// The Schema Registry of a serverless rpk profile, with `token` as its bearer
+/// token. A bare address is HTTPS, and the Cloud token never goes over plain http.
+fn rpk_serverless_registry(
+    p: &RpkProfile,
+    token: &str,
+    warnings: &mut Vec<String>,
+) -> Option<(String, Option<SchemaRegistry>)> {
+    let sr = p.schema_registry.as_ref()?;
+    let addr = sr.addresses.first()?;
+    let url = if addr.contains("://") {
+        addr.clone()
+    } else {
+        format!("https://{addr}")
+    };
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        warnings.push(format!(
+            "rpk profile {:?}: Schema Registry {url} is not HTTPS, so kaf does not send the Cloud token to it; switch the profile's registry to https:// and import again",
+            p.name
+        ));
+        return Some((url, None));
+    }
+    let block = SchemaRegistry {
+        auth: Some("bearer".into()),
+        token: Some(token.into()),
+        tls: sr.tls.as_ref().map(rpk_tls),
+        ..Default::default()
+    };
+    Some((url, Some(block)))
 }
 
 fn rpk_profile(
     p: &RpkProfile,
     providers: &[crate::config::ProviderConfig],
+    current_org: &str,
+    auths: &[RpkCloudAuth],
 ) -> Result<Imported, OnboardingError> {
     let mut warnings = Vec::new();
     let k = &p.kafka_api;
@@ -930,46 +1003,83 @@ fn rpk_profile(
             p.name
         )));
     }
-    let tls = k.tls.as_ref().map(|t| Tls {
-        cafile: t.ca_file.clone(),
-        clientfile: t.cert_file.clone(),
-        clientkeyfile: t.key_file.clone(),
-        insecure: t.insecure_skip_verify,
-        ..Default::default()
-    });
-    let sasl = k.sasl.as_ref().filter(|s| !s.user.is_empty()).map(|s| {
-        sasl(
-            &if s.mechanism.is_empty() {
-                "SCRAM-SHA-256".into()
-            } else {
-                s.mechanism.to_ascii_uppercase()
-            },
-            &s.user,
-            &s.password,
-        )
-    });
+    let tls = k.tls.as_ref().map(rpk_tls);
     #[cfg(feature = "redpanda-cloud")]
     if let Some(q) = cloud_login(p, providers) {
-        return Ok(Imported {
-            cluster: cloud_oidc_entry(p, q, tls),
-            warnings,
-        });
+        let cluster = cloud_oidc_entry(p, q, tls, &mut warnings);
+        return Ok(Imported { cluster, warnings });
     }
     #[cfg(not(feature = "redpanda-cloud"))]
     let _ = providers;
-    if sasl.is_none() && p.from_cloud {
+    let serverless = rpk_serverless(p);
+    let sasl = if serverless {
+        Some(Sasl {
+            mechanism: "OAUTHBEARER".into(),
+            token: RPK_CLOUD_TOKEN.into(),
+            ..Default::default()
+        })
+    } else {
+        k.sasl.as_ref().filter(|s| !s.user.is_empty()).map(|s| {
+            sasl(
+                &if s.mechanism.is_empty() {
+                    "SCRAM-SHA-256".into()
+                } else {
+                    s.mechanism.to_ascii_uppercase()
+                },
+                &s.user,
+                &s.password,
+            )
+        })
+    };
+    if serverless {
+        let mut note = format!(
+            "rpk profile {:?} uses OAUTHBEARER with rpk's current Cloud login token ({RPK_CLOUD_TOKEN}); the token expires (re-run `rpk cloud login`) and must belong to the profile's org",
+            p.name
+        );
+        let profile_org = p
+            .cloud_cluster
+            .as_ref()
+            .map_or("", |c| c.auth_org_id.as_str());
+        if !profile_org.is_empty() && profile_org != current_org {
+            let profile_label = rpk_org_label(auths, profile_org);
+            if current_org.is_empty() {
+                note.push_str(&format!(
+                    "; this profile belongs to org {profile_label}, but rpk has no current Cloud login"
+                ));
+            } else {
+                note.push_str(&format!(
+                    "; this profile belongs to org {profile_label}, but rpk's current Cloud login is for org {}",
+                    rpk_org_label(auths, current_org),
+                ));
+            }
+        }
+        if cfg!(feature = "redpanda-cloud") {
+            note.push_str(
+                "; add the org with `kaf provider add redpanda-cloud` and import again, so the entry uses that org's login and refreshes it per connection",
+            );
+        }
+        warnings.push(note);
+    } else if sasl.is_none() && p.from_cloud {
         warnings.push(format!(
-            "rpk profile {:?} has no SASL user (rpk authenticates with your Redpanda Cloud login); for a serverless cluster, add the org with `kaf provider add redpanda-cloud` and import again, so the entry uses your Cloud login; otherwise add a user with `kaf config edit` or `kaf config add redpanda`",
+            "rpk profile {:?} has no SASL user (rpk authenticates with your Redpanda Cloud login); add one with `kaf config edit` or `kaf config add redpanda`",
             p.name
         ));
     }
-    let protocol = match (sasl.is_some(), tls.is_some()) {
-        (true, true) => "SASL_SSL",
-        (true, false) => "SASL_PLAINTEXT",
-        (false, true) => "SSL",
-        (false, false) => "PLAINTEXT",
+    let protocol = if serverless {
+        "SASL_SSL"
+    } else {
+        match (sasl.is_some(), tls.is_some()) {
+            (true, true) => "SASL_SSL",
+            (true, false) => "SASL_PLAINTEXT",
+            (false, true) => "SSL",
+            (false, false) => "PLAINTEXT",
+        }
     };
-    let (sr_url, sr_credentials) = match &p.schema_registry {
+    let (sr_url, sr_credentials, schema_registry) = match &p.schema_registry {
+        _ if serverless => rpk_serverless_registry(p, RPK_CLOUD_TOKEN, &mut warnings)
+            .map_or((String::new(), None, None), |(url, block)| {
+                (url, None, block)
+            }),
         Some(sr) if !sr.addresses.is_empty() => {
             let addr = &sr.addresses[0];
             let url = if addr.contains("://") {
@@ -988,9 +1098,9 @@ fn rpk_profile(
                     username: a.user.clone(),
                     password: a.password.clone(),
                 });
-            (url, creds)
+            (url, creds, None)
         }
-        _ => (String::new(), None),
+        _ => (String::new(), None, None),
     };
     Ok(Imported {
         cluster: Cluster {
@@ -1002,6 +1112,7 @@ fn rpk_profile(
             tls,
             schema_registry_url: sr_url,
             schema_registry_credentials: sr_credentials,
+            schema_registry,
             ..Default::default()
         },
         warnings,
@@ -1589,7 +1700,17 @@ basic.auth.user.info=SRKEY:SRSECRET
 version: 6
 globals: {prompt: ""}
 current_profile: cloud
-current_cloud_auth_org_id: org
+current_cloud_auth_org_id: org-a
+cloud_auth:
+  - name: sso
+    organization: Acme
+    org_id: org-a
+    kind: sso
+    auth_token: cloud-token-must-not-leak
+  - name: other
+    organization: Other Org
+    org_id: org-b
+    kind: sso
 profiles:
   - name: local
     kafka_api:
@@ -1607,10 +1728,53 @@ profiles:
       tls: {}
   - name: serverless
     from_cloud: true
+    cloud_cluster:
+      auth_org_id: org-a
+      cluster_type: TYPE_SERVERLESS
     kafka_api:
       brokers: [x.any.us-east-1.mpx.prd.cloud.redpanda.com:9092]
       tls: {}
+      sasl: {mechanism: CLOUD-OIDC}
+    schema_registry:
+      addresses: [x.any.us-east-1.mpx.prd.cloud.redpanda.com:30081]
+      tls: {}
 "#;
+
+    fn rpk_cloud_yaml(current_org: &str) -> String {
+        format!(
+            r#"version: 6
+current_profile: sls
+current_cloud_auth_org_id: {current_org}
+cloud_auth:
+  - name: sso
+    organization: Acme
+    org_id: org-a
+    kind: sso
+  - name: other
+    organization: Other Org
+    org_id: org-b
+    kind: sso
+profiles:
+  - name: sls
+    from_cloud: true
+    cloud_cluster: {{auth_org_id: org-b, cluster_type: TYPE_SERVERLESS}}
+    kafka_api:
+      brokers: [x.any.us-east-1.mpx.prd.cloud.redpanda.com:9092]
+      tls: {{}}
+      sasl: {{mechanism: CLOUD-OIDC}}
+    schema_registry:
+      addresses: [sr.example.com:30081]
+      tls: {{}}
+      basic_auth: {{user: not-cloud, password: not-a-cloud-token}}
+  - name: dedicated-no-user
+    from_cloud: true
+    cloud_cluster: {{auth_org_id: org-a}}
+    kafka_api:
+      brokers: [seed-1.abc.fmc.prd.cloud.redpanda.com:9092]
+      tls: {{}}
+"#
+        )
+    }
 
     #[test]
     fn rpk_profiles() {
@@ -1634,13 +1798,34 @@ profiles:
         assert_eq!(local.security_protocol, "PLAINTEXT");
         assert_eq!(local.schema_registry_url, "http://127.0.0.1:18081");
         validate(local);
-        assert_eq!(all[2].warnings.len(), 1);
-        assert!(
-            all[2].warnings[0].contains("kaf provider add redpanda-cloud"),
-            "{:?}",
-            all[2].warnings
+        let sls = &all[2];
+        assert_eq!(sls.cluster.security_protocol, "SASL_SSL");
+        let s = sls.cluster.sasl.as_ref().unwrap();
+        assert_eq!(s.mechanism, "OAUTHBEARER");
+        assert_eq!(s.username, "");
+        assert_eq!(s.token, RPK_CLOUD_TOKEN);
+        let sr = sls.cluster.schema_registry.as_ref().unwrap();
+        assert_eq!(sr.auth.as_deref(), Some("bearer"));
+        assert_eq!(sr.token.as_deref(), Some(RPK_CLOUD_TOKEN));
+        assert!(sls.cluster.schema_registry_credentials.is_none());
+        assert_eq!(sls.warnings.len(), 1);
+        assert!(sls.warnings[0].contains("expires"));
+        assert!(sls.warnings[0].contains("profile's org"));
+        assert_eq!(
+            sls.warnings[0].contains("kaf provider add redpanda-cloud"),
+            cfg!(feature = "redpanda-cloud"),
+            "without a provider for the org, the stopgap says how to get one: {}",
+            sls.warnings[0]
         );
-        assert_eq!(all[2].cluster.security_protocol, "SSL");
+        assert!(
+            !sls.warnings[0].contains("belongs to org"),
+            "the profile's org is rpk's current login: {}",
+            sls.warnings[0]
+        );
+        assert!(!sls.warnings[0].contains("cloud-token-must-not-leak"));
+        assert!(!format!("{sls:?}").contains("cloud-token-must-not-leak"));
+        assert!(!format!("{:?}", sls.cluster).contains("cloud-token-must-not-leak"));
+        validate(&sls.cluster);
 
         assert_eq!(import_rpk(RPK_YAML, Some("local")).unwrap().len(), 1);
         let err = import_rpk(RPK_YAML, Some("nope")).unwrap_err().to_string();
@@ -1649,6 +1834,132 @@ profiles:
     }
 
     #[test]
+    fn rpk_serverless_warns_about_org_mismatch_and_dedicated_stays_unchanged() {
+        let all = import_rpk(&rpk_cloud_yaml("org-a"), None).unwrap();
+        let sls = &all[0];
+        assert_eq!(sls.cluster.name, "sls");
+        assert_eq!(sls.cluster.sasl.as_ref().unwrap().token, RPK_CLOUD_TOKEN);
+        assert_eq!(sls.cluster.security_protocol, "SASL_SSL");
+        assert_eq!(
+            sls.cluster.schema_registry_url,
+            "https://sr.example.com:30081"
+        );
+        assert!(sls.cluster.schema_registry_credentials.is_none());
+        let sr = sls.cluster.schema_registry.as_ref().unwrap();
+        assert_eq!(sr.auth.as_deref(), Some("bearer"));
+        assert_eq!(sr.token.as_deref(), Some(RPK_CLOUD_TOKEN));
+        assert_eq!(sls.warnings.len(), 1);
+        let warning = &sls.warnings[0];
+        assert!(
+            warning.contains("this profile belongs to org Other Org (org-b)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("rpk's current Cloud login is for org Acme (org-a)"),
+            "{warning}"
+        );
+
+        let dedicated = &all[1];
+        assert_eq!(dedicated.cluster.name, "dedicated-no-user");
+        assert!(dedicated.cluster.sasl.is_none());
+        assert_eq!(dedicated.cluster.security_protocol, "SSL");
+        assert_eq!(dedicated.warnings.len(), 1);
+        assert!(
+            dedicated.warnings[0].contains("has no SASL user"),
+            "{}",
+            dedicated.warnings[0]
+        );
+
+        let no_current = import_rpk(&rpk_cloud_yaml(""), None).unwrap();
+        assert_eq!(no_current[0].warnings.len(), 1);
+        assert!(
+            no_current[0].warnings[0]
+                .contains("belongs to org Other Org (org-b), but rpk has no current Cloud login"),
+            "{}",
+            no_current[0].warnings[0]
+        );
+    }
+
+    #[test]
+    fn rpk_serverless_stopgap_forces_tls_and_keeps_the_token_off_plain_http() {
+        let yaml = r#"
+current_cloud_auth_org_id: org-a
+cloud_auth:
+  - {name: unnamed, org_id: org-z, organization: ""}
+profiles:
+  - name: no-tls
+    cloud_cluster: {auth_org_id: org-z, cluster_type: TYPE_SERVERLESS}
+    kafka_api:
+      brokers: [x.example:9092]
+      sasl: {mechanism: CLOUD-OIDC}
+    schema_registry:
+      addresses: [sr.example:30081]
+      tls: {ca_file: /etc/ca.pem, cert_file: /etc/c.pem, key_file: /etc/k.pem, insecure_skip_verify: true}
+  - name: plain-sr
+    cloud_cluster: {auth_org_id: org-a, cluster_type: TYPE_SERVERLESS}
+    kafka_api:
+      brokers: [x.example:9092]
+      sasl: {mechanism: CLOUD-OIDC}
+    schema_registry:
+      addresses: [sr.example:30082, http://sr.example:8081]
+  - name: plain-sr-url
+    cloud_cluster: {auth_org_id: org-a, cluster_type: TYPE_SERVERLESS}
+    kafka_api:
+      brokers: [x.example:9092]
+      sasl: {mechanism: CLOUD-OIDC}
+    schema_registry:
+      addresses: [HTTP://sr.example:8081]
+"#;
+        let all = import_rpk(yaml, None).unwrap();
+        let c = &all[0].cluster;
+        assert_eq!(
+            c.security_protocol, "SASL_SSL",
+            "Cloud listeners are TLS-only"
+        );
+        assert!(c.tls.is_none());
+        assert_eq!(c.schema_registry_url, "https://sr.example:30081");
+        let tls = c.schema_registry.as_ref().unwrap().tls.as_ref().unwrap();
+        assert_eq!(
+            (
+                tls.cafile.as_str(),
+                tls.clientfile.as_str(),
+                tls.clientkeyfile.as_str(),
+                tls.insecure
+            ),
+            ("/etc/ca.pem", "/etc/c.pem", "/etc/k.pem", true)
+        );
+        assert!(
+            all[0].warnings[0].contains("belongs to org org-z, but"),
+            "an org with an empty name is shown by id: {}",
+            all[0].warnings[0]
+        );
+        validate(c);
+
+        let bare = &all[1].cluster;
+        assert_eq!(bare.schema_registry_url, "https://sr.example:30082");
+        assert_eq!(
+            bare.schema_registry.as_ref().unwrap().token.as_deref(),
+            Some(RPK_CLOUD_TOKEN),
+            "a bare address without a tls block is HTTPS"
+        );
+
+        let plain = &all[2];
+        assert_eq!(plain.cluster.schema_registry_url, "HTTP://sr.example:8081");
+        assert!(
+            plain.cluster.schema_registry.is_none()
+                && plain.cluster.schema_registry_credentials.is_none(),
+            "no Cloud token over plain http"
+        );
+        assert_eq!(plain.warnings.len(), 2, "{:?}", plain.warnings);
+        assert!(
+            plain.warnings[1].contains("not HTTPS") && plain.warnings[1].contains("import again"),
+            "{}",
+            plain.warnings[1]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "redpanda-cloud")]
     fn rpk_cloud_oidc_profiles_use_the_provider_of_their_org() {
         let yaml = r#"
 profiles:
@@ -1667,13 +1978,13 @@ profiles:
             type_id: "redpanda-cloud".into(),
             settings: serde_yaml_ng::from_str(&format!("{{org-id: {org}}}")).unwrap(),
         };
-        let without = import_rpk(yaml, None).unwrap();
-        assert!(without[0].cluster.sasl.is_none(), "no provider: unchanged");
-        let other = import_rpk_with(yaml, None, &[provider("org-other")]).unwrap();
-        assert!(
-            other[0].cluster.sasl.is_none(),
-            "another org's provider is not used"
-        );
+        // Without a provider for the org: the rpk-token stopgap, not linked.
+        for none in [vec![], vec![provider("org-other")]] {
+            let got = import_rpk_with(yaml, None, &none).unwrap();
+            let c = &got[0].cluster;
+            assert_eq!(c.sasl.as_ref().unwrap().token, RPK_CLOUD_TOKEN);
+            assert!(c.source.is_none(), "another org's provider is not used");
+        }
 
         let dedicated = yaml.replace(
             "cluster_type: TYPE_SERVERLESS",
@@ -1691,9 +2002,38 @@ profiles:
         );
         let untyped = yaml.replace(", cluster_type: TYPE_SERVERLESS", "");
         let u = import_rpk_with(&untyped, None, &[provider("org-acme")]).unwrap();
-        assert!(
-            u[0].cluster.sasl.is_some(),
+        assert_eq!(
+            u[0].cluster.sasl.as_ref().unwrap().token,
+            "provider:acme",
             "profiles from before rpk's cluster types"
+        );
+        assert!(u[0].cluster.source.is_some());
+
+        let with_tls = yaml.replace(
+            "addresses: [sr-s1.example]",
+            "addresses: [sr-s1.example]\n      tls: {ca_file: /etc/ca.pem}",
+        );
+        let t = import_rpk_with(&with_tls, None, &[provider("org-acme")]).unwrap();
+        let sr = t[0].cluster.schema_registry.as_ref().unwrap();
+        assert_eq!(
+            (
+                sr.token.as_deref(),
+                sr.tls.as_ref().map(|t| t.cafile.as_str())
+            ),
+            (Some("provider:acme"), Some("/etc/ca.pem"))
+        );
+        let plain = yaml.replace("[sr-s1.example]", "[http://sr-s1.example]");
+        let h = import_rpk_with(&plain, None, &[provider("org-acme")]).unwrap();
+        assert_eq!(h[0].cluster.schema_registry_url, "http://sr-s1.example");
+        assert!(
+            h[0].cluster.schema_registry.is_none(),
+            "no Cloud token over plain http"
+        );
+        assert_eq!(h[0].cluster.sasl.as_ref().unwrap().token, "provider:acme");
+        assert!(
+            h[0].warnings[0].contains("not HTTPS"),
+            "{:?}",
+            h[0].warnings
         );
 
         let got = import_rpk_with(yaml, None, &[provider("org-acme")]).unwrap();

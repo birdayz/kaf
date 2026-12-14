@@ -270,9 +270,19 @@ Implemented 2026-12-08 (auth work area):
   `ccloud` also accepts entries without a provider), otherwise it is skipped with a
   warning unless `--force`.
 - `config import rpk [PROFILE]` imports all profiles of `rpk.yaml` (OS config dir,
-  `--file` to override) or one; `--name` renames a single profile. Cloud profiles
-  without a SASL user are imported with a warning. `config import properties FILE
-  [--name]` maps Java and librdkafka keys (`bootstrap.servers`,
+  `--file` to override) or one; `--name` renames a single profile. Serverless
+  profiles (`kafka_api.sasl.mechanism: CLOUD-OIDC`, `cloud_cluster.cluster_type:
+  TYPE_SERVERLESS` or none) use the token of the org's redpanda-cloud provider
+  (`provider:NAME`, RFC 0011) when one is configured. Without one they become
+  SASL_SSL/OAUTHBEARER with `token: cmd:rpk cloud auth token`, and Schema Registry
+  uses the same token as a bearer token (HTTPS only: a plain-http registry URL gets
+  no token and a warning). The note warns that this is rpk's current Cloud login and
+  that it expires, names the profile's org and rpk's current login org (or says rpk
+  has none) when they differ, and, with the redpanda-cloud feature, suggests
+  `kaf provider add redpanda-cloud`. Dedicated/BYOC cloud profiles without a SASL
+  user keep the warning.
+  `config import properties FILE [--name]` maps Java and librdkafka keys
+  (`bootstrap.servers`,
   `security.protocol`, `sasl.mechanism(s)`, `sasl.jaas.config`, `sasl.username`,
   OAuth `sasl.oauthbearer.*`, PEM `ssl.*.location`, `schema.registry.url`,
   `basic.auth.user.info`); JKS/PKCS12 stores produce a warning.
@@ -323,6 +333,13 @@ kaf config import rpk [PROFILE]          # reads rpk profiles (rpk.yaml)
 - Defaults: SASL_SSL, SCRAM-SHA-256, OS trust store; Schema Registry credentials
   default to the Kafka credentials (Redpanda SR uses the same users).
 - Importing rpk profiles covers users who already ran `rpk cloud login`.
+  Serverless profiles keep using that login: Kafka gets OAUTHBEARER and Schema
+  Registry gets bearer auth, both through `cmd:rpk cloud auth token`. The token
+  belongs to rpk's *current* Cloud login, so it expires and is only valid for
+  that login's org; the import warns when the profile's
+  `cloud_cluster.auth_org_id` differs from rpk's `current_cloud_auth_org_id`.
+  Re-run `rpk cloud login` when it expires. With a redpanda-cloud provider for
+  the org (RFC 0011), the import uses its org-scoped `provider:NAME` token instead.
 - Optional (open question 1): browser/device-code login to the Redpanda Cloud API,
   list clusters, fetch bootstrap and SR URLs, optionally create a SCRAM user.
 

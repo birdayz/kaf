@@ -98,6 +98,9 @@ jobs:
       - name: Unit tests and the suites that skip without brokers
         if: runner.os != 'Windows'
         run: cargo test --workspace --locked
+      - name: kaf-core without the redpanda-cloud feature
+        if: runner.os == 'Linux'
+        run: cargo test -p kaf-core --no-default-features --lib --locked
       - name: Unit tests (lib and bin targets)
         if: runner.os == 'Windows'
         run: cargo test --workspace --lib --bins --locked

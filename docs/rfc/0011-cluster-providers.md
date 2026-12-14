@@ -33,7 +33,7 @@ BSL-licensed: kaf reimplements against the public API and copies no code.
 - TUI and desktop get the same two things: a provider setup screen and cluster management.
   Both need the onboarding code moved from `kaf-cli` into `kaf-core` first.
 - Two small bugs to fix before any of this:
-  - `config import rpk` breaks serverless profiles.
+  - `config import rpk` broke serverless profiles (fixed, see "Bug: serverless rpk profiles").
   - OAUTHBEARER can't send an `audience`.
 
 ## Concepts
@@ -399,9 +399,11 @@ to Kafka (`kafka/client_franz.go`) and as a Bearer token to SR and the Admin API
 
 `import_rpk` drops SASL when `user` is empty and writes `security-protocol: SSL`, an entry
 that can never authenticate. Its warning also asks for a SCRAM user, which is wrong for
-serverless. The fix is to map `CLOUD-OIDC` to OAUTHBEARER with `token: provider:<org>`,
-creating an rpk-backed provider for that org if none exists. Until providers exist, the
-stopgap is `token: cmd:rpk cloud auth token`, which breaks when the token expires.
+serverless. Fixed: a serverless `CLOUD-OIDC` profile gets OAUTHBEARER with
+`token: provider:<name>` when a redpanda-cloud provider for its org exists; otherwise the
+stopgap `token: cmd:rpk cloud auth token` (rpk's current login, which expires and may be
+for another org; the import warns and, with the redpanda-cloud feature, suggests
+`kaf provider add redpanda-cloud`). Either way the registry gets the token over HTTPS only.
 
 ### Gap: OAuth `audience`
 
