@@ -27,8 +27,8 @@ const GET_SERVERLESS_CLUSTER: &str =
     "redpanda.api.controlplane.v1.ServerlessClusterService/GetServerlessCluster";
 
 /// The most `ListServerlessClusters` accepts.
-const DEFAULT_PAGE_SIZE: i32 = 100;
-const DEFAULT_MAX_PAGES: usize = 100;
+pub(crate) const DEFAULT_PAGE_SIZE: i32 = 100;
+pub(crate) const DEFAULT_MAX_PAGES: usize = 100;
 
 #[derive(Debug)]
 pub(crate) enum CallError {
@@ -77,12 +77,30 @@ pub(crate) fn error_body(body: &[u8], secrets: &[&str]) -> (String, String) {
     (scrub(code), scrub(message))
 }
 
+/// reqwest's `Display` is only the kind ("error sending request"); the cause
+/// (DNS, refused, TLS, timeout) is in the source chain.
+pub(crate) fn transport_detail(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        let msg = cause.to_string();
+        if !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        source = cause.source();
+    }
+    out
+}
+
 pub(crate) async fn call<Req: Serialize, Resp: DeserializeOwned>(
     http: &reqwest::Client,
     base: &str,
     method: &str,
     token: &Token,
     req: &Req,
+    secrets: &[&str],
 ) -> Result<Resp, CallError> {
     let url = format!("{}/{method}", base.trim_end_matches('/'));
     let resp = http
@@ -92,16 +110,18 @@ pub(crate) async fn call<Req: Serialize, Resp: DeserializeOwned>(
         .json(req)
         .send()
         .await
-        .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| CallError::Transport(transport_detail(e)))?;
     let status = resp.status().as_u16();
     let body = resp
         .bytes()
         .await
-        .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| CallError::Transport(transport_detail(e)))?;
     if (200..300).contains(&status) {
         return serde_json::from_slice(&body).map_err(|e| CallError::Decode(e.to_string()));
     }
-    let (code, message) = error_body(&body, &[token.expose()]);
+    let mut scrub = vec![token.expose()];
+    scrub.extend_from_slice(secrets);
+    let (code, message) = error_body(&body, &scrub);
     Err(CallError::Status {
         status,
         code,
@@ -109,7 +129,62 @@ pub(crate) async fn call<Req: Serialize, Resp: DeserializeOwned>(
     })
 }
 
-pub(crate) fn to_error(e: CallError, what: &str, hint: &str) -> Error {
+/// Follows page tokens until the last page. A listing that needs more than
+/// `max_pages` pages, or a server that repeats a token, fails rather than
+/// returning a silently truncated result.
+pub(crate) async fn paginate<T, Fut: Future<Output = Result<(Vec<T>, String), Error>>>(
+    what: &str,
+    max_pages: usize,
+    mut page: impl FnMut(String) -> Fut,
+) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut page_token = String::new();
+    for _ in 0..max_pages {
+        let (items, next) = page(page_token).await?;
+        out.extend(items);
+        if next.is_empty() {
+            return Ok(out);
+        }
+        if !seen.insert(next.clone()) {
+            return Err(Error::PageLoop { what: what.into() });
+        }
+        page_token = next;
+    }
+    Err(Error::TooManyPages {
+        what: what.into(),
+        max_pages,
+    })
+}
+
+/// One authenticated call. A 401 for a token that is still current gets one retry
+/// with a fresh token (rpk may have logged in again, or the token was revoked).
+/// The outer error is the token's, the inner one the call's.
+pub(crate) async fn authed<Req: Serialize, Resp: DeserializeOwned>(
+    tokens: &CloudTokens,
+    base: &str,
+    method: &str,
+    req: &Req,
+    secrets: &[&str],
+) -> Result<Result<Resp, CallError>, Error> {
+    let token = tokens.token().await?;
+    match call(tokens.http(), base, method, &token, req, secrets).await {
+        Err(first @ CallError::Status { status: 401, .. }) => {
+            tokens.invalidate(&token).await;
+            let fresh = tokens.token().await?;
+            if fresh.expose() == token.expose() {
+                return Ok(Err(first));
+            }
+            Ok(call(tokens.http(), base, method, &fresh, req, secrets).await)
+        }
+        r => Ok(r),
+    }
+}
+
+const READ_CLUSTERS_HINT: &str =
+    "give the user or service account a role that can read clusters in this organization";
+
+pub(crate) fn to_error(e: CallError, what: &str, hint: &str, forbidden_hint: &str) -> Error {
     let what = what.to_string();
     match e {
         CallError::Transport(detail) => Error::Unavailable { what, detail },
@@ -123,7 +198,11 @@ pub(crate) fn to_error(e: CallError, what: &str, hint: &str) -> Error {
                 message,
                 hint: hint.to_string(),
             },
-            403 => Error::PermissionDenied { what, message },
+            403 => Error::PermissionDenied {
+                what,
+                message,
+                hint: forbidden_hint.to_string(),
+            },
             404 => Error::NotFound { what, message },
             429 | 502 | 503 | 504 => Error::Unavailable {
                 what,
@@ -172,8 +251,6 @@ impl ControlPlane {
         &self.tokens
     }
 
-    /// One call; a 401 for a token that is still current gets one retry with a
-    /// fresh token (rpk may have logged in again, or the token was revoked).
     async fn call<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         method: &str,
@@ -181,21 +258,9 @@ impl ControlPlane {
         req: &Req,
     ) -> Result<Resp, Error> {
         let base = &self.tokens.settings().endpoints.api_url;
-        let hint = self.tokens.login_hint();
-        let token = self.tokens.token().await?;
-        match call(self.tokens.http(), base, method, &token, req).await {
-            Err(first @ CallError::Status { status: 401, .. }) => {
-                self.tokens.invalidate(&token).await;
-                let fresh = self.tokens.token().await?;
-                if fresh.expose() == token.expose() {
-                    return Err(to_error(first, what, &hint));
-                }
-                call(self.tokens.http(), base, method, &fresh, req)
-                    .await
-                    .map_err(|e| to_error(e, what, &hint))
-            }
-            r => r.map_err(|e| to_error(e, what, &hint)),
-        }
+        authed(&self.tokens, base, method, req, &[])
+            .await?
+            .map_err(|e| to_error(e, what, &self.tokens.login_hint(), READ_CLUSTERS_HINT))
     }
 
     async fn paged<T, Resp: DeserializeOwned>(
@@ -204,28 +269,17 @@ impl ControlPlane {
         what: &str,
         take: impl Fn(Resp) -> (Vec<T>, String),
     ) -> Result<Vec<T>, Error> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut page_token = String::new();
-        for _ in 0..self.max_pages {
-            let req = PageRequest {
-                page_size: self.page_size,
-                page_token: &page_token,
-            };
-            let (items, next) = take(self.call(method, what, &req).await?);
-            out.extend(items);
-            if next.is_empty() {
-                return Ok(out);
+        paginate(what, self.max_pages, |page_token| {
+            let take = &take;
+            async move {
+                let req = PageRequest {
+                    page_size: self.page_size,
+                    page_token: &page_token,
+                };
+                Ok(take(self.call(method, what, &req).await?))
             }
-            if !seen.insert(next.clone()) {
-                return Err(Error::PageLoop { what: what.into() });
-            }
-            page_token = next;
-        }
-        Err(Error::TooManyPages {
-            what: what.into(),
-            max_pages: self.max_pages,
         })
+        .await
     }
 
     /// The org of the current token, as checked by [`CloudTokens`].

@@ -58,7 +58,11 @@ pub fn http_client() -> Result<reqwest::Client, Error> {
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("kaf/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| Error::Config(format!("cannot build the HTTP client: {e}")))
+        .map_err(|e| {
+            Error::Config(format!(
+                "cannot build the HTTP client: {e}; check the system TLS setup, and report it if it persists"
+            ))
+        })
 }
 
 /// Hands out a valid Cloud token for one org: cached until
@@ -246,12 +250,12 @@ impl CloudTokens {
             .form(&form)
             .send()
             .await
-            .map_err(|e| unavailable(e.without_url().to_string()))?;
+            .map_err(|e| unavailable(api::transport_detail(e)))?;
         let status = resp.status().as_u16();
         let body = resp
             .bytes()
             .await
-            .map_err(|e| unavailable(e.without_url().to_string()))?;
+            .map_err(|e| unavailable(api::transport_detail(e)))?;
         if !(200..300).contains(&status) {
             let encoded = form_encode(secret.expose());
             let (_, message) = api::error_body(&body, &[secret.expose(), &encoded]);
@@ -309,9 +313,17 @@ impl CloudTokens {
             api::GET_CURRENT_ORGANIZATION,
             t,
             &crate::wire::Empty {},
+            &[],
         )
         .await
-        .map_err(|e| api::to_error(e, what, &self.login_hint()))?;
+        .map_err(|e| {
+            api::to_error(
+                e,
+                what,
+                &self.login_hint(),
+                "the login cannot read its organization",
+            )
+        })?;
         let org = resp
             .organization
             .filter(|o| !o.id.is_empty())

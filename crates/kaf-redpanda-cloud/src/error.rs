@@ -23,7 +23,9 @@ pub enum Error {
     )]
     SsoUnsupported,
 
-    #[error("cannot find the OS config directory to locate rpk.yaml")]
+    #[error(
+        "cannot find the OS config directory to locate rpk.yaml; set HOME (or XDG_CONFIG_HOME), or give the rpk.yaml path"
+    )]
     NoConfigDir,
 
     #[error("{} not found; run `rpk cloud login` first", path.display())]
@@ -85,11 +87,12 @@ pub enum Error {
     )]
     Unauthenticated { message: String, hint: String },
 
-    #[error(
-        "permission denied for {what}{}; give the user or service account a role that can read clusters in this organization",
-        detail(message)
-    )]
-    PermissionDenied { what: String, message: String },
+    #[error("permission denied for {what}{}; {hint}", detail(message))]
+    PermissionDenied {
+        what: String,
+        message: String,
+        hint: String,
+    },
 
     #[error(
         "{what} not found{}; check the ID, or whether it was deleted",
@@ -118,6 +121,22 @@ pub enum Error {
 
     #[error("{what}: the server repeated a page token; listing stopped, report it")]
     PageLoop { what: String },
+
+    #[error(
+        "SCRAM user {name} already exists on this cluster; kaf never resets a password: use the existing user with its password, or create one with another name"
+    )]
+    UserExists { name: String },
+
+    #[error(
+        "cannot reach the Data Plane API at {url} ({detail}); a private cluster needs a route there (`via`), or use an existing user with --user/--password"
+    )]
+    DataPlaneUnreachable { url: String, detail: String },
+
+    #[error(
+        "deleting ACL {acl} failed{}; try again, or remove it in Redpanda Cloud",
+        detail(message)
+    )]
+    AclDeleteFailed { acl: String, message: String },
 
     #[error("{0}")]
     Config(String),

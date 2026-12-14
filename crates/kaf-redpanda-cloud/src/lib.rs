@@ -1,13 +1,16 @@
 //! Redpanda Cloud for kaf (RFC 0011): logins, the org check and Control Plane
-//! discovery, mapped to provider-agnostic [`Discovered`] clusters.
+//! discovery, mapped to [`Discovered`] clusters.
 //!
 //! - [`CloudTokens`] hands out a valid Cloud token: it reuses rpk's login for one
 //!   organization (read-only, by org ID) or mints one with client credentials, and
 //!   checks every new token against the configured org.
 //! - [`ControlPlane`] lists resource groups, clusters and serverless clusters over
 //!   Connect JSON and maps them with [`ControlPlane::discover`].
+//! - [`DataPlane`] creates and deletes SCRAM users and ACLs on dedicated and BYOC
+//!   clusters through their Data Plane API.
 
 mod api;
+mod dataplane;
 mod endpoints;
 mod error;
 mod jwt;
@@ -18,6 +21,7 @@ mod token;
 mod wire;
 
 pub use api::ControlPlane;
+pub use dataplane::{Acl, DataPlane, Operation, PatternType, ResourceType, ScramMechanism, User};
 pub use endpoints::Endpoints;
 pub use error::Error;
 pub use jwt::{Claims, JwtError, REFRESH_MARGIN_SECS, Token};

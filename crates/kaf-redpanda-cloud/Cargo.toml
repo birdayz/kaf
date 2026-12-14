@@ -1,6 +1,6 @@
 [package]
 name = "kaf-redpanda-cloud"
-description = "Redpanda Cloud API client for kaf: logins (rpk reuse, client credentials), the org check and Control Plane discovery"
+description = "Redpanda Cloud API client for kaf: logins (rpk reuse, client credentials), the org check, Control Plane discovery and Data Plane SCRAM users and ACLs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

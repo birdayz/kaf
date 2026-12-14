@@ -1,22 +1,18 @@
 //! Logins, the org check, listings and error mapping against a loopback server.
 
+mod common;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::*;
 use kaf_redpanda_cloud::{
-    AuthKind, CloudTokens, ControlPlane, Endpoints, Error, Kind, Login, Network, Secret, Settings,
-    State, http_client,
+    AuthKind, CloudTokens, ControlPlane, Error, Kind, Login, Network, Secret, State,
 };
-use kaf_testkit::registry::{Mock, serve_with};
+use kaf_testkit::registry::serve_with;
 use serde_json::{Value, json};
 
-const ORG: &str = "org-acme";
-const AUD: &str = "test-audience";
-const TOKEN_PATH: &str = "/oauth/token";
-const ORG_PATH: &str = "/redpanda.api.iam.v1.OrganizationService/GetCurrentOrganization";
 const RG_PATH: &str = "/redpanda.api.controlplane.v1.ResourceGroupService/ListResourceGroups";
 const LIST_PATH: &str = "/redpanda.api.controlplane.v1.ClusterService/ListClusters";
 const GET_PATH: &str = "/redpanda.api.controlplane.v1.ClusterService/GetCluster";
@@ -24,140 +20,6 @@ const SL_PATH: &str =
     "/redpanda.api.controlplane.v1.ServerlessClusterService/ListServerlessClusters";
 const SL_GET_PATH: &str =
     "/redpanda.api.controlplane.v1.ServerlessClusterService/GetServerlessCluster";
-
-fn jwt(claims: Value) -> String {
-    let enc = |v: &[u8]| URL_SAFE_NO_PAD.encode(v);
-    format!(
-        "{}.{}.{}",
-        enc(br#"{"alg":"RS256"}"#),
-        enc(claims.to_string().as_bytes()),
-        enc(b"sig")
-    )
-}
-
-struct Req {
-    path: String,
-    bearer: Option<String>,
-    body: String,
-}
-
-type Handler = Box<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
-
-/// Path, bearer token and body of one request.
-type Call = (String, Option<String>, String);
-
-#[derive(Clone, Default)]
-struct Calls(Arc<Mutex<Vec<Call>>>);
-
-impl Calls {
-    fn to(&self, path: &str) -> Vec<(Option<String>, String)> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(p, _, _)| p == path)
-            .map(|(_, a, b)| (a.clone(), b.clone()))
-            .collect()
-    }
-}
-
-async fn server(routes: Vec<(&'static str, Handler)>) -> (Mock, Calls) {
-    let calls = Calls::default();
-    let rec = calls.clone();
-    let mock = serve_with(move |method, target, head, body| {
-        let bearer = head.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("authorization")
-                .then(|| v.trim().strip_prefix("Bearer ").map(String::from))?
-        });
-        let req = Req {
-            path: target.to_string(),
-            bearer,
-            body: body.to_string(),
-        };
-        rec.0
-            .lock()
-            .unwrap()
-            .push((req.path.clone(), req.bearer.clone(), req.body.clone()));
-        assert_eq!(method, "POST", "{target}");
-        match routes.iter().find(|(p, _)| *p == req.path) {
-            Some((_, h)) => {
-                let (status, body) = h(&req);
-                (status, body, vec![])
-            }
-            None => (
-                404,
-                json!({"code":"not_found","message":"no route"}).to_string(),
-                vec![],
-            ),
-        }
-    })
-    .await;
-    (mock, calls)
-}
-
-fn h(f: impl Fn(&Req) -> (u16, String) + Send + Sync + 'static) -> Handler {
-    Box::new(f)
-}
-
-fn ok(v: Value) -> (u16, String) {
-    (200, v.to_string())
-}
-
-/// A token endpoint that mints `tok-N` JWTs valid for an hour from `now`.
-fn minting(now: Arc<AtomicI64>) -> Handler {
-    let n = AtomicUsize::new(0);
-    h(move |_| {
-        let i = n.fetch_add(1, Ordering::SeqCst) + 1;
-        let exp = now.load(Ordering::SeqCst) + 3600;
-        ok(json!({
-            "access_token": jwt(json!({"exp": exp, "aud": [AUD], "sub": format!("tok-{i}")})),
-            "expires_in": 3600,
-            "token_type": "Bearer",
-        }))
-    })
-}
-
-fn org(id: &'static str, name: &'static str) -> Handler {
-    h(move |_| ok(json!({"organization": {"id": id, "name": name}})))
-}
-
-fn settings(url: &str, org_id: Option<&str>, login: Login) -> Settings {
-    Settings {
-        name: "acme".into(),
-        org_id: org_id.map(String::from),
-        login,
-        endpoints: Endpoints {
-            api_url: url.into(),
-            auth_url: url.into(),
-            audience: AUD.into(),
-        },
-    }
-}
-
-fn client_credentials() -> Login {
-    Login::ClientCredentials {
-        client_id: "cid".into(),
-        client_secret: Secret::new("csecret"),
-    }
-}
-
-fn source(s: Settings, now: &Arc<AtomicI64>) -> CloudTokens {
-    let now = now.clone();
-    CloudTokens::with(
-        s,
-        http_client().unwrap(),
-        Arc::new(move || now.load(Ordering::SeqCst)),
-    )
-    .unwrap()
-}
-
-fn sub(token: &str) -> String {
-    kaf_redpanda_cloud::Claims::parse(token)
-        .unwrap()
-        .sub
-        .unwrap()
-}
 
 #[tokio::test]
 async fn client_credentials_are_minted_cached_and_refreshed_before_expiry() {
@@ -167,9 +29,9 @@ async fn client_credentials_are_minted_cached_and_refreshed_before_expiry() {
         (ORG_PATH, org(ORG, "Acme")),
     ])
     .await;
-    let ts = source(settings(&m.url, Some(ORG), client_credentials()), &now);
+    let tokens = cloud_tokens(settings(&m.url, Some(ORG), client_credentials()), &now);
 
-    let t1 = ts.token().await.unwrap();
+    let t1 = tokens.token().await.unwrap();
     assert_eq!(sub(t1.expose()), "tok-1");
     assert_eq!(t1.expires_at(), 4_600);
     let mints = calls.to(TOKEN_PATH);
@@ -186,11 +48,12 @@ async fn client_credentials_are_minted_cached_and_refreshed_before_expiry() {
     assert_eq!(calls.to(ORG_PATH)[0].0.as_deref(), Some(t1.expose()));
 
     now.store(4_600 - 61, Ordering::SeqCst);
-    assert_eq!(ts.token().await.unwrap().expose(), t1.expose());
+    assert_eq!(tokens.token().await.unwrap().expose(), t1.expose());
     assert_eq!(calls.to(TOKEN_PATH).len(), 1);
 
+    // audit S4: a token is refreshed before expiry, never treated as static.
     now.store(4_600 - 60, Ordering::SeqCst);
-    let t2 = ts.token().await.unwrap();
+    let t2 = tokens.token().await.unwrap();
     assert_eq!(sub(t2.expose()), "tok-2");
     assert_eq!(calls.to(TOKEN_PATH).len(), 2);
     assert_eq!(
@@ -208,8 +71,8 @@ async fn a_token_for_another_org_is_rejected() {
         (ORG_PATH, org("org-other", "Other")),
     ])
     .await;
-    let ts = source(settings(&m.url, Some(ORG), client_credentials()), &now);
-    let err = ts.token().await.unwrap_err();
+    let tokens = cloud_tokens(settings(&m.url, Some(ORG), client_credentials()), &now);
+    let err = tokens.token().await.unwrap_err();
     assert!(matches!(err, Error::WrongOrg { .. }), "{err:?}");
     let msg = err.to_string();
     assert!(
@@ -219,7 +82,7 @@ async fn a_token_for_another_org_is_rejected() {
     assert!(msg.contains("kaf provider login acme"), "{msg}");
     assert!(!msg.contains("eyJ"), "{msg}");
     assert!(
-        ts.token().await.is_err(),
+        tokens.token().await.is_err(),
         "a rejected token is never cached"
     );
 }
@@ -232,10 +95,10 @@ async fn setup_learns_the_org_from_the_token() {
         (ORG_PATH, org(ORG, "Acme")),
     ])
     .await;
-    let ts = source(settings(&m.url, None, client_credentials()), &now);
-    let o = ts.organization().await.unwrap();
+    let tokens = cloud_tokens(settings(&m.url, None, client_credentials()), &now);
+    let o = tokens.organization().await.unwrap();
     assert_eq!((o.id.as_str(), o.name.as_str()), (ORG, "Acme"));
-    let cp = ControlPlane::new(ts);
+    let cp = ControlPlane::new(tokens);
     assert_eq!(cp.current_organization().await.unwrap().name, "Acme");
 }
 
@@ -257,7 +120,7 @@ async fn token_endpoint_failures_map_to_actionable_errors_without_the_secret() {
         client_id: "cid".into(),
         client_secret: Secret::new(SECRET),
     };
-    let ts = source(settings(&m.url, Some(ORG), login), &now);
+    let tokens = cloud_tokens(settings(&m.url, Some(ORG), login), &now);
     let rejected =
         json!({"error":"access_denied","error_description":format!("Unauthorized {SECRET} ECHO")})
             .to_string();
@@ -289,7 +152,7 @@ async fn token_endpoint_failures_map_to_actionable_errors_without_the_secret() {
     ];
     for (status, body, check) in cases {
         *reply.lock().unwrap() = (status, body);
-        let err = ts.token().await.unwrap_err();
+        let err = tokens.token().await.unwrap_err();
         assert!(check(&err), "{status}: {err:?}");
         let msg = err.to_string();
         assert!(!msg.contains(SECRET), "{msg}");
@@ -329,7 +192,7 @@ async fn listings_follow_page_tokens() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(
+    let cp = ControlPlane::new(cloud_tokens(
         settings(&m.url, Some(ORG), client_credentials()),
         &now,
     ))
@@ -356,6 +219,14 @@ async fn listings_follow_page_tokens() {
         ]
     );
     assert_eq!(calls.to(TOKEN_PATH).len(), 1);
+    assert_eq!(
+        calls.header(LIST_PATH, "connect-protocol-version"),
+        vec![Some("1".to_string()); 3]
+    );
+    assert_eq!(
+        calls.header(LIST_PATH, "content-type"),
+        vec![Some("application/json".to_string()); 3]
+    );
 }
 
 #[tokio::test]
@@ -378,7 +249,7 @@ async fn endless_listings_stop_with_an_error() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(
+    let cp = ControlPlane::new(cloud_tokens(
         settings(&m.url, Some(ORG), client_credentials()),
         &now,
     ))
@@ -424,7 +295,7 @@ async fn http_errors_map_to_actionable_errors() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(
+    let cp = ControlPlane::new(cloud_tokens(
         settings(&m.url, Some(ORG), client_credentials()),
         &now,
     ));
@@ -454,6 +325,9 @@ async fn http_errors_map_to_actionable_errors() {
         let err = cp.list_clusters().await.unwrap_err();
         assert!(check(&err), "{code}: {err:?}");
         assert!(err.to_string().contains("ListClusters"), "{err}");
+        if code == 403 {
+            assert!(err.to_string().contains("read clusters"), "{err}");
+        }
         assert!(err.to_string().contains("rejected ***"), "{err}");
         tokens.extend(calls.to(LIST_PATH).into_iter().filter_map(|(a, _)| a));
         for t in &tokens {
@@ -476,7 +350,7 @@ async fn http_errors_map_to_actionable_errors() {
 #[tokio::test]
 async fn an_unreachable_api_is_unavailable() {
     let now = Arc::new(AtomicI64::new(1_000));
-    let err = source(
+    let err = cloud_tokens(
         settings("http://127.0.0.1:1", Some(ORG), client_credentials()),
         &now,
     )
@@ -485,6 +359,10 @@ async fn an_unreachable_api_is_unavailable() {
     .unwrap_err();
     assert!(matches!(err, Error::Unavailable { .. }), "{err:?}");
     assert!(err.to_string().contains("try again later"), "{err}");
+    assert!(
+        err.to_string().to_lowercase().contains("refused"),
+        "the cause is kept: {err}"
+    );
 }
 
 fn rpk_yaml(now: i64, acme_token: &str) -> String {
@@ -541,11 +419,11 @@ async fn rpk_logins_are_reused_by_org_and_never_written() {
     ])
     .await;
 
-    let ts = source(settings(&m.url, Some("org-acme"), rpk_login(&path)), &now);
-    assert_eq!(ts.token().await.unwrap().expose(), acme);
+    let tokens = cloud_tokens(settings(&m.url, Some("org-acme"), rpk_login(&path)), &now);
+    assert_eq!(tokens.token().await.unwrap().expose(), acme);
     assert!(calls.to(TOKEN_PATH).is_empty());
 
-    let err = source(settings(&m.url, Some("org-beta"), rpk_login(&path)), &now)
+    let err = cloud_tokens(settings(&m.url, Some("org-beta"), rpk_login(&path)), &now)
         .token()
         .await
         .unwrap_err();
@@ -554,7 +432,7 @@ async fn rpk_logins_are_reused_by_org_and_never_written() {
     assert!(err.to_string().contains("run `rpk cloud login`"), "{err}");
 
     *orgs.lock().unwrap() = "org-ci";
-    let ci = source(settings(&m.url, Some("org-ci"), rpk_login(&path)), &now);
+    let ci = cloud_tokens(settings(&m.url, Some("org-ci"), rpk_login(&path)), &now);
     assert_eq!(sub(ci.token().await.unwrap().expose()), "tok-1");
     let form = &calls.to(TOKEN_PATH)[0].1;
     assert!(form.split('&').any(|p| p == "client_id=rpk-cid"), "{form}");
@@ -563,7 +441,7 @@ async fn rpk_logins_are_reused_by_org_and_never_written() {
         "{form}"
     );
 
-    let err = source(settings(&m.url, Some("org-zeta"), rpk_login(&path)), &now)
+    let err = cloud_tokens(settings(&m.url, Some("org-zeta"), rpk_login(&path)), &now)
         .token()
         .await
         .unwrap_err();
@@ -574,14 +452,14 @@ async fn rpk_logins_are_reused_by_org_and_never_written() {
         path: Some(path.clone()),
         kind: Some(AuthKind::ClientCredentials),
     };
-    let err = source(settings(&m.url, Some("org-acme"), pinned), &now)
+    let err = cloud_tokens(settings(&m.url, Some("org-acme"), pinned), &now)
         .token()
         .await
         .unwrap_err();
     assert!(err.to_string().contains("(client-credentials)"), "{err}");
 
     let missing = dir.path().join("nope.yaml");
-    let err = source(
+    let err = cloud_tokens(
         settings(&m.url, Some("org-acme"), rpk_login(&missing)),
         &now,
     )
@@ -602,7 +480,7 @@ async fn rpk_tokens_for_another_audience_are_rejected() {
     let foreign = jwt(json!({"exp": 20_000, "aud": ["someone-else"]}));
     std::fs::write(&path, rpk_yaml(10_000, &foreign)).unwrap();
     let (m, calls) = server(vec![(ORG_PATH, org(ORG, "Acme"))]).await;
-    let err = source(settings(&m.url, Some(ORG), rpk_login(&path)), &now)
+    let err = cloud_tokens(settings(&m.url, Some(ORG), rpk_login(&path)), &now)
         .token()
         .await
         .unwrap_err();
@@ -641,7 +519,10 @@ async fn a_401_rereads_rpk_and_retries_once() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(settings(&m.url, Some(ORG), rpk_login(&path)), &now));
+    let cp = ControlPlane::new(cloud_tokens(
+        settings(&m.url, Some(ORG), rpk_login(&path)),
+        &now,
+    ));
     assert_eq!(cp.list_clusters().await.unwrap()[0].id, "c1");
     let used: Vec<Option<String>> = calls.to(LIST_PATH).into_iter().map(|(a, _)| a).collect();
     assert_eq!(used, [Some(old), Some(new.clone())]);
@@ -666,7 +547,10 @@ async fn a_401_with_no_newer_rpk_token_fails_with_the_rpk_hint() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(settings(&m.url, Some(ORG), rpk_login(&path)), &now));
+    let cp = ControlPlane::new(cloud_tokens(
+        settings(&m.url, Some(ORG), rpk_login(&path)),
+        &now,
+    ));
     let err = cp.list_clusters().await.unwrap_err();
     assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
     assert!(err.to_string().contains("run `rpk cloud login`"), "{err}");
@@ -709,7 +593,7 @@ async fn discover_maps_every_cluster_with_resource_group_paths() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(
+    let cp = ControlPlane::new(cloud_tokens(
         settings(&m.url, Some(ORG), client_credentials()),
         &now,
     ));
@@ -796,7 +680,7 @@ async fn get_by_id_decodes_and_reports_missing_clusters() {
         ),
     ])
     .await;
-    let cp = ControlPlane::new(source(
+    let cp = ControlPlane::new(cloud_tokens(
         settings(&m.url, Some(ORG), client_credentials()),
         &now,
     ));
@@ -840,7 +724,7 @@ async fn malformed_rpk_tokens_fail_clearly_or_fall_back_to_saved_credentials() {
     .await;
 
     std::fs::write(&path, rpk_one(ORG, "garbled-secret-token", false)).unwrap();
-    let err = source(settings(&m.url, Some(ORG), rpk_login(&path)), &now)
+    let err = cloud_tokens(settings(&m.url, Some(ORG), rpk_login(&path)), &now)
         .token()
         .await
         .unwrap_err();
@@ -852,14 +736,14 @@ async fn malformed_rpk_tokens_fail_clearly_or_fall_back_to_saved_credentials() {
     assert!(calls.to(TOKEN_PATH).is_empty());
 
     std::fs::write(&path, rpk_one(ORG, "garbled-secret-token", true)).unwrap();
-    let t = source(settings(&m.url, Some(ORG), rpk_login(&path)), &now)
+    let t = cloud_tokens(settings(&m.url, Some(ORG), rpk_login(&path)), &now)
         .token()
         .await
         .unwrap();
     assert_eq!(sub(t.expose()), "tok-1");
     assert!(calls.to(TOKEN_PATH)[0].1.contains("client_id=rpk-cid"));
 
-    let err = source(settings(&m.url, None, rpk_login(&path)), &now)
+    let err = cloud_tokens(settings(&m.url, None, rpk_login(&path)), &now)
         .token()
         .await
         .unwrap_err();
@@ -885,22 +769,30 @@ async fn the_org_check_handles_missing_audiences_rejections_and_empty_answers() 
         }),
     )])
     .await;
-    let ts = || source(settings(&m.url, Some(ORG), rpk_login(&path)), &now);
+    let tokens = || cloud_tokens(settings(&m.url, Some(ORG), rpk_login(&path)), &now);
     assert_eq!(
-        ts().organization().await.unwrap().id,
+        tokens().organization().await.unwrap().id,
         ORG,
         "a token without aud is accepted"
     );
 
     *reply.lock().unwrap() = (401, json!({"code":"unauthenticated","message":"expired"}));
-    let err = ts().token().await.unwrap_err();
+    let err = tokens().token().await.unwrap_err();
     assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
     assert!(err.to_string().contains("expired"), "{err}");
     assert!(err.to_string().contains("run `rpk cloud login`"), "{err}");
 
+    *reply.lock().unwrap() = (403, json!({"code":"permission_denied"}));
+    let err = tokens().token().await.unwrap_err();
+    assert!(matches!(err, Error::PermissionDenied { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("cannot read its organization"),
+        "{err}"
+    );
+
     for body in [json!({}), json!({"organization":{}})] {
         *reply.lock().unwrap() = (200, body);
-        let err = ts().token().await.unwrap_err();
+        let err = tokens().token().await.unwrap_err();
         assert!(matches!(err, Error::Decode { .. }), "{err:?}");
         assert!(err.to_string().contains("no organization"), "{err}");
     }
@@ -925,7 +817,7 @@ async fn redirects_are_not_followed_with_the_token() {
         ),
     })
     .await;
-    let cp = ControlPlane::new(source(
+    let cp = ControlPlane::new(cloud_tokens(
         settings(&mock.url, Some(ORG), client_credentials()),
         &now,
     ));
