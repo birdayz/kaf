@@ -244,3 +244,6 @@ crates/
    Decided 2026-12-08: system `ssh -W` for 1.0; built-in later if needed.
 2. Should discovered Kubernetes clusters appear automatically (no `config add`), like
    k9s contexts, under `k8s/<context>/<ns>/<name>`?
+   [RFC 0011](0011-cluster-providers.md) makes Kubernetes a cluster provider (one per kube
+   context, operators as kinds); discovered clusters appear without an import once providers
+   are live (its phase 5).

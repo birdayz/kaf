@@ -1,0 +1,476 @@
+# RFC 0011: Cluster providers
+
+- Status: Accepted (not implemented)
+- Created: 2026-12-14
+- Depends on: RFC 0002, RFC 0003, RFC 0007
+- Amends: RFC 0002 (cluster commands, open question 1), RFC 0003 (cluster management in the TUI and desktop app), RFC 0007 (Kubernetes as a provider, open question 2)
+
+Sources for the Redpanda Cloud parts are public: the rpk source in
+github.com/redpanda-data/redpanda (`src/go/rpk/pkg`, dev @ `d9944871`). rpk is
+BSL-licensed: kaf reimplements against the public API and copies no code.
+
+## Summary
+
+- Two nouns, no top-level command per platform:
+  - `kaf provider` sets up providers: add, log in, status, remove.
+  - `kaf clusters` manages clusters: list, discover, import from a provider, add by hand,
+    edit, remove, sync.
+- A **provider** is a configured, named *instance* of a provider *type*. It knows about
+  clusters: it can log in, discover clusters, build config entries, resolve credentials,
+  supply a network route and refresh saved entries.
+- Instance granularity follows the platform's identity boundary:
+  - **redpanda:** one provider per Redpanda Cloud **organization**. Login tokens are
+    org-scoped.
+  - **k8s:** one per kube context.
+  - **msk:** one per AWS account (profile) plus its regions.
+- Kubernetes already is a provider in all but name. It gets ported with no behavior change.
+- Kafka auth on Redpanda Cloud:
+  - **Serverless:** OAUTHBEARER with the org's Cloud token. No user to create.
+  - **Dedicated/BYOC:** a SCRAM user.
+- TUI and desktop get the same two things: a provider setup screen and cluster management.
+  Both need the onboarding code moved from `kaf-cli` into `kaf-core` first.
+- Two small bugs to fix before any of this:
+  - `config import rpk` breaks serverless profiles.
+  - OAUTHBEARER can't send an `audience`.
+
+## Concepts
+
+### Provider type and provider instance
+
+| | Provider **type** (built in) | Provider **instance** (configured) |
+|---|---|---|
+| What | Code that speaks one platform | One identity on that platform |
+| Examples | `redpanda`, `k8s`, `msk`, later `confluent`, `eventhubs` | `acme` (Redpanda org "Acme"), `prod-eu` (kube context), `aws-prod` (AWS profile `prod`, eu-west-1 + us-east-1) |
+| Lives in | a crate behind a Cargo feature | `providers:` in the config |
+| Managed by | kaf releases | `kaf provider` |
+
+Type IDs are the existing `config add` subcommands and `provider:` values, so there is no new
+vocabulary.
+
+### What a provider can do
+
+All optional; `kaf provider ls` shows which a type supports.
+
+| Capability | k8s (exists) | redpanda | msk | confluent (later) |
+|---|---|---|---|---|
+| login | kubeconfig (delegated) | Cloud OAuth: rpk login, service account, SSO | AWS credential chain (delegated) | Cloud API key / SSO |
+| discover | Strimzi, Redpanda Operator, CFK, Services | clusters + serverless clusters across resource groups | `ListClustersV2` per region | environments, clusters |
+| entry | listener + KafkaUser → entry | seed brokers, SR, auth by cluster type | `GetBootstrapBrokers` for IAM/SCRAM/TLS | bootstrap + API key |
+| credentials | `k8s-secret:` | `provider:<name>` token; SCRAM in keyring | IAM (exists) | API key in keyring |
+| create user | (not planned) | Data Plane API: SCRAM user + ACLs | (no) | API key create |
+| route | `k8s://ctx/ns` port-forward | none | none | none |
+| refresh | by `ns/name` | by cluster ID | by ARN | by cluster ID |
+
+Routing stays orthogonal. `via` schemes are transports (`kaf_tunnel::Dialer`). A provider may
+contribute one (k8s does) and pick the default route for clusters it discovers. `ssh://` and
+`socks5://` belong to no provider, so a private Redpanda Cloud or MSK cluster can still go
+through an SSH bastion.
+
+### Kubernetes is the provider; operators are kinds
+
+Strimzi, the Redpanda Operator, Confluent for Kubernetes and plain Services are **not**
+separate providers. They are *kinds* that the k8s provider discovers, shown in the
+`KIND` column and stored in `source.kind`.
+
+A provider is drawn at the boundary of identity, reachability and credentials. For every
+operator those are the same thing:
+
+| | k8s (context) | Strimzi | Redpanda Operator | CFK | plain Service |
+|---|---|---|---|---|---|
+| identity | kubeconfig context | same | same | same | same |
+| route | `k8s://ctx/ns` | same | same | same | same |
+| credentials | `k8s-secret:` | same (KafkaUser secrets) | same (User secrets) | same | same |
+| discovery | | CRDs | CRDs | CRDs | Services |
+
+Splitting them would cost us:
+
+- **One login, configured N times.** A context with Strimzi and Redpanda would need two
+  providers that hold the same context, namespaces and route, and drift apart.
+- **Double discovery.** The discovery code already folds a cluster's Services into its CR
+  (`kaf-k8s/src/discover/services.rs`). Two providers would report the same cluster
+  twice, or need to coordinate.
+- **Homeless clusters.** A plain StatefulSet behind a Service belongs to no operator but
+  still needs a provider.
+
+Operators are therefore a discovery plugin inside the k8s provider (`kaf_k8s::Source`
+today). The k8s provider takes an optional filter:
+
+```yaml
+providers:
+  - name: prod-eu
+    type: k8s
+    context: prod-eu
+    namespaces: [kafka]
+    kinds: [strimzi, redpanda]     # default: all; plain Services are kind "service"
+```
+
+`kaf clusters discover prod-eu --kind strimzi` filters per call.
+
+The rule for new providers: **a platform with its own API and identity is a provider, even
+if it runs on Kubernetes.** For example, Redpanda Cloud BYOC runs on Kubernetes in the
+customer's account, but kaf reaches it through the Cloud API and Cloud credentials, so it is
+`redpanda`, not `k8s`. An operator that only adds CRDs to a cluster is a kind.
+
+## Config
+
+```yaml
+providers:
+  - name: acme                     # default: slug of the org name
+    type: redpanda
+    org-id: 7f3c…                  # identity; checked against every token
+    org-name: Acme
+    login: rpk                     # rpk | client-credentials | sso
+  - name: acme-ci
+    type: redpanda
+    org-id: 7f3c…
+    login: client-credentials
+    client-id: …
+    client-secret: keyring:kaf/provider/acme-ci
+  - name: prod-eu
+    type: k8s
+    context: prod-eu
+    namespaces: [kafka]            # empty = all namespaces
+  - name: aws-prod
+    type: msk
+    profile: prod
+    regions: [eu-west-1, us-east-1]
+
+clusters:
+  - name: acme/default/sandbox
+    provider: redpanda             # existing field: the type
+    source: {provider: acme, id: <cluster-id>, kind: serverless, network: public}
+    brokers: [….serverless….:9092]
+    security-protocol: SASL_SSL
+    SASL: {mechanism: OAUTHBEARER, token: provider:acme}
+    schema-registry-url: https://…
+    schema-registry: {auth: provider:acme}
+  - name: acme/default/orders-prod
+    provider: redpanda
+    source: {provider: acme, id: <cluster-id>, kind: byoc}
+    brokers: [seed-….byoc.prd.cloud.redpanda.com:9092]
+    security-protocol: SASL_SSL
+    SASL: {mechanism: SCRAM-SHA-256, username: kaf-alice, password: keyring:kaf/acme/default/orders-prod/sasl}
+  - name: k8s/kafka/my-cluster     # existing entries keep working unchanged
+    provider: k8s
+    source: {provider: prod-eu, id: kafka/my-cluster, kind: strimzi}
+    via: k8s://prod-eu/kafka
+    …
+```
+
+- **Providers hold identities, never tokens.** Tokens stay in memory or the OS keychain.
+  A `kaf config view` of the file is safe to share.
+- **`source:` links an entry to its provider.** It makes the entry refreshable (`clusters
+  sync`) and groups it in the UIs. Hand-written entries have none and behave as today.
+- **`provider:<name>` is a generic credential reference**, next to `env:`, `cmd:`,
+  `keyring:` and `k8s-secret:`. It is resolved per new Kafka connection and SR request,
+  and refreshed before expiry (audit S4). For redpanda it yields the org's Cloud token.
+- **Entries are self-contained**: brokers, TLS and SASL are written out. An entry keeps
+  working if the Cloud API is down. Only token-backed auth needs the provider at connect
+  time.
+- **Names default to `<provider-name>/<path>`**, e.g. `acme/<rg>/<cluster>` or
+  `aws-prod/<region>/<cluster>`. k8s keeps `k8s/<ns>/<name>` for compatibility. `--name`
+  overrides.
+
+### Redpanda: one provider per org
+
+- A Cloud token is minted for one organization (rpk keys `cloud_auths` by org ID plus
+  login kind, and swaps profiles when the browser login lands in another org).
+- On `provider add`, kaf calls `OrganizationService.GetCurrentOrganization` and stores
+  `org-id` and `org-name`. On every token use it checks the token is still for that
+  org. A login that lands in another org fails with "logged in to org X, provider acme is
+  org Y". kaf never silently re-points the provider.
+- `login: rpk` looks up rpk's `cloud_auths` entry **by org ID**, not rpk's *current*
+  login. Switching orgs in rpk doesn't break kaf, and a later `rpk cloud login` to the same
+  org refreshes kaf's token too. kaf only reads `rpk.yaml`.
+- Two providers for the same org are fine, e.g. a personal SSO login and a CI service
+  account.
+
+## CLI
+
+### `kaf provider`: setting up providers
+
+```sh
+kaf provider ls                                   # name, type, identity, login state, cluster count
+kaf provider add redpanda [NAME] [--from-rpk | --client-id ID --client-secret env:S | --sso]
+                                                  # logs in, reads the org, saves; NAME defaults to org slug
+kaf provider add k8s [NAME] [--context C] [-n NS ... | -A]
+kaf provider add msk [NAME] [--profile P] --region R ...
+kaf provider login NAME                           # re-authenticate (sso, client-credentials)
+kaf provider status [NAME]                        # identity, token expiry, API reachable; never a token
+kaf provider edit NAME [--rename N] [...]         # change settings; renaming rewrites source.provider
+kaf provider remove NAME [--with-clusters]        # confirms; by default entries stay and lose source:
+```
+
+- Without flags on a terminal, `provider add redpanda` asks for a login method and defaults
+  to reusing an rpk login if one exists.
+- `provider remove` is destructive, so it follows the usual rules: it confirms on a TTY,
+  `-y` skips the prompt, and it refuses off a TTY without `-y`. It also deletes keychain
+  secrets the provider stored.
+
+### `kaf clusters`: managing clusters
+
+```sh
+kaf clusters                                      # = ls: configured clusters, grouped by provider
+kaf clusters discover [PROVIDER] [-o …]           # what providers see, with an ADDED column
+kaf clusters import PROVIDER [CLUSTER ...] [--all] [--name N]
+      [--user U --password P | --create-user NAME [--grant …]]
+      [--network public|private] [--client-cert F --client-key F] [--listener L]
+kaf clusters add                                  # wizard: from a provider or by hand
+kaf clusters add NAME -b HOST:PORT [auth flags]   # manual, = config add-cluster
+kaf clusters edit NAME | rename OLD NEW | remove NAME | use NAME
+kaf clusters sync [NAME | --provider P]           # refresh entries from their source; flag deleted clusters
+```
+
+`clusters discover` uses the same table for every provider (`Table`/`Out::list`; the name
+column is the would-be entry):
+
+```
+PROVIDER  PATH                 KIND        STATE  NETWORK  AUTH         BOOTSTRAP                  ADDED
+acme      default/orders-prod  byoc        ready  public   scram        seed-….cloud.redpanda.com  -
+acme      default/sandbox      serverless  ready  public   cloud-login  ….serverless….:9092        acme/default/sandbox
+prod-eu   kafka/my-cluster     strimzi     ready  cluster  scram        my-cluster-kafka-bootstrap…  k8s/kafka/my-cluster
+
+Import one with: kaf clusters import acme default/orders-prod --user …
+```
+
+- **Serverless imports need no flags**, so `kaf clusters import acme --all` is one command.
+  For dedicated clusters, kaf asks for credentials on a TTY, or reads `--user/--password`.
+- **`--create-user`** creates a SCRAM user through the Data Plane API, with optional ACL
+  presets (`--grant`). It is a mutating cloud operation, so it confirms on a TTY.
+
+### Compatibility (kaf 0.2 and current 1.0 commands)
+
+Everything keeps working as an alias; help text points to the new spelling.
+
+| Existing | New |
+|---|---|
+| `config get-clusters`, `config ls`/`select-cluster` | `clusters` (picker on TTY stays on `select-cluster`) |
+| `config use-cluster` | `clusters use` |
+| `config add-cluster`, `config add generic` | `clusters add NAME -b …` |
+| `config add` (wizard) | `clusters add` |
+| `config add redpanda NAME --bootstrap …` | `clusters add` (manual); the Cloud path is `clusters import <provider>` |
+| `config add k8s [NS/]NAME` | `clusters import <k8s-provider> NS/NAME`; works without a configured provider (current context) |
+| `config remove-cluster` | `clusters remove` |
+| `config import rpk/ccloud/properties` | stays; file imports aren't providers |
+| `kaf k8s ls` | `clusters discover` on an implicit k8s provider for the current context |
+
+A k8s provider is implicit: with no `providers:` entry, the current kube context acts as
+one. Today's zero-config `kubectl kaf` behavior stays.
+
+## Code shape
+
+- `kaf-core/src/provider.rs`: the trait, `Discovered`, `EntryChoice`, the instance config
+  and the type registry. It does no printing or prompting.
+
+```rust
+pub trait ProviderType: Send + Sync {
+    fn id(&self) -> &'static str;                          // "redpanda"
+    fn caps(&self) -> Caps;                                // LOGIN | DISCOVER | ROUTE | CREATE_USER
+    fn open(&self, cfg: &ProviderConfig) -> Result<Box<dyn Provider>>;
+    fn setup(&self, how: SetupInput) -> Result<Box<dyn LoginFlow>>; // provider add / login
+}
+
+pub trait Provider: Send + Sync {
+    async fn status(&self) -> Result<Status>;              // identity, expiry; never a token
+    async fn discover(&self) -> Result<Discovery>;         // clusters + warnings
+    fn entry(&self, d: &Discovered, c: &EntryChoice) -> Result<Entry>; // entry + notes
+    async fn refresh(&self, saved: &Cluster) -> Result<Refresh>;       // Unchanged | Changed(diff) | Gone
+    fn credentials(&self) -> Option<Arc<dyn TokenSource>>; // for provider:<name> references
+}
+```
+
+- **`LoginFlow` is non-blocking.** `start()` returns `{verification_url, user_code}` or
+  `Done`, then `poll()`. The CLI prints it, the TUI shows an OSC 8 link and the desktop
+  opens the browser. Delegated logins (k8s, AWS) return `Done` or an error naming the
+  command to run.
+- **Crates per type**, behind features: `kaf-k8s` (exists), `kaf-redpanda`, `kaf-aws` (the
+  AWS SDK that RFC 0002 already plans for MSK).
+- **Ported code:** `kaf_k8s::DiscoveredCluster` and `kaf-core/src/k8s.rs` become the k8s
+  type, with the same output.
+- **Token sources:** `SaslSpec::OAuthBearerProvider` in `kaf-client` over krafka's
+  `sasl_oauthbearer_provider`, and a provider-backed `RegistryAuth` in `kaf-codec`.
+
+## TUI and desktop
+
+Today both only read the config ("Add clusters with `kaf config add` in the CLI", RFC 0003).
+
+1. **Onboarding moves into `kaf-core`.** `kaf-cli/src/cmd/config/add.rs::add` (validate →
+   detect registry → store secrets → upsert → save → check) prints with `eprintln!`. It
+   becomes a core API returning notes, warnings and check results. `kaf provider`,
+   `kaf clusters`, the TUI and the desktop app all call it.
+2. **Config writes** are atomic replaces that keep unknown keys. Front ends reload when the
+   file changes underneath them.
+3. **Providers screen:**
+   - lists instances with their login state;
+   - "add provider" runs the `LoginFlow`;
+   - re-login, edit and remove.
+4. **Clusters screen:**
+   - grouped by provider (k8s per context, Redpanda per org, MSK per account), with
+     hand-written entries under "Configured";
+   - discovered but not imported clusters show as dimmed rows; enter imports one;
+   - add by hand, edit, rename, remove (type the name), read-only, color, sync.
+
+   This finishes RFC 0007's "TUI grouping by source" and item 1 of RFC 0003's desktop scope.
+
+TUI keys stay with the existing conventions; the exact map belongs in the RFC.
+
+## Later: live providers
+
+A provider can be marked live (`live: true`). Its discovered clusters then join the cluster
+list without an import, from an on-disk cache refreshed in the background with no UI-thread
+I/O. `-c acme/default/sandbox` resolves through the cache. Serverless clusters work as is;
+dedicated ones ask for credentials on first use, which makes them real entries. This settles
+RFC 0007 open question 2 for every provider. It is deferred because it changes name
+resolution and offline behavior for every command.
+
+## Redpanda Cloud: findings
+
+### What exists in kaf
+
+- `config add redpanda NAME --bootstrap --user --password`: SASL_SSL, SCRAM-SHA-256, SR
+  reuses the Kafka creds (`kaf-core/src/onboarding.rs::redpanda`).
+- `config import rpk [PROFILE]` reads `rpk.yaml` (`onboarding.rs::import_rpk`).
+- OAUTHBEARER static token and client credentials (`kaf-client/src/auth.rs`); SR bearer auth
+  (`kaf-codec` `RegistryAuth::Bearer`, static).
+- Doctor hints and console links already detect `*.cloud.redpanda.com`.
+- This answers RFC 0002 open question 1 ("Cloud API logins … 1.0 or 1.1?").
+
+### Bug: serverless rpk profiles
+
+rpk writes serverless profiles with `kafka_api.sasl.mechanism: CLOUD-OIDC` and no user
+(`cli/profile/create.go::fromVirtualCluster`). It sends the org's Cloud token as OAUTHBEARER
+to Kafka (`kafka/client_franz.go`) and as a Bearer token to SR and the Admin API.
+
+`import_rpk` drops SASL when `user` is empty and writes `security-protocol: SSL`, an entry
+that can never authenticate. Its warning also asks for a SCRAM user, which is wrong for
+serverless. The fix is to map `CLOUD-OIDC` to OAUTHBEARER with `token: provider:<org>`,
+creating an rpk-backed provider for that org if none exists. Until providers exist, the
+stopgap is `token: cmd:rpk cloud auth token`, which breaks when the token expires.
+
+### Gap: OAuth `audience`
+
+The Cloud client credentials grant needs `audience=cloudv2-production.redpanda.cloud`
+(`oauth/providers/auth0/api.go`). Add `audience` (or generic extra token parameters) to
+`SASL`. krafka already has `form_parameter`.
+
+### How rpk does it
+
+**Login** (`cli/cloud/login.go`, `oauth/`):
+- SSO: a device-code flow against `cloud-api.prd.cloud.redpanda.com` (`/oauth/device/code`,
+  then poll `/oauth/token`), using rpk's own public client ID.
+- Client credentials: `auth.prd.cloud.redpanda.com/oauth/token` with the audience above.
+  Inputs come from flags, `RPK_CLOUD_CLIENT_ID/SECRET` or `rpk.yaml`.
+- Tokens are JWTs. rpk checks `exp`, `aud` and `azp` locally. Device-flow tokens aren't
+  refreshed (re-login). Client credentials are refreshed only if the secret is saved.
+
+**Storage** (`config/rpk_yaml.go`):
+- `cloud_auths[]`: `name, organization, org_id, kind, auth_token, client_id, client_secret`.
+- The current login is `current_cloud_auth_org_id/kind`.
+- Cloud profiles carry `from_cloud` and `cloud_cluster` with `resource_group, cluster_id,
+  cluster_name, auth_org_id, auth_kind, cluster_type, cluster_url`.
+
+**Control Plane API** (`publicapi/`):
+- ConnectRPC at `api.redpanda.com` with a Bearer token.
+- `controlplane.v1` `ClusterService`, `ServerlessClusterService` and `ResourceGroupService`,
+  plus `iam.v1` `OrganizationService.GetCurrentOrganization`.
+- Lists are paginated. The schema is public on BSR (`buf.build/redpandadata/cloud`); a REST
+  gateway is under `/v1`.
+
+**Cluster → profile** (`cli/profile/create.go`):
+- **Dedicated/BYOC:** `kafka_api.seed_brokers`, `kafka_api.mtls.enabled`,
+  `schema_registry.url` and `dataplane_api.url`. There is no Kafka auth: the user creates a
+  SASL user.
+- **Serverless:** `seed_brokers` or `private_seed_brokers` by
+  `networking_config.public/private` (prompt if both), TLS, `CLOUD-OIDC`.
+
+### The redpanda provider type
+
+- **setup:**
+  - `--from-rpk` reads `rpk.yaml`, by org ID, on every use.
+  - `--client-id/--client-secret` is a service account, for CI.
+  - `--sso` waits for a kaf OAuth client ID; borrowing rpk's is off the table.
+- **discover:** clusters and serverless clusters across the org's resource groups. Use
+  Connect JSON or REST with hand-written serde types for the few fields needed, instead of
+  generating the whole BSR module through prost; check the types against the public proto.
+  Hidden env overrides for API, auth URL and audience serve mock-server tests.
+- **entry:**
+  - serverless: OAUTHBEARER with `provider:<name>` for Kafka and SR;
+  - dedicated/BYOC: `--user/--password` (keyring) or `--create-user`;
+  - mTLS: `--client-cert/--client-key`;
+  - private networking: a warning plus a `via` hint.
+- **create user:** `{dataplane_api.url}/v1/users` plus ACLs. The generated password goes
+  straight to the keyring.
+- **doctor:** before the Kafka steps, check the provider (org, login kind, expiry), then
+  that the cluster exists and is ready, then the network type. Serverless also gets an
+  "OAUTHBEARER rejected → token expired / wrong org" hint.
+
+## MSK fit check
+
+MSK needs no new concept:
+- one provider per AWS profile plus regions;
+- login is the AWS credential chain (delegated);
+- discover is `ListClustersV2` per region;
+- entry is `GetBootstrapBrokers` for the chosen auth (IAM exists; SCRAM; TLS);
+- refresh is by ARN.
+
+Private VPC brokers use `via: ssh://` (exists). RFC 0002's planned `config add msk
+--cluster-arn` becomes `clusters import aws-prod <ARN|REGION/NAME>`.
+
+## Tests
+
+- **Unit, per type:**
+  - fixtures → `Discovered` → entry;
+  - refresh diffs;
+  - the org check (a token for another org is rejected);
+  - the rpk.yaml reader (by org ID, several orgs, expired token);
+  - the `CLOUD-OIDC` import fix;
+  - the login state machine against a local mock server;
+  - redaction: no token in `Debug`, errors, `config view` or `-o json`.
+- **Shared:** a fake provider type drives `kaf provider` / `kaf clusters` end to end and the
+  TUI and desktop flows headless.
+- **Compatibility:** every alias in the table above is covered by the `compat_0_2.rs` test.
+- **Live**, nightly:
+  - Redpanda Cloud, gated on `KAF_TEST_REDPANDA_CLOUD_CLIENT_ID/SECRET`;
+  - MSK, gated on an AWS profile;
+  - both skipped when unset;
+  - created users are cleaned up through a `kaf-testkit` guard.
+
+## Phases
+
+0. **Bugs:** add OAUTHBEARER `audience`, and import `CLOUD-OIDC` (stopgap `cmd:` token).
+1. **Core:**
+   - `providers:`, `source:` and the `provider:<name>` reference;
+   - the trait and registry, with k8s ported (implicit current-context provider, no behavior
+     change);
+   - onboarding moved into `kaf-core`;
+   - `kaf provider` and `kaf clusters` with all compatibility aliases.
+2. **redpanda type:**
+   - rpk-backed and service-account setup;
+   - discover and import;
+   - token source for Kafka and SR;
+   - SCRAM by hand;
+   - sync, doctor and wizard.
+3. **TUI and desktop:** the providers screen and cluster management.
+4. **More types and features:** msk, `--create-user` for Redpanda, and SSO once kaf has a
+   client ID.
+5. **Live providers.**
+
+This RFC answers RFC 0002 open question 1 (Cloud API logins are in scope, as providers)
+and RFC 0007 open question 2 (discovered clusters appear without an import once providers
+are live, phase 5).
+
+## Open questions
+
+1. **Singular or plural:** kaf pairs plural list commands with singular management
+   commands (`topics`/`topic`, `groups`/`group`, `nodes`/`node`). Should these be
+   `clusters` (list) + `cluster add|import|…`, and `providers` + `provider add|…`, to match?
+   This proposal uses `kaf clusters <verb>` and `kaf provider <verb>` as asked, with the
+   other spelling as an alias.
+2. **`provider remove` default:** keep the imported entries (proposed), or remove them with
+   the provider?
+3. **SSO:** can a public OAuth client ID be registered for kaf (device flow or PKCE
+   loopback)? Until then, SSO users go through `rpk cloud login`, which kaf reuses per org.
+4. **Dedicated/BYOC and Cloud tokens:** do these Kafka listeners (or will they) accept Cloud
+   OIDC tokens? If so, `--create-user` matters less.
+5. **ACL presets** for `--create-user`: offer them, or leave ACLs to Console and rpk?
+6. **Live providers:** default on for new providers, or opt-in?

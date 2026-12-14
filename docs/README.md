@@ -29,6 +29,7 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 | [0008](rfc/0008-kafka-protocol-as-protobuf.md) | The Kafka protocol as generated protobuf | Deferred |
 | [0009](rfc/0009-output-and-pipelines.md) | Output, record formats and Unix pipelines | Accepted (implemented; open questions remain) |
 | [0010](rfc/0010-record-cache.md) | Record cache and huge datasets | Implemented |
+| [0011](rfc/0011-cluster-providers.md) | Cluster providers: Redpanda Cloud, Kubernetes, MSK; managing clusters | Accepted (not implemented) |
 
 Guides:
 
