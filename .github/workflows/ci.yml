@@ -265,6 +265,9 @@ jobs:
         with:
           key: k8s
           save-if: ${{ env.SAVE_CACHE }}
+      # The desktop app's suite builds GPUI.
+      - name: System libraries for GPUI
+        run: scripts/ci/gpui-deps.sh
       - name: Install k3d (pinned release, checksum verified)
         run: |
           curl -fsSL --retry 5 -o /tmp/k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"

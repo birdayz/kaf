@@ -9,6 +9,7 @@ use super::*;
 use crate::source::Backend;
 use crate::store::{Batch, Chip};
 
+mod manage;
 mod partial_import;
 mod record_detail;
 mod schema_keys;
@@ -27,6 +28,7 @@ fn entry(name: &str, read_only: bool) -> ClusterEntry {
         read_only,
         has_registry: true,
         schema_context: None,
+        source: None,
     }
 }
 
@@ -47,6 +49,18 @@ pub(super) fn setup_with(
     initial: Initial,
     bench: Bench,
 ) -> (Rig, &mut gpui::VisualTestContext) {
+    let clusters = vec![entry("prod", true), entry("dev", false)];
+    setup_backend(cx, clusters, None, initial, bench)
+}
+
+/// The app on `clusters`, managed by `manage` if given.
+pub(super) fn setup_backend(
+    cx: &mut TestAppContext,
+    clusters: Vec<ClusterEntry>,
+    manage: Option<crate::source::ManageLink>,
+    initial: Initial,
+    bench: Bench,
+) -> (Rig, &mut gpui::VisualTestContext) {
     cx.update(|cx| {
         cx.set_global(Theme::dark());
         crate::input::bind_keys(cx);
@@ -56,9 +70,11 @@ pub(super) fn setup_with(
     let (_msg_tx, msg_rx) = mpsc::channel(8);
     let backend = Backend {
         config_label: "test".into(),
-        clusters: vec![entry("prod", true), entry("dev", false)],
+        clusters,
         tx: cmd_tx,
         rx: msg_rx,
+        via: None,
+        manage,
     };
     let initial = Initial {
         theme: Some(Mode::Dark),

@@ -64,9 +64,14 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     is_selecting: bool,
+    /// Shows a dot per character and refuses copy and cut (passwords).
+    masked: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
+
+/// What a masked input shows per character.
+const MASK: char = '•';
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
@@ -81,7 +86,43 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
+            masked: false,
         }
+    }
+
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    /// The text as the field shows it: a dot per character when masked.
+    pub fn shown_text(&self) -> String {
+        if self.masked {
+            MASK.to_string().repeat(self.content.chars().count())
+        } else {
+            self.content.to_string()
+        }
+    }
+
+    /// The offset in the shown text of content offset `offset`.
+    fn shown_offset(&self, offset: usize) -> usize {
+        if self.masked {
+            self.content[..offset].chars().count() * MASK.len_utf8()
+        } else {
+            offset
+        }
+    }
+
+    /// The content offset of offset `shown` in the shown text.
+    fn content_offset(&self, shown: usize) -> usize {
+        if !self.masked {
+            return shown;
+        }
+        let n = shown / MASK.len_utf8();
+        self.content
+            .char_indices()
+            .nth(n)
+            .map_or(self.content.len(), |(i, _)| i)
     }
 
     pub fn text(&self) -> &str {
@@ -191,7 +232,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -199,7 +240,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -234,7 +275,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
+        self.content_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x))
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -394,13 +435,11 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let x = |offset: usize| last_layout.x_for_index(self.shown_offset(offset));
         Some(Bounds::from_corners(
+            point(bounds.left() - self.scroll_x + x(range.start), bounds.top()),
             point(
-                bounds.left() - self.scroll_x + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() - self.scroll_x + last_layout.x_for_index(range.end),
+                bounds.left() - self.scroll_x + x(range.end),
                 bounds.bottom(),
             ),
         ))
@@ -414,7 +453,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
+        let utf8_index =
+            self.content_offset(last_layout.closest_index_for_x(line_point.x + self.scroll_x));
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -472,9 +512,15 @@ impl Element for TextElement {
         let style = window.text_style();
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), theme.text_faint)
+        } else if input.masked {
+            (
+                MASK.to_string().repeat(content.chars().count()).into(),
+                style.color,
+            )
         } else {
             (content, style.color)
         };
+        let shown = |offset: usize| input.shown_offset(offset);
         let run = TextRun {
             len: display_text.len(),
             font: style.font(),
@@ -483,7 +529,12 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked) = input.marked_range.as_ref() {
+        let marked = input
+            .marked_range
+            .as_ref()
+            .filter(|_| !input.content.is_empty())
+            .map(|m| shown(m.start)..shown(m.end));
+        let runs = if let Some(marked) = marked.as_ref() {
             vec![
                 TextRun {
                     len: marked.start,
@@ -516,7 +567,7 @@ impl Element for TextElement {
         let cursor_pos = if input.content.is_empty() {
             px(0.)
         } else {
-            line.x_for_index(cursor)
+            line.x_for_index(shown(cursor))
         };
         // Long selectors and JSON documents must remain editable past the
         // right edge. Translate hit testing and IME positions by the same amount.
@@ -546,8 +597,14 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(left + line.x_for_index(selected_range.start), bounds.top()),
-                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(
+                            left + line.x_for_index(shown(selected_range.start)),
+                            bounds.top(),
+                        ),
+                        point(
+                            left + line.x_for_index(shown(selected_range.end)),
+                            bounds.bottom(),
+                        ),
                     ),
                     theme.selection_border.opacity(0.45),
                 )),
@@ -716,6 +773,46 @@ mod tests {
             assert_eq!(caret.left(), bounds.left());
             assert_eq!(input.cursor_offset(), 0);
             assert_eq!(input.scroll_x, px(0.));
+        });
+    }
+
+    #[gpui::test]
+    fn a_masked_field_shows_dots_and_never_copies_out(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            bind_keys(cx);
+        });
+        let secret = "pä🙂ss";
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                let mut input = TextInput::new("", cx).masked();
+                input.set_text(secret, cx);
+                input
+            });
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+            NarrowField(input)
+        });
+        let input = view.update_in(cx, |view, _, _| view.0.clone());
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+        cx.simulate_keystrokes(crate::platform_key("secondary-a"));
+        cx.simulate_keystrokes(crate::platform_key("secondary-c"));
+        cx.simulate_keystrokes(crate::platform_key("secondary-x"));
+        let clipboard = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(clipboard.as_deref(), Some("before"), "nothing copied out");
+        input.update_in(cx, |input, w, cx| {
+            assert_eq!(input.text(), secret, "cut removed nothing");
+            assert_eq!(input.shown_text(), "•••••");
+            let ends = secret.char_indices().map(|(i, _)| i).chain([secret.len()]);
+            for i in ends {
+                assert_eq!(input.content_offset(input.shown_offset(i)), i);
+            }
+            // A click past the last dot lands after the last character.
+            let bounds = input.last_bounds.unwrap();
+            let end = point(bounds.right() - px(1.), bounds.center().y);
+            assert_eq!(
+                input.character_index_for_point(end, w, cx),
+                Some(secret.encode_utf16().count())
+            );
         });
     }
 }

@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use kaf_core::client::{Bytes, Client, ConsumeOptions, Header, StartOffset};
 use kaf_core::codec::wire;
-use kaf_core::config::{Cluster, Config, ConfigPath};
+use kaf_core::config::{Cluster, ClusterSource, Config, ConfigPath};
+use kaf_core::manage::{self, Check, Event, Job, Words};
 use kaf_core::profile::{Overrides, Profile};
 use kaf_core::via::Route;
 pub(crate) use kaf_core::via::Routes;
@@ -30,6 +32,8 @@ pub struct ClusterEntry {
     pub read_only: bool,
     pub has_registry: bool,
     pub schema_context: Option<String>,
+    /// The provider it was imported from (`source:`), for grouping.
+    pub source: Option<ClusterSource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +177,16 @@ pub enum Cmd {
     EnrichSubjects(usize, Vec<String>, u64),
     SubjectDetail(usize, u64, String, bool, Option<i32>),
     ReferencedBy(usize, u64, String, i32),
+    /// The config gained an entry (or changed one): it gets slot `slot`, the
+    /// next free one. Without a profile the entry cannot connect. A slot's
+    /// entry never changes, so no answer for an old entry reaches a new one.
+    AddCluster {
+        slot: usize,
+        entry: ClusterEntry,
+        profile: Option<Box<Profile>>,
+    },
+    /// The slot's entry left the config: its connections close.
+    DropCluster(usize),
 }
 
 /// Why a record stream stopped without failing. Never used for errors
@@ -208,6 +222,59 @@ pub struct Backend {
     pub clusters: Vec<ClusterEntry>,
     pub tx: mpsc::UnboundedSender<Cmd>,
     pub rx: mpsc::Receiver<Msg>,
+    /// The `--via` override, for entries the config gains later.
+    pub via: Option<String>,
+    /// Cluster management; `None` with synthetic data.
+    pub manage: Option<ManageLink>,
+}
+
+/// The cluster and provider manager (RFC 0011), running on the backend's
+/// runtime.
+pub struct ManageLink {
+    /// The config the clusters were loaded from.
+    pub config: Arc<Config>,
+    pub jobs: mpsc::UnboundedSender<Job>,
+    pub events: Option<mpsc::UnboundedReceiver<Event>>,
+    /// Keeps the manager running; tests send jobs to a channel instead.
+    pub manager: Option<manage::Manager>,
+}
+
+/// How the desktop app's actions are named in hints.
+pub const WORDS: Words = Words {
+    app: "kaf desktop",
+    refresh: "click Refresh in the provider's menu",
+    login: "Log in in the provider's menu",
+    edit_provider: "Edit in the provider's menu",
+    providers: "the provider's menu",
+    remove_cluster: "Remove in its menu removes it",
+};
+
+/// Connects like a desktop session: the cluster's `via` (or the `--via`
+/// override) with the same dialer, then reads brokers and topics.
+pub struct DesktopCheck {
+    pub via: Option<String>,
+}
+
+impl Check for DesktopCheck {
+    fn check(&self, cluster: Cluster) -> BoxFuture<'static, Result<String, String>> {
+        let via = self.via.clone();
+        Box::pin(async move {
+            // Tunnels live in the routes until the check is done.
+            let routes = Arc::new(Routes::default());
+            let r = routes.clone();
+            let checked = kaf_core::onboarding::check(
+                &cluster,
+                kaf_core::onboarding::CHECK_TIMEOUT,
+                |p| async move {
+                    let profile = profile_of(&p.cluster, via.as_deref())?;
+                    connect(&profile, &r).await
+                },
+            )
+            .await;
+            drop(routes);
+            manage::check_summary(checked)
+        })
+    }
 }
 
 /// Starts the backend thread and its runtime.
@@ -223,13 +290,17 @@ pub fn start(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     // Bounded: a slow UI applies backpressure to fetchers instead of growing memory.
     let (msg_tx, msg_rx) = mpsc::channel(256);
-    let (clusters, profiles, config_label) = match &mode {
+    let (clusters, profiles, config_label, loaded) = match &mode {
         Mode::Synthetic(_) => (
             synthetic_clusters(),
             Vec::new(),
             "Synthetic data".to_string(),
+            None,
         ),
-        Mode::Kafka => kafka_clusters(config, via, selected)?,
+        Mode::Kafka => {
+            let l = load(config, via.clone(), selected)?;
+            (l.entries, l.profiles, l.label, Some((l.at, l.config)))
+        }
     };
     // Never open the first cluster when a different one was requested.
     if let Some(name) = selected
@@ -245,10 +316,28 @@ pub fn start(
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start runtime: {e}"))?;
+    let manage = loaded.map(|(at, config)| {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let check = Arc::new(DesktopCheck { via: via.clone() });
+        let env = manage::Env::system(at, check, WORDS);
+        let manager = manage::Manager::spawn(rt.handle(), env, config.clone(), events_tx);
+        ManageLink {
+            config,
+            jobs: manager.jobs(),
+            events: Some(events),
+            manager: Some(manager),
+        }
+    });
     std::thread::Builder::new()
         .name("kaf-backend".into())
         .spawn(move || {
-            rt.block_on(run(mode, entries, profiles, cmd_rx, msg_tx));
+            rt.block_on(run(
+                mode,
+                entries,
+                profiles.into_iter().map(Some).collect(),
+                cmd_rx,
+                msg_tx,
+            ));
         })
         .map_err(|e| format!("cannot start backend: {e}"))?;
     Ok(Backend {
@@ -256,6 +345,8 @@ pub fn start(
         clusters,
         tx: cmd_tx,
         rx: msg_rx,
+        via,
+        manage,
     })
 }
 
@@ -268,6 +359,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             read_only: true,
             has_registry: true,
             schema_context: None,
+            source: None,
         },
         ClusterEntry {
             name: "staging".into(),
@@ -276,6 +368,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             read_only: false,
             has_registry: true,
             schema_context: None,
+            source: None,
         },
         ClusterEntry {
             name: "local".into(),
@@ -284,6 +377,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             read_only: false,
             has_registry: true,
             schema_context: None,
+            source: None,
         },
         ClusterEntry {
             name: "dr-us-east".into(),
@@ -292,6 +386,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             read_only: true,
             has_registry: false,
             schema_context: None,
+            source: None,
         },
     ]
 }
@@ -307,24 +402,59 @@ fn env_of(name: &str) -> Env {
     }
 }
 
+/// The config file, its clusters and their profiles.
+struct Loaded {
+    entries: Vec<ClusterEntry>,
+    profiles: Vec<Profile>,
+    label: String,
+    at: ConfigPath,
+    config: Arc<Config>,
+}
+
 /// Clusters from the kaf config, with the CLI's contract: `--config` / `KAF_CONFIG` (a
 /// missing file is an error), else `~/.kaf/config` (missing = built-in local defaults).
-fn kafka_clusters(
+fn load(
     explicit: Option<std::path::PathBuf>,
     via: Option<String>,
     selected: &mut Option<String>,
-) -> Result<(Vec<ClusterEntry>, Vec<Profile>, String), String> {
+) -> Result<Loaded, String> {
     let at = ConfigPath::resolve(explicit).map_err(|e| e.to_string())?;
     let config = Config::load(&at).map_err(|e| e.to_string())?;
     if selected.is_none() && !config.current_cluster.is_empty() {
-        *selected = Some(config.current_cluster);
+        selected.clone_from(&Some(config.current_cluster.clone()));
     }
     let label =
         match dirs_home().and_then(|h| at.path.strip_prefix(&h).ok().map(|p| p.to_path_buf())) {
             Some(rel) => format!("~/{}", rel.display()),
             None => at.path.display().to_string(),
         };
-    let mut clusters = config.clusters;
+    let mut entries = Vec::new();
+    let mut profiles = Vec::new();
+    for c in config_clusters(&config) {
+        entries.push(entry_of(&c));
+        profiles.push(profile_of(&c, via.as_deref())?);
+    }
+    Ok(Loaded {
+        entries,
+        profiles,
+        label,
+        at,
+        config: Arc::new(config),
+    })
+}
+
+#[cfg(test)]
+fn kafka_clusters(
+    explicit: Option<std::path::PathBuf>,
+    via: Option<String>,
+    selected: &mut Option<String>,
+) -> Result<(Vec<ClusterEntry>, Vec<Profile>, String), String> {
+    load(explicit, via, selected).map(|l| (l.entries, l.profiles, l.label))
+}
+
+/// The config's clusters; without any, the built-in local ones.
+pub fn config_clusters(config: &Config) -> Vec<Cluster> {
+    let mut clusters = config.clusters.clone();
     if clusters.is_empty() {
         for (name, broker) in [("local", "localhost:9092"), ("redpanda", "localhost:19092")] {
             clusters.push(Cluster {
@@ -334,42 +464,47 @@ fn kafka_clusters(
             });
         }
     }
-    let mut entries = Vec::new();
-    let mut profiles = Vec::new();
-    for c in clusters {
-        let detail = match &c.provider {
-            Some(p) => format!("{p} · {}", c.brokers.join(",")),
-            None => c.brokers.join(","),
-        };
-        entries.push(ClusterEntry {
-            name: c.name.clone(),
-            detail,
-            env: env_of(&c.name),
-            read_only: c.read_only,
-            has_registry: !c.schema_registry_url.trim().is_empty(),
-            schema_context: c
-                .schema_registry
-                .as_ref()
-                .and_then(|r| r.context.as_deref())
-                .map(kaf_core::codec::subject::normalize_context)
-                .filter(|c| c != "."),
-        });
-        let cfg = Config {
-            clusters: vec![c.clone()],
-            ..Default::default()
-        };
-        let profile = Profile::select(
-            &cfg,
-            &Overrides {
-                cluster: Some(c.name.clone()),
-                via: via.clone(),
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        profiles.push(profile);
+    clusters
+}
+
+/// The sidebar entry of cluster `c`.
+pub fn entry_of(c: &Cluster) -> ClusterEntry {
+    let detail = match &c.provider {
+        Some(p) => format!("{p} · {}", c.brokers.join(",")),
+        None => c.brokers.join(","),
+    };
+    ClusterEntry {
+        name: c.name.clone(),
+        detail,
+        env: env_of(&c.name),
+        read_only: c.read_only,
+        has_registry: !c.schema_registry_url.trim().is_empty(),
+        schema_context: c
+            .schema_registry
+            .as_ref()
+            .and_then(|r| r.context.as_deref())
+            .map(kaf_core::codec::subject::normalize_context)
+            .filter(|c| c != "."),
+        source: c.source.clone(),
     }
-    Ok((entries, profiles, label))
+}
+
+/// How a session connects to `c`: its own `via`, unless `via` (`--via`)
+/// overrides it.
+pub fn profile_of(c: &Cluster, via: Option<&str>) -> Result<Profile, String> {
+    let cfg = Config {
+        clusters: vec![c.clone()],
+        ..Default::default()
+    };
+    Profile::select(
+        &cfg,
+        &Overrides {
+            cluster: Some(c.name.clone()),
+            via: via.map(str::to_string),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn dirs_home() -> Option<std::path::PathBuf> {
@@ -379,7 +514,10 @@ fn dirs_home() -> Option<std::path::PathBuf> {
 struct State {
     mode: Mode,
     clusters: Vec<ClusterEntry>,
-    profiles: Vec<Profile>,
+    profiles: Vec<Option<Profile>>,
+    /// Slots whose entry left the config: a probe still running for one
+    /// keeps no connection.
+    dropped: Vec<bool>,
     clients: Vec<Option<Arc<Client>>>,
     registries: Vec<Option<RegistryHandle>>,
     /// Started tunnels, one per `via`; they live as long as the backend.
@@ -395,29 +533,13 @@ struct State {
 async fn run(
     mode: Mode,
     clusters: Vec<ClusterEntry>,
-    profiles: Vec<Profile>,
+    profiles: Vec<Option<Profile>>,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     tx: mpsc::Sender<Msg>,
 ) {
-    let n = clusters.len();
-    let synth = match &mode {
-        Mode::Synthetic(o) => Some(Arc::new(Synth::new(o.groups, o.subjects, o.fault))),
-        Mode::Kafka => None,
-    };
-    let state = Arc::new(tokio::sync::Mutex::new(State {
-        mode,
-        registries: vec![None; n],
-        routes: Arc::default(),
-        synth,
-        plans: Arc::default(),
-        next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        clusters,
-        profiles,
-        clients: vec![None; n],
-        tx,
-        live: Arc::new(AtomicBool::new(false)),
-        stream: None,
-    }));
+    let state = Arc::new(tokio::sync::Mutex::new(State::new(
+        mode, clusters, profiles, tx,
+    )));
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Probe(i) => {
@@ -459,8 +581,17 @@ async fn run(
                 };
                 s.stream = Some(handle);
             }
+            Cmd::AddCluster {
+                slot,
+                entry,
+                profile,
+            } => state
+                .lock()
+                .await
+                .add_cluster(slot, entry, profile.map(|p| *p)),
+            Cmd::DropCluster(i) => state.lock().await.drop_cluster(i),
             Cmd::Produce(i, req, draft) => {
-                let profile = state.lock().await.profiles.get(i).cloned();
+                let profile = state.lock().await.profiles.get(i).cloned().flatten();
                 spawn_admin(&state, i, move |c| {
                     Box::pin(admin::produce(c, profile, req, *draft))
                 })
@@ -536,6 +667,57 @@ async fn run(
     }
 }
 
+impl State {
+    fn new(
+        mode: Mode,
+        clusters: Vec<ClusterEntry>,
+        profiles: Vec<Option<Profile>>,
+        tx: mpsc::Sender<Msg>,
+    ) -> Self {
+        let n = clusters.len();
+        let synth = match &mode {
+            Mode::Synthetic(o) => Some(Arc::new(Synth::new(o.groups, o.subjects, o.fault))),
+            Mode::Kafka => None,
+        };
+        Self {
+            mode,
+            registries: vec![None; n],
+            routes: Arc::default(),
+            synth,
+            plans: Arc::default(),
+            next_plan: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            clusters,
+            profiles,
+            dropped: vec![false; n],
+            clients: vec![None; n],
+            tx,
+            live: Arc::new(AtomicBool::new(false)),
+            stream: None,
+        }
+    }
+
+    fn add_cluster(&mut self, slot: usize, entry: ClusterEntry, profile: Option<Profile>) {
+        if slot != self.clusters.len() || matches!(self.mode, Mode::Synthetic(_)) {
+            return;
+        }
+        self.clusters.push(entry);
+        self.profiles.push(profile);
+        self.dropped.push(false);
+        self.clients.push(None);
+        self.registries.push(None);
+    }
+
+    fn drop_cluster(&mut self, i: usize) {
+        if i >= self.clusters.len() {
+            return;
+        }
+        self.dropped[i] = true;
+        self.profiles[i] = None;
+        self.clients[i] = None;
+        self.registries[i] = None;
+    }
+}
+
 type AdminFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Builds the per-cluster context and runs one admin operation as a task.
@@ -546,6 +728,9 @@ async fn spawn_admin(
 ) {
     let ctx = {
         let s = st.lock().await;
+        if cluster >= s.clusters.len() {
+            return;
+        }
         Ctx {
             tx: s.tx.clone(),
             cluster,
@@ -625,11 +810,18 @@ fn registry_handle(profile: &Profile, routes: &Routes) -> Option<RegistryHandle>
 
 async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
     let (tx, synthetic, profile, routes) = {
-        let s = st.lock().await;
+        let mut s = st.lock().await;
+        if i >= s.clusters.len() || s.dropped[i] {
+            return;
+        }
+        let profile = s.profiles.get(i).cloned().flatten();
+        if let Some(p) = &profile {
+            s.registries[i] = registry_handle(p, &s.routes);
+        }
         (
             s.tx.clone(),
             matches!(s.mode, Mode::Synthetic(_)),
-            s.profiles.get(i).cloned(),
+            profile,
             s.routes.clone(),
         )
     };
@@ -639,9 +831,6 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
             status: Status::Connecting,
         })
         .await;
-    if let Some(p) = &profile {
-        st.lock().await.registries[i] = registry_handle(p, &routes);
-    }
     let started = Instant::now();
     let status = if synthetic {
         tokio::time::sleep(Duration::from_millis(250 + 200 * i as u64)).await;
@@ -656,12 +845,15 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
                 latency_ms: [24, 41, 1][i % 3],
             }
         }
-    } else {
-        let profile = profile.expect("profile");
+    } else if let Some(profile) = profile {
         match connect(&profile, &routes).await {
             Ok(client) => match client.describe_cluster().await {
                 Ok(info) => {
-                    st.lock().await.clients[i] = Some(Arc::new(client));
+                    let mut s = st.lock().await;
+                    // Dropped while connecting: the connection closes here.
+                    if !s.dropped[i] {
+                        s.clients[i] = Some(Arc::new(client));
+                    }
                     Status::Ok {
                         brokers: info.brokers.len(),
                         latency_ms: started.elapsed().as_millis() as u64,
@@ -671,6 +863,8 @@ async fn probe(st: Arc<tokio::sync::Mutex<State>>, i: usize) {
             },
             Err(e) => Status::Err(e),
         }
+    } else {
+        Status::Err("this entry is invalid; fix it in the config".into())
     };
     let _ = tx.send(Msg::Status { cluster: i, status }).await;
 }
@@ -1865,6 +2059,79 @@ mod tests {
         std::fs::write(&p, yaml).unwrap();
         let (_, mut profiles, _) = kafka_clusters_via_for_test(p, via.map(Into::into));
         profiles.remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_slot_is_not_probed() {
+        let p = profile_of("clusters:\n- name: a\n  brokers: [\"127.0.0.1:1\"]\n", None);
+        let (tx, mut rx) = mpsc::channel(16);
+        let st = Arc::new(tokio::sync::Mutex::new(State::new(
+            Mode::Kafka,
+            vec![entry_of(&p.cluster)],
+            vec![Some(p)],
+            tx,
+        )));
+        st.lock().await.drop_cluster(0);
+        probe(st.clone(), 0).await;
+        assert!(rx.try_recv().is_err(), "no status for a dropped slot");
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_connects_after_its_slot_dropped_keeps_nothing() {
+        let Ok(brokers) = std::env::var("KAF_TEST_BROKERS") else {
+            return eprintln!("KAF_TEST_BROKERS not set; skipping");
+        };
+        let broker = brokers.split(',').next().unwrap().to_string();
+        // A proxy to the broker that holds the first connection until the slot is dropped.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let proxy = tokio::spawn(async move {
+            let (mut inbound, _) = l.accept().await.unwrap();
+            gate.await.unwrap();
+            let mut outbound = tokio::net::TcpStream::connect(&broker).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        });
+        let p = profile_of(
+            &format!(
+                "clusters:\n- name: a\n  brokers: [\"{addr}\"]\n  schema-registry-url: http://127.0.0.1:1\n"
+            ),
+            None,
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let st = Arc::new(tokio::sync::Mutex::new(State::new(
+            Mode::Kafka,
+            vec![entry_of(&p.cluster)],
+            vec![Some(p)],
+            tx,
+        )));
+        let probing = tokio::spawn(probe(st.clone(), 0));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Msg::Status {
+                cluster: 0,
+                status: Status::Connecting
+            })
+        ));
+        assert!(st.lock().await.registries[0].is_some(), "a registry entry");
+        st.lock().await.drop_cluster(0);
+        open.send(()).unwrap();
+        probing.await.unwrap();
+        assert!(
+            matches!(
+                rx.recv().await,
+                Some(Msg::Status {
+                    cluster: 0,
+                    status: Status::Ok { .. }
+                })
+            ),
+            "it connected"
+        );
+        let s = st.lock().await;
+        assert!(s.clients[0].is_none(), "no connection for a dropped slot");
+        assert!(s.registries[0].is_none() && s.profiles[0].is_none());
+        drop(s);
+        proxy.abort();
     }
 
     #[tokio::test]

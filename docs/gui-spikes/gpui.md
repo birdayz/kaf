@@ -47,7 +47,26 @@ first on your `PATH`. The CLI looks for the app next to its own executable.
 
 Run `kaf desktop` without `--synthetic` to open the current cluster. If you have no saved
 clusters, the sidebar offers local Kafka (`localhost:9092`) and Redpanda (`localhost:19092`).
-Use [`kaf config add`](../user-guide.md#add-a-cluster) to save another connection.
+The sidebar manages clusters like `kaf clusters` (RFC 0011):
+
+- Clusters are grouped by provider (configured providers, kube contexts, then hand-written entries
+  under "Configured"). Kube contexts and logins found on this machine show as suggestions with
+  **Add**.
+- Every provider is discovered in the background when the app starts, and again after five
+  minutes. Clusters it found but the config lacks show as dimmed rows; a failed discovery shows
+  why and what to do in place.
+- Click a dimmed row or press Enter on it to import it. Ctrl-click (Cmd-click on macOS),
+  Shift-click or Space marks several for
+  **Import**; **Import all** takes everything a provider found. If an import lacks credentials,
+  the row asks for just those. The connectivity check reports as a notification.
+- **+** (or `a` in the sidebar) adds a Kubernetes provider for a context or a cluster by hand.
+  Right-click a cluster for edit, rename, read-only, sync and remove, or a provider for refresh,
+  log in, sync, edit and remove; Shift F10 opens the menu of the selected row. Removing asks
+  for the name.
+- Ctrl+0 (Cmd+0 on macOS) moves the keyboard to the sidebar.
+
+Changes are saved like `kaf clusters` saves them. When another process changes the config file,
+the sidebar reloads it; a change never overwrites a newer file.
 
 - `--config PATH` or `KAF_CONFIG` selects a config file instead of `~/.kaf/config`.
 - `--cluster NAME` or `KAF_CLUSTER` selects the initial cluster instead of `current-cluster`.
@@ -182,6 +201,10 @@ Use `kaf desktop --synthetic --bench scroll` (or `startup`, `tail`) for benchmar
   `kaf-testkit` (prefix `gpui-it-`). The ordinary suite uses a 32-partition group. The
   3,000-partition group test is `#[ignore]`d and runs only in CI's separate step
   (see [ci.md](../ci.md#desktop-app-gpui)).
+- Cluster management runs headless against kaf-core's manager with a fake provider type. On the
+  k3d cluster of `crates/kaf-k8s/tests/k3d/setup.sh` (`KAF_TEST_K8S_CONTEXT`,
+  `KAF_TEST_K8S_NAMESPACE`, see [ci.md](../ci.md#kubernetes-tests)), `it::k8s` imports a cluster and
+  connects to it through its `k8s://` route like a session.
 
 ---
 

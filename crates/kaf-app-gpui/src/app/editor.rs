@@ -15,8 +15,30 @@ impl Field {
         initial: &str,
         cx: &mut Context<KafApp>,
     ) -> Self {
+        Self::with(label, hint, initial, false, cx)
+    }
+
+    /// A password: shown as dots, never copied out.
+    pub fn secret(
+        label: &'static str,
+        hint: impl Into<SharedString>,
+        cx: &mut Context<KafApp>,
+    ) -> Self {
+        Self::with(label, hint, "", true, cx)
+    }
+
+    fn with(
+        label: &'static str,
+        hint: impl Into<SharedString>,
+        initial: &str,
+        masked: bool,
+        cx: &mut Context<KafApp>,
+    ) -> Self {
         let input = cx.new(|cx| {
             let mut field = TextInput::new(hint, cx);
+            if masked {
+                field = field.masked();
+            }
             field.set_text(initial, cx);
             field
         });
@@ -47,6 +69,11 @@ impl Field {
 
     pub fn text(&self, cx: &App) -> String {
         self.input.read(cx).text().to_string()
+    }
+
+    /// The text as the input shows it (dots for a password).
+    fn shown(&self, cx: &App) -> String {
+        self.input.read(cx).shown_text()
     }
 
     pub fn render(&self, t: &Theme, w: &Window, cx: &App, busy: bool) -> Div {
@@ -82,7 +109,7 @@ impl Field {
                     .font_family(MONO_FONT)
                     .text_size(px(size::SM))
                     .line_height(px(18.))
-                    .when(busy, |el| el.child(div().truncate().child(self.text(cx))))
+                    .when(busy, |el| el.child(div().truncate().child(self.shown(cx))))
                     .when(!busy, |el| {
                         el.on_mouse_down(MouseButton::Left, move |_, w, cx| w.focus(&focus, cx))
                             .child(self.input.clone())
