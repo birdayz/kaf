@@ -176,7 +176,12 @@ public class ProbeProcessFixture {
         }
         switch ($case) {
             { $_ -in 'running deadline', 'exit race' } {
-                Assert-Throws { Wait-KafProbe $process $clock } "version check timed out for $exe"
+                try {
+                    $null = Wait-KafProbe $process $clock
+                    throw 'Expected a version check timeout.'
+                } catch {
+                    Assert-Equal $_.Exception.Message "kaf installer: version check timed out for $exe" "$case - no secondary shutdown error"
+                }
                 Assert-Equal $clock.Reads 1 'running deadline: reads just before 10s'
                 Assert-Equal $process.KillCalls 1 "$case - attempts kill"
                 Assert-Equal $process.WaitCalls 1 "$case - reaps once"
