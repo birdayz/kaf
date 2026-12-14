@@ -9,7 +9,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [re
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Fail', 'Read-UserPath', 'Test-InstallPathEntry', 'Test-RegistryValue', 'Test-PathSnapshot', 'Update-UserPath',
     'New-KafSibling', 'Set-KafExecutable', 'Restore-KafExecutable', 'Stop-KafProbe', 'Read-KafProbe', 'Wait-KafProbe',
-    'Initialize-KafSetup', 'Get-KafFileId', 'Invoke-KafTransaction')) {
+    'Initialize-KafSetup', 'Get-KafFileId', 'Get-KafGuard', 'Remove-KafHandle', 'Invoke-KafTransaction')) {
     $definitions = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     })
@@ -466,7 +466,7 @@ try {
         $blocked = $occupied -ne 'no'
         $lockStaged = $occupied -eq 'file and staged lock'
         $recovery = @{ Backup = $null; Staged = $null; Handle = $null }
-        function Set-KafExecutable($staged, $backup) {
+        function Set-KafExecutable($staged, $backup, $transaction) {
             [IO.File]::Move($exe, $backup)
             $recovery.Backup = $backup
             $recovery.Staged = $staged
@@ -677,10 +677,14 @@ try {
     } }
 
     if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
-        foreach ($swapCase in @('fresh failure', 'upgrade failure', 'upgrade success')) { & {
+        foreach ($swapCase in @('fresh failure', 'upgrade failure', 'upgrade preflight', 'fresh locked preflight',
+            'upgrade rewrite failure', 'upgrade rewrite preflight', 'upgrade missing failure')) { & {
             $upgrade = $swapCase.StartsWith('upgrade')
-            $probeSucceeds = $swapCase.EndsWith('success')
-            $primary = if ($probeSucceeds) { 'installation changed during version check' } else { 'simulated version probe failure' }
+            $beforeProbe = $swapCase.EndsWith('preflight')
+            $locked = $swapCase.Contains('locked')
+            $rewrite = $swapCase.Contains('rewrite')
+            $missing = $swapCase.Contains('missing')
+            $primary = if ($beforeProbe) { 'installation changed before version check' } else { 'simulated version probe failure' }
             $InstallDir = Join-Path $work "outside replacement $swapCase"
             $null = [IO.Directory]::CreateDirectory($InstallDir)
             $exe = Join-Path $InstallDir 'kaf.exe'
@@ -688,35 +692,112 @@ try {
             $registry = [RegistryRootFixture]::new()
             $outside = Join-Path $work "outside binary $swapCase"
             $displaced = Join-Path $work "displaced binary $swapCase"
-            [IO.File]::WriteAllBytes($outside, $newBytes)
-            $outsideId = Get-KafFileId $outside
+            $occupant = @{ Id = $null; Handle = $null }
+            $outsideBytes = if ($rewrite) { [byte[]](42, 0, 7) } else { $newBytes }
+            [IO.File]::WriteAllBytes($outside, $outsideBytes)
+            function Set-OutsideFile {
+                if ($rewrite) {
+                    [IO.File]::WriteAllBytes($exe, $outsideBytes)
+                    $occupant.Id = Get-KafFileId $exe
+                } else {
+                    # Keep the displaced file alive to prevent reuse of its ID.
+                    [IO.File]::Move($exe, $displaced)
+                    if (-not $missing) {
+                        $occupant.Id = Get-KafFileId $outside
+                        [IO.File]::Move($outside, $exe)
+                    }
+                }
+                if ($locked) { $occupant.Handle = [IO.File]::Open($exe, 'Open', 'Read', 'Read') }
+            }
+            # Race the two unlocked intervals: before the probe guard opens,
+            # and after it closes but before rollback acquires its handle.
+            if ($beforeProbe) {
+                $guard = (Get-Command Get-KafGuard).ScriptBlock
+                function Get-KafGuard($path, $fileId, $transaction) {
+                    Set-OutsideFile
+                    & $guard $path $fileId $transaction
+                }
+            } else {
+                $restore = (Get-Command Restore-KafExecutable).ScriptBlock
+                function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [string]$FileId) {
+                    Set-OutsideFile
+                    & $restore @PSBoundParameters
+                }
+            }
             function Get-KafVersion {
-                # Identical bytes but a separately created file. Keep the displaced
-                # file alive to prevent reuse of its file ID during the fixture.
-                [IO.File]::Move($exe, $displaced)
-                [IO.File]::Move($outside, $exe)
-                if ($probeSucceeds) { return 'kaf fixture' }
+                if ($beforeProbe) { throw 'Must not launch an outside executable.' }
+                try {
+                    $writer = [IO.File]::Open($exe, 'Open', 'Write', [IO.FileShare]'ReadWrite, Delete')
+                    $writer.Dispose()
+                    throw 'Probe guard unexpectedly allowed a concurrent writer.'
+                } catch [IO.IOException] { }
                 throw [IO.IOException]::new($primary)
             }
             try {
-                $null = Invoke-KafTransaction $registry $replacement
-                throw 'Expected failure with a later writer occupying the path.'
-            } catch {
-                $message = $_.Exception.Message
-                if (!$message.Contains($primary) -or !$message.Contains("another file now occupies $exe") -or
-                    !$message.Contains('left it untouched')) { throw }
-            }
-            Assert-Equal (Get-KafFileId $exe) $outsideId 'rollback does not replace the later writer'
-            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'later writer bytes intact'
-            $backups = @([IO.Directory]::GetFiles($InstallDir) | Where-Object { $_ -ne $exe })
-            Assert-Equal $backups.Count ([int]$upgrade) 'only upgrade has a surviving backup'
-            if ($upgrade) {
-                if (!$message.Contains("recover the previous executable from $($backups[0])")) { throw $message }
-                Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($backups[0]))) ([Convert]::ToBase64String($oldBytes)) 'later writer: old backup bytes intact'
-            }
-            Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'later writer: no PATH writes'
-            Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 'later writer: no ownership writes'
+                try {
+                    $null = Invoke-KafTransaction $registry $replacement
+                    throw 'Expected a failed version check or a changed executable.'
+                } catch {
+                    $message = $_.Exception.Message
+                    if (!$message.Contains($primary)) { throw }
+                    if ($locked) {
+                        if (!$message.Contains("could not remove $exe") -or
+                            !$message.Contains('inspect the current executable before retrying')) { throw }
+                    } elseif (!$missing -and (!$message.Contains("another file now occupies $exe") -or
+                        !$message.Contains('left it untouched'))) { throw }
+                }
+                $expectedBytes = if ($missing) { $oldBytes } else { $outsideBytes }
+                Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($expectedBytes)) "$swapCase - executable bytes"
+                if (!$missing) {
+                    Assert-Equal (Get-KafFileId $exe) $occupant.Id "$swapCase - later writer keeps its executable"
+                }
+                $backups = @([IO.Directory]::GetFiles($InstallDir) | Where-Object { $_ -ne $exe })
+                Assert-Equal $backups.Count ([int]($upgrade -and !$missing)) "$swapCase - surviving backups"
+                if ($backups.Count) {
+                    if (!$message.Contains("recover the previous executable from $($backups[0])")) { throw $message }
+                    Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($backups[0]))) ([Convert]::ToBase64String($oldBytes)) "$swapCase - backup bytes intact"
+                }
+                Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 "$swapCase - no PATH writes"
+                Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 "$swapCase - no ownership writes"
+            } finally { if ($occupant.Handle) { $occupant.Handle.Dispose() } }
         } }
+
+        & {
+            $InstallDir = Join-Path $work 'deletion handle race'
+            $null = [IO.Directory]::CreateDirectory($InstallDir)
+            $exe = Join-Path $InstallDir 'kaf.exe'
+            $renameTarget = Join-Path $InstallDir 'moved.exe'
+            $registry = [RegistryRootFixture]::new()
+            $race = @{ Called = 0 }
+            function Get-KafVersion { throw 'simulated version probe failure' }
+            function Remove-KafHandle($handle) {
+                $race.Called++
+                # Run after the identity check but before disposition. Request
+                # sharing of the installer handle's access, then try our own write.
+                try {
+                    $writer = [IO.File]::Open($exe, 'Open', 'Write', [IO.FileShare]'ReadWrite, Delete')
+                    $writer.Dispose()
+                    throw 'Rollback handle unexpectedly allowed a concurrent writer.'
+                } catch [IO.IOException] { }
+                try {
+                    [IO.File]::Move($exe, $renameTarget)
+                    throw 'Rollback handle unexpectedly allowed a concurrent rename.'
+                } catch [IO.IOException] { }
+                [Kaf.InstallerV1]::MarkForDeletion($handle)
+            }
+            # Keep checks outside rollback's composed error so a hook assertion
+            # cannot be mistaken for the original version error.
+            try {
+                $null = Invoke-KafTransaction $registry $replacement
+                throw 'Expected version probe failure.'
+            } catch {
+                Assert-Equal $_.Exception.Message 'simulated version probe failure' 'delete-by-handle retains only primary error'
+            }
+            Assert-Equal $race.Called 1 'rollback invokes disposition once through the verified handle'
+            Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) 0 'delete-by-handle removes only the verified file'
+            Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'delete-by-handle never edits PATH'
+            Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 'delete-by-handle never edits ownership'
+        }
 
         & {
             $InstallDir = Join-Path $work 'non-pipe probe'
@@ -730,7 +811,7 @@ try {
             $process.HasExited = $true # If a regression returns EOF, fail immediately instead of waiting.
             function Get-KafVersion {
                 $process.StandardOutput = [IO.StreamReader]::new([IO.File]::OpenRead($replacement))
-                Wait-KafProbe $process ([pscustomobject]@{ ElapsedMilliseconds = 0 })
+                Wait-KafProbe $process ([Diagnostics.Stopwatch]::StartNew())
             }
             try {
                 $null = Invoke-KafTransaction $registry $replacement
@@ -747,6 +828,25 @@ try {
             Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'non-pipe probe never writes PATH'
             Assert-Equal $registry.Owners.ValueCount 0 'non-pipe probe never claims ownership'
         }
+    }
+
+    & {
+        $InstallDir = Join-Path $work 'staged identity failure'
+        $null = [IO.Directory]::CreateDirectory($InstallDir)
+        $exe = Join-Path $InstallDir 'kaf.exe'
+        [IO.File]::WriteAllBytes($exe, $oldBytes)
+        $registry = [RegistryRootFixture]::new()
+        function Get-KafFileId($path) {
+            if ($path -eq $exe -or ![IO.File]::Exists($path)) { throw 'Expected the staged executable, not the installed file.' }
+            throw [IO.IOException]::new('simulated staged identity failure')
+        }
+        function Set-KafExecutable { throw 'Must not swap after a staged identity failure.' }
+        function Get-KafVersion { throw 'Must not probe after a staged identity failure.' }
+        Assert-Throws { Invoke-KafTransaction $registry $replacement } 'simulated staged identity failure'
+        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($oldBytes)) 'staged identity failure preserves original'
+        Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) 1 'staged identity failure leaves no staged file'
+        Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'staged identity failure never edits PATH'
+        Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 'staged identity failure never edits ownership'
     }
 
     # A sole token in an originally absent PATH takes the DeleteValue path, not SetValue.
@@ -801,3 +901,4 @@ try {
 }
 
 Write-Output 'Installer PATH conflict retry, retry bound, and registry/file rollback passed.'
+& (Join-Path $PSScriptRoot 'test-install-cancellation.ps1')

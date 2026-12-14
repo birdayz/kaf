@@ -535,15 +535,38 @@ if command -v cygpath > /dev/null 2>&1; then
   done
   echo "ok   failed probes close stdout, exit, and roll back"
 
+  # Pause the real rollback in a temporary script copy, leaving production
+  # unchanged. The caller observes the mutex from outside the stopped runspace.
+  python3 - "$installer" "$work/rollback-gated.ps1" << 'EOF'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text(encoding='utf-8')
+entry = 'function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [string]$FileId) {\n'
+if source.count(entry) != 1:
+    raise SystemExit('Could not locate the rollback entry exactly once')
+gate = '''    if (-not [IO.File]::Exists($env:KAF_TEST_PROBE_PID)) { throw 'Rollback entered before the probe started' }
+    [IO.File]::WriteAllText($env:KAF_TEST_PROBE_PID + '.rollback', 'ready')
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($env:KAF_TEST_PROBE_PID + '.resume')) {
+        if ($clock.ElapsedMilliseconds -gt 8000) { throw 'Rollback gate was not released' }
+        [Threading.Thread]::Sleep(10)
+    }
+'''
+Path(sys.argv[2]).write_text(source.replace(entry, entry + gate), encoding='utf-8-sig')
+EOF
   for target in broken-version "$install_name"; do
-    rm -f "$work/probe.pid" "$work/probe.pid."{expired,pending}
+    rm -f "$work/probe.pid" "$work/probe.pid."{expired,pending,rollback,resume}
     out=$(run_ps "\$ErrorActionPreference = 'Stop';
       \$env:KAF_TEST_PROBE_MODE = 'open';
       \$env:KAF_TEST_PROBE_PID = '$ps_work/probe.pid';
       \$pipeline = [PowerShell]::Create()
+      \$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+      try { \$sid = \$identity.User.Value } finally { \$identity.Dispose() }
+      \$mutex = [Threading.Mutex]::new(\$false, ('Global\kaf-installer-path-' + \$sid))
       try {
         \$null = \$pipeline.AddScript({
-          & '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$target'
+          & '$ps_work/rollback-gated.ps1' -Version $bad_version -InstallDir '$ps_work/$target'
         }.ToString())
         \$invocation = \$pipeline.BeginInvoke()
         \$clock = [Diagnostics.Stopwatch]::StartNew()
@@ -556,11 +579,36 @@ if command -v cygpath > /dev/null 2>&1; then
           Start-Sleep -Milliseconds 20
         }
         \$stop = \$pipeline.BeginStop(\$null, \$null)
-        if (-not \$stop.AsyncWaitHandle.WaitOne(12000)) { throw 'Stopping the installer took too long' }
+        \$clock.Restart()
+        while (-not [IO.File]::Exists('$ps_work/probe.pid.rollback')) {
+          if (\$stop.IsCompleted -or \$clock.ElapsedMilliseconds -gt 8000) { throw 'Installer did not enter rollback' }
+          Start-Sleep -Milliseconds 10
+        }
+        \$probe = [int][IO.File]::ReadAllText('$ps_work/probe.pid')
+        if (Get-Process -Id \$probe -ErrorAction SilentlyContinue) { throw 'Rollback began before the probe stopped' }
+        if (\$mutex.WaitOne(0)) {
+          \$mutex.ReleaseMutex()
+          throw 'Installer released the mutex before rollback'
+        }
+        [IO.File]::WriteAllText('$ps_work/probe.pid.resume', 'resume')
+        if (-not \$stop.AsyncWaitHandle.WaitOne(8000)) { throw 'Stopping the installer took too long' }
         \$pipeline.EndStop(\$stop)
         if (\$pipeline.InvocationStateInfo.State -ne 'Stopped') { throw 'Installer was not stopped' }
+        if (-not \$mutex.WaitOne(0)) { throw 'Installer did not release its mutex after rollback' }
+        try {
+          \$exe = '$ps_work/$target/kaf.exe'
+          if ('$target' -eq 'broken-version') {
+            if ([IO.File]::Exists(\$exe)) { throw 'Fresh executable still exists after releasing the mutex' }
+          } elseif ((Get-FileHash -LiteralPath \$exe).Hash -cne (Get-FileHash -LiteralPath '$ps_work/previous.exe').Hash) {
+            throw 'Upgrade executable was not restored before releasing the mutex'
+          }
+        } finally { \$mutex.ReleaseMutex() }
         foreach (\$record in \$pipeline.Streams.Information) { Write-Output \$record.MessageData.Message }
-      } finally { \$pipeline.Dispose() }") || fail "could not cancel the version probe ($target): $out"
+      } finally {
+        [IO.File]::WriteAllText('$ps_work/probe.pid.resume', 'resume')
+        \$pipeline.Dispose()
+        \$mutex.Dispose()
+      }") || fail "could not cancel the version probe ($target): $out"
     check_probe_pid "cancel $target"
     check_probe_rollback "$target" "$out"
   done
@@ -591,6 +639,30 @@ EOF
   run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/version-burst' 2>&1" > /dev/null \
     || fail 'burst fixture uninstall failed'
   echo "ok   successful probe drains a full stdout pipe"
+
+  # A checksum-valid non-PE file fails at Process.Start, before the probe owns a child.
+  printf 'not a Windows executable\n' > "$release/src/kaf.exe"
+  invalid_version=v9.9.7
+  pack_fixture "$invalid_version"
+  if out=$(run_ps "try {
+    & '$ps_installer' -Version $invalid_version -InstallDir '$ps_work/$install_name'
+  } catch {
+    [Console]::Error.WriteLine(\$_.Exception.Message)
+    for (\$cause = \$_.Exception; \$cause; \$cause = \$cause.InnerException) {
+      if (\$cause -is [ComponentModel.Win32Exception]) {
+        [Console]::Error.WriteLine('WIN32:' + \$cause.NativeErrorCode)
+      }
+    }
+    exit 1
+  }
+  exit 0"); then
+    fail 'an invalid PE passed the version probe'
+  fi
+  grep -q 'WIN32:193' <<< "$out" || fail "expected ERROR_BAD_EXE_FORMAT: $out"
+  if grep -qi 'could not stop' <<< "$(flat "$out")"; then
+    fail "a failed launch caused a secondary shutdown error: $out"
+  fi
+  check_probe_rollback "$install_name" "$out"
 
   cp "$work/SHA256SUMS.good" "$release/SHA256SUMS"
   for target in broken-version "$install_name"; do

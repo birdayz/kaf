@@ -95,7 +95,7 @@ function Test-PathSnapshot($key, $state) {
     return $current.Kind -eq $state.Kind -and [StringComparer]::Ordinal.Equals($current.Value, $state.Value)
 }
 
-function Update-UserPath($key, $owners, [switch]$Remove) {
+function Update-UserPath($key, $owners, [switch]$Remove, $Transaction = @{ Committed = $false }) {
     $ownerKey = 'HKCU\Software\Kaf\Installer\Path'
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         $state = Read-UserPath $key
@@ -108,7 +108,10 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
             if ($value -is [string] -and [StringComparer]::OrdinalIgnoreCase.Equals($value, $InstallDir)) { $owned = $value }
         }
         if ($Remove) {
-            if ($null -eq $owned) { return $false }
+            if ($null -eq $owned) {
+                $Transaction.Committed = $true
+                return $false
+            }
             $indices = @(for ($i = 0; $i -lt $entries.Count; $i++) {
                 if ([StringComparer]::Ordinal.Equals($entries[$i], $owned)) { $i }
             })
@@ -120,7 +123,10 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
         } else {
             foreach ($entry in $entries) {
                 if ([StringComparer]::OrdinalIgnoreCase.Equals($entry, $InstallDir) -or
-                    (Test-InstallPathEntry $entry $state.Kind)) { return $false }
+                    (Test-InstallPathEntry $entry $state.Kind)) {
+                    $Transaction.Committed = $true
+                    return $false
+                }
             }
             if ($hasOwner -and $null -eq $owned) {
                 Fail "unexpected kaf PATH ownership marker for $InstallDir; inspect the value in $ownerKey or choose another directory"
@@ -137,8 +143,7 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
         if ($create -and $hasMarker -and -not $created) {
             Fail "unexpected kaf PATH ownership marker; inspect the default value in $ownerKey before retrying"
         }
-        $failure = $null
-        $changedOwner = $changedMarker = $false
+        $changedOwner = $changedMarker = $undoFailed = $false
         try {
             # Update ownership first. Even a missing or duplicated token must
             # relinquish its marker, without changing PATH in those cases.
@@ -150,6 +155,7 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
                     $changedMarker = $true
                 }
                 if ($indices.Count -ne 1) {
+                    $Transaction.Committed = $true
                     if ($indices.Count -gt 1) { Write-Warning -WarningAction Continue 'Multiple identical user PATH entries; leaving them untouched.' }
                     return $false
                 }
@@ -177,32 +183,35 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
                 } else {
                     $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
                 }
+                # Record the write before returning across a cancellable
+                # PowerShell command boundary to the file transaction.
+                $Transaction.Committed = $true
                 return $true
             }
-        } catch { $failure = $_ }
-
-        # Undo each completed change independently. Only retry a PATH conflict
-        # if both undos succeeded; never hide a registry error behind an undo.
-        $undoFailed = $false
-        if ($changedOwner) {
-            try {
-                if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
-                else { $owners.SetValue($InstallDir, $owned, 'String') }
-            } catch {
-                $undoFailed = $true
-                Write-Warning -WarningAction Continue "Could not roll back the $InstallDir value in $ownerKey."
+        } finally {
+            # Cancellation bypasses catch. Undo each completed change even if
+            # the other undo fails, without masking the original exception.
+            if (-not $Transaction.Committed) {
+                if ($changedOwner) {
+                    try {
+                        if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
+                        else { $owners.SetValue($InstallDir, $owned, 'String') }
+                    } catch {
+                        $undoFailed = $true
+                        Write-Warning -WarningAction Continue "Could not roll back the $InstallDir value in $ownerKey."
+                    }
+                }
+                if ($changedMarker) {
+                    try {
+                        if ($created) { $owners.SetValue('', 'created', 'String') }
+                        else { $owners.DeleteValue('', $false) }
+                    } catch {
+                        $undoFailed = $true
+                        Write-Warning -WarningAction Continue "Could not roll back the default value in $ownerKey."
+                    }
+                }
             }
         }
-        if ($changedMarker) {
-            try {
-                if ($created) { $owners.SetValue('', 'created', 'String') }
-                else { $owners.DeleteValue('', $false) }
-            } catch {
-                $undoFailed = $true
-                Write-Warning -WarningAction Continue "Could not roll back the default value in $ownerKey."
-            }
-        }
-        if ($failure) { throw $failure }
         if ($undoFailed) { Fail "could not roll back kaf PATH ownership; inspect $ownerKey before retrying" }
     }
     Fail 'user PATH kept changing; retry the operation'
@@ -215,13 +224,27 @@ function New-KafSibling {
     return $path
 }
 
-function Set-KafExecutable($staged, $backup) {
+function Set-KafExecutable($staged, $backup, $transaction) {
     if ($backup) { [IO.File]::Replace($staged, $exe, $backup) }
     else { [IO.File]::Move($staged, $exe) }
+    $transaction.Swapped = $true
 }
 
 function Get-KafFileId([string]$path) {
     if ([Environment]::OSVersion.Platform -eq 'Win32NT') { return [Kaf.InstallerV1]::FileIdentity($path) }
+}
+
+function Get-KafGuard($path, $fileId, $transaction) {
+    # Hold a read lock from before launch through PATH commit. A writer could
+    # otherwise change the bytes in place without changing the NTFS file ID.
+    $transaction.Guard = [IO.File]::OpenRead($path)
+    if (-not [StringComparer]::Ordinal.Equals([Kaf.InstallerV1]::Fingerprint($transaction.Guard), $fileId)) {
+        Fail 'installation changed before version check; retry in another directory'
+    }
+}
+
+function Remove-KafHandle($handle) {
+    [Kaf.InstallerV1]::MarkForDeletion($handle)
 }
 
 function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [string]$FileId) {
@@ -229,8 +252,15 @@ function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [s
     $occupied = $false
     try {
         if ($RemoveReplacement) {
-            if ($FileId) { $occupied = -not [Kaf.InstallerV1]::DeleteIfSame($exe, $FileId) }
-            else { [IO.File]::Delete($exe) }
+            if ($FileId) {
+                $file = [Kaf.InstallerV1]::OpenForRollback($exe)
+                if ($null -ne $file) {
+                    try {
+                        $occupied = -not [StringComparer]::Ordinal.Equals([Kaf.InstallerV1]::Fingerprint($file), $FileId)
+                        if (-not $occupied) { Remove-KafHandle $file.SafeFileHandle }
+                    } finally { $file.Dispose() }
+                }
+            } else { [IO.File]::Delete($exe) }
         }
         if ($backup -and -not $occupied) { [IO.File]::Move($backup, $exe) }
     } catch {
@@ -238,7 +268,7 @@ function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [s
         if ($backup) {
             Fail "$reason; could not restore $exe ($detail); recover the previous executable from $backup"
         }
-        Fail "$reason; could not remove $exe ($detail); close any running copy and remove the failed installation"
+        Fail "$reason; could not remove $exe ($detail); inspect the current executable before retrying"
     }
     if ($occupied) {
         $message = "$reason; another file now occupies $exe; left it untouched"
@@ -340,7 +370,7 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             $ownerKey = 'Software\Kaf\Installer\Path'
             $owners = if ($Remove) { $registry.OpenSubKey($ownerKey, $true) } else { $registry.CreateSubKey($ownerKey) }
         }
-        $swapped = $committed = $false
+        $transaction = @{ Swapped = $false; Committed = $false; Guard = $null }
         $fileId = $failure = $null
         try {
             if ($Remove) {
@@ -355,34 +385,39 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
                     [IO.File]::Copy($Source, $staged)
                     $fileId = Get-KafFileId $staged
                     if ([IO.File]::Exists($exe)) { $backup = New-KafSibling }
-                    Set-KafExecutable $staged $backup
-                    $swapped = $true
+                    Set-KafExecutable $staged $backup $transaction
                 } finally {
-                    if (-not $swapped) {
+                    if (-not $transaction.Swapped) {
                         try { [IO.File]::Delete($staged) } catch {
                             Write-Warning -WarningAction Continue "Could not remove staged file $staged"
                         }
                     }
                 }
             }
+            if ($fileId) { Get-KafGuard $exe $fileId $transaction }
             $versionText = if (-not $Remove) { Get-KafVersion }
-            if ($fileId -and (Get-KafFileId $exe) -ne $fileId) { Fail "installation changed during version check; retry in another directory" }
-            $changed = $registry -and (Update-UserPath $key $owners -Remove:$Remove)
-            $committed = $true
+            if ($registry) {
+                $changed = Update-UserPath $key $owners -Remove:$Remove -Transaction $transaction
+            } else {
+                $changed = $false
+                $transaction.Committed = $true
+            }
         } catch {
             $failure = $_
             throw
         } finally {
             # ReplaceFile can move the original before failing (Win32 1177).
             # Restore even on Ctrl+C, before releasing the installer mutex.
-            if (-not $committed -and ($swapped -or ($backup -and [IO.File]::Exists($backup)))) {
-                Restore-KafExecutable $backup $failure -RemoveReplacement:$swapped -FileId $fileId
+            if ($transaction.Guard) { $transaction.Guard.Dispose() }
+            if ($transaction.Committed) {
+                if ($backup) {
+                    try { [IO.File]::Delete($backup) } catch { Write-Warning -WarningAction Continue "Could not remove backup $backup" }
+                }
+            } elseif ($transaction.Swapped -or ($backup -and [IO.File]::Exists($backup))) {
+                Restore-KafExecutable $backup $failure -RemoveReplacement:$transaction.Swapped -FileId $fileId
             }
         }
-        if ($backup) {
-            try { [IO.File]::Delete($backup) } catch { Write-Warning -WarningAction Continue "Could not remove backup $backup" }
-            if ($Remove) { Write-Host "removed $exe" }
-        }
+        if ($Remove -and $backup) { Write-Host "removed $exe" }
         return [pscustomobject]@{ PathChanged = $changed; Version = $versionText }
     } finally {
         if ($owners) { $owners.Dispose() }
@@ -414,9 +449,9 @@ public static int ReadAvailable(System.IO.FileStream pipe, byte[] buffer) {
     }
     return available == 0 ? 0 : pipe.Read(buffer, 0, buffer.Length);
 }
-// ReplaceFile retains the replacement file's ID. Delete by the same handle
-// used to check that ID: a later installation in a shared directory may
-// have replaced kaf.exe while this user's version probe was running.
+// ReplaceFile retains the replacement file's ID. Check both ID and bytes
+// on the deletion handle: a writer could replace or rewrite kaf.exe after
+// we release the read lock and before rollback opens the file.
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 private struct FileId {
     public ulong Volume;
@@ -438,23 +473,29 @@ private static string Identity(Microsoft.Win32.SafeHandles.SafeFileHandle handle
         throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
     return id.Volume.ToString("X16") + id.Identifier.ToString("N");
 }
-public static string FileIdentity(string path) {
-    using (var file = System.IO.File.OpenRead(path)) return Identity(file.SafeFileHandle);
+public static string Fingerprint(System.IO.FileStream file) {
+    using (var hash = System.Security.Cryptography.SHA256.Create())
+        return Identity(file.SafeFileHandle) + System.Convert.ToBase64String(hash.ComputeHash(file));
 }
-public static bool DeleteIfSame(string path, string expected) {
-    // DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
-    using (var file = CreateFile(path, 0x10080, 1, System.IntPtr.Zero, 3, 0x00200000, System.IntPtr.Zero)) {
+public static string FileIdentity(string path) {
+    using (var file = System.IO.File.OpenRead(path)) return Fingerprint(file);
+}
+public static System.IO.FileStream OpenForRollback(string path) {
+    // GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
+    var file = CreateFile(path, 0x80010000, 1, System.IntPtr.Zero, 3, 0x00200000, System.IntPtr.Zero);
+    try {
         if (file.IsInvalid) {
             int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-            if (error == 2) return true; // Already gone.
+            if (error == 2) { file.Dispose(); return null; } // Already gone.
             throw new System.ComponentModel.Win32Exception(error);
         }
-        if (Identity(file) != expected) return false;
-        byte remove = 1;
-        if (!SetFileInformationByHandle(file, 4 /* FileDispositionInfo */, ref remove, 1))
-            throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-        return true;
-    }
+        return new System.IO.FileStream(file, System.IO.FileAccess.Read);
+    } catch { file.Dispose(); throw; }
+}
+public static void MarkForDeletion(Microsoft.Win32.SafeHandles.SafeFileHandle file) {
+    byte remove = 1;
+    if (!SetFileInformationByHandle(file, 4 /* FileDispositionInfo */, ref remove, 1))
+        throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
 }
 '@
     }
