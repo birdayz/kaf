@@ -323,32 +323,58 @@ class Program {
     static extern IntPtr GetStdHandle(int id);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteFile(IntPtr handle, byte[] buffer, uint size,
+                                 out uint written, IntPtr overlapped);
+
+    static string Marker(string suffix) {
+        return Environment.GetEnvironmentVariable("KAF_TEST_PROBE_PID") + suffix;
+    }
+
+    static int HoldOutput() {
+        var deadline = Stopwatch.StartNew();
+        while (!File.Exists(Marker(".returned"))) {
+            if (deadline.ElapsedMilliseconds >= 25000) {
+                File.WriteAllText(Marker(".expired"), "holder expired");
+                return 45;
+            }
+            Thread.Sleep(20);
+        }
+        // Only one byte, after the installer returned in the same shell.
+        // A live reader accepts it; a closed pipe refuses it.
+        uint written;
+        bool open = WriteFile(GetStdHandle(-11), new byte[] { 87 }, 1, out written, IntPtr.Zero);
+        int error = open ? 0 : Marshal.GetLastWin32Error();
+        File.WriteAllText(Marker(".pipe"), error.ToString());
+        return 0;
+    }
 
     static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--hold-output") {
-            Thread.Sleep(7000);
+        if (args.Length == 1 && args[0] == "--hold-output") return HoldOutput();
+        if (args.Length != 1 || args[0] != "--version") return 43;
+        string mode = Environment.GetEnvironmentVariable("KAF_TEST_PROBE_MODE");
+        if (mode == "burst" || mode == "oversize") {
+            string chunk = new string('x', 8192);
+            for (int i = 0; i < (mode == "burst" ? 16 : 129); ++i) Console.Write(chunk);
+            Console.WriteLine("kaf-burst-end");
             return 0;
         }
-        if (args.Length != 1 || args[0] != "--version") return 43;
         Console.WriteLine("kaf 9.9.8");
-        string mode = Environment.GetEnvironmentVariable("KAF_TEST_PROBE_MODE");
-        if (mode == "inherited") {
-            // Launch the fixture copy so the child inherits stdout but does
-            // not lock the replacement. The parent exits successfully.
+        if (mode == "inherited" || mode == "inherited-error") {
+            // Launch a separate fixture copy so the holder does not lock the replacement.
             var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("KAF_TEST_PROBE_CHILD"), "--hold-output");
             start.UseShellExecute = false;
             using (var child = Process.Start(start)) {
-                File.WriteAllText(Environment.GetEnvironmentVariable("KAF_TEST_PROBE_PID"), child.Id.ToString());
+                File.WriteAllText(Marker(""), child.Id.ToString());
             }
-            return 0;
+            return mode == "inherited" ? 0 : 42;
         }
         if (mode == "open" || mode == "closed") {
             Console.Out.Flush();
             if (mode == "closed" && !CloseHandle(GetStdHandle(-11))) return 44;
-            File.WriteAllText(Environment.GetEnvironmentVariable("KAF_TEST_PROBE_PID"),
-                              Process.GetCurrentProcess().Id.ToString());
-            // Self-limit even if the installer forgets to stop the probe.
+            File.WriteAllText(Marker(""), Process.GetCurrentProcess().Id.ToString());
             Thread.Sleep(25000);
+            File.WriteAllText(Marker(".expired"), "probe expired");
         }
         return 42;
     }
@@ -405,16 +431,13 @@ path_state() {
 }
 cp "$work/$install_name/kaf.exe" "$work/previous.exe"
 state=$(path_state) || fail "cannot snapshot PATH ownership: $state"
-for target in broken-version "$install_name"; do
-  if out=$(run_ps "& '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$target' 2>&1"); then
-    fail "a nonzero version probe succeeded: $out"
-  fi
-  grep -qi 'version check failed' <<< "$(flat "$out")" || fail "wrong version failure: $out"
-  if grep -Eq '(^| )Installed |Added .* to your PATH' <<< "$(flat "$out")"; then
-    fail "a nonzero version probe reported success: $out"
+check_probe_rollback() {
+  local target=$1 output=$2 after leftovers
+  if grep -Eq '(^| )Installed |Added .* to your PATH' <<< "$(flat "$output")"; then
+    fail "a failed version probe reported success: $output"
   fi
   after=$(path_state) || fail "cannot read PATH ownership after failure: $after"
-  [ "$after" = "$state" ] || fail "a nonzero version probe changed PATH or ownership"
+  [ "$after" = "$state" ] || fail "a failed version probe changed PATH or ownership"
   if [ "$target" = broken-version ]; then
     [ ! -e "$work/$target/kaf.exe" ] || fail "failed fresh version probe left kaf.exe"
   else
@@ -424,40 +447,84 @@ for target in broken-version "$install_name"; do
     leftovers=$(find "$work/$target" -mindepth 1 ! -name kaf.exe -print)
     [ -z "$leftovers" ] || fail "failed version probe left staged files: $leftovers"
   fi
+}
+
+for target in broken-version "$install_name"; do
+  if out=$(run_ps "& '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$target' 2>&1"); then
+    fail "a nonzero version probe succeeded: $out"
+  fi
+  grep -qi 'version check failed' <<< "$(flat "$out")" || fail "wrong version failure: $out"
+  check_probe_rollback "$target" "$out"
 done
 echo "ok   nonzero version probe rolls back fresh install and upgrade"
 
 if command -v cygpath > /dev/null 2>&1; then
-  for mode in open closed inherited; do
-    rm -f "$work/probe.pid"
-    if out=$(run_ps "\$env:KAF_TEST_PROBE_MODE = '$mode';
+  version_fixture() {
+    local mode=$1 target=$2
+    run_ps "\$env:KAF_TEST_PROBE_MODE = '$mode';
       \$env:KAF_TEST_PROBE_PID = '$ps_work/probe.pid';
       \$env:KAF_TEST_PROBE_CHILD = '$fixture_exe';
-      & '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$install_name' 2>&1"); then
-      fail "hung version probe ($mode stdout) succeeded: $out"
+      \$status = 0
+      try {
+        & '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$target' 2>&1
+      } catch {
+        [Console]::Error.WriteLine(\$_.Exception.Message)
+        \$status = 1
+      }
+      if ('$mode' -like 'inherited*') {
+        # Keep this shell alive until the holder checks the pipe. Otherwise
+        # PowerShell exiting could close a reader the installer leaked.
+        [IO.File]::WriteAllText('$ps_work/probe.pid.returned', 'returned')
+        \$clock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists('$ps_work/probe.pid.pipe')) {
+          if (\$clock.ElapsedMilliseconds -gt 5000) { throw 'Output holder did not report pipe state' }
+          Start-Sleep -Milliseconds 20
+        }
+      }
+      exit \$status"
+  }
+  for mode in open closed inherited inherited-error oversize; do
+    rm -f "$work/probe.pid" "$work/probe.pid."{returned,pipe,expired}
+    if out=$(version_fixture "$mode" "$install_name"); then
+      fail "version probe ($mode) unexpectedly succeeded"
     fi
-    grep -qi 'version check timed out' <<< "$(flat "$out")" || fail "wrong timeout failure ($mode): $out"
-    if grep -Eq '(^| )Installed |Added .* to your PATH' <<< "$(flat "$out")"; then
-      fail "hung version probe reported success: $out"
+    case $mode in
+      inherited) diagnostic='timed out reading output' ;;
+      inherited-error) diagnostic='version check failed' ;;
+      oversize) diagnostic='version output exceeds' ;;
+      *) diagnostic='version check timed out' ;;
+    esac
+    grep -qi "$diagnostic" <<< "$(flat "$out")" || fail "wrong probe failure ($mode): $out"
+    check_probe_rollback "$install_name" "$out"
+    if [ "$mode" != oversize ]; then
+      [ -s "$work/probe.pid" ] || fail "fixture did not start ($mode)"
+      probe_pid=$(cat "$work/probe.pid")
+      [[ "$probe_pid" =~ ^[0-9]+$ ]] || fail 'invalid probe PID'
+      if [[ "$mode" == inherited* ]]; then
+        run_ps "\$ErrorActionPreference = 'Stop';
+          \$child = Get-Process -Id $probe_pid -ErrorAction SilentlyContinue;
+          if (\$child -and -not \$child.WaitForExit(5000)) { exit 1 }
+          exit 0" || fail "output holder did not exit ($mode)"
+        # ERROR_BROKEN_PIPE or ERROR_NO_DATA (a closing pipe).
+        grep -Exq '109|232' "$work/probe.pid.pipe" || fail "stdout was not closed on return ($mode)"
+      else
+        run_ps "if (Get-Process -Id $probe_pid -ErrorAction SilentlyContinue) { exit 1 }; exit 0" \
+          || fail "timed-out version probe is still running ($mode, PID $probe_pid)"
+      fi
+      [ ! -e "$work/probe.pid.expired" ] || fail "fixture expired before the installer returned ($mode)"
     fi
-    [ -s "$work/probe.pid" ] || fail "hung version probe did not start ($mode)"
-    probe_pid=$(cat "$work/probe.pid")
-    [[ "$probe_pid" =~ ^[0-9]+$ ]] || fail 'invalid probe PID'
-    if [ "$mode" = inherited ]; then
-      grep -qi 'timed out reading output' <<< "$(flat "$out")" || fail "expected an output timeout: $out"
-      run_ps "\$child = Get-Process -Id $probe_pid -ErrorAction SilentlyContinue;
-        if (\$child -and -not \$child.WaitForExit(10000)) { exit 1 }" || fail 'output holder did not exit'
-    else
-      run_ps "if (Get-Process -Id $probe_pid -ErrorAction SilentlyContinue) { exit 1 }" \
-        || fail "timed-out version probe is still running ($mode, PID $probe_pid)"
-    fi
-    cmp -s "$work/previous.exe" "$work/$install_name/kaf.exe" || fail "timeout did not restore the executable"
-    after=$(path_state) || fail "cannot read PATH ownership after timeout: $after"
-    [ "$after" = "$state" ] || fail "timeout changed PATH or ownership"
-    leftovers=$(find "$work/$install_name" -mindepth 1 ! -name kaf.exe -print)
-    [ -z "$leftovers" ] || fail "timeout left staged files: $leftovers"
   done
-  echo "ok   hung version probes time out, exit, and roll back"
+  echo "ok   failed probes close stdout, exit, and roll back"
+
+  if ! version_fixture burst version-burst > "$work/burst.log"; then
+    tail -c 1500 "$work/burst.log" >&2
+    fail 'version output burst did not complete'
+  fi
+  grep -q 'kaf-burst-end to ' "$work/burst.log" || fail 'successful install truncated version output'
+  cmp -s "$release/src/kaf.exe" "$work/version-burst/kaf.exe" || fail 'burst fixture installed wrong bytes'
+  run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/version-burst' 2>&1" > /dev/null \
+    || fail 'burst fixture uninstall failed'
+  echo "ok   successful probe drains a full stdout pipe"
 fi
 
 # 5. Uninstall

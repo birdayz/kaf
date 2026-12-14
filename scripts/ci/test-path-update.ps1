@@ -8,7 +8,7 @@ $tokens = $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Fail', 'Read-UserPath', 'Test-InstallPathEntry', 'Test-RegistryValue', 'Test-PathSnapshot', 'Update-UserPath',
-    'New-KafSibling', 'Set-KafExecutable', 'Restore-KafExecutable', 'Invoke-KafTransaction')) {
+    'New-KafSibling', 'Set-KafExecutable', 'Restore-KafExecutable', 'Stop-KafProbe', 'Invoke-KafTransaction')) {
     $definitions = @($ast.EndBlock.Statements | Where-Object {
         $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     })
@@ -100,6 +100,44 @@ function Assert-Throws([scriptblock]$action, [string]$message) {
         throw
     }
     throw "Expected error: $message"
+}
+
+class ProbeProcessFixture {
+    [bool]$HasExited
+    [bool]$FailKill
+    [bool]$Reaped = $true
+    [int]$KillCalls
+    [int]$WaitCalls
+    [int]$WaitMs
+
+    [void]Kill() {
+        $this.KillCalls++
+        if ($this.FailKill) { throw [IO.IOException]::new('simulated kill failure') }
+    }
+    [bool]WaitForExit([int]$milliseconds) {
+        $this.WaitCalls++
+        $this.WaitMs = $milliseconds
+        return $this.Reaped
+    }
+}
+
+& {
+    $exe = 'C:\kaf probe test\kaf.exe'
+    foreach ($case in @('killed', 'exit race', 'kill failure', 'reap timeout')) {
+        $process = [ProbeProcessFixture]::new()
+        $process.FailKill = $case -in @('exit race', 'kill failure')
+        $process.HasExited = $case -eq 'exit race'
+        $process.Reaped = $case -ne 'reap timeout'
+        switch ($case) {
+            'kill failure' { Assert-Throws { Stop-KafProbe $process } 'simulated kill failure' }
+            'reap timeout' { Assert-Throws { Stop-KafProbe $process } "version check timed out; close $exe and retry" }
+            default { Stop-KafProbe $process }
+        }
+        $waits = [int]($case -ne 'kill failure')
+        Assert-Equal $process.KillCalls 1 "$case - attempted kill"
+        Assert-Equal $process.WaitCalls $waits "$case - post-kill wait count"
+        Assert-Equal $process.WaitMs (5000 * $waits) "$case - bounded post-kill wait"
+    }
 }
 
 $InstallDir = 'C:\kaf test'
@@ -313,6 +351,20 @@ foreach ($rollbackFault in @('write', 'both', 'conflict', 'marker conflict')) {
     Assert-Equal $warnings.Count (1 + [int]$both) 'each failed undo warns'
 }
 
+function Block-FileDeletion([string]$path, [hashtable]$blocker) {
+    $blocker.BytesPath = $path
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+        $blocker.Handle = [IO.File]::Open($path, 'Open', 'Read', 'Read') # No FILE_SHARE_DELETE.
+    } else {
+        # POSIX permits unlinking open files. Occupy the name with a directory
+        # and retain the actual bytes inside it for the same failing Delete call.
+        [IO.File]::Move($path, "$path.saved")
+        $null = [IO.Directory]::CreateDirectory($path)
+        $blocker.BytesPath = Join-Path $path 'saved'
+        [IO.File]::Move("$path.saved", $blocker.BytesPath)
+    }
+}
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ('kaf-path-test-' + [guid]::NewGuid().ToString('N'))
 try {
     $null = [IO.Directory]::CreateDirectory($work)
@@ -322,36 +374,83 @@ try {
     [IO.File]::WriteAllBytes($replacement, $newBytes)
     # Reproduce Windows error 1177: ReplaceFile moved the old executable to
     # the backup but failed before putting the staged replacement in place.
-    foreach ($blocked in @($false, $true)) { & {
-        $recovery = @{ Backup = $null }
+    foreach ($occupied in @('no', 'directory', 'file and staged lock')) { & {
+        $blocked = $occupied -ne 'no'
+        $lockStaged = $occupied -eq 'file and staged lock'
+        $recovery = @{ Backup = $null; Staged = $null; Handle = $null }
         function Set-KafExecutable($staged, $backup) {
             [IO.File]::Move($exe, $backup)
             $recovery.Backup = $backup
-            if ($blocked) { $null = [IO.Directory]::CreateDirectory($exe) }
+            $recovery.Staged = $staged
+            if ($lockStaged) {
+                [IO.File]::WriteAllBytes($exe, [byte[]](42))
+                Block-FileDeletion $staged $recovery
+            } elseif ($blocked) { $null = [IO.Directory]::CreateDirectory($exe) }
             throw [IO.IOException]::new('partial replacement')
         }
-        $InstallDir = Join-Path $work "partial $blocked"
+        $InstallDir = Join-Path $work "partial $occupied"
         $null = [IO.Directory]::CreateDirectory($InstallDir)
         $exe = Join-Path $InstallDir 'kaf.exe'
         [IO.File]::WriteAllBytes($exe, $oldBytes)
         $registry = [RegistryRootFixture]::new()
-        if ($blocked) {
-            try {
-                $null = Invoke-KafTransaction $registry $replacement
-                throw 'Expected executable recovery failure.'
-            } catch {
-                if (!$recovery.Backup -or !$_.Exception.Message.Contains('partial replacement') -or
-                    !$_.Exception.Message.Contains("recover the previous executable from $($recovery.Backup)")) { throw }
+        try {
+            $output = @(& {
+                $WarningPreference = 'Stop'
+                try {
+                    $null = Invoke-KafTransaction $registry $replacement
+                    throw 'Expected executable recovery failure.'
+                } catch {
+                    $message = $_.Exception.Message
+                    if (!$message.Contains('partial replacement') -or ($blocked -and
+                        (!$recovery.Backup -or !$message.Contains("recover the previous executable from $($recovery.Backup)")))) { throw }
+                }
+            } 3>&1)
+            $survivingExe = if ($blocked) { $recovery.Backup } else { $exe }
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($survivingExe))) ([Convert]::ToBase64String($oldBytes)) 'partial replacement: original survives'
+            Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) (1 + [int]$blocked + [int]$lockStaged) 'partial replacement: expected survivors'
+            if ($lockStaged) {
+                $warning = @($output | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+                Assert-Equal $warning.Count 1 'partial replacement: staged cleanup warning is nonterminating'
+                Assert-Equal $warning[0].Message "Could not remove staged file $($recovery.Staged)" 'partial replacement: warning gives staged path'
+                Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($recovery.BytesPath))) ([Convert]::ToBase64String($newBytes)) 'partial replacement: staged bytes survive'
+                Assert-Equal ([IO.File]::ReadAllBytes($exe)[0]) 42 'partial replacement: concurrent occupant untouched'
             }
-        } else {
-            Assert-Throws { Invoke-KafTransaction $registry $replacement } 'partial replacement'
+            Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'partial replacement: PATH untouched'
+            Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 'partial replacement: ownership untouched'
+        } finally {
+            if ($recovery.Handle) { $recovery.Handle.Dispose() }
         }
-        $survivingExe = if ($blocked) { $recovery.Backup } else { $exe }
-        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($survivingExe))) ([Convert]::ToBase64String($oldBytes)) 'partial replacement: original survives'
-        Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) (1 + [int]$blocked) 'partial replacement: no staged file'
-        Assert-Equal $registry.Environment.SetCalls 0 'partial replacement: PATH untouched'
-        Assert-Equal $registry.Owners.SetCalls 0 'partial replacement: ownership untouched'
     } }
+
+    & {
+        $InstallDir = Join-Path $work 'committed backup lock'
+        $null = [IO.Directory]::CreateDirectory($InstallDir)
+        $exe = Join-Path $InstallDir 'kaf.exe'
+        [IO.File]::WriteAllBytes($exe, $oldBytes)
+        $registry = [RegistryRootFixture]::new()
+        $blocker = @{ Handle = $null; Backup = $null }
+        function Get-KafVersion {
+            $backups = @([IO.Directory]::GetFiles($InstallDir) | Where-Object { $_ -ne $exe })
+            Assert-Equal $backups.Count 1 'upgrade: backup present during version check'
+            $blocker.Backup = $backups[0]
+            Block-FileDeletion $blocker.Backup $blocker
+            return 'kaf fixture'
+        }
+        try {
+            $output = @(& { $WarningPreference = 'Stop'; Invoke-KafTransaction $registry $replacement } 3>&1)
+            Assert-Equal $output.Count 2 'upgrade: backup warning and committed result'
+            if ($output[0] -isnot [Management.Automation.WarningRecord]) { throw 'Expected backup cleanup warning.' }
+            Assert-Equal $output[0].Message "Could not remove backup $($blocker.Backup)" 'upgrade: warning gives backup path'
+            Assert-Equal $output[1].PathChanged $true 'upgrade: PATH committed despite blocked cleanup'
+            Assert-Equal $output[1].Version 'kaf fixture' 'upgrade: version returned despite blocked cleanup'
+            Assert-Equal $registry.Environment.Values['Path'] $InstallDir 'upgrade: registered PATH'
+            Assert-Equal $registry.Owners.Values[$InstallDir] $InstallDir 'upgrade: registered owner'
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'upgrade: new binary committed'
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($blocker.BytesPath))) ([Convert]::ToBase64String($oldBytes)) 'upgrade: surviving backup retains old bytes'
+        } finally {
+            if ($blocker.Handle) { $blocker.Handle.Dispose() }
+        }
+    }
 
     foreach ($case in @('fresh install', 'replacement', 'uninstall', 'owner preflight')) {
         $remove = $case -eq 'uninstall'

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds Kaf.app (and on macOS the dmg) around a fake binary and checks the result:
-# bundle layout, Info.plist, icon, and that the dmg mounts and contains the app.
-#   scripts/ci/test-macos-app.sh                  (packaging.yml; on Linux, bundle only)
+# Checks the bundle and mocks image creation on all platforms. On macOS, also
+# checks the real icon and mounts the real dmg to verify its contents.
+#   scripts/ci/test-macos-app.sh                  (packaging.yml; fake binary)
 #   scripts/ci/test-macos-app.sh dist v1.0.0      (release.yml; existing universal app and dmg)
 set -euo pipefail
 
@@ -9,6 +9,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 if [ "$#" = 0 ]; then
+  unset APPLE_SIGNING_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD
   out="$work/out"
   tag=v1.0.0-rc.1
   printf '#!/bin/sh\necho kaf-desktop\n' > "$work/bin"
@@ -22,33 +23,52 @@ if [ "$#" = 0 ]; then
 set -eu
 [ "$1" = create ] || exit 2
 dmg=${!#}
+stage=
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    -quiet) echo 'unexpected -quiet' >&2; exit 2 ;;
+    -srcfolder) stage=$2; shift ;;
+  esac
+  shift
+done
+[ -n "$stage" ] && [ -d "$stage/Kaf.app" ] || exit 2
+printf '%s\n' "$stage" >> "$CALLS.stages"
 if [ -e "$dmg" ]; then echo stale >> "$CALLS"; exit 1; fi
 echo create >> "$CALLS"
 if [ "$(wc -l < "$CALLS")" -le "$FAILURES" ]; then
   echo partial > "$dmg"
-  echo 'simulated create error' >&2
+  echo 'simulated create stdout'
+  echo 'simulated create stderr' >&2
   exit 1
 fi
 echo complete > "$dmg"
 EOF
   chmod +x "$work/mock/hdiutil"
-  for failures in 2 3; do
+  for failures in 0 1 2 3; do
     calls="$work/calls-$failures"
     trial="$work/trial-$failures"
     image="$trial/kaf-desktop_${tag}_darwin_universal.dmg"
     status=0
-    PATH="$work/mock:$PATH" APPLE_SIGNING_IDENTITY='' CALLS="$calls" FAILURES="$failures" BIN="$work/bin" TAG="$tag" OUT="$trial" \
-      "$build" 2> "$calls.log" || status=$?
-    if [ ! -s "$calls" ] || [ "$(wc -l < "$calls")" -ne 3 ] || [ "$(grep -c 'simulated create error' "$calls.log")" -ne "$failures" ]; then
-      cat "$calls.log" >&2
+    attempts=$((failures < 3 ? failures + 1 : 3))
+    PATH="$work/mock:$PATH" TMPDIR="$work" CALLS="$calls" FAILURES="$failures" BIN="$work/bin" TAG="$tag" OUT="$trial" \
+      "$build" > "$calls.out" 2> "$calls.log" || status=$?
+    if [ ! -s "$calls" ] || [ "$(wc -l < "$calls")" -ne "$attempts" ] ||
+       [ "$(grep -cx 'simulated create stdout' "$calls.log" || true)" -ne "$failures" ] ||
+       [ "$(grep -cx 'simulated create stderr' "$calls.log" || true)" -ne "$failures" ]; then
+      cat "$calls.out" "$calls.log" >&2
       exit 1
     fi
-    if [ "$failures" = 2 ]; then
+    while IFS= read -r stage; do
+      [ ! -e "${stage%/*}" ] || { echo "leaked image staging directory: $stage" >&2; exit 1; }
+    done < "$calls.stages"
+    if [ "$failures" -lt 3 ]; then
       [ "$status" = 0 ]
       grep -qx complete "$image"
+      printf '%s\n' "$image" | cmp - "$calls.out"
     else
       [ "$status" != 0 ]
       [ ! -e "$image" ]
+      [ ! -s "$calls.out" ]
     fi
   done
   BIN="$work/bin" TAG="$tag" OUT="$out" "$build"

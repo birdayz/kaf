@@ -234,6 +234,11 @@ function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement) {
     }
 }
 
+function Stop-KafProbe($process) {
+    try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+    if (-not $process.WaitForExit(5000)) { Fail "version check timed out; close $exe and retry" }
+}
+
 # Windows PowerShell can expand brackets in a command path as wildcards.
 # Give Windows the literal filename, even if a sibling matches the pattern.
 function Get-KafVersion {
@@ -245,20 +250,50 @@ function Get-KafVersion {
     $start = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
+    $buffer = [byte[]]::new(8192)
+    $output = [IO.MemoryStream]::new()
     $process = [Diagnostics.Process]::Start($start)
+    $reader = $null
     try {
-        # Drain the pipe while waiting. A hung probe or an inherited stdout
-        # handle must not hold the user-wide installer mutex indefinitely.
-        $output = $process.StandardOutput.ReadToEndAsync()
-        if (-not $process.WaitForExit(10000)) {
-            try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
-            if (-not $process.WaitForExit(5000)) { Fail "version check timed out; close $exe and retry" }
-            Fail "version check timed out for $exe"
+        $reader = $process.StandardOutput
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $exitTime = $null
+        $eof = $false
+        while ($true) {
+            if ($null -eq $exitTime) {
+                if ($process.HasExited) {
+                    if ($process.ExitCode -ne 0) { Fail "version check failed for $exe" }
+                    $exitTime = $clock.ElapsedMilliseconds
+                } elseif ($clock.ElapsedMilliseconds -ge 10000) { Fail "version check timed out for $exe" }
+            }
+            if ($null -ne $exitTime) {
+                if ($eof) { break }
+                if ($clock.ElapsedMilliseconds - $exitTime -ge 2000) {
+                    Fail "version check timed out reading output from $exe"
+                }
+            }
+            # A descendant may keep stdout open after kaf exits. Never leave a
+            # pending read in the caller's PowerShell session, even on failure.
+            if (-not $eof) {
+                $count = [Kaf.InstallerV1]::ReadAvailable($reader.BaseStream, $buffer)
+                if ($count -gt 0) {
+                    if ($output.Length + $count -gt 1MB) { Fail "version output exceeds 1 MiB for $exe" }
+                    $output.Write($buffer, 0, $count)
+                    continue
+                }
+                $eof = $count -lt 0
+            }
+            [Threading.Thread]::Sleep(10)
         }
-        if ($process.ExitCode -ne 0) { Fail "version check failed for $exe" }
-        if (-not $output.Wait(2000)) { Fail "version check timed out reading output from $exe" }
-        return $output.Result.Trim()
-    } finally { $process.Dispose() }
+        return $reader.CurrentEncoding.GetString($output.ToArray()).Trim()
+    } catch {
+        if (-not $process.HasExited) { Stop-KafProbe $process }
+        throw
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        $process.Dispose()
+        $output.Dispose()
+    }
 }
 
 # Keep the old binary until the new one runs and PATH and ownership are recorded.
@@ -288,11 +323,15 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
                 Set-KafExecutable $staged $backup
             } catch {
                 # ReplaceFile can move the original before failing (Win32 1177).
-                if ($backup -and [IO.File]::Exists($backup) -and -not [IO.File]::Exists($exe)) {
+                if ($backup -and [IO.File]::Exists($backup)) {
                     Restore-KafExecutable $backup $_
                 }
                 throw
-            } finally { [IO.File]::Delete($staged) }
+            } finally {
+                try { [IO.File]::Delete($staged) } catch {
+                    Write-Warning -WarningAction Continue "Could not remove staged file $staged"
+                }
+            }
         }
         try {
             $versionText = if (-not $Remove) { Get-KafVersion }
@@ -318,11 +357,29 @@ function Invoke-KafChange([string]$Source, [switch]$Remove) {
     }
 
     # Initialize the notifier before reading PATH, then notify Explorer after releasing the lock.
-    if (-not ('Kaf.Setup' -as [type])) {
-        Add-Type -Namespace Kaf -Name Setup -MemberDefinition @'
+    if (-not ('Kaf.InstallerV1' -as [type])) {
+        Add-Type -Namespace Kaf -Name InstallerV1 -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint message, System.IntPtr param,
     string setting, uint flags, uint timeout, out System.IntPtr result);
+
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+private static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafeFileHandle pipe,
+    System.IntPtr buffer, int size, System.IntPtr read, out int available, System.IntPtr left);
+
+// Windows PowerShell and pwsh expose the redirected stdout pipe as a FileStream.
+// This is its only reader. Read a full buffer only when the pipe contains data;
+// a byte-mode pipe returns immediately with as many bytes as are available.
+public static int ReadAvailable(System.IO.FileStream pipe, byte[] buffer) {
+    int available;
+    if (!PeekNamedPipe(pipe.SafeFileHandle, System.IntPtr.Zero, 0, System.IntPtr.Zero,
+                       out available, System.IntPtr.Zero)) {
+        int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        if (error == 109) return -1; // ERROR_BROKEN_PIPE: all writers closed.
+        throw new System.ComponentModel.Win32Exception(error);
+    }
+    return available == 0 ? 0 : pipe.Read(buffer, 0, buffer.Length);
+}
 '@
     }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -339,7 +396,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
     }
     if ($transaction.PathChanged) {
         $result = [IntPtr]::Zero
-        [void][Kaf.Setup]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+        [void][Kaf.InstallerV1]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
         if (-not $Remove) { Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf." }
     }
     return $transaction.Version
