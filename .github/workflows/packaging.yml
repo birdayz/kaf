@@ -327,3 +327,5 @@ jobs:
             ubuntu:22.04 packaging/desktop/linux/build-in-container.sh
           sudo chown -R "$(id -u):$(id -g)" dist
           packaging/desktop/linux/check-appimage.sh dist/kaf-desktop_v0.0.0-ci_linux_amd64.AppImage
+      - name: Launch the AppImage with Xvfb and software Vulkan
+        run: scripts/ci/test-appimage.sh dist/kaf-desktop_v0.0.0-ci_linux_amd64.AppImage

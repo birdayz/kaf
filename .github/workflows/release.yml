@@ -200,6 +200,10 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: packaging/desktop/linux/check-appimage.sh "dist/kaf-desktop_${TAG}_linux_amd64.AppImage"
+      - name: Launch the AppImage with Xvfb and software Vulkan
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: scripts/ci/test-appimage.sh "dist/kaf-desktop_${TAG}_linux_amd64.AppImage"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-linux

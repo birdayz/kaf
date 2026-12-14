@@ -52,8 +52,9 @@ executable as `kaf-desktop`.
   Bundling an older Wayland client can prevent the host's Vulkan driver from loading, even on X11.
   `check-appimage.sh` verifies the layout, checks the icons against `assets/brand` and requires
   `Exec`, `Icon` and `StartupWMClass` to match the app ID, `kaf-desktop`. It checks the glibc floor
-  of every shipped binary and that every bundled library resolves. It never starts the app
-  (no display or GPU in CI).
+  of every shipped binary, rejects bundled system libraries (including Wayland) and checks that
+  every bundled library resolves. Packaging and Release then run the extracted `AppRun` on
+  Ubuntu 26.04 with Xvfb and software Vulkan to check first paint and error exits.
 - **Kaf.app / dmg** (`packaging/desktop/macos/`): universal binary, `Info.plist`, `kaf.icns` made from
   `assets/brand/icon-*.png` with `iconutil`, and a dmg with an Applications link. The installer copies
   `Kaf.app` to `~/Applications`; the Homebrew cask defaults to `/Applications`.
@@ -103,7 +104,8 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. `.github/workflows/release.yml`: `plan` checks that the tag, CLI and desktop versions and changelog agree;
    `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts. The Windows job installs
-   the CLI ZIP with PowerShell 5.1 and 7. The macOS desktop job mounts the dmg and checks the app.
+   the CLI ZIP with PowerShell 5.1 and 7. The Linux desktop job launches the packaged app.
+   The macOS desktop job mounts the dmg and checks the app.
    `release` renders `SHA256SUMS` and the package files (`xtask render`), checks `kaf.yaml` against the
    tag and checksums, then signs, attests and drafts the
    release with the changelog section plus the verification snippet as notes. Versions with a `-`

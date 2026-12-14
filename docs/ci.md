@@ -8,7 +8,7 @@ and jobs ask for more only where needed, superseded PR runs are cancelled, and
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | push to `master`, pull requests | `lint` (fmt, Cargo.lock, MSRV consistency), `check` (clippy `-D warnings` and unit tests on Linux, macOS and Windows; the Linux jobs also build the GPUI desktop crate, see [Desktop app](#desktop-app-gpui)), `integration`, `k8s`, `musl`, `msrv`, `deny`, `docs`, `workflows` |
-| `packaging.yml` | changes to `README.md`, `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, `.dockerignore`, the packaging and release workflows (push to `master` and pull requests), manual | template rendering, local Homebrew tap update, Krew bot comparison and plugin install, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage and its static check (see [Desktop app](#desktop-app-gpui)) |
+| `packaging.yml` | changes to `README.md`, `packaging/`, `scripts/ci/`, `crates/xtask/`, `crates/kaf-app-gpui/`, `Cargo.toml`, `Cargo.lock`, `assets/brand/`, `Dockerfile`, `.dockerignore`, the packaging and release workflows (push to `master` and pull requests), manual | template rendering, local Homebrew tap update, Krew bot comparison and plugin install, AUR packages (srcinfo, namcap, build and install all three), installers (Linux bash and dash, Alpine, macOS, PowerShell), Docker image, AppImage packaging and launch (see [Desktop app](#desktop-app-gpui)) |
 | `pages.yml` | pull requests, site changes on `master`, manual | build the documentation, test in Chrome and check links; only `master` deploys to [GitHub Pages](https://nerden.de/kaf/) |
 | `compat.yml` | weekly, manual | the integration suites (or a CLI smoke test) against every broker of [broker-compat.md](broker-compat.md) |
 | `audit.yml` | weekly, manual | new advisories (`cargo deny`) and external links in the docs |
@@ -180,6 +180,10 @@ Each launch has a 45-second deadline.
 it requires the `kaf-app-gpui` build and also runs when `Cargo.toml`, `Cargo.lock` or
 `crates/kaf-app-gpui` change. It uses no cargo cache. The static check verifies the packaged binary,
 `kaf-desktop` window class and kaf icons without opening a window.
+
+Packaging and Release then run [the packaged app](../scripts/ci/test-appimage.sh) in `ubuntu:26.04`.
+The smoke test launches the extracted `AppRun` under Xvfb with Mesa’s software Vulkan driver
+(lavapipe). It checks first paint and the same two error exits with the AppImage’s library search path.
 
 ## Windows
 
