@@ -11,6 +11,12 @@ use std::time::Duration;
 /// A configured cluster (Clusters view).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClusterRow {
+    /// The provider instance it was imported from (`source:`), with the
+    /// cluster's ID and kind there; `None` for hand-written entries.
+    pub source: Option<SourceRow>,
+    pub schema_registry: Option<String>,
+    /// SASL username, if the entry has one.
+    pub username: Option<String>,
     pub name: String,
     pub brokers: Vec<String>,
     /// confluent, redpanda, msk, eventhubs, local, ... (configured or guessed).
@@ -22,6 +28,29 @@ pub struct ClusterRow {
     pub color: Option<String>,
     /// Tunnel (RFC 0007), if any.
     pub via: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceRow {
+    pub provider: String,
+    pub id: String,
+    pub kind: String,
+}
+
+/// A provider instance (Providers screen, Clusters view groups): what the
+/// config and local files say, no network.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderRow {
+    pub name: String,
+    pub type_id: String,
+    /// Not in the config: the current kube context while no k8s provider is.
+    pub implicit: bool,
+    pub identity: String,
+    pub login: Option<kaf_core::provider::Login>,
+    pub expires: Option<String>,
+    pub caps: kaf_core::provider::Caps,
+    /// The configured settings (empty for implicit providers).
+    pub settings: serde_yaml_ng::Mapping,
 }
 
 /// Whether a configured cluster answers (TCP connect to the first broker).

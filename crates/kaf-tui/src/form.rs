@@ -11,6 +11,8 @@ use kaf_core::schema_admin::{ActionKind, SchemaAction};
 use crate::mutate::{ConfigEdit, CreateTopicSpec, Mutation, ProduceSpec, ResetSpec};
 use crate::records;
 
+mod manage;
+
 // The produce editor has two panels, each with its own tab cycle.
 const KEY_SCHEMA: usize = 6;
 const KEY_PROTO: usize = 7;
@@ -219,6 +221,8 @@ pub struct Field {
     pub kind: FieldKind,
     /// Visible lines of a multi-line field.
     pub height: u16,
+    /// Shown as dots unless it is a secret reference (`env:`, `keyring:`, ...).
+    pub secret: bool,
 }
 
 impl Field {
@@ -228,6 +232,14 @@ impl Field {
             hint,
             kind: FieldKind::Text(Editor::new(value, false)),
             height: 1,
+            secret: false,
+        }
+    }
+
+    pub fn secret(label: &'static str, hint: &'static str) -> Self {
+        Self {
+            secret: true,
+            ..Self::text(label, hint, "")
         }
     }
 
@@ -241,6 +253,7 @@ impl Field {
             hint,
             kind: FieldKind::Text(e),
             height,
+            secret: false,
         }
     }
 
@@ -250,6 +263,7 @@ impl Field {
             hint: "",
             kind: FieldKind::Check(on),
             height: 1,
+            secret: false,
         }
     }
 
@@ -283,6 +297,34 @@ pub enum FormKind {
         all: Vec<(String, i32)>,
         topic: Option<String>,
     },
+    /// The credentials an import lacks (RFC 0011).
+    ImportCredentials {
+        provider: String,
+        key: crate::manage::DiscKey,
+        missing: kaf_core::provider::Missing,
+    },
+    AddCluster,
+    EditCluster {
+        name: String,
+        /// The field texts as opened: only changed fields are saved.
+        orig: Vec<String>,
+        sasl: bool,
+    },
+    RenameCluster {
+        name: String,
+    },
+    RemoveCluster {
+        name: String,
+    },
+    AddProvider,
+    EditProvider {
+        name: String,
+        type_id: String,
+        settings: serde_yaml_ng::Mapping,
+    },
+    RemoveProvider {
+        name: String,
+    },
 }
 
 /// What submitting a valid form does.
@@ -290,6 +332,8 @@ pub enum FormKind {
 pub enum Submit {
     Mutate(Mutation),
     Plan(ResetSpec),
+    /// A config change, run by the manager.
+    Manage(crate::manage::Op),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -908,6 +952,14 @@ impl Form {
                     edit,
                 }))
             }
+            FormKind::ImportCredentials { .. }
+            | FormKind::AddCluster
+            | FormKind::EditCluster { .. }
+            | FormKind::RenameCluster { .. }
+            | FormKind::RemoveCluster { .. }
+            | FormKind::AddProvider
+            | FormKind::EditProvider { .. }
+            | FormKind::RemoveProvider { .. } => self.validate_manage(),
             FormKind::ResetOffsets { group, all, topic } => {
                 let to = self.text_of(0).trim().to_string();
                 if to.is_empty() {

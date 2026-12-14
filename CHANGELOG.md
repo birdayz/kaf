@@ -12,6 +12,16 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
   `kaf clusters [ls]|discover|import|add|edit|rename|remove|use|sync`. A kube context is a
   provider; imported entries keep a `source:` link and `clusters sync` refreshes them. The
   `config` spellings stay.
+- **Cluster management in `kaf ui`** (RFC 0011): Clusters is grouped by provider and discovers
+  in the background; dimmed rows import with `enter` (`space`/`i` several, `I` all of a
+  provider), asking only for missing credentials. Suggested providers from the kubeconfig are
+  one key away. A Providers screen (`P`) adds, edits, removes and re-logs in providers, and
+  clusters can be added, edited, renamed, removed, made read-only and synced. Changes go to the
+  config file at once; the UI reloads it when another kaf process writes it.
+
+### Fixed
+
+- `kaf ui` connects through a cluster's `via` tunnel, so tunneled and Kubernetes clusters open.
 
 ## [1.0.0] - 2026-12-14
 

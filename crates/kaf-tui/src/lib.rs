@@ -14,6 +14,7 @@ pub mod form;
 pub mod fuzzy;
 pub mod links;
 mod live;
+pub mod manage;
 pub mod model;
 pub mod msgs;
 pub mod mutate;
@@ -53,6 +54,8 @@ pub enum ThemeChoice {
 
 pub struct Options {
     pub config: Config,
+    /// Where `config` was read from: cluster and provider changes are saved there.
+    pub config_path: kaf_core::config::ConfigPath,
     pub overrides: Overrides,
     /// `--icons`; otherwise `KAF_ICONS`, then `ui.icons` in the config.
     pub icons: Option<theme::IconSet>,
@@ -148,6 +151,17 @@ pub fn cluster_rows(config: &Config) -> Vec<ClusterRow> {
                 c.security_protocol.to_ascii_uppercase()
             };
             ClusterRow {
+                source: c.source.as_ref().map(|s| model::SourceRow {
+                    provider: s.provider.clone(),
+                    id: s.id.clone(),
+                    kind: s.kind.clone(),
+                }),
+                schema_registry: Some(c.schema_registry_url.clone()).filter(|u| !u.is_empty()),
+                username: c
+                    .sasl
+                    .as_ref()
+                    .map(|s| s.username.clone())
+                    .filter(|u| !u.is_empty()),
                 name: c.name.clone(),
                 brokers: c.brokers.clone(),
                 provider: c
@@ -232,6 +246,18 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
         now,
     });
     app.links_enabled = hyperlinks_enabled();
+    let manager = if opts.demo {
+        None
+    } else {
+        let config = std::sync::Arc::new(opts.config.clone());
+        app.config = Some(config.clone());
+        Some(manage::Manager::spawn(
+            &rt,
+            manage::Env::system(opts.config_path.clone()),
+            config,
+            tx.clone(),
+        ))
+    };
     let mut session = match first {
         Ok((_, target)) => Some(Session::spawn(&rt, target, app.epoch, tx.clone())),
         Err(f) => {
@@ -302,6 +328,26 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
                         s.send(r);
                     }
                 }
+                Effect::Manage(job) => match &manager {
+                    Some(m) => m.send(job),
+                    None => {
+                        for e in demo::Demo::manage(&job) {
+                            let _ = tx.send(source::Envelope {
+                                epoch: 0,
+                                update: source::Update::Manage(e),
+                            });
+                        }
+                    }
+                },
+                Effect::Probe(names) => {
+                    let rows: Vec<ClusterRow> = app
+                        .clusters
+                        .iter()
+                        .filter(|c| names.contains(&c.name))
+                        .cloned()
+                        .collect();
+                    source::probe(&rt, &rows, opts.demo, &tx);
+                }
                 Effect::Switch { cluster, epoch } => {
                     let target = if opts.demo {
                         Ok(Target::Demo)
@@ -310,7 +356,8 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
                             cluster: Some(cluster.clone()),
                             ..Overrides::default()
                         };
-                        live_target(&opts.config, &o).map(|(_, t)| t)
+                        let config = app.config.clone();
+                        live_target(config.as_deref().unwrap_or(&opts.config), &o).map(|(_, t)| t)
                     };
                     session = None; // stop the old session first
                     match target {

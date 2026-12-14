@@ -45,7 +45,7 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
     let body = Rect::new(inner.x + 1, inner.y + 2, inner.width - 2, inner.height - 2);
     app.body = body;
     let page = app.page().clone();
-    let needs_cluster = !matches!(page, Page::Tab(Tab::Clusters));
+    let needs_cluster = page.tab() != Tab::Clusters;
     if let (true, ConnState::Failed(f)) = (needs_cluster, &app.conn) {
         let f = f.clone();
         let title = format!("Can't connect to {}", app.cluster);
@@ -68,6 +68,7 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
             Page::Group(name) => detail::group(app, &name, body, buf),
             Page::Messages(name) => messages::render(app, &name, body, buf),
             Page::Subject(name) => schemas::subject(app, &name, body, buf),
+            Page::Providers => lists::providers(app, body, buf),
         }
     }
 
@@ -735,8 +736,27 @@ fn help(app: &App, area: Rect, buf: &mut Buffer) {
         l.push(Line::raw(""));
         l
     };
+    // Long view key lists go two to a line when the terminal is short.
+    let section2 = |title: &str, keys: &[(&str, &str)]| -> Vec<Line<'static>> {
+        let mut l = vec![Line::styled(title.to_string(), s.header())];
+        for pair in keys.chunks(2) {
+            let mut spans = Vec::new();
+            for (k, d) in pair {
+                spans.push(Span::styled(format!("{k:>12}"), s.accent()));
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(format!("{d:<14}"), s.text()));
+            }
+            l.push(Line::from(spans));
+        }
+        l.push(Line::raw(""));
+        l
+    };
     let view: Vec<(&str, &str)> = app.hints().into_iter().collect();
-    let mut lines = section("This view", &view);
+    let mut lines = if view.len() + 18 > usize::from(area.height) {
+        section2("This view", &view)
+    } else {
+        section("This view", &view)
+    };
     lines.extend(section(
         "Everywhere",
         &[

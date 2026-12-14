@@ -35,3 +35,4 @@ run 3 -p kaf-k8s --test live
 run 2 -p kaf-core --test k8s_tunnel
 run 1 -p kaf-core --test k8s_provider
 run 1 -p kaf --test k8s_clusters
+run 1 -p kaf-tui --test k8s_manage

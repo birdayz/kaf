@@ -34,6 +34,7 @@ enum Theme {
 pub fn run(ctx: &Ctx, args: UiArgs) -> anyhow::Result<()> {
     kaf_tui::run(kaf_tui::Options {
         config: ctx.config.clone(),
+        config_path: ctx.config_path.clone(),
         overrides: ctx.overrides.clone(),
         icons: args.icons.map(|i| match i {
             Icons::Unicode => kaf_tui::IconSet::Unicode,

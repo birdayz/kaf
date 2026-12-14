@@ -18,6 +18,13 @@ use crate::theme::Styles;
 
 pub const NAMES: &[&str] = &[
     "clusters",
+    "clusters_discovering",
+    "providers",
+    "form_import_credentials",
+    "form_cluster_add",
+    "form_cluster_remove",
+    "form_provider_remove",
+    "help_clusters",
     "topics",
     "topics_filtered",
     "topics_empty",
@@ -72,6 +79,21 @@ fn apply(app: &mut App, u: Update) {
     app.apply(Envelope { epoch, update: u });
 }
 
+/// Answers the manager jobs among `effects` with the demo's providers.
+fn manage(app: &mut App, effects: Vec<crate::app::Effect>) {
+    for e in effects {
+        if let crate::app::Effect::Manage(job) = e {
+            for ev in Demo::manage(&job) {
+                apply(app, Update::Manage(ev));
+            }
+        }
+    }
+}
+
+fn select(app: &mut App, list: crate::app::ListId, key: &str) {
+    app.list(list).key = Some(key.into());
+}
+
 /// Builds the app for screen `name`.
 pub fn build(name: &str, kind: ThemeKind, depth: ColorDepth) -> App {
     build_with(name, Styles::new(kind, depth))
@@ -100,8 +122,79 @@ pub fn build_with(name: &str, styles: Styles) -> App {
     }
     match name {
         "clusters" => {
+            let e = app.run(Action::Tab(crate::app::Tab::Clusters));
+            manage(&mut app, e);
+            select(
+                &mut app,
+                crate::app::ListId::Clusters,
+                "f:kind-dev:strimzi:analytics/events",
+            );
+            key(&mut app, KeyCode::Char(' '));
+        }
+        "clusters_discovering" => {
             app.run(Action::Tab(crate::app::Tab::Clusters));
-            key(&mut app, KeyCode::Down);
+            apply(
+                &mut app,
+                Update::Manage(crate::manage::Event::Providers(Demo::providers())),
+            );
+            apply(
+                &mut app,
+                Update::Manage(crate::manage::Event::Discovering("prod-k8s".into())),
+            );
+            app.tick(now + Duration::from_millis(400));
+            apply(
+                &mut app,
+                Update::Manage(crate::manage::Event::Discovering("kind-dev".into())),
+            );
+            select(&mut app, crate::app::ListId::Clusters, "g:prod-k8s");
+        }
+        "providers" => {
+            let e = app.run(Action::Providers);
+            manage(&mut app, e);
+            select(&mut app, crate::app::ListId::Providers, "p:prod-k8s");
+        }
+        "form_import_credentials" => {
+            let e = app.run(Action::Tab(crate::app::Tab::Clusters));
+            manage(&mut app, e);
+            app.overlay = Some(crate::app::Overlay::Form(Box::new(
+                crate::form::Form::import_credentials(
+                    "kind-dev",
+                    crate::manage::DiscKey {
+                        kind: "redpanda".into(),
+                        id: "redpanda/rp".into(),
+                    },
+                    "redpanda/rp",
+                    kaf_core::provider::Missing::Password {
+                        mechanism: "SCRAM-SHA-256".into(),
+                    },
+                ),
+            )));
+            typed(&mut app, "admin");
+            key(&mut app, KeyCode::Tab);
+            typed(&mut app, "hunter2");
+        }
+        "form_cluster_add" => {
+            app.run(Action::Tab(crate::app::Tab::Clusters));
+            app.overlay = Some(crate::app::Overlay::Form(Box::new(
+                crate::form::Form::add_cluster(),
+            )));
+            typed(&mut app, "orders-dev");
+            key(&mut app, KeyCode::Tab);
+            typed(&mut app, "localhost:19092");
+        }
+        "form_cluster_remove" => {
+            app.run(Action::Tab(crate::app::Tab::Clusters));
+            app.overlay = Some(crate::app::Overlay::Form(Box::new(
+                crate::form::Form::remove_cluster("k8s-dev", Some("kind-dev")),
+            )));
+            typed(&mut app, "k8s");
+        }
+        "form_provider_remove" => {
+            let e = app.run(Action::Providers);
+            manage(&mut app, e);
+            app.overlay = Some(crate::app::Overlay::Form(Box::new(
+                crate::form::Form::remove_provider("prod-k8s", 2),
+            )));
         }
         "topics" => {
             for _ in 0..3 {
@@ -341,6 +434,16 @@ pub fn build_with(name: &str, styles: Styles) -> App {
             typed(&mut app, "pay");
         }
         "help" => {
+            key(&mut app, KeyCode::Char('?'));
+        }
+        "help_clusters" => {
+            let e = app.run(Action::Tab(crate::app::Tab::Clusters));
+            manage(&mut app, e);
+            select(
+                &mut app,
+                crate::app::ListId::Clusters,
+                "f:kind-dev:redpanda:redpanda/rp",
+            );
             key(&mut app, KeyCode::Char('?'));
         }
         _ => {}

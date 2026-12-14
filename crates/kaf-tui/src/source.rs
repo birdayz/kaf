@@ -111,6 +111,8 @@ pub enum Update {
     Probe(String, Reach),
     /// Result of writing an export file: (path, records) or why not.
     Exported(Result<(String, usize), String>),
+    /// Cluster and provider management (not tied to a session).
+    Manage(crate::manage::Event),
 }
 
 /// Where a session gets its data.
@@ -164,6 +166,8 @@ pub(crate) struct Live {
     pub(crate) plan: Arc<live::Plans>,
     /// The record cache for this cluster (RFC 0010); `None` when disabled.
     pub(crate) cache: Option<kaf_core::cache::RecordCache>,
+    /// The cluster's `via` tunnel, kept alive with the client (RFC 0007).
+    pub(crate) _route: Option<Arc<kaf_core::via::Route>>,
 }
 
 #[derive(Clone)]
@@ -461,33 +465,12 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
             Ok((Backend::Demo(Arc::new(demo)), brokers))
         }
         Target::Live(profile) => {
-            let settings = Arc::from(profile.clone());
-            let profile = Arc::<Profile>::clone(&settings);
-            // Resolving secrets may run commands (`cmd:` secrets): keep it off
-            // the async workers.
-            let (spec, registry) = tokio::task::spawn_blocking(move || {
-                let spec = profile.connect_spec()?;
-                let registry = profile.schema_registry().map_err(|e| e.to_string());
-                Ok::<_, kaf_core::profile::ProfileError>((spec, registry))
-            })
-            .await
-            .map_err(|e| Failure::error(e.to_string(), vec![]))?
-            .map_err(|e| {
-                Failure::error(
-                    e.to_string(),
-                    vec![
-                        "Fix the cluster in ~/.kaf/config, or pick another one in Clusters (5)."
-                            .into(),
-                    ],
-                )
-            })?;
-            let (registry, registry_error) = match registry {
-                Ok(r) => (r, None),
-                Err(e) => (None, Some(e)),
-            };
-            let bootstrap = spec.bootstrap.join(",");
+            let settings: Arc<Profile> = Arc::from(profile.clone());
+            let opened = open(&settings).await?;
+            let bootstrap = opened.spec.bootstrap.join(",");
+            let spec = &opened.spec;
             let connected = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                let c = Client::connect(&spec).await?;
+                let c = Client::connect(spec).await?;
                 let info = c.describe_cluster().await?;
                 Ok::<_, client::Error>((c, info.brokers.len()))
             })
@@ -501,13 +484,14 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
                         ),
                         profile: settings,
                         client: Arc::new(c),
-                        registry,
-                        registry_error,
+                        registry: opened.registry,
+                        registry_error: opened.registry_error,
                         plan: Arc::default(),
+                        _route: opened.route,
                     }),
                     n,
                 )),
-                Ok(Err(e)) => Err(failure(&e, &bootstrap)),
+                Ok(Err(e)) => Err(with_tunnel(failure(&e, &bootstrap), opened.tunnel_error())),
                 Err(_) => Err(Failure::error(
                     format!(
                         "no answer from {bootstrap} within {}s",
@@ -520,6 +504,84 @@ async fn connect(target: &Target) -> Result<(Backend, usize), Failure> {
                 )),
             }
         }
+    }
+}
+
+/// A profile ready to connect: secrets resolved and its `via` started.
+struct Opened {
+    spec: kaf_core::client::ConnectSpec,
+    registry: Option<Arc<RegistryClient>>,
+    registry_error: Option<String>,
+    route: Option<Arc<kaf_core::via::Route>>,
+}
+
+impl Opened {
+    fn tunnel_error(&self) -> Option<String> {
+        self.route.as_ref().and_then(|r| r.last_error())
+    }
+}
+
+fn with_tunnel(mut f: Failure, tunnel: Option<String>) -> Failure {
+    if let Some(t) = tunnel {
+        f.message.push_str(&format!("; tunnel: {t}"));
+    }
+    f
+}
+
+async fn open(profile: &Arc<Profile>) -> Result<Opened, Failure> {
+    let fix = || {
+        vec!["Fix the cluster in ~/.kaf/config, or pick another one in Clusters (5).".to_string()]
+    };
+    let route = match profile.via() {
+        Ok(None) => None,
+        Ok(Some(via)) => Some(Arc::new(kaf_core::via::start(&via).await.map_err(|e| {
+            Failure::error(
+                format!(
+                    "cannot set up via {}: {e}",
+                    kaf_core::via::redact_via(profile.cluster.via.as_deref().unwrap_or_default())
+                ),
+                vec!["Run `kaf doctor` for a step-by-step diagnosis.".into()],
+            )
+        })?)),
+        Err(e) => return Err(Failure::error(e.to_string(), fix())),
+    };
+    let profile = Arc::clone(profile);
+    let r = route.clone();
+    // Resolving secrets may run commands (`cmd:` secrets): keep it off
+    // the async workers.
+    let (spec, registry) = tokio::task::spawn_blocking(move || {
+        let mut spec = profile.connect_spec()?;
+        spec.proxy = r.as_ref().and_then(|r| r.proxy());
+        let registry = profile
+            .schema_registry_via(r.as_deref())
+            .map_err(|e| e.to_string());
+        Ok::<_, kaf_core::profile::ProfileError>((spec, registry))
+    })
+    .await
+    .map_err(|e| Failure::error(e.to_string(), vec![]))?
+    .map_err(|e| Failure::error(e.to_string(), fix()))?;
+    let (registry, registry_error) = match registry {
+        Ok(r) => (r, None),
+        Err(e) => (None, Some(e)),
+    };
+    Ok(Opened {
+        spec,
+        registry,
+        registry_error,
+        route,
+    })
+}
+
+/// A client for `profile`, through its `via`; keep the route as long as
+/// the client.
+pub async fn open_client(
+    profile: &Profile,
+) -> Result<(Client, Option<Arc<kaf_core::via::Route>>), Failure> {
+    let opened = open(&Arc::new(profile.clone())).await?;
+    let bootstrap = opened.spec.bootstrap.join(",");
+    match Client::connect(&opened.spec).await {
+        Ok(c) => Ok((c, opened.route)),
+        Err(e) => Err(with_tunnel(failure(&e, &bootstrap), opened.tunnel_error())),
     }
 }
 
