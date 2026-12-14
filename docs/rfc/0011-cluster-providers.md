@@ -26,7 +26,9 @@ BSL-licensed: kaf reimplements against the public API and copies no code.
 - Kubernetes already is a provider in all but name. It gets ported with no behavior change.
 - Kafka auth on Redpanda Cloud:
   - **Serverless:** OAUTHBEARER with the org's Cloud token. No user to create.
-  - **Dedicated/BYOC:** a SCRAM user.
+  - **Dedicated and BYOC:** first class, same discovery and import. Kafka auth is a SCRAM
+    user: an existing one, or one kaf creates through the cluster's Data Plane API with the
+    org's Cloud token, with ACLs from a preset and the password stored straight in the keyring.
 - TUI and desktop get the same two things: a provider setup screen and cluster management.
   Both need the onboarding code moved from `kaf-cli` into `kaf-core` first.
 - Two small bugs to fix before any of this:
@@ -237,9 +239,12 @@ Import one with: kaf clusters import acme default/orders-prod --user …
 ```
 
 - **Serverless imports need no flags**, so `kaf clusters import acme --all` is one command.
-  For dedicated clusters, kaf asks for credentials on a TTY, or reads `--user/--password`.
-- **`--create-user`** creates a SCRAM user through the Data Plane API, with optional ACL
-  presets (`--grant`). It is a mutating cloud operation, so it confirms on a TTY.
+- **Dedicated and BYOC imports** need a SCRAM user. On a TTY kaf offers "create a user for
+  me" (default) or "use an existing user". In scripts, pass `--user/--password` or
+  `--create-user NAME --grant PRESET`. `--all` with dedicated clusters requires one of them.
+- **`--create-user`** creates a SCRAM user through the Data Plane API, plus ACLs from the
+  preset. It is a mutating cloud operation, so it confirms on a TTY and needs `-y` off a
+  TTY. See "Dedicated and BYOC clusters" below.
 
 ### Compatibility (kaf 0.2 and current 1.0 commands)
 
@@ -314,8 +319,9 @@ Today both only read the config ("Add clusters with `kaf config add` in the CLI"
      RFC 0003). Results appear in place as dimmed rows under their provider.
    - **Import is one action.** Enter or click imports a cluster; multi-select or "Import
      all" imports many. Serverless and k8s clusters with discoverable users need no
-     questions. Dedicated clusters ask only for what is missing (user and password, inline),
-     then run the check.
+     questions. Dedicated and BYOC clusters ask one inline question, "Create a user for me"
+     (with a preset, default read) or "Use an existing user" (user and password), then run
+     the check.
    - **Failures explain themselves in place:** expired login (with a re-login action),
      forbidden namespaces, a private network that needs a `via`.
 4. **Providers screen:**
@@ -413,11 +419,45 @@ The Cloud client credentials grant needs `audience=cloudv2-production.redpanda.c
   Hidden env overrides for API, auth URL and audience serve mock-server tests.
 - **entry:**
   - serverless: OAUTHBEARER with `provider:<name>` for Kafka and SR;
-  - dedicated/BYOC: `--user/--password` (keyring) or `--create-user`;
+  - dedicated/BYOC: `--user/--password` (keyring) or `--create-user` (below);
   - mTLS: `--client-cert/--client-key`;
   - private networking: a warning plus a `via` hint.
-- **create user:** `{dataplane_api.url}/v1/users` plus ACLs. The generated password goes
-  straight to the keyring.
+- **doctor:** see below.
+
+### Dedicated and BYOC clusters
+
+They are discovered and imported like serverless clusters; only Kafka auth differs.
+
+- **Discovery:** `ClusterService.ListClusters` gives type (dedicated, BYOC), state, cloud
+  provider and region, `kafka_api.seed_brokers`, `kafka_api.mtls`, `schema_registry.url`
+  and `dataplane_api.url`. They show in `kaf clusters discover` with `AUTH scram` (or
+  `mtls`).
+- **Entry:** SASL_SSL, SCRAM-SHA-256 (`--mechanism SCRAM-SHA-512` if the user was made
+  for it), OS trust store, Schema Registry with the same user (Redpanda SR uses the Kafka
+  users, RFC 0002). mTLS clusters take `--client-cert/--client-key`.
+- **Creating a user:** the Data Plane API at `dataplane_api.url` takes the org's Cloud token
+  as a Bearer token. kaf creates the SCRAM user with a generated password that goes straight
+  to the keyring and is never printed, then creates the preset's ACLs. Authorization is on
+  in Redpanda Cloud, so a user without ACLs can do nothing; that is why the preset is not
+  optional.
+  - `read`: describe the cluster, describe and read all topics, describe and read all
+    consumer groups.
+  - `write`: `read` plus write and create on all topics.
+  - `admin`: all operations on the cluster, topics, groups and transactional IDs.
+  - `--topic-prefix P` / `--group-prefix P` narrow the topic and group ACLs to prefixed
+    resources.
+  The default user name is `kaf-<local user>`. An existing user of that name fails with a
+  hint (`--user` to reuse it, `--create-user OTHER` to make another); kaf never resets an
+  existing password.
+- **Removing:** `kaf clusters remove` on an entry whose user kaf created asks whether to
+  delete the user and its ACLs too (default no; `--delete-user`). kaf records this in
+  `source.created-user`, so it only offers to delete users it made.
+- **Private networking:** dedicated and BYOC clusters often use Private Link or VPC
+  peering, and `dataplane_api.url` may be private too. kaf warns on import and suggests a
+  `via`; if the Data Plane API is unreachable, user creation fails with "use an existing
+  user" and `--user/--password` as the way out.
+- **doctor:** a SASL failure on a provider entry names the user and whether kaf created it;
+  "authorization failed" names the missing ACL and the preset that covers it.
 - **doctor:** before the Kafka steps, check the provider (org, login kind, expiry), then
   that the cluster exists and is ready, then the network type. Serverless also gets an
   "OAUTHBEARER rejected → token expired / wrong org" hint.
@@ -466,11 +506,10 @@ Private VPC brokers use `via: ssh://` (exists). RFC 0002's planned `config add m
    - rpk-backed and service-account setup;
    - discover and import;
    - token source for Kafka and SR;
-   - SCRAM by hand;
+   - dedicated and BYOC: SCRAM by hand and `--create-user` with ACL presets;
    - sync, doctor and wizard.
 3. **TUI and desktop:** the providers screen and cluster management.
-4. **More types and features:** msk, `--create-user` for Redpanda, and SSO once kaf has a
-   client ID.
+4. **More types and features:** msk, and SSO once kaf has a client ID.
 5. **Live providers.**
 
 This RFC answers RFC 0002 open question 1 (Cloud API logins are in scope, as providers)
@@ -489,6 +528,6 @@ are live, phase 5).
 3. **SSO:** can a public OAuth client ID be registered for kaf (device flow or PKCE
    loopback)? Until then, SSO users go through `rpk cloud login`, which kaf reuses per org.
 4. **Dedicated/BYOC and Cloud tokens:** do these Kafka listeners (or will they) accept Cloud
-   OIDC tokens? If so, `--create-user` matters less.
-5. **ACL presets** for `--create-user`: offer them, or leave ACLs to Console and rpk?
+   OIDC tokens? If so, kaf prefers them over creating a user, as for serverless.
+5. **ACL presets:** are `read`/`write`/`admin` (default `read` in the UIs) the right set?
 6. **Live providers:** default on for new providers, or opt-in?
