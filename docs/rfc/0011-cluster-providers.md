@@ -532,7 +532,8 @@ Private VPC brokers use `via: ssh://` (exists). RFC 0002's planned `config add m
   - Redpanda Cloud, gated on `KAF_TEST_REDPANDA_CLOUD_CLIENT_ID/SECRET`;
   - MSK, gated on an AWS profile;
   - both skipped when unset;
-  - created users are cleaned up through a `kaf-testkit` guard.
+  - created users are cleaned up by a drop guard in the test (the Redpanda Cloud crate
+    owns it, so kaf-testkit does not depend on it).
 
 ## Phases
 
