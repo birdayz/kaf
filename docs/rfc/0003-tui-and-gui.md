@@ -260,7 +260,7 @@ arguments, including `--help` and `--synthetic`, to the app (RFC 0002).
 The [desktop guide](../gui-spikes/gpui.md) covers topics and messages, consumer
 lag and offset resets, schema versions and registry actions. The [producer](../gui-spikes/gpui.md#messages-and-schemas)
 can send a new record or copy a decoded record with its schemas and framing.
-Add clusters with `kaf config add` in the CLI.
+Clusters are added, imported and managed in the sidebar (RFC 0011).
 
 The desktop app uses local theme tokens and a bounded arena-backed message store.
 Moving whole batches into the view avoids a per-record copy on the UI thread.
@@ -274,7 +274,7 @@ exceeded the frame budget at 5k records/s.
 
 ### Target scope
 
-1. Cluster sidebar with onboarding (same providers as RFC 0002) and status.
+1. Cluster sidebar with onboarding (same providers as RFC 0002) and status. Done (RFC 0011).
 2. Topics: list and detail (partitions, configs, consumers with lag, schemas).
 3. **Message browser** (the reason to open the app): virtualized table over a live
    stream, seek by offset/time, filters with match counts, JSON tree with syntax

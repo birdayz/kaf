@@ -303,7 +303,7 @@ pub trait Provider: Send + Sync {
 
 ## TUI and desktop
 
-Before this RFC both only read the config ("Add clusters with `kaf config add` in the CLI", RFC 0003). The TUI implements the steps below; the desktop app does not yet.
+Before this RFC both only read the config ("Add clusters with `kaf config add` in the CLI", RFC 0003). The TUI and the desktop app implement the steps below.
 
 1. **Onboarding moves into `kaf-core`.** `kaf-cli/src/cmd/config/add.rs::add` (validate →
    detect registry → store secrets → upsert → save → check) prints with `eprintln!`. It
@@ -327,7 +327,8 @@ Before this RFC both only read the config ("Add clusters with `kaf config add` i
      the check.
    - **Failures explain themselves in place:** expired login (with a re-login action),
      forbidden namespaces, a private network that needs a `via`.
-4. **Providers screen:**
+4. **Providers screen** (TUI; in the desktop app the provider heading's menu carries the
+   same actions, and "+" adds providers):
    - lists instances with their login state;
    - "add provider" runs the `LoginFlow`;
    - re-login, edit and remove.
@@ -355,6 +356,28 @@ Implementation notes (TUI):
 - Every change re-reads the config and saves only if the file is unchanged since that read;
   the file is watched and reloaded, and an invalid file keeps the last good config.
 - Keychain writes record what each entry held, so a failed or refused save restores it.
+
+Desktop actions (implemented):
+
+| Action | Desktop input |
+|---|---|
+| Import | click or Enter on a dimmed row |
+| Mark | Ctrl/Cmd-click, Shift-click or Space |
+| Import marked | `i` |
+| Import all | Shift-I or **Import all** |
+| Add provider or cluster | **+** or `a` |
+| Discover again | `r` |
+| Menu | right-click or Shift-F10 |
+| Focus sidebar | Ctrl/Cmd+0 |
+
+Implementation notes (both):
+
+- The manager (discovery, imports, provider and cluster changes) lives in `kaf_core::manage`;
+  front ends supply their wording and connectivity check.
+- The desktop app discovers at startup and every five minutes while open.
+- A desktop cluster slot's entry never changes: an edited entry gets a new slot, so late
+  answers can't reach it. Rows follow config order.
+- Adding a provider other than k8s works through suggestions only for now.
 
 ## Later: live providers
 
@@ -526,8 +549,8 @@ Private VPC brokers use `via: ssh://` (exists). RFC 0002's planned `config add m
    - token source for Kafka and SR;
    - dedicated and BYOC: SCRAM by hand and `--create-user` with ACL presets;
    - sync, doctor and wizard.
-3. **TUI and desktop:** the providers screen and cluster management. Done for the TUI;
-   the desktop app is open.
+3. **TUI and desktop:** the providers screen and cluster management. Done for the TUI and the
+   desktop app.
 4. **More types and features:** msk, and SSO once kaf has a client ID.
 5. **Live providers.**
 
