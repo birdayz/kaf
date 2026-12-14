@@ -1,6 +1,6 @@
 # RFC 0011: Cluster providers
 
-- Status: Accepted (not implemented)
+- Status: Accepted (partially implemented)
 - Created: 2026-12-14
 - Depends on: RFC 0002, RFC 0003, RFC 0007
 - Amends: RFC 0002 (cluster commands, open question 1), RFC 0003 (cluster management in the TUI and desktop app), RFC 0007 (Kubernetes as a provider, open question 2)
@@ -262,8 +262,11 @@ Everything keeps working as an alias; help text points to the new spelling.
 | `config import rpk/ccloud/properties` | stays; file imports aren't providers |
 | `kaf k8s ls` | `clusters discover` on an implicit k8s provider for the current context |
 
-A k8s provider is implicit: with no `providers:` entry, the current kube context acts as
-one. Today's zero-config `kubectl kaf` behavior stays.
+A k8s provider is implicit: while no provider of type `k8s` is configured, every kube
+context acts as one, named after the context (configuring a `redpanda-cloud` provider does
+not take this away). The current context is the default for discovery, so today's zero-config
+`kubectl kaf` behavior stays. An entry whose `source.provider` names a context stays
+refreshable after a context switch, and matches the entry's `via: k8s://<context>/…`.
 
 ## Code shape
 
