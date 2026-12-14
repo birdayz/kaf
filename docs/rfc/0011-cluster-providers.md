@@ -19,7 +19,7 @@ BSL-licensed: kaf reimplements against the public API and copies no code.
   clusters: it can log in, discover clusters, build config entries, resolve credentials,
   supply a network route and refresh saved entries.
 - Instance granularity follows the platform's identity boundary:
-  - **redpanda:** one provider per Redpanda Cloud **organization**. Login tokens are
+  - **redpanda-cloud:** one provider per Redpanda Cloud **organization**. Login tokens are
     org-scoped.
   - **k8s:** one per kube context.
   - **msk:** one per AWS account (profile) plus its regions.
@@ -40,18 +40,21 @@ BSL-licensed: kaf reimplements against the public API and copies no code.
 | | Provider **type** (built in) | Provider **instance** (configured) |
 |---|---|---|
 | What | Code that speaks one platform | One identity on that platform |
-| Examples | `redpanda`, `k8s`, `msk`, later `confluent`, `eventhubs` | `acme` (Redpanda org "Acme"), `prod-eu` (kube context), `aws-prod` (AWS profile `prod`, eu-west-1 + us-east-1) |
+| Examples | `redpanda-cloud`, `k8s`, `msk`, later `confluent`, `eventhubs` | `acme` (Redpanda org "Acme"), `prod-eu` (kube context), `aws-prod` (AWS profile `prod`, eu-west-1 + us-east-1) |
 | Lives in | a crate behind a Cargo feature | `providers:` in the config |
 | Managed by | kaf releases | `kaf provider` |
 
-Type IDs are the existing `config add` subcommands and `provider:` values, so there is no new
-vocabulary.
+Type IDs follow the existing `config add` subcommands (`k8s`, `msk`, `confluent`,
+`eventhubs`), except `redpanda-cloud`: plain `redpanda` would be ambiguous with the Redpanda
+Operator, which is a kind of the k8s provider. The cluster entry field `provider:` is a
+platform hint for doctor and console links and keeps its existing values (`redpanda` for
+Redpanda Cloud entries).
 
 ### What a provider can do
 
 All optional; `kaf provider ls` shows which a type supports.
 
-| Capability | k8s (exists) | redpanda | msk | confluent (later) |
+| Capability | k8s (exists) | redpanda-cloud | msk | confluent (later) |
 |---|---|---|---|---|
 | login | kubeconfig (delegated) | Cloud OAuth: rpk login, service account, SSO | AWS credential chain (delegated) | Cloud API key / SSO |
 | discover | Strimzi, Redpanda Operator, CFK, Services | clusters + serverless clusters across resource groups | `ListClustersV2` per region | environments, clusters |
@@ -101,7 +104,7 @@ providers:
     type: k8s
     context: prod-eu
     namespaces: [kafka]
-    kinds: [strimzi, redpanda]     # default: all; plain Services are kind "service"
+    kinds: [strimzi, redpanda]     # redpanda = the Redpanda Operator; default: all; plain Services are kind "service"
 ```
 
 `kaf clusters discover prod-eu --kind strimzi` filters per call.
@@ -116,12 +119,12 @@ customer's account, but kaf reaches it through the Cloud API and Cloud credentia
 ```yaml
 providers:
   - name: acme                     # default: slug of the org name
-    type: redpanda
+    type: redpanda-cloud
     org-id: 7f3c…                  # identity; checked against every token
     org-name: Acme
     login: rpk                     # rpk | client-credentials | sso
   - name: acme-ci
-    type: redpanda
+    type: redpanda-cloud
     org-id: 7f3c…
     login: client-credentials
     client-id: …
@@ -137,7 +140,7 @@ providers:
 
 clusters:
   - name: acme/default/sandbox
-    provider: redpanda             # existing field: the type
+    provider: redpanda             # existing platform hint, values unchanged (doctor, links)
     source: {provider: acme, id: <cluster-id>, kind: serverless, network: public}
     brokers: [….serverless….:9092]
     security-protocol: SASL_SSL
@@ -163,7 +166,7 @@ clusters:
   sync`) and groups it in the UIs. Hand-written entries have none and behave as today.
 - **`provider:<name>` is a generic credential reference**, next to `env:`, `cmd:`,
   `keyring:` and `k8s-secret:`. It is resolved per new Kafka connection and SR request,
-  and refreshed before expiry (audit S4). For redpanda it yields the org's Cloud token.
+  and refreshed before expiry (audit S4). For redpanda-cloud it yields the org's Cloud token.
 - **Entries are self-contained**: brokers, TLS and SASL are written out. An entry keeps
   working if the Cloud API is down. Only token-backed auth needs the provider at connect
   time.
@@ -191,7 +194,7 @@ clusters:
 
 ```sh
 kaf provider ls                                   # name, type, identity, login state, cluster count
-kaf provider add redpanda [NAME] [--from-rpk | --client-id ID --client-secret env:S | --sso]
+kaf provider add redpanda-cloud [NAME] [--from-rpk | --client-id ID --client-secret env:S | --sso]
                                                   # logs in, reads the org, saves; NAME defaults to org slug
 kaf provider add k8s [NAME] [--context C] [-n NS ... | -A]
 kaf provider add msk [NAME] [--profile P] --region R ...
@@ -201,7 +204,7 @@ kaf provider edit NAME [--rename N] [...]         # change settings; renaming re
 kaf provider remove NAME [--with-clusters]        # confirms; by default entries stay and lose source:
 ```
 
-- Without flags on a terminal, `provider add redpanda` asks for a login method and defaults
+- Without flags on a terminal, `provider add redpanda-cloud` asks for a login method and defaults
   to reusing an rpk login if one exists.
 - `provider remove` is destructive, so it follows the usual rules: it confirms on a TTY,
   `-y` skips the prompt, and it refuses off a TTY without `-y`. It also deletes keychain
@@ -264,7 +267,7 @@ one. Today's zero-config `kubectl kaf` behavior stays.
 
 ```rust
 pub trait ProviderType: Send + Sync {
-    fn id(&self) -> &'static str;                          // "redpanda"
+    fn id(&self) -> &'static str;                          // "redpanda-cloud"
     fn caps(&self) -> Caps;                                // LOGIN | DISCOVER | ROUTE | CREATE_USER
     fn open(&self, cfg: &ProviderConfig) -> Result<Box<dyn Provider>>;
     fn setup(&self, how: SetupInput) -> Result<Box<dyn LoginFlow>>; // provider add / login
@@ -283,7 +286,7 @@ pub trait Provider: Send + Sync {
   `Done`, then `poll()`. The CLI prints it, the TUI shows an OSC 8 link and the desktop
   opens the browser. Delegated logins (k8s, AWS) return `Done` or an error naming the
   command to run.
-- **Crates per type**, behind features: `kaf-k8s` (exists), `kaf-redpanda`, `kaf-aws` (the
+- **Crates per type**, behind features: `kaf-k8s` (exists), `kaf-redpanda-cloud`, `kaf-aws` (the
   AWS SDK that RFC 0002 already plans for MSK).
 - **Ported code:** `kaf_k8s::DiscoveredCluster` and `kaf-core/src/k8s.rs` become the k8s
   type, with the same output.
@@ -300,11 +303,26 @@ Today both only read the config ("Add clusters with `kaf config add` in the CLI"
    `kaf clusters`, the TUI and the desktop app all call it.
 2. **Config writes** are atomic replaces that keep unknown keys. Front ends reload when the
    file changes underneath them.
-3. **Providers screen:**
+3. **Discovery is the default path, a few clicks or keys at most:**
+   - **Suggested providers.** The app detects what the machine already knows and offers each
+     as one action, with no form: rpk logins (one suggestion per org in `rpk.yaml`),
+     kubeconfig contexts, AWS profiles. For example "Redpanda Cloud: Acme (from rpk) — Add"
+     or "Kubernetes: prod-eu — Add". Detection only reads local files; nothing logs in until
+     the user picks a suggestion.
+   - **Discovery runs on its own.** Opening the cluster list discovers every configured
+     provider in the background (cached, no UI-thread I/O, no spinner under 150 ms per
+     RFC 0003). Results appear in place as dimmed rows under their provider.
+   - **Import is one action.** Enter or click imports a cluster; multi-select or "Import
+     all" imports many. Serverless and k8s clusters with discoverable users need no
+     questions. Dedicated clusters ask only for what is missing (user and password, inline),
+     then run the check.
+   - **Failures explain themselves in place:** expired login (with a re-login action),
+     forbidden namespaces, a private network that needs a `via`.
+4. **Providers screen:**
    - lists instances with their login state;
    - "add provider" runs the `LoginFlow`;
    - re-login, edit and remove.
-4. **Clusters screen:**
+5. **Clusters screen:**
    - grouped by provider (k8s per context, Redpanda per org, MSK per account), with
      hand-written entries under "Configured";
    - discovered but not imported clusters show as dimmed rows; enter imports one;
@@ -383,7 +401,7 @@ The Cloud client credentials grant needs `audience=cloudv2-production.redpanda.c
 - **Serverless:** `seed_brokers` or `private_seed_brokers` by
   `networking_config.public/private` (prompt if both), TLS, `CLOUD-OIDC`.
 
-### The redpanda provider type
+### The redpanda-cloud provider type
 
 - **setup:**
   - `--from-rpk` reads `rpk.yaml`, by org ID, on every use.
@@ -444,7 +462,7 @@ Private VPC brokers use `via: ssh://` (exists). RFC 0002's planned `config add m
      change);
    - onboarding moved into `kaf-core`;
    - `kaf provider` and `kaf clusters` with all compatibility aliases.
-2. **redpanda type:**
+2. **redpanda-cloud type:**
    - rpk-backed and service-account setup;
    - discover and import;
    - token source for Kafka and SR;
