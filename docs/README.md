@@ -33,13 +33,10 @@ bug in one or the other: fix the code or amend the RFC in the same change.
 Guides:
 
 - [Desktop app](gui-spikes/gpui.md): install and run `kaf desktop`, browse records, inspect lag and compare schemas.
-- [Migrating from kaf 0.2](migrating-from-0.2.md): every intentional behavior change, with the reason.
-- [kaf 0.2 to kaf 1.0 compatibility](compat-0.2.md): every 0.2 command, alias and flag with its
-  status. Generated and verified by `crates/kaf-cli/tests/compat_0_2.rs`.
 - [Broker compatibility](broker-compat.md): what works on which Kafka and Redpanda version.
 - [Performance and footprint](performance.md): numbers, release profile, benchmarks.
 - [kubectl plugin and Krew packaging](krew.md), [releasing](releasing.md) and
   [continuous integration](ci.md).
 
-Background: the [kaf 0.2 audit](kaf-0.2-audit.md) lists every known bug and protocol issue in
-the Go implementation, with the RFC that resolves it.
+The [behavior audit](kaf-audit.md) tracks protocol and correctness findings, their resolutions
+and the tests that guard against regressions.

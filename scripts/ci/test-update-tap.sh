@@ -21,7 +21,7 @@ tap="$tmp/tap"
 branch=package-updates
 git init --quiet --bare --initial-branch="$branch" "$mirror"
 git init --quiet --initial-branch="$branch" "$seed"
-printf '# old Go formula\n' > "$seed/kaf.rb"
+printf '# existing formula\n' > "$seed/kaf.rb"
 printf 'unchanged\n' > "$seed/README.md"
 git -C "$seed" add -- kaf.rb README.md
 git -C "$seed" -c user.name=Tests -c user.email=tests@example.invalid commit -qm seed

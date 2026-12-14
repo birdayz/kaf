@@ -21,7 +21,7 @@ kaf output has two audiences with different needs, and kaf serves both properly:
 The rule that decides between them is whether **stdout is a terminal**, overridable
 with `-o` and `--color`.
 
-## What kaf 0.2 got wrong
+## Output regressions to prevent
 
 - `consume` always pretty-printed JSON values over multiple lines, also into pipes,
   breaking every line-oriented tool.
@@ -119,8 +119,8 @@ orders                                            12 partitions · RF 3 · compa
 | `pretty` | stdout is a TTY | per record: dim metadata line (topic/partition@offset, time, key, header count), headers, then the value: highlighted pretty JSON, text, or a hex dump for binary; `∅ null (tombstone)` marker |
 | `value` | stdout is a pipe | the value only, one record per line; JSON compacted to one line |
 | `jsonl` | | kaf record schema (below), one object per line |
-| `json-each-row` | | exact kaf 0.2 schema, for existing pipelines |
-| `json` | | kaf 0.2 `json` format (one object per line), headers as strings |
+| `json-each-row` | | stable record schema for replay with `produce --input json-each-row` |
+| `json` | | one object per line with headers as strings |
 | `raw` | | value bytes unchanged, followed by the delimiter |
 | `hex`, `base64` | | value encoded, one per line |
 | `--format STR` | | kcat-style template: `%t` topic, `%p` partition, `%o` offset, `%k` key, `%s` value, `%T` timestamp (ms), `%h` headers, `%K`/`%S` key/value length, `\n`, `\t`, `\0` |
@@ -194,6 +194,6 @@ kaf consume events -n 100 --format '%p\t%o\t%k\n' | sort -n | uniq -c
 
 ## Open questions
 
-1. `value` as the piped default (proposed) vs. keeping 0.2's "value on stdout,
+1. `value` as the piped default (proposed) vs. sending "value on stdout,
    metadata on stderr" even when piped.
 2. Digit grouping in TTY tables: always (proposed), or locale-dependent?

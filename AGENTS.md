@@ -4,7 +4,7 @@ kaf 1.0 is a from-scratch Rust rewrite of kaf. Read these before changing anythi
 
 - `docs/README.md` and the RFCs in `docs/rfc/`: the specification. Code follows the
   RFCs; if you must deviate, amend the RFC in the same change and say why.
-- `docs/kaf-0.2-audit.md`: bugs of kaf 0.2 that must not come back. Reference audit
+- `docs/kaf-audit.md`: bugs of kaf 0.2 that must not come back. Reference audit
   IDs (e.g. "audit T1") in code comments and tests where a behavior fixes one.
 
 ## Principles

@@ -1,4 +1,4 @@
-//! kaf 0.2 spellings that clap cannot express directly (docs/compat-0.2.md).
+//! kaf 0.2 spellings that clap cannot express directly (tests/fixtures/compat-0.2.md).
 
 use std::ffi::OsString;
 

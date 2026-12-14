@@ -139,11 +139,10 @@ the first push for unclaimed names. The publishing account must maintain any exi
 2. **Key.** Make a key just for the bot: `ssh-keygen -t ed25519 -C "kaf release bot" -f aur_kaf -N ""`. Paste
    `aur_kaf.pub` into *My Account → SSH Public Key* on the AUR. Add the private key (`aur_kaf`, the whole
    file) as the repository secret `AUR_KEY`; delete the local copy of it.
-3. **The name `kaf-bin` may already be taken**: the AUR has a [kaf-bin](https://aur.archlinux.org/packages/kaf-bin)
-   for the Go versions. If you do not maintain it, ask its maintainer to add you as co-maintainer or to
-   disown it, or file an orphan/adoption request; the package keeps its history and its users, and the new
-   PKGBUILD simply replaces the old one (`pkgver` 1.x is higher than 0.2.x). `kaf-git` and `kaf-desktop-bin`
-   are created by their first push.
+3. **Package ownership.** Check the maintainer of each existing package, including
+   [`kaf-bin`](https://aur.archlinux.org/packages/kaf-bin). If necessary, request co-maintainer
+   access or adoption. Update the existing package with a higher version to preserve its history
+   and upgrade path. The first push creates an unclaimed package.
 4. **Manual fallback** if a package did not publish. After the release is public, on a machine
    with `makepkg` and your key, run the following for the affected package only:
 

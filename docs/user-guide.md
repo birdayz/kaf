@@ -2,9 +2,8 @@
 
 [Install kaf](../README.md#install) · [Connect to a cluster](#add-a-cluster) · [Configuration](#configuration) · [Kubernetes](#kubernetes) · [Terminal UI](#terminal-ui) · [Desktop app](#desktop-app) · [MCP server](#mcp-server)
 
-These examples require [kaf 1.0](../README.md#install). Run `kaf --version` to check which
-version is on your `PATH`. See [release channels](releasing.md#channels) for packaging details.
-For the last Go release, see the [0.2.14 guide](https://github.com/birdayz/kaf/blob/v0.2.14/README.md#usage).
+Run `kaf --version` to check which version is on your `PATH`.
+See [release channels](releasing.md#channels) for packaging details.
 
 ## Working with records
 
@@ -304,7 +303,7 @@ kaf config add generic corp --bootstrap k1:9093 --security-protocol SASL_SSL \
 To import existing settings, use `kaf config import ccloud`, `kaf config import rpk`
 or `kaf config import properties FILE`.
 
-The 0.2 form still works, and `kaf doctor` explains a failing connection:
+To add a local broker directly and check the connection, use `add-cluster` and `doctor`:
 
 <!-- check -->
 ```console
@@ -331,9 +330,9 @@ ok       list_groups            -                 …    … consumer group… v
 
 ## Configuration
 
-The config file is `~/.kaf/config` (YAML). Every kaf 0.2 file loads unchanged; unknown keys
-survive a rewrite. kaf writes it with mode `0600`. `kaf config view` prints it with secrets redacted,
-`kaf config edit` opens it in `$EDITOR` and validates before saving.
+kaf stores its configuration in `~/.kaf/config` (YAML). It creates the file with mode `0600`
+and preserves unknown keys when saving. `kaf config view` redacts secrets.
+`kaf config edit` opens the file in `$EDITOR` and validates it before saving.
 
 <!-- check yaml -->
 ```yaml
@@ -478,7 +477,8 @@ stay read-only. `kaf mcp tools [--allow-write]` shows what an agent would see. S
 | `json`, `jsonl`, `yaml` | The same data as structured output; `jsonl` is one object per line |
 | `tsv`, `name` | Tab-separated rows for `awk` and `cut`; one name per line for `xargs` |
 | `pretty`, `value` | Records: metadata and highlighted value (terminal default); value only, one per line (pipe default) |
-| `raw`, `hex`, `base64`, `json-each-row` | Records: bytes unchanged; encodings; the kaf 0.2 record format |
+| `raw`, `hex`, `base64` | Record values as unchanged bytes, hexadecimal or Base64 |
+| `json-each-row` | One record per line for `kaf produce --input json-each-row` |
 
 Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 general error, 2 usage error,
 3 not found, 4 authentication or authorization failure, 5 partial failure.
@@ -499,9 +499,6 @@ Add the line for your shell to its startup file:
 
 ## Compatibility
 
-- **kaf 0.2:** configs, commands and flags keep working, with the intentional changes listed in
-  [Migrating from kaf 0.2](migrating-from-0.2.md). A table of every 0.2 command and flag
-  with its status, checked by a test, is in [the compatibility table](compat-0.2.md).
 - **Brokers:** developed against Apache Kafka 4.1 and Redpanda. The compatibility matrix covers
   Kafka 2.1 to 3.7 and Redpanda 23.1 and 23.3; the recommended minimum is Kafka 2.4
   ([broker compatibility](broker-compat.md)).

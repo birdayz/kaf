@@ -136,7 +136,7 @@ Decisions made while implementing `crates/kaf-mcp`; they refine the text above.
   `kaf group commit --offset` (kaf-client `OffsetTarget`), `delete_records.before`
   is `kaf topic truncate --before`, `consume.start` is `kaf consume --offset`
   except that `-N` means the last N offsets of each partition (`--tail`) instead of
-  kaf 0.2's `-1`/`-2` aliases. `consume.grep` is a regular expression (as
+  the CLI's `-1`/`-2` aliases. `consume.grep` is a regular expression (as
   `--grep`); `consume.key` reads only the key's partition per the cluster's
   partitioner, like `kaf consume --key`.
 - **consume** stops at 80% of its 10 s deadline and returns what it has with

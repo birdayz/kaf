@@ -1,8 +1,8 @@
-# kaf 0.2 audit
+# Kafka behavior audit
 
-Every behavior of the Go implementation (v0.2.14, sarama v1.43.2) was reviewed against
-the Kafka protocol and what users expect. Each finding links to the RFC that resolves
-it. Claims about sarama were verified in its source.
+The findings below describe the behavior at the time of the audit, not the current release.
+Each row records the protocol or usability issue, the intended behavior and the regression
+checks. Claims about Sarama were verified against its source at v1.43.2.
 
 Status (reviewed 2026-12, see `docs/review-2026-12.md`): **fixed** names the test that proves it
 (`path::test`, paths relative to `crates/`), **partially fixed** and **open** say what is missing.

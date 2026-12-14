@@ -17,7 +17,7 @@ job in `ci.yml` runs `actionlint` and `zizmor`.
 
 ## Documentation site
 
-The site renders the README, user guide, desktop instructions, migration guide, broker matrix and
+The site renders the README, user guide, desktop instructions, broker matrix and
 changelog. Edit those Markdown files rather than the generated HTML. Templates and styles live
 in `site/`. Run these commands from the repository root with [uv](https://docs.astral.sh/uv/).
 The browser check uses `google-chrome` or `chromium` on `PATH`, or Playwright’s own browser

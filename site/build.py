@@ -21,7 +21,6 @@ PAGES = {
     "README.md": ("start.html", "Getting started"),
     "docs/gui-spikes/gpui.md": ("desktop.html", "Desktop app"),
     "docs/user-guide.md": ("guide.html", "User guide"),
-    "docs/migrating-from-0.2.md": ("migration.html", "Migrating from 0.2"),
     "docs/broker-compat.md": ("brokers.html", "Broker compatibility"),
     "CHANGELOG.md": ("changelog.html", "Changelog"),
 }

@@ -8,10 +8,8 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [1.0.0] - 2026-12-14
 
-kaf 1.0 is the first release written in Rust. It reads your existing `~/.kaf/config` and
-accepts the commands from [0.2.14](https://github.com/birdayz/kaf/releases/tag/v0.2.14), the last Go release.
-Before upgrading, check [Migrating from kaf 0.2](https://github.com/birdayz/kaf/blob/v1.0.0/docs/migrating-from-0.2.md)
-for changes to partitioning, templates and piped output.
+kaf 1.0 is the first stable release. The CLI, terminal UI, desktop app and MCP server
+share the cluster profiles in `~/.kaf/config`.
 
 ### Added
 
@@ -58,17 +56,17 @@ for changes to partitioning, templates and piped output.
 - The [quick start](https://github.com/birdayz/kaf/blob/v1.0.0/README.md#quick-start) includes a
   new terminal recording and examples you can run against a local broker.
 - Piped `consume` prints one value per line; on a terminal records are highlighted.
-  `-o json-each-row` keeps the kaf 0.2 schema.
+  Use `-o json-each-row` for replay with `produce --input json-each-row`.
 - Default partitioner is Java's (murmur2), keyless records use a null key and are spread
-  over partitions (audit P1, P3). `--partitioner sarama` reproduces kaf 0.2.
+  over partitions (audit P1, P3). `--partitioner sarama` selects FNV-1a.
 - `topic create` uses broker defaults for partitions and replication (T4).
-- `--template` uses MiniJinja instead of Go templates with sprig.
+- `--template` uses MiniJinja.
 - Destructive commands confirm on a terminal and need `-y` otherwise.
 - Errors go to stderr; usage errors exit 2.
 
 ### Fixed
 
-Highlights from the [kaf 0.2 audit](https://github.com/birdayz/kaf/blob/v1.0.0/docs/kaf-0.2-audit.md):
+Highlights from the behavior audit:
 
 - **Data loss and wrong data**: `topic add-config` reset all other configs, `rm-config` wrote back
   defaults (T1, T2); `group commit` joined the group with a fake member and defaulted to partition 0
@@ -84,8 +82,8 @@ Highlights from the [kaf 0.2 audit](https://github.com/birdayz/kaf/blob/v1.0.0/d
 
 ### Removed
 
-- The Go implementation, `godownloader.sh` and Go templates. `--broker-version` and `version:` in the
-  config are accepted and ignored (the protocol version is negotiated).
+- Manual broker version selection. kaf negotiates the protocol version and ignores
+  `--broker-version` and `version:` in the config.
 
 [Unreleased]: https://github.com/birdayz/kaf/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/birdayz/kaf/releases/tag/v1.0.0

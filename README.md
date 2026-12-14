@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://nerden.de/kaf/">Documentation</a> · <a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="docs/user-guide.md">User guide</a> · <a href="#desktop-app">Desktop app</a> · <a href="docs/migrating-from-0.2.md">Migrating from 0.2</a>
+  <a href="https://nerden.de/kaf/">Documentation</a> · <a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="docs/user-guide.md">User guide</a> · <a href="#desktop-app">Desktop app</a>
 </p>
 
 <p align="center">
@@ -22,26 +22,26 @@
 
 ## Install
 
-kaf 1.0 is the first Rust version. The CLI includes the terminal UI and MCP server.
-The [desktop app](docs/gui-spikes/gpui.md#run-it) is optional. Upgrading from Go? See [Migrating from 0.2](docs/migrating-from-0.2.md).
+The kaf CLI includes the terminal UI and MCP server.
+The [desktop app](docs/gui-spikes/gpui.md#run-it) is optional.
 
 ### Install script
 
-On Linux and macOS, download `kaf-installer.sh` from a [kaf 1.0 release](https://github.com/birdayz/kaf/releases).
-If you only see [0.2.14](https://github.com/birdayz/kaf/releases/tag/v0.2.14), [build from source](#developers) instead.
-Run this in the download directory:
+Install the CLI on Linux (x86_64 or ARM64) or macOS:
 
 ```sh
-sh kaf-installer.sh --version v1.0.0
+curl -fsSL -o kaf-installer.sh https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.sh && sh ./kaf-installer.sh --version v1.0.0
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. To install both the CLI and the desktop app,
-add `--desktop` on Linux x86_64 or macOS.
+Add `~/.local/bin` to your `PATH` if needed. For the CLI and desktop app together,
+[install with `--desktop`](docs/gui-spikes/gpui.md#run-it) on Linux x86_64 or macOS.
 
 On Windows x86_64, if your PowerShell execution policy allows unsigned scripts from the web,
-download `kaf-installer.ps1` from the same release and run `.\kaf-installer.ps1 -Version v1.0.0`.
+download [`kaf-installer.ps1`](https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.ps1)
+and run `.\kaf-installer.ps1 -Version v1.0.0`. Open a new PowerShell window to use `kaf`.
 
-Otherwise, download `kaf_v1.0.0_windows_amd64.zip` and `SHA256SUMS` from the same release.
+Otherwise, download [the ZIP](https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf_v1.0.0_windows_amd64.zip)
+and [`SHA256SUMS`](https://github.com/birdayz/kaf/releases/download/v1.0.0/SHA256SUMS).
 In that directory, paste this block into PowerShell to verify and extract the ZIP without
 running a script or changing your policy:
 
@@ -73,7 +73,7 @@ for signature and provenance checks.
 | Arch Linux ([AUR](https://aur.archlinux.org/packages/kaf-bin)) | `yay -S kaf-bin` |
 | macOS or Linux ([Homebrew tap](https://github.com/birdayz/homebrew-kaf)) | `brew install birdayz/kaf/kaf` |
 
-Run `kaf --version`. If a package still supplies 0.2, use the [installer](#install-script) or build from source.
+Run `kaf --version` to check the installed version.
 
 ### Developers
 
@@ -84,7 +84,7 @@ For the desktop app, [install both executables together](docs/gui-spikes/gpui.md
 cargo install --git https://github.com/birdayz/kaf --locked kaf
 ```
 
-Check that `kaf --version` shows 1.0. If it still shows 0.2, put Cargo’s bin directory
+If `kaf --version` shows a different installation, put Cargo’s bin directory
 (normally `~/.cargo/bin`) first on your `PATH`.
 
 ## Quick start

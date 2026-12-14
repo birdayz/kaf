@@ -11,8 +11,9 @@ from playwright.sync_api import expect, sync_playwright
 
 from build import OUT as OUTPUT, ROOT, render
 
-PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "migration.html", "brokers.html", "changelog.html"}
-INSTALL = "sh kaf-installer.sh --version v1.0.0"
+PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "brokers.html", "changelog.html"}
+SH_INSTALLER = "https://github.com/birdayz/kaf/releases/download/v1.0.0/kaf-installer.sh"
+INSTALL = f"curl -fsSL -o kaf-installer.sh {SH_INSTALLER} && sh ./kaf-installer.sh --version v1.0.0"
 WINDOWS_INSTALL = r"""& {
     $ErrorActionPreference = 'Stop'
     $zip = 'kaf_v1.0.0_windows_amd64.zip'
@@ -49,21 +50,22 @@ def check_generator():
     html = render("CHANGELOG.md", """# Changelog
 ## [Unreleased]
 ### Changed
-## [1.0.0] - UNRELEASED
-## [1.0.0-rc.1] - 2027-01-15
+## [1.1.0] - UNRELEASED
+## [1.1.0-rc.1] - 2027-01-15
 ### Changed
-## [0.2.14] - 2026-01-15
+## [1.0.0] - 2026-12-14
 
 [Unreleased]: https://example.org/future
-[1.0.0]: https://example.org/planned
-[1.0.0-rc.1]: https://example.org/tag
-[0.2.14]: https://example.org/stable
+[1.1.0]: https://example.org/planned
+[1.1.0-rc.1]: https://example.org/tag
+[1.0.0]: https://example.org/stable
 """, index)
     assert 'href="https://example.org/tag"' in html and "example.org/future" not in html
     assert 'href="https://example.org/stable"' in html and "example.org/planned" not in html
-    assert [i["title"] for i in index if V1.match(i["title"])] == ["1.0.0 - UNRELEASED"]
-    assert index[4]["title"] == "1.0.0-rc.1 - 2027-01-15"
-    assert index[4]["url"] == "changelog.html#100-rc1---2027-01-15"
+    assert [i["title"] for i in index if V1.match(i["title"])] == ["1.0.0 - 2026-12-14"]
+    assert index[3]["title"] == "1.1.0 - UNRELEASED"
+    assert index[4]["title"] == "1.1.0-rc.1 - 2027-01-15"
+    assert index[4]["url"] == "changelog.html#110-rc1---2027-01-15"
     assert [i["url"] for i in index if i["title"] == "Changed"] == [
         "changelog.html#changed", "changelog.html#changed-1"
     ]
@@ -142,8 +144,8 @@ def check_articles(page, url):
     assert set(gallery) == sources
     assert {p.name for p in OUTPUT.glob("gpui-*.png")} == sources
     expect(page.locator("article")).not_to_contain_text("Historical performance and design notes")
-    page.goto(url + "migration.html")
-    expect(page.locator("td").filter(has_text="--acks leader")).to_contain_text("--acks none (both disable idempotence)")
+    page.goto(url + "guide.html#consumer-groups")
+    expect(page.locator("article")).to_contain_text("Lag is measured against the last stable offset.")
     page.goto(url + "changelog.html")
     expect(page.locator("#unreleased")).to_be_visible()
     expect(page.locator("h2").filter(has_text=V1)).to_be_visible()
@@ -180,8 +182,8 @@ def check_home(page, url):
             expect(page.locator('#desktop a[href="desktop.html"] code')).to_have_text("kaf desktop --synthetic")
             expect(page.locator('#desktop img[src="gpui-messages-chips-dark.png"]')).to_be_visible()
     expect(page.locator('.install a[href="desktop.html#run-it"]')).to_have_text("Desktop app")
-    expect(page.locator(".install")).to_contain_text("Install kaf 1.0")
-    expect(page.locator(".install a").first).to_have_attribute("href", "https://github.com/birdayz/kaf/releases")
+    expect(page.locator(".install h2")).to_have_text("Install kaf 1.0.0")
+    expect(page.locator(".install a").first).to_have_attribute("href", SH_INSTALLER)
     expect(page.locator(".install")).not_to_contain_text("cargo install")
     copy(page, page.locator(".install"), INSTALL)
     check_theme(page, "dark")
@@ -286,7 +288,7 @@ def check_search(page, url):
     page.get_by_role("button", name="Search docs").click()
     expect(page.get_by_role("dialog")).to_be_visible()
     expect(query).to_be_focused()
-    query.fill("groups")
+    query.fill("cluster")
     assert len(requests) == 2
     for key in ("ArrowDown", "ArrowUp"):
         page.keyboard.press(key)
@@ -294,14 +296,14 @@ def check_search(page, url):
     page.keyboard.press("ArrowDown")
     page.keyboard.press("ArrowDown")
     expect(results.nth(1)).to_be_focused()
-    expect(results.first).to_have_attribute("href", "guide.html#consumer-groups")
-    expect(results.first).to_contain_text("Consumer groups", use_inner_text=True)
-    expect(results.first.locator("small")).to_have_text("User guide")
-    expect(results.nth(1)).to_have_attribute("href", "migration.html#consumer-groups")
-    expect(results.nth(1)).to_contain_text("Consumer groups", use_inner_text=True)
-    expect(results.nth(1).locator("small")).to_have_text("Migrating from 0.2")
+    expect(results.first).to_have_attribute("href", "desktop.html#connect-to-a-cluster")
+    expect(results.first).to_contain_text("Connect to a cluster", use_inner_text=True)
+    expect(results.first.locator("small")).to_have_text("Desktop app")
+    expect(results.nth(1)).to_have_attribute("href", "guide.html#add-a-cluster")
+    expect(results.nth(1)).to_contain_text("Add a cluster", use_inner_text=True)
+    expect(results.nth(1).locator("small")).to_have_text("User guide")
     page.keyboard.press("Enter")
-    page.wait_for_url(url + "migration.html#consumer-groups")
+    page.wait_for_url(url + "guide.html#add-a-cluster")
     expect(page.locator("dialog")).to_be_hidden()
 
 
