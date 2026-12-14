@@ -1098,18 +1098,15 @@ impl KafApp {
         match self.bench {
             Bench::None => {}
             Bench::Startup => {
+                let perf = self.perf.borrow();
                 eprintln!(
-                    "bench startup: first_paint_ms={:.0} records={} load_ms={} rss_mib={:.0} buffer_mib={:.0}",
-                    self.perf
-                        .borrow()
-                        .first_paint
-                        .unwrap_or_default()
-                        .as_secs_f64()
-                        * 1000.0,
+                    "bench startup: first_paint_ms={:.0} records={} load_ms={} rss_mib={:.0} buffer_mib={:.0} frames={}",
+                    perf.first_paint.unwrap_or_default().as_secs_f64() * 1000.0,
                     m.store.len(),
                     m.load_time.unwrap_or_default().as_millis(),
                     rss_bytes() as f64 / 1048576.0,
                     m.store.heap_bytes() as f64 / 1048576.0,
+                    perf.frames,
                 );
                 self.bench = Bench::None;
                 cx.quit();
