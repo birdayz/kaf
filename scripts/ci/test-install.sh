@@ -69,12 +69,42 @@ run() {
 EXTRA_ENV=()
 rm -rf "${work:?}/home"; mkdir -p "$work/home"
 
-# The README pipeline, with the version and download location set to the fixture.
-curl -fsSL "$base/kaf-installer.sh" | env -i PATH="$work/shims:$PATH" HOME="$work/home" \
-  KAF_VERSION=$tag KAF_BASE_URL="$base" KAF_INSTALL_DIR="$work/home/pipe" "${INSTALL_SHELL:-sh}" \
-  > "$work/out.log" 2>&1 || fail "piped install failed"
-[ "$("$work/home/pipe/kaf" --version)" = "kaf 9.9.9 (linux-amd64)" ] || fail "wrong binary from pipe"
-ok "curl | sh"
+# Exercise the quick installs without pinning a version. Only GitHub's latest
+# redirect is simulated; curl still downloads the script and assets over HTTP.
+mkdir "$work/pipe"
+cat > "$work/pipe/curl" << 'EOF'
+#!/bin/sh
+case "$*" in
+  *"-w %{url_effective} https://github.com/birdayz/kaf/releases/latest")
+    printf 'https://github.com/birdayz/kaf/releases/tag/%s' "$FIXTURE_TAG"
+    touch "$HOME/resolved-latest" ;;
+  *) exec "$REAL_CURL" "$@" ;;
+esac
+EOF
+chmod +x "$work/pipe/curl"
+real_curl=$(command -v curl)
+pipe_install() {
+  local home="$work/$1"
+  shift
+  mkdir "$home"
+  curl -fsSL "$base/kaf-installer.sh" | env -i PATH="$work/pipe:$work/shims:$PATH" HOME="$home" \
+    FIXTURE_TAG="$tag" REAL_CURL="$real_curl" KAF_BASE_URL="$base" KAF_INSTALL_DIR="$home/bin" \
+    "${INSTALL_SHELL:-sh}" "$@" > "$work/out.log" 2>&1 || fail "piped install failed"
+  [ -f "$home/resolved-latest" ] || fail "skipped latest release lookup"
+  [ "$("$home/bin/kaf" --version)" = "kaf 9.9.9 (linux-amd64)" ] || fail "wrong binary from pipe"
+}
+pipe_install cli
+[ ! -e "$work/cli/bin/kaf-desktop" ] || fail "unexpected desktop install"
+pipe_install desktop -s -- --desktop
+[ "$("$work/desktop/bin/kaf-desktop" --version)" = "kaf-desktop 9.9.9" ] || fail "wrong desktop binary"
+ok "curl | sh resolves latest for CLI and --desktop"
+
+# Scripted installs use Bash with pipefail to propagate curl's HTTP error.
+status=0
+KAF_INSTALL_DIR="$work/missing" bash -eo pipefail -c 'curl -fsSL "$1/kaf-installer.sh" | sh' _ "$base/missing" \
+  > "$work/out.log" 2>&1 || status=$?
+[ "$status" = 22 ] && [ ! -e "$work/missing/kaf" ] || fail "failed download returned $status"
+ok "scripted install reports download failure"
 
 # 1. CLI, explicit version and directory (Linux x86_64)
 run --version $tag --install-dir "$work/home/bin" || fail "install failed"

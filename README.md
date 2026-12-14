@@ -28,14 +28,14 @@
 curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh
 ```
 
-[Install the desktop app too](docs/gui-spikes/gpui.md#run-it) on Linux x86_64 or macOS.
+[Desktop app](docs/gui-spikes/gpui.md#run-it) · [Use `pipefail` in Bash scripts](docs/releasing.md#scripted-installs)
 
 ### Windows
 
 Run in PowerShell on Windows x86_64:
 
 ```powershell
-irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex
+& { irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex }
 ```
 
 Open a new PowerShell window to use `kaf`. [Install from ZIP](docs/user-guide.md#windows-zip-installation) · [Verify downloads](docs/releasing.md#verifying-a-download)

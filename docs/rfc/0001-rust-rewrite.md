@@ -53,9 +53,11 @@ These are requirements, not aspirations. Reviews should reject changes that viol
 3. **kubectl-like verbs and nouns.** `kaf topics`, `kaf topic describe X`,
    `kaf groups`, `kaf group describe X`, `kaf config use-cluster X`.
 4. **Unix pipes are first class.** `produce` reads stdin, `consume` writes stdout,
-   diagnostics go to stderr, `json-each-row` round-trips between them.
+   diagnostics go to stderr. `produce --input jsonl` accepts the output of
+   `consume -o jsonl`. Use `consume --exact -o jsonl` for original bytes.
 5. **Human output by default, machine output on request.** Every listing/describe
-   command supports `-o table|json|yaml` (plus `json-each-row` for records).
+   command supports `-o table|json|yaml` (plus `jsonl` and the compatibility format
+   `json-each-row` for records).
 6. **Fast.** Startup under 20 ms; `kaf topics` on a local broker under 100 ms.
    Single static CLI binary, no runtime dependencies, no JVM, no C toolchain to build.
    Measurements, the release profile and how to reproduce them: [performance](../performance.md).

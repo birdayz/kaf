@@ -18,6 +18,8 @@ The installer puts the CLI in `~/.local/bin`. Add this directory to your `PATH` 
 On Linux it installs an AppImage and a menu entry. On macOS it installs `Kaf.app` in
 `~/Applications`. There is no Windows desktop package.
 
+In Bash scripts, [enable `pipefail`](../releasing.md#scripted-installs) to catch download failures.
+
 Run `kaf desktop --help` for launch options.
 
 Open the sample `orders` topic without a broker:

@@ -13,7 +13,7 @@ from build import OUT as OUTPUT, ROOT, render
 
 PAGES = {"index.html", "start.html", "guide.html", "desktop.html", "brokers.html", "changelog.html"}
 INSTALL = "curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh"
-WINDOWS_INSTALL = "irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex"
+WINDOWS_INSTALL = "& { irm https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.ps1 | iex }"
 WINDOWS_ZIP = r"""& {
     $ErrorActionPreference = 'Stop'
     $zip = 'kaf_v1.0.0_windows_amd64.zip'

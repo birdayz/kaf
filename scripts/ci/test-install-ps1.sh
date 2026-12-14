@@ -199,7 +199,15 @@ EOF
 latest_pid=$!
 for _ in $(seq 50); do [ -s "$work/latest.port" ] && break; sleep 0.1; done
 [ -s "$work/latest.port" ] || fail "redirect server did not start"
-out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" KAF_INSTALL_DIR="$ps_work/latest" run_ps "irm $KAF_BASE_URL/kaf-installer.ps1 | iex") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
+out=$(KAF_LATEST_URL="http://127.0.0.1:$(cat "$work/latest.port")/releases/latest" KAF_INSTALL_DIR="$ps_work/latest" run_ps "
+  \$repo = 'example/project'
+  \$ErrorActionPreference = 'Continue'
+  \$ProgressPreference = 'Continue'
+  & { irm $KAF_BASE_URL/kaf-installer.ps1 | iex }
+  if (\$repo -ne 'example/project' -or \$ErrorActionPreference -ne 'Continue' -or \$ProgressPreference -ne 'Continue') {
+    throw 'installer changed the calling session'
+  }
+") || { echo "$out" | head -c 1500; fail "install without -Version failed"; }
 kill "$latest_pid" 2> /dev/null || true
 latest_pid=""
 grep -q "kaf $tag for windows" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "latest tag not resolved"; }

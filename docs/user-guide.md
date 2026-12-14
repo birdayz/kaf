@@ -89,13 +89,15 @@ different layout, add `--ignore-partition`. Decoded keys and values are re-encod
 change the key bytes used for compaction and partitioning. For example, replaying Protobuf
 records from early Rust builds can move message indexes from the key into its schema header.
 
-To copy the original key, value and header bytes without decoding, create a destination
-with the same number of partitions:
+To copy committed records without decoding, use a destination with the same partition count
+and a byte-preserving pipe. On Windows, use PowerShell 7.4 or newer or `cmd.exe`. Older
+PowerShell versions can change non-ASCII text. In Bash scripts, use `set -o pipefail` to
+detect errors on either side of the pipe. A failed copy can leave partial results.
 
 <!-- check replay -->
 ```console
 $ kaf topic create orders-copy -p 3
-$ kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl
+$ kaf consume orders --read-committed --exact -o jsonl | kaf produce orders-copy --input jsonl
 ```
 
 Commands that delete or overwrite ask for confirmation on a terminal and refuse to run
@@ -478,7 +480,7 @@ stay read-only. `kaf mcp tools [--allow-write]` shows what an agent would see. S
 | `tsv`, `name` | Tab-separated rows for `awk` and `cut`; one name per line for `xargs` |
 | `pretty`, `value` | Records: metadata and highlighted value (terminal default); value only, one per line (pipe default) |
 | `raw`, `hex`, `base64` | Record values as unchanged bytes, hexadecimal or Base64 |
-| `json-each-row` | One record per line without schema or masking metadata. To copy original bytes, use [JSONL with `--exact`](#pipelines). |
+| `json-each-row` | One record per line without schema or masking metadata. For byte copies, see [the `consume --exact` pipeline](#pipelines). |
 
 Also `--columns`, `--sort`, `--no-headers`. Exit codes: 0 success, 1 general error, 2 usage error,
 3 not found, 4 authentication or authorization failure, 5 partial failure.

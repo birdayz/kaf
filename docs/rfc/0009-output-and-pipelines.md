@@ -119,7 +119,7 @@ orders                                            12 partitions · RF 3 · compa
 | `pretty` | stdout is a TTY | per record: dim metadata line (topic/partition@offset, time, key, header count), headers, then the value: highlighted pretty JSON, text, or a hex dump for binary; `∅ null (tombstone)` marker |
 | `value` | stdout is a pipe | the value only, one record per line; JSON compacted to one line |
 | `jsonl` | | kaf record schema (below), one object per line |
-| `json-each-row` | | compatibility format without schema or masking metadata. Use `--exact -o jsonl` to copy original bytes |
+| `json-each-row` | | compatibility format without schema or masking metadata |
 | `json` | | one object per line with headers as strings |
 | `raw` | | value bytes unchanged, followed by the delimiter |
 | `hex`, `base64` | | value encoded, one per line |
@@ -147,8 +147,9 @@ orders                                            12 partitions · RF 3 · compa
   `utf8` or `base64` and tells which. An unencoded `null` means a missing key,
   tombstone or null header. With `*_encoding: "json"`, `null` is a JSON document
   (including a schema-decoded null), not a tombstone. `""` means empty.
-- `--exact` never embeds JSON: values are the original bytes as `utf8`/`base64`
-  strings, for byte-exact copies (embedded JSON is re-serialized compactly on produce).
+- `consume --exact -o jsonl` never embeds JSON: values are the original bytes as
+  `utf8`/`base64` strings. For keyed copies, use `kaf consume T --key K --exact -o jsonl`;
+  `query` does not accept `--exact`. Use a [byte-preserving pipe](../user-guide.md#pipelines).
 - `value_schema`/`key_schema` (RFC 0005) let produce re-encode decoded values with
   the same schema.
 
@@ -175,7 +176,7 @@ Input formats (`--input`):
 
 ```sh
 kaf consume orders -o jsonl | jq -c 'select(.value.amount > 100)' | kaf produce big-orders --input jsonl
-kaf consume orders -c prod -o jsonl --exact | kaf produce orders -c staging --input jsonl
+kaf consume orders -c prod --read-committed -o jsonl --exact | kaf produce orders -c staging --input jsonl
 kaf consume logs -f | grep -i error                       # one value per line
 kaf topics -o name | grep '^tmp-' | xargs -n1 kaf topic delete -y
 kaf groups -o jsonl | jq -r 'select(.lag > 10000) | .name'

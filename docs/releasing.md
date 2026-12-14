@@ -97,10 +97,24 @@ gh attestation verify kaf_vX.Y.Z_linux_amd64.tar.gz --repo birdayz/kaf
 (`--require-signature` makes that mandatory). The container image is signed with cosign as well:
 `cosign verify ghcr.io/birdayz/kaf:X.Y.Z --certificate-identity-regexp '^https://github.com/birdayz/kaf/.github/workflows/publish.yml@' --certificate-oidc-issuer https://token.actions.githubusercontent.com`.
 
+### Scripted installs
+
+The [quick install](../README.md#install) is for an interactive terminal. For Bash scripts
+and CI, enable `pipefail` so a failed download fails the pipeline even if `sh` receives
+no input. Check the exit status before continuing.
+
+```bash
+set -eo pipefail
+curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh | sh
+```
+
 ## Cutting a release
 
 1. Set `workspace.package.version` in `Cargo.toml` to `X.Y.Z`; move the `[Unreleased]` notes of
-   `CHANGELOG.md` under `## [X.Y.Z] - DATE`. Commit. (CI's `packaging` and `ci` workflows must be green.)
+   `CHANGELOG.md` under `## [X.Y.Z] - DATE`. For stable releases, update the
+   [Windows ZIP instructions](user-guide.md#windows-zip-installation) (both links and the ZIP
+   filename) and the expected ZIP command in [the browser tests](../site/test.py) before
+   tagging. Commit and wait for CI, Packaging and the Pages build to pass.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. `.github/workflows/release.yml`: `plan` checks that the tag, CLI and desktop versions and changelog agree;
    `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts. The Windows job installs
@@ -183,8 +197,7 @@ execution policy in both PowerShell versions. None of these checks publishes a p
 After publishing a stable release, test the [CLI](../README.md#install) and
 [desktop](gui-spikes/gpui.md#run-it) commands against the public downloads. They use
 `releases/latest/download`. The homepage copies the Linux and macOS command from the README.
-Update the [Windows ZIP instructions](user-guide.md#windows-zip-installation) (both download
-links and the filename) and the expected ZIP command in [the browser tests](../site/test.py).
+Verify the ZIP and checksum links in the [user guide](user-guide.md#windows-zip-installation).
 [Rebuild and test the site](ci.md#documentation-site) to check the copy buttons.
 For prereleases, use versioned URLs and pass the tag with `--version` or `-Version`.
 

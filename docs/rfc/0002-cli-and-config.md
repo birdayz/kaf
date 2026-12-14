@@ -94,9 +94,9 @@ summarize the current CLI contract.
 | `--proto-include/--proto-exclude/--proto-type/--key-proto-type` | compiled with protox, no protoc needed |
 | `--decode-msgpack` | alias of `--value-format msgpack` |
 | `--key K`, `--grep RE` | filters; `kaf query` is shorthand for these |
-| `--value-format/--key-format auto\|string\|json\|avro\|protobuf\|msgpack\|hex\|base64` | `auto` uses SR wire-format detection |
+| `--value-format/--key-format auto\|string\|json\|avro\|protobuf\|json-schema\|msgpack` | `auto` uses SR wire-format detection. For encoded output use `-o hex` or `-o base64` |
 | `produce T` | stdin, one record per line; the `Sent record to partition P at offset O.` summary is printed to stderr only on a terminal (stdout is data, RFC 0009) |
-| `-k`, `--raw-key`, `-H`, `-n/--repeat`, `-p`, `--partitioner`, `--timestamp`, `--input-mode line\|full`, `--input default\|hex\|json-each-row`, `--line-length-limit`, `--avro-schema-id`, `--avro-key-schema-id`, proto flags | |
+| `-k`, `--raw-key`, `-H`, `-n/--repeat`, `-p`, `--partitioner`, `--timestamp`, `--input-mode line\|full`, `--input lines\|jsonl\|hex\|base64`, `--line-length-limit`, `--avro-schema-id`, `--avro-key-schema-id`, proto flags | |
 | default partitioner | `java` by default; a null key uses sticky partitioning (audit P1). Named partitioners include `sarama` (FNV-1a with Sarama sign handling); the default is configurable per cluster (RFC 0006) |
 | `--tombstone`, `--null-key` | audit P2 |
 | `--template` | MiniJinja: `{{ i }}`, `uuid()`, `now()`, `rand_int(a,b)`, `env("X")`, filters; a leading-dot variable expression (`{{ .i }}`) fails with a hint naming the MiniJinja spelling |
