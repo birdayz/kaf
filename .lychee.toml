@@ -15,6 +15,5 @@ exclude = [
   '^https://github\.com/birdayz/kaf/releases/',
   # Pages that exist only after the first release or when the repository is public.
   '^https://github\.com/birdayz/kaf/actions/workflows/',
-  '^https://github\.com/birdayz/homebrew-tap',
   '^https://ghcr\.io/',
 ]

@@ -1,9 +1,9 @@
 # kubectl plugin and Krew packaging
 
 kaf is also a kubectl plugin: the same binary, invoked as `kubectl-kaf`, runs as
-`kubectl kaf ...` (RFC 0007, "kubectl plugin"). The release workflow (docs/releasing.md) builds these archives and the `krew` job of
-`publish.yml` runs the krew-release-bot on the manifest once a release is published.
-Nothing is published yet; this describes how the plugin behaves and how to package and test it.
+`kubectl kaf ...` (RFC 0007, "kubectl plugin"). With the CLI installed, put a link
+named `kubectl-kaf` on your `PATH`. On Linux and macOS the kaf installer can
+create it for you with `--kubectl-plugin`.
 
 ## Behavior
 
@@ -44,11 +44,18 @@ Saved entries (`kubectl kaf config add k8s ...`) work as usual with `-c`.
 
 ## Packaging
 
-`packaging/krew/kaf.yaml` is the plugin manifest in the format of the
-[krew-release-bot](https://github.com/rajatjindal/krew-release-bot): on each GitHub
-release it substitutes the version, archive URLs and checksums and opens a pull
-request against [krew-index](https://github.com/kubernetes-sigs/krew-index).
-Requirements for the release archives:
+Each [release](releasing.md) includes `kaf.yaml`, a plugin manifest with the tag,
+archive URLs and SHA-256 checksums for that release. The source file
+`packaging/krew/kaf.yaml` is a template, not an installable manifest.
+
+For the first submission, the plugin author must open a pull request against
+[krew-index](https://github.com/kubernetes-sigs/krew-index) adding the release
+asset as `plugins/kaf.yaml`. Follow the [submission guide](https://krew.sigs.k8s.io/docs/developer-guide/release/new-plugin/)
+and sign the Kubernetes CLA. Until the plugin is listed, the `krew` job reports
+this manual step. For subsequent stable releases, [krew-release-bot](https://github.com/rajatjindal/krew-release-bot)
+opens the update pull request using the same template.
+
+The manifest installs these files from the CLI archives:
 
 | Platform | Archive | Contents |
 |----------|---------|----------|
@@ -62,21 +69,21 @@ build. The Krew index requires a license, a homepage, a short description of at
 most 80 characters, and archives that are served over HTTPS with a stable
 checksum.
 
-## Testing a build locally (nothing is published)
+## Test a published manifest
+
+Use a temporary Krew installation to try a release before the index lists it.
+This needs kubectl, Krew and the GitHub CLI. Run it in a shell where
+`kubectl krew version` works.
 
 ```sh
-cargo build --release -p kaf
-tar -czf /tmp/kaf.tar.gz -C target/release kaf -C ../.. LICENSE
-sha256sum /tmp/kaf.tar.gz
-
-# A manifest for this archive: the template with the placeholders filled in.
-sed -e 's/{{ .TagName }}/v1.0.0-local/' packaging/krew/kaf.yaml >/tmp/kaf-krew.yaml
-# (replace the {{addURIAndSha ...}} lines by `uri: file:///tmp/kaf.tar.gz` and `sha256: <sum>`,
-#  and keep only your platform)
-kubectl krew install --manifest=/tmp/kaf-krew.yaml --archive=/tmp/kaf.tar.gz
-kubectl kaf --help
-kubectl krew uninstall kaf
+(
+  set -e
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  export KREW_ROOT="$work/krew"
+  export PATH="$KREW_ROOT/bin:$PATH"
+  gh release download v1.0.0 --repo birdayz/kaf --pattern kaf.yaml --dir "$work"
+  kubectl krew install --manifest="$work/kaf.yaml"
+  kubectl kaf --help
+)
 ```
-
-Without Krew, any executable called `kubectl-kaf` on the `PATH` works:
-`ln -s "$(command -v kaf)" ~/bin/kubectl-kaf`.

@@ -1,4 +1,4 @@
-# Homebrew cask for the tap birdayz/homebrew-tap (Casks/kaf-desktop.rb): the kaf desktop app.
+# Homebrew cask for the tap birdayz/homebrew-kaf (Casks/kaf-desktop.rb): the kaf desktop app.
 # Rendered by `cargo run -p xtask -- render` on every release; do not edit the rendered file.
 cask "kaf-desktop" do
   version "@VERSION@"
@@ -9,14 +9,14 @@ cask "kaf-desktop" do
   desc "Explore Kafka topics, consumer groups and schemas"
   homepage "https://github.com/birdayz/kaf"
 
-  depends_on macos: ">= :big_sur"
+  depends_on macos: :big_sur
 
   app "Kaf.app"
 
   caveats <<~EOS
     The app is not notarized yet. If macOS refuses to open it, run:
       xattr -dr com.apple.quarantine /Applications/Kaf.app
-    The command line tool is a separate formula: brew install birdayz/tap/kaf
+    The command line tool is a separate formula: brew install birdayz/kaf/kaf
   EOS
 
   # ~/.kaf/config is shared with the command line tool and is left alone.

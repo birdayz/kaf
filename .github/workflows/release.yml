@@ -162,10 +162,21 @@ jobs:
           [ -f "$exe.exe" ] && exe="$exe.exe"
           cargo run --locked -q -p xtask -- package --tag "$TAG" --target "$TARGET" --bin "$exe" --out dist
 
+      - name: Install Windows archive with PowerShell 5.1 and 7
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 scripts/ci/test-windows-archive.py "$TAG" "target/$TARGET/release/kaf.exe"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: archive-${{ matrix.name }}
-          path: dist/kaf_*
+          path: |
+            dist/kaf_*.zip
+            dist/kaf_*.tar.gz
           if-no-files-found: error
 
   # The desktop app for Linux: built in Ubuntu 22.04 (glibc 2.35) and packed as an AppImage
@@ -189,6 +200,10 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: packaging/desktop/linux/check-appimage.sh "dist/kaf-desktop_${TAG}_linux_amd64.AppImage"
+      - name: Launch the AppImage with Xvfb and software Vulkan
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: scripts/ci/test-appimage.sh "dist/kaf-desktop_${TAG}_linux_amd64.AppImage"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-linux
@@ -245,6 +260,10 @@ jobs:
           APPLE_TEAM_ID: ${{ env.PUBLISH == 'true' && secrets.APPLE_TEAM_ID || '' }}
           APPLE_APP_PASSWORD: ${{ env.PUBLISH == 'true' && secrets.APPLE_APP_PASSWORD || '' }}
         run: packaging/desktop/macos/build-app.sh
+      - name: Mount and check the universal release app
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: scripts/ci/test-macos-app.sh dist "$TAG"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-macos
@@ -282,6 +301,7 @@ jobs:
             [ -s "dist/$file" ] || { echo "::error::missing desktop artifact $file"; exit 1; }
           done
           cargo run --locked -q -p xtask -- render --tag "$TAG" --dist dist --out dist --repo .
+          python3 scripts/ci/check-krew.py dist/kaf.yaml --release "$TAG" dist/SHA256SUMS
           {
             cargo run --locked -q -p xtask -- changelog --version "$VERSION"
             echo
@@ -323,4 +343,4 @@ jobs:
           gh release create "$TAG" --draft --verify-tag $flags \
             --title "kaf $VERSION" --notes-file dist/notes.md \
             dist/kaf_* dist/kaf-desktop_* dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/kaf.rb dist/kaf-desktop.rb \
-            dist/kaf-bin.PKGBUILD dist/kaf-desktop-bin.PKGBUILD dist/kaf-installer.sh dist/kaf-installer.ps1
+            dist/kaf-bin.PKGBUILD dist/kaf-desktop-bin.PKGBUILD dist/kaf.yaml dist/kaf-installer.sh dist/kaf-installer.ps1

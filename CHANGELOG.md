@@ -6,16 +6,12 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
-### Changed
-
-- README rewritten; its examples are run against a broker by `scripts/check-readme.py`. The kaf 0.2
-  recording (`asciicinema.gif`) is replaced by a recording of kaf 1.0 (`docs/img/kaf-demo.gif`).
-
-## [1.0.0] - UNRELEASED
+## [1.0.0] - 2026-12-14
 
 kaf 1.0 is the first release written in Rust. It reads your existing `~/.kaf/config` and
 accepts the commands from [0.2.14](https://github.com/birdayz/kaf/releases/tag/v0.2.14), the last Go release.
-See [Migrating from kaf 0.2](docs/migrating-from-0.2.md) for changes to partitioning, pipelines and scripts.
+Before upgrading, check [Migrating from kaf 0.2](https://github.com/birdayz/kaf/blob/v1.0.0/docs/migrating-from-0.2.md)
+for changes to partitioning, templates and piped output.
 
 ### Added
 
@@ -24,8 +20,8 @@ See [Migrating from kaf 0.2](docs/migrating-from-0.2.md) for changes to partitio
   themes and icon sets. `kaf ui --demo` needs no cluster.
 - **Desktop app**: `kaf desktop` opens the native GPUI app. Browse messages, produce records,
   compare schema versions and inspect consumer lag. `kaf desktop --synthetic` needs no cluster.
-  Install the optional companion with the 1.0 installer’s `--desktop` flag on Linux x86_64
-  (AppImage) or macOS (universal DMG). The CLI works without it.
+  Install the companion with `sh kaf-installer.sh --desktop` on Linux x86_64 (AppImage) or
+  macOS (universal DMG). The macOS app is unsigned. The CLI works without it.
 - **MCP server**: `kaf mcp` for Claude, Cursor, VS Code and other agents; read-only by
   default, write and admin tiers, dry-runs, audit log, `kaf mcp install <client>`.
 - **Cloud onboarding**: `kaf config add` (wizard) and `add confluent|redpanda|msk|eventhubs|generic|k8s`;
@@ -34,10 +30,11 @@ See [Migrating from kaf 0.2](docs/migrating-from-0.2.md) for changes to partitio
   credential chain), SCRAM and mutual TLS.
 - **Kubernetes**: discovery of Strimzi, Redpanda Operator, Confluent for Kubernetes and plain
   Services (`kaf k8s ls`); built-in tunnel through the Kubernetes API, no port-forward; the
-  `kubectl kaf` plugin ([Krew](docs/krew.md)). Also `--via ssh://...` and `--via socks5://...`.
+  `kubectl kaf` plugin ([installation](https://github.com/birdayz/kaf/blob/v1.0.0/docs/krew.md)).
+  Also `--via ssh://...` and `--via socks5://...`.
 - **Schema Registry** (Confluent and Redpanda): `kaf schemas`, `kaf schema ls|describe|versions|get|register|check|diff|compat|mode|delete|contexts|for-topic|export|import`;
-  Avro, Protobuf and JSON Schema decoding and encoding with prefix, GUID and header-based IDs and
-  contexts.
+  Read and write Avro, Protobuf and JSON Schema records in the CLI, terminal UI and desktop app.
+  Keys and values can use different formats. kaf supports numeric IDs, GUIDs and named contexts.
 - `kaf doctor`: step-by-step connectivity diagnosis (DNS, TCP, TLS, ApiVersions, SASL, metadata,
   advertised listeners, permissions, Schema Registry) with concrete hints.
 - Output for data commands: `-o table|wide|tsv|name|json|jsonl|yaml`, `--no-headers`, `--color`;
@@ -53,11 +50,13 @@ See [Migrating from kaf 0.2](docs/migrating-from-0.2.md) for changes to partitio
 - **Shell completion** with cluster, topic and group names (bash, zsh, fish, PowerShell, elvish),
   man pages (`man kaf`, `man kaf-topic`, ...) and `--help` examples for the main commands.
 - **Distribution**: static Linux binaries (x86_64, aarch64), a universal macOS binary and a Windows
-  build; install scripts, Homebrew tap, AUR `kaf-bin`, Krew, `cargo binstall`, and a container image
-  (`ghcr.io/birdayz/kaf`, distroless, non-root).
+  x86_64 build. Download `kaf-installer.sh` (Linux and macOS) or `kaf-installer.ps1` (Windows) from
+  the release assets. Both installers check SHA-256 checksums.
 
 ### Changed
 
+- The [quick start](https://github.com/birdayz/kaf/blob/v1.0.0/README.md#quick-start) includes a
+  new terminal recording and examples you can run against a local broker.
 - Piped `consume` prints one value per line; on a terminal records are highlighted.
   `-o json-each-row` keeps the kaf 0.2 schema.
 - Default partitioner is Java's (murmur2), keyless records use a null key and are spread
@@ -69,7 +68,7 @@ See [Migrating from kaf 0.2](docs/migrating-from-0.2.md) for changes to partitio
 
 ### Fixed
 
-Everything in the [audit](docs/kaf-0.2-audit.md), among others:
+Highlights from the [kaf 0.2 audit](https://github.com/birdayz/kaf/blob/v1.0.0/docs/kaf-0.2-audit.md):
 
 - **Data loss and wrong data**: `topic add-config` reset all other configs, `rm-config` wrote back
   defaults (T1, T2); `group commit` joined the group with a fake member and defaulted to partition 0

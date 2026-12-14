@@ -3,8 +3,8 @@
 # the release's own assets, so what users install through any channel is the binary of the
 # GitHub release (kaf-git builds from the tag's source).
 #
-# Secrets (repository settings): HOMEBREW_TAP_TOKEN (push access to birdayz/homebrew-tap),
-# AUR_SSH_PRIVATE_KEY (the AUR account that maintains the three packages). The container
+# Secrets (repository settings): HOMEBREW_TAP_GITHUB_TOKEN (push access to birdayz/homebrew-kaf),
+# AUR_KEY (the AUR account that maintains the three packages). The container
 # image and its signature use the workflow's GITHUB_TOKEN and OIDC identity.
 name: Publish
 
@@ -83,25 +83,20 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name }}
       - name: Formula and cask from the release
         run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'kaf.rb' --pattern 'kaf-desktop.rb' --dir rendered
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: birdayz/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          repository: birdayz/homebrew-kaf
+          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           path: tap
           persist-credentials: true # the next step pushes with it
       - name: Commit the formula and desktop cask
-        run: |
-          mkdir -p tap/Formula tap/Casks
-          cp rendered/kaf.rb tap/Formula/kaf.rb
-          cp rendered/kaf-desktop.rb tap/Casks/kaf-desktop.rb
-          cd tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula Casks
-          git commit -m "kaf $TAG" || { echo "nothing changed"; exit 0; }
-          git push
+        run: bash scripts/ci/update-tap.sh tap rendered "$TAG"
 
   # One job per AUR package. The deploy action runs `makepkg --printsrcinfo`, so .SRCINFO is
   # generated from the PKGBUILD that is pushed; the step before shows it in the log.
@@ -141,7 +136,7 @@ jobs:
           pkgbuild: aur/${{ matrix.package }}/PKGBUILD
           commit_username: birdayz
           commit_email: birdayz@users.noreply.github.com
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          ssh_private_key: ${{ secrets.AUR_KEY }}
           commit_message: kaf ${{ github.event.release.tag_name }}
           updpkgsums: false
           test: false
@@ -155,8 +150,14 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.release.tag_name }}
-      # Fills packaging/krew/kaf.yaml with the tag, URLs and checksums of the
-      # release archives and opens a pull request against krew-index.
-      - uses: rajatjindal/krew-release-bot@3d9faef30a82761d610544f62afddca00993eef9 # v0.0.47
+      # The bot can update an existing plugin, but cannot submit the first version.
+      - name: Check whether kaf is in the Krew index
+        id: index
+        run: |
+          status=$(curl -sSL --retry 3 -o index.yaml -w '%{http_code}' \
+            https://raw.githubusercontent.com/kubernetes-sigs/krew-index/master/plugins/kaf.yaml)
+          python3 scripts/ci/krew_index.py "$status" index.yaml
+      - if: steps.index.outputs.indexed == 'true'
+        uses: rajatjindal/krew-release-bot@3d9faef30a82761d610544f62afddca00993eef9 # v0.0.47
         with:
           krew_template_file: packaging/krew/kaf.yaml
