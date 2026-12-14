@@ -47,9 +47,9 @@ Both packages build the GPUI app (Cargo package and binary `kaf-app-gpui`) and i
 executable as `kaf-desktop`.
 
 - **AppImage** (`packaging/desktop/linux/`): compiled in an `ubuntu:22.04` container (glibc 2.35),
-  then packed with a pinned `appimagetool`. It bundles the window-system libraries the binary loads
-  (xcb, xkbcommon, wayland-client) and leaves libc, the GPU stack (Vulkan loader, EGL/GL, DRM),
-  fontconfig/freetype and the gcc/C++ runtimes to the host.
+  then packed with a pinned `appimagetool`. It bundles xcb and xkbcommon and uses the host's libc,
+  GPU stack (Vulkan loader, EGL/GL, DRM), Wayland, fontconfig/freetype and gcc/C++ runtimes.
+  Bundling an older Wayland client can prevent the host's Vulkan driver from loading, even on X11.
   `check-appimage.sh` verifies the layout, checks the icons against `assets/brand` and requires
   `Exec`, `Icon` and `StartupWMClass` to match the app ID, `kaf-desktop`. It checks the glibc floor
   of every shipped binary and that every bundled library resolves. It never starts the app

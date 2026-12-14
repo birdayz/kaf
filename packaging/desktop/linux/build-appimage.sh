@@ -6,8 +6,8 @@
 # Run it on the oldest glibc you want to support (release.yml: Ubuntu 22.04 via
 # build-in-container.sh). The AppImage bundles the libraries the binary needs except the ones
 # that belong to the system: libc and friends, the GPU stack (Vulkan loader, EGL/GL, DRM,
-# Mesa), fontconfig/freetype and the C++/gcc runtimes. Libraries that kaf loads at run time
-# (dlopen) are bundled explicitly (EXTRA_LIBS). The icon is the brand icon (assets/brand).
+# Mesa), Wayland, fontconfig/freetype and the C++/gcc runtimes. The icon is the brand icon
+# (assets/brand).
 set -euo pipefail
 
 : "${BIN:?BIN is the desktop binary}" "${TAG:?TAG is the release tag, e.g. v1.0.0}" "${OUT:=dist}"
@@ -20,10 +20,11 @@ APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9
 APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 
 # Libraries never bundled: they must match the host's kernel, GPU driver or libc.
-EXCLUDE='^(ld-linux.*|libc|libm|libdl|librt|libpthread|libresolv|libutil|libnsl|libcrypt|libanl|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLESv2|libGLdispatch|libOpenGL|libvulkan|libdrm.*|libgbm|libwayland-egl|libfontconfig|libfreetype|libharfbuzz|libasound|libudev|libsystemd|libdbus-1)\.so'
+# Even on X11, Mesa can require newer libwayland-client symbols than Ubuntu 22.04 ships.
+EXCLUDE='^(ld-linux.*|libc|libm|libdl|librt|libpthread|libresolv|libutil|libnsl|libcrypt|libanl|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLESv2|libGLdispatch|libOpenGL|libvulkan|libdrm.*|libgbm|libwayland-.*|libfontconfig|libfreetype|libharfbuzz|libasound|libudev|libsystemd|libdbus-1)\.so'
 # Loaded with dlopen (strings in the binary): window system integration.
 # (EXTRA_LIBS="" in the environment bundles none: for packaging tests with a trivial binary.)
-EXTRA_LIBS=${EXTRA_LIBS-"libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 libwayland-cursor.so.0 libxcb.so.1"}
+EXTRA_LIBS=${EXTRA_LIBS-"libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb.so.1"}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

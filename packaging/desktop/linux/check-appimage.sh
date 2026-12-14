@@ -51,7 +51,7 @@ echo "newest glibc symbol needed: $worst (allowed: $max_glibc)"
 # Nothing from the host's GPU/libc stack inside.
 for lib in "$app"/usr/lib/*; do
   case "$(basename "$lib")" in
-    libc.* | libm.* | libdl.* | libpthread.* | libGL* | libEGL* | libvulkan* | libdrm* | libgcc_s* | libstdc++*)
+    libc.* | libm.* | libdl.* | libpthread.* | libGL* | libEGL* | libvulkan* | libdrm* | libwayland-* | libgcc_s* | libstdc++*)
       fail "a system library is bundled: $(basename "$lib")" ;;
   esac
 done
