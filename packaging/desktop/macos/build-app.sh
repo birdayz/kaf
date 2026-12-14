@@ -30,9 +30,12 @@ build=${version%%-*}
 sed -e "s|@VERSION@|$version|" -e "s|@BUILD@|$build|" "$here/Info.plist.in" > "$app/Contents/Info.plist"
 install -m 644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
 # kaf.icns from the brand icons.
 if command -v iconutil > /dev/null; then
-  set_dir=$(mktemp -d)/kaf.iconset
+  set_dir="$work/kaf.iconset"
   mkdir -p "$set_dir"
   b="$root/assets/brand"
   cp "$b/icon-16.png" "$set_dir/icon_16x16.png"
@@ -60,11 +63,21 @@ else
 fi
 
 if command -v hdiutil > /dev/null; then
-  stage=$(mktemp -d)
+  stage="$work/image"
+  mkdir "$stage"
   cp -R "$app" "$stage/Kaf.app"
   ln -s /Applications "$stage/Applications"
-  hdiutil create -quiet -volname "Kaf" -srcfolder "$stage" -ov -format UDZO "$dmg"
-  rm -rf "$stage"
+  # Disk image creation can fail transiently on hosted Macs. Keep hdiutil's
+  # diagnostics and discard partial output before retrying just this step.
+  for attempt in 1 2 3; do
+    if hdiutil create -volname "Kaf" -srcfolder "$stage" -ov -format UDZO "$dmg" >&2; then
+      break
+    fi
+    echo "hdiutil create failed (attempt $attempt/3)" >&2
+    rm -f "$dmg"
+    if [ "$attempt" = 3 ]; then exit 1; fi
+    sleep 2
+  done
   if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
     if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then

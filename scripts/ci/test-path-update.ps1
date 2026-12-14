@@ -19,8 +19,8 @@ foreach ($name in @('Fail', 'Read-UserPath', 'Test-InstallPathEntry', 'Test-Regi
 }
 
 class RegistryKeyFixture {
-    [hashtable]$Values = @{}
-    [hashtable]$Kinds = @{}
+    [hashtable]$Values = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    [hashtable]$Kinds = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     [int]$PathReads
     [int]$SetCalls
     [int]$ConflictingReads
@@ -107,6 +107,22 @@ $owners = [RegistryKeyFixture]::new()
 $owners.SetValue(('C:\caf' + [char]0x00e9), 'owned', 'String')
 Assert-Equal (Test-RegistryValue $owners ('c:\CAF' + [char]0x00e9)) $true 'owner name ignores case'
 Assert-Equal (Test-RegistryValue $owners ('C:\cafe' + [char]0x0301)) $false 'owner name preserves code units'
+& {
+    $InstallDir = 'C:\cafe' + [char]0x0301
+    $foreignName = 'C:\caf' + [char]0x00e9
+    $key = [RegistryKeyFixture]::new()
+    $lookalike = 'Pa' + [char]0x00ad + 'th'
+    $key.SetValue($lookalike, 'unrelated', 'String')
+    Assert-Equal (Read-UserPath $key).Kind $null 'lookalike name does not make PATH present'
+    $key.SetValue('Path', 'original', 'String')
+    Assert-Equal (Update-UserPath $key $owners) $true 'foreign Unicode owner does not block install'
+    Assert-Equal $owners.Values[$InstallDir] $InstallDir 'distinct owner recorded'
+    Assert-Equal (Update-UserPath $key $owners -Remove) $true 'remove the exact owner'
+    Assert-Equal $owners.ValueCount 1 'foreign Unicode owner remains'
+    Assert-Equal $owners.Values[$foreignName] 'owned' 'foreign Unicode owner unchanged'
+    Assert-Equal $key.Values['Path'] 'original' 'removal restores original PATH'
+    Assert-Equal $key.Values[$lookalike] 'unrelated' 'lookalike value unchanged'
+}
 
 $owners = [RegistryKeyFixture]::new()
 $key = [RegistryKeyFixture]::new()
@@ -219,7 +235,8 @@ foreach ($ambiguous in @($false, $true)) {
     $owners.SetValue($InstallDir, $InstallDir, 'String')
     $defaultBytes = [byte[]](0, 0x63, 0xff, 0x0d)
     $owners.SetValue('', $defaultBytes.Clone(), 'Binary')
-    Assert-Equal (Update-UserPath $key $owners -Remove) (-not $ambiguous) 'remove with unrelated unnamed value'
+    $changed = & { $WarningPreference = 'Stop'; Update-UserPath $key $owners -Remove }
+    Assert-Equal $changed (-not $ambiguous) 'remove with unrelated unnamed value'
     $expected = if ($ambiguous) { $original } else { '' }
     Assert-Equal $key.Values['Path'] $expected 'only an unambiguous entry is removed'
     Assert-Equal $key.Kinds['Path'] 'ExpandString' 'unowned PATH value stays present with its kind'
@@ -264,8 +281,9 @@ Assert-Equal $owners.Values[$InstallDir] $InstallDir.ToUpperInvariant() 'origina
 Assert-Equal $owners.Values[''] 'created' 'pre-existing creation marker retained'
 Assert-Equal $key.ValueCount 0 'failed write leaves PATH absent'
 
-foreach ($rollbackFault in @('write', 'both', 'conflict')) {
-    $conflict = $rollbackFault -eq 'conflict'
+foreach ($rollbackFault in @('write', 'both', 'conflict', 'marker conflict')) {
+    $conflict = $rollbackFault.EndsWith('conflict')
+    $markerOnly = $rollbackFault -eq 'marker conflict'
     $both = $rollbackFault -eq 'both'
     $key = [RegistryKeyFixture]::new()
     $owners = [RegistryKeyFixture]::new()
@@ -276,15 +294,21 @@ foreach ($rollbackFault in @('write', 'both', 'conflict')) {
     }
     $owners.BeforeDelete = {
         param($name)
-        if ($both -or $name -eq $InstallDir) { throw 'simulated ownership undo failure' }
+        if ($both -or ($markerOnly -and $name -ceq '') -or (-not $markerOnly -and $name -ceq $InstallDir)) {
+            throw 'simulated ownership undo failure'
+        }
     }.GetNewClosure()
     $output = @(& {
+        $WarningPreference = 'Stop'
         $message = if ($conflict) { 'could not roll back kaf PATH ownership' } else { 'original PATH write failure' }
         Assert-Throws { Update-UserPath $key $owners } $message
     } 3>&1)
     Assert-Equal $key.SetCalls ([int](-not $conflict)) 'failed undo: never retry a PATH write'
     Assert-Equal $owners.DeleteCalls 2 'failed first undo does not prevent second undo'
-    Assert-Equal ($owners.Values.ContainsKey('')) $both 'creation marker survives only if its undo fails'
+    Assert-Equal ($owners.Values.ContainsKey('')) ($both -or $markerOnly) 'creation marker survives only if its undo fails'
+    Assert-Equal ($owners.Values.ContainsKey($InstallDir)) (-not $markerOnly) 'directory owner survives only if its undo fails'
+    Assert-Equal $owners.SetCalls 2 'failed undo: never retry ownership writes'
+    if ($conflict) { Assert-Equal $key.Values['Path'] 'outside' 'failed undo: external PATH preserved' }
     $warnings = @($output | Where-Object { $_ -is [Management.Automation.WarningRecord] -and $_.Message.Contains('Could not roll back') })
     Assert-Equal $warnings.Count (1 + [int]$both) 'each failed undo warns'
 }
@@ -316,7 +340,8 @@ try {
                 $null = Invoke-KafTransaction $registry $replacement
                 throw 'Expected executable recovery failure.'
             } catch {
-                if (!$recovery.Backup -or !$_.Exception.Message.Contains("recover the previous executable from $($recovery.Backup)")) { throw }
+                if (!$recovery.Backup -or !$_.Exception.Message.Contains('partial replacement') -or
+                    !$_.Exception.Message.Contains("recover the previous executable from $($recovery.Backup)")) { throw }
             }
         } else {
             Assert-Throws { Invoke-KafTransaction $registry $replacement } 'partial replacement'
@@ -415,7 +440,8 @@ try {
         }
         Assert-Equal ($key.SetCalls + $key.DeleteCalls) 0 "$fault - no PATH writes"
         Assert-Equal $owners.ValueCount 0 "$fault - no leaked ownership"
-        if ($fault.EndsWith('version')) { Assert-Equal ($owners.SetCalls + $owners.DeleteCalls) 0 "$fault - before ownership writes" }
+        if ($fault.EndsWith('version')) { Assert-Equal $owners.SetCalls 0 "$fault - before ownership writes" }
+        Assert-Equal $owners.DeleteCalls ([int]($fault -eq 'marker write')) "$fault - undo only completed ownership writes"
         Assert-Equal ([IO.File]::Exists($exe)) $hadExe "$fault - original presence restored"
         if ($hadExe) {
             Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($oldBytes)) "$fault - original bytes restored"
@@ -427,6 +453,48 @@ try {
         Assert-Equal $key.Values['Path'] $InstallDir "$fault - retry installs PATH"
         Assert-Equal $owners.Values[''] 'created' "$fault - retry records created PATH"
     }
+
+    # Block rollback after the replacement is visible, not during the initial swap.
+    foreach ($upgrade in @($false, $true)) { & {
+        $InstallDir = Join-Path $work "blocked rollback $upgrade"
+        $null = [IO.Directory]::CreateDirectory($InstallDir)
+        $exe = Join-Path $InstallDir 'kaf.exe'
+        if ($upgrade) { [IO.File]::WriteAllBytes($exe, $oldBytes) }
+        $registry = [RegistryRootFixture]::new()
+        $windows = [Environment]::OSVersion.Platform -eq 'Win32NT'
+        $blocker = @{ Handle = $null }
+        $replacementPath = if ($windows) { $exe } else { Join-Path $work "blocked replacement $upgrade" }
+        function Get-KafVersion {
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) 'blocked rollback sees replacement'
+            if ($windows) {
+                $blocker.Handle = [IO.File]::Open($exe, 'Open', 'Read', 'Read') # No FILE_SHARE_DELETE.
+            } else {
+                [IO.File]::Move($exe, $replacementPath)
+                $null = [IO.Directory]::CreateDirectory($exe)
+            }
+            throw [IO.IOException]::new('simulated version probe failure')
+        }
+        try {
+            try {
+                $null = Invoke-KafTransaction $registry $replacement
+                throw 'Expected blocked rollback.'
+            } catch {
+                $message = $_.Exception.Message
+                if (!$message.Contains('simulated version probe failure')) { throw }
+            }
+            Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($replacementPath))) ([Convert]::ToBase64String($newBytes)) 'blocked rollback preserves replacement bytes'
+            $backup = @([IO.Directory]::GetFiles($InstallDir) | Where-Object { $_ -ne $exe })
+            Assert-Equal $backup.Count ([int]$upgrade) 'blocked rollback leaves only the previous executable as backup'
+            if ($upgrade) {
+                if (!$message.Contains("recover the previous executable from $($backup[0])")) { throw $message }
+                Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($backup[0]))) ([Convert]::ToBase64String($oldBytes)) 'blocked rollback preserves backup bytes'
+            } elseif (!$message.Contains('could not remove') -or !$message.Contains($exe)) { throw $message }
+            Assert-Equal ($registry.Environment.SetCalls + $registry.Environment.DeleteCalls) 0 'blocked rollback never edits PATH'
+            Assert-Equal ($registry.Owners.SetCalls + $registry.Owners.DeleteCalls) 0 'blocked rollback never edits ownership'
+        } finally {
+            if ($blocker.Handle) { $blocker.Handle.Dispose() }
+        }
+    } }
 
     # A sole token in an originally absent PATH takes the DeleteValue path, not SetValue.
     foreach ($failureAt in @('owner', 'marker', 'Path', 'ambiguous marker')) {
@@ -452,7 +520,10 @@ try {
             if ($failureAt -eq 'Path' -and $owners.ValueCount -ne 0) { throw 'Expected ownership to be cleared before deleting PATH.' }
             throw [IO.IOException]::new($failure)
         }.GetNewClosure()
-        Assert-Throws { Invoke-KafTransaction $registry -Remove } $failure
+        $setCalls = $owners.SetCalls
+        Assert-Throws { $WarningPreference = 'Stop'; Invoke-KafTransaction $registry -Remove } $failure
+        $undoSets = switch ($failureAt) { 'owner' { 0 } 'Path' { 2 } default { 1 } }
+        Assert-Equal ($owners.SetCalls - $setCalls) $undoSets "$failureAt failure: undo only completed ownership deletes"
         Assert-Equal $key.Values['Path'] $original "$failureAt failure: original PATH"
         Assert-Equal $key.Kinds['Path'] 'ExpandString' "$failureAt failure: original PATH kind"
         Assert-Equal $owners.ValueCount 2 "$failureAt failure: original ownership count"
@@ -461,7 +532,7 @@ try {
         Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($exe))) ([Convert]::ToBase64String($newBytes)) "$failureAt failure: original exe bytes"
         Assert-Equal ([IO.Directory]::GetFileSystemEntries($InstallDir).Length) 1 "$failureAt failure: no leftover files"
 
-        $result = Invoke-KafTransaction $registry -Remove
+        $result = & { $WarningPreference = 'Stop'; Invoke-KafTransaction $registry -Remove }
         Assert-Equal $result.PathChanged (-not $ambiguous) "$failureAt retry: changes PATH only if unique"
         Assert-Equal $result.Version $null "$failureAt retry: uninstall does not check version"
         if ($ambiguous) {

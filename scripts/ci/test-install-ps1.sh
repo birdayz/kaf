@@ -75,21 +75,32 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # shellcheck disable=SC2086  # $pwsh may be a command with arguments
 run_ps() { $pwsh -NoProfile -NonInteractive -Command "if (\$PSStyle) { \$PSStyle.OutputRendering = 'PlainText' }; $1" 2>&1; }
 
+registry_membership=$(cat << 'EOF'
+function Test-FixtureRegistryName($key, [string]$name) {
+  foreach ($value in $key.GetValueNames()) {
+    if ([StringComparer]::OrdinalIgnoreCase.Equals($value, $name)) { return $true }
+  }
+  return $false
+}
+EOF
+)
+
 # Let the installer undo its own exact PATH tokens; never restore a user PATH
 # snapshot over concurrent edits. Restrict cleanup to owned children of this run.
 clean_windows_path() {
   run_ps "
     \$ErrorActionPreference = 'Stop'
+    $registry_membership
     \$owners = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Kaf\Installer\Path')
     if (-not \$owners) { return }
     \$failed = \$false
     try {
       foreach (\$dir in Get-ChildItem -LiteralPath '$ps_work' -Directory -Force) {
         \$name = \$dir.FullName
-        if (\$owners.GetValueNames() -notcontains \$name) { continue }
+        if (-not (Test-FixtureRegistryName \$owners \$name)) { continue }
         try {
           & '$ps_installer' -Uninstall -InstallDir \$name
-          if (\$owners.GetValueNames() -contains \$name) { throw 'installer did not remove the fixture owner' }
+          if (Test-FixtureRegistryName \$owners \$name) { throw 'installer did not remove the fixture owner' }
         } catch { Write-Warning \$_; \$failed = \$true }
       }
     } finally { \$owners.Dispose() }
@@ -102,13 +113,14 @@ if command -v cygpath > /dev/null 2>&1; then
   # or make uninstall remove an existing default value that is not its marker.
   run_ps "
     \$ErrorActionPreference = 'Stop'
+    $registry_membership
     \$hkcu = [Microsoft.Win32.Registry]::CurrentUser
     \$owners = \$hkcu.OpenSubKey('Software\Kaf\Installer\Path')
     \$environment = \$hkcu.OpenSubKey('Environment')
     try {
       if (\$owners -and \$owners.ValueCount -gt 0 -and (
-          -not \$environment -or \$environment.GetValueNames() -notcontains 'Path' -or
-          (\$owners.GetValueNames() -contains '' -and
+          -not \$environment -or -not (Test-FixtureRegistryName \$environment 'Path') -or
+          ((Test-FixtureRegistryName \$owners '') -and
            (\$owners.ValueCount -eq 1 -or \$owners.GetValueKind('') -ne 'String' -or
             -not [StringComparer]::Ordinal.Equals(\$owners.GetValue('', \$null, 'DoNotExpandEnvironmentNames'), 'created'))))) {
         throw 'Inconsistent kaf PATH ownership; run the installer tests in a disposable Windows account.'
@@ -300,19 +312,56 @@ echo "ok   release tag validation"
 mkdir -p "$release/src"
 if command -v cygpath > /dev/null 2>&1; then
   cat > "$work/broken-version.cs" << 'EOF'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
 class Program {
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetStdHandle(int id);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
     static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--hold-output") {
+            Thread.Sleep(7000);
+            return 0;
+        }
         if (args.Length != 1 || args[0] != "--version") return 43;
-        System.Console.WriteLine("kaf 9.9.8");
+        Console.WriteLine("kaf 9.9.8");
+        string mode = Environment.GetEnvironmentVariable("KAF_TEST_PROBE_MODE");
+        if (mode == "inherited") {
+            // Launch the fixture copy so the child inherits stdout but does
+            // not lock the replacement. The parent exits successfully.
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("KAF_TEST_PROBE_CHILD"), "--hold-output");
+            start.UseShellExecute = false;
+            using (var child = Process.Start(start)) {
+                File.WriteAllText(Environment.GetEnvironmentVariable("KAF_TEST_PROBE_PID"), child.Id.ToString());
+            }
+            return 0;
+        }
+        if (mode == "open" || mode == "closed") {
+            Console.Out.Flush();
+            if (mode == "closed" && !CloseHandle(GetStdHandle(-11))) return 44;
+            File.WriteAllText(Environment.GetEnvironmentVariable("KAF_TEST_PROBE_PID"),
+                              Process.GetCurrentProcess().Id.ToString());
+            // Self-limit even if the installer forgets to stop the probe.
+            Thread.Sleep(25000);
+        }
         return 42;
     }
 }
 EOF
-  ps_broken=$(ps_path "$release/src/kaf.exe")
   out=$(run_ps "\$ErrorActionPreference = 'Stop';
+    Set-Location -LiteralPath '$ps_work';
+    \$source = '.\\broken-version.cs';
+    if (-not (Test-Path -LiteralPath \$source -PathType Leaf)) { throw 'Fixture C# source is missing' }
     \$csc = Join-Path \$env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe';
-    & \$csc /nologo /target:exe '/out:$ps_broken' '$ps_work/broken-version.cs';
+    & \$csc /nologo /target:exe '/out:.\\broken-version.exe' \$source;
     if (\$LASTEXITCODE -ne 0) { exit 1 }") || fail "cannot compile the nonzero version fixture: $out"
+  mv "$work/broken-version.exe" "$release/src/kaf.exe"
 else
   cat > "$release/src/kaf.exe" << 'EOF'
 #!/bin/sh
@@ -336,13 +385,15 @@ path_state() {
   run_ps "
     \$ErrorActionPreference = 'Stop'
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { return }
+    $registry_membership
     foreach (\$name in 'Environment', 'Software\Kaf\Installer\Path') {
       \$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(\$name)
       if (-not \$key) { continue }
       try {
-        \$names = if (\$name -eq 'Environment') { 'Path' } else { \$key.GetValueNames() | Sort-Object }
+        [string[]]\$names = if (\$name -eq 'Environment') { 'Path' } else { \$key.GetValueNames() }
+        if (\$names) { [Array]::Sort([Array]\$names, [Collections.IComparer][StringComparer]::Ordinal) }
         foreach (\$value in \$names) {
-          if (\$key.GetValueNames() -contains \$value) {
+          if (Test-FixtureRegistryName \$key \$value) {
             ConvertTo-Json -Compress -InputObject @(
               \$name, \$value, [string]\$key.GetValueKind(\$value),
               \$key.GetValue(\$value, \$null, 'DoNotExpandEnvironmentNames'))
@@ -375,6 +426,39 @@ for target in broken-version "$install_name"; do
   fi
 done
 echo "ok   nonzero version probe rolls back fresh install and upgrade"
+
+if command -v cygpath > /dev/null 2>&1; then
+  for mode in open closed inherited; do
+    rm -f "$work/probe.pid"
+    if out=$(run_ps "\$env:KAF_TEST_PROBE_MODE = '$mode';
+      \$env:KAF_TEST_PROBE_PID = '$ps_work/probe.pid';
+      \$env:KAF_TEST_PROBE_CHILD = '$fixture_exe';
+      & '$ps_installer' -Version $bad_version -InstallDir '$ps_work/$install_name' 2>&1"); then
+      fail "hung version probe ($mode stdout) succeeded: $out"
+    fi
+    grep -qi 'version check timed out' <<< "$(flat "$out")" || fail "wrong timeout failure ($mode): $out"
+    if grep -Eq '(^| )Installed |Added .* to your PATH' <<< "$(flat "$out")"; then
+      fail "hung version probe reported success: $out"
+    fi
+    [ -s "$work/probe.pid" ] || fail "hung version probe did not start ($mode)"
+    probe_pid=$(cat "$work/probe.pid")
+    [[ "$probe_pid" =~ ^[0-9]+$ ]] || fail 'invalid probe PID'
+    if [ "$mode" = inherited ]; then
+      grep -qi 'timed out reading output' <<< "$(flat "$out")" || fail "expected an output timeout: $out"
+      run_ps "\$child = Get-Process -Id $probe_pid -ErrorAction SilentlyContinue;
+        if (\$child -and -not \$child.WaitForExit(10000)) { exit 1 }" || fail 'output holder did not exit'
+    else
+      run_ps "if (Get-Process -Id $probe_pid -ErrorAction SilentlyContinue) { exit 1 }" \
+        || fail "timed-out version probe is still running ($mode, PID $probe_pid)"
+    fi
+    cmp -s "$work/previous.exe" "$work/$install_name/kaf.exe" || fail "timeout did not restore the executable"
+    after=$(path_state) || fail "cannot read PATH ownership after timeout: $after"
+    [ "$after" = "$state" ] || fail "timeout changed PATH or ownership"
+    leftovers=$(find "$work/$install_name" -mindepth 1 ! -name kaf.exe -print)
+    [ -z "$leftovers" ] || fail "timeout left staged files: $leftovers"
+  done
+  echo "ok   hung version probes time out, exit, and roll back"
+fi
 
 # 5. Uninstall
 run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/$install_name' 2>&1" > /dev/null || fail "uninstall failed"

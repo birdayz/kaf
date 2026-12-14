@@ -13,7 +13,45 @@ if [ "$#" = 0 ]; then
   tag=v1.0.0-rc.1
   printf '#!/bin/sh\necho kaf-desktop\n' > "$work/bin"
   chmod +x "$work/bin"
-  BIN="$work/bin" TAG="$tag" OUT="$out" "$root/packaging/desktop/macos/build-app.sh"
+  build="$root/packaging/desktop/macos/build-app.sh"
+  # Simulate hdiutil leaving a partial image, both with and without recovery.
+  # Keep the mock out of the real build and mount checks below.
+  mkdir "$work/mock"
+  cat > "$work/mock/hdiutil" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = create ] || exit 2
+dmg=${!#}
+if [ -e "$dmg" ]; then echo stale >> "$CALLS"; exit 1; fi
+echo create >> "$CALLS"
+if [ "$(wc -l < "$CALLS")" -le "$FAILURES" ]; then
+  echo partial > "$dmg"
+  echo 'simulated create error' >&2
+  exit 1
+fi
+echo complete > "$dmg"
+EOF
+  chmod +x "$work/mock/hdiutil"
+  for failures in 2 3; do
+    calls="$work/calls-$failures"
+    trial="$work/trial-$failures"
+    image="$trial/kaf-desktop_${tag}_darwin_universal.dmg"
+    status=0
+    PATH="$work/mock:$PATH" APPLE_SIGNING_IDENTITY='' CALLS="$calls" FAILURES="$failures" BIN="$work/bin" TAG="$tag" OUT="$trial" \
+      "$build" 2> "$calls.log" || status=$?
+    if [ ! -s "$calls" ] || [ "$(wc -l < "$calls")" -ne 3 ] || [ "$(grep -c 'simulated create error' "$calls.log")" -ne "$failures" ]; then
+      cat "$calls.log" >&2
+      exit 1
+    fi
+    if [ "$failures" = 2 ]; then
+      [ "$status" = 0 ]
+      grep -qx complete "$image"
+    else
+      [ "$status" != 0 ]
+      [ ! -e "$image" ]
+    fi
+  done
+  BIN="$work/bin" TAG="$tag" OUT="$out" "$build"
 else
   out=${1:?release directory required}
   tag=${2:?release tag required}

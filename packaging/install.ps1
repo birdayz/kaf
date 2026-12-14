@@ -150,7 +150,7 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
                     $changedMarker = $true
                 }
                 if ($indices.Count -ne 1) {
-                    if ($indices.Count -gt 1) { Write-Warning 'Multiple identical user PATH entries; leaving them untouched.' }
+                    if ($indices.Count -gt 1) { Write-Warning -WarningAction Continue 'Multiple identical user PATH entries; leaving them untouched.' }
                     return $false
                 }
             } else {
@@ -190,7 +190,7 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
                 else { $owners.SetValue($InstallDir, $owned, 'String') }
             } catch {
                 $undoFailed = $true
-                Write-Warning "Could not roll back the $InstallDir value in $ownerKey."
+                Write-Warning -WarningAction Continue "Could not roll back the $InstallDir value in $ownerKey."
             }
         }
         if ($changedMarker) {
@@ -199,7 +199,7 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
                 else { $owners.DeleteValue('', $false) }
             } catch {
                 $undoFailed = $true
-                Write-Warning "Could not roll back the default value in $ownerKey."
+                Write-Warning -WarningAction Continue "Could not roll back the default value in $ownerKey."
             }
         }
         if ($failure) { throw $failure }
@@ -220,10 +220,18 @@ function Set-KafExecutable($staged, $backup) {
     else { [IO.File]::Move($staged, $exe) }
 }
 
-function Restore-KafExecutable($backup) {
+function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement) {
     try {
-        [IO.File]::Move($backup, $exe)
-    } catch { Fail "could not restore $exe; recover the previous executable from $backup" }
+        if ($RemoveReplacement) { [IO.File]::Delete($exe) }
+        if ($backup) { [IO.File]::Move($backup, $exe) }
+    } catch {
+        $reason = $failure.Exception.Message
+        $detail = $_.Exception.Message
+        if ($backup) {
+            Fail "$reason; could not restore $exe ($detail); recover the previous executable from $backup"
+        }
+        Fail "$reason; could not remove $exe ($detail); close any running copy and remove the failed installation"
+    }
 }
 
 # Windows PowerShell can expand brackets in a command path as wildcards.
@@ -239,10 +247,17 @@ function Get-KafVersion {
     $start.RedirectStandardOutput = $true
     $process = [Diagnostics.Process]::Start($start)
     try {
-        $versionText = $process.StandardOutput.ReadToEnd().Trim()
-        $process.WaitForExit()
+        # Drain the pipe while waiting. A hung probe or an inherited stdout
+        # handle must not hold the user-wide installer mutex indefinitely.
+        $output = $process.StandardOutput.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) {
+            try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+            if (-not $process.WaitForExit(5000)) { Fail "version check timed out; close $exe and retry" }
+            Fail "version check timed out for $exe"
+        }
         if ($process.ExitCode -ne 0) { Fail "version check failed for $exe" }
-        return $versionText
+        if (-not $output.Wait(2000)) { Fail "version check timed out reading output from $exe" }
+        return $output.Result.Trim()
     } finally { $process.Dispose() }
 }
 
@@ -274,7 +289,7 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             } catch {
                 # ReplaceFile can move the original before failing (Win32 1177).
                 if ($backup -and [IO.File]::Exists($backup) -and -not [IO.File]::Exists($exe)) {
-                    Restore-KafExecutable $backup
+                    Restore-KafExecutable $backup $_
                 }
                 throw
             } finally { [IO.File]::Delete($staged) }
@@ -283,12 +298,11 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             $versionText = if (-not $Remove) { Get-KafVersion }
             $changed = $registry -and (Update-UserPath $key $owners -Remove:$Remove)
         } catch {
-            if (-not $Remove) { [IO.File]::Delete($exe) }
-            if ($backup) { Restore-KafExecutable $backup }
+            Restore-KafExecutable $backup $_ -RemoveReplacement:(-not $Remove)
             throw
         }
         if ($backup) {
-            try { [IO.File]::Delete($backup) } catch { Write-Warning "Could not remove backup $backup" }
+            try { [IO.File]::Delete($backup) } catch { Write-Warning -WarningAction Continue "Could not remove backup $backup" }
             if ($Remove) { Write-Host "removed $exe" }
         }
         return [pscustomobject]@{ PathChanged = $changed; Version = $versionText }
