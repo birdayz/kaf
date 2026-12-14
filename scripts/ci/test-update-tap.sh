@@ -65,7 +65,7 @@ printf '\n# changed for the rejected updates\n' >> "$tmp/next/kaf.rb"
 # An unstaged edit must survive a rejected update byte for byte.
 printf '\n# local edit\n' >> "$tap/kaf.rb"
 cp -- "$tap/kaf.rb" "$tmp/edited.rb"
-reject_update "$tap" 'The tap checkout has tracked changes'
+reject_update "$tap" 'The tap checkout has tracked changes; use a clean checkout.'
 cmp "$tap/kaf.rb" "$tmp/edited.rb"
 [[ $(git -C "$tap" status --porcelain) == ' M kaf.rb' ]]
 cp -- "$rendered/kaf.rb" "$tap/kaf.rb"
@@ -81,7 +81,7 @@ git -C "$tap" switch --quiet "$branch"
 # Do not commit unrelated changes waiting in the index.
 printf 'unrelated staged change\n' >> "$tap/README.md"
 git -C "$tap" add -- README.md
-reject_update "$tap" 'The tap checkout has tracked changes'
+reject_update "$tap" 'The tap checkout has tracked changes; use a clean checkout.'
 [[ $(git -C "$tap" status --porcelain) == 'M  README.md' ]]
 git -C "$tap" restore --source=HEAD --staged --worktree -- README.md
 

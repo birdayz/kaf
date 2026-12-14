@@ -34,6 +34,8 @@ def validate(doc, tag, hashes):
     for platform in spec["platforms"]:
         labels = platform["selector"]["matchLabels"]
         key = labels["os"], labels["arch"]
+        if set(platform["selector"]) != {"matchLabels"} or set(labels) != {"os", "arch"}:
+            errors.append(f"{key}: selector must match only os and arch")
         if key in seen:
             errors.append(f"{key}: duplicate platform entry")
             continue
@@ -77,7 +79,7 @@ def main():
         sys.exit(f"{args.path}: cannot validate Krew manifest: {err}")
     if errors:
         sys.exit("\n".join(errors))
-    print(f"{args.path}: ok (5 platforms)")
+    print(f"{args.path}: ok")
 
 
 if __name__ == "__main__":

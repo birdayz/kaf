@@ -21,7 +21,8 @@ class KrewIndex(unittest.TestCase):
     def gate(self, status, body, *, error=None):
         with tempfile.TemporaryDirectory() as tmp:
             index, output, summary = (Path(tmp) / s for s in ("index.yaml", "output", "summary"))
-            index.write_text(body, encoding="utf-8")
+            if body is not None:
+                index.write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
             output.touch()
             summary.touch()
             run = subprocess.run(
@@ -49,6 +50,11 @@ class KrewIndex(unittest.TestCase):
             with self.subTest(body=body):
                 self.gate(200, body, error="::error::The indexed kaf plugin does not point to this repository")
         for body in ("not YAML: [", "", "{}", "metadata: [kaf]", PLUGIN.replace("spec:", "wrong:")):
+            with self.subTest(body=body):
+                self.gate(200, body, error="::error::Invalid kaf plugin in the Krew index")
+
+    def test_unreadable_index(self):
+        for body in (None, b"\xff"):
             with self.subTest(body=body):
                 self.gate(200, body, error="::error::Invalid kaf plugin in the Krew index")
 

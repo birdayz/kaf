@@ -256,7 +256,8 @@ cargo-dist (RFC 0001's original plan) was considered but not used; a hand-writte
   binary needs a `lipo` step, and the desktop app (AppImage in an old-glibc container, dmg) is not a
   cargo-dist artifact at all. Each is a place where a generated, version-pinned workflow gets harder to
   read than the YAML here.
-- Every piece here can be run and tested locally (`xtask` tests, installer tests, AUR builds in
-  containers); a generated `release.yml` and its installers could not be exercised without a real release.
+- Run the `xtask` tests, installer fixtures and containerized AUR builds locally. Use a manual
+  [Release dry run](#cutting-a-release) for the real Windows ZIP and registry tests, which require
+  a disposable GitHub-hosted runner.
 - The cost is that we maintain the matrix and the scripts ourselves. If that becomes a burden, switching is
   mechanical: `dist init`, point `include` at the xtask output, and drop `release.yml`.

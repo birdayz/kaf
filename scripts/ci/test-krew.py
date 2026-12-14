@@ -101,13 +101,29 @@ with tempfile.TemporaryDirectory() as work:
     bad["spec"]["platforms"].append(platform.copy())
     reject_manifest(bad, f"{selector(platform)}: duplicate platform entry")
 
+    bad = copy.deepcopy(manifest)
+    unsupported = copy.deepcopy(platforms[0])
+    unsupported["selector"]["matchLabels"]["arch"] = "riscv64"
+    bad["spec"]["platforms"].append(unsupported)
+    reject_manifest(bad, f"{selector(unsupported)}: unsupported platform")
+
+    bad = copy.deepcopy(manifest)
+    platform = bad["spec"]["platforms"][0]
+    platform["selector"]["matchExpressions"] = [
+        {"key": "arch", "operator": "NotIn", "values": [selector(platform)[1]]}
+    ]
+    reject_manifest(bad, f"{selector(platform)}: selector must match only os and arch")
+
     for i, platform in enumerate(platforms):
+        bad = copy.deepcopy(manifest)
+        del bad["spec"]["platforms"][i]
+        reject_manifest(bad, f"no platform entry for {selector(platform)}")
+
         bad = copy.deepcopy(manifest)
         changed = bad["spec"]["platforms"][i]
         # Change only this digest, even for the shared Darwin archive.
         changed["sha256"] = ("1" if platform["sha256"][0] == "0" else "0") + platform["sha256"][1:]
-        altered.write_text(yaml.safe_dump(bad), encoding="utf-8")
-        rejects(altered, sums, [mismatch(platform)])
+        reject_manifest(bad, mismatch(platform))
 
         bad = copy.deepcopy(manifest)
         changed = bad["spec"]["platforms"][i]
@@ -128,5 +144,21 @@ with tempfile.TemporaryDirectory() as work:
             encoding="utf-8",
         )
         rejects(rendered, incomplete, [mismatch(p) for p in platforms if p["uri"] == uri])
+
+    # The OS and PyYAML supply the diagnostic details. Check the checker’s
+    # own context and reject raw tracebacks without depending on their wording.
+    def rejects_unreadable(path, checksums):
+        result = check(path, checksums)
+        prefix = f"{path}: cannot validate Krew manifest: "
+        if result.returncode != 1 or not result.stderr.startswith(prefix) or "Traceback" in result.stderr:
+            sys.exit(f"expected {prefix!r}, got exit {result.returncode}: {result.stderr}")
+
+    rejects_unreadable(Path(work) / "missing.yaml", sums)
+    rejects_unreadable(rendered, Path(work) / "missing-sums")
+    for payload in (b"not YAML: [", b"{}", b"\xff"):
+        altered.write_bytes(payload)
+        rejects_unreadable(altered, sums)
+    incomplete.write_text("bad-checksum-line\n", encoding="utf-8")
+    rejects_unreadable(rendered, incomplete)
 
 print("Krew manifests match; index identity and negative manifest checks passed")

@@ -36,7 +36,7 @@ ps_work=$(ps_path "$work")
 tag=v9.9.9
 release="$work/release"
 mkdir -p "$release/src"
-# install.ps1 ends with `& kaf.exe --version`, so the fixture must really run. On Windows a
+# install.ps1 runs kaf.exe --version, so the fixture must really run. On Windows a
 # shell script cannot, so use the native curl.exe shipped in System32 (--version is offline).
 if command -v cygpath > /dev/null 2>&1; then
   curl_exe=$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/curl.exe
@@ -120,11 +120,18 @@ fi
 # Windows consoles wrap and decorate (" | ") error text; match against one flattened line.
 flat() { tr '\r\n|' '   ' <<< "$1" | tr -s ' '; }
 
-# 1. As a script file with parameters
-out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/a' 2>&1" ) || { echo "$out" | head -c 1500; fail "install with parameters failed"; }
+# 1. As a script file with parameters. Windows PowerShell treats [ab] in
+# command paths as a wildcard: the version check must not run this sibling.
+install_name=a
+if command -v cygpath > /dev/null 2>&1; then
+  install_name='literal [ab]'
+  mkdir "$work/literal a"
+  printf 'not an executable' > "$work/literal a/kaf.exe"
+fi
+out=$(run_ps "& '$ps_installer' -Version $tag -InstallDir '$ps_work/$install_name' 2>&1" ) || { echo "$out" | head -c 1500; fail "install with parameters failed"; }
 grep -q "signature: skipped" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no signature status"; }
 grep -qF "$want_version" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; fail "no version in the Installed line"; }
-[ -f "$work/a/kaf.exe" ] || fail "kaf.exe missing"
+[ -f "$work/$install_name/kaf.exe" ] || fail "kaf.exe missing"
 echo "ok   -Version/-InstallDir"
 
 # 2. The documented one-liner forms: irm | iex (environment variables) and a script block with options
@@ -285,7 +292,7 @@ grep -q "kaf v9.9.9 for windows" <<< "$(flat "$out")" || { echo "$out" | head -c
 echo "ok   release tag validation"
 
 # 5. Uninstall
-run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/a' 2>&1" > /dev/null || fail "uninstall failed"
-[ ! -e "$work/a/kaf.exe" ] || fail "kaf.exe still there"
+run_ps "& '$ps_installer' -Uninstall -InstallDir '$ps_work/$install_name' 2>&1" > /dev/null || fail "uninstall failed"
+[ ! -e "$work/$install_name/kaf.exe" ] || fail "kaf.exe still there"
 echo "ok   -Uninstall"
 echo "install.ps1 checks passed"

@@ -92,15 +92,11 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
             $indices = @(for ($i = 0; $i -lt $entries.Count; $i++) {
                 if ([string]::Equals($entries[$i], $owned, [StringComparison]::Ordinal)) { $i }
             })
-            if ($indices.Count -ne 1) {
-                if ($indices.Count -gt 1) { Write-Warning 'Multiple identical user PATH entries; leaving them untouched.' }
-                $owners.DeleteValue($InstallDir)
-                if ($owners.ValueCount -eq 1 -and $owners.GetValue('') -ceq 'created') { $owners.DeleteValue('') }
-                return $false
+            if ($indices.Count -eq 1) {
+                $remaining = @(for ($i = 0; $i -lt $entries.Count; $i++) {
+                    if ($i -ne $indices[0]) { $entries[$i] }
+                })
             }
-            $remaining = @(for ($i = 0; $i -lt $entries.Count; $i++) {
-                if ($i -ne $indices[0]) { $entries[$i] }
-            })
         } else {
             foreach ($entry in $entries) {
                 if ([StringComparer]::OrdinalIgnoreCase.Equals($entry, $InstallDir) -or
@@ -112,45 +108,76 @@ function Update-UserPath($key, $owners, [switch]$Remove) {
         # Recompute if an outside writer changed PATH during this calculation.
         $current = Read-UserPath $key
         if ($current.Kind -ne $state.Kind -or $current.Value -cne $state.Value) { continue }
-        # Write PATH last: an ownership failure must not leave the user's PATH
-        # half-updated. Undo just our markers if the final write fails.
-        $created = $owners.GetValue('') -ceq 'created'
-        $create = $null -eq $state.Kind
+        $marker = $owners.GetValue('', $null, 'DoNotExpandEnvironmentNames')
+        $created = $marker -is [string] -and $marker -ceq 'created' -and $owners.GetValueKind('') -eq 'String'
+        $create = -not $Remove -and $null -eq $state.Kind
+        if ($create -and $null -ne $marker -and -not $created) { Fail 'unexpected kaf PATH ownership marker' }
+        $committed = $false
         try {
+            # Update ownership first. Even a missing or duplicated token must
+            # relinquish its marker, without changing PATH in those cases.
             if ($Remove) {
                 $owners.DeleteValue($InstallDir)
                 if ($created -and $owners.ValueCount -eq 1) { $owners.DeleteValue('') }
+                if ($indices.Count -ne 1) {
+                    if ($indices.Count -gt 1) { Write-Warning 'Multiple identical user PATH entries; leaving them untouched.' }
+                    $committed = $true
+                    return $false
+                }
+            } else {
+                $owners.SetValue($InstallDir, $InstallDir, 'String')
+                if ($create) { $owners.SetValue('', 'created', 'String') }
+            }
+
+            # Another writer can run during the ownership updates. Recheck
+            # immediately before writing PATH; registry reads and writes are
+            # separate calls, so the final read/write pair is not atomic.
+            $current = Read-UserPath $key
+            if ($current.Kind -ne $state.Kind -or $current.Value -cne $state.Value) { continue }
+            if ($Remove) {
                 if ($remaining.Count -eq 0 -and $state.Kind -eq 'ExpandString' -and $created) {
                     $key.DeleteValue('Path')
                 } else {
                     $key.SetValue('Path', ($remaining -join ';'), $state.Kind)
                 }
+            } elseif ($create) {
+                $key.SetValue('Path', $InstallDir, 'ExpandString')
             } else {
-                $owners.SetValue($InstallDir, $InstallDir, 'String')
-                if ($create) {
-                    $owners.SetValue('', 'created', 'String')
-                    $key.SetValue('Path', $InstallDir, 'ExpandString')
-                } else {
-                    $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
-                }
+                $key.SetValue('Path', "$($state.Value);$InstallDir", $state.Kind)
             }
-        } catch {
-            $failure = $_
-            try {
+            $committed = $true
+            return $true
+        } finally {
+            if (-not $committed) {
                 if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
                 else { $owners.SetValue($InstallDir, $owned, 'String') }
                 if ($created) { $owners.SetValue('', 'created', 'String') }
                 elseif ($create) { $owners.DeleteValue('', $false) }
-            } catch { Write-Warning 'Could not roll back kaf PATH ownership metadata.' }
-            throw $failure
+            }
         }
-        return $true
     }
     Fail 'user PATH kept changing; retry the operation'
 }
 
+# No more path length than kaf.exe itself on Windows PowerShell 5.1.
+function New-KafSibling {
+    do { $path = Join-Path $InstallDir ([IO.Path]::GetRandomFileName().Substring(0, 7)) }
+    while ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path))
+    return $path
+}
+
+function Set-KafExecutable($staged, $backup) {
+    if ($backup) { [IO.File]::Replace($staged, $exe, $backup) }
+    else { [IO.File]::Move($staged, $exe) }
+}
+
+function Restore-KafExecutable($backup) {
+    try {
+        [IO.File]::Move($backup, $exe)
+    } catch { Fail "could not restore $exe; recover the previous executable from $backup" }
+}
+
 # Keep the old binary on the same volume until PATH and its ownership are recorded.
-# The Linux installer fixture runs the file operations without a Windows registry.
 function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
     $key = $owners = $null
     $backup = $null
@@ -163,23 +190,31 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             $ownerKey = 'Software\Kaf\Installer\Path'
             $owners = if ($Remove) { $registry.OpenSubKey($ownerKey, $true) } else { $registry.CreateSubKey($ownerKey) }
         }
-        if ([IO.File]::Exists($exe)) { $backup = "$exe.$([guid]::NewGuid()).bak" }
         if ($Remove) {
-            if ($backup) { [IO.File]::Move($exe, $backup) }
+            if ([IO.File]::Exists($exe)) {
+                $backup = New-KafSibling
+                [IO.File]::Move($exe, $backup)
+            }
         } else {
             [void][IO.Directory]::CreateDirectory($InstallDir)
-            $staged = "$exe.$([guid]::NewGuid()).tmp"
+            $staged = New-KafSibling
             try {
                 [IO.File]::Copy($Source, $staged)
-                if ($backup) { [IO.File]::Replace($staged, $exe, $backup) }
-                else { [IO.File]::Move($staged, $exe) }
+                if ([IO.File]::Exists($exe)) { $backup = New-KafSibling }
+                Set-KafExecutable $staged $backup
+            } catch {
+                # ReplaceFile can move the original before failing (Win32 1177).
+                if ($backup -and [IO.File]::Exists($backup) -and -not [IO.File]::Exists($exe)) {
+                    Restore-KafExecutable $backup
+                }
+                throw
             } finally { [IO.File]::Delete($staged) }
         }
         try {
             if ($registry) { Update-UserPath $key $owners -Remove:$Remove }
         } catch {
             if (-not $Remove) { [IO.File]::Delete($exe) }
-            if ($backup) { [IO.File]::Move($backup, $exe) }
+            if ($backup) { Restore-KafExecutable $backup }
             throw
         }
         if ($backup) {
@@ -305,6 +340,21 @@ try {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-Write-Host "Installed $(& $exe --version) to $InstallDir"
+# Windows PowerShell can expand brackets in a command path as wildcards.
+# Give Windows the literal filename, even if a sibling matches the pattern.
+if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+    $start = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $installedVersion = $process.StandardOutput.ReadToEnd().Trim()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { Fail "version check failed for $exe" }
+    } finally { $process.Dispose() }
+} else {
+    $installedVersion = & $exe --version
+}
+Write-Host "Installed $installedVersion to $InstallDir"
 Write-Host 'Next: kaf topics   (local broker on localhost:9092, no config needed)'
 Write-Host 'Uninstall: run this script with -Uninstall'

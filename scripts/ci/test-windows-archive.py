@@ -49,6 +49,11 @@ try {
 } catch {
     # Assert the original message, not PowerShell's width-dependent rendering.
     [Console]::Error.WriteLine($_.Exception.Message)
+    if ($env:KAF_TEST_ACTION -eq 'blocked-replacement' -and $_.InvocationInfo.Line -match '\[IO\.File\]::Replace\(') {
+        for ($cause = $_.Exception; $cause; $cause = $cause.InnerException) {
+            [Console]::Error.WriteLine(('HRESULT:{0:X8}' -f $cause.HResult))
+        }
+    }
     throw
 }
 if ($env:KAF_TEST_ACTION -eq 'smoke') {
@@ -226,6 +231,28 @@ def serve_release(directory):
 
 
 @contextmanager
+def deny_delete_sharing(path):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    kernel32 = c.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID,
+                                     w.DWORD, w.DWORD, w.HANDLE]
+    kernel32.CreateFileW.restype = w.HANDLE
+    kernel32.CloseHandle.argtypes = [w.HANDLE]
+    # GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
+    # Omitting FILE_SHARE_DELETE specifically prevents replacement, not reads.
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 3, None, 3, 0x80, None)
+    if handle == c.c_void_p(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        yield
+    finally:
+        if not kernel32.CloseHandle(handle):
+            raise c.WinError(c.get_last_error())
+
+
+@contextmanager
 def hold_path_mutex():
     import ctypes as c
     from ctypes import wintypes as w
@@ -283,13 +310,13 @@ def preserve_path_owners(targets):
 
     original = snapshot()
 
-    def unchanged(action):
+    def unchanged(action, expected=original):
         actual = snapshot()
-        if actual != original:
-            raise AssertionError(f'{action}: PATH ownership changed: {actual!r}, expected {original!r}')
+        if actual != expected:
+            raise AssertionError(f'{action}: PATH ownership changed: {actual!r}, expected {expected!r}')
 
     try:
-        yield unchanged
+        yield unchanged, snapshot
     finally:
         actual = snapshot()
         if actual != original:
@@ -318,7 +345,8 @@ def test_shell(shell, directory, env):
         expected = diagnostic or warning
         if expected:
             output = result.stdout + result.stderr
-            if bool(result.returncode) != bool(diagnostic) or expected not in output:
+            if bool(result.returncode) != bool(diagnostic) or not any(
+                    text in output for text in ((expected,) if isinstance(expected, str) else expected)):
                 raise AssertionError(f'Expected {expected!r}, got exit {result.returncode}: {output}')
 
     def installed_bytes(install_dir):
@@ -349,15 +377,26 @@ def test_shell(shell, directory, env):
             ('missing', None),
         ]
     ] + [(label, before, shared, existing) for label, before, existing in shared_fixtures]
+    # kaf.exe itself fits under MAX_PATH, but kaf.exe.<guid>.tmp does not.
+    padding = 222 - len(str(directory).encode('utf-16-le')) // 2 - 1
+    if padding < 1:
+        raise AssertionError('Temporary root is too long for the 222-character PATH fixture')
+    long_target = directory / ('p' * padding)
+    fixtures.append(('long-path', plain, long_target, False))
     first, second, duplicated, blocked = (directory / name for name in (
         'concurrent A', 'concurrent B', 'duplicated after install', 'contended install'))
     bracketed = directory / 'literal [ab]'
-    targets = {target for _, _, target, _ in fixtures} | {first, second, duplicated, blocked,
-                                                         bracketed, directory / 'unsupported',
-                                                         directory / '%USERNAME%'}
+    rejected = [
+        (plain, 'split;entry', 'without semicolons'),
+        ((r'%USERPROFILE%\bin', winreg.REG_EXPAND_SZ), '%USERNAME%', 'without %VARIABLE%'),
+        (None, '%USERNAME%', 'without %VARIABLE%'),
+        ((42, winreg.REG_DWORD), 'unsupported', 'unexpected user PATH registry type'),
+    ]
+    targets = {target for _, _, target, _ in fixtures} | {first, second, duplicated, blocked, bracketed}
+    targets.update(directory / dest for _, dest, _ in rejected)
     with (preserve_user_path() as (read, seed),
           path_notifications(read) as messages,
-          preserve_path_owners(sorted(targets)) as owners_unchanged):
+          preserve_path_owners(sorted(targets)) as (owners_unchanged, owner_snapshot)):
         def same_path(expected, action):
             actual = read()
             if actual != expected:
@@ -395,9 +434,25 @@ def test_shell(shell, directory, env):
                 run('install', argument)
             installed_bytes(target)
             same_path(expected, f'{label} install')
+            if label in ('plain', 'long-path'):
+                exe = target / 'kaf.exe'
+                old = b'distinguishable previous kaf.exe'
+                exe.write_bytes(old)
+            if label == 'plain':
+                owners = owner_snapshot()
+                with deny_delete_sharing(exe):
+                    run('blocked-replacement', argument, diagnostic=('HRESULT:80070020', 'HRESULT:80070005'))
+                    if exe.read_bytes() != old:
+                        raise AssertionError('Blocked replacement changed the open executable')
+                if exe.read_bytes() != old or list(target.iterdir()) != [exe]:
+                    raise AssertionError('Blocked replacement changed the executable or left staged files')
+                same_path(expected, 'blocked executable replacement')
+                owners_unchanged('blocked executable replacement', owners)
             run('install', argument)
             installed_bytes(target)
             same_path(expected, f'{label} reinstall')
+            if label in ('plain', 'long-path') and list(target.iterdir()) != [target / 'kaf.exe']:
+                raise AssertionError('Successful replacement left extra files in the install directory')
             if label == 'expandable':
                 notified('uninstall', target, before)
             else:
@@ -406,6 +461,8 @@ def test_shell(shell, directory, env):
                 raise AssertionError(f'{label}: uninstall left kaf.exe behind')
             same_path(before, f'{label} uninstall')
             owners_unchanged(f'{label} uninstall')
+            if label in ('plain', 'long-path') and any(target.iterdir()):
+                raise AssertionError('Uninstall left files in the dedicated install directory')
             if label == 'missing':
                 user_readded = (str(target), winreg.REG_EXPAND_SZ)
                 seed(user_readded)
@@ -415,12 +472,7 @@ def test_shell(shell, directory, env):
         if sentinel.read_text(encoding='utf-8') != 'leave me alone':
             raise AssertionError('Uninstall modified a shared directory’s unrelated file')
 
-        for before, dest, diagnostic in [
-            (plain, 'split;entry', 'without semicolons'),
-            ((r'%USERPROFILE%\bin', winreg.REG_EXPAND_SZ), '%USERNAME%', 'without %VARIABLE%'),
-            (None, '%USERNAME%', 'without %VARIABLE%'),
-            ((42, winreg.REG_DWORD), 'unsupported', 'unexpected user PATH registry type'),
-        ]:
+        for before, dest, diagnostic in rejected:
             seed(before)
             run('install', directory / dest, diagnostic=diagnostic)
             same_path(before, dest)
@@ -465,6 +517,22 @@ def test_shell(shell, directory, env):
         run('uninstall', duplicated)
         same_path(single, 'uninstall after user kept just one token')
         owners_unchanged('uninstall after user kept just one token')
+
+        seed(plain)
+        run('install', duplicated)
+        same_path(single, 'install before user respelling')
+        user_spelling = duplicated.with_name(duplicated.name.upper())
+        edited = (f'{plain[0]};{user_spelling}', plain[1])
+        seed(edited)
+        run('uninstall', duplicated)
+        same_path(edited, 'uninstall after user respelled the token')
+        owners_unchanged('uninstall after user respelled the token')
+        if (duplicated / 'kaf.exe').exists():
+            raise AssertionError('Uninstall after user respelling left kaf.exe behind')
+        seed(single)
+        run('uninstall', duplicated)
+        same_path(single, 'uninstall after user restored the original spelling')
+        owners_unchanged('uninstall after user restored the original spelling')
 
         seed(plain)
         # Hold the same OS mutex longer than the installer's bounded wait.
