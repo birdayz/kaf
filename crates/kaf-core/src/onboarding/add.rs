@@ -10,7 +10,10 @@ use crate::config::{Cluster, Config, ConfigError, ConfigPath};
 use crate::profile::{Profile, ProfileError};
 use crate::sr_probe::{self, Detected, ProbeOptions};
 
-use super::{Imported, OnboardingError, SecretStore, Stored, check_placeholders, store_secrets};
+use super::{
+    Imported, OnboardingError, SecretStore, SecretUndo, Stored, check_placeholders,
+    store_secrets_undoable,
+};
 
 /// How long the post-add connectivity check may take.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,6 +77,12 @@ pub struct AddFailure {
     pub error: AddError,
 }
 
+/// Asked before the keychain changes (for each entry of an import) and right
+/// before the file is written, so possibly several times. An error (e.g.
+/// [`ConfigError::Changed`] when another process wrote the file since it was
+/// read) leaves the file and the keychain as they were.
+pub type BeforeSave<'a> = &'a (dyn Fn() -> Result<(), ConfigError> + Send + Sync);
+
 /// Validates `cluster`, completes it and saves it to `config` at `at`.
 /// `warnings` come from the builder (e.g. [`super::msk_port_hint`]) and
 /// are reported only when the entry is valid. `config` changes only when
@@ -81,9 +90,21 @@ pub struct AddFailure {
 pub async fn add(
     config: &mut Config,
     at: &ConfigPath,
+    cluster: Cluster,
+    warnings: Vec<String>,
+    opts: &AddOptions,
+) -> Result<Added, Box<AddFailure>> {
+    add_checked(config, at, cluster, warnings, opts, &|| Ok(())).await
+}
+
+/// [`add`] that asks `before_save` first.
+pub async fn add_checked(
+    config: &mut Config,
+    at: &ConfigPath,
     mut cluster: Cluster,
     warnings: Vec<String>,
     opts: &AddOptions,
+    before_save: BeforeSave<'_>,
 ) -> Result<Added, Box<AddFailure>> {
     let mut report = AddReport::default();
     let fail = |report, error: AddError| Box::new(AddFailure { report, error });
@@ -96,18 +117,26 @@ pub async fn add(
     }
     report.warnings = warnings;
     report.detected = detect_registry(&mut cluster, opts.probe.as_ref()).await;
-    match store_secrets(&mut cluster, opts.secret_store) {
-        Ok(s) => report.stored = Some(s),
-        Err(e) => return Err(fail(report, e.into())),
+    // Before the keychain changes: a refusal leaves it alone.
+    if let Err(e) = before_save() {
+        return Err(fail(report, e.into()));
     }
+    let undo = match store_secrets_undoable(&mut cluster, opts.secret_store) {
+        Ok((s, undo)) => {
+            report.stored = Some(s);
+            undo
+        }
+        Err(e) => return Err(fail(report, e.into())),
+    };
     let mut next = config.clone();
     let saved = match apply(&mut next, &cluster, opts.select) {
         Ok(saved) => saved,
         Err(e) => return Err(fail(report, e.into())),
     };
-    if let Err(e) = next.save(at) {
+    if let Err(e) = before_save().and_then(|()| next.save(at)) {
         return Err(fail(report, e.into()));
     }
+    undo.keep();
     *config = next;
     report.saved = Some(saved);
     Ok(Added { cluster, report })
@@ -169,9 +198,22 @@ pub async fn import(
     same_source: impl Fn(&Cluster) -> bool,
     opts: &AddOptions,
 ) -> Result<ImportReport, Box<ImportFailure>> {
+    import_checked(config, at, imported, same_source, opts, &|| Ok(())).await
+}
+
+/// [`import`] that asks `before_save` first.
+pub async fn import_checked(
+    config: &mut Config,
+    at: &ConfigPath,
+    imported: Vec<Imported>,
+    same_source: impl Fn(&Cluster) -> bool,
+    opts: &AddOptions,
+    before_save: BeforeSave<'_>,
+) -> Result<ImportReport, Box<ImportFailure>> {
     let mut next = config.clone();
     let mut report = ImportReport::default();
     let fail = |report, error: AddError| Box::new(ImportFailure { report, error });
+    let mut undo = SecretUndo::default();
     for Imported {
         mut cluster,
         warnings,
@@ -198,8 +240,15 @@ pub async fn import(
         }
         entry.report.warnings = warnings;
         entry.report.detected = detect_registry(&mut cluster, opts.probe.as_ref()).await;
-        match store_secrets(&mut cluster, opts.secret_store) {
-            Ok(s) => entry.report.stored = Some(s),
+        if let Err(e) = before_save() {
+            report.entries.push(entry);
+            return Err(fail(report, e.into()));
+        }
+        match store_secrets_undoable(&mut cluster, opts.secret_store) {
+            Ok((s, u)) => {
+                entry.report.stored = Some(s);
+                undo.extend(u);
+            }
             Err(e) => {
                 report.entries.push(entry);
                 return Err(fail(report, e.into()));
@@ -218,9 +267,10 @@ pub async fn import(
     if report.added.is_empty() {
         return Err(fail(report, AddError::NothingImported));
     }
-    if let Err(e) = next.save(at) {
+    if let Err(e) = before_save().and_then(|()| next.save(at)) {
         return Err(fail(report, e.into()));
     }
+    undo.keep();
     *config = next;
     Ok(report)
 }
@@ -535,6 +585,276 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(f.error, AddError::NothingImported));
+    }
+
+    #[tokio::test]
+    async fn a_refused_save_changes_nothing() {
+        let (_dir, at) = sandbox();
+        let mut config = Config::default();
+        add(&mut config, &at, entry("a"), vec![], &opts())
+            .await
+            .unwrap();
+        let before = std::fs::read_to_string(&at.path).unwrap();
+        let changed = || {
+            Err(ConfigError::Changed {
+                path: "config".into(),
+            })
+        };
+        let f = add_checked(&mut config, &at, entry("b"), vec![], &opts(), &changed)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(f.error, AddError::Config(ConfigError::Changed { .. })),
+            "{:?}",
+            f.error
+        );
+        let f = import_checked(
+            &mut config,
+            &at,
+            vec![Imported {
+                cluster: entry("c"),
+                warnings: vec![],
+            }],
+            |_| false,
+            &opts(),
+            &changed,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            f.error,
+            AddError::Config(ConfigError::Changed { .. })
+        ));
+        let e = super::super::replace_cluster_checked(&mut config, &at, "a", entry("z"), &changed)
+            .unwrap_err();
+        assert!(
+            matches!(e, AddError::Config(ConfigError::Changed { .. })),
+            "{e:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&at.path).unwrap(), before);
+        assert_eq!(config.clusters.len(), 1);
+        assert!(config.cluster("a").is_some());
+    }
+
+    /// A refusal after the keychain was written (another process saved the
+    /// file meanwhile) puts the keychain back: earlier values return, new
+    /// secrets go.
+    #[test]
+    fn a_refused_save_puts_the_keychain_back() {
+        use crate::secret::{self, KeyringRef};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        secret::memory::with(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (_dir, at) = sandbox();
+                    let kc = |name: &str| {
+                        secret::resolve(&KeyringRef::for_cluster(name, "sasl").reference()).ok()
+                    };
+                    let with_password = |name: &str, pw: &str| {
+                        let mut c = entry(name);
+                        c.sasl = Some(Sasl {
+                            mechanism: "PLAIN".into(),
+                            username: "u".into(),
+                            password: pw.into(),
+                            ..Default::default()
+                        });
+                        c
+                    };
+                    let keyring = AddOptions {
+                        secret_store: SecretStore::Keyring,
+                        ..Default::default()
+                    };
+                    let mut config = Config::default();
+                    add(
+                        &mut config,
+                        &at,
+                        with_password("a", "old"),
+                        vec![],
+                        &keyring,
+                    )
+                    .await
+                    .unwrap();
+                    secret::keyring_store(&KeyringRef::for_cluster("b", "sasl"), "other").unwrap();
+                    let before = std::fs::read_to_string(&at.path).unwrap();
+                    // Fine when asked first, refused right before the write.
+                    let calls = AtomicUsize::new(0);
+                    let late = || {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(())
+                        } else {
+                            Err(ConfigError::Changed {
+                                path: "config".into(),
+                            })
+                        }
+                    };
+                    let f = add_checked(
+                        &mut config,
+                        &at,
+                        with_password("c", "pc"),
+                        vec![],
+                        &keyring,
+                        &late,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(matches!(
+                        f.error,
+                        AddError::Config(ConfigError::Changed { .. })
+                    ));
+                    assert_eq!(kc("c"), None, "the new secret is gone");
+
+                    calls.store(0, Ordering::SeqCst);
+                    let mut again = with_password("a", "new");
+                    again.provider = Some("x".into());
+                    let f = import_checked(
+                        &mut config,
+                        &at,
+                        vec![Imported {
+                            cluster: again,
+                            warnings: vec![],
+                        }],
+                        |_| true,
+                        &keyring,
+                        &late,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(matches!(
+                        f.error,
+                        AddError::Config(ConfigError::Changed { .. })
+                    ));
+                    assert_eq!(
+                        kc("a").as_deref(),
+                        Some("old"),
+                        "re-import refused: old secret back"
+                    );
+
+                    calls.store(0, Ordering::SeqCst);
+                    let mut renamed = config.cluster("a").unwrap().clone();
+                    renamed.name = "b".into();
+                    let e = super::super::replace_cluster_checked(
+                        &mut config,
+                        &at,
+                        "a",
+                        renamed,
+                        &late,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        matches!(e, AddError::Config(ConfigError::Changed { .. })),
+                        "{e:?}"
+                    );
+                    assert_eq!(
+                        kc("b").as_deref(),
+                        Some("other"),
+                        "another entry's secret survives"
+                    );
+                    assert_eq!(kc("a").as_deref(), Some("old"));
+
+                    assert_eq!(std::fs::read_to_string(&at.path).unwrap(), before);
+                    assert_eq!(secret::memory::accounts("kaf"), ["a/sasl", "b/sasl"]);
+                });
+        });
+    }
+
+    #[test]
+    fn undoable_secrets_come_back_unless_kept() {
+        use crate::secret::{self, KeyringRef};
+        secret::memory::with(|| {
+            let r = KeyringRef::for_cluster("a", "sasl");
+            secret::keyring_store(&r, "before").unwrap();
+            let pw = |c: &Cluster| c.sasl.as_ref().unwrap().password.clone();
+            let mut c = entry("a");
+            c.sasl = Some(Sasl {
+                password: "after".into(),
+                ..Default::default()
+            });
+            let (stored, undo) =
+                super::super::store_secrets_undoable(&mut c.clone(), SecretStore::Keyring).unwrap();
+            assert_eq!(stored, Stored::Keyring(1));
+            assert_eq!(secret::resolve(&r.reference()).unwrap(), "after");
+            drop(undo);
+            assert_eq!(secret::resolve(&r.reference()).unwrap(), "before");
+            let (_, undo) =
+                super::super::store_secrets_undoable(&mut c, SecretStore::Keyring).unwrap();
+            undo.keep();
+            assert_eq!(secret::resolve(&r.reference()).unwrap(), "after");
+            assert_eq!(pw(&c), r.reference());
+            let (stored, _undo) =
+                super::super::store_secrets_undoable(&mut entry("n"), SecretStore::Keyring)
+                    .unwrap();
+            assert_eq!(stored, Stored::Nothing);
+        });
+    }
+
+    /// A keychain that goes away midway: what was stored is put back and the
+    /// secrets stay inline (Auto), earlier values included.
+    #[test]
+    fn a_keychain_failing_midway_puts_back_what_it_held() {
+        use crate::secret::{self, KeyringRef};
+        secret::memory::with(|| {
+            let sasl = KeyringRef::for_cluster("a", "sasl");
+            secret::keyring_store(&sasl, "before").unwrap();
+            let mut c = entry("a");
+            c.sasl = Some(Sasl {
+                mechanism: "OAUTHBEARER".into(),
+                password: "p".into(),
+                client_secret: "cs".into(),
+                ..Default::default()
+            });
+            // The first write (the password) works, the second fails.
+            secret::memory::fail_write(2);
+            let (stored, _undo) =
+                super::super::store_secrets_undoable(&mut c, SecretStore::Auto).unwrap();
+            assert!(matches!(stored, Stored::InlineFallback(_)), "{stored:?}");
+            assert_eq!(secret::resolve(&sasl.reference()).unwrap(), "before");
+            assert_eq!(secret::memory::accounts("kaf"), ["a/sasl"]);
+            let s = c.sasl.unwrap();
+            assert_eq!((s.password.as_str(), s.client_secret.as_str()), ("p", "cs"));
+        });
+    }
+
+    /// An entry that can't be read is never written: undoing the write
+    /// would have to delete it.
+    #[test]
+    fn an_unreadable_keychain_entry_is_left_alone() {
+        use crate::secret::{self, KeyringRef};
+        secret::memory::with(|| {
+            let a = KeyringRef::for_cluster("a", "sasl");
+            secret::keyring_store(&a, "keep").unwrap();
+            let pw = |p: &str| {
+                let mut c = entry("a");
+                c.sasl = Some(Sasl {
+                    password: p.into(),
+                    ..Default::default()
+                });
+                c
+            };
+            secret::memory::fail_read(1);
+            let mut c = pw("new");
+            let e = super::super::store_secrets_undoable(&mut c, SecretStore::Keyring).unwrap_err();
+            assert!(e.to_string().contains("locked"), "{e}");
+            assert_eq!(secret::resolve(&a.reference()).unwrap(), "keep");
+            assert_eq!(c.sasl.as_ref().unwrap().password, "new");
+            secret::memory::fail_read(1);
+            let (stored, _undo) =
+                super::super::store_secrets_undoable(&mut pw("new"), SecretStore::Auto).unwrap();
+            assert!(matches!(stored, Stored::InlineFallback(_)), "{stored:?}");
+            assert_eq!(secret::resolve(&a.reference()).unwrap(), "keep");
+
+            // A rename whose target can't be read copies nothing.
+            let b = KeyringRef::for_cluster("b", "sasl");
+            secret::keyring_store(&b, "other").unwrap();
+            let mut owned = pw(&a.reference());
+            // The first read is the source, the second the target.
+            secret::memory::fail_read(2);
+            let e = super::super::rename_secrets(&mut owned, "a", "b").unwrap_err();
+            assert!(e.to_string().contains("locked"), "{e}");
+            assert_eq!(secret::resolve(&b.reference()).unwrap(), "other");
+            assert_eq!(owned.sasl.unwrap().password, a.reference());
+        });
     }
 
     #[tokio::test]

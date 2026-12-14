@@ -269,6 +269,48 @@ fn mtls(d: &DiscoveredCluster, l: &Listener, creds: &Credentials) -> Result<Chos
     }
 }
 
+/// What an import with [`Credentials::Auto`] lacks on listener `l`: a
+/// password when no user fits, a choice when several do. `None` when Auto
+/// works, or when nothing the user types could fix it (e.g. mTLS without a
+/// user that has a certificate).
+pub(crate) fn missing_credentials(
+    d: &DiscoveredCluster,
+    l: &Listener,
+) -> Option<crate::provider::Missing> {
+    use crate::provider::Missing;
+    let names = |users: Vec<&KafkaUser>| users.iter().map(|u| u.name.clone()).collect();
+    match &l.auth {
+        Auth::None | Auth::Unknown => None,
+        Auth::Tls => {
+            let usable: Vec<&KafkaUser> = d
+                .users
+                .iter()
+                .filter(|u| u.certificate.is_some() && u.key.is_some())
+                .collect();
+            (usable.len() > 1).then(|| Missing::User {
+                users: names(usable),
+            })
+        }
+        other => {
+            let mechanism = other.sasl_mechanism()?;
+            let usable: Vec<&KafkaUser> = d
+                .users
+                .iter()
+                .filter(|u| u.password.is_some() && u.auth.sasl_mechanism() == Some(mechanism))
+                .collect();
+            match usable.len() {
+                0 => Some(Missing::Password {
+                    mechanism: mechanism.to_string(),
+                }),
+                1 => None,
+                _ => Some(Missing::User {
+                    users: names(usable),
+                }),
+            }
+        }
+    }
+}
+
 fn find_user<'a>(d: &'a DiscoveredCluster, name: &str) -> Result<&'a KafkaUser, EntryError> {
     d.users.iter().find(|u| u.name == name).ok_or_else(|| {
         EntryError(format!(

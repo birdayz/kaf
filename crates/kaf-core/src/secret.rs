@@ -227,17 +227,19 @@ mod os {
 }
 
 fn keyring_get(r: &KeyringRef) -> Result<String, SecretError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-keyring"))]
     if let Some(v) = memory::get(r) {
         return v;
     }
     os::get(r)
 }
 
-/// An in-memory keychain for unit tests, per thread and opt-in.
-#[cfg(test)]
-pub(crate) mod memory {
-    use std::cell::RefCell;
+/// An in-memory keychain for unit tests, per thread and opt-in (feature
+/// `test-keyring` for the tests of other crates).
+#[cfg(any(test, feature = "test-keyring"))]
+#[doc(hidden)]
+pub mod memory {
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     use super::{KeyringRef, SecretError};
@@ -246,6 +248,34 @@ pub(crate) mod memory {
 
     thread_local! {
         static STORE: RefCell<Option<Store>> = const { RefCell::new(None) };
+        static FAIL: Cell<Option<usize>> = const { Cell::new(None) };
+        static FAIL_READ: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Whether this call is the `n`th one counted by `counter`.
+    fn due(counter: &'static std::thread::LocalKey<Cell<Option<usize>>>) -> bool {
+        counter.with(|f| match f.get() {
+            Some(1) => {
+                f.set(None);
+                true
+            }
+            Some(n) => {
+                f.set(Some(n - 1));
+                false
+            }
+            None => false,
+        })
+    }
+
+    /// Makes the `n`th read from now fail, like a locked keychain.
+    pub fn fail_read(n: usize) {
+        FAIL_READ.with(|f| f.set(Some(n)));
+    }
+
+    /// Makes the `n`th write from now (1 = the next) fail, like a keychain
+    /// that goes away midway.
+    pub fn fail_write(n: usize) {
+        FAIL.with(|f| f.set(Some(n)));
     }
 
     /// Runs `f` with an empty in-memory keychain on this thread.
@@ -261,8 +291,15 @@ pub(crate) mod memory {
     }
 
     pub fn get(r: &KeyringRef) -> Option<Result<String, SecretError>> {
+        let fail = due(&FAIL_READ);
         STORE.with(|s| {
             s.borrow().as_ref().map(|m| {
+                if fail {
+                    return Err(SecretError::KeyringUnavailable {
+                        reference: r.display(),
+                        reason: "test keychain locked".into(),
+                    });
+                }
                 m.get(&key(r))
                     .cloned()
                     .ok_or_else(|| SecretError::KeyringNotFound(r.reference()))
@@ -270,10 +307,18 @@ pub(crate) mod memory {
         })
     }
 
-    pub fn set(r: &KeyringRef, secret: &str) -> Option<()> {
+    pub fn set(r: &KeyringRef, secret: &str) -> Option<Result<(), SecretError>> {
+        let fail = due(&FAIL);
         STORE.with(|s| {
             s.borrow_mut().as_mut().map(|m| {
+                if fail {
+                    return Err(SecretError::KeyringUnavailable {
+                        reference: r.display(),
+                        reason: "test keychain failure".into(),
+                    });
+                }
                 m.insert(key(r), secret.to_string());
+                Ok(())
             })
         })
     }
@@ -301,9 +346,9 @@ pub(crate) mod memory {
 /// Stores a secret in the OS keychain and returns the reference to put in the
 /// config.
 pub fn keyring_store(r: &KeyringRef, secret: &str) -> Result<String, SecretError> {
-    #[cfg(test)]
-    if memory::set(r, secret).is_some() {
-        return Ok(r.reference());
+    #[cfg(any(test, feature = "test-keyring"))]
+    if let Some(stored) = memory::set(r, secret) {
+        return stored.map(|()| r.reference());
     }
     os::set(r, secret)?;
     Ok(r.reference())
@@ -311,7 +356,7 @@ pub fn keyring_store(r: &KeyringRef, secret: &str) -> Result<String, SecretError
 
 /// Deletes a keychain entry; `Ok(false)` if there was none.
 pub fn keyring_delete(r: &KeyringRef) -> Result<bool, SecretError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-keyring"))]
     if let Some(found) = memory::delete(r) {
         return Ok(found);
     }

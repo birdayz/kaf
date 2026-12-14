@@ -35,6 +35,8 @@ pub enum ConfigError {
     UnknownCluster(String),
     #[error("cluster {0:?} already exists")]
     DuplicateCluster(String),
+    #[error("{path} was changed by another program since kaf read it; nothing was saved")]
+    Changed { path: PathBuf },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

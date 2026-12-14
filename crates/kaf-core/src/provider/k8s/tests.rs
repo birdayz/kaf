@@ -219,6 +219,71 @@ fn entry_names_and_errors() {
     assert!(e.contains("not discovered by a k8s provider"), "{e}");
 }
 
+/// Front ends ask for exactly what an import lacks (RFC 0011 "TUI and desktop").
+#[test]
+fn missing_credentials_say_what_to_ask_for() {
+    use crate::provider::Missing;
+    let p = provider("context: prod-eu");
+    let missing = |d: DiscoveredCluster, listener: Option<&str>| {
+        let d = p.discovered(d, "prod-eu");
+        let choice = EntryChoice {
+            listener: listener.map(str::to_string),
+            ..Default::default()
+        };
+        match p.entry(&d, &choice) {
+            Err(Error::Credentials { message, missing }) => {
+                assert!(!message.is_empty());
+                Some(missing)
+            }
+            Err(e) => panic!("{e}"),
+            Ok(_) => None,
+        }
+    };
+    let mut nobody = redpanda();
+    nobody.users.clear();
+    assert_eq!(
+        missing(nobody.clone(), None),
+        Some(Missing::Password {
+            mechanism: "SCRAM-SHA-256".into()
+        })
+    );
+    let mut two = redpanda();
+    two.users.push(user("other", Auth::ScramSha256));
+    assert_eq!(
+        missing(two, None),
+        Some(Missing::User {
+            users: vec!["rp-user".into(), "other".into()]
+        })
+    );
+    let mut certs = strimzi();
+    certs.users.push(user("cert2", Auth::Tls));
+    assert_eq!(
+        missing(certs, Some("mtls")),
+        Some(Missing::User {
+            users: vec!["cert".into(), "cert2".into()]
+        })
+    );
+    assert_eq!(missing(redpanda(), None), None);
+    assert_eq!(missing(service(), None), None);
+    let mut no_certs = strimzi();
+    no_certs.users.retain(|u| u.auth != Auth::Tls);
+    let d = p.discovered(no_certs, "prod-eu");
+    let choice = EntryChoice {
+        listener: Some("mtls".into()),
+        ..Default::default()
+    };
+    assert!(matches!(p.entry(&d, &choice), Err(Error::Entry(_))));
+    let pw = EntryChoice {
+        credentials: EntryCredentials::Password {
+            username: "u".into(),
+            password: "env:PW".into(),
+        },
+        ..Default::default()
+    };
+    nobody.users.clear();
+    assert!(p.entry(&p.discovered(nobody, "prod-eu"), &pw).is_ok());
+}
+
 #[test]
 fn discovered_rows_fill_the_shared_columns() {
     let p = provider("context: prod-eu");
