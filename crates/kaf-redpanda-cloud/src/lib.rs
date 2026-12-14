@@ -5,7 +5,7 @@
 //!   organization (read-only, by org ID) or mints one with client credentials, and
 //!   checks every new token against the configured org.
 //! - [`ControlPlane`] lists resource groups, clusters and serverless clusters over
-//!   Connect JSON and maps them with [`ControlPlane::discover`].
+//!   the REST gateway and maps them with [`ControlPlane::discover`].
 //! - [`DataPlane`] creates and deletes SCRAM users and ACLs on dedicated and BYOC
 //!   clusters through their Data Plane API.
 

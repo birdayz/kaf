@@ -11,15 +11,11 @@ use kaf_redpanda_cloud::{
     AuthKind, CloudTokens, ControlPlane, Error, Kind, Login, Network, Secret, State,
 };
 use kaf_testkit::registry::serve_with;
-use serde_json::{Value, json};
+use serde_json::json;
 
-const RG_PATH: &str = "/redpanda.api.controlplane.v1.ResourceGroupService/ListResourceGroups";
-const LIST_PATH: &str = "/redpanda.api.controlplane.v1.ClusterService/ListClusters";
-const GET_PATH: &str = "/redpanda.api.controlplane.v1.ClusterService/GetCluster";
-const SL_PATH: &str =
-    "/redpanda.api.controlplane.v1.ServerlessClusterService/ListServerlessClusters";
-const SL_GET_PATH: &str =
-    "/redpanda.api.controlplane.v1.ServerlessClusterService/GetServerlessCluster";
+const RG_PATH: &str = "GET /v1/resource-groups";
+const LIST_PATH: &str = "GET /v1/clusters";
+const SL_PATH: &str = "GET /v1/serverless/clusters";
 
 #[tokio::test]
 async fn client_credentials_are_minted_cached_and_refreshed_before_expiry() {
@@ -178,16 +174,11 @@ async fn listings_follow_page_tokens() {
         (ORG_PATH, org(ORG, "Acme")),
         (
             LIST_PATH,
-            h(|r| {
-                let body: Value = serde_json::from_str(&r.body).unwrap();
-                match body["pageToken"].as_str().unwrap_or("") {
-                    "" => ok(json!({"clusters":[{"id":"c1"},{"id":"c2"}],"nextPageToken":"p2"})),
-                    "p2" => {
-                        ok(json!({"clusters":[{"id":"c3"},{"id":"c4"}],"next_page_token":"p3"}))
-                    }
-                    "p3" => ok(json!({"clusters":[{"id":"c5"}]})),
-                    t => panic!("unexpected page token {t}"),
-                }
+            h(|r| match r.param("page_token").as_deref().unwrap_or("") {
+                "" => ok(json!({"clusters":[{"id":"c1"},{"id":"c2"}],"next_page_token":"p2"})),
+                "p2" => ok(json!({"clusters":[{"id":"c3"},{"id":"c4"}],"nextPageToken":"p3 &x"})),
+                "p3 &x" => ok(json!({"clusters":[{"id":"c5"}]})),
+                t => panic!("unexpected page token {t}"),
             }),
         ),
     ])
@@ -205,27 +196,28 @@ async fn listings_follow_page_tokens() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, ["c1", "c2", "c3", "c4", "c5"]);
-    let bodies: Vec<Value> = calls
-        .to(LIST_PATH)
-        .iter()
-        .map(|(_, b)| serde_json::from_str(b).unwrap())
-        .collect();
     assert_eq!(
-        bodies,
+        calls.queries(LIST_PATH),
         [
-            json!({"pageSize": 2}),
-            json!({"pageSize": 2, "pageToken": "p2"}),
-            json!({"pageSize": 2, "pageToken": "p3"}),
+            "page_size=2",
+            "page_size=2&page_token=p2",
+            "page_size=2&page_token=p3%20%26x",
         ]
     );
+    assert!(calls.to(LIST_PATH).iter().all(|(_, body)| body.is_empty()));
     assert_eq!(calls.to(TOKEN_PATH).len(), 1);
     assert_eq!(
         calls.header(LIST_PATH, "connect-protocol-version"),
-        vec![Some("1".to_string()); 3]
+        vec![None; 3]
+    );
+    assert_eq!(
+        calls.header(LIST_PATH, "accept"),
+        vec![Some("application/json".to_string()); 3]
     );
     assert_eq!(
         calls.header(LIST_PATH, "content-type"),
-        vec![Some("application/json".to_string()); 3]
+        vec![None; 3],
+        "a GET carries no body"
     );
 }
 
@@ -245,7 +237,7 @@ async fn endless_listings_stop_with_an_error() {
         ),
         (
             SL_PATH,
-            h(|_| ok(json!({"serverlessClusters":[],"nextPageToken":"same"}))),
+            h(|_| ok(json!({"serverless_clusters":[],"next_page_token":"same"}))),
         ),
     ])
     .await;
@@ -285,11 +277,12 @@ async fn http_errors_map_to_actionable_errors() {
             }),
         ),
         (
-            GET_PATH,
+            "GET /v1/clusters/abc",
             h(|_| {
                 (
                     404,
-                    json!({"code":"not_found","message":"cluster not found"}).to_string(),
+                    json!({"code":"NOT_FOUND","message":"cluster not found","details":[]})
+                        .to_string(),
                 )
             }),
         ),
@@ -341,10 +334,7 @@ async fn http_errors_map_to_actionable_errors() {
         err.to_string(),
         "cluster abc not found: cluster not found; check the ID, or whether it was deleted"
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(&calls.to(GET_PATH)[0].1).unwrap(),
-        json!({"id": "abc"})
-    );
+    assert_eq!(calls.to("GET /v1/clusters/abc").len(), 1);
 }
 
 #[tokio::test]
@@ -565,29 +555,31 @@ async fn discover_maps_every_cluster_with_resource_group_paths() {
         (ORG_PATH, org(ORG, "Acme")),
         (
             RG_PATH,
-            h(|_| ok(json!({"resourceGroups":[{"id":"rg1","name":"default"},{"id":"rg2","name":"prod"}]}))),
+            h(|_| ok(json!({"resource_groups":[{"id":"rg1","name":"default"},{"id":"rg2","name":"prod"}]}))),
         ),
         (
             LIST_PATH,
             h(|_| {
                 ok(json!({"clusters":[
                     {"id":"c1","name":"orders","resource_group_id":"rg2","state":"STATE_READY","type":"TYPE_BYOC",
+                     "connection_type":"CONNECTION_TYPE_PUBLIC",
                      "cloud_provider":"CLOUD_PROVIDER_AWS","region":"eu-west-1",
-                     "kafka_api":{"seed_brokers":["seed-c1.example:9092"]},
-                     "schema_registry":{"url":"https://sr-c1.example"},
-                     "redpanda_console":{"url":"https://console-c1.example"}},
+                     "kafka_api":{"seed_brokers":["seed-c1.example:9092"],"all_seed_brokers":["seed-c1.example:9092"],
+                                  "mtls":{},"sasl":{"enabled":true},"connections":[]},
+                     "schema_registry":{"url":"https://sr-c1.example","all_urls":["https://sr-c1.example"],
+                                        "mtls":{},"sasl":{"enabled":true},"connections":[]}},
                     {"id":"c2","name":"legacy","resource_group_id":"rg-gone","state":"STATE_READY","type":"TYPE_DEDICATED"}
-                ]}))
+                ],"next_page_token":""}))
             }),
         ),
         (
             SL_PATH,
             h(|_| {
-                ok(json!({"serverlessClusters":[
-                    {"id":"s1","name":"sandbox","resourceGroupId":"rg1","state":"STATE_READY","serverlessRegion":"pro-eu-central-1",
-                     "kafkaApi":{"seedBrokers":["s1.serverless.example:9092"]},
-                     "schemaRegistry":{"url":"https://sr-s1.example"},"consoleUrl":"https://console-s1.example",
-                     "networkingConfig":{"public":"STATE_ENABLED","private":"STATE_DISABLED"}}
+                ok(json!({"serverless_clusters":[
+                    {"id":"s1","name":"sandbox","resource_group_id":"rg1","state":"STATE_READY","serverless_region":"pro-eu-central-1",
+                     "kafka_api":{"seed_brokers":["s1.serverless.example:9092"]},
+                     "schema_registry":{"url":"https://sr-s1.example"},"console_url":"https://console-s1.example",
+                     "networking_config":{"public":"STATE_ENABLED","private":"STATE_DISABLED"}}
                 ]}))
             }),
         ),
@@ -629,9 +621,10 @@ async fn discover_maps_every_cluster_with_resource_group_paths() {
         json!(["scram"])
     );
     assert_eq!(orders.schema_registry[0].url, "https://sr-c1.example");
-    assert_eq!(
-        orders.console_url.as_deref(),
-        Some("https://console-c1.example")
+    assert_eq!(orders.listeners[0].network, Network::Public);
+    assert!(
+        orders.console_url.is_none() && orders.dataplane_api.is_empty(),
+        "list items carry neither the console nor the Data Plane URL"
     );
 
     assert_eq!(d.warnings.len(), 2, "{:?}", d.warnings);
@@ -641,6 +634,59 @@ async fn discover_maps_every_cluster_with_resource_group_paths() {
         d.warnings
     );
     assert!(d.warnings[1].contains("rg-gone/legacy is ready but has no Kafka seed brokers"));
+}
+
+#[tokio::test]
+async fn list_items_without_dataplane_api_discover_and_get_returns_it() {
+    let now = Arc::new(AtomicI64::new(1_000));
+    let (m, _) = server(vec![
+        (TOKEN_PATH, minting(now.clone())),
+        (ORG_PATH, org(ORG, "Acme")),
+        (
+            RG_PATH,
+            h(|_| ok(json!({"resource_groups":[{"id":"rg1","name":"default"}],"next_page_token":""}))),
+        ),
+        (
+            LIST_PATH,
+            h(|_| {
+                ok(json!({"clusters":[
+                    {"id":"c1","name":"orders","resource_group_id":"rg1","state":"STATE_READY","type":"TYPE_DEDICATED",
+                     "connection_type":"CONNECTION_TYPE_PRIVATE","cloud_provider":"CLOUD_PROVIDER_GCP","region":"europe-west1",
+                     "kafka_api":{"seed_brokers":["seed-c1.example:9092"]}}
+                ]}))
+            }),
+        ),
+        (SL_PATH, h(|_| ok(json!({})))),
+        (
+            "GET /v1/clusters/c1",
+            h(|_| {
+                ok(json!({"cluster":{"id":"c1","name":"orders","resource_group_id":"rg1","state":"STATE_READY",
+                    "dataplane_api":{"url":"https://api-c1.example"},
+                    "redpanda_console":{"url":"https://console-c1.example"}}}))
+            }),
+        ),
+    ])
+    .await;
+    let cp = ControlPlane::new(cloud_tokens(
+        settings(&m.url, Some(ORG), client_credentials()),
+        &now,
+    ));
+    let d = cp.discover().await.unwrap();
+    assert_eq!(d.clusters.len(), 1);
+    let orders = &d.clusters[0];
+    assert_eq!(orders.path, ["default", "orders"]);
+    assert_eq!(orders.listeners[0].network, Network::Private);
+    assert!(orders.dataplane_api.is_empty(), "{orders:?}");
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+
+    let listed = cp.list_clusters().await.unwrap();
+    assert!(listed[0].dataplane_api.is_none());
+    let c = cp.get_cluster("c1").await.unwrap();
+    assert_eq!(c.dataplane_api.unwrap().url, "https://api-c1.example");
+    assert_eq!(
+        c.redpanda_console.unwrap().url,
+        "https://console-c1.example"
+    );
 }
 
 #[test]
@@ -665,18 +711,25 @@ async fn get_by_id_decodes_and_reports_missing_clusters() {
         (TOKEN_PATH, minting(now.clone())),
         (ORG_PATH, org(ORG, "Acme")),
         (
-            GET_PATH,
-            h(|r| {
-                let id: Value = serde_json::from_str(&r.body).unwrap();
-                match id["id"].as_str().unwrap() {
-                    "c1" => ok(json!({"cluster":{"id":"c1","name":"orders","kafkaApi":{"seedBrokers":["b:9092"]}}})),
-                    _ => ok(json!({})),
-                }
-            }),
+            "GET /v1/clusters/c1",
+            h(|_| ok(json!({"cluster":{"id":"c1","name":"orders","kafka_api":{"seed_brokers":["b:9092"]}}}))),
         ),
         (
-            SL_GET_PATH,
-            h(|_| ok(json!({"serverlessCluster":{"id":"s1","name":"sandbox","consoleUrl":"https://c"}}))),
+            "GET /v1/clusters/c2",
+            h(|_| ok(json!({"id":"c2","name":"bare","kafkaApi":{"seedBrokers":["b2:9092"]}}))),
+        ),
+        ("GET /v1/clusters/gone", h(|_| ok(json!({})))),
+        (
+            "GET /v1/clusters/a%20b%2Fc%3F",
+            h(|_| ok(json!({"cluster":{"id":"a b/c?"}}))),
+        ),
+        (
+            "GET /v1/serverless/clusters/s1",
+            h(|_| ok(json!({"serverless_cluster":{"id":"s1","name":"sandbox","console_url":"https://c"}}))),
+        ),
+        (
+            "GET /v1/serverless/clusters/s2",
+            h(|_| ok(json!({"id":"s2","name":"bare","console_url":"https://c2"}))),
         ),
     ])
     .await;
@@ -687,12 +740,18 @@ async fn get_by_id_decodes_and_reports_missing_clusters() {
     let c = cp.get_cluster("c1").await.unwrap();
     assert_eq!((c.id.as_str(), c.name.as_str()), ("c1", "orders"));
     assert_eq!(c.kafka_api.unwrap().seed_brokers, ["b:9092"]);
+    let c = cp.get_cluster("c2").await.unwrap();
+    assert_eq!((c.id.as_str(), c.name.as_str()), ("c2", "bare"));
+    assert_eq!(c.kafka_api.unwrap().seed_brokers, ["b2:9092"]);
+    assert_eq!(cp.get_cluster("a b/c?").await.unwrap().id, "a b/c?");
     let s = cp.get_serverless_cluster("s1").await.unwrap();
     assert_eq!((s.id.as_str(), s.console_url.as_str()), ("s1", "https://c"));
+    let s = cp.get_serverless_cluster("s2").await.unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&calls.to(SL_GET_PATH)[0].1).unwrap(),
-        json!({"id": "s1"})
+        (s.id.as_str(), s.console_url.as_str()),
+        ("s2", "https://c2")
     );
+    assert_eq!(calls.to("GET /v1/serverless/clusters/s1").len(), 1);
     let err = cp.get_cluster("gone").await.unwrap_err();
     assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
     assert!(
@@ -802,20 +861,22 @@ async fn the_org_check_handles_missing_audiences_rejections_and_empty_answers() 
 async fn redirects_are_not_followed_with_the_token() {
     let now = Arc::new(AtomicI64::new(1_000));
     let (elsewhere, elsewhere_calls) = server(vec![]).await;
-    let target = format!("{}{LIST_PATH}", elsewhere.url);
-    let mock = serve_with(move |_, path, _, _| match path {
-        TOKEN_PATH => (
-            200,
-            json!({"access_token": jwt(json!({"exp": 9_999, "aud": AUD}))}).to_string(),
-            vec![],
-        ),
-        ORG_PATH => (200, json!({"organization":{"id":ORG}}).to_string(), vec![]),
-        _ => (
-            307,
-            String::new(),
-            vec![("Location".into(), target.clone())],
-        ),
-    })
+    let target = format!("{}/v1/clusters", elsewhere.url);
+    let mock = serve_with(
+        move |method, path, _, _| match format!("{method} {path}").as_str() {
+            TOKEN_PATH => (
+                200,
+                json!({"access_token": jwt(json!({"exp": 9_999, "aud": AUD}))}).to_string(),
+                vec![],
+            ),
+            ORG_PATH => (200, json!({"organization":{"id":ORG}}).to_string(), vec![]),
+            _ => (
+                307,
+                String::new(),
+                vec![("Location".into(), target.clone())],
+            ),
+        },
+    )
     .await;
     let cp = ControlPlane::new(cloud_tokens(
         settings(&mock.url, Some(ORG), client_credentials()),

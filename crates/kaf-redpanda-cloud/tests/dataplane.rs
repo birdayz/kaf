@@ -11,11 +11,12 @@ use kaf_redpanda_cloud::{
 };
 use serde_json::{Value, json};
 
-const CREATE_USER: &str = "/redpanda.api.dataplane.v1.UserService/CreateUser";
-const LIST_USERS: &str = "/redpanda.api.dataplane.v1.UserService/ListUsers";
-const DELETE_USER: &str = "/redpanda.api.dataplane.v1.UserService/DeleteUser";
-const CREATE_ACL: &str = "/redpanda.api.dataplane.v1.ACLService/CreateACL";
-const DELETE_ACLS: &str = "/redpanda.api.dataplane.v1.ACLService/DeleteACLs";
+const CREATE_USER: &str = "POST /v1/users";
+const LIST_USERS: &str = "GET /v1/users";
+const DELETE_USER: &str = "DELETE /v1/users/kaf-alice";
+const DELETE_GONE: &str = "DELETE /v1/users/gone";
+const CREATE_ACL: &str = "POST /v1/acls";
+const DELETE_ACLS: &str = "DELETE /v1/acls";
 const PASSWORD: &str = r#"gen"er\ated-p@ss/word+1"#;
 const PASSWORD_IN_JSON: &str = r#"gen\"er\\ated-p@ss/word+1"#;
 
@@ -68,13 +69,34 @@ async fn creates_a_scram_user_with_the_cloud_token() {
     );
     assert_eq!(
         body(&calls, CREATE_USER, 0),
-        json!({"user":{"name":"kaf-alice","password":PASSWORD,"mechanism":"SASL_MECHANISM_SCRAM_SHA_512"}})
+        json!({"name":"kaf-alice","password":PASSWORD,"mechanism":"SASL_MECHANISM_SCRAM_SHA_512"})
     );
     let bearer = calls.to(CREATE_USER)[0].0.clone().unwrap();
     assert_eq!(sub(&bearer), "tok-1");
+    assert_eq!(calls.queries(CREATE_USER), [""]);
     assert_eq!(
         calls.header(CREATE_USER, "connect-protocol-version"),
-        [Some("1".to_string())]
+        [None]
+    );
+}
+
+#[tokio::test]
+async fn a_bare_created_user_is_accepted() {
+    let (dp, _, _m) = data_plane(vec![(
+        CREATE_USER,
+        h(|_| ok(json!({"name":"kaf-alice","mechanism":"SASL_MECHANISM_SCRAM_SHA_256"}))),
+    )])
+    .await;
+    let u = dp
+        .create_user("kaf-alice", &Secret::new(PASSWORD), ScramMechanism::Sha512)
+        .await
+        .unwrap();
+    assert_eq!(
+        u,
+        User {
+            name: "kaf-alice".into(),
+            mechanism: Some(ScramMechanism::Sha256)
+        }
     );
 }
 
@@ -158,6 +180,7 @@ async fn only_already_exists_means_the_user_exists() {
     for (status, body, exists) in [
         (409, json!({}), true),
         (400, json!({"code":"ALREADY_EXISTS","message":"dup"}), true),
+        (409, json!({"code":6,"message":"dup"}), true),
         (
             409,
             json!({"code":"aborted","message":"conflict, retry"}),
@@ -175,6 +198,12 @@ async fn only_already_exists_means_the_user_exists() {
             assert!(err.to_string().contains("conflict, retry"), "{err}");
         }
     }
+    *reply.lock().unwrap() = (500, json!({"code":2,"message":"boom"}).to_string());
+    let err = create().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Api { status: 500, code, .. } if code == "2"),
+        "{err:?}"
+    );
     *reply.lock().unwrap() = (200, "{}".into());
     assert_eq!(
         create().await.unwrap(),
@@ -229,11 +258,10 @@ async fn users_are_found_by_name_and_listed_across_pages() {
     let (dp, calls, _m) = data_plane(vec![(
         LIST_USERS,
         h(|r| {
-            let b: Value = serde_json::from_str(&r.body).unwrap();
-            match (b["filter"]["name"].as_str(), b["pageToken"].as_str()) {
+            match (r.param("filter.name").as_deref(), r.param("page_token").as_deref()) {
                 (Some("kaf-alice"), _) => ok(json!({"users":[{"name":"kaf-alice","mechanism":"SASL_MECHANISM_SCRAM_SHA_256"}]})),
                 (Some(_), _) => ok(json!({})),
-                (None, None) => ok(json!({"users":[{"name":"a"}],"nextPageToken":"p2"})),
+                (None, None) => ok(json!({"users":[{"name":"a"}],"next_page_token":"p2"})),
                 (None, Some("p2")) => ok(json!({"users":[{"name":"b"}]})),
                 other => panic!("{other:?}"),
             }
@@ -243,8 +271,8 @@ async fn users_are_found_by_name_and_listed_across_pages() {
     let u = dp.user("kaf-alice").await.unwrap().unwrap();
     assert_eq!(u.mechanism, Some(ScramMechanism::Sha256));
     assert_eq!(
-        body(&calls, LIST_USERS, 0),
-        json!({"filter":{"name":"kaf-alice"},"pageSize":100})
+        calls.queries(LIST_USERS)[0],
+        "filter.name=kaf-alice&page_size=100"
     );
     assert_eq!(dp.user("nobody").await.unwrap(), None);
     let names: Vec<String> = dp
@@ -255,30 +283,28 @@ async fn users_are_found_by_name_and_listed_across_pages() {
         .map(|u| u.name)
         .collect();
     assert_eq!(names, ["a", "b"]);
-    assert_eq!(
-        body(&calls, LIST_USERS, 3),
-        json!({"pageSize":100,"pageToken":"p2"})
-    );
+    assert_eq!(calls.queries(LIST_USERS)[3], "page_size=100&page_token=p2");
 }
 
 #[tokio::test]
 async fn users_are_deleted_by_name() {
-    let (dp, calls, _m) = data_plane(vec![(
-        DELETE_USER,
-        h(|r| {
-            let b: Value = serde_json::from_str(&r.body).unwrap();
-            match b["name"].as_str() {
-                Some("kaf-alice") => ok(json!({})),
-                _ => (
+    let (dp, calls, _m) = data_plane(vec![
+        (DELETE_USER, h(|_| (204, String::new()))),
+        (
+            DELETE_GONE,
+            h(|_| {
+                (
                     404,
-                    json!({"code":"not_found","message":"user not found"}).to_string(),
-                ),
-            }
-        }),
-    )])
+                    json!({"code":"NOT_FOUND","message":"user not found","details":[]}).to_string(),
+                )
+            }),
+        ),
+        ("DELETE /v1/users/a%20b%2Fc", h(|_| ok(json!({})))),
+    ])
     .await;
     dp.delete_user("kaf-alice").await.unwrap();
-    assert_eq!(body(&calls, DELETE_USER, 0), json!({"name":"kaf-alice"}));
+    assert_eq!(calls.to(DELETE_USER).len(), 1);
+    dp.delete_user("a b/c").await.unwrap();
     let err = dp.delete_user("gone").await.unwrap_err();
     assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
     assert!(err.to_string().starts_with("user gone not found"), "{err}");
@@ -287,7 +313,7 @@ async fn users_are_deleted_by_name() {
 #[tokio::test]
 async fn acls_are_created_and_deleted_exactly() {
     let matched = Arc::new(Mutex::new(
-        json!({"matchingAcls":[{"principal":"User:kaf-alice"}]}),
+        json!({"matching_acls":[{"principal":"User:kaf-alice"}]}),
     ));
     let m2 = matched.clone();
     let (dp, calls, _m) = data_plane(vec![
@@ -296,19 +322,26 @@ async fn acls_are_created_and_deleted_exactly() {
     ])
     .await;
     let want = json!({
-        "resourceType": "RESOURCE_TYPE_TOPIC",
-        "resourceName": "orders",
-        "resourcePatternType": "RESOURCE_PATTERN_TYPE_LITERAL",
+        "resource_type": "RESOURCE_TYPE_TOPIC",
+        "resource_name": "orders",
+        "resource_pattern_type": "RESOURCE_PATTERN_TYPE_LITERAL",
         "principal": "User:kaf-alice",
         "host": "*",
         "operation": "OPERATION_READ",
-        "permissionType": "PERMISSION_TYPE_ALLOW",
+        "permission_type": "PERMISSION_TYPE_ALLOW",
     });
     dp.create_acl(&acl()).await.unwrap();
     assert_eq!(body(&calls, CREATE_ACL, 0), want);
 
     assert_eq!(dp.delete_acl(&acl()).await.unwrap(), 1);
-    assert_eq!(body(&calls, DELETE_ACLS, 0), json!({"filter": want}));
+    assert_eq!(
+        calls.queries(DELETE_ACLS)[0],
+        "filter.resource_type=RESOURCE_TYPE_TOPIC&filter.resource_name=orders\
+         &filter.resource_pattern_type=RESOURCE_PATTERN_TYPE_LITERAL\
+         &filter.principal=User%3Akaf-alice&filter.host=%2A\
+         &filter.operation=OPERATION_READ&filter.permission_type=PERMISSION_TYPE_ALLOW"
+    );
+    assert!(calls.to(DELETE_ACLS)[0].1.is_empty());
 
     *matched.lock().unwrap() = json!({});
     assert_eq!(dp.delete_acl(&acl()).await.unwrap(), 0);
@@ -324,7 +357,7 @@ async fn acls_are_created_and_deleted_exactly() {
     );
     assert!(err.to_string().contains("not authorized"), "{err}");
 
-    *matched.lock().unwrap() = json!({"matchingAcls":[{"error":{"code":7}}]});
+    *matched.lock().unwrap() = json!({"matching_acls":[{"error":{"code":7}}]});
     let err = dp.delete_acl(&acl()).await.unwrap_err();
     assert!(matches!(err, Error::AclDeleteFailed { .. }), "{err:?}");
     assert!(err.to_string().contains("code 7"), "{err}");

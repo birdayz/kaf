@@ -1,8 +1,8 @@
-//! The few Control Plane fields kaf reads. Connect JSON uses lowerCamelCase names;
-//! the snake_case aliases accept proto names as well. Enums stay strings so a new
-//! server value never fails a listing.
+//! The few Control Plane fields kaf reads. The REST gateway uses snake_case proto
+//! names; the lowerCamelCase aliases accept protojson as well. Enums stay strings so
+//! a new server value never fails a listing.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -153,35 +153,6 @@ pub(crate) struct ListServerlessClustersResponse {
     pub next_page_token: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct GetClusterResponse {
-    pub cluster: Option<Cluster>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct GetServerlessClusterResponse {
-    #[serde(alias = "serverless_cluster")]
-    pub serverless_cluster: Option<ServerlessCluster>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PageRequest<'a> {
-    pub page_size: i32,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub page_token: &'a str,
-}
-
-#[derive(Serialize)]
-pub(crate) struct IdRequest<'a> {
-    pub id: &'a str,
-}
-
-#[derive(Serialize)]
-pub(crate) struct Empty {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,22 +186,5 @@ mod tests {
         let a: ServerlessCluster = serde_json::from_str(camel).unwrap();
         assert_eq!(a, serde_json::from_str::<ServerlessCluster>(snake).unwrap());
         assert_eq!(a.kafka_api.unwrap().private_seed_brokers, ["q:9092"]);
-    }
-
-    #[test]
-    fn requests_use_connect_json_names() {
-        let r = PageRequest {
-            page_size: 100,
-            page_token: "",
-        };
-        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"pageSize":100}"#);
-        let r = PageRequest {
-            page_size: 5,
-            page_token: "t",
-        };
-        assert_eq!(
-            serde_json::to_string(&r).unwrap(),
-            r#"{"pageSize":5,"pageToken":"t"}"#
-        );
     }
 }

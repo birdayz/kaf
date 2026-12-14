@@ -1,19 +1,16 @@
-//! A cluster's Data Plane API (`dataplane_api.url`, `redpanda.api.dataplane.v1`): SCRAM
-//! users and ACLs, with the org's Cloud token as the bearer token.
+//! A cluster's Data Plane REST API (`dataplane_api.url`, `/v1`): SCRAM users and ACLs,
+//! with the org's Cloud token as the bearer token.
 
 use std::fmt;
 
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{CallError, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, authed, paginate, to_error};
+use crate::api::{
+    CallError, DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, Request, authed, encode, paginate, to_error,
+};
 use crate::{CloudTokens, Error, Secret};
-
-const CREATE_USER: &str = "redpanda.api.dataplane.v1.UserService/CreateUser";
-const LIST_USERS: &str = "redpanda.api.dataplane.v1.UserService/ListUsers";
-const DELETE_USER: &str = "redpanda.api.dataplane.v1.UserService/DeleteUser";
-const CREATE_ACL: &str = "redpanda.api.dataplane.v1.ACLService/CreateACL";
-const DELETE_ACLS: &str = "redpanda.api.dataplane.v1.ACLService/DeleteACLs";
 
 const MANAGE_HINT: &str = "the login needs a role that can manage users and ACLs on this cluster";
 
@@ -103,6 +100,10 @@ impl Acl {
         format!("User:{}", self.user)
     }
 
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(self.wire()).unwrap_or_default()
+    }
+
     fn wire(&self) -> AclWire<'_> {
         AclWire {
             resource_type: self.resource_type,
@@ -136,7 +137,6 @@ impl fmt::Display for Acl {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AclWire<'a> {
     resource_type: ResourceType,
     resource_name: &'a str,
@@ -148,35 +148,10 @@ struct AclWire<'a> {
 }
 
 #[derive(Serialize)]
-struct DeleteAclsRequest<'a> {
-    filter: AclWire<'a>,
-}
-
-#[derive(Serialize)]
-struct CreateUserRequest<'a> {
-    user: NewUser<'a>,
-}
-
-#[derive(Serialize)]
 struct NewUser<'a> {
     name: &'a str,
     password: &'a str,
     mechanism: ScramMechanism,
-}
-
-#[derive(Serialize)]
-struct NameRequest<'a> {
-    name: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ListUsersRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    filter: Option<NameRequest<'a>>,
-    page_size: i32,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    page_token: &'a str,
 }
 
 #[derive(Deserialize, Default)]
@@ -214,17 +189,34 @@ fn json_escaped(s: &str) -> String {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 struct ListUsersResponse {
     users: Vec<WireUser>,
     #[serde(alias = "next_page_token")]
     next_page_token: String,
 }
 
+/// The created user, wrapped as `{"user": {...}}` or bare.
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 struct CreateUserResponse {
     user: Option<WireUser>,
+    name: String,
+    #[serde(deserialize_with = "known_mechanism")]
+    mechanism: Option<ScramMechanism>,
+}
+
+impl CreateUserResponse {
+    fn user(self) -> Option<User> {
+        match self.user {
+            Some(u) => Some(u.into()),
+            None if !self.name.is_empty() => Some(User {
+                name: self.name,
+                mechanism: self.mechanism,
+            }),
+            None => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -239,13 +231,13 @@ struct RpcStatus {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 struct MatchingAcl {
     error: Option<RpcStatus>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 struct DeleteAclsResponse {
     #[serde(alias = "matching_acls")]
     matching_acls: Vec<MatchingAcl>,
@@ -266,13 +258,12 @@ impl DataPlane {
         }
     }
 
-    async fn raw<Req: Serialize, Resp: DeserializeOwned>(
+    async fn raw<Resp: DeserializeOwned>(
         &self,
-        method: &str,
-        req: &Req,
+        req: Request,
         secrets: &[&str],
     ) -> Result<Result<Resp, CallError>, Error> {
-        authed(&self.tokens, &self.url, method, req, secrets).await
+        authed(&self.tokens, &self.url, &req, secrets).await
     }
 
     fn map(&self, e: CallError, what: &str) -> Error {
@@ -293,29 +284,32 @@ impl DataPlane {
         password: &Secret,
         mechanism: ScramMechanism,
     ) -> Result<User, Error> {
-        let req = CreateUserRequest {
-            user: NewUser {
-                name,
-                password: password.expose(),
-                mechanism,
-            },
-        };
+        let body = serde_json::to_value(NewUser {
+            name,
+            password: password.expose(),
+            mechanism,
+        })
+        .map_err(|e| Error::Decode {
+            what: "the new user".into(),
+            reason: e.to_string(),
+        })?;
+        let req = Request::new(Method::POST, "/v1/users").json(body);
         let what = format!("creating user {name}");
         match self
-            .raw::<_, CreateUserResponse>(
-                CREATE_USER,
-                &req,
+            .raw::<CreateUserResponse>(
+                req,
                 &[password.expose(), json_escaped(password.expose()).as_str()],
             )
             .await?
         {
-            Ok(r) => Ok(r.user.map(User::from).unwrap_or(User {
+            Ok(r) => Ok(r.user().unwrap_or(User {
                 name: name.to_string(),
                 mechanism: Some(mechanism),
             })),
             Err(CallError::Status { status, code, .. })
                 if (code.is_empty() && status == 409)
-                    || code.eq_ignore_ascii_case("already_exists") =>
+                    || code.eq_ignore_ascii_case("already_exists")
+                    || code == "6" =>
             {
                 Err(Error::UserExists { name: name.into() })
             }
@@ -339,15 +333,11 @@ impl DataPlane {
     async fn users(&self, name: Option<&str>) -> Result<Vec<User>, Error> {
         let what = "ListUsers";
         paginate(what, DEFAULT_MAX_PAGES, |page_token| async move {
-            let req = ListUsersRequest {
-                filter: name.map(|name| NameRequest { name }),
-                page_size: DEFAULT_PAGE_SIZE,
-                page_token: &page_token,
-            };
-            let r: ListUsersResponse = self
-                .raw(LIST_USERS, &req, &[])
-                .await?
-                .map_err(|e| self.map(e, what))?;
+            let req = Request::get("/v1/users")
+                .query("filter.name", name.unwrap_or_default())
+                .query("page_size", DEFAULT_PAGE_SIZE.to_string())
+                .query("page_token", page_token);
+            let r: ListUsersResponse = self.raw(req, &[]).await?.map_err(|e| self.map(e, what))?;
             Ok((
                 r.users.into_iter().map(User::from).collect(),
                 r.next_page_token,
@@ -357,16 +347,18 @@ impl DataPlane {
     }
 
     pub async fn delete_user(&self, name: &str) -> Result<(), Error> {
+        let req = Request::new(Method::DELETE, format!("/v1/users/{}", encode(name)));
         let _: Ignored = self
-            .raw(DELETE_USER, &NameRequest { name }, &[])
+            .raw(req, &[])
             .await?
             .map_err(|e| self.map(e, &format!("user {name}")))?;
         Ok(())
     }
 
     pub async fn create_acl(&self, acl: &Acl) -> Result<(), Error> {
+        let req = Request::new(Method::POST, "/v1/acls").json(acl.json());
         let _: Ignored = self
-            .raw(CREATE_ACL, &acl.wire(), &[])
+            .raw(req, &[])
             .await?
             .map_err(|e| self.map(e, &format!("creating ACL {acl}")))?;
         Ok(())
@@ -374,9 +366,16 @@ impl DataPlane {
 
     /// Deletes exactly this ACL; returns how many matched (0 if it did not exist).
     pub async fn delete_acl(&self, acl: &Acl) -> Result<usize, Error> {
-        let req = DeleteAclsRequest { filter: acl.wire() };
+        let mut req = Request::new(Method::DELETE, "/v1/acls");
+        if let serde_json::Value::Object(fields) = acl.json() {
+            for (k, v) in fields {
+                if let serde_json::Value::String(v) = v {
+                    req = req.query(&format!("filter.{k}"), v);
+                }
+            }
+        }
         let r: DeleteAclsResponse = self
-            .raw(DELETE_ACLS, &req, &[])
+            .raw(req, &[])
             .await?
             .map_err(|e| self.map(e, &format!("deleting ACL {acl}")))?;
         if let Some(err) = r
@@ -414,13 +413,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(acl.wire()).unwrap(),
             serde_json::json!({
-                "resourceType": "RESOURCE_TYPE_TRANSACTIONAL_ID",
-                "resourceName": "kaf-",
-                "resourcePatternType": "RESOURCE_PATTERN_TYPE_PREFIXED",
+                "resource_type": "RESOURCE_TYPE_TRANSACTIONAL_ID",
+                "resource_name": "kaf-",
+                "resource_pattern_type": "RESOURCE_PATTERN_TYPE_PREFIXED",
                 "principal": "User:kaf-alice",
                 "host": "*",
                 "operation": "OPERATION_WRITE",
-                "permissionType": "PERMISSION_TYPE_ALLOW",
+                "permission_type": "PERMISSION_TYPE_ALLOW",
             })
         );
         assert_eq!(

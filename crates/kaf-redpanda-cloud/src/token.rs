@@ -69,7 +69,7 @@ pub fn http_client() -> Result<reqwest::Client, Error> {
 /// [`REFRESH_MARGIN_SECS`](crate::REFRESH_MARGIN_SECS) before expiry, then re-read
 /// from rpk.yaml or minted again with client credentials (audit S4: never a token
 /// fetched once and treated as static). Every new token is checked against the
-/// configured org with `GetCurrentOrganization`.
+/// configured org with `GET /v1/organizations/current`.
 #[derive(Clone)]
 pub struct CloudTokens {
     inner: Arc<Inner>,
@@ -310,9 +310,8 @@ impl CloudTokens {
         let resp: crate::wire::GetCurrentOrganizationResponse = api::call(
             &self.inner.http,
             &s.endpoints.api_url,
-            api::GET_CURRENT_ORGANIZATION,
+            &api::Request::get(api::CURRENT_ORGANIZATION),
             t,
-            &crate::wire::Empty {},
             &[],
         )
         .await

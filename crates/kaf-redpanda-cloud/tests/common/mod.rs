@@ -1,5 +1,5 @@
-//! Loopback Cloud API for the integration tests: routes by Connect path, records
-//! each request's path, bearer token and body.
+//! Loopback Cloud API for the integration tests: routes by `"METHOD /path"` (query
+//! excluded), records each request's method, path, query, bearer token and body.
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 pub const ORG: &str = "org-acme";
 pub const AUD: &str = "test-audience";
-pub const TOKEN_PATH: &str = "/oauth/token";
-pub const ORG_PATH: &str = "/redpanda.api.iam.v1.OrganizationService/GetCurrentOrganization";
+pub const TOKEN_PATH: &str = "POST /oauth/token";
+pub const ORG_PATH: &str = "GET /v1/organizations/current";
 
 pub fn jwt(claims: Value) -> String {
     let enc = |v: &[u8]| URL_SAFE_NO_PAD.encode(v);
@@ -27,38 +27,66 @@ pub fn jwt(claims: Value) -> String {
 }
 
 pub struct Req {
+    pub method: String,
     pub path: String,
+    pub query: String,
     pub bearer: Option<String>,
     pub body: String,
 }
 
+impl Req {
+    /// The decoded value of query parameter `name`.
+    pub fn param(&self, name: &str) -> Option<String> {
+        query_param(&self.query, name)
+    }
+}
+
+pub fn query_param(query: &str, name: &str) -> Option<String> {
+    reqwest::Url::parse(&format!("http://x/?{query}"))
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
 pub type Handler = Box<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
 
-/// Path, bearer token, body and raw head of one request.
-pub type Call = (String, Option<String>, String, String);
+/// Route key (`"METHOD /path"`), query, bearer token, body and raw head of one request.
+pub type Call = (String, String, Option<String>, String, String);
 
 #[derive(Clone, Default)]
 pub struct Calls(pub Arc<Mutex<Vec<Call>>>);
 
 impl Calls {
-    pub fn to(&self, path: &str) -> Vec<(Option<String>, String)> {
+    pub fn to(&self, key: &str) -> Vec<(Option<String>, String)> {
         self.0
             .lock()
             .unwrap()
             .iter()
-            .filter(|(p, _, _, _)| p == path)
-            .map(|(_, a, b, _)| (a.clone(), b.clone()))
+            .filter(|(k, ..)| k == key)
+            .map(|(_, _, a, b, _)| (a.clone(), b.clone()))
             .collect()
     }
 
-    /// The value of header `name` on each request to `path`.
-    pub fn header(&self, path: &str, name: &str) -> Vec<Option<String>> {
+    /// The raw (still percent-encoded) query string of each request to `key`.
+    pub fn queries(&self, key: &str) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
             .iter()
-            .filter(|(p, _, _, _)| p == path)
-            .map(|(_, _, _, head)| {
+            .filter(|(k, ..)| k == key)
+            .map(|(_, q, ..)| q.clone())
+            .collect()
+    }
+
+    /// The value of header `name` on each request to `key`.
+    pub fn header(&self, key: &str, name: &str) -> Vec<Option<String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, ..)| k == key)
+            .map(|(.., head)| {
                 head.lines().find_map(|l| {
                     let (k, v) = l.split_once(':')?;
                     k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
@@ -77,26 +105,30 @@ pub async fn server(routes: Vec<(&'static str, Handler)>) -> (Mock, Calls) {
             k.eq_ignore_ascii_case("authorization")
                 .then(|| v.trim().strip_prefix("Bearer ").map(String::from))?
         });
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let req = Req {
-            path: target.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
             bearer,
             body: body.to_string(),
         };
+        let key = format!("{method} {path}");
         rec.0.lock().unwrap().push((
-            req.path.clone(),
+            key.clone(),
+            req.query.clone(),
             req.bearer.clone(),
             req.body.clone(),
             head.to_string(),
         ));
-        assert_eq!(method, "POST", "{target}");
-        match routes.iter().find(|(p, _)| *p == req.path) {
+        match routes.iter().find(|(p, _)| *p == key) {
             Some((_, h)) => {
                 let (status, body) = h(&req);
                 (status, body, vec![])
             }
             None => (
                 404,
-                json!({"code":"not_found","message":"no route"}).to_string(),
+                json!({"code":"NOT_FOUND","message":"no route","details":[]}).to_string(),
                 vec![],
             ),
         }
