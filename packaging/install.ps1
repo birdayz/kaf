@@ -143,7 +143,8 @@ function Update-UserPath($key, $owners, [switch]$Remove, $Transaction = @{ Commi
         if ($create -and $hasMarker -and -not $created) {
             Fail "unexpected kaf PATH ownership marker; inspect the default value in $ownerKey before retrying"
         }
-        $changedOwner = $changedMarker = $undoFailed = $false
+        $changedOwner = $changedMarker = $false
+        $ownerUndoFailed = $markerUndoFailed = $false
         try {
             # Update ownership first. Even a missing or duplicated token must
             # relinquish its marker, without changing PATH in those cases.
@@ -185,34 +186,34 @@ function Update-UserPath($key, $owners, [switch]$Remove, $Transaction = @{ Commi
                 }
                 # Record the write before returning across a cancellable
                 # PowerShell command boundary to the file transaction.
-                $Transaction.Committed = $true
+                $Transaction.PathChanged = $Transaction.Committed = $true
                 return $true
             }
         } finally {
             # Cancellation bypasses catch. Undo each completed change even if
             # the other undo fails, without masking the original exception.
             if (-not $Transaction.Committed) {
-                if ($changedOwner) {
-                    try {
-                        if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
-                        else { $owners.SetValue($InstallDir, $owned, 'String') }
-                    } catch {
-                        $undoFailed = $true
-                        Write-Warning -WarningAction Continue "Could not roll back the $InstallDir value in $ownerKey."
+                try {
+                    if ($changedOwner) {
+                        try {
+                            if ($null -eq $owned) { $owners.DeleteValue($InstallDir, $false) }
+                            else { $owners.SetValue($InstallDir, $owned, 'String') }
+                        } catch { $ownerUndoFailed = $true }
+                    }
+                } finally {
+                    if ($changedMarker) {
+                        try {
+                            if ($created) { $owners.SetValue('', 'created', 'String') }
+                            else { $owners.DeleteValue('', $false) }
+                        } catch { $markerUndoFailed = $true }
                     }
                 }
-                if ($changedMarker) {
-                    try {
-                        if ($created) { $owners.SetValue('', 'created', 'String') }
-                        else { $owners.DeleteValue('', $false) }
-                    } catch {
-                        $undoFailed = $true
-                        Write-Warning -WarningAction Continue "Could not roll back the default value in $ownerKey."
-                    }
-                }
+                # Even a warning can be interrupted. Finish both undos first.
+                if ($ownerUndoFailed) { Write-Warning -WarningAction Continue "Could not roll back the $InstallDir value in $ownerKey." }
+                if ($markerUndoFailed) { Write-Warning -WarningAction Continue "Could not roll back the default value in $ownerKey." }
             }
         }
-        if ($undoFailed) { Fail "could not roll back kaf PATH ownership; inspect $ownerKey before retrying" }
+        if ($ownerUndoFailed -or $markerUndoFailed) { Fail "could not roll back kaf PATH ownership; inspect $ownerKey before retrying" }
     }
     Fail 'user PATH kept changing; retry the operation'
 }
@@ -230,56 +231,17 @@ function Set-KafExecutable($staged, $backup, $transaction) {
     $transaction.Swapped = $true
 }
 
-function Get-KafFileId([string]$path) {
-    if ([Environment]::OSVersion.Platform -eq 'Win32NT') { return [Kaf.InstallerV1]::FileIdentity($path) }
+function Get-KafFingerprint([string]$path) {
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') { return [Kaf.InstallerV1]::FileFingerprint($path) }
 }
 
-function Get-KafGuard($path, $fileId, $transaction) {
+function Enter-KafGuard($path, $fingerprint, $transaction) {
     # Hold a read lock from before launch through PATH commit. A writer could
     # otherwise change the bytes in place without changing the NTFS file ID.
     $transaction.Guard = [IO.File]::OpenRead($path)
-    if (-not [StringComparer]::Ordinal.Equals([Kaf.InstallerV1]::Fingerprint($transaction.Guard), $fileId)) {
+    if (-not [StringComparer]::Ordinal.Equals([Kaf.InstallerV1]::Fingerprint($transaction.Guard), $fingerprint)) {
         Fail 'installation changed before version check; retry in another directory'
     }
-}
-
-function Remove-KafHandle($handle) {
-    [Kaf.InstallerV1]::MarkForDeletion($handle)
-}
-
-function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [string]$FileId) {
-    $reason = if ($failure) { $failure.Exception.Message } else { 'installation interrupted' }
-    $occupied = $false
-    try {
-        if ($RemoveReplacement) {
-            if ($FileId) {
-                $file = [Kaf.InstallerV1]::OpenForRollback($exe)
-                if ($null -ne $file) {
-                    try {
-                        $occupied = -not [StringComparer]::Ordinal.Equals([Kaf.InstallerV1]::Fingerprint($file), $FileId)
-                        if (-not $occupied) { Remove-KafHandle $file.SafeFileHandle }
-                    } finally { $file.Dispose() }
-                }
-            } else { [IO.File]::Delete($exe) }
-        }
-        if ($backup -and -not $occupied) { [IO.File]::Move($backup, $exe) }
-    } catch {
-        $detail = $_.Exception.Message
-        if ($backup) {
-            Fail "$reason; could not restore $exe ($detail); recover the previous executable from $backup"
-        }
-        Fail "$reason; could not remove $exe ($detail); inspect the current executable before retrying"
-    }
-    if ($occupied) {
-        $message = "$reason; another file now occupies $exe; left it untouched"
-        if ($backup) { $message += "; recover the previous executable from $backup" }
-        Fail $message
-    }
-}
-
-function Stop-KafProbe($process) {
-    try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
-    if (-not $process.WaitForExit(5000)) { Fail "version check timed out; close $exe and retry" }
 }
 
 # Windows PowerShell can expand brackets in a command path as wildcards.
@@ -343,9 +305,13 @@ function Wait-KafProbe($process, $clock) {
         $failure = $_
         throw
     } finally {
-        # Pipeline cancellation bypasses catch but still runs finally.
+        # A first Ctrl+C can arrive inside finally. Use direct method calls:
+        # a PowerShell command here could be stopped before it kills the child.
         try {
-            if ($started -and -not $process.HasExited) { Stop-KafProbe $process }
+            if ($started -and -not $process.HasExited) {
+                try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+                if (-not $process.WaitForExit(5000)) { Fail "version check timed out; close $exe and retry" }
+            }
         } catch {
             $reason = if ($failure) { $failure.Exception.Message } else { 'version check interrupted' }
             Fail "$reason; could not stop $exe ($($_.Exception.Message))"
@@ -358,7 +324,7 @@ function Wait-KafProbe($process, $clock) {
 }
 
 # Keep the old binary until the new one runs and PATH and ownership are recorded.
-function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
+function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove, $transaction = @{}) {
     $key = $owners = $null
     $backup = $null
     try {
@@ -370,8 +336,8 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             $ownerKey = 'Software\Kaf\Installer\Path'
             $owners = if ($Remove) { $registry.OpenSubKey($ownerKey, $true) } else { $registry.CreateSubKey($ownerKey) }
         }
-        $transaction = @{ Swapped = $false; Committed = $false; Guard = $null }
-        $fileId = $failure = $null
+        $transaction.Swapped = $transaction.Committed = $transaction.PathChanged = $false
+        $transaction.Guard = $fingerprint = $failure = $null
         try {
             if ($Remove) {
                 if ([IO.File]::Exists($exe)) {
@@ -383,7 +349,7 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
                 $staged = New-KafSibling
                 try {
                     [IO.File]::Copy($Source, $staged)
-                    $fileId = Get-KafFileId $staged
+                    $fingerprint = Get-KafFingerprint $staged
                     if ([IO.File]::Exists($exe)) { $backup = New-KafSibling }
                     Set-KafExecutable $staged $backup $transaction
                 } finally {
@@ -394,12 +360,11 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
                     }
                 }
             }
-            if ($fileId) { Get-KafGuard $exe $fileId $transaction }
+            if ($fingerprint) { Enter-KafGuard $exe $fingerprint $transaction }
             $versionText = if (-not $Remove) { Get-KafVersion }
             if ($registry) {
-                $changed = Update-UserPath $key $owners -Remove:$Remove -Transaction $transaction
+                $null = Update-UserPath $key $owners -Remove:$Remove -Transaction $transaction
             } else {
-                $changed = $false
                 $transaction.Committed = $true
             }
         } catch {
@@ -407,18 +372,44 @@ function Invoke-KafTransaction($registry, [string]$Source, [switch]$Remove) {
             throw
         } finally {
             # ReplaceFile can move the original before failing (Win32 1177).
-            # Restore even on Ctrl+C, before releasing the installer mutex.
+            # Keep rollback free of PowerShell commands until both deletion
+            # and restoration finish, even if Ctrl+C arrives during cleanup.
             if ($transaction.Guard) { $transaction.Guard.Dispose() }
             if ($transaction.Committed) {
                 if ($backup) {
                     try { [IO.File]::Delete($backup) } catch { Write-Warning -WarningAction Continue "Could not remove backup $backup" }
                 }
             } elseif ($transaction.Swapped -or ($backup -and [IO.File]::Exists($backup))) {
-                Restore-KafExecutable $backup $failure -RemoveReplacement:$transaction.Swapped -FileId $fileId
+                $reason = 'installation interrupted'
+                if ($failure) { $reason = $failure.Exception.Message }
+                $occupied = $false
+                try {
+                    if ($transaction.Swapped -and $fingerprint) {
+                        $file = [Kaf.InstallerV1]::OpenForRollback($exe)
+                        if ($null -ne $file) {
+                            try {
+                                $occupied = -not [StringComparer]::Ordinal.Equals([Kaf.InstallerV1]::Fingerprint($file), $fingerprint)
+                                if (-not $occupied) { [Kaf.InstallerV1]::MarkForDeletion($file.SafeFileHandle) }
+                            } finally { $file.Dispose() }
+                        }
+                    } elseif ($transaction.Swapped) { [IO.File]::Delete($exe) }
+                    if ($backup -and -not $occupied) { [IO.File]::Move($backup, $exe) }
+                } catch {
+                    $detail = $_.Exception.Message
+                    if ($backup) {
+                        Fail "$reason; could not restore $exe ($detail); recover the previous executable from $backup"
+                    }
+                    Fail "$reason; could not remove $exe ($detail); inspect the current executable before retrying"
+                }
+                if ($occupied) {
+                    $message = "$reason; $exe changed; left it untouched"
+                    if ($backup) { $message += "; recover the previous executable from $backup" }
+                    Fail $message
+                }
             }
         }
         if ($Remove -and $backup) { Write-Host "removed $exe" }
-        return [pscustomobject]@{ PathChanged = $changed; Version = $versionText }
+        return [pscustomobject]@{ PathChanged = $transaction.PathChanged; Version = $versionText }
     } finally {
         if ($owners) { $owners.Dispose() }
         if ($key) { $key.Dispose() }
@@ -429,8 +420,12 @@ function Initialize-KafSetup {
     if (-not ('Kaf.InstallerV1' -as [type])) {
         Add-Type -Namespace Kaf -Name InstallerV1 -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint message, System.IntPtr param,
+private static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint message, System.IntPtr param,
     string setting, uint flags, uint timeout, out System.IntPtr result);
+public static void NotifyEnvironment() {
+    System.IntPtr result;
+    SendMessageTimeout(new System.IntPtr(0xffff), 0x1a, System.IntPtr.Zero, "Environment", 2, 5000, out result);
+}
 
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
 private static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafeFileHandle pipe,
@@ -477,7 +472,7 @@ public static string Fingerprint(System.IO.FileStream file) {
     using (var hash = System.Security.Cryptography.SHA256.Create())
         return Identity(file.SafeFileHandle) + System.Convert.ToBase64String(hash.ComputeHash(file));
 }
-public static string FileIdentity(string path) {
+public static string FileFingerprint(string path) {
     using (var file = System.IO.File.OpenRead(path)) return Fingerprint(file);
 }
 public static System.IO.FileStream OpenForRollback(string path) {
@@ -510,21 +505,28 @@ function Invoke-KafChange([string]$Source, [switch]$Remove) {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $sid = $identity.User.Value } finally { $identity.Dispose() }
     $mutex = [Threading.Mutex]::new($false, "Global\kaf-installer-path-$sid")
+    return Invoke-KafWindowsChange ([Microsoft.Win32.Registry]::CurrentUser) $mutex $Source -Remove:$Remove
+}
+
+function Invoke-KafWindowsChange($registry, $mutex, [string]$Source, [switch]$Remove) {
+    $transaction = @{ PathChanged = $false }
     $held = $false
     try {
         try { $held = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { Fail 'another kaf installation is in progress; retry the operation' }
-        $transaction = Invoke-KafTransaction ([Microsoft.Win32.Registry]::CurrentUser) $Source -Remove:$Remove
+        $result = Invoke-KafTransaction $registry $Source -Remove:$Remove -Transaction $transaction
     } finally {
-        if ($held) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        try {
+            if ($held) { $mutex.ReleaseMutex() }
+            # Explorer needs the committed update even when the caller stopped
+            # before Invoke-KafTransaction could return its result.
+            if ($transaction.PathChanged) { [Kaf.InstallerV1]::NotifyEnvironment() }
+        } finally { $mutex.Dispose() }
     }
-    if ($transaction.PathChanged) {
-        $result = [IntPtr]::Zero
-        [void][Kaf.InstallerV1]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
-        if (-not $Remove) { Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf." }
+    if ($transaction.PathChanged -and -not $Remove) {
+        Write-Host "Added $InstallDir to your PATH; open a new terminal to use kaf."
     }
-    return $transaction.Version
+    return $result.Version
 }
 
 if ($Uninstall) {

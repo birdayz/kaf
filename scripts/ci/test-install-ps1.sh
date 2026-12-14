@@ -539,21 +539,26 @@ if command -v cygpath > /dev/null 2>&1; then
   # unchanged. The caller observes the mutex from outside the stopped runspace.
   python3 - "$installer" "$work/rollback-gated.ps1" << 'EOF'
 from pathlib import Path
+import re
 import sys
+from textwrap import indent
 
 source = Path(sys.argv[1]).read_text(encoding='utf-8')
-entry = 'function Restore-KafExecutable($backup, $failure, [switch]$RemoveReplacement, [string]$FileId) {\n'
-if source.count(entry) != 1:
-    raise SystemExit('Could not locate the rollback entry exactly once')
-gate = '''    if (-not [IO.File]::Exists($env:KAF_TEST_PROBE_PID)) { throw 'Rollback entered before the probe started' }
-    [IO.File]::WriteAllText($env:KAF_TEST_PROBE_PID + '.rollback', 'ready')
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    while (-not [IO.File]::Exists($env:KAF_TEST_PROBE_PID + '.resume')) {
-        if ($clock.ElapsedMilliseconds -gt 8000) { throw 'Rollback gate was not released' }
-        [Threading.Thread]::Sleep(10)
-    }
+statement = '$file = [Kaf.InstallerV1]::OpenForRollback($exe)'
+entries = list(re.finditer(r'^([ \t]*)' + re.escape(statement) + r'[ \t]*$', source, re.MULTILINE))
+if len(entries) != 1:
+    raise SystemExit('Could not locate the rollback handle open exactly once')
+gate = '''if (-not [IO.File]::Exists($env:KAF_TEST_PROBE_PID)) { throw 'Rollback entered before the probe started' }
+[IO.File]::WriteAllText($env:KAF_TEST_PROBE_PID + '.rollback', 'ready')
+$clock = [Diagnostics.Stopwatch]::StartNew()
+while (-not [IO.File]::Exists($env:KAF_TEST_PROBE_PID + '.resume')) {
+    if ($clock.ElapsedMilliseconds -gt 8000) { throw 'Rollback gate was not released' }
+    [Threading.Thread]::Sleep(10)
+}
 '''
-Path(sys.argv[2]).write_text(source.replace(entry, entry + gate), encoding='utf-8-sig')
+entry = entries[0]
+path = Path(sys.argv[2])
+path.write_text(source[:entry.start()] + indent(gate, entry[1]) + source[entry.start():], encoding='utf-8-sig')
 EOF
   for target in broken-version "$install_name"; do
     rm -f "$work/probe.pid" "$work/probe.pid."{expired,pending,rollback,resume}
@@ -658,7 +663,9 @@ EOF
   exit 0"); then
     fail 'an invalid PE passed the version probe'
   fi
-  grep -q 'WIN32:193' <<< "$out" || fail "expected ERROR_BAD_EXE_FORMAT: $out"
+  # CreateProcess can reject this file as ERROR_BAD_EXE_FORMAT (193) or
+  # ERROR_EXE_MACHINE_TYPE_MISMATCH (216), including on x64 runners.
+  grep -Exq 'WIN32:(193|216)' <<< "${out//$'\r'/}" || fail "expected an invalid executable error: $out"
   if grep -qi 'could not stop' <<< "$(flat "$out")"; then
     fail "a failed launch caused a secondary shutdown error: $out"
   fi
