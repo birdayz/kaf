@@ -1,9 +1,9 @@
 # Continuous integration
 
-Workflows in `.github/workflows/`. Every third-party action is pinned to a commit SHA (the version is
-in the comment next to it; Dependabot updates both), every workflow starts from `permissions: contents: read`
-and jobs ask for more only where needed, superseded PR runs are cancelled, and
-`actionlint` and `zizmor` check all of this (job `workflows` in `ci.yml`).
+Workflows live in `.github/workflows/`. Third-party actions are pinned to commit SHAs, with the
+version in a comment next to each pin. Workflows start with `permissions: contents: read` and jobs
+request additional permissions only where needed. Superseded PR runs are cancelled. The `workflows`
+job in `ci.yml` runs `actionlint` and `zizmor`.
 
 | Workflow | When | What |
 |---|---|---|
