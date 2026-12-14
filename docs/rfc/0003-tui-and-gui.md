@@ -133,7 +133,7 @@ ratatui + crossterm, in the `kaf` binary (feature `tui`).
 
 | View | Content | Drill-in |
 |------|---------|----------|
-| Clusters | configured clusters, provider, reachability, latency | switch; `a` add (onboarding wizard as a form) |
+| Clusters | configured clusters, provider, reachability, latency | switch; discover, import, add, edit, rename, remove, sync (keys in RFC 0011) |
 | Topics | name, partitions, replicas, records, size, throughput sparkline | Topic |
 | Topic | tabs: Partitions (LWM/HWM, leader, ISR, skew bars), Config (non-default, `A` all, diff vs default), Consumers (lag), Schemas | Messages |
 | Messages | live table (time, partition, offset, key, value preview, schema chip) + detail pane | Record |

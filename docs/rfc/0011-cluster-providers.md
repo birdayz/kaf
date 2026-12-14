@@ -303,7 +303,7 @@ pub trait Provider: Send + Sync {
 
 ## TUI and desktop
 
-Today both only read the config ("Add clusters with `kaf config add` in the CLI", RFC 0003).
+Before this RFC both only read the config ("Add clusters with `kaf config add` in the CLI", RFC 0003). The TUI implements the steps below; the desktop app does not yet.
 
 1. **Onboarding moves into `kaf-core`.** `kaf-cli/src/cmd/config/add.rs::add` (validate →
    detect registry → store secrets → upsert → save → check) prints with `eprintln!`. It
@@ -339,7 +339,22 @@ Today both only read the config ("Add clusters with `kaf config add` in the CLI"
 
    This finishes RFC 0007's "TUI grouping by source" and item 1 of RFC 0003's desktop scope.
 
-TUI keys stay with the existing conventions; the exact map belongs in the RFC.
+TUI keys (implemented):
+
+| View | Keys |
+|---|---|
+| Clusters (`5`) | `enter` switch to a cluster, import a dimmed one, add a suggestion or discover a provider again; `space` mark; `i` import the marked (or selected); `I` import everything the provider under the cursor found; `a` add by hand; `e` edit; `R` rename; `d` remove (type the name); `w` toggle read-only; `S` sync the cluster or provider under the cursor; `P` Providers; `r` refresh and discover again |
+| Providers (`P`) | `enter` add a suggestion or show the provider's clusters; `a` add k8s; `e` edit; `d` remove (type the name; "Remove all" unticked by default); `L` log in; `r` refresh; `esc` back |
+
+Implementation notes (TUI):
+
+- Suggestions for provider types this build doesn't have are hidden, not shown as "coming".
+- `read-only` protects a cluster's data, not its config entry: toggling it, editing and
+  removing the entry still work.
+- Discovery results are cached for five minutes; a refresh keeps the last result on screen.
+- Every change re-reads the config and saves only if the file is unchanged since that read;
+  the file is watched and reloaded, and an invalid file keeps the last good config.
+- Keychain writes record what each entry held, so a failed or refused save restores it.
 
 ## Later: live providers
 
@@ -511,7 +526,8 @@ Private VPC brokers use `via: ssh://` (exists). RFC 0002's planned `config add m
    - token source for Kafka and SR;
    - dedicated and BYOC: SCRAM by hand and `--create-user` with ACL presets;
    - sync, doctor and wizard.
-3. **TUI and desktop:** the providers screen and cluster management.
+3. **TUI and desktop:** the providers screen and cluster management. Done for the TUI;
+   the desktop app is open.
 4. **More types and features:** msk, and SSO once kaf has a client ID.
 5. **Live providers.**
 
