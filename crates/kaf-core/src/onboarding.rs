@@ -1,14 +1,25 @@
 //! Cloud onboarding (RFC 0002 "Onboarding"): building cluster entries for
 //! managed services, importing `client.properties`, Confluent Cloud and rpk
-//! configs, and moving secrets into the OS keychain.
+//! configs, moving secrets into the OS keychain, and adding the entry to the
+//! config ([`add`], [`check`]).
 //!
-//! Everything here is pure (no prompting or printing); front ends collect the
-//! input and report the outcome.
+//! Nothing here prompts or prints; front ends collect the input and report the
+//! outcome.
+
+mod add;
+mod entry;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+
+pub use add::{
+    AddError, AddFailure, AddOptions, AddReport, Added, CHECK_TIMEOUT, CheckError, Checked,
+    Connected, ImportEntry, ImportFailure, ImportReport, Saved, Skip, add, check, detect_registry,
+    import, validate,
+};
+pub use entry::{AuthInput, ConfluentOverrides, confluent_from_properties};
 
 use crate::config::{Aws, Cluster, Credentials, Sasl, Tls};
 use crate::secret::{self, KeyringRef, SecretError};
