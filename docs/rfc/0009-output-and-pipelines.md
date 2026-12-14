@@ -148,7 +148,8 @@ orders                                            12 partitions · RF 3 · compa
   tombstone or null header. With `*_encoding: "json"`, `null` is a JSON document
   (including a schema-decoded null), not a tombstone. `""` means empty.
 - `consume --exact -o jsonl` never embeds JSON: values are the original bytes as
-  `utf8`/`base64` strings. For keyed copies, use `kaf consume T --key K --exact -o jsonl`;
+  `utf8`/`base64` strings. To copy committed records for a key, scan all partitions:
+  `kaf consume T --key K --all-partitions --read-committed --exact -o jsonl`.
   `query` does not accept `--exact`. Use a [byte-preserving pipe](../user-guide.md#pipelines).
 - `value_schema`/`key_schema` (RFC 0005) let produce re-encode decoded values with
   the same schema.

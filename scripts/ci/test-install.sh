@@ -38,14 +38,32 @@ printf 'not a real png' > "$release/kaf-desktop_${tag}.png"
 (cd "$release" && sha256sum -- * > SHA256SUMS)
 cp "$installer" "$release/kaf-installer.sh"
 
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-python3 -m http.server "$port" --bind 127.0.0.1 --directory "$release" > "$work/server.log" 2>&1 &
+# Follow the same /releases/latest -> /releases/tag/vX.Y.Z redirect as GitHub.
+mkdir -p "$release/releases/tag"
+touch "$release/releases/tag/$tag"
+python3 - "$release" "$tag" << 'EOF' > "$work/server.log" 2>&1 &
+import http.server, os, sys
+from pathlib import Path
+
+release, tag = sys.argv[1:]
+os.chdir(release)
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/releases/latest":
+            self.send_response(302)
+            self.send_header("Location", f"/releases/tag/{tag}")
+            self.end_headers()
+        else:
+            super().do_GET()
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+Path("../port").write_text(str(server.server_port))
+server.serve_forever()
+EOF
 server_pid=$!
-base="http://127.0.0.1:$port"
-for _ in $(seq 50); do
-  curl -fsS "$base/SHA256SUMS" > /dev/null 2>&1 && break
-  sleep 0.1
-done
+for _ in $(seq 50); do [ -s "$work/port" ] && break; sleep 0.1; done
+base="http://127.0.0.1:$(cat "$work/port")"
 
 # `uname` as another OS/CPU: FAKE_OS / FAKE_ARCH.
 cat > "$work/shims/uname" << 'EOF'
@@ -69,17 +87,23 @@ run() {
 EXTRA_ENV=()
 rm -rf "${work:?}/home"; mkdir -p "$work/home"
 
-# Exercise the quick installs without pinning a version. Only GitHub's latest
-# redirect is simulated; curl still downloads the script and assets over HTTP.
+# Redirect only the GitHub URLs to the fixture. The real curl handles all options.
 mkdir "$work/pipe"
 cat > "$work/pipe/curl" << 'EOF'
-#!/bin/sh
-case "$*" in
-  *"-w %{url_effective} https://github.com/birdayz/kaf/releases/latest")
-    printf 'https://github.com/birdayz/kaf/releases/tag/%s' "$FIXTURE_TAG"
-    touch "$HOME/resolved-latest" ;;
-  *) exec "$REAL_CURL" "$@" ;;
-esac
+#!/usr/bin/env bash
+args=()
+for arg; do
+  case "$arg" in
+    https://github.com/birdayz/kaf/releases/latest)
+      arg="$KAF_BASE_URL/releases/latest"
+      touch "$HOME/resolved-latest" ;;
+    https://github.com/birdayz/kaf/releases/latest/download/kaf-installer.sh)
+      arg="$KAF_BASE_URL/missing/kaf-installer.sh" ;;
+    https://*) echo "unexpected URL: $arg" >&2; exit 1 ;;
+  esac
+  args+=("$arg")
+done
+exec "$REAL_CURL" "${args[@]}"
 EOF
 chmod +x "$work/pipe/curl"
 real_curl=$(command -v curl)
@@ -88,7 +112,7 @@ pipe_install() {
   shift
   mkdir "$home"
   curl -fsSL "$base/kaf-installer.sh" | env -i PATH="$work/pipe:$work/shims:$PATH" HOME="$home" \
-    FIXTURE_TAG="$tag" REAL_CURL="$real_curl" KAF_BASE_URL="$base" KAF_INSTALL_DIR="$home/bin" \
+    REAL_CURL="$real_curl" KAF_BASE_URL="$base" KAF_INSTALL_DIR="$home/bin" \
     "${INSTALL_SHELL:-sh}" "$@" > "$work/out.log" 2>&1 || fail "piped install failed"
   [ -f "$home/resolved-latest" ] || fail "skipped latest release lookup"
   [ "$("$home/bin/kaf" --version)" = "kaf 9.9.9 (linux-amd64)" ] || fail "wrong binary from pipe"
@@ -99,11 +123,19 @@ pipe_install desktop -s -- --desktop
 [ "$("$work/desktop/bin/kaf-desktop" --version)" = "kaf-desktop 9.9.9" ] || fail "wrong desktop binary"
 ok "curl | sh resolves latest for CLI and --desktop"
 
-# Scripted installs use Bash with pipefail to propagate curl's HTTP error.
+# Run the documented script in fresh Bash, without inheriting this test's pipefail.
+script=$(python3 - "$root/docs/releasing.md" << 'EOF'
+import sys
+from pathlib import Path
+section = Path(sys.argv[1]).read_text(encoding="utf-8").split("### Scripted installs\n", 1)[1].split("\n##", 1)[0]
+print(section.split("```bash\n", 1)[1].split("\n```", 1)[0])
+EOF
+)
 status=0
-KAF_INSTALL_DIR="$work/missing" bash -eo pipefail -c 'curl -fsSL "$1/kaf-installer.sh" | sh' _ "$base/missing" \
-  > "$work/out.log" 2>&1 || status=$?
-[ "$status" = 22 ] && [ ! -e "$work/missing/kaf" ] || fail "failed download returned $status"
+env -i PATH="$work/pipe:$PATH" HOME="$work/home" REAL_CURL="$real_curl" KAF_BASE_URL="$base" \
+  KAF_INSTALL_DIR="$work/missing" bash -c "$script" > "$work/out.log" 2>&1 || status=$?
+[ "$status" = 22 ] || fail "expected curl HTTP error 22, got $status"
+[ ! -e "$work/missing/kaf" ] || fail "installed despite a failed download"
 ok "scripted install reports download failure"
 
 # 1. CLI, explicit version and directory (Linux x86_64)

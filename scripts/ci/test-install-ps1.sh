@@ -151,7 +151,7 @@ grep -qF "$want_version" <<< "$(flat "$out")" || { echo "$out" | head -c 1500; f
 [ -f "$work/$install_name/kaf.exe" ] || fail "kaf.exe missing"
 echo "ok   -Version/-InstallDir"
 
-# 2. The documented one-liner forms: irm | iex (environment variables) and a script block with options
+# 2. Backward compatibility with bare iex (environment variables) and a script block with options
 out=$(KAF_VERSION=$tag KAF_INSTALL_DIR="$ps_work/b" run_ps "Get-Content -Raw '$ps_installer' | Invoke-Expression 2>&1") || { echo "$out" | head -c 1500; fail "iex form failed"; }
 [ -f "$work/b/kaf.exe" ] || fail "iex form: kaf.exe missing"
 out=$(run_ps "& ([scriptblock]::Create((Get-Content -Raw '$ps_installer'))) -Version $tag -InstallDir '$ps_work/c' 2>&1") || { echo "$out" | head -c 1500; fail "scriptblock form failed"; }

@@ -1,6 +1,5 @@
 # Releasing kaf
 
-This describes the release process for kaf 1.0 (RFC 0001, "Distribution and migration").
 A tag push builds the artifacts and **drafts** a GitHub release. Publishing the draft
 triggers the package channels.
 For the checks that run on every change see [ci.md](ci.md).
@@ -26,8 +25,8 @@ Homebrew, the AUR packages, `cargo binstall` and the install scripts expect; `xt
 the templates and `packaging/install.sh` agree with it. Change them in all places or none.
 The archived README links to the user guide on GitHub at the release tag.
 
-Every kaf 1.0 release requires both desktop packages, but the CLI archive stays independent
-of the app and its graphics libraries. The kaf 1.0 installer, `kaf-installer.sh`, defaults to the CLI.
+Every release requires both desktop packages, but the CLI archive stays independent
+of the app and its graphics libraries. `kaf-installer.sh` installs only the CLI by default.
 Use `--desktop` to install both, or `--desktop --no-cli` for just the app. With both installed,
 `kaf desktop` launches the app; `kaf desktop --synthetic` opens sample data.
 Windows on ARM and a Windows desktop app are not built.
@@ -110,12 +109,15 @@ curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer
 
 ## Cutting a release
 
-1. Set `workspace.package.version` in `Cargo.toml` to `X.Y.Z`; move the `[Unreleased]` notes of
+1. On a release branch based on `master`, set `workspace.package.version` in `Cargo.toml` to
+   `X.Y.Z`, refresh `Cargo.lock` with `cargo check` and move the `[Unreleased]` notes in
    `CHANGELOG.md` under `## [X.Y.Z] - DATE`. For stable releases, update the
    [Windows ZIP instructions](user-guide.md#windows-zip-installation) (both links and the ZIP
-   filename) and the expected ZIP command in [the browser tests](../site/test.py) before
-   tagging. Commit and wait for CI, Packaging and the Pages build to pass.
-2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
+   filename) and the expected ZIP command in [the browser tests](../site/test.py).
+2. Open a pull request. Wait for review, CI, Packaging and the Pages build to pass. Tag the
+   reviewed PR head: `git tag vX.Y.Z <reviewed-commit> && git push origin vX.Y.Z`. Keep the
+   PR open until publication: merging to `master` deploys the guide, but a draft’s assets
+   are not public.
 3. `.github/workflows/release.yml`: `plan` checks that the tag, CLI and desktop versions and changelog agree;
    `build` ×4, `desktop-linux` and `desktop-macos` build and check the artifacts. The Windows job installs
    the CLI ZIP with PowerShell 5.1 and 7. The Linux desktop job launches the packaged app.
@@ -133,6 +135,9 @@ curl -fsSL https://github.com/birdayz/kaf/releases/latest/download/kaf-installer
    `makepkg --printsrcinfo`, so `.SRCINFO` is generated from the pushed PKGBUILD). The plugin author must
    [submit the first Krew manifest](krew.md#packaging). Once it is indexed, the Krew bot
    opens an update pull request for each stable release. Pre-releases only get the image.
+6. Once the release is public, verify the [downloads](#channels) from the tagged guide.
+   Merge the reviewed release PR with a merge commit so the tag stays in the history of
+   `master`. Check the deployed guide after Pages finishes.
 
 Running `release.yml` by hand (Actions → Release → Run workflow) is a dry run, even on a tag:
 it builds and renders, uploads everything as a workflow artifact, and signs and publishes nothing.

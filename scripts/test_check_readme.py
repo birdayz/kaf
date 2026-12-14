@@ -59,7 +59,7 @@ class ParseTest(unittest.TestCase):
         replays = [body for flag, lang, body in blocks if flag.strip() == "replay" and lang == "console"]
         self.assertEqual(len(replays), 1)
         self.assertIn("$ kaf topic create orders-copy -p 3\n", replays[0])
-        self.assertIn("$ kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl\n", replays[0])
+        self.assertIn("$ kaf consume orders --read-committed --exact -o jsonl | kaf produce orders-copy --input jsonl\n", replays[0])
 
 
 class ReplayTest(unittest.TestCase):
@@ -316,7 +316,7 @@ if [ "$1" = groups ]; then cat group; fi
                         output = "unexpected\n" if doc == broken else ""
                         (root / doc).write_text("<!-- check -->\n```console\n$ kaf topic create demo-orders\n"
                                                 + output + "$ kaf topic create orders-copy -p 3\n"
-                                                "$ kaf consume orders --exact -o jsonl | kaf produce orders-copy --input jsonl\n```\n"
+                                                "$ kaf consume orders --read-committed --exact -o jsonl | kaf produce orders-copy --input jsonl\n```\n"
                                                 "<!-- check yaml -->\n```yaml\nclusters: []\n```\n"
                                                 "<!-- check sr -->\n```console\n"
                                                 "$ test ! -e scripts\n"
@@ -336,7 +336,7 @@ if [ "$1" = groups ]; then cat group; fi
                         prefix = topic.removesuffix("-demo-orders")
                         self.assertIn(f"{home} --config {home}/check.yaml config view", calls)
                         self.assertIn(f"{home} topic create {prefix}-orders-copy -p 3", calls)
-                        self.assertIn(f"{home} consume {prefix}-orders --exact -o jsonl", calls)
+                        self.assertIn(f"{home} consume {prefix}-orders --read-committed --exact -o jsonl", calls)
                         self.assertIn(f"{home} produce {prefix}-orders-copy --input jsonl", calls)
                         self.assertIn(f"{home} topic delete {prefix}-* -y", calls)
                         self.assertIn(f"{home} groups -o name", calls)
