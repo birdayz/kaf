@@ -112,7 +112,7 @@ providers:
 The rule for new providers: **a platform with its own API and identity is a provider, even
 if it runs on Kubernetes.** For example, Redpanda Cloud BYOC runs on Kubernetes in the
 customer's account, but kaf reaches it through the Cloud API and Cloud credentials, so it is
-`redpanda`, not `k8s`. An operator that only adds CRDs to a cluster is a kind.
+`redpanda-cloud`, not `k8s`. An operator that only adds CRDs to a cluster is a kind.
 
 ## Config
 
