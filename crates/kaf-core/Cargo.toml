@@ -8,7 +8,9 @@ license.workspace = true
 publish = false
 
 [features]
-default = []
+default = ["redpanda-cloud"]
+# The redpanda-cloud provider type (RFC 0011).
+redpanda-cloud = ["dep:kaf-redpanda-cloud"]
 aws = ["kaf-client/aws"]
 # keyring: secret references (OS keychain).
 keyring = ["dep:keyring"]
@@ -27,6 +29,7 @@ kaf-cache.workspace = true
 memchr.workspace = true
 kaf-client.workspace = true
 kaf-k8s.workspace = true
+kaf-redpanda-cloud = { workspace = true, optional = true }
 kaf-tunnel.workspace = true
 keyring = { workspace = true, optional = true }
 minijinja.workspace = true

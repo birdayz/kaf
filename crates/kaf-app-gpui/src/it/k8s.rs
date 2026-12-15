@@ -110,7 +110,7 @@ async fn an_imported_k8s_cluster_connects_through_its_via() {
         .send(Cmd::AddCluster {
             slot,
             entry: entry_of(c),
-            profile: Some(Box::new(profile_of(c, None).unwrap())),
+            profile: Some(Box::new(profile_of(c, &[], None).unwrap())),
         })
         .unwrap();
     backend.tx.send(Cmd::Probe(slot)).unwrap();

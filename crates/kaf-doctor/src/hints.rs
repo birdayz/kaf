@@ -330,6 +330,23 @@ pub(crate) fn sasl_auth_failed(mechanism: &str, provider: Option<Provider>) -> S
     h
 }
 
+/// A provider's token (`provider:NAME`) was rejected by the broker.
+pub(crate) fn provider_token_rejected(
+    provider: Option<&str>,
+    platform: Option<Provider>,
+) -> String {
+    let name = provider.unwrap_or("NAME");
+    let mut h = format!(
+        "The broker rejected the token of provider {name}. Check its login with `kaf provider status {name}`."
+    );
+    if platform == Some(Provider::Redpanda) {
+        h.push_str(
+            " A Redpanda Cloud serverless cluster accepts tokens of its own organization only; rpk logins are renewed with `rpk cloud login`.",
+        );
+    }
+    h
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ListenerFailure {
     Unresolvable,
@@ -539,6 +556,16 @@ mod tests {
 
     fn target(s: &str) -> Target {
         Target::parse(s).unwrap()
+    }
+
+    #[test]
+    fn rejected_provider_tokens_name_the_way_out() {
+        let h = provider_token_rejected(Some("acme"), Some(Provider::Redpanda));
+        assert!(
+            h.contains("kaf provider status acme") && h.contains("serverless"),
+            "{h}"
+        );
+        assert!(!provider_token_rejected(Some("acme"), None).contains("serverless"));
     }
 
     #[test]

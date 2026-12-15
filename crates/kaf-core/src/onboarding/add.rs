@@ -282,6 +282,7 @@ pub fn validate(cluster: &Cluster) -> Result<(), AddError> {
     Profile {
         name: Some(cluster.name.clone()),
         cluster: cluster.clone(),
+        providers: Vec::new(),
     }
     .validate()?;
     Ok(())
@@ -335,18 +336,21 @@ pub struct Checked<E> {
 
 /// Connects with `connect` (which owns routing, e.g. the cluster's `via`
 /// tunnel) and reads brokers and topics within `timeout`. A failure is a
-/// result, not an error: the entry stays saved.
-pub async fn check<E, F, Fut>(cluster: &Cluster, timeout: Duration, connect: F) -> Checked<E>
+/// result, not an error: the entry stays saved. `config` gives the providers
+/// behind `provider:NAME` references.
+pub async fn check<E, F, Fut>(
+    config: &Config,
+    cluster: &Cluster,
+    timeout: Duration,
+    connect: F,
+) -> Checked<E>
 where
     F: FnOnce(Profile) -> Fut,
     Fut: Future<Output = Result<Client, E>>,
 {
     let start = Instant::now();
     let result = tokio::time::timeout(timeout, async {
-        let profile = Profile {
-            name: Some(cluster.name.clone()),
-            cluster: cluster.clone(),
-        };
+        let profile = Profile::of(cluster, config);
         let client = connect(profile).await.map_err(CheckError::Connect)?;
         let info = client.describe_cluster().await.map_err(CheckError::Kafka)?;
         let topics = client.list_topics(false).await.map_err(CheckError::Kafka)?;
@@ -860,13 +864,21 @@ mod tests {
     #[tokio::test]
     async fn check_reports_connect_failures_and_timeouts() {
         let c = entry("a");
-        let failed: Checked<&str> = check(&c, CHECK_TIMEOUT, |p| async move {
+        let config = Config::parse("providers:\n- {name: acme, type: k8s}\n").unwrap();
+        let failed: Checked<&str> = check(&config, &c, CHECK_TIMEOUT, |p| async move {
             assert_eq!(p.name.as_deref(), Some("a"));
+            assert_eq!(
+                p.providers[0].name, "acme",
+                "provider:NAME resolves in the check"
+            );
             Err("refused")
         })
         .await;
         assert!(matches!(failed.result, Err(CheckError::Connect("refused"))));
-        let hung: Checked<&str> = check(&c, Duration::ZERO, |_| std::future::pending()).await;
+        let hung: Checked<&str> = check(&Config::default(), &c, Duration::ZERO, |_| {
+            std::future::pending()
+        })
+        .await;
         let e = hung.result.unwrap_err();
         assert!(matches!(e, CheckError::TimedOut(_)));
         assert_eq!(e.to_string(), "timed out after 0s");

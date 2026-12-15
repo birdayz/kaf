@@ -119,6 +119,7 @@ async fn discover_import_and_check_a_k8s_cluster() {
     let profile = Profile {
         name: Some(name.clone()),
         cluster: c.clone(),
+        providers: Vec::new(),
     };
     let session = Session::spawn(
         &tokio::runtime::Handle::current(),

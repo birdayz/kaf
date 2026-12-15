@@ -149,6 +149,12 @@ pub enum SaslSpec {
     /// (KIP-768). Tokens are fetched per connection and refreshed before they
     /// expire (audit S4).
     OAuthBearerOidc(OidcSpec),
+    /// OAUTHBEARER with tokens from `source` (a provider's login, RFC 0011),
+    /// asked for per connection (audit S4).
+    OAuthBearerProvider {
+        source: std::sync::Arc<dyn crate::token::TokenSource>,
+        extensions: Vec<(String, String)>,
+    },
     /// AWS_MSK_IAM: SigV4-signed authentication with AWS credentials, fetched
     /// per connection so temporary credentials keep working (audit S4).
     AwsMskIam(AwsIamSpec),
@@ -160,7 +166,9 @@ impl SaslSpec {
             Self::Plain { .. } => "PLAIN",
             Self::ScramSha256 { .. } => "SCRAM-SHA-256",
             Self::ScramSha512 { .. } => "SCRAM-SHA-512",
-            Self::OAuthBearerToken { .. } | Self::OAuthBearerOidc(_) => "OAUTHBEARER",
+            Self::OAuthBearerToken { .. }
+            | Self::OAuthBearerOidc(_)
+            | Self::OAuthBearerProvider { .. } => "OAUTHBEARER",
             Self::AwsMskIam(_) => "AWS_MSK_IAM",
         }
     }

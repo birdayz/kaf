@@ -294,7 +294,12 @@ impl Local for System {
 /// The connectivity check: a summary such as "3 brokers, 12 topics", or why
 /// it failed.
 pub trait Check: Send + Sync {
-    fn check(&self, cluster: Cluster) -> BoxFuture<'static, Result<String, String>>;
+    /// `config` gives the providers behind `provider:NAME` references.
+    fn check(
+        &self,
+        config: Arc<Config>,
+        cluster: Cluster,
+    ) -> BoxFuture<'static, Result<String, String>>;
 }
 
 /// "3 brokers, 12 topics", or why the check failed.
@@ -899,10 +904,11 @@ impl Worker {
 
     fn spawn_check(&self, cluster: Cluster) {
         let (check, out) = (self.env.check.clone(), self.out.clone());
+        let config = Arc::clone(&self.config);
         tokio::spawn(async move {
             let name = cluster.name.clone();
             let start = Instant::now();
-            let result = check.check(cluster).await;
+            let result = check.check(config, cluster).await;
             let _ = out.send(Event::Checked {
                 cluster: name,
                 result,

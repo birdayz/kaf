@@ -164,10 +164,24 @@ impl Profile {
                     .ok_or_else(|| {
                         invalid("schema-registry.auth bearer needs schema-registry.token".into())
                     })?;
-                RegistryAuth::Bearer {
-                    token: secret(token)?,
-                    logical_cluster: block.logical_cluster.clone(),
-                    identity_pool: block.identity_pool.clone(),
+                if secret::provider_reference(token).is_some() {
+                    let source = self.token_source(token)?;
+                    RegistryAuth::BearerSource(kaf_codec::BearerSource::new(move || {
+                        let source = std::sync::Arc::clone(&source);
+                        Box::pin(async move {
+                            source
+                                .token()
+                                .await
+                                .map(|t| t.secret().to_string())
+                                .map_err(|e| e.0)
+                        })
+                    }))
+                } else {
+                    RegistryAuth::Bearer {
+                        token: secret(token)?,
+                        logical_cluster: block.logical_cluster.clone(),
+                        identity_pool: block.identity_pool.clone(),
+                    }
                 }
             }
             Some("oauth") => {

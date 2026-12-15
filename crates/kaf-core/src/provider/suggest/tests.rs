@@ -152,7 +152,10 @@ fn names_stay_unique_and_unavailable_types_are_marked() {
     );
     let registry = Registry::builtin();
     assert!(s.items[0].available(&registry));
-    assert!(!s.items[2].available(&registry));
+    assert_eq!(
+        s.items[2].available(&registry),
+        cfg!(feature = "redpanda-cloud")
+    );
 }
 
 #[test]

@@ -230,6 +230,31 @@ pub enum RegistryAuth {
     /// OAuth 2.0 client credentials: tokens are fetched from the token endpoint,
     /// cached until shortly before they expire and refreshed on a 401.
     OAuth(OAuthConfig),
+    /// A bearer token asked for per request from a source that refreshes it
+    /// (a provider's login, RFC 0011; audit S4).
+    BearerSource(BearerSource),
+}
+
+type BearerFetch =
+    dyn Fn() -> futures::future::BoxFuture<'static, Result<String, String>> + Send + Sync;
+
+/// Gives a valid bearer token per call; the error says what to run.
+#[derive(Clone)]
+pub struct BearerSource(std::sync::Arc<BearerFetch>);
+
+impl BearerSource {
+    pub fn new(
+        fetch: impl Fn() -> futures::future::BoxFuture<'static, Result<String, String>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(fetch))
+    }
+
+    pub async fn token(&self) -> Result<String, String> {
+        (self.0)().await
+    }
 }
 
 /// OAuth client credentials settings (Confluent Cloud, Keycloak, Okta, ...).
@@ -252,6 +277,7 @@ impl fmt::Debug for RegistryAuth {
             RegistryAuth::Basic { username, .. } => write!(f, "Basic({username}, ***)"),
             RegistryAuth::Bearer { .. } => f.write_str("Bearer(***)"),
             RegistryAuth::OAuth(o) => write!(f, "OAuth({}, ***)", o.client_id),
+            RegistryAuth::BearerSource(_) => f.write_str("BearerSource(***)"),
         }
     }
 }
@@ -383,6 +409,8 @@ pub enum RegistryError {
     OAuth { url: String, message: String },
     #[error("unexpected response from schema registry at {url}: {message}")]
     InvalidResponse { url: String, message: String },
+    #[error("no token for the schema registry: {message}")]
+    Token { message: String },
     #[error(
         "GUID schema IDs are not supported by this registry ({url}); GUIDs need Confluent Platform 8+ or Confluent Cloud"
     )]
@@ -5187,6 +5215,13 @@ impl RegistryClient {
                         r = r.header("Confluent-Identity-Pool-Id", p);
                     }
                     r
+                }
+                RegistryAuth::BearerSource(s) => {
+                    let token = self
+                        .within_deadline(started, s.token())
+                        .await?
+                        .map_err(|message| RegistryError::Token { message })?;
+                    req.bearer_auth(token)
                 }
                 RegistryAuth::OAuth(o) => {
                     let token = self.within_deadline(started, self.oauth_token(o)).await??;

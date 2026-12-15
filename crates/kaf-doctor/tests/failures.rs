@@ -451,3 +451,51 @@ async fn unrelated_admin_api_on_the_same_host_is_not_decisive() {
         );
     }
 }
+
+/// Entries of an implicit kube-context provider get no Provider step; a
+/// source whose provider is gone from the config does, and says so.
+#[tokio::test]
+async fn provider_step_only_for_configured_or_missing_providers() {
+    #[derive(Default)]
+    struct Seen {
+        started: Vec<Check>,
+        finished: Vec<Check>,
+    }
+    impl kaf_doctor::Observer for Seen {
+        fn started(&mut self, check: Check, _: Option<&str>) {
+            self.started.push(check);
+        }
+        fn finished(&mut self, step: &kaf_doctor::Step) {
+            self.finished.push(step.check);
+        }
+    }
+    let port = common::closed_port();
+    let mut seen = Seen::default();
+    let r = kaf_doctor::diagnose(
+        &profile(&format!(
+            "brokers: ['127.0.0.1:{port}']\n  via: k8s://doctor-ctx/kafka\n  source: {{provider: doctor-ctx, id: kafka/x, kind: strimzi}}"
+        )),
+        &options(),
+        &mut seen,
+    )
+    .await;
+    assert!(
+        r.steps.iter().all(|s| s.check != Check::Provider),
+        "{:#?}",
+        r.steps
+    );
+    assert!(
+        !seen.started.contains(&Check::Provider),
+        "{:?}",
+        seen.started
+    );
+    assert_eq!(seen.started, seen.finished, "every started step finishes");
+
+    let r = diagnose(&format!(
+        "brokers: ['127.0.0.1:{port}']\n  source: {{provider: gone, id: s1, kind: serverless}}"
+    ))
+    .await;
+    let s = step(&r, Check::Provider);
+    assert_eq!(s.status, Status::Fail);
+    assert!(s.summary.contains("\"gone\" is not configured"), "{s:#?}");
+}

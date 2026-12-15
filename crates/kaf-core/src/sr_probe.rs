@@ -281,6 +281,7 @@ async fn advertised_hosts(cluster: &Cluster, deadline: Instant) -> Vec<String> {
     let profile = Profile {
         name: Some(cluster.name.clone()),
         cluster: cluster.clone(),
+        providers: Vec::new(),
     };
     let Ok(mut spec) = profile.connect_spec() else {
         return Vec::new();

@@ -1213,7 +1213,11 @@ impl Local for NoFiles {
 struct Reachable;
 
 impl Check for Reachable {
-    fn check(&self, _: Cluster) -> BoxFuture<'static, Result<String, String>> {
+    fn check(
+        &self,
+        _: std::sync::Arc<kaf_core::config::Config>,
+        _: Cluster,
+    ) -> BoxFuture<'static, Result<String, String>> {
         Box::pin(async { Ok("1 broker, 0 topics".into()) })
     }
 }

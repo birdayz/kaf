@@ -32,20 +32,29 @@ pub fn env(at: ConfigPath) -> Env {
 pub struct Connect;
 
 impl Check for Connect {
-    fn check(&self, cluster: Cluster) -> BoxFuture<'static, Result<String, String>> {
+    fn check(
+        &self,
+        config: Arc<Config>,
+        cluster: Cluster,
+    ) -> BoxFuture<'static, Result<String, String>> {
         Box::pin(async move {
             // The tunnel has to outlive the client, until the check is done.
             let route = Arc::new(Mutex::new(None));
             let keep = route.clone();
-            let checked = onboarding::check(&cluster, onboarding::CHECK_TIMEOUT, |p| async move {
-                let (client, r) = crate::source::open_client(&p)
-                    .await
-                    .map_err(|f| f.message)?;
-                if let Ok(mut slot) = keep.lock() {
-                    *slot = r;
-                }
-                Ok::<_, String>(client)
-            })
+            let checked = onboarding::check(
+                &config,
+                &cluster,
+                onboarding::CHECK_TIMEOUT,
+                |p| async move {
+                    let (client, r) = crate::source::open_client(&p)
+                        .await
+                        .map_err(|f| f.message)?;
+                    if let Ok(mut slot) = keep.lock() {
+                        *slot = r;
+                    }
+                    Ok::<_, String>(client)
+                },
+            )
             .await;
             drop(route);
             check_summary(checked)

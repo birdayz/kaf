@@ -103,6 +103,9 @@ pub struct ImportArgs {
     /// SASL password or reference (env:, cmd:, keyring:, k8s-secret:ns/name#key)
     #[arg(long, value_name = "SECRET", requires = "user")]
     password: Option<String>,
+    /// Network to connect over, for clusters with several: public or private [default: public]
+    #[arg(long, value_name = "NETWORK", value_parser = ["public", "private"])]
+    network: Option<String>,
     /// Make it the current cluster
     #[arg(long = "use")]
     use_it: bool,
@@ -388,7 +391,7 @@ async fn import(ctx: &mut Ctx, a: ImportArgs) -> anyhow::Result<()> {
             (Some(user), None) => EntryCredentials::User(user),
             _ => EntryCredentials::Auto,
         },
-        network: None,
+        network: a.network.clone(),
     };
     let mut imported = Vec::new();
     for d in &picks {

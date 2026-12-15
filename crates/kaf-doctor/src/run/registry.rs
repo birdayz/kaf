@@ -173,6 +173,7 @@ impl Runner<'_> {
             RegistryAuth::Basic { username, .. } => format!("basic ({username})"),
             RegistryAuth::Bearer { .. } => "bearer token".to_string(),
             RegistryAuth::OAuth(o) => format!("OAuth client credentials ({})", o.client_id),
+            RegistryAuth::BearerSource(_) => "the provider's bearer token".to_string(),
         };
         let auth_configured = !matches!(cfg.auth, RegistryAuth::None);
         let context = cfg.context.clone();

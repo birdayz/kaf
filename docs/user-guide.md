@@ -365,11 +365,13 @@ More flavors (SASL_PLAINTEXT, OAuth, MSK IAM, client certificates, Schema Regist
 | `KAF_VIA` | `--via` | Tunnel: `k8s://`, `ssh://`, `socks5://`, or `direct` |
 | `KAF_CACHE` | `--cache` | Local record cache: `auto`, `on`, `off` ([RFC 0010](rfc/0010-record-cache.md)) |
 | `KAF_SECRET_STORE` | `--secret-store` | Where `config add` stores secrets: `auto`, `keyring`, `inline` |
+| `KAF_RPK` | | The `rpk` binary kaf asks for Redpanda Cloud tokens [default: `rpk` on `PATH`] |
 | `KAF_LOG` | `-v`, `-vv` | Debug and protocol traces on stderr |
 | `NO_COLOR`, `CLICOLOR_FORCE` | `--color` | Color control |
 
 Secret values in the config are literal, or a reference: `env:NAME`, `cmd:COMMAND` (stdout) or
-`keyring:SERVICE/NAME/FIELD`. kaf never prints secrets.
+`keyring:SERVICE/NAME/FIELD`, or `provider:NAME` for a token of a configured provider (fetched
+per connection). kaf never prints secrets.
 
 ## Kubernetes
 
@@ -404,6 +406,36 @@ To use kaf as a [kubectl plugin](krew.md), put a link named `kubectl-kaf` to the
 executable on your `PATH`. Then `kubectl kaf topics` uses kubectl’s current context and namespace.
 For an SSH tunnel instead of Kubernetes, use `kaf --via ssh://bastion topics`.
 
+## Redpanda Cloud
+
+A Redpanda Cloud organization is a cluster provider for its serverless clusters
+([RFC 0011](rfc/0011-cluster-providers.md)). kaf reuses your rpk login: log in once with
+`rpk cloud login`, and kaf asks rpk for the token (`rpk cloud auth token`; set `KAF_RPK` if rpk
+isn't on your `PATH`). Several organizations work at once: when rpk is logged in to another
+one, or rpk isn't found (a desktop app started from a launcher), kaf reads the org's saved login
+from rpk.yaml. kaf only reads from Redpanda Cloud.
+
+```sh
+kaf provider add redpanda-cloud                # rpk's org; on a terminal, pick one; --org ID|NAME
+kaf provider status                            # org, login, token expiry
+kaf clusters discover acme                     # serverless clusters, across resource groups
+kaf clusters import acme default/sandbox       # no credentials: the Cloud login is the Kafka login
+kaf -c acme/default/sandbox topics
+```
+
+Imported entries authenticate with the provider's token (`token: provider:acme` for SASL
+OAUTHBEARER and the Schema Registry), fetched for every connection. A cluster reachable only
+over private networking needs a route into its network, e.g. `--via ssh://bastion`; with both,
+public is the default and `--network private` picks the other. `kaf doctor -c acme/default/sandbox`
+checks the login and the cluster in Redpanda Cloud before Kafka.
+
+Dedicated and BYOC clusters are not listed: their Kafka listeners don't take the Cloud login.
+Add them by hand with a SCRAM user (create one in the Redpanda Cloud console or with rpk):
+
+```sh
+kaf config add redpanda prod --bootstrap seed.example.com:9092 --user alice --password env:RP_PASSWORD
+```
+
 ## Terminal UI
 
 `kaf ui` (or `kaf ui -c prod`) opens a full-screen browser. `kaf ui --demo` shows sample data
@@ -434,7 +466,7 @@ result for five minutes (`r` discovers again). Clusters a
 provider found that aren't in the config yet show up as dimmed rows under it. If discovery fails
 (a forbidden namespace, an unreachable context, an expired login), the provider row says why
 and what to do. At the top, kaf suggests providers it finds on this machine: kube contexts
-from your kubeconfig. Nothing logs in until you add one.
+from your kubeconfig and the organizations of your rpk logins. Nothing logs in until you add one.
 
 | Key | Action |
 |---|---|

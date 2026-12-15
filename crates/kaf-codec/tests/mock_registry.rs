@@ -961,6 +961,52 @@ async fn auth_headers_and_failover() {
     assert!(req.contains("authorization: basic dtpw"), "{req}");
 }
 
+/// audit S4: a provider-backed bearer token is asked for on every request, so
+/// a refreshed token is used as soon as the source has it.
+#[tokio::test]
+async fn bearer_source_is_asked_per_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let m = serve(vec![route("GET", "/contexts", 200, r#"["."]"#)]).await;
+    let n = Arc::new(AtomicUsize::new(0));
+    let calls = n.clone();
+    let mut cfg = RegistryConfig::new(&m.url);
+    cfg.auth = RegistryAuth::BearerSource(kaf_codec::BearerSource::new(move || {
+        let i = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move { Ok(format!("tok-{i}")) })
+    }));
+    let reg = RegistryClient::new(cfg).unwrap();
+    reg.contexts().await.unwrap();
+    reg.contexts().await.unwrap();
+    let reqs = m.recorded.requests.lock().unwrap().clone();
+    assert!(
+        reqs[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok-1")
+    );
+    assert!(
+        reqs[1]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok-2")
+    );
+
+    let mut cfg = RegistryConfig::new(&m.url);
+    cfg.auth = RegistryAuth::BearerSource(kaf_codec::BearerSource::new(|| {
+        Box::pin(async { Err("provider \"acme\": run `kaf provider login acme`".to_string()) })
+    }));
+    let err = RegistryClient::new(cfg)
+        .unwrap()
+        .contexts()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RegistryError::Token { .. }), "{err:?}");
+    assert!(err.to_string().contains("kaf provider login acme"), "{err}");
+    assert_eq!(
+        m.recorded.requests.lock().unwrap().len(),
+        2,
+        "no request without a token"
+    );
+}
+
 /// A registry that accepts connections but never answers must not hang a
 /// command: requests time out, retries are announced and the overall deadline
 /// ends the operation.

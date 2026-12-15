@@ -34,6 +34,9 @@ pub(crate) async fn auth_config(spec: &ConnectSpec) -> Result<AuthConfig> {
             Some(AuthConfig::sasl_oauthbearer_token(token))
         }
         Some(SaslSpec::OAuthBearerOidc(o)) => Some(oidc_auth(o, spec)?),
+        Some(SaslSpec::OAuthBearerProvider { source, extensions }) => {
+            Some(provider_auth(source.clone(), extensions.clone()))
+        }
         Some(SaslSpec::AwsMskIam(a)) => {
             if spec.security_protocol != SecurityProtocol::SaslSsl {
                 return Err(Error::Config(
@@ -129,6 +132,37 @@ fn oidc_auth(o: &OidcSpec, spec: &ConnectSpec) -> Result<AuthConfig> {
         provider,
         o.token_url.clone(),
     )))
+}
+
+/// OAUTHBEARER with a token from `source` per connection; the token's expiry
+/// lets the engine refuse a stale one instead of retrying with it (audit S4).
+fn provider_auth(
+    source: std::sync::Arc<dyn crate::token::TokenSource>,
+    extensions: Vec<(String, String)>,
+) -> AuthConfig {
+    AuthConfig::sasl_oauthbearer_provider(move || {
+        let source = std::sync::Arc::clone(&source);
+        let extensions = extensions.clone();
+        async move { provider_token(source.as_ref(), &extensions).await }
+    })
+}
+
+/// One connection's token: asked from `source` every time, with the
+/// extensions and the expiry as krafka's epoch-ms lifetime.
+async fn provider_token(
+    source: &dyn crate::token::TokenSource,
+    extensions: &[(String, String)],
+) -> Result<OAuthBearerToken, KrafkaError> {
+    let t = source.token().await.map_err(|e| KrafkaError::auth(e.0))?;
+    let mut token = extensions
+        .iter()
+        .fold(OAuthBearerToken::new(t.secret()), |tok, (k, v)| {
+            tok.with_extension(k.clone(), v.clone())
+        });
+    if let Some(exp) = t.expires_at {
+        token = token.with_lifetime_ms(exp.as_millisecond());
+    }
+    Ok(token)
 }
 
 /// Wraps the token provider so every failure is rewritten by
@@ -356,6 +390,61 @@ mod tests {
             "token comes from the provider"
         );
         assert!(auth.requires_tls());
+    }
+
+    /// audit S4: every connection asks the provider for its current token.
+    #[tokio::test]
+    async fn provider_tokens_are_asked_per_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(AtomicUsize);
+        impl crate::token::TokenSource for Counting {
+            fn token(
+                &self,
+            ) -> futures::future::BoxFuture<'_, Result<crate::token::Token, crate::token::TokenError>>
+            {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 2 {
+                        return Err(crate::token::TokenError(
+                            "provider \"acme\": run `rpk cloud login`".into(),
+                        ));
+                    }
+                    let exp = jiff::Timestamp::from_second(4_000_000_000 + n as i64).ok();
+                    Ok(crate::token::Token::new(format!("tok-{n}"), exp))
+                })
+            }
+        }
+        let source = Counting(AtomicUsize::new(0));
+        let ext = vec![("logicalCluster".to_string(), "lkc-1".to_string())];
+        let first = format!("{:?}", provider_token(&source, &ext).await.unwrap());
+        let second = format!("{:?}", provider_token(&source, &ext).await.unwrap());
+        assert_eq!(source.0.load(Ordering::SeqCst), 2);
+        assert!(
+            first.contains("lkc-1") && first.contains("4000000000000"),
+            "{first}"
+        );
+        assert!(
+            second.contains("4000000001000"),
+            "a new token each time: {second}"
+        );
+        let err = provider_token(&source, &ext).await.unwrap_err().to_string();
+        assert!(err.contains("rpk cloud login"), "{err}");
+
+        let auth = auth_config(&spec(
+            SecurityProtocol::SaslSsl,
+            Some(SaslSpec::OAuthBearerProvider {
+                source: std::sync::Arc::new(Counting(AtomicUsize::new(0))),
+                extensions: vec![],
+            }),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(auth.sasl_mechanism(), Some(&SaslMechanism::OAuthBearer));
+        assert!(
+            auth.oauthbearer_token().is_none(),
+            "no token fixed at startup"
+        );
     }
 
     #[tokio::test]
