@@ -67,10 +67,13 @@ if command -v hdiutil > /dev/null; then
   mkdir "$stage"
   cp -R "$app" "$stage/Kaf.app"
   ln -s /Applications "$stage/Applications"
+  # hdiutil sizes the image from -srcfolder and can come out too small for
+  # the app (No space left on device), so give it room explicitly.
+  size_mb=$(( $(du -sm "$stage" | cut -f1) * 3 / 2 + 32 ))
   # Disk image creation can fail transiently on hosted Macs. Keep hdiutil's
   # diagnostics and discard partial output before retrying just this step.
   for attempt in 1 2 3; do
-    if hdiutil create -volname "Kaf" -srcfolder "$stage" -ov -format UDZO "$dmg" >&2; then
+    if hdiutil create -volname "Kaf" -srcfolder "$stage" -size "${size_mb}m" -ov -format UDZO "$dmg" >&2; then
       break
     fi
     echo "hdiutil create failed (attempt $attempt/3)" >&2

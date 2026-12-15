@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 /// Status, body and extra headers of one response.
 pub type Response = (u16, String, Vec<(String, String)>);
@@ -74,6 +74,10 @@ pub fn stalled_body_reply(status: u16, body: &str) -> Response {
 pub struct Mock {
     pub url: String,
     pub recorded: Recorded,
+    /// Keeps the port of a connection-limited mock bound after its listener
+    /// closes, so connections are refused instead of reaching another
+    /// test's server that was given the same port.
+    _reserved: Arc<Mutex<Option<TcpSocket>>>,
 }
 
 /// Fault injection: match the method and path, ignoring query and body.
@@ -137,6 +141,8 @@ async fn listen<F: Future<Output = Response> + Send>(
     let respond = Arc::new(respond);
     let recorded = Recorded::default();
     let rec = recorded.clone();
+    let reserved = Arc::new(Mutex::new(None));
+    let reserve = reserved.clone();
     tokio::spawn(async move {
         let mut listener = Some(listener);
         for accepted in 1..=limit {
@@ -144,7 +150,11 @@ async fn listen<F: Future<Output = Response> + Send>(
                 return;
             };
             if accepted == limit {
-                listener = None;
+                let addr = listener.take().unwrap().local_addr().unwrap();
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.set_reuseaddr(true).unwrap();
+                socket.bind(addr).unwrap();
+                *reserve.lock().unwrap() = Some(socket);
             }
             let respond = respond.clone();
             let rec = rec.clone();
@@ -225,7 +235,11 @@ async fn listen<F: Future<Output = Response> + Send>(
             });
         }
     });
-    Mock { url, recorded }
+    Mock {
+        url,
+        recorded,
+        _reserved: reserved,
+    }
 }
 
 pub fn route(method: &'static str, path: &str, status: u16, body: &str) -> Route {
