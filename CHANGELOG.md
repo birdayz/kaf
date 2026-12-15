@@ -6,6 +6,12 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
+## [1.1.0-rc.2] - 2026-12-15
+
+### Fixed
+
+- The macOS dmg gets an explicit size, so the desktop app's disk image builds again.
+
 ## [1.1.0-rc.1] - 2026-12-15
 
 ### Added
