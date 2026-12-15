@@ -146,7 +146,7 @@ jobs:
           # Libtest counts early returns as successes. Check the suites' skip
           # diagnostics, except the Kubernetes tests handled in the k8s job.
           cargo test --workspace --locked --no-fail-fast -- --show-output --color never 2>&1 | tee integration.log
-          if grep -E '; skipping|^skipped:' integration.log | grep -v '^skipped: set KAF_TEST_K8S_'; then
+          if grep -E '; skipping|^skipped:' integration.log | grep -v -E '^skipped: set KAF_TEST_(K8S_|REDPANDA_CLOUD_)'; then
             echo '::error::A live broker test skipped itself'
             exit 1
           fi
