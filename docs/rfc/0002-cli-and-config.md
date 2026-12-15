@@ -398,6 +398,7 @@ Amended 2026-12 (implementation):
 1. Cloud API logins (Confluent, Redpanda) for picking clusters and minting
    credentials: in scope for 1.0, or 1.1? Static credentials + import cover the
    basic flow without any cloud API code.
+   Answered 2026-12-14 by [RFC 0011](0011-cluster-providers.md): in scope, as cluster providers.
 2. Should mutating commands confirm on a TTY by default (proposed), or omit
    confirmation for `topic delete` / `group delete`?
 3. `topic create -r` default: broker default (proposed; works on 1-broker dev and

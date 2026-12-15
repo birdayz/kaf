@@ -217,7 +217,7 @@ Decisions made while implementing, deviating from or refining the text above:
   Registry context: use `--kube-context`/`--kube-namespace` there);
   see docs/krew.md. A "Kubernetes" entry in the interactive `kaf config add` wizard
   walks through context, cluster, listener and user.
-- **Not done yet:** TUI grouping by source, discovered clusters appearing without
+- **Done in RFC 0011:** TUI grouping by provider (kube context). **Not done yet:** discovered clusters appearing without
   `config add` outside the plugin (open question 2), Schema Registry tools in
   `kaf mcp` (they can use `Profile::schema_registry_via`), Schema Registry client
   certificates from Secrets, discovery of Redpanda external listeners and of
@@ -244,3 +244,6 @@ crates/
    Decided 2026-12-08: system `ssh -W` for 1.0; built-in later if needed.
 2. Should discovered Kubernetes clusters appear automatically (no `config add`), like
    k9s contexts, under `k8s/<context>/<ns>/<name>`?
+   [RFC 0011](0011-cluster-providers.md) makes Kubernetes a cluster provider (one per kube
+   context, operators as kinds); discovered clusters appear without an import once providers
+   are live (its phase 5).
