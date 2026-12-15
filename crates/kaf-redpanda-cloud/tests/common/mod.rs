@@ -2,18 +2,18 @@
 //! excluded), records each request's method, path, query, bearer token and body.
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use kaf_redpanda_cloud::{CloudTokens, Endpoints, Login, Secret, Settings, http_client};
+use kaf_redpanda_cloud::{CloudTokens, Endpoints, Login, Settings, http_client};
 use kaf_testkit::registry::{Mock, serve_with};
 use serde_json::{Value, json};
 
 pub const ORG: &str = "org-acme";
 pub const AUD: &str = "test-audience";
-pub const TOKEN_PATH: &str = "POST /oauth/token";
 pub const ORG_PATH: &str = "GET /v1/organizations/current";
 
 pub fn jwt(claims: Value) -> String {
@@ -121,9 +121,8 @@ pub async fn server(routes: Vec<(&'static str, Handler)>) -> (Mock, Calls) {
             req.body.clone(),
             head.to_string(),
         ));
-        // kaf is read-only against Redpanda Cloud: GET only, besides the OAuth
-        // token request of a client-credentials login.
-        if method != "GET" && key != TOKEN_PATH {
+        // kaf is read-only against Redpanda Cloud: GET only, and no token route.
+        if method != "GET" {
             return (
                 405,
                 json!({"code":"METHOD_NOT_ALLOWED","message":key,"details":[]}).to_string(),
@@ -154,20 +153,6 @@ pub fn ok(v: Value) -> (u16, String) {
     (200, v.to_string())
 }
 
-/// A token endpoint that mints `tok-N` JWTs valid for an hour from `now`.
-pub fn minting(now: Arc<AtomicI64>) -> Handler {
-    let n = AtomicUsize::new(0);
-    h(move |_| {
-        let i = n.fetch_add(1, Ordering::SeqCst) + 1;
-        let exp = now.load(Ordering::SeqCst) + 3600;
-        ok(json!({
-            "access_token": jwt(json!({"exp": exp, "aud": [AUD], "sub": format!("tok-{i}")})),
-            "expires_in": 3600,
-            "token_type": "Bearer",
-        }))
-    })
-}
-
 pub fn org(id: &'static str, name: &'static str) -> Handler {
     h(move |_| ok(json!({"organization": {"id": id, "name": name}})))
 }
@@ -179,16 +164,8 @@ pub fn settings(url: &str, org_id: Option<&str>, login: Login) -> Settings {
         login,
         endpoints: Endpoints {
             api_url: url.into(),
-            auth_url: url.into(),
             audience: AUD.into(),
         },
-    }
-}
-
-pub fn client_credentials() -> Login {
-    Login::ClientCredentials {
-        client_id: "cid".into(),
-        client_secret: Secret::new("csecret"),
     }
 }
 
@@ -207,4 +184,89 @@ pub fn sub(token: &str) -> String {
         .unwrap()
         .sub
         .unwrap()
+}
+
+/// What a fake `rpk cloud auth token` does.
+pub enum FakeRpk<'a> {
+    /// Prints this token.
+    Prints(&'a str),
+    /// Prints whatever is in this file, so a test can change the token between calls.
+    PrintsFile(&'a Path),
+    /// Prints this message to stderr and exits 1.
+    Fails(&'a str),
+}
+
+/// A fake `rpk` in `dir`: a shell script on unix, `NAME.cmd` on Windows.
+pub fn fake_rpk(dir: &Path, name: &str, behavior: FakeRpk<'_>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let body = match behavior {
+            FakeRpk::Prints(token) => format!("printf '%s\\n' '{token}'"),
+            FakeRpk::PrintsFile(file) => format!("cat '{}'", file.display()),
+            FakeRpk::Fails(msg) => format!("echo '{msg}' >&2\nexit 1"),
+        };
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+    #[cfg(windows)]
+    {
+        let body = match behavior {
+            FakeRpk::Prints(token) => format!("echo {token}"),
+            FakeRpk::PrintsFile(file) => format!("type \"{}\"", file.display()),
+            FakeRpk::Fails(msg) => format!("echo {msg} 1>&2\r\nexit /b 1"),
+        };
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, format!("@echo off\r\n{body}\r\n")).unwrap();
+        p
+    }
+}
+
+fn unique_name() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!("rpk-{}", N.fetch_add(1, Ordering::SeqCst))
+}
+
+/// A fake `rpk` whose current login is `token`.
+pub fn rpk_printing(dir: &Path, token: &str) -> PathBuf {
+    fake_rpk(dir, &unique_name(), FakeRpk::Prints(token))
+}
+
+/// A fake `rpk` whose current login is whatever `file` holds.
+pub fn rpk_from_file(dir: &Path, file: &Path) -> PathBuf {
+    fake_rpk(dir, &unique_name(), FakeRpk::PrintsFile(file))
+}
+
+/// An rpk login through `command`; rpk.yaml does not exist.
+pub fn rpk_login_with(dir: &Path, command: PathBuf) -> Login {
+    Login::Rpk {
+        path: Some(dir.join("no-rpk.yaml")),
+        kind: None,
+        command: Some(command),
+    }
+}
+
+/// A token for the test audience, valid until `exp`; `sub` tells tokens apart.
+pub fn token(sub: &str, exp: i64) -> String {
+    jwt(json!({"exp": exp, "aud": [AUD], "sub": sub}))
+}
+
+/// The generic login of the mock tests: rpk's current token is valid for ages.
+pub fn rpk_ok(dir: &Path) -> Login {
+    rpk_login_with(dir, rpk_printing(dir, &token("tok", 1_000_000)))
+}
+
+/// Overwrites `file` with `token`, as rpk does when it logs in again.
+pub fn set_token(file: &Path, token: &str) {
+    std::fs::write(file, token).unwrap();
+}
+
+/// `GetCurrentOrganization` answering with the org named by the token's `sub`.
+pub fn org_by_sub() -> Handler {
+    h(|r| {
+        let org = r.bearer.as_deref().map(sub).unwrap_or_default();
+        ok(json!({"organization": {"id": org, "name": format!("Org {org}")}}))
+    })
 }

@@ -1,9 +1,10 @@
-//! Redpanda Cloud for kaf (RFC 0011): logins, the org check and Control Plane
-//! discovery, mapped to [`Discovered`] clusters.
+//! Redpanda Cloud for kaf (RFC 0011): the rpk login, the org check and Control
+//! Plane discovery, mapped to [`Discovered`] clusters.
 //!
-//! - [`CloudTokens`] hands out a valid Cloud token: it reuses rpk's login for one
-//!   organization (read-only, by org ID) or mints one with client credentials, and
-//!   checks every new token against the configured org.
+//! - [`CloudTokens`] hands out a valid Cloud token from rpk (`rpk cloud auth
+//!   token`; rpk.yaml, read-only, for an org rpk is not logged in to right now)
+//!   and checks every new token against the configured org. kaf never logs in,
+//!   refreshes or mints a token itself: that is rpk's job (`rpk cloud login`).
 //! - [`ControlPlane`] lists resource groups and serverless clusters over the REST
 //!   gateway and maps them with [`ControlPlane::discover`]. Only serverless
 //!   clusters: their Kafka listeners take the Cloud token, dedicated and BYOC ones
@@ -11,8 +12,7 @@
 //!
 //! Read-only against Redpanda Cloud: the API layer can only issue `GET`, on
 //! `/v1/organizations/current`, `/v1/resource-groups` and
-//! `/v1/serverless/clusters[/{id}]`. The one other request is the OAuth
-//! token request of a client-credentials login.
+//! `/v1/serverless/clusters[/{id}]`. No request goes to an auth server.
 
 mod api;
 mod endpoints;

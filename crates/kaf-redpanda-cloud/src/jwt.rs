@@ -99,25 +99,6 @@ impl Token {
         })
     }
 
-    /// An OAuth token response: the JWT's `exp` if it has one, else `expires_in`.
-    pub(crate) fn from_response(
-        raw: String,
-        expires_in: Option<i64>,
-        now: i64,
-    ) -> Result<Token, JwtError> {
-        let secret = Secret::new(raw);
-        let claims = Claims::parse(secret.expose()).unwrap_or_default();
-        let expires_at = claims
-            .exp
-            .or_else(|| expires_in.map(|s| now.saturating_add(s)))
-            .ok_or(JwtError::NoExpiry)?;
-        Ok(Token {
-            secret,
-            expires_at,
-            claims,
-        })
-    }
-
     pub fn expose(&self) -> &str {
         self.secret.expose()
     }
@@ -204,18 +185,6 @@ pub(crate) mod tests {
         assert!(!t.usable_at(1000));
         assert!(!t.usable_at(5000));
         assert!(!t.usable_at(i64::MAX));
-    }
-
-    #[test]
-    fn token_responses_fall_back_to_expires_in() {
-        let t = Token::from_response(jwt(serde_json::json!({"exp": 500})), Some(10), 0).unwrap();
-        assert_eq!(t.expires_at(), 500);
-        let t = Token::from_response("opaque".into(), Some(3600), 100).unwrap();
-        assert_eq!(t.expires_at(), 3700);
-        assert_eq!(
-            Token::from_response("opaque".into(), None, 100).unwrap_err(),
-            JwtError::NoExpiry
-        );
     }
 
     #[test]

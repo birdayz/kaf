@@ -19,7 +19,7 @@ fn kind_suffix(k: &Option<AuthKind>) -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "SSO login is not supported yet: kaf has no Redpanda Cloud OAuth client; log in with `rpk cloud login` and use the rpk login, or use client credentials"
+        "SSO login is not supported yet: kaf has no Redpanda Cloud SSO client; log in with `rpk cloud login` and use the rpk login"
     )]
     SsoUnsupported,
 
@@ -30,6 +30,14 @@ pub enum Error {
 
     #[error("{} not found; run `rpk cloud login` first", path.display())]
     RpkConfigMissing { path: PathBuf },
+
+    #[error(
+        "rpk not found ({program}); install rpk and run `rpk cloud login`, or set KAF_RPK to rpk's path"
+    )]
+    RpkNotFound { program: String },
+
+    #[error("`{program} cloud auth token` failed: {message}; run `rpk cloud login`")]
+    RpkFailed { program: String, message: String },
 
     #[error("cannot read {}: {reason}; check its permissions", path.display())]
     RpkConfigUnreadable { path: PathBuf, reason: String },
@@ -67,17 +75,6 @@ pub enum Error {
         got_id: String,
         got_name: String,
         want: String,
-        hint: String,
-    },
-
-    #[error(
-        "client credentials rejected by {url} (HTTP {status}{}); {hint}",
-        detail(message)
-    )]
-    ClientCredentialsRejected {
-        url: String,
-        status: u16,
-        message: String,
         hint: String,
     },
 

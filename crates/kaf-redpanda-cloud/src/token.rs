@@ -3,24 +3,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
-
 use crate::api;
 use crate::{AuthKind, Endpoints, Error, Organization, RpkConfig, Secret, Token};
 
 /// How a provider gets its Cloud token.
 #[derive(Debug, Clone)]
 pub enum Login {
-    /// Reuse rpk's login for the configured org; `path` defaults to
-    /// [`RpkConfig::default_path`]. `kind` pins rpk's login kind.
+    /// Reuse rpk's login for the configured org: `rpk cloud auth token` (rpk's
+    /// public interface; `command` defaults to `$KAF_RPK`, else `rpk` from
+    /// PATH), and when rpk's current login is another org (or expired), the
+    /// org's entry in rpk.yaml (read only). `path` defaults to
+    /// [`RpkConfig::default_path`]; `kind` pins rpk.yaml's login kind.
     Rpk {
         path: Option<PathBuf>,
         kind: Option<AuthKind>,
-    },
-    /// A service account (OAuth client credentials grant).
-    ClientCredentials {
-        client_id: String,
-        client_secret: Secret,
+        command: Option<PathBuf>,
     },
     /// Device-code SSO: needs a kaf OAuth client ID (RFC 0011), not available yet.
     Sso,
@@ -66,9 +63,8 @@ pub fn http_client() -> Result<reqwest::Client, Error> {
 }
 
 /// Hands out a valid Cloud token for one org: cached until
-/// [`REFRESH_MARGIN_SECS`](crate::REFRESH_MARGIN_SECS) before expiry, then re-read
-/// from rpk.yaml or minted again with client credentials (audit S4: never a token
-/// fetched once and treated as static). Every new token is checked against the
+/// [`REFRESH_MARGIN_SECS`](crate::REFRESH_MARGIN_SECS) before expiry, then asked
+/// from rpk again (audit S4: never a token fetched once and treated as static). Every new token is checked against the
 /// configured org with `GET /v1/organizations/current`.
 #[derive(Clone)]
 pub struct CloudTokens {
@@ -81,6 +77,9 @@ struct Inner {
     clock: Clock,
     current: tokio::sync::Mutex<Option<Token>>,
     org: Mutex<Option<Organization>>,
+    /// The org of recently checked tokens: one `GetCurrentOrganization` per
+    /// token, also when rpk hands out the same token again.
+    checked: Mutex<Vec<(Secret, Organization)>>,
 }
 
 impl fmt::Debug for CloudTokens {
@@ -89,13 +88,6 @@ impl fmt::Debug for CloudTokens {
             .field("settings", &self.inner.settings)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<i64>,
 }
 
 impl CloudTokens {
@@ -118,6 +110,7 @@ impl CloudTokens {
                 clock,
                 current: tokio::sync::Mutex::new(None),
                 org: Mutex::new(None),
+                checked: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -133,7 +126,12 @@ impl CloudTokens {
     /// What to run when the login is missing, expired or rejected.
     pub fn login_hint(&self) -> String {
         match &self.inner.settings.login {
-            Login::Rpk { .. } => "run `rpk cloud login`".into(),
+            Login::Rpk { .. } => match &self.inner.settings.org_id {
+                Some(org) => format!(
+                    "run `rpk cloud login` (expired), or `rpk cloud auth use {org}` (rpk is logged in to another org)"
+                ),
+                None => "run `rpk cloud login`".into(),
+            },
             _ => format!("run `kaf provider login {}`", self.inner.settings.name),
         }
     }
@@ -175,7 +173,7 @@ impl CloudTokens {
     }
 
     /// Drop `rejected` (if still current) so the next [`token`](Self::token)
-    /// re-reads or re-mints instead of handing it out again.
+    /// asks rpk again instead of handing it out again.
     pub(crate) async fn invalidate(&self, rejected: &Token) {
         let mut current = self.inner.current.lock().await;
         if current
@@ -189,106 +187,87 @@ impl CloudTokens {
     async fn acquire(&self, now: i64) -> Result<Token, Error> {
         let s = &self.inner.settings;
         match &s.login {
-            Login::ClientCredentials {
-                client_id,
-                client_secret,
-            } => self.mint(client_id, client_secret, now).await,
-            Login::Rpk { path, kind } => {
-                let path = match path {
-                    Some(p) => p.clone(),
-                    None => RpkConfig::default_path().ok_or(Error::NoConfigDir)?,
-                };
+            Login::Rpk {
+                path,
+                kind,
+                command,
+            } => {
                 let org_id = s.org_id.as_deref().ok_or_else(|| {
                     Error::Config(
                         "an rpk login is chosen by org ID; pick one from RpkConfig::logins".into(),
                     )
                 })?;
-                let cfg = RpkConfig::load(&path)?;
-                let auth = cfg.select(org_id, *kind, now)?;
-                if !auth.auth_token.is_empty() {
-                    match Token::from_jwt(auth.auth_token.expose()) {
-                        Ok(t) if t.usable_at(now) => return Ok(t),
-                        Ok(_) => {}
-                        Err(e) if !auth.has_client_credentials() => {
-                            return Err(Error::InvalidToken {
-                                reason: format!("{} in {}", e, path.display()),
-                                hint: self.login_hint(),
-                            });
-                        }
-                        Err(_) => {}
+                let current = rpk_command_token(command.as_deref()).await?;
+                let other = if current.usable_at(now) {
+                    self.check_audience(&current)?;
+                    let org = self.org_of(&current).await?;
+                    if org.id == org_id {
+                        return Ok(current);
                     }
+                    Some(org)
+                } else {
+                    None
+                };
+                let hint = match &other {
+                    Some(o) => format!(
+                        "rpk's current login is org {} ({}): run `rpk cloud auth use {org_id}` to switch rpk to this org, or `rpk cloud login` to log in to it",
+                        o.name, o.id
+                    ),
+                    None => format!(
+                        "rpk's current login has expired: run `rpk cloud login`, or `rpk cloud auth use {org_id}` if rpk is logged in to this org"
+                    ),
+                };
+                let path = match path {
+                    Some(p) => p.clone(),
+                    None => RpkConfig::default_path().ok_or(Error::NoConfigDir)?,
+                };
+                match self.rpk_yaml_token(&path, org_id, *kind, now, &hint).await {
+                    Err(Error::RpkConfigMissing { .. } | Error::RpkOrgNotFound { .. })
+                        if other.is_some() =>
+                    {
+                        let o = other.expect("checked");
+                        Err(Error::WrongOrg {
+                            provider: s.name.clone(),
+                            got_id: o.id,
+                            got_name: o.name,
+                            want: org_id.to_string(),
+                            hint,
+                        })
+                    }
+                    r => r,
                 }
-                if auth.has_client_credentials() {
-                    return self.mint(&auth.client_id, &auth.client_secret, now).await;
-                }
-                Err(Error::LoginExpired {
-                    org_id: org_id.to_string(),
-                    hint: self.login_hint(),
-                })
             }
             Login::Sso => Err(Error::SsoUnsupported),
         }
     }
 
-    async fn mint(&self, client_id: &str, secret: &Secret, now: i64) -> Result<Token, Error> {
-        let e = &self.inner.settings.endpoints;
-        let url = format!("{}/oauth/token", e.auth_url.trim_end_matches('/'));
-        let form = [
-            ("grant_type", "client_credentials"),
-            ("client_id", client_id),
-            ("client_secret", secret.expose()),
-            ("audience", e.audience.as_str()),
-        ];
-        let unavailable = |detail: String| Error::Unavailable {
-            what: "the token request".into(),
-            detail,
-        };
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| unavailable(api::transport_detail(e)))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| unavailable(api::transport_detail(e)))?;
-        if !(200..300).contains(&status) {
-            let encoded = form_encode(secret.expose());
-            let (_, message) = api::error_body(&body, &[secret.expose(), &encoded]);
-            return Err(match status {
-                400 | 401 | 403 => Error::ClientCredentialsRejected {
-                    url,
-                    status,
-                    message,
-                    hint: self.login_hint_for_credentials(),
-                },
-                _ => unavailable(format!("HTTP {status}")),
-            });
-        }
-        let r: TokenResponse = serde_json::from_slice(&body).map_err(|e| Error::Decode {
-            what: "the token request".into(),
-            reason: e.to_string(),
-        })?;
-        Token::from_response(r.access_token, r.expires_in, now).map_err(|e| Error::InvalidToken {
-            reason: e.to_string(),
-            hint: self.login_hint_for_credentials(),
-        })
-    }
-
-    fn login_hint_for_credentials(&self) -> String {
-        match &self.inner.settings.login {
-            Login::Rpk { .. } => {
-                "rpk's saved client credentials no longer work; run `rpk cloud login`".into()
+    /// The org's login in rpk.yaml: its token, if still valid.
+    async fn rpk_yaml_token(
+        &self,
+        path: &std::path::Path,
+        org_id: &str,
+        kind: Option<AuthKind>,
+        now: i64,
+        hint: &str,
+    ) -> Result<Token, Error> {
+        let cfg = RpkConfig::load(path)?;
+        let auth = cfg.select(org_id, kind, now)?;
+        if !auth.auth_token.is_empty() {
+            match Token::from_jwt(auth.auth_token.expose()) {
+                Ok(t) if t.usable_at(now) => return Ok(t),
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(Error::InvalidToken {
+                        reason: format!("{} in {}", e, path.display()),
+                        hint: hint.to_string(),
+                    });
+                }
             }
-            _ => format!(
-                "check the client ID and secret, then run `kaf provider login {}`",
-                self.inner.settings.name
-            ),
         }
+        Err(Error::LoginExpired {
+            org_id: org_id.to_string(),
+            hint: hint.to_string(),
+        })
     }
 
     fn check_audience(&self, t: &Token) -> Result<(), Error> {
@@ -305,6 +284,44 @@ impl CloudTokens {
     }
 
     async fn check_org(&self, t: &Token) -> Result<Organization, Error> {
+        let s = &self.inner.settings;
+        let org = self.org_of(t).await?;
+        if let Some(want) = &s.org_id
+            && &org.id != want
+        {
+            return Err(Error::WrongOrg {
+                provider: s.name.clone(),
+                got_id: org.id,
+                got_name: org.name,
+                want: want.clone(),
+                hint: self.login_hint(),
+            });
+        }
+        Ok(org)
+    }
+
+    /// The org `t` belongs to; asked once per token.
+    async fn org_of(&self, t: &Token) -> Result<Organization, Error> {
+        if let Some((_, o)) = self
+            .inner
+            .checked
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.expose() == t.expose())
+        {
+            return Ok(o.clone());
+        }
+        let org = self.fetch_org(t).await?;
+        let mut checked = self.inner.checked.lock().unwrap();
+        if checked.len() >= 4 {
+            checked.remove(0);
+        }
+        checked.push((Secret::new(t.expose()), org.clone()));
+        Ok(org)
+    }
+
+    async fn fetch_org(&self, t: &Token) -> Result<Organization, Error> {
         let s = &self.inner.settings;
         let what = "GetCurrentOrganization";
         let resp: crate::wire::GetCurrentOrganizationResponse = api::call(
@@ -330,44 +347,110 @@ impl CloudTokens {
                 what: what.into(),
                 reason: "no organization in the response".into(),
             })?;
-        if let Some(want) = &s.org_id
-            && &org.id != want
-        {
-            return Err(Error::WrongOrg {
-                provider: s.name.clone(),
-                got_id: org.id,
-                got_name: org.name,
-                want: want.clone(),
-                hint: self.login_hint(),
-            });
-        }
         Ok(org)
     }
 }
 
-/// `application/x-www-form-urlencoded` value encoding, to scrub a secret a server
-/// echoes back from the form body.
-fn form_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
-                out.push(b as char)
+/// How long `rpk cloud auth token` may take (it can refresh over the network).
+const RPK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// rpk's current token: `rpk cloud auth token` run as argv (no shell). stdout
+/// is the token; on failure stderr is the error, with anything token-like cut.
+async fn rpk_command_token(command: Option<&std::path::Path>) -> Result<Token, Error> {
+    let program = match command {
+        Some(p) => p.as_os_str().to_owned(),
+        None => std::env::var_os("KAF_RPK").unwrap_or_else(|| "rpk".into()),
+    };
+    let shown = program.to_string_lossy().into_owned();
+    let mut attempt = 0;
+    let child = loop {
+        let spawned = tokio::process::Command::new(&program)
+            .args(["cloud", "auth", "token"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        match spawned {
+            Ok(c) => break c,
+            // A freshly written binary can be briefly busy while another
+            // process forks; rpk being upgraded right now looks the same.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            b' ' => out.push('+'),
-            b => out.push_str(&format!("%{b:02X}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::RpkNotFound { program: shown });
+            }
+            Err(e) => {
+                return Err(Error::RpkFailed {
+                    program: shown,
+                    message: e.to_string(),
+                });
+            }
         }
+    };
+    let out = tokio::time::timeout(RPK_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| Error::RpkFailed {
+            program: shown.clone(),
+            message: format!("no answer within {}s", RPK_TIMEOUT.as_secs()),
+        })?
+        .map_err(|e| Error::RpkFailed {
+            program: shown.clone(),
+            message: e.to_string(),
+        })?;
+    let stdout = Secret::new(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(Error::RpkFailed {
+            program: shown,
+            message: scrub_tokens(stderr.trim(), stdout.expose()),
+        });
     }
-    out
+    Token::from_jwt(stdout.expose()).map_err(|e| Error::InvalidToken {
+        reason: format!("`{shown} cloud auth token` printed no valid token ({e})"),
+        hint: "run `rpk cloud login`".into(),
+    })
+}
+
+/// `text` without `secret` and without JWT-like words, at most 300 chars.
+fn scrub_tokens(text: &str, secret: &str) -> String {
+    let text = if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "…")
+    };
+    let mut out: String = text
+        .split_inclusive(char::is_whitespace)
+        .map(|w| {
+            if w.trim_start().starts_with("eyJ") {
+                "… "
+            } else {
+                w
+            }
+        })
+        .collect();
+    if out.chars().count() > 300 {
+        out = out.chars().take(300).collect::<String>() + "…";
+    }
+    if out.is_empty() {
+        "it exited with an error and said nothing".into()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn form_encoding_matches_reqwest() {
+    fn rpk_errors_never_carry_tokens() {
+        let s = super::scrub_tokens("bad token eyJhbGc.x.y given; also sekrit", "sekrit");
+        assert_eq!(s, "bad token … given; also …");
         assert_eq!(
-            super::form_encode("a+b/c= d&é*-._"),
-            "a%2Bb%2Fc%3D+d%26%C3%A9*-._"
+            super::scrub_tokens("", ""),
+            "it exited with an error and said nothing"
         );
+        assert!(super::scrub_tokens(&"x".repeat(400), "").ends_with('…'));
     }
 }

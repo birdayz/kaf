@@ -1,4 +1,4 @@
-//! rpk's Redpanda Cloud logins (`cloud_auths` in `rpk.yaml`). kaf only reads this file.
+//! rpk's Redpanda Cloud logins (`cloud_auth` in `rpk.yaml`). kaf only reads this file.
 
 use std::path::{Path, PathBuf};
 
@@ -30,7 +30,7 @@ impl AuthKind {
     }
 }
 
-/// One `cloud_auths` entry. rpk keys them by org ID plus login kind.
+/// One `cloud_auth` entry. rpk keys them by org ID plus login kind.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct CloudAuth {
@@ -39,17 +39,11 @@ pub struct CloudAuth {
     pub org_id: String,
     kind: String,
     pub(crate) auth_token: Secret,
-    pub client_id: String,
-    pub(crate) client_secret: Secret,
 }
 
 impl CloudAuth {
     pub fn kind(&self) -> Option<AuthKind> {
         AuthKind::parse(&self.kind)
-    }
-
-    pub(crate) fn has_client_credentials(&self) -> bool {
-        !self.client_id.is_empty() && !self.client_secret.is_empty()
     }
 
     fn token(&self) -> Option<Token> {
@@ -65,14 +59,15 @@ pub struct RpkLogin {
     pub org_id: String,
     pub kind: Option<AuthKind>,
     pub expires_at: Option<i64>,
-    pub refreshable: bool,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RpkYaml {
-    #[serde(deserialize_with = "null_is_empty")]
+    /// rpk writes `cloud_auth`; `cloud_auths` is accepted too.
+    #[serde(deserialize_with = "null_is_empty", alias = "cloud_auth")]
     cloud_auths: Vec<CloudAuth>,
+    current_cloud_auth_org_id: String,
 }
 
 fn null_is_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CloudAuth>, D::Error> {
@@ -83,6 +78,7 @@ fn null_is_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CloudAuth
 pub struct RpkConfig {
     path: PathBuf,
     auths: Vec<CloudAuth>,
+    current_org_id: String,
 }
 
 impl RpkConfig {
@@ -112,7 +108,15 @@ impl RpkConfig {
         Ok(RpkConfig {
             path: path.to_path_buf(),
             auths: y.cloud_auths,
+            current_org_id: y.current_cloud_auth_org_id,
         })
+    }
+
+    /// The org of rpk's current login (`rpk cloud login` sets it), if rpk
+    /// has a login for it.
+    pub fn current_org_id(&self) -> Option<&str> {
+        let id = self.current_org_id.as_str();
+        (!id.is_empty() && self.auths.iter().any(|a| a.org_id == id)).then_some(id)
     }
 
     pub fn path(&self) -> &Path {
@@ -133,13 +137,12 @@ impl RpkConfig {
                 org_id: a.org_id.clone(),
                 kind: a.kind(),
                 expires_at: a.token().map(|t| t.expires_at()),
-                refreshable: a.has_client_credentials(),
             })
             .collect()
     }
 
     /// The login for `org_id` (and `kind`, if given). With several kinds for one
-    /// org, a usable token wins, then one kaf can refresh, then the first.
+    /// org, a usable token wins, else the first.
     pub fn select(
         &self,
         org_id: &str,
@@ -154,7 +157,6 @@ impl RpkConfig {
         matches
             .iter()
             .find(|a| a.token().is_some_and(|t| t.usable_at(now)))
-            .or_else(|| matches.iter().find(|a| a.has_client_credentials()))
             .or_else(|| matches.first())
             .copied()
             .ok_or_else(|| Error::RpkOrgNotFound {
@@ -263,13 +265,36 @@ profiles:
     }
 
     #[test]
-    fn prefers_a_refreshable_login_when_every_token_expired() {
+    fn prefers_a_usable_token_else_the_first_match() {
         let c = cfg(1000);
         let b = c.select("org-b", None, 1000).unwrap();
-        assert_eq!(b.kind(), Some(AuthKind::ClientCredentials));
-        let sso = c.select("org-b", Some(AuthKind::Sso), 1000).unwrap();
-        assert_eq!(sso.kind(), Some(AuthKind::Sso));
-        assert!(!sso.has_client_credentials());
+        assert_eq!(
+            b.kind(),
+            Some(AuthKind::Sso),
+            "every token expired: the first"
+        );
+        let cc = c
+            .select("org-b", Some(AuthKind::ClientCredentials), 1000)
+            .unwrap();
+        assert_eq!(cc.kind(), Some(AuthKind::ClientCredentials));
+        let text = yaml(1000);
+        let valid = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("auth_token: "))
+            .unwrap()
+            .to_string();
+        let both = text.replacen(
+            "kind: client-credentials\n    auth_token: ",
+            &format!("kind: client-credentials\n    auth_token: {valid}\n    unused: "),
+            1,
+        );
+        let c2 = RpkConfig::parse(Path::new("/x/rpk.yaml"), &both).unwrap();
+        let usable = c2.select("org-b", None, 1000).unwrap();
+        assert_eq!(
+            usable.kind(),
+            Some(AuthKind::ClientCredentials),
+            "an entry of that kind is still usable by its auth_token"
+        );
         let gamma = c.select("org-c", None, 1000).unwrap();
         assert!(!gamma.token().unwrap().usable_at(1000));
     }
@@ -296,7 +321,6 @@ profiles:
         let logins = c.logins();
         assert_eq!(logins.len(), 4);
         assert_eq!(logins[0].expires_at, Some(4600));
-        assert!(logins[2].refreshable && !logins[1].refreshable);
         let shown = format!(
             "{logins:?} {} {c:?}",
             serde_json::to_string(&logins).unwrap()
@@ -305,6 +329,22 @@ profiles:
         for a in c.auths() {
             assert!(!shown.contains(a.auth_token.expose()), "{shown}");
         }
+    }
+
+    #[test]
+    fn reads_rpks_cloud_auth_key_and_current_org() {
+        let c = cfg(1000);
+        assert_eq!(c.current_org_id(), Some("org-b"));
+        let rpk = yaml(1000).replace("cloud_auths:", "cloud_auth:");
+        let r = RpkConfig::parse(Path::new("/x/rpk.yaml"), &rpk).unwrap();
+        assert_eq!(r.auths().len(), 4, "rpk's own key");
+        assert_eq!(r.current_org_id(), Some("org-b"));
+        let gone = yaml(1000).replace(
+            "current_cloud_auth_org_id: org-b",
+            "current_cloud_auth_org_id: org-z",
+        );
+        let g = RpkConfig::parse(Path::new("/x/rpk.yaml"), &gone).unwrap();
+        assert_eq!(g.current_org_id(), None, "a current org without a login");
     }
 
     #[test]

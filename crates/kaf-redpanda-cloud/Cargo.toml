@@ -1,6 +1,6 @@
 [package]
 name = "kaf-redpanda-cloud"
-description = "Redpanda Cloud API client for kaf: logins (rpk reuse, client credentials), the org check, read-only Control Plane discovery"
+description = "Redpanda Cloud client for kaf: rpk login only, the org check, read-only Control Plane discovery"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["process", "sync", "time"] }
 zeroize.workspace = true
 
 [dev-dependencies]

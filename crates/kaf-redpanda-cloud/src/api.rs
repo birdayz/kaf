@@ -1,5 +1,4 @@
-//! The REST gateway of the Control and Data Plane APIs: JSON over HTTP with a
-//! bearer token.
+//! The Control Plane REST gateway: JSON over HTTP `GET`, with a bearer token.
 
 use std::collections::HashSet;
 
@@ -30,8 +29,8 @@ pub(crate) enum CallError {
 
 const MAX_MESSAGE: usize = 300;
 
-/// `(code, message)` of a gateway (`{code, message}`, the code a name or a number)
-/// or OAuth (`{error, error_description}`) error body, else the start of the text.
+/// `(code, message)` of a gateway error body (`{code, message}`, the code a name or
+/// a number), else the start of the text.
 /// Every value in `secrets` is replaced: a server may echo what it was sent.
 pub(crate) fn error_body(body: &[u8], secrets: &[&str]) -> (String, String) {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
@@ -41,15 +40,7 @@ pub(crate) fn error_body(body: &[u8], secrets: &[&str]) -> (String, String) {
         _ => String::new(),
     };
     let (code, message) = if v.is_object() {
-        let code = [field("code"), field("error")]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
-        let message = [field("message"), field("error_description")]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
-        (code, message)
+        (field("code"), field("message"))
     } else {
         (
             String::new(),
@@ -470,14 +461,6 @@ mod tests {
         assert_eq!(
             (code.as_str(), msg.as_str()),
             ("UNAUTHENTICATED", "bad token ***")
-        );
-        let (code, msg) = error_body(
-            br#"{"error":"access_denied","error_description":"Unauthorized"}"#,
-            &[],
-        );
-        assert_eq!(
-            (code.as_str(), msg.as_str()),
-            ("access_denied", "Unauthorized")
         );
         let (code, msg) = error_body(b"  upstream connect error  ", &[""]);
         assert_eq!(
