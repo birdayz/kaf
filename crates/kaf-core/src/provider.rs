@@ -6,6 +6,7 @@
 //! [`Discovery`], [`Refresh`] and drive [`LoginFlow`].
 
 pub mod k8s;
+mod manage;
 
 use std::any::Any;
 use std::fmt;
@@ -22,6 +23,10 @@ use crate::config::{Cluster, ClusterSource, Config, SchemaRegistry, Tls};
 pub use crate::k8s::Entry;
 use crate::secret::{self, SecretError};
 use crate::via::Via;
+pub use manage::{
+    Outcome, Removed, SyncScope, Synced, add, added, apply, duplicate_name, imported, is_source_of,
+    remove, same_import, select, sync, update,
+};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -43,6 +48,8 @@ pub enum Error {
     UnknownSource { cluster: String, provider: String },
     #[error("provider {0:?} is not configured")]
     NotConfigured(String),
+    #[error("provider {0:?} already exists; pick another name")]
+    Exists(String),
     #[error("provider {provider:?}: {message}")]
     Settings { provider: String, message: String },
     #[error(
@@ -125,6 +132,9 @@ pub trait Provider: Send + Sync {
     /// The instance name (`source.provider` of its entries).
     fn name(&self) -> &str;
     fn type_id(&self) -> &'static str;
+    /// Identity and the login state known locally (e.g. a cached token's
+    /// expiry); no network, for `kaf provider ls`.
+    fn summary(&self) -> Summary;
     /// Identity, login state and reachability; never a token.
     fn status(&self) -> BoxFuture<'_, Result<Status>>;
     fn discover(&self) -> BoxFuture<'_, Result<Discovery>>;
@@ -236,6 +246,16 @@ pub enum Login {
     Expired,
     /// Another tool owns the login (kubeconfig, AWS credential chain).
     Delegated,
+}
+
+/// What a provider knows about itself without asking its platform.
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub identity: String,
+    /// `None` when only the platform could tell.
+    pub login: Option<Login>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "timestamp")]
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Clone, Debug, Serialize)]

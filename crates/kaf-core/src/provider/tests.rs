@@ -66,6 +66,13 @@ impl Provider for FakeProvider {
     fn credentials(&self) -> Option<Arc<dyn TokenSource>> {
         Some(Arc::new(FakeTokens))
     }
+    fn summary(&self) -> Summary {
+        Summary {
+            identity: "org Fake".into(),
+            login: None,
+            expires_at: None,
+        }
+    }
 }
 
 fn registry() -> Registry {

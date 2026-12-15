@@ -477,7 +477,8 @@ fn generic(name: &str) -> anyhow::Result<Cluster> {
 /// credentials; the entry tunnels through the Kubernetes API and references
 /// secrets in the cluster (RFC 0007).
 async fn kubernetes(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
-    use kaf_core::k8s::{Credentials as K8sCreds, cluster_entry};
+    use kaf_core::k8s::Credentials as K8sCreds;
+    use kaf_core::provider::k8s::discover_in;
     use kaf_k8s::{Auth, DiscoveredCluster, KubeContext, Listener, Scope};
 
     struct Choice<T>(String, T);
@@ -507,10 +508,10 @@ async fn kubernetes(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
     };
     let kube = KubeContext::connect(Some(&context), ctx.kube_namespace.as_deref()).await?;
     eprintln!("Looking for Kafka clusters in {}...", kube.describe());
-    let mut found = kaf_k8s::discover(&kube, &Scope::All).await?;
+    let mut found = discover_in(&kube, &[Scope::All]).await?;
     if found.clusters.is_empty() {
         // Namespace-scoped users can't list everything.
-        let ns = kaf_k8s::discover(&kube, &Scope::Namespace(kube.namespace().to_string())).await?;
+        let ns = discover_in(&kube, &[Scope::Namespace(kube.namespace().to_string())]).await?;
         if !ns.clusters.is_empty() {
             found = ns;
         }
@@ -624,7 +625,8 @@ async fn kubernetes(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
     };
 
     let name = ask_name(ctx, &cluster.config_name())?;
-    let entry = cluster_entry(cluster, listener, &context, Some(&name), &creds)?;
+    let entry =
+        crate::cmd::k8s::linked_entry(ctx, cluster, listener, &context, Some(&name), &creds)?;
     crate::cmd::k8s::check_rbac(&kube, cluster, &entry.cluster).await?;
     Ok((entry.cluster, entry.notes))
 }

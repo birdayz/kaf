@@ -590,7 +590,7 @@ pub async fn import(ctx: &mut Ctx, cmd: ImportCmd) -> anyhow::Result<()> {
             )?;
             eprintln!("Importing Confluent Cloud config {}", path.display());
             let imported = onboarding::import_ccloud(&text)?;
-            upsert(ctx, vec![imported], &common, |existing| {
+            upsert(ctx, vec![imported], &common, false, |existing| {
                 // kaf 0.2 wrote this entry without a provider (audit S7).
                 existing
                     .provider
@@ -616,7 +616,7 @@ pub async fn import(ctx: &mut Ctx, cmd: ImportCmd) -> anyhow::Result<()> {
             if let (Some(n), [one]) = (name, imported.as_mut_slice()) {
                 one.cluster.name = n;
             }
-            upsert(ctx, imported, &common, |existing| {
+            upsert(ctx, imported, &common, false, |existing| {
                 existing.provider.as_deref() == Some("redpanda")
             })
             .await
@@ -640,11 +640,13 @@ pub async fn import(ctx: &mut Ctx, cmd: ImportCmd) -> anyhow::Result<()> {
 
 /// Imports are idempotent: an entry of the same name is updated when
 /// `same_source` says it came from the same import (audit S7). Other entries
-/// with that name are left alone unless --force.
-async fn upsert(
+/// with that name are left alone unless --force. `select`: make the entries
+/// current (the last one wins).
+pub async fn upsert(
     ctx: &mut Ctx,
     imported: Vec<Imported>,
     common: &AddCommon,
+    select: bool,
     same_source: impl Fn(&Cluster) -> bool,
 ) -> anyhow::Result<()> {
     let result = onboarding::import(
@@ -652,7 +654,7 @@ async fn upsert(
         &ctx.config_path,
         imported,
         same_source,
-        &common.options(false),
+        &common.options(select),
     )
     .await;
     let added = match result {

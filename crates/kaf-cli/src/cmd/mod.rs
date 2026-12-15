@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod cluster;
+pub mod clusters;
 pub mod codec_args;
 pub mod completion;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod k8s;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod produce;
+pub mod provider;
 pub mod schema;
 pub mod topic;
 #[cfg(feature = "tui")]

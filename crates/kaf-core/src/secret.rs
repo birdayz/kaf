@@ -227,18 +227,94 @@ mod os {
 }
 
 fn keyring_get(r: &KeyringRef) -> Result<String, SecretError> {
+    #[cfg(test)]
+    if let Some(v) = memory::get(r) {
+        return v;
+    }
     os::get(r)
+}
+
+/// An in-memory keychain for unit tests, per thread and opt-in.
+#[cfg(test)]
+pub(crate) mod memory {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use super::{KeyringRef, SecretError};
+
+    type Store = BTreeMap<(String, String), String>;
+
+    thread_local! {
+        static STORE: RefCell<Option<Store>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` with an empty in-memory keychain on this thread.
+    pub fn with<R>(f: impl FnOnce() -> R) -> R {
+        STORE.with(|s| *s.borrow_mut() = Some(Store::new()));
+        let r = f();
+        STORE.with(|s| *s.borrow_mut() = None);
+        r
+    }
+
+    fn key(r: &KeyringRef) -> (String, String) {
+        (r.service.clone(), r.account.clone())
+    }
+
+    pub fn get(r: &KeyringRef) -> Option<Result<String, SecretError>> {
+        STORE.with(|s| {
+            s.borrow().as_ref().map(|m| {
+                m.get(&key(r))
+                    .cloned()
+                    .ok_or_else(|| SecretError::KeyringNotFound(r.reference()))
+            })
+        })
+    }
+
+    pub fn set(r: &KeyringRef, secret: &str) -> Option<()> {
+        STORE.with(|s| {
+            s.borrow_mut().as_mut().map(|m| {
+                m.insert(key(r), secret.to_string());
+            })
+        })
+    }
+
+    pub fn delete(r: &KeyringRef) -> Option<bool> {
+        STORE.with(|s| s.borrow_mut().as_mut().map(|m| m.remove(&key(r)).is_some()))
+    }
+
+    /// The accounts stored under `service`, sorted.
+    pub fn accounts(service: &str) -> Vec<String> {
+        STORE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .map(|m| {
+                    m.keys()
+                        .filter(|(sv, _)| sv == service)
+                        .map(|(_, a)| a.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
 }
 
 /// Stores a secret in the OS keychain and returns the reference to put in the
 /// config.
 pub fn keyring_store(r: &KeyringRef, secret: &str) -> Result<String, SecretError> {
+    #[cfg(test)]
+    if memory::set(r, secret).is_some() {
+        return Ok(r.reference());
+    }
     os::set(r, secret)?;
     Ok(r.reference())
 }
 
 /// Deletes a keychain entry; `Ok(false)` if there was none.
 pub fn keyring_delete(r: &KeyringRef) -> Result<bool, SecretError> {
+    #[cfg(test)]
+    if let Some(found) = memory::delete(r) {
+        return Ok(found);
+    }
     os::delete(r)
 }
 

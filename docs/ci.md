@@ -122,7 +122,7 @@ cargo test --locked -p kaf-mcp --test mcp -- --exact record_schema_subjects_roun
 
 ## Kubernetes tests
 
-The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live`, `kaf-core` `k8s_tunnel` and
+The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live`, `kaf-core` `k8s_tunnel`, `kaf-core` `k8s_provider` and `kaf` `k8s_clusters`:
 `k8s_provider`: discovery, the k8s provider's status, discover, entry and refresh, port-forward, `k8s://` via, mutual TLS from `k8s-secret:` references, the Schema Registry through the
 tunnel). It installs k3d v5.9.0 (release binary, SHA-256 checked) and creates the cluster with
 `crates/kaf-k8s/tests/k3d/setup.sh` (node image `rancher/k3s:v1.32.5-k3s1` via `KAF_TEST_K3S_IMAGE`; a 3-broker

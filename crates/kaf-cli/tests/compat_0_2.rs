@@ -195,6 +195,8 @@ fn rows() -> Vec<Row> {
         row(nw, "schemas", "schemas, schema ...", New, "Schema Registry management (RFC 0005).", vec![Cmd("schemas"), Cmd("schema ls")]),
         row(nw, "topic truncate", "topic truncate, partition-for, partition-check", New, "DeleteRecords with a plan; RFC 0006 partition tools.", vec![Cmd("topic truncate"), Cmd("topic partition-for"), Cmd("topic partition-check")]),
         row(nw, "config", "config add, edit, view", New, "Onboarding wizard, editor and redacted view.", vec![Cmd("config add"), Cmd("config edit"), Cmd("config view")]),
+        row(nw, "clusters", "clusters [ls], discover, import, add, edit, rename, remove, use, sync", New, "Cluster management (RFC 0011). `clusters add`, `use` and `remove` run the code of `config add`/`add-cluster`, `use-cluster` and `remove-cluster`, which stay.", vec![Cmd("clusters"), Cmd("clusters ls"), Cmd("clusters discover"), Cmd("clusters import"), Cmd("clusters add"), Cmd("clusters edit"), Cmd("clusters rename"), Cmd("clusters remove"), Cmd("clusters use"), Cmd("clusters sync"), Test("clusters_aliases")]),
+        row(nw, "provider", "provider ls, add k8s, status, edit, remove", New, "Cluster providers (RFC 0011); a kube context acts as one without setup. `remove` confirms like `remove-cluster`.", vec![Cmd("provider ls"), Cmd("provider add k8s"), Cmd("provider status"), Cmd("provider edit"), Cmd("provider remove")]),
         row(nw, "kaf", "--via, --kube-context, --kube-namespace, --no-headers, --color, -o/--output, -y/--yes", New, "Global flags (RFC 0002); `--no-headers` was per command in 0.2.", vec![Flags("", &["--via", "--kube-context", "--kube-namespace", "--no-headers", "--color", "-o", "-y"])]),
     ]
 }
@@ -865,6 +867,208 @@ fn config_lifecycle() {
     assert!(!ok(&["config", "get-clusters"]).contains("one.invalid"));
     let r = sb.run(&["config", "use-cluster", "one"], b"");
     assert!(!r.ok() && r.err.contains("one"), "{}", r.err);
+}
+
+/// RFC 0011 "Compatibility": the `config` spellings and their `clusters`
+/// equivalents produce the same config and the same messages.
+#[test]
+fn clusters_aliases() {
+    let old = Sandbox::new(None);
+    let new = Sandbox::new(None);
+    let same = |a: &[&str], b: &[&str]| {
+        let (ra, rb) = (old.run(a, b""), new.run(b, b""));
+        assert_eq!(
+            (ra.code, &ra.out, &ra.err),
+            (rb.code, &rb.out, &rb.err),
+            "{a:?} vs {b:?}"
+        );
+        let read = |sb: &Sandbox| std::fs::read_to_string(sb.config()).unwrap_or_default();
+        assert_eq!(read(&old), read(&new), "{a:?} vs {b:?}");
+        ra
+    };
+    let r = same(
+        &[
+            "config",
+            "add-cluster",
+            "one",
+            "-b",
+            "one.invalid:9092",
+            "--no-check",
+        ],
+        &[
+            "clusters",
+            "add",
+            "one",
+            "-b",
+            "one.invalid:9092",
+            "--no-check",
+        ],
+    );
+    assert!(
+        r.ok() && r.err.contains("Added cluster \"one\" and made it current."),
+        "{}",
+        r.err
+    );
+    same(
+        &[
+            "config",
+            "add-cluster",
+            "two",
+            "-b",
+            "two.invalid:9092",
+            "--no-check",
+            "--use-it",
+        ],
+        &[
+            "clusters",
+            "add",
+            "two",
+            "-b",
+            "two.invalid:9092",
+            "--no-check",
+            "--use-it",
+        ],
+    );
+    let r = same(
+        &["config", "add-cluster", "two", "-b", "x:1", "--no-check"],
+        &["clusters", "add", "two", "-b", "x:1", "--no-check"],
+    );
+    assert!(!r.ok() && r.err.contains("already exists"), "{}", r.err);
+    same(
+        &["config", "use-cluster", "one"],
+        &["clusters", "use", "one"],
+    );
+    same(
+        &["config", "use-cluster", "nope"],
+        &["clusters", "use", "nope"],
+    );
+    let r = same(
+        &["config", "remove-cluster", "two"],
+        &["clusters", "remove", "two"],
+    );
+    assert!(!r.ok() && r.err.contains("confirmation"), "{}", r.err);
+    same(
+        &["config", "remove-cluster", "two", "--noconfirm"],
+        &["clusters", "remove", "two", "-y"],
+    );
+    same(
+        &["config", "remove-cluster", "two", "-y"],
+        &["clusters", "rm", "two", "-y"],
+    );
+    same(
+        &["config", "add-cluster", "three", "-b", "x:1", "--no-check"],
+        &["clusters", "add", "three", "-b", "x:1", "--no-check"],
+    );
+    let r = same(
+        &["config", "remove-cluster", "three", "-y"],
+        &["clusters", "rm", "three", "-y"],
+    );
+    assert!(
+        r.ok() && r.err.contains("Removed cluster \"three\""),
+        "{}",
+        r.err
+    );
+    let r = same(&["config", "add"], &["clusters", "add"]);
+    assert!(!r.ok() && r.err.contains("needs a terminal"), "{}", r.err);
+
+    let names = |out: &str| -> Vec<String> {
+        serde_json::from_str::<Vec<Value>>(out)
+            .expect("json")
+            .iter()
+            .map(|r| s(r, "name"))
+            .collect()
+    };
+    let listed = new.run(&["clusters", "-o", "json"], b"");
+    let got = old.run(&["config", "get-clusters", "-o", "json"], b"");
+    assert_eq!(names(&listed.out), names(&got.out));
+    assert_eq!(new.run(&["clusters", "ls", "-o", "name"], b"").out, "one\n");
+    // `config ls` / `select-cluster` list off a terminal, like `clusters`.
+    for sub in ["ls", "select-cluster"] {
+        let r = old.run(&["config", sub, "-o", "json"], b"");
+        assert_eq!(names(&r.out), names(&listed.out), "config {sub}");
+    }
+    // `config add generic` and `clusters add NAME -b` save the same brokers and auth.
+    let g = old.run(
+        &[
+            "config",
+            "add",
+            "generic",
+            "g",
+            "--bootstrap",
+            "g:9093",
+            "--username",
+            "u",
+            "--password",
+            "p",
+            "--no-check",
+            "--secret-store",
+            "inline",
+        ],
+        b"",
+    );
+    let c = new.run(
+        &[
+            "clusters",
+            "add",
+            "g",
+            "-b",
+            "g:9093",
+            "--username",
+            "u",
+            "--password",
+            "p",
+            "--no-check",
+            "--secret-store",
+            "inline",
+        ],
+        b"",
+    );
+    assert!(g.ok() && c.ok(), "{} / {}", g.err, c.err);
+    let entry = |sb: &Sandbox| {
+        let v: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(sb.config()).unwrap()).unwrap();
+        let g = v["clusters"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "g")
+            .unwrap()
+            .clone();
+        (
+            g["brokers"].clone(),
+            g["SASL"].clone(),
+            g["security-protocol"].clone(),
+        )
+    };
+    assert_eq!(entry(&old), entry(&new));
+    // `k8s ls` / `config add k8s` and `clusters discover` / `import` report the same unreachable context.
+    let kube = old.dir.path().join("kubeconfig");
+    std::fs::write(&kube, "apiVersion: v1\nkind: Config\nclusters: [{name: d, cluster: {server: 'https://127.0.0.1:1'}}]\nusers: [{name: u, user: {token: x}}]\ncontexts: [{name: dead, context: {cluster: d, user: u, namespace: kafka}}]\ncurrent-context: dead\n").unwrap();
+    let with_kube = |args: &[&str]| {
+        let mut c = old.command(args);
+        c.env("KUBECONFIG", &kube);
+        run_command(c, b"")
+    };
+    for (a, b) in [
+        (
+            &["k8s", "ls", "-A"][..],
+            &["clusters", "discover", "dead"][..],
+        ),
+        (
+            &["config", "add", "k8s", "kafka/x"][..],
+            &["clusters", "import", "dead", "kafka/x"][..],
+        ),
+    ] {
+        let (ra, rb) = (with_kube(a), with_kube(b));
+        assert!(!ra.ok() && !rb.ok(), "{a:?} / {b:?}");
+        for r in [&ra, &rb] {
+            assert!(
+                r.err.contains("cannot reach the Kubernetes API server"),
+                "{}",
+                r.err
+            );
+        }
+    }
 }
 
 #[test]

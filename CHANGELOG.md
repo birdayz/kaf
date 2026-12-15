@@ -6,6 +6,13 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
+### Added
+
+- **Cluster providers** (RFC 0011): `kaf provider ls|add k8s|status|edit|remove` and
+  `kaf clusters [ls]|discover|import|add|edit|rename|remove|use|sync`. A kube context is a
+  provider; imported entries keep a `source:` link and `clusters sync` refreshes them. The
+  `config` spellings stay.
+
 ## [1.0.0] - 2026-12-14
 
 kaf 1.0 is the first stable release. The CLI, terminal UI, desktop app and MCP server

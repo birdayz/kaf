@@ -224,7 +224,11 @@ pub async fn use_discovered(
         .map(|(ns, _)| ns.to_string());
     let kube =
         KubeContext::connect(kube_context, ns_from_name.as_deref().or(kube_namespace)).await?;
-    let found = kaf_k8s::discover(&kube, &Scope::Namespace(kube.namespace().to_string())).await?;
+    let found = kaf_core::provider::k8s::discover_in(
+        &kube,
+        &[Scope::Namespace(kube.namespace().to_string())],
+    )
+    .await?;
     let mut warnings = found.warnings.clone();
     warnings.dedup();
     for w in &warnings {

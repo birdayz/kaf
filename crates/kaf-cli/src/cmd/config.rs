@@ -18,22 +18,22 @@ use crate::output::{Cell, Column, Style, Table};
 
 #[derive(Subcommand)]
 pub enum ConfigCmd {
-    /// List clusters in the config
+    /// List clusters in the config (also: kaf clusters)
     GetClusters,
-    /// Pick the current cluster interactively (lists clusters when not on a terminal)
+    /// Pick the current cluster interactively (lists clusters when not on a terminal; also: kaf clusters)
     #[command(visible_alias = "ls")]
     SelectCluster,
     /// Print the current cluster
     CurrentContext,
-    /// Set the current cluster
+    /// Set the current cluster (also: kaf clusters use)
     UseCluster { name: String },
-    /// Add a cluster: interactive wizard, or `add PROVIDER NAME ...` for scripts
+    /// Add a cluster: interactive wizard, or `add PROVIDER NAME ...` for scripts (also: kaf clusters add, kaf clusters import)
     Add(Box<AddCmd>),
-    /// Add a cluster by brokers (-b) and optional auth flags
+    /// Add a cluster by brokers (-b) and optional auth flags (also: kaf clusters add NAME)
     AddCluster(Box<AddCluster>),
     /// Add an Azure Event Hubs namespace
     AddEventhub(Box<AddEventhub>),
-    /// Remove a cluster (and the secrets kaf stored for it in the OS keychain)
+    /// Remove a cluster (and the secrets kaf stored for it in the OS keychain; also: kaf clusters remove)
     RemoveCluster { name: String },
     /// Import clusters from Confluent Cloud, rpk or client.properties
     #[command(subcommand)]
@@ -142,53 +142,21 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
             println!("{}", ctx.config.current_cluster);
             Ok(())
         }
-        ConfigCmd::UseCluster { name } => {
-            ctx.config.use_cluster(&name)?;
-            ctx.config.save(&ctx.config_path)?;
-            eprintln!("Switched to cluster {name:?}.");
-            Ok(())
-        }
+        ConfigCmd::UseCluster { name } => use_cluster(ctx, &name),
         ConfigCmd::Add(a) => match a.provider {
             Some(p) => add::provider(ctx, p).await,
             None => wizard::run(ctx, &a.common).await,
         },
         ConfigCmd::AddCluster(a) => {
             let a = *a;
-            let brokers =
-                ctx.overrides.brokers.clone().ok_or_else(|| {
-                    anyhow::anyhow!("--brokers is required, e.g. -b localhost:9092")
-                })?;
-            let mut cluster = Cluster {
-                name: a.name.clone(),
-                brokers,
-                schema_registry_url: a.schema_registry.unwrap_or_default(),
-                ..Default::default()
-            };
-            a.auth.apply(&mut cluster);
-            add::add(ctx, cluster, &a.common, &[], a.use_it).await
+            add_cluster(ctx, a.name, a.schema_registry, a.use_it, a.auth, &a.common).await
         }
         ConfigCmd::AddEventhub(a) => {
             let mut cluster = onboarding::eventhubs(&a.name, &a.eh_connstring)?;
             cluster.schema_registry_url = a.schema_registry.unwrap_or_default();
             add::add(ctx, cluster, &a.common, &[], false).await
         }
-        ConfigCmd::RemoveCluster { name } => {
-            // Confirm before anything changes: the keychain secrets may be the
-            // only copy of a password (-y/--yes, alias --noconfirm, skips).
-            let Some(existing) = ctx.config.cluster(&name) else {
-                bail!("cluster {name:?} not found in config; run `kaf config get-clusters`");
-            };
-            let question = remove_question(&name, existing);
-            if !crate::confirm::confirm(&question, ctx.yes)? {
-                eprintln!("Cancelled; nothing was removed.");
-                return Ok(());
-            }
-            let removed = ctx.config.remove_cluster(&name)?;
-            ctx.config.save(&ctx.config_path)?;
-            eprintln!("Removed cluster {name:?}.");
-            remove_keyring_secrets(ctx, &removed);
-            Ok(())
-        }
+        ConfigCmd::RemoveCluster { name } => remove_cluster(ctx, &name),
         ConfigCmd::Import(c) => add::import(ctx, *c).await,
         ConfigCmd::Edit => edit(ctx),
         ConfigCmd::DetectSr(a) => detect_sr(ctx, a).await,
@@ -197,6 +165,62 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// `config use-cluster` and `clusters use`.
+pub fn use_cluster(ctx: &mut Ctx, name: &str) -> anyhow::Result<()> {
+    ctx.config.use_cluster(name)?;
+    ctx.config.save(&ctx.config_path)?;
+    eprintln!("Switched to cluster {name:?}.");
+    Ok(())
+}
+
+/// `config add-cluster` and `clusters add NAME`: brokers from -b.
+pub async fn add_cluster(
+    ctx: &mut Ctx,
+    name: String,
+    schema_registry: Option<String>,
+    use_it: bool,
+    auth: AuthArgs,
+    common: &AddCommon,
+) -> anyhow::Result<()> {
+    let brokers = ctx
+        .overrides
+        .brokers
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("--brokers is required, e.g. -b localhost:9092"))?;
+    let mut cluster = Cluster {
+        name,
+        brokers,
+        schema_registry_url: schema_registry.unwrap_or_default(),
+        ..Default::default()
+    };
+    auth.apply(&mut cluster);
+    add::add(ctx, cluster, common, &[], use_it).await
+}
+
+/// `config add` without a provider and `clusters add` without a name.
+pub async fn wizard(ctx: &mut Ctx, common: &AddCommon) -> anyhow::Result<()> {
+    wizard::run(ctx, common).await
+}
+
+/// `config remove-cluster` and `clusters remove`.
+pub fn remove_cluster(ctx: &mut Ctx, name: &str) -> anyhow::Result<()> {
+    // Confirm before anything changes: the keychain secrets may be the
+    // only copy of a password (-y/--yes, alias --noconfirm, skips).
+    let Some(existing) = ctx.config.cluster(name) else {
+        bail!("cluster {name:?} not found in config; run `kaf config get-clusters`");
+    };
+    let question = remove_question(name, existing);
+    if !crate::confirm::confirm(&question, ctx.yes)? {
+        eprintln!("Cancelled; nothing was removed.");
+        return Ok(());
+    }
+    let removed = ctx.config.remove_cluster(name)?;
+    ctx.config.save(&ctx.config_path)?;
+    eprintln!("Removed cluster {name:?}.");
+    remove_keyring_secrets(ctx, &removed);
+    Ok(())
 }
 
 /// The confirmation question of `remove-cluster`; names the keychain entries
@@ -214,8 +238,13 @@ fn remove_question(name: &str, cluster: &Cluster) -> String {
     }
 }
 
-fn remove_keyring_secrets(ctx: &Ctx, removed: &Cluster) {
-    for r in onboarding::owned_keyring_refs(removed) {
+pub fn remove_keyring_secrets(ctx: &Ctx, removed: &Cluster) {
+    delete_keyring(ctx, onboarding::owned_keyring_refs(removed));
+}
+
+/// Deletes keychain entries and says which; failures are warnings.
+pub fn delete_keyring(ctx: &Ctx, refs: impl IntoIterator<Item = secret::KeyringRef>) {
+    for r in refs {
         match secret::keyring_delete(&r) {
             Ok(true) => eprintln!("Deleted {} from the OS keychain.", r.reference()),
             Ok(false) => {}
@@ -453,7 +482,7 @@ fn edit(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
 }
 
-fn editor_command(editor: &str, file: &std::path::Path) -> std::process::Command {
+pub fn editor_command(editor: &str, file: &std::path::Path) -> std::process::Command {
     // $EDITOR may contain arguments ("code --wait").
     #[cfg(unix)]
     {
