@@ -381,6 +381,72 @@ fn msk(name: &str, warnings: &mut Vec<String>) -> anyhow::Result<Cluster> {
     )?)
 }
 
+trait OauthPrompt {
+    fn required(&self, prompt: &str) -> anyhow::Result<String>;
+    fn secret(&self, prompt: &str) -> anyhow::Result<String>;
+    fn optional(&self, prompt: &str) -> anyhow::Result<Option<String>>;
+}
+
+struct TerminalPrompt;
+
+impl OauthPrompt for TerminalPrompt {
+    fn required(&self, prompt: &str) -> anyhow::Result<String> {
+        required(prompt)
+    }
+
+    fn secret(&self, prompt: &str) -> anyhow::Result<String> {
+        secret(prompt)
+    }
+
+    fn optional(&self, prompt: &str) -> anyhow::Result<Option<String>> {
+        optional(prompt)
+    }
+}
+
+fn oauthbearer_sasl(p: &impl OauthPrompt) -> anyhow::Result<Sasl> {
+    Ok(Sasl {
+        mechanism: "OAUTHBEARER".into(),
+        token_url: p.required("Token endpoint URL (https://...)")?,
+        client_id: p.required("Client ID")?,
+        client_secret: p.secret("Client secret")?,
+        audience: p
+            .optional("Audience (optional, required by some providers)")?
+            .unwrap_or_default(),
+        scopes: p
+            .optional("Scopes (optional, space-separated)")?
+            .map(|s| s.split_whitespace().map(String::from).collect())
+            .unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+fn generic_sasl(
+    mechanism: &str,
+    p: &impl OauthPrompt,
+) -> anyhow::Result<(Option<Sasl>, Option<String>)> {
+    const NONE: &str = "None";
+    let sasl = match mechanism {
+        NONE => None,
+        "OAUTHBEARER" => Some(oauthbearer_sasl(p)?),
+        "AWS_MSK_IAM" => Some(Sasl {
+            mechanism: mechanism.into(),
+            ..Default::default()
+        }),
+        _ => Some(Sasl {
+            mechanism: mechanism.into(),
+            username: p.required("Username")?,
+            password: p.secret("Password")?,
+            ..Default::default()
+        }),
+    };
+    let aws_profile = if mechanism == "AWS_MSK_IAM" {
+        p.optional("AWS profile (optional)")?
+    } else {
+        None
+    };
+    Ok((sasl, aws_profile))
+}
+
 fn generic(name: &str) -> anyhow::Result<Cluster> {
     let brokers = brokers("Bootstrap servers", None)?;
     let tls = Confirm::new("Use TLS?").with_default(true).prompt()?;
@@ -403,37 +469,14 @@ fn generic(name: &str) -> anyhow::Result<Cluster> {
         brokers,
         ..Default::default()
     };
-    c.sasl = match mechanism {
-        NONE => None,
-        "OAUTHBEARER" => Some(Sasl {
-            mechanism: mechanism.into(),
-            token_url: required("Token endpoint URL (https://...)")?,
-            client_id: required("Client ID")?,
-            client_secret: secret("Client secret")?,
-            scopes: optional("Scopes (optional, space-separated)")?
-                .map(|s| s.split_whitespace().map(String::from).collect())
-                .unwrap_or_default(),
+    let (sasl, aws_profile) = generic_sasl(mechanism, &TerminalPrompt)?;
+    c.sasl = sasl;
+    if let Some(profile) = aws_profile {
+        c.aws = Some(Aws {
+            profile: Some(profile),
             ..Default::default()
-        }),
-        "AWS_MSK_IAM" => {
-            if let Some(profile) = optional("AWS profile (optional)")? {
-                c.aws = Some(Aws {
-                    profile: Some(profile),
-                    ..Default::default()
-                });
-            }
-            Some(Sasl {
-                mechanism: mechanism.into(),
-                ..Default::default()
-            })
-        }
-        _ => Some(Sasl {
-            mechanism: mechanism.into(),
-            username: required("Username")?,
-            password: secret("Password")?,
-            ..Default::default()
-        }),
-    };
+        });
+    }
     if tls {
         let cafile = optional("CA certificate (PEM, optional; default: OS trust store)")?
             .unwrap_or_default();
@@ -629,4 +672,112 @@ async fn kubernetes(ctx: &Ctx) -> anyhow::Result<(Cluster, Vec<String>)> {
         crate::cmd::k8s::linked_entry(ctx, cluster, listener, &context, Some(&name), &creds)?;
     crate::cmd::k8s::check_rbac(&kube, cluster, &entry.cluster).await?;
     Ok((entry.cluster, entry.notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FakePrompt {
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl OauthPrompt for FakePrompt {
+        fn required(&self, prompt: &str) -> anyhow::Result<String> {
+            Ok(match prompt {
+                "Token endpoint URL (https://...)" => "https://idp/token",
+                "Client ID" => "cid",
+                other => panic!("unexpected required prompt {other:?}"),
+            }
+            .into())
+        }
+
+        fn secret(&self, prompt: &str) -> anyhow::Result<String> {
+            assert_eq!(prompt, "Client secret");
+            Ok("secret".into())
+        }
+
+        fn optional(&self, prompt: &str) -> anyhow::Result<Option<String>> {
+            self.asked.borrow_mut().push(prompt.to_string());
+            Ok(match prompt {
+                "Audience (optional, required by some providers)" => {
+                    Some("cloudv2-production.redpanda.cloud".into())
+                }
+                "Scopes (optional, space-separated)" => Some("kafka:read kafka:write".into()),
+                "AWS profile (optional)" => Some("data-prod".into()),
+                other => panic!("unexpected optional prompt {other:?}"),
+            })
+        }
+    }
+
+    #[test]
+    fn generic_oauthbearer_asks_for_the_audience_and_stores_it() {
+        let prompt = FakePrompt::default();
+        let (sasl, aws_profile) = generic_sasl("OAUTHBEARER", &prompt).unwrap();
+        assert!(aws_profile.is_none());
+        assert_eq!(
+            *prompt.asked.borrow(),
+            [
+                "Audience (optional, required by some providers)",
+                "Scopes (optional, space-separated)"
+            ]
+            .map(String::from)
+        );
+        let s = sasl.unwrap();
+        assert_eq!(s.mechanism, "OAUTHBEARER");
+        assert_eq!(s.audience, "cloudv2-production.redpanda.cloud");
+        assert_eq!(s.scopes, vec!["kafka:read", "kafka:write"]);
+    }
+
+    #[test]
+    fn generic_oauthbearer_without_an_audience_leaves_it_empty() {
+        struct NoAudience;
+        impl OauthPrompt for NoAudience {
+            fn required(&self, prompt: &str) -> anyhow::Result<String> {
+                match prompt {
+                    "Token endpoint URL (https://...)" => Ok("https://idp/token".into()),
+                    "Client ID" => Ok("cid".into()),
+                    other => panic!("unexpected required prompt {other:?}"),
+                }
+            }
+            fn secret(&self, _: &str) -> anyhow::Result<String> {
+                Ok("secret".into())
+            }
+            fn optional(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+        }
+        let (sasl, _) = generic_sasl("OAUTHBEARER", &NoAudience).unwrap();
+        let s = sasl.unwrap();
+        assert!(s.audience.is_empty());
+        assert!(s.scopes.is_empty());
+    }
+
+    #[test]
+    fn generic_other_mechanisms_keep_their_prompts() {
+        let (sasl, aws_profile) = generic_sasl("AWS_MSK_IAM", &FakePrompt::default()).unwrap();
+        assert_eq!(sasl.unwrap().mechanism, "AWS_MSK_IAM");
+        assert_eq!(aws_profile.as_deref(), Some("data-prod"));
+
+        struct Plain;
+        impl OauthPrompt for Plain {
+            fn required(&self, prompt: &str) -> anyhow::Result<String> {
+                match prompt {
+                    "Username" => Ok("u".into()),
+                    other => panic!("unexpected required prompt {other:?}"),
+                }
+            }
+            fn secret(&self, _: &str) -> anyhow::Result<String> {
+                Ok("p".into())
+            }
+            fn optional(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+        }
+        let (sasl, _) = generic_sasl("PLAIN", &Plain).unwrap();
+        let s = sasl.unwrap();
+        assert_eq!((s.username.as_str(), s.password.as_str()), ("u", "p"));
+        assert!(generic_sasl("None", &Plain).unwrap().0.is_none());
+    }
 }

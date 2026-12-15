@@ -29,6 +29,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 kaf-testkit.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

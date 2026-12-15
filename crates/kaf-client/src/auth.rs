@@ -101,25 +101,36 @@ fn tls_config(t: &TlsSpec) -> Result<TlsConfig> {
 /// fetches a new one before it expires; every connection authenticates with a
 /// fresh token, and brokers re-authenticate sessions (KIP-368) (audit S4).
 fn oidc_auth(o: &OidcSpec, spec: &ConnectSpec) -> Result<AuthConfig> {
+    Ok(AuthConfig::sasl_oauthbearer_provider(oidc_provider(
+        o,
+        spec.timeout.min(OIDC_REQUEST_TIMEOUT),
+        TokenEndpointTrust::NativeRoots,
+    )?))
+}
+
+enum TokenEndpointTrust {
+    NativeRoots,
+    #[cfg(test)]
+    CaPem(&'static [u8]),
+}
+
+fn oidc_provider(
+    o: &OidcSpec,
+    request_timeout: std::time::Duration,
+    trust: TokenEndpointTrust,
+) -> Result<impl CredentialProvider<OAuthBearerToken> + 'static> {
     let config_err = |m: String| Error::Config(format!("OAUTHBEARER: {m}"));
     if o.token_url.is_empty() || o.client_id.is_empty() {
         return Err(config_err(
             "client credentials need tokenURL, clientID and clientSecret".into(),
         ));
     }
-    let mut b = OidcTokenProvider::builder(o.token_url.clone())
-        .credentials(ClientCredentials::secret(
-            o.client_id.clone(),
-            o.client_secret.clone(),
-        ))
-        .request_timeout(spec.timeout.min(OIDC_REQUEST_TIMEOUT))
-        .native_roots();
-    if !o.scopes.is_empty() {
-        b = b.scope(o.scopes.join(" "));
-    }
-    for (k, v) in &o.extensions {
-        b = b.sasl_extension(k.clone(), v.clone());
-    }
+    let b = oidc_builder(o, request_timeout);
+    let b = match trust {
+        TokenEndpointTrust::NativeRoots => b.native_roots(),
+        #[cfg(test)]
+        TokenEndpointTrust::CaPem(pem) => b.ca_cert_pem(pem),
+    };
     // Neither builder nor runtime errors may carry the token URL (it can hold
     // userinfo or a query with credentials) or the provider's response detail.
     let provider = b.build().map_err(|e| {
@@ -128,10 +139,29 @@ fn oidc_auth(o: &OidcSpec, spec: &ConnectSpec) -> Result<AuthConfig> {
             sanitize_oidc_error(e, &o.token_url)
         ))
     })?;
-    Ok(AuthConfig::sasl_oauthbearer_provider(sanitized(
-        provider,
-        o.token_url.clone(),
-    )))
+    Ok(sanitized(provider, o.token_url.clone()))
+}
+
+fn oidc_builder(
+    o: &OidcSpec,
+    request_timeout: std::time::Duration,
+) -> krafka::auth::oidc::OidcTokenProviderBuilder {
+    let mut b = OidcTokenProvider::builder(o.token_url.clone())
+        .credentials(ClientCredentials::secret(
+            o.client_id.clone(),
+            o.client_secret.clone(),
+        ))
+        .request_timeout(request_timeout);
+    if !o.scopes.is_empty() {
+        b = b.scope(o.scopes.join(" "));
+    }
+    if let Some(audience) = o.audience.as_deref().filter(|a| !a.is_empty()) {
+        b = b.form_parameter("audience", audience);
+    }
+    for (k, v) in &o.extensions {
+        b = b.sasl_extension(k.clone(), v.clone());
+    }
+    b
 }
 
 /// OAUTHBEARER with a token from `source` per connection; the token's expiry
@@ -198,7 +228,9 @@ fn sanitize_oidc_error(e: KrafkaError, token_url: &str) -> KrafkaError {
     };
     if let Some(status) = http_status(&text) {
         let hint = match status {
-            400 | 401 | 403 => " (check clientID, clientSecret, scopes and tokenURL)",
+            400 | 401 | 403 => {
+                " (check clientID, clientSecret, scopes, tokenURL and, if required by the provider, audience)"
+            }
             404 => " (check tokenURL)",
             _ => "",
         };
@@ -376,6 +408,7 @@ mod tests {
             client_secret: "secret".into(),
             scopes: vec!["a".into(), "b".into()],
             extensions: vec![("logicalCluster".into(), "lkc-1".into())],
+            ..Default::default()
         };
         let auth = auth_config(&spec(
             SecurityProtocol::SaslSsl,
@@ -447,6 +480,199 @@ mod tests {
         );
     }
 
+    fn krafka_testdata(name: &str) -> String {
+        format!(
+            "{}/../../vendor/krafka/src/auth/testdata/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    /// One HTTPS token endpoint that captures the form body it receives.
+    ///
+    /// Every wait is bounded; a client that never connects, never finishes the
+    /// handshake or never sends the request fails the test instead of hanging.
+    ///
+    /// The provider is named explicitly: a workspace build can link both rustls
+    /// backends (the AWS SDK brings aws-lc-rs next to ring), and the process
+    /// default would then panic on an ambiguous choice.
+    #[allow(deprecated)]
+    async fn capture_token_request() -> (
+        String,
+        tokio::sync::oneshot::Receiver<std::result::Result<String, String>>,
+    ) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs = CertificateDer::pem_file_iter(krafka_testdata("server.pem"))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(krafka_testdata("server.key")).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tx.send(capture_form(&acceptor, &listener).await).ok();
+        });
+        (format!("https://127.0.0.1:{port}/token"), rx)
+    }
+
+    async fn capture_form(
+        acceptor: &tokio_rustls::TlsAcceptor,
+        listener: &tokio::net::TcpListener,
+    ) -> std::result::Result<String, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let request = async {
+            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut tls = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            let (body_start, len) = loop {
+                let n = tls.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("connection closed before the request headers".into());
+                }
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]);
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .ok_or("no Content-Length header")?;
+                    break (end + 4, len);
+                }
+            };
+            while request.len() < body_start + len {
+                let n = tls.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("connection closed before the request body".into());
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let form = String::from_utf8(request[body_start..body_start + len].to_vec())
+                .map_err(|e| e.to_string())?;
+            let body = r#"{"access_token":"tok","expires_in":60}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(response.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(form)
+        };
+        tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .map_err(|_| "timed out waiting for the token request".to_string())?
+    }
+
+    fn form_fields(form: &str) -> Vec<(String, String)> {
+        let decode = |v: &str| {
+            let v = v.replace('+', " ");
+            let bytes = v.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && let Ok(hex) = u8::from_str_radix(&v[i + 1..i + 3], 16)
+                {
+                    out.push(hex);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        };
+        form.split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (decode(k), decode(v)))
+            .collect()
+    }
+
+    fn one(fields: &[(String, String)], key: &str) -> String {
+        let values: Vec<_> = fields
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(values.len(), 1, "expected exactly one {key:?}: {fields:?}");
+        values[0].into()
+    }
+
+    async fn token_request_form(o: OidcSpec) -> Vec<(String, String)> {
+        let (endpoint, request) = capture_token_request().await;
+        let o = OidcSpec {
+            token_url: endpoint,
+            ..o
+        };
+        let provider = oidc_provider(
+            &o,
+            Duration::from_secs(5),
+            TokenEndpointTrust::CaPem(include_bytes!(
+                "../../../vendor/krafka/src/auth/testdata/ca.pem"
+            )),
+        )
+        .unwrap();
+        provider.credentials().await.unwrap();
+        let form = request.await.unwrap().unwrap();
+        form_fields(&form)
+    }
+
+    #[tokio::test]
+    async fn oauth_audience_is_a_token_request_form_parameter() {
+        let fields = token_request_form(OidcSpec {
+            client_id: "id".into(),
+            client_secret: "secret".into(),
+            scopes: vec!["kafka".into()],
+            audience: Some("cloudv2-production.redpanda.cloud".into()),
+            extensions: vec![("logicalCluster".into(), "lkc-1".into())],
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(one(&fields, "grant_type"), "client_credentials");
+        assert_eq!(
+            one(&fields, "audience"),
+            "cloudv2-production.redpanda.cloud"
+        );
+        assert_eq!(one(&fields, "scope"), "kafka");
+        // SASL extensions are for Kafka, not the identity provider.
+        assert!(
+            !fields.iter().any(|(k, _)| k == "logicalCluster"),
+            "{fields:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_without_audience_omits_the_form_parameter() {
+        for audience in [None, Some(String::new())] {
+            let fields = token_request_form(OidcSpec {
+                client_id: "id".into(),
+                client_secret: "secret".into(),
+                audience,
+                ..Default::default()
+            })
+            .await;
+            assert!(!fields.iter().any(|(k, _)| k == "audience"), "{fields:?}");
+        }
+    }
+
     #[tokio::test]
     async fn oauth_rejects_plain_http_and_missing_fields() {
         for url in ["http://idp/token", "https//typo/token", ""] {
@@ -488,6 +714,7 @@ mod tests {
         ))
         .await;
         assert!(e.contains("HTTP 401"), "{e}");
+        assert!(e.contains("audience"), "{e}");
         for leaked in [
             "hunter2",
             "s3cr3t",

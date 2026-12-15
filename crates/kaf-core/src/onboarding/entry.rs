@@ -18,6 +18,8 @@ pub struct AuthInput {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub token_url: Option<String>,
+    /// OAuth audience of the client credentials token request.
+    pub audience: Option<String>,
     pub scopes: Vec<String>,
     pub ca_file: Option<String>,
     pub client_cert: Option<String>,
@@ -73,6 +75,7 @@ impl AuthInput {
                 client_id: self.client_id.unwrap_or_default(),
                 client_secret: self.client_secret.unwrap_or_default(),
                 token_url: self.token_url.unwrap_or_default(),
+                audience: self.audience.unwrap_or_default(),
                 scopes: self.scopes,
                 ..Default::default()
             });

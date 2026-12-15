@@ -254,6 +254,10 @@ pub struct Sasl {
     pub client_secret: String,
     #[serde(rename = "tokenURL", default, skip_serializing_if = "String::is_empty")]
     pub token_url: String,
+    /// OAuth 2.0 audience for the OAUTHBEARER client credentials grant.
+    /// Sent as the `audience` form parameter of the token request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audience: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -478,6 +482,7 @@ impl std::fmt::Debug for Sasl {
             .field("client_id", &self.client_id)
             .field("client_secret", &redacted(&self.client_secret))
             .field("token_url", &redact_url_text(&self.token_url))
+            .field("audience", &self.audience)
             .field("scopes", &self.scopes)
             .field("token", &redacted(&self.token))
             .field("extensions", &self.extensions.keys().collect::<Vec<_>>())
@@ -791,6 +796,7 @@ clusters:
     password: p
     clientID: cid
     tokenURL: https://t
+    audience: cloudv2-production.redpanda.cloud
     scopes: [s1]
     version: 1
   TLS:
@@ -822,9 +828,15 @@ clusters:
             (
                 sasl.mechanism.as_str(),
                 sasl.client_id.as_str(),
-                sasl.version
+                sasl.version,
+                sasl.audience.as_str()
             ),
-            ("SCRAM-SHA-512", "cid", Some(1))
+            (
+                "SCRAM-SHA-512",
+                "cid",
+                Some(1),
+                "cloudv2-production.redpanda.cloud"
+            )
         );
         assert_eq!(p.tls.as_ref().unwrap().cafile, "/ca.pem");
         assert_eq!(
