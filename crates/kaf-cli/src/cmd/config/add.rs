@@ -2,22 +2,19 @@
 //! (RFC 0002 "Onboarding").
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use kaf_core::config::{Aws, Cluster, Sasl, Tls};
+use kaf_core::config::Cluster;
 use kaf_core::onboarding::{
-    self, ConfluentInput, Imported, MskAuth, MskInput, RedpandaInput, SecretStore, Stored,
+    self, AddError, AddFailure, AddOptions, AddReport, AuthInput, CheckError, ConfluentInput,
+    ConfluentOverrides, ImportEntry, ImportFailure, Imported, MskAuth, MskInput, RedpandaInput,
+    SecretStore, Skip, Stored,
 };
-use kaf_core::profile::Profile;
-use kaf_core::sr_probe::{self, Detected, DetectedAuth, ProbeOptions};
+use kaf_core::sr_probe::{Detected, DetectedAuth, ProbeOptions};
 
 use crate::Ctx;
 use crate::output::Style;
-
-/// How long the post-add connectivity check may take.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Flags shared by every command that adds clusters.
 #[derive(Args, Clone, Default)]
@@ -34,6 +31,17 @@ pub struct AddCommon {
     /// Don't look for a Schema Registry next to the brokers when none is given
     #[arg(long)]
     pub no_sr_probe: bool,
+}
+
+impl AddCommon {
+    fn options(&self, select: bool) -> AddOptions {
+        AddOptions {
+            force: self.force,
+            select,
+            secret_store: self.secret_store.into(),
+            probe: (!self.no_sr_probe).then(probe_options),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -107,66 +115,24 @@ pub struct AuthArgs {
 impl AuthArgs {
     /// Applies the flags to a cluster entry.
     pub fn apply(self, c: &mut Cluster) {
-        let tls = Tls {
-            cafile: self.ca_file.unwrap_or_default(),
-            clientfile: self.client_cert.unwrap_or_default(),
-            clientkeyfile: self.client_key.unwrap_or_default(),
+        AuthInput {
+            security_protocol: self.security_protocol,
+            sasl_mechanism: self.sasl_mechanism,
+            username: self.username,
+            password: self.password,
+            token: self.token,
+            client_id: self.client_id,
+            client_secret: self.client_secret,
+            token_url: self.token_url,
+            scopes: self.scopes,
+            ca_file: self.ca_file,
+            client_cert: self.client_cert,
+            client_key: self.client_key,
             insecure: self.insecure,
-            ..Default::default()
-        };
-        if !tls.cafile.is_empty()
-            || !tls.clientfile.is_empty()
-            || !tls.clientkeyfile.is_empty()
-            || tls.insecure
-        {
-            c.tls = Some(tls);
+            aws_profile: self.aws_profile,
+            aws_region: self.aws_region,
         }
-        let aws = self.aws_profile.is_some() || self.aws_region.is_some();
-        let oauth = self.client_id.is_some() || self.token_url.is_some() || self.token.is_some();
-        let mechanism = match self.sasl_mechanism {
-            Some(m) => Some(m.to_ascii_uppercase()),
-            None if oauth => Some("OAUTHBEARER".into()),
-            None if self.username.is_some() => Some("PLAIN".into()),
-            None if aws => Some("AWS_MSK_IAM".into()),
-            None => None,
-        };
-        if let Some(mechanism) = mechanism {
-            c.sasl = Some(Sasl {
-                mechanism,
-                username: self.username.unwrap_or_default(),
-                password: self.password.unwrap_or_default(),
-                token: self.token.unwrap_or_default(),
-                client_id: self.client_id.unwrap_or_default(),
-                client_secret: self.client_secret.unwrap_or_default(),
-                token_url: self.token_url.unwrap_or_default(),
-                scopes: self.scopes,
-                ..Default::default()
-            });
-        }
-        if aws {
-            c.aws = Some(Aws {
-                profile: self.aws_profile,
-                region: self.aws_region,
-                ..Default::default()
-            });
-        }
-        let msk_iam = c
-            .sasl
-            .as_ref()
-            .is_some_and(|s| s.mechanism == "AWS_MSK_IAM");
-        c.security_protocol = match self.security_protocol {
-            Some(p) => p.to_ascii_uppercase(),
-            // Written explicitly (RFC 0002), with the same inference as for
-            // configs without it; MSK IAM only exists over TLS.
-            None => match (c.sasl.is_some(), c.tls.is_some()) {
-                (true, _) if msk_iam => "SASL_SSL",
-                (true, true) => "SASL_SSL",
-                (true, false) => "SASL_PLAINTEXT",
-                (false, true) => "SSL",
-                (false, false) => "",
-            }
-            .into(),
-        };
+        .apply(c);
     }
 }
 
@@ -363,45 +329,19 @@ fn confluent(a: &ConfluentArgs) -> anyhow::Result<(Cluster, Vec<String>)> {
         return Ok((onboarding::confluent(&a.name, input)?, vec![]));
     };
     let text = read_file(path)?;
-    let Imported {
-        cluster: mut c,
-        warnings,
-    } = onboarding::from_properties(&a.name, &onboarding::parse_properties(&text))?;
-    // Flags override the file (e.g. to fill in {{ CLUSTER_API_KEY }}).
-    c.provider = Some("confluent".into());
-    if !a.bootstrap.is_empty() {
-        c.brokers = a.bootstrap.clone();
-    }
-    if a.api_key.is_some() || a.api_secret.is_some() {
-        let s = c.sasl.get_or_insert_with(|| Sasl {
-            mechanism: "PLAIN".into(),
-            ..Default::default()
-        });
-        if let Some(k) = &a.api_key {
-            s.username = k.clone();
-        }
-        if let Some(v) = &a.api_secret {
-            s.password = v.clone();
-        }
-        if c.security_protocol.is_empty() || c.security_protocol == "PLAINTEXT" {
-            c.security_protocol = "SASL_SSL".into();
-        }
-    }
-    if let Some(u) = &a.sr_url {
-        c.schema_registry_url = u.clone();
-    }
-    if a.sr_api_key.is_some() || a.sr_api_secret.is_some() {
-        let sr = c
-            .schema_registry_credentials
-            .get_or_insert_with(Default::default);
-        if let Some(k) = &a.sr_api_key {
-            sr.username = k.clone();
-        }
-        if let Some(v) = &a.sr_api_secret {
-            sr.password = v.clone();
-        }
-    }
-    Ok((c, warnings))
+    let Imported { cluster, warnings } = onboarding::confluent_from_properties(
+        &a.name,
+        &text,
+        ConfluentOverrides {
+            bootstrap: a.bootstrap.clone(),
+            api_key: a.api_key.clone(),
+            api_secret: a.api_secret.clone(),
+            sr_url: a.sr_url.clone(),
+            sr_api_key: a.sr_api_key.clone(),
+            sr_api_secret: a.sr_api_secret.clone(),
+        },
+    )?;
+    Ok((cluster, warnings))
 }
 
 fn msk(a: MskArgs) -> anyhow::Result<(Cluster, AddCommon, Vec<String>)> {
@@ -452,51 +392,67 @@ pub fn read_file(path: &Path) -> anyhow::Result<String> {
 /// `select`: make it the current cluster (onboarding flows always do).
 pub async fn add(
     ctx: &mut Ctx,
-    mut cluster: Cluster,
+    cluster: Cluster,
     common: &AddCommon,
     warnings: &[String],
     select: bool,
 ) -> anyhow::Result<()> {
     let name = cluster.name.clone();
-    if ctx.config.cluster(&name).is_some() && !common.force {
-        bail!(
-            "cluster {name:?} already exists; use --force to replace it, or `kaf config remove-cluster {name}`"
-        );
-    }
-    onboarding::check_placeholders(&cluster, "")?;
-    validate(&cluster)?;
-    for w in warnings {
-        warn(ctx, w);
-    }
-    detect_registry(ctx, &mut cluster, common).await;
-    let stored = onboarding::store_secrets(&mut cluster, common.secret_store.into())?;
-    report_stored(ctx, &stored);
-    let replaced = ctx.config.upsert_cluster(cluster.clone());
-    if select || ctx.config.current_cluster.is_empty() {
-        ctx.config.use_cluster(&name)?;
-    }
-    ctx.config.save(&ctx.config_path)?;
-    let verb = if replaced { "Replaced" } else { "Added" };
-    if ctx.config.current_cluster == name {
-        eprintln!("{verb} cluster {name:?} and made it current.");
-    } else {
-        eprintln!("{verb} cluster {name:?}.");
-    }
+    let added = onboarding::add(
+        &mut ctx.config,
+        &ctx.config_path,
+        cluster,
+        warnings.to_vec(),
+        &common.options(select),
+    )
+    .await;
+    let added = match added {
+        Ok(added) => added,
+        Err(failure) => {
+            let AddFailure { report, error } = *failure;
+            render(ctx, &name, &report);
+            return Err(add_error(error));
+        }
+    };
+    render(ctx, &name, &added.report);
     if !common.no_check {
-        check(ctx, &cluster).await;
+        check(ctx, &added.cluster).await;
     }
     Ok(())
 }
 
-/// Looks for a Schema Registry when the cluster has none and uses what it
-/// finds, saying so on stderr (RFC 0005). Never fails the command.
-async fn detect_registry(ctx: &Ctx, cluster: &mut Cluster, common: &AddCommon) {
-    if common.no_sr_probe || sr_probe::skip_reason(cluster).is_some() {
-        return;
+/// The CLI's error for a failed add or import: the cause itself, so its
+/// message and exit code stay those of the failing step.
+fn add_error(error: AddError) -> anyhow::Error {
+    match error {
+        AddError::Exists(name) => anyhow::anyhow!(
+            "cluster {name:?} already exists; use --force to replace it, or `kaf config remove-cluster {name}`"
+        ),
+        AddError::Onboarding(e) => e.into(),
+        AddError::Invalid(e) => e.into(),
+        AddError::Config(e) => e.into(),
+        AddError::NothingImported => anyhow::anyhow!("nothing imported"),
     }
-    if let Some(found) = sr_probe::detect(cluster, &probe_options()).await {
-        report_detected(ctx, &found, "Detected");
-        found.apply(cluster);
+}
+
+/// The stderr lines of an add, in the order things happened.
+fn render(ctx: &Ctx, name: &str, report: &AddReport) {
+    for w in &report.warnings {
+        warn(ctx, w);
+    }
+    if let Some(found) = &report.detected {
+        report_detected(ctx, found, "Detected");
+    }
+    if let Some(stored) = &report.stored {
+        report_stored(ctx, stored);
+    }
+    if let Some(saved) = report.saved {
+        let verb = if saved.replaced { "Replaced" } else { "Added" };
+        if saved.current {
+            eprintln!("{verb} cluster {name:?} and made it current.");
+        } else {
+            eprintln!("{verb} cluster {name:?}.");
+        }
     }
 }
 
@@ -536,15 +492,6 @@ pub fn report_detected(ctx: &Ctx, found: &Detected, verb: &str) {
     }
 }
 
-pub fn validate(c: &Cluster) -> anyhow::Result<()> {
-    Profile {
-        name: Some(c.name.clone()),
-        cluster: c.clone(),
-    }
-    .validate()?;
-    Ok(())
-}
-
 pub fn warn(ctx: &Ctx, msg: &str) {
     eprintln!("{} {msg}", ctx.out.paint("warning:", Style::Warn));
 }
@@ -569,39 +516,33 @@ fn report_stored(ctx: &Ctx, s: &Stored) {
 /// the command: the entry is kept, and `kaf doctor` explains the details.
 pub async fn check(ctx: &Ctx, cluster: &Cluster) {
     let name = &cluster.name;
-    let start = Instant::now();
-    let result = tokio::time::timeout(CHECK_TIMEOUT, async {
-        let profile = Profile {
-            name: Some(name.clone()),
-            cluster: cluster.clone(),
-        };
-        // Through the cluster's via tunnel, if any (RFC 0007).
-        let client = ctx.connect_profile(&profile).await?;
-        let info = client.describe_cluster().await?;
-        let topics = client.list_topics(false).await?;
-        anyhow::Ok((info.brokers.len(), topics.len()))
+    // Through the cluster's via tunnel, if any (RFC 0007).
+    let checked = onboarding::check(cluster, onboarding::CHECK_TIMEOUT, |profile| async move {
+        ctx.connect_profile(&profile).await
     })
-    .await
-    .unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
-            "timed out after {}s",
-            CHECK_TIMEOUT.as_secs()
-        ))
-    });
-    let secs = start.elapsed().as_secs_f64();
+    .await;
+    let secs = checked.elapsed.as_secs_f64();
     let plural = |n: usize| if n == 1 { "" } else { "s" };
-    match result {
-        Ok((brokers, topics)) => eprintln!(
-            "{} Connected in {secs:.1}s: {brokers} broker{}, {topics} topic{}",
+    match checked.result {
+        Ok(c) => eprintln!(
+            "{} Connected in {secs:.1}s: {} broker{}, {} topic{}",
             ctx.out.paint("✓", Style::Good),
-            plural(brokers),
-            plural(topics),
+            c.brokers,
+            plural(c.brokers),
+            c.topics,
+            plural(c.topics),
         ),
-        Err(e) => eprintln!(
-            "{} Could not connect to {name:?}: {}\n  The cluster was saved. Run `kaf doctor -c {name}` for a step-by-step diagnosis, or `kaf config edit` to fix the settings.",
-            ctx.out.paint("✗", Style::Bad),
-            crate::exit::chain_message(&e),
-        ),
+        Err(e) => {
+            let message = match e {
+                CheckError::Connect(e) => crate::exit::chain_message(&e),
+                CheckError::Kafka(e) => crate::exit::chain_message(&e.into()),
+                e @ CheckError::TimedOut(_) => e.to_string(),
+            };
+            eprintln!(
+                "{} Could not connect to {name:?}: {message}\n  The cluster was saved. Run `kaf doctor -c {name}` for a step-by-step diagnosis, or `kaf config edit` to fix the settings.",
+                ctx.out.paint("✗", Style::Bad),
+            );
+        }
     }
 }
 
@@ -706,59 +647,59 @@ async fn upsert(
     common: &AddCommon,
     same_source: impl Fn(&Cluster) -> bool,
 ) -> anyhow::Result<()> {
-    let mut added = Vec::new();
-    for Imported {
-        mut cluster,
-        warnings,
-    } in imported
-    {
-        let name = cluster.name.clone();
-        if let Some(existing) = ctx.config.cluster(&name)
-            && !same_source(existing)
-            && !common.force
-        {
-            warn(
-                ctx,
-                &format!(
-                    "skipped {name:?}: a different cluster with that name exists; use --force to replace it, or --name"
-                ),
-            );
-            continue;
+    let result = onboarding::import(
+        &mut ctx.config,
+        &ctx.config_path,
+        imported,
+        same_source,
+        &common.options(false),
+    )
+    .await;
+    let added = match result {
+        Ok(report) => {
+            render_import(ctx, report.entries);
+            report.added
         }
-        let checked = onboarding::check_placeholders(&cluster, "")
-            .map_err(anyhow::Error::from)
-            .and_then(|()| validate(&cluster));
-        if let Err(e) = checked {
-            warn(
-                ctx,
-                &format!("skipped {name:?}: {}", crate::exit::chain_message(&e)),
-            );
-            continue;
+        Err(failure) => {
+            let ImportFailure { report, error } = *failure;
+            render_import(ctx, report.entries);
+            return Err(add_error(error));
         }
-        for w in &warnings {
-            warn(ctx, w);
-        }
-        detect_registry(ctx, &mut cluster, common).await;
-        let stored = onboarding::store_secrets(&mut cluster, common.secret_store.into())?;
-        report_stored(ctx, &stored);
-        let replaced = ctx.config.upsert_cluster(cluster.clone());
-        if ctx.config.current_cluster.is_empty() {
-            ctx.config.use_cluster(&name)?;
-        }
-        eprintln!(
-            "{} cluster {name:?}.",
-            if replaced { "Updated" } else { "Added" }
-        );
-        added.push(cluster);
-    }
-    if added.is_empty() {
-        bail!("nothing imported");
-    }
-    ctx.config.save(&ctx.config_path)?;
+    };
     if !common.no_check {
         for c in &added {
             check(ctx, c).await;
         }
     }
     Ok(())
+}
+
+fn render_import(ctx: &Ctx, entries: Vec<ImportEntry>) {
+    for e in entries {
+        let name = &e.name;
+        match e.skipped {
+            Some(Skip::Exists) => warn(
+                ctx,
+                &format!(
+                    "skipped {name:?}: a different cluster with that name exists; use --force to replace it, or --name"
+                ),
+            ),
+            Some(Skip::Invalid(err)) => warn(
+                ctx,
+                &format!(
+                    "skipped {name:?}: {}",
+                    crate::exit::chain_message(&add_error(err))
+                ),
+            ),
+            None => {
+                render(ctx, name, &e.report);
+                if let Some(applied) = e.applied {
+                    eprintln!(
+                        "{} cluster {name:?}.",
+                        if applied.replaced { "Updated" } else { "Added" }
+                    );
+                }
+            }
+        }
+    }
 }
