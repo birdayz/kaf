@@ -32,6 +32,10 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ### Fixed
 
+- `config import rpk` imports serverless profiles without a matching redpanda-cloud provider as
+  OAUTHBEARER with `cmd:rpk cloud auth token` for Kafka and the Schema Registry, instead of an
+  entry that cannot authenticate. It warns that the token is rpk's current login, expires and
+  must match the profile's org.
 - `kaf ui` connects through a cluster's `via` tunnel, so tunneled and Kubernetes clusters open.
 
 ## [1.0.0] - 2026-12-14

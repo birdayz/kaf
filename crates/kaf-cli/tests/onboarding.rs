@@ -513,6 +513,54 @@ fn rpk_import_adds_updates_and_skips() {
 }
 
 #[test]
+fn rpk_import_of_a_serverless_profile_without_a_provider_uses_the_rpk_login() {
+    let sb = Sandbox::new("");
+    let file = sb.path().join("rpk.yaml");
+    std::fs::write(
+        &file,
+        "current_cloud_auth_org_id: org-a
+cloud_auth:
+- name: sso
+  organization: Acme
+  org_id: org-a
+  auth_token: cloud-token-must-not-leak
+profiles:
+- name: sls
+  from_cloud: true
+  cloud_cluster: {auth_org_id: org-a, cluster_type: TYPE_SERVERLESS}
+  kafka_api:
+    brokers: [127.0.0.1:1]
+    tls: {}
+    sasl: {mechanism: CLOUD-OIDC}
+  schema_registry:
+    addresses: [127.0.0.1:2]
+    tls: {}
+",
+    )
+    .unwrap();
+    let r = import_rpk(&sb, &file, &NO_NET);
+    assert_eq!((r.code, r.out.as_str()), (0, ""), "{}", r.err);
+    assert!(r.err.contains("Added cluster \"sls\"."), "{}", r.err);
+    assert!(
+        r.err
+            .contains("uses OAUTHBEARER with rpk's current Cloud login token"),
+        "{}",
+        r.err
+    );
+    let cfg = sb.config_text();
+    assert_eq!(
+        cfg.matches("cmd:rpk cloud auth token").count(),
+        2,
+        "Kafka and the registry: {cfg}"
+    );
+    assert!(cfg.contains("https://127.0.0.1:2"), "{cfg}");
+    assert!(cfg.contains("bearer"), "{cfg}");
+    for s in [&cfg, &r.err] {
+        assert!(!s.contains("cloud-token-must-not-leak"), "{s}");
+    }
+}
+
+#[test]
 fn rpk_import_into_an_empty_config_detects_and_checks() {
     let sb = Sandbox::new("");
     let file = sb.path().join("rpk.yaml");
