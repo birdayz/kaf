@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "kaf"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4475,7 +4475,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-app-gpui"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "clap",
  "fastrand",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-cache"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "crc32fast",
  "fastrand",
@@ -4513,7 +4513,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-client"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -4533,7 +4533,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-codec"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "apache-avro",
  "base64 0.22.1",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-core"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4592,14 +4592,14 @@ dependencies = [
 
 [[package]]
 name = "kaf-design"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "kaf-doctor"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4625,7 +4625,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-k8s"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "k8s-openapi",
  "kaf-tunnel",
@@ -4641,7 +4641,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-mcp"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "dirs 7.0.0",
  "futures",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-redpanda-cloud"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "dirs 7.0.0",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-testkit"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "krafka",
  "reqwest",
@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-tui"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4711,7 +4711,7 @@ dependencies = [
 
 [[package]]
 name = "kaf-tunnel"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -10603,7 +10603,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "anyhow",
  "flate2",
