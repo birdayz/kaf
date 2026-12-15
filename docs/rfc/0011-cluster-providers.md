@@ -180,7 +180,7 @@ clusters:
 
 - A Cloud token is minted for one organization (rpk keys `cloud_auths` by org ID plus
   login kind, and swaps profiles when the browser login lands in another org).
-- On `provider add`, kaf calls `OrganizationService.GetCurrentOrganization` and stores
+- On `provider add`, kaf calls `GET /v1/organizations/current` and stores
   `org-id` and `org-name`. On every token use it checks the token is still for that
   org. A login that lands in another org fails with "logged in to org X, provider acme is
   org Y". kaf never silently re-points the provider.
@@ -435,11 +435,11 @@ The Cloud client credentials grant needs `audience=cloudv2-production.redpanda.c
   cluster_name, auth_org_id, auth_kind, cluster_type, cluster_url`.
 
 **Control Plane API** (`publicapi/`):
-- ConnectRPC at `api.redpanda.com` with a Bearer token.
+- ConnectRPC at `api.redpanda.com` with a Bearer token. kaf does not use it: the Connect paths
+  answer 404 in production, only the REST gateway under `/v1` works.
 - `controlplane.v1` `ClusterService`, `ServerlessClusterService` and `ResourceGroupService`,
   plus `iam.v1` `OrganizationService.GetCurrentOrganization`.
-- Lists are paginated. The schema is public on BSR (`buf.build/redpandadata/cloud`); a REST
-  gateway is under `/v1`.
+- Lists are paginated. The schema is public on BSR (`buf.build/redpandadata/cloud`).
 
 **Cluster → profile** (`cli/profile/create.go`):
 - **Dedicated/BYOC:** `kafka_api.seed_brokers`, `kafka_api.mtls.enabled`,
@@ -455,7 +455,7 @@ The Cloud client credentials grant needs `audience=cloudv2-production.redpanda.c
   - `--client-id/--client-secret` is a service account, for CI.
   - `--sso` waits for a kaf OAuth client ID; borrowing rpk's is off the table.
 - **discover:** clusters and serverless clusters across the org's resource groups. Use
-  Connect JSON or REST with hand-written serde types for the few fields needed, instead of
+  the REST gateway (`/v1`) with hand-written serde types for the few fields needed, instead of
   generating the whole BSR module through prost; check the types against the public proto.
   Hidden env overrides for API, auth URL and audience serve mock-server tests.
 - **entry:**
@@ -470,9 +470,10 @@ The Cloud client credentials grant needs `audience=cloudv2-production.redpanda.c
 They are discovered and imported like serverless clusters; only Kafka auth differs.
 
 - **Discovery:** `ClusterService.ListClusters` gives type (dedicated, BYOC), state, cloud
-  provider and region, `kafka_api.seed_brokers`, `kafka_api.mtls`, `schema_registry.url`
-  and `dataplane_api.url`. They show in `kaf clusters discover` with `AUTH scram` (or
-  `mtls`).
+  provider and region, `kafka_api.seed_brokers`, `kafka_api.mtls` and
+  `schema_registry.url`. List items omit `dataplane_api` and `redpanda_console`; `GetCluster`
+  has them. kaf never calls the Data Plane. They show in `kaf clusters discover` with
+  `AUTH scram` (or `mtls`).
 - **Entry:** SASL_SSL, SCRAM-SHA-256 (`--mechanism SCRAM-SHA-512` if the user was made
   for it), OS trust store, Schema Registry with the same user (Redpanda SR uses the Kafka
   users, RFC 0002). mTLS clusters take `--client-cert/--client-key`.

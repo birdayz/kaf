@@ -131,6 +131,18 @@ KRaft `apache/kafka:4.1.1`, Strimzi-shaped resources, a Schema Registry stand-in
 a test skipped itself or the exact expected counts changed, so these tests cannot pass green unrun. Locally:
 `crates/kaf-k8s/tests/k3d/setup.sh && scripts/ci/k8s.sh`; `setup.sh delete` removes the cluster.
 
+## Redpanda Cloud live test
+
+`kaf-redpanda-cloud`'s `live` tests log in with a service account and run discovery, which is
+read-only. They skip unless `KAF_TEST_REDPANDA_CLOUD_CLIENT_ID` and `KAF_TEST_REDPANDA_CLOUD_CLIENT_SECRET` are set,
+and no CI lane sets them yet. The org needs at least one cluster. With
+`KAF_TEST_REDPANDA_CLOUD_CLUSTER_ID` (a dedicated or BYOC cluster) they also write: they create a SCRAM
+user and an ACL through the Data Plane API and delete both again, so the service account needs a role
+that manages users and ACLs there. A killed run can leave a `kaf-cloud-it-*` user and its ACL behind. The mock tests pin kaf's own
+reading of the Connect paths and JSON shapes (from the public protos); only these live tests check
+them against Redpanda Cloud, until a secrets-backed lane or recorded real responses exist. Locally:
+`cargo test -p kaf-redpanda-cloud --test live -- --nocapture`.
+
 ## Broker compatibility
 
 `scripts/ci/broker.sh names|start|env|mode|stop NAME` starts one row of the compatibility table in

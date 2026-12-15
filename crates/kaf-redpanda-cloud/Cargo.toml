@@ -1,0 +1,27 @@
+[package]
+name = "kaf-redpanda-cloud"
+description = "Redpanda Cloud client for kaf: rpk login only, the org check, read-only Control Plane discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "sync", "time"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+kaf-testkit.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

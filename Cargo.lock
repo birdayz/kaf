@@ -4656,6 +4656,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaf-redpanda-cloud"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs 7.0.0",
+ "kaf-testkit",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "kaf-testkit"
 version = "1.0.0"
 dependencies = [
