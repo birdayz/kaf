@@ -404,3 +404,34 @@ async fn registration_and_framed_key_partitioning() {
         assert!(!remaining.contains(&subject), "cleanup left {subject}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_slot_closes_its_connection() {
+    let Ok(brokers) = std::env::var("KAF_TEST_BROKERS") else {
+        return eprintln!("KAF_TEST_BROKERS not set; skipping");
+    };
+    let mut worker =
+        start(json!({"name": "it", "brokers": brokers.split(',').collect::<Vec<_>>()})).await;
+    let topics = async |worker: &mut Backend| {
+        worker.tx.send(Cmd::ListTopics(0)).unwrap();
+        loop {
+            if let Msg::Topics {
+                cluster: 0, result, ..
+            } = next_msg(&mut worker.rx).await
+            {
+                return result;
+            }
+        }
+    };
+    assert!(topics(&mut worker).await.is_ok(), "connected");
+    worker.tx.send(Cmd::DropCluster(0)).unwrap();
+    worker.tx.send(Cmd::ListTopics(0)).unwrap();
+    match next_msg(&mut worker.rx).await {
+        Msg::Topics {
+            cluster: 0,
+            result: Err(e),
+            ..
+        } => assert_eq!(e, "not connected"),
+        _ => panic!("expected the dropped slot's topics to fail"),
+    }
+}

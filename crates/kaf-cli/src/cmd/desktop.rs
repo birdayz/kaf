@@ -24,7 +24,7 @@ pub struct DesktopArgs {
 pub fn run(args: DesktopArgs, matches: &ArgMatches, plugin: bool) -> anyhow::Result<i32> {
     if plugin {
         bail!(
-            "the desktop app cannot discover Kubernetes clusters; use `kaf desktop -c NAME` with a saved cluster"
+            "kaf desktop does not run as a kubectl plugin; run `kaf desktop` and import the cluster in its sidebar"
         );
     }
 

@@ -18,7 +18,7 @@ use kaf_core::config::{Config, ConfigPath};
 use kaf_core::onboarding::SecretStore;
 use kaf_core::profile::Profile;
 use kaf_core::provider::{EntryCredentials, Registry};
-use kaf_tui::manage::{Connect, DiscKey, Env, Event, Job, Manager, Op, System};
+use kaf_tui::manage::{Connect, DiscKey, Env, Event, Job, Manager, Op, System, WORDS};
 use kaf_tui::mutate::{CreateTopicSpec, Mutation};
 use kaf_tui::source::{Focus, Request, Session, Target, Update};
 
@@ -48,6 +48,7 @@ async fn discover_import_and_check_a_k8s_cluster() {
         probe: None,
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(60),
+        words: WORDS,
         before_check: None,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

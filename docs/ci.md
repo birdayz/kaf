@@ -122,7 +122,7 @@ cargo test --locked -p kaf-mcp --test mcp -- --exact record_schema_subjects_roun
 
 ## Kubernetes tests
 
-The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live`, `kaf-core` `k8s_tunnel`, `kaf-core` `k8s_provider`, `kaf` `k8s_clusters` and `kaf-tui` `k8s_manage`:
+The `k8s` job runs the suites that skip without a cluster (`kaf-k8s` `live`, `kaf-core` `k8s_tunnel`, `kaf-core` `k8s_provider`, `kaf` `k8s_clusters`, `kaf-tui` `k8s_manage` and `kaf-app-gpui` `it::k8s`:
 `k8s_provider`: discovery, the k8s provider's status, discover, entry and refresh, port-forward, `k8s://` via, mutual TLS from `k8s-secret:` references, the Schema Registry through the
 tunnel). It installs k3d v5.9.0 (release binary, SHA-256 checked) and creates the cluster with
 `crates/kaf-k8s/tests/k3d/setup.sh` (node image `rancher/k3s:v1.32.5-k3s1` via `KAF_TEST_K3S_IMAGE`; a 3-broker
@@ -165,7 +165,7 @@ scripts/ci/broker.sh stop kafka-3.4
 ## Desktop app (GPUI)
 
 `kaf-app-gpui` is part of the workspace, so clippy, tests and the MSRV build compile it. On Linux the jobs
-`check`, `integration` and `msrv` first run `scripts/ci/gpui-deps.sh` (X11/Wayland/Vulkan/font/audio/dbus
+`check`, `integration`, `msrv` and `k8s` first run `scripts/ci/gpui-deps.sh` (X11/Wayland/Vulkan/font/audio/dbus
 development packages; keep it in sync with `packaging/desktop/linux/build-in-container.sh`). The view tests use
 GPUI's headless `TestAppContext`, so no display or GPU is needed. `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 keeps the debug build small enough for the hosted runners. macOS needs no extra packages (shaders are compiled

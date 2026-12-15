@@ -119,6 +119,10 @@ icons! {
     ArrowDown => "arrow-down",
     Minus => "minus",
     Square => "square",
+    Plus => "plus",
+    Check => "check",
+    Ellipsis => "ellipsis",
+    Alert => "triangle-alert",
 }
 
 pub fn icon(i: Icon, size: f32, color: Hsla) -> Svg {

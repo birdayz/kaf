@@ -198,7 +198,8 @@ fn launch(cli: Cli, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<
         }
         if env("KAF_KUBECTL_PLUGIN").is_some_and(|v| v == "1") {
             return Err(
-                "the desktop app cannot discover Kubernetes clusters; use a saved cluster".into(),
+                "kaf desktop does not run as a kubectl plugin; run `kaf desktop` and import the cluster in its sidebar"
+                    .into(),
             );
         }
     }
@@ -494,7 +495,10 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["kaf-desktop"]).unwrap();
             let result = launch(cli, |k| (k == name).then(|| "1".into()));
-            assert!(result.is_err(), "{name}");
+            let err = result.err().unwrap_or_else(|| panic!("{name}"));
+            if name == "KAF_KUBECTL_PLUGIN" {
+                assert!(err.contains("import the cluster in its sidebar"), "{err}");
+            }
         }
     }
 

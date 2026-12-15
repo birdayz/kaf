@@ -21,6 +21,7 @@ image.workspace = true
 kaf-core = { workspace = true, features = ["aws", "keyring"] }
 tokio.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 jiff.workspace = true
 regex.workspace = true
 fastrand.workspace = true
@@ -30,6 +31,7 @@ similar.workspace = true
 [dev-dependencies]
 # Headless TestAppContext for view-logic tests (no window, no GPU).
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+kaf-k8s.workspace = true
 kaf-testkit.workspace = true
 krafka.workspace = true
 tempfile.workspace = true

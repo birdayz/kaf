@@ -27,6 +27,7 @@ use crate::admin::{self, Ctx};
 use crate::model::*;
 use crate::source::Msg;
 
+mod k8s;
 mod worker;
 
 struct Env {

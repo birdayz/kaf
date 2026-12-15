@@ -253,7 +253,7 @@ async fn event_loop(opts: Options, styles: Styles) -> anyhow::Result<()> {
         app.config = Some(config.clone());
         Some(manage::Manager::spawn(
             &rt,
-            manage::Env::system(opts.config_path.clone()),
+            manage::env(opts.config_path.clone()),
             config,
             tx.clone(),
         ))

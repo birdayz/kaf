@@ -147,7 +147,14 @@ fn unsupported_cluster_overrides_never_launch_the_app() {
         let out = kaf(dir).env(name, value).arg("desktop").output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(out.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("secret"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("secret"));
+        if name == "KAF_KUBECTL_PLUGIN" {
+            assert!(
+                stderr.contains("import the cluster in its sidebar"),
+                "{stderr}"
+            );
+        }
     }
     let out = kaf(dir)
         .args(["-b", "prod:9092", "desktop"])

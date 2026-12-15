@@ -6,6 +6,7 @@ pub mod browse;
 pub mod cache;
 pub mod config;
 pub mod k8s;
+pub mod manage;
 pub mod onboarding;
 pub mod partition;
 pub mod plans;

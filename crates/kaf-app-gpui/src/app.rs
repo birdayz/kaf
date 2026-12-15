@@ -15,6 +15,7 @@ use gpui::{
     prelude::*, pulsating_between, px, uniform_list,
 };
 
+mod clusters;
 mod editor;
 mod groups;
 mod produce;
@@ -29,6 +30,7 @@ use crate::model::*;
 use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, StopReason, TopicRow};
 use crate::store::{ChipLabel, Filter, Store, fuzzy, human_bytes, human_count};
 use crate::theme::{MONO_FONT, Mode, PILL_TINT, Theme, UI_FONT, size};
+use clusters::{Manage, Notice};
 use groups::{GroupDetailState, GroupsState};
 use schemas::{SchemasState, SubjectState};
 
@@ -82,7 +84,14 @@ actions!(
         SchemaStart,
         SchemaEnd,
         PreviousReference,
-        NextReference
+        NextReference,
+        FocusSidebar,
+        SidebarMark,
+        SidebarMenu,
+        ImportMarked,
+        ImportAll,
+        AddCluster,
+        Rediscover
     ]
 );
 
@@ -91,7 +100,15 @@ pub fn bind_keys(cx: &mut App) {
     let editor = Some("Editor");
     let browse = Some("Browse && !TextInput");
     let subject = Some("SchemaSubject && !TextInput");
+    let sidebar = Some("Sidebar && !TextInput");
     cx.bind_keys([
+        KeyBinding::new(crate::platform_key("secondary-0"), FocusSidebar, None),
+        KeyBinding::new("space", SidebarMark, sidebar),
+        KeyBinding::new("shift-f10", SidebarMenu, sidebar),
+        KeyBinding::new("i", ImportMarked, sidebar),
+        KeyBinding::new("shift-i", ImportAll, sidebar),
+        KeyBinding::new("a", AddCluster, sidebar),
+        KeyBinding::new("r", Rediscover, sidebar),
         KeyBinding::new("up", Up, app),
         KeyBinding::new("down", Down, app),
         KeyBinding::new("pageup", PageUp, app),
@@ -542,6 +559,15 @@ pub struct KafApp {
     tx: tokio::sync::mpsc::UnboundedSender<Cmd>,
     clusters: Vec<ClusterEntry>,
     statuses: Vec<Status>,
+    /// Slots whose entry left the config; a slot index is never reused.
+    removed: Vec<bool>,
+    /// The `--via` override, for entries the config gains.
+    via: Option<String>,
+    manage: Manage,
+    sidebar_focus: FocusHandle,
+    /// Focus a sheet's or the prompt's first field at the next frame.
+    sheet_focus: bool,
+    prompt_focus: bool,
     cluster: usize,
     topics: Vec<TopicRow>,
     topics_loading: bool,
@@ -558,6 +584,8 @@ pub struct KafApp {
     producer: Option<produce::Editor>,
     registry_dialog: Option<registry::Dialog>,
     toast: Option<(SharedString, Instant)>,
+    /// What the toast reports, with a second line; `None`: a copy confirmation.
+    toast_notice: Option<(Notice, Option<SharedString>)>,
     theme_overridden: bool,
     synthetic: bool,
     session: u64,
@@ -588,6 +616,7 @@ pub struct KafApp {
     _ticker: Task<()>,
     _subs: Vec<Subscription>,
     _pump: Task<()>,
+    _manage_pump: Option<Task<()>>,
     _toast_task: Option<Task<()>>,
 }
 
@@ -606,7 +635,20 @@ impl KafApp {
             clusters,
             tx,
             mut rx,
+            via,
+            manage: mut link,
         } = backend;
+        let manage_events = link.as_mut().and_then(|l| l.events.take());
+        let manage_pump = manage_events.map(|mut events| {
+            cx.spawn(async move |this, cx| {
+                while let Some(e) = events.recv().await {
+                    if this.update(cx, |this, cx| this.on_manage(e, cx)).is_err() {
+                        return;
+                    }
+                }
+            })
+        });
+        let manage = Manage::new(link);
         let topic_filter = cx.new(|cx| TextInput::new("Filter topics", cx));
         let msg_filter = cx.new(|cx| TextInput::new("Filter key or value", cx));
         let group_filter = cx.new(|cx| TextInput::new("Filter groups", cx));
@@ -713,6 +755,7 @@ impl KafApp {
                         if this.tick_groups() {
                             cx.notify();
                         }
+                        this.discover_if_stale(cx);
                     })
                     .is_err()
                 {
@@ -728,12 +771,18 @@ impl KafApp {
         let schema_context = clusters
             .get(start_cluster)
             .and_then(|c| c.schema_context.clone());
-        Self {
+        let mut app = Self {
             focus: cx.focus_handle(),
             browse_focus,
             tx,
             clusters,
             statuses: vec![Status::Connecting; n],
+            removed: vec![false; n],
+            via,
+            manage,
+            sidebar_focus: cx.focus_handle(),
+            sheet_focus: false,
+            prompt_focus: false,
             cluster: start_cluster,
             topics: Vec::new(),
             topics_loading: true,
@@ -750,6 +799,7 @@ impl KafApp {
             producer: None,
             registry_dialog: None,
             toast: None,
+            toast_notice: None,
             theme_overridden: initial.theme.is_some() || crate::prefs::load().theme.is_some(),
             synthetic,
             session: 0,
@@ -777,8 +827,13 @@ impl KafApp {
             _ticker: ticker,
             _subs: subs,
             _pump: pump,
+            _manage_pump: manage_pump,
             _toast_task: None,
-        }
+        };
+        app.rebuild_clusters();
+        // The sidebar shows: discover in the background (cached, RFC 0011).
+        app.discover_if_stale(cx);
+        app
     }
 
     fn notify_inputs(&self, cx: &mut Context<Self>) {
@@ -1011,6 +1066,7 @@ impl KafApp {
     /// Applies queued navigation and mutation results that need a window.
     fn drain_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_produce(window, cx);
+        self.apply_manage_focus(window, cx);
         // Scroll benchmark in the group and schema views: start once their data is in.
         if self.bench == Bench::Scroll && self.bench_started.is_none() {
             // A terminal load error never turns into data: fail instead of waiting.
@@ -1215,6 +1271,17 @@ impl KafApp {
         if i == self.cluster && self.view == View::Topics {
             return;
         }
+        self.show_cluster(i, cx);
+        window.focus(&self.browse_focus, cx);
+        cx.notify();
+    }
+
+    /// Shows cluster `i` from its topic list, also when it is the current
+    /// one (its entry changed).
+    fn show_cluster(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.removed[i] {
+            return;
+        }
         self.close_topic();
         self.view = View::Topics;
         self.cluster = i;
@@ -1243,7 +1310,6 @@ impl KafApp {
             }
             Status::Connecting => self.topics_loading = true,
         }
-        window.focus(&self.browse_focus, cx);
         cx.notify();
     }
 
@@ -1635,13 +1701,35 @@ impl KafApp {
     }
 
     fn show_toast(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.toast_notice = None;
+        self.toast_for(text, Duration::from_millis(1800), cx);
+    }
+
+    /// A notification of a finished job, a check or a problem, with an
+    /// optional second line.
+    fn notify(
+        &mut self,
+        kind: Notice,
+        title: &str,
+        detail: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_notice = Some((kind, detail.map(Into::into)));
+        let ms = match kind {
+            Notice::Error => 8000,
+            Notice::Done => 4000,
+            Notice::Info => 2500,
+        };
+        self.toast_for(title, Duration::from_millis(ms), cx);
+    }
+
+    fn toast_for(&mut self, text: &str, shown: Duration, cx: &mut Context<Self>) {
         self.toast = Some((text.to_string().into(), Instant::now()));
         self._toast_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1800))
-                .await;
+            cx.background_executor().timer(shown).await;
             let _ = this.update(cx, |this, cx| {
                 this.toast = None;
+                this.toast_notice = None;
                 cx.notify();
             });
         }));
@@ -1715,6 +1803,9 @@ impl KafApp {
             }
         }
         for (i, c) in self.clusters.iter().enumerate() {
+            if self.removed[i] {
+                continue;
+            }
             if let Some((s, pos)) = fuzzy(&q, &c.name) {
                 scored.push((s + 2, PaletteItem::Cluster(i), pos));
             }
@@ -1971,7 +2062,9 @@ impl Render for KafApp {
             View::Subject => self.render_subject(&t, window, cx),
         };
         self.perf.borrow_mut().build_pending = build_started.elapsed().as_secs_f32() * 1000.0;
-        let dialog = if self.registry_dialog.is_some() {
+        let dialog = if self.manage.sheet.is_some() {
+            self.render_sheet(&t, window, cx)
+        } else if self.registry_dialog.is_some() {
             self.render_registry_dialog(&t, window, cx)
         } else if self.producer.is_some() {
             self.render_produce(&t, window, cx)
@@ -1985,7 +2078,9 @@ impl Render for KafApp {
             .key_context("KafApp")
             .track_focus(&self.focus)
             .when(
-                self.producer.is_none() && self.registry_dialog.is_none(),
+                self.producer.is_none()
+                    && self.registry_dialog.is_none()
+                    && self.manage.sheet.is_none(),
                 |el| {
                     el.on_action(cx.listener(|this, _: &SchemaActions, w, cx| {
                         this.open_registry_dialog(w, cx)
@@ -2057,6 +2152,13 @@ impl Render for KafApp {
                 },
             )
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &FocusSidebar, w, cx| {
+                w.focus(&this.sidebar_focus, cx);
+                if this.manage.sel.is_none() {
+                    this.sidebar_move(1, cx);
+                }
+                cx.notify();
+            }))
             .when(
                 matches!(
                     window.window_decorations(),
@@ -2076,7 +2178,7 @@ impl Render for KafApp {
             .text_size(px(size::MD))
             .text_color(t.text)
             .bg(t.bg)
-            .child(self.render_sidebar(&t, cx))
+            .child(self.render_sidebar(&t, window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2089,11 +2191,12 @@ impl Render for KafApp {
                     .child(self.render_statusbar(&t)),
             )
             .children(dialog)
+            .children(self.render_menu(&t, cx))
             .when(self.palette.is_some(), |el| {
                 el.child(self.render_palette(&t, cx))
             })
             .when_some(self.toast.clone(), |el, (text, _)| {
-                el.child(render_toast(&t, text))
+                el.child(render_toast(&t, text, self.toast_notice.as_ref()))
             })
             .child(
                 canvas(
@@ -2106,7 +2209,18 @@ impl Render for KafApp {
     }
 }
 
-fn render_toast(t: &Theme, text: SharedString) -> AnyElement {
+fn render_toast(
+    t: &Theme,
+    text: SharedString,
+    notice: Option<&(Notice, Option<SharedString>)>,
+) -> AnyElement {
+    let (ic, color) = match notice.map(|n| n.0) {
+        None => (Icon::Copy, t.success),
+        Some(Notice::Done) => (Icon::Check, t.success),
+        Some(Notice::Error) => (Icon::Alert, t.danger),
+        Some(Notice::Info) => (Icon::Activity, t.text_muted),
+    };
+    let detail = notice.and_then(|n| n.1.clone());
     div()
         .absolute()
         .bottom(px(44.))
@@ -2116,8 +2230,17 @@ fn render_toast(t: &Theme, text: SharedString) -> AnyElement {
         .justify_center()
         .child(
             div()
+                .id("toast")
+                .debug_selector(|| "toast".into())
+                .role(if notice.is_some_and(|n| n.0 == Notice::Error) {
+                    Role::Alert
+                } else {
+                    Role::Status
+                })
+                .max_w(px(640.))
                 .px_3()
-                .h(px(32.))
+                .py_1p5()
+                .min_h(px(32.))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2132,8 +2255,20 @@ fn render_toast(t: &Theme, text: SharedString) -> AnyElement {
                     spread_radius: px(0.),
                     inset: false,
                 }])
-                .child(icon(Icon::Copy, 13., t.success))
-                .child(text),
+                .child(icon(ic, 13., color))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(text)
+                        .children(detail.map(|d| {
+                            div()
+                                .text_size(px(size::XS))
+                                .text_color(t.text_muted)
+                                .child(d)
+                        })),
+                ),
         )
         .with_animation(
             "toast",
@@ -2144,7 +2279,7 @@ fn render_toast(t: &Theme, text: SharedString) -> AnyElement {
 }
 
 impl KafApp {
-    fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, t: &Theme, w: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = |label: &str| {
             div()
                 .px_4()
@@ -2155,116 +2290,7 @@ impl KafApp {
                 .text_color(t.text_faint)
                 .child(label.to_string())
         };
-        let clusters: Vec<AnyElement> = self
-            .clusters
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let selected = i == self.cluster;
-                let (dot, meta): (AnyElement, String) = match &self.statuses[i] {
-                    Status::Connecting => (
-                        status_dot(t.warning)
-                            .with_animation(
-                                ("conn", i),
-                                Animation::new(Duration::from_millis(1000))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.3, 1.0)),
-                                |el, d| el.opacity(d),
-                            )
-                            .into_any_element(),
-                        "connecting".into(),
-                    ),
-                    Status::Ok { .. } if self.offline[i].is_some() => (
-                        status_dot(t.danger).into_any_element(),
-                        "offline · last request failed".into(),
-                    ),
-                    Status::Ok {
-                        brokers,
-                        latency_ms,
-                    } => (
-                        status_dot(t.success).into_any_element(),
-                        format!("{brokers} brokers · {latency_ms} ms"),
-                    ),
-                    Status::Err(_) => (
-                        status_dot(t.danger).into_any_element(),
-                        "unreachable".into(),
-                    ),
-                };
-                let env_chip = (c.env == Env::Prod).then(|| {
-                    div()
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .bg(t.danger.opacity(0.14))
-                        .text_color(t.danger)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("PROD")
-                });
-                div()
-                    .id(("cluster", i))
-                    .role(Role::ListItem)
-                    .aria_label(format!(
-                        "Cluster {}, {}",
-                        c.name,
-                        match &self.statuses[i] {
-                            Status::Ok { .. } if self.offline[i].is_some() => "offline",
-                            Status::Ok { .. } => "connected",
-                            Status::Connecting => "connecting",
-                            Status::Err(_) => "unreachable",
-                        }
-                    ))
-                    .aria_selected(selected)
-                    .mx_2()
-                    .px_2()
-                    .py(px(7.))
-                    .rounded(px(6.))
-                    .flex()
-                    .gap_2p5()
-                    .cursor_pointer()
-                    .when(selected, |el| el.bg(t.selection))
-                    .when(!selected, |el| el.hover(|s| s.bg(t.hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.select_cluster(i, window, cx)
-                    }))
-                    .child(div().pt(px(5.)).child(dot))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(c.name.clone()),
-                                    )
-                                    .children(env_chip),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_muted)
-                                    .truncate()
-                                    .child(c.detail.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .font_features(tnum())
-                                    .child(meta),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        let clusters = self.render_cluster_items(t, w, cx);
         let nav = |id: &'static str,
                    ic: Icon,
                    label: &'static str,
@@ -2374,8 +2400,18 @@ impl KafApp {
                             .child(kbd(t, "K")),
                     ),
             )
-            .child(section("Clusters"))
-            .children(clusters)
+            .child(self.render_clusters_heading(t, cx))
+            .child(
+                self.sidebar_actions(
+                    div()
+                        .id("cluster-list")
+                        .min_h(px(64.))
+                        .overflow_y_scroll()
+                        .pb_1()
+                        .children(clusters),
+                    cx,
+                ),
+            )
             .child(section("Browse"))
             .child(
                 nav(
