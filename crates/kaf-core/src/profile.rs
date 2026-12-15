@@ -480,6 +480,18 @@ mod tests {
         .unwrap();
         assert!(matches!(s.sasl, Some(SaslSpec::OAuthBearerToken { .. })));
         assert_eq!(s.security_protocol, SecurityProtocol::SaslPlaintext);
+        // RFC 0011: a provider token is never sent as the literal reference.
+        let provider = one("  brokers: [x]
+  SASL: {mechanism: OAUTHBEARER, token: 'provider:acme'}
+");
+        assert!(matches!(
+            spec(&provider),
+            Err(ProfileError::Secret { source: SecretError::ProviderToken(n), .. }) if n == "acme"
+        ));
+        Profile::select(&cfg(&provider), &Overrides::default())
+            .unwrap()
+            .validate()
+            .unwrap();
         assert!(
             spec(&one(
                 "  brokers: [x]\n  SASL: {mechanism: OAUTHBEARER, clientID: c}\n"

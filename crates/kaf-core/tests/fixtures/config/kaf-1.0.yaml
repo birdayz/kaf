@@ -1,0 +1,31 @@
+current-cluster: local
+clusters:
+- name: local
+  brokers:
+  - localhost:9092
+  read-only: true
+  cache: false
+  partitioner: murmur2
+- name: k8s/kafka/my-cluster
+  brokers:
+  - my-cluster-kafka-bootstrap.kafka.svc:9092
+  security-protocol: PLAINTEXT
+  via: k8s://kind-dev/kafka
+- name: confluent
+  brokers:
+  - pkc-1.europe-west1.gcp.confluent.cloud:9092
+  SASL:
+    mechanism: PLAIN
+    username: KEY
+    password: keyring:kaf/confluent/sasl
+  security-protocol: SASL_SSL
+  schema-registry-url: https://psrc-1.europe-west1.gcp.confluent.cloud
+  schema-registry-credentials:
+    username: SRKEY
+    password: env:SR_SECRET
+  provider: confluent
+  schema-registry:
+    context: .billing
+    subject-strategy: topic-record
+cache:
+  max-size: 2GiB

@@ -17,6 +17,13 @@ pub enum Source {
 }
 
 impl Source {
+    pub const ALL: [Self; 4] = [
+        Self::Strimzi,
+        Self::Redpanda,
+        Self::Confluent,
+        Self::Service,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Strimzi => "strimzi",

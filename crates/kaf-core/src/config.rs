@@ -45,6 +45,9 @@ pub struct Config {
         skip_serializing_if = "String::is_empty"
     )]
     pub current_cluster: String,
+    /// Configured provider instances (RFC 0011).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub clusters: Vec<Cluster>,
     /// Record cache settings (RFC 0010).
@@ -72,6 +75,73 @@ impl CacheConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// One entry of `providers:` (RFC 0011): a named instance of a provider type.
+/// It holds an identity (kube context, org ID, AWS profile), never a token.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub name: String,
+    /// The provider type: `k8s`, `redpanda-cloud`, `msk`, ...
+    #[serde(rename = "type")]
+    pub type_id: String,
+    /// Type-specific keys (e.g. `context`, `namespaces`, `kinds` for k8s),
+    /// parsed by the type; unknown keys are preserved on write.
+    #[serde(flatten)]
+    pub settings: Mapping,
+}
+
+impl ProviderConfig {
+    /// True for setting keys that may hold a secret (`client-secret`,
+    /// `password`, `refresh-token`; not `token-url`).
+    pub fn is_secret_key(key: &str) -> bool {
+        let k = key.to_ascii_lowercase();
+        ["secret", "password", "token"]
+            .iter()
+            .any(|s| k.ends_with(s))
+    }
+}
+
+/// Provider settings for Debug output, with secret-looking keys redacted.
+pub(crate) fn redacted_settings(settings: &Mapping) -> Vec<(String, String)> {
+    settings
+        .iter()
+        .map(|(k, v)| {
+            let key = k.as_str().map_or_else(|| format!("{k:?}"), str::to_string);
+            let value = if ProviderConfig::is_secret_key(&key) {
+                "<redacted>".to_string()
+            } else {
+                format!("{v:?}")
+            };
+            (key, value)
+        })
+        .collect()
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("name", &self.name)
+            .field("type_id", &self.type_id)
+            .field("settings", &redacted_settings(&self.settings))
+            .finish()
+    }
+}
+
+/// `source:` of a cluster entry: the provider instance that built it and the
+/// cluster's ID there, which makes the entry refreshable (RFC 0011).
+/// Hand-written entries have none.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClusterSource {
+    /// Name of the provider instance (not its type).
+    pub provider: String,
+    /// The cluster's ID in the provider, e.g. `kafka/my-cluster` for k8s.
+    pub id: String,
+    /// What the provider found, e.g. `strimzi` or `serverless`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(flatten)]
+    pub extra: Mapping,
 }
 
 /// A byte count written as a number or a string (`2GiB`).
@@ -117,6 +187,9 @@ pub struct Cluster {
     /// confluent | redpanda | msk | eventhubs | generic
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The provider instance this entry was imported from (RFC 0011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ClusterSource>,
     /// Refuse mutating operations against this cluster.
     #[serde(
         rename = "read-only",
@@ -292,6 +365,7 @@ impl std::fmt::Debug for Cluster {
                 &self.schema_registry_credentials,
             )
             .field("provider", &self.provider)
+            .field("source", &self.source)
             .field("read_only", &self.read_only)
             .field("cache", &self.cache)
             .field("partitioner", &self.partitioner)
@@ -300,6 +374,78 @@ impl std::fmt::Debug for Cluster {
             .field("schema_registry", &self.schema_registry)
             .field("extra", &self.extra)
             .finish()
+    }
+}
+
+/// Hides a secret for display: inline values and `cmd:` commands (which may
+/// embed credentials) become `REDACTED`; named references stay.
+pub fn redact_secret(v: &mut String) {
+    if !v.is_empty() && (v.starts_with("cmd:") || !crate::secret::is_reference(v)) {
+        *v = "REDACTED".into();
+    }
+}
+
+impl Cluster {
+    /// The entry as `kaf config view` shows it: secrets and credentials in
+    /// URLs redacted.
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        if let Some(v) = &mut c.via {
+            *v = crate::via::redact_via(v);
+        }
+        c.schema_registry_url = redact_url_list(&c.schema_registry_url);
+        if let Some(s) = &mut c.sasl {
+            s.token_url = redact_url_text(&s.token_url);
+            for v in [&mut s.password, &mut s.client_secret, &mut s.token] {
+                redact_secret(v);
+            }
+        }
+        if let Some(Credentials { password, .. }) = &mut c.schema_registry_credentials {
+            redact_secret(password);
+        }
+        if let Some(sr) = c.schema_registry.as_mut() {
+            sr.token_url = sr.token_url.as_deref().map(redact_url_text);
+            for v in [&mut sr.token, &mut sr.client_secret].into_iter().flatten() {
+                redact_secret(v);
+            }
+        }
+        c
+    }
+}
+
+/// Credentials in URLs are always hidden; under a secret key, every value
+/// that isn't a named reference (numbers and nested values too).
+fn redact_setting(v: &mut serde_yaml_ng::Value, secret: bool) {
+    use serde_yaml_ng::Value;
+    match v {
+        Value::String(s) if secret => redact_secret(s),
+        Value::String(s) if s.contains("://") => *s = redact_url_text(s),
+        Value::Mapping(m) => {
+            for (k, v) in m.iter_mut() {
+                let secret = secret || k.as_str().is_some_and(ProviderConfig::is_secret_key);
+                redact_setting(v, secret);
+            }
+        }
+        Value::Sequence(items) => items.iter_mut().for_each(|v| redact_setting(v, secret)),
+        Value::Null => {}
+        other if secret => *other = Value::String("REDACTED".into()),
+        _ => {}
+    }
+}
+
+impl Config {
+    /// The config as `kaf config view` shows it, safe to share (RFC 0011):
+    /// cluster secrets and secret provider settings redacted.
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        c.clusters = self.clusters.iter().map(Cluster::redacted).collect();
+        for p in &mut c.providers {
+            for (k, v) in p.settings.iter_mut() {
+                let secret = k.as_str().is_some_and(ProviderConfig::is_secret_key);
+                redact_setting(v, secret);
+            }
+        }
+        c
     }
 }
 
@@ -400,10 +546,10 @@ impl ConfigPath {
 
 impl Config {
     /// True when any secret is stored inline instead of as an `env:`, `cmd:`,
-    /// `keyring:` or `k8s-secret:` reference.
+    /// `keyring:`, `k8s-secret:` or `provider:` reference.
     pub fn has_inline_secrets(&self) -> bool {
         let inline = |s: &str| !s.is_empty() && !crate::secret::is_reference(s);
-        self.clusters.iter().any(|c| {
+        let clusters = self.clusters.iter().any(|c| {
             c.sasl.as_ref().is_some_and(|s| {
                 inline(&s.password) || inline(&s.client_secret) || inline(&s.token)
             }) || c
@@ -414,7 +560,14 @@ impl Config {
                     s.token.as_deref().is_some_and(inline)
                         || s.client_secret.as_deref().is_some_and(inline)
                 })
-        })
+        });
+        clusters
+            || self.providers.iter().any(|p| {
+                p.settings.iter().any(|(k, v)| {
+                    k.as_str().is_some_and(ProviderConfig::is_secret_key)
+                        && v.as_str().is_some_and(inline)
+                })
+            })
     }
 
     /// Loads the config. A missing default config yields an empty config.
@@ -476,6 +629,11 @@ impl Config {
 
     pub fn cluster(&self, name: &str) -> Option<&Cluster> {
         self.clusters.iter().find(|c| c.name == name)
+    }
+
+    /// The configured provider instance called `name`.
+    pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
+        self.providers.iter().find(|p| p.name == name)
     }
 
     pub fn add_cluster(&mut self, cluster: Cluster) -> Result<(), ConfigError> {
@@ -660,6 +818,135 @@ clusters:
         assert_eq!(sr.tls.as_ref().unwrap().cafile, "/sr-ca.pem");
         assert_eq!(sr.subject_strategy.as_deref(), Some("topic-record"));
         assert!(sr.extra.contains_key("future-sr-key"));
+    }
+
+    fn fixture(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/config")
+            .join(name);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn reserialized(text: &str) -> String {
+        serde_yaml_ng::to_string(&Config::parse(text).unwrap()).unwrap()
+    }
+
+    /// RFC 0011: configs without providers load and save as before; no
+    /// `providers:` or `source:` key appears.
+    #[test]
+    fn kaf_0_2_and_1_0_configs_round_trip_without_provider_keys() {
+        let mut configs = examples();
+        configs.push(("kaf-1.0.yaml".into(), fixture("kaf-1.0.yaml")));
+        for (path, text) in configs {
+            let once = reserialized(&text);
+            assert_eq!(reserialized(&once), once, "{path}");
+            let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&once).unwrap();
+            assert!(v.get("providers").is_none(), "{path}");
+            for c in v["clusters"].as_sequence().unwrap() {
+                assert!(c.get("source").is_none(), "{path}");
+            }
+        }
+        let text = fixture("kaf-1.0.yaml");
+        let original: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let again: serde_yaml_ng::Value = serde_yaml_ng::from_str(&reserialized(&text)).unwrap();
+        assert_eq!(again, original);
+    }
+
+    #[test]
+    fn providers_and_sources_round_trip_with_unknown_keys() {
+        let text = fixture("providers.yaml");
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(
+            c.providers
+                .iter()
+                .map(|p| (p.name.as_str(), p.type_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("prod-eu", "k8s"), ("acme", "redpanda-cloud")]
+        );
+        assert!(c.providers[1].settings.contains_key("future-provider-key"));
+        let s = c
+            .cluster("acme/default/sandbox")
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (s.provider.as_str(), s.id.as_str(), s.kind.as_str()),
+            ("acme", "c0ffee", "serverless")
+        );
+        assert_eq!(
+            s.extra.get("network").and_then(|v| v.as_str()),
+            Some("public")
+        );
+        assert!(c.cluster("hand-written").unwrap().source.is_none());
+        assert_eq!(c.provider("acme").unwrap().type_id, "redpanda-cloud");
+        assert!(c.provider("nope").is_none());
+        let original: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let again: serde_yaml_ng::Value = serde_yaml_ng::from_str(&reserialized(&text)).unwrap();
+        assert_eq!(again, original);
+    }
+
+    #[test]
+    fn inline_provider_secrets_are_detected_and_redacted_in_debug() {
+        let text = "providers:\n- {name: ci, type: redpanda-cloud, client-id: cid, client-secret: s3cr3t}\nclusters: []\n";
+        let c = Config::parse(text).unwrap();
+        assert!(c.has_inline_secrets());
+        let dbg = format!("{:?}", c.providers[0]);
+        assert!(!dbg.contains("s3cr3t"), "{dbg}");
+        assert!(dbg.contains("cid") && dbg.contains("<redacted>"), "{dbg}");
+        let c = Config::parse(&text.replace("s3cr3t", "keyring:kaf/provider/ci")).unwrap();
+        assert!(!c.has_inline_secrets());
+        let c = Config::parse("providers:\n- {name: p, type: x, token-url: 'https://idp/token'}\n")
+            .unwrap();
+        assert!(!c.has_inline_secrets());
+        let c = Config::parse(
+            "clusters:\n- name: a\n  SASL: {mechanism: OAUTHBEARER, token: 'provider:acme'}\n",
+        )
+        .unwrap();
+        assert!(!c.has_inline_secrets());
+    }
+
+    #[test]
+    fn redaction_keeps_references() {
+        for (v, want) in [
+            ("pw", "REDACTED"),
+            ("cmd:echo pw", "REDACTED"),
+            ("env:PW", "env:PW"),
+            ("keyring:kaf/a/sasl", "keyring:kaf/a/sasl"),
+            ("provider:acme", "provider:acme"),
+            ("", ""),
+        ] {
+            let mut s = v.to_string();
+            redact_secret(&mut s);
+            assert_eq!(s, want);
+        }
+    }
+
+    /// RFC 0011: `kaf config view` is safe to share, provider settings included.
+    #[test]
+    fn redacted_config_hides_cluster_and_provider_secrets() {
+        let c = Config::parse(
+            "providers:\n- {name: ci, type: redpanda-cloud, client-id: cid, client-secret: s3cr3t, refresh-token: 'cmd:get tok', token-url: 'https://idp/t', auth-url: 'https://u:urlpw@idp/a', password: 424242, oauth: {client-secret: nested}}\n\
+             - {name: rpk, type: redpanda-cloud, client-secret: 'keyring:kaf/provider/rpk'}\n\
+             clusters:\n- name: a\n  via: socks5://bob:viapw@proxy:1080\n  schema-registry-url: 'https://k:srpw@sr:8081'\n  \
+             SASL: {mechanism: OAUTHBEARER, token: 'provider:ci', clientSecret: hunter2}\n  schema-registry-credentials: {username: u, password: srpass}\n",
+        )
+        .unwrap();
+        let text = serde_yaml_ng::to_string(&c.redacted()).unwrap();
+        for secret in [
+            "s3cr3t", "get tok", "viapw", "srpw", "hunter2", "srpass", "urlpw", "424242", "nested",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        for kept in [
+            "client-id: cid",
+            "https://idp/t",
+            "keyring:kaf/provider/rpk",
+            "provider:ci",
+            "proxy:1080",
+        ] {
+            assert!(text.contains(kept), "{kept} missing: {text}");
+        }
     }
 
     #[test]

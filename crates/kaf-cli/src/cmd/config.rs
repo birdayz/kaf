@@ -5,7 +5,7 @@ use std::io::{IsTerminal, Write};
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
-use kaf_core::config::{Cluster, Config, Credentials};
+use kaf_core::config::{Cluster, Config};
 use kaf_core::onboarding;
 use kaf_core::profile::Profile;
 use kaf_core::secret;
@@ -193,41 +193,9 @@ pub async fn run(ctx: &mut Ctx, cmd: ConfigCmd) -> anyhow::Result<()> {
         ConfigCmd::Edit => edit(ctx),
         ConfigCmd::DetectSr(a) => detect_sr(ctx, a).await,
         ConfigCmd::View => {
-            let mut c = ctx.config.clone();
-            for cl in &mut c.clusters {
-                if let Some(v) = &mut cl.via {
-                    *v = kaf_core::via::redact_via(v);
-                }
-                cl.schema_registry_url = kaf_core::config::redact_url_list(&cl.schema_registry_url);
-                if let Some(s) = &mut cl.sasl {
-                    s.token_url = kaf_core::config::redact_url_text(&s.token_url);
-                    for v in [&mut s.password, &mut s.client_secret, &mut s.token] {
-                        redact(v);
-                    }
-                }
-                if let Some(Credentials { password, .. }) = &mut cl.schema_registry_credentials {
-                    redact(password);
-                }
-                if let Some(sr) = cl.schema_registry.as_mut() {
-                    sr.token_url = sr
-                        .token_url
-                        .as_deref()
-                        .map(kaf_core::config::redact_url_text);
-                    for v in [&mut sr.token, &mut sr.client_secret].into_iter().flatten() {
-                        redact(v);
-                    }
-                }
-            }
-            print!("{}", serde_yaml_ng::to_string(&c)?);
+            print!("{}", serde_yaml_ng::to_string(&ctx.config.redacted())?);
             Ok(())
         }
-    }
-}
-
-/// Commands may contain inline credentials. Only show named references.
-fn redact(v: &mut String) {
-    if !v.is_empty() && (v.starts_with("cmd:") || !secret::is_reference(v)) {
-        *v = "REDACTED".into();
     }
 }
 
@@ -565,20 +533,5 @@ mod tests {
         });
         let q = remove_question("prod", &c);
         assert!(q.contains("delete 1 secret stored"), "{q}");
-    }
-
-    #[test]
-    fn redaction_keeps_references() {
-        for (v, want) in [
-            ("pw", "REDACTED"),
-            ("cmd:echo pw", "REDACTED"),
-            ("env:PW", "env:PW"),
-            ("keyring:kaf/a/sasl", "keyring:kaf/a/sasl"),
-            ("", ""),
-        ] {
-            let mut s = v.to_string();
-            redact(&mut s);
-            assert_eq!(s, want);
-        }
     }
 }

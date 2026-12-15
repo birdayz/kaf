@@ -1,0 +1,50 @@
+current-cluster: k8s/kafka/my-cluster
+providers:
+- name: prod-eu
+  type: k8s
+  context: prod-eu
+  namespaces:
+  - kafka
+  kinds:
+  - strimzi
+  - redpanda
+- name: acme
+  type: redpanda-cloud
+  org-id: 7f3c0000-0000-0000-0000-000000000000
+  org-name: Acme
+  login: rpk
+  future-provider-key:
+    nested: 1
+clusters:
+- name: k8s/kafka/my-cluster
+  brokers:
+  - my-cluster-kafka-bootstrap.kafka.svc:9093
+  SASL:
+    mechanism: SCRAM-SHA-512
+    username: app
+    password: k8s-secret:kafka/app#password
+  TLS:
+    cafile: k8s-secret:kafka/my-cluster-cluster-ca-cert#ca.crt
+  security-protocol: SASL_SSL
+  source:
+    provider: prod-eu
+    id: kafka/my-cluster
+    kind: strimzi
+  via: k8s://prod-eu/kafka
+- name: acme/default/sandbox
+  brokers:
+  - sandbox.serverless.example.com:9092
+  SASL:
+    mechanism: OAUTHBEARER
+    token: provider:acme
+  security-protocol: SASL_SSL
+  schema-registry-url: https://sandbox.example.com
+  provider: redpanda
+  source:
+    provider: acme
+    id: c0ffee
+    kind: serverless
+    network: public
+- name: hand-written
+  brokers:
+  - localhost:9092

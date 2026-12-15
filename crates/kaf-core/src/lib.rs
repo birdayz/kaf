@@ -10,6 +10,7 @@ pub mod onboarding;
 pub mod partition;
 pub mod plans;
 pub mod profile;
+pub mod provider;
 pub mod record;
 pub mod record_codec;
 pub mod schema_admin;
