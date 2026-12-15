@@ -425,6 +425,44 @@ without a cluster.
 | `ctrl-k` | Command palette |
 | `?`, `q` | Help for the current view, quit |
 
+### Clusters and providers
+
+Clusters (`5`) lists your clusters grouped by provider, like `kaf clusters`: configured providers
+first, then kube contexts, then clusters added by hand under "Configured". Opening the view
+discovers every provider in the background, including the current kube context, and keeps the
+result for five minutes (`r` discovers again). Clusters a
+provider found that aren't in the config yet show up as dimmed rows under it. If discovery fails
+(a forbidden namespace, an unreachable context, an expired login), the provider row says why
+and what to do. At the top, kaf suggests providers it finds on this machine: kube contexts
+from your kubeconfig. Nothing logs in until you add one.
+
+| Key | Action |
+|---|---|
+| `enter` | Switch to a cluster, import a dimmed one, add a suggested provider, or discover a provider again |
+| `space`, `i` | Mark discovered clusters, import the marked ones (or the selected one) |
+| `I` | Import everything the provider under the cursor found |
+| `a` | Add a cluster by hand (like `kaf clusters add NAME -b HOST:PORT`) |
+| `e`, `R`, `d` | Edit, rename or remove a cluster (type its name to confirm) |
+| `w` | Toggle `read-only` |
+| `S` | Sync a cluster, or every cluster of the provider under the cursor, from its provider |
+| `P` | Providers |
+| `r` | Refresh, check reachability and discover again |
+
+Importing checks the connection right after saving. If a cluster needs credentials kaf can't
+find on its own (a SASL listener without a readable user, or several users), kaf asks only for
+what is missing: a username and password, or which user. A typed password goes to the OS
+keychain if there is one, else into the config file (readable only by you, and the UI says so).
+Imports, like everything else here, are saved with the same code as `kaf clusters import`.
+
+Providers (`P` in Clusters) lists configured providers and suggestions. `enter` adds a suggestion
+or shows a provider's clusters, `a` adds a kube context by hand, `e` edits, `d` removes (type the
+name; the provider's clusters stay unless you tick "Remove all"), and `L` logs in again for
+providers with a login of their own. Kubernetes logins belong to the kubeconfig.
+
+`kaf ui` saves every change to the config file at once, starting from the file as it is on disk.
+When another kaf process changes the file, the UI reloads it. `read-only` protects a cluster's data,
+not its config entry: you can still edit or remove the entry.
+
 ### Produce with a schema
 
 Press `Ctrl-G` in the producer to edit schema settings. Select a key and value writer

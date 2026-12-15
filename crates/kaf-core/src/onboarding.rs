@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 pub use add::{
-    AddError, AddFailure, AddOptions, AddReport, Added, CHECK_TIMEOUT, CheckError, Checked,
-    Connected, ImportEntry, ImportFailure, ImportReport, Saved, Skip, add, check, detect_registry,
-    import, validate,
+    AddError, AddFailure, AddOptions, AddReport, Added, BeforeSave, CHECK_TIMEOUT, CheckError,
+    Checked, Connected, ImportEntry, ImportFailure, ImportReport, Saved, Skip, add, add_checked,
+    check, detect_registry, import, import_checked, validate,
 };
 pub use entry::{AuthInput, ConfluentOverrides, confluent_from_properties};
 
@@ -946,56 +946,126 @@ fn secret_fields(c: &mut Cluster) -> Vec<(&'static str, &mut String)> {
 /// `keyring:kaf/NAME/FIELD` references, according to `store`. Values that are
 /// already references (`env:`, `cmd:`, ...) are left alone.
 pub fn store_secrets(c: &mut Cluster, store: SecretStore) -> Result<Stored, OnboardingError> {
+    let (stored, undo) = store_secrets_undoable(c, store)?;
+    undo.keep();
+    Ok(stored)
+}
+
+/// What a keychain entry holds now, `None` when there is none. Other read
+/// errors are errors: an undo must not delete what it could not read.
+fn current(r: &KeyringRef) -> Result<Option<String>, secret::SecretError> {
+    match secret::resolve(&r.reference()) {
+        Ok(v) => Ok(Some(v)),
+        Err(secret::SecretError::KeyringNotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Keychain writes that are put back when dropped, unless kept: earlier
+/// values return, new ones are deleted. A save that fails or is refused
+/// leaves the keychain as it was.
+#[must_use = "dropping it undoes the keychain writes"]
+#[derive(Debug, Default)]
+pub struct SecretUndo(Vec<(KeyringRef, Option<String>)>);
+
+impl SecretUndo {
+    /// The change was saved: keep the new values.
+    pub fn keep(mut self) {
+        self.0.clear();
+    }
+
+    fn extend(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+}
+
+impl Drop for SecretUndo {
+    fn drop(&mut self) {
+        for (r, previous) in self.0.drain(..).rev() {
+            let _ = match previous {
+                Some(v) => secret::keyring_store(&r, &v).map(drop),
+                None => secret::keyring_delete(&r).map(drop),
+            };
+        }
+    }
+}
+
+/// [`store_secrets`] that can be undone: drop the [`SecretUndo`] when the
+/// entry is not saved after all. Each entry's earlier value is read right
+/// before it is written.
+pub fn store_secrets_undoable(
+    c: &mut Cluster,
+    store: SecretStore,
+) -> Result<(Stored, SecretUndo), OnboardingError> {
     let name = c.name.clone();
     let mut fields: Vec<_> = secret_fields(c)
         .into_iter()
         .filter(|(_, v)| !v.is_empty() && !secret::is_reference(v))
         .collect();
     if fields.is_empty() {
-        return Ok(Stored::Nothing);
+        return Ok((Stored::Nothing, SecretUndo::default()));
     }
     if store == SecretStore::Inline {
-        return Ok(Stored::Inline);
+        return Ok((Stored::Inline, SecretUndo::default()));
     }
-    let mut stored = Vec::new();
+    let mut undo = SecretUndo::default();
+    let mut originals = Vec::new();
+    let mut failed = None;
     for (field, value) in &mut fields {
         let r = KeyringRef::for_cluster(&name, field);
-        match secret::keyring_store(&r, value) {
-            Ok(reference) => stored.push((r, std::mem::replace(*value, reference))),
+        let written = current(&r)
+            .and_then(|previous| secret::keyring_store(&r, value).map(|re| (previous, re)));
+        match written {
+            Ok((previous, reference)) => {
+                undo.0.push((r, previous));
+                originals.push(std::mem::replace(*value, reference));
+            }
             Err(e) => {
-                // Roll back what was stored so far: all inline or all keychain.
-                for (r, original) in stored {
-                    let _ = secret::keyring_delete(&r);
-                    if let Some((_, v)) = fields
-                        .iter_mut()
-                        .find(|(f, _)| KeyringRef::for_cluster(&name, f) == r)
-                    {
-                        **v = original;
-                    }
-                }
-                return match store {
-                    SecretStore::Keyring => Err(e.into()),
-                    _ => Ok(Stored::InlineFallback(e.to_string())),
-                };
+                failed = Some(e);
+                break;
             }
         }
     }
-    Ok(Stored::Keyring(stored.len()))
+    let Some(e) = failed else {
+        return Ok((Stored::Keyring(undo.0.len()), undo));
+    };
+    // All inline or all keychain: what was stored so far goes back.
+    drop(undo);
+    for ((_, v), original) in fields.iter_mut().zip(originals) {
+        **v = original;
+    }
+    match store {
+        SecretStore::Keyring => Err(e.into()),
+        _ => Ok((Stored::InlineFallback(e.to_string()), SecretUndo::default())),
+    }
 }
 
 /// Moves the keychain secrets kaf stored for an entry named `old`
 /// (`keyring:kaf/OLD/FIELD`) to `kaf/NEW/FIELD` and rewrites the references
 /// in `c`, so a renamed entry keeps owning them. Returns `(old, new)` pairs:
-/// delete the old ones once the config is saved (or the new ones if saving
-/// fails). On error nothing changes and copies made so far are removed.
+/// delete the old ones once the config is saved. On error the keychain is as
+/// before. To undo the copies when the save fails, use [`replace_cluster`].
 pub fn rename_secrets(
     c: &mut Cluster,
     old: &str,
     new: &str,
 ) -> Result<Vec<(KeyringRef, KeyringRef)>, OnboardingError> {
+    let (moved, undo) = rename_secrets_undoable(c, old, new)?;
+    undo.keep();
+    Ok(moved)
+}
+
+/// [`rename_secrets`] whose copies are undone (the targets' earlier values
+/// come back) unless kept.
+fn rename_secrets_undoable(
+    c: &mut Cluster,
+    old: &str,
+    new: &str,
+) -> Result<(Vec<(KeyringRef, KeyringRef)>, SecretUndo), OnboardingError> {
     let prefix = format!("{old}/");
     let mut work = c.clone();
     let mut moved: Vec<(KeyringRef, KeyringRef)> = Vec::new();
+    let mut undo = SecretUndo::default();
     for (_, v) in secret_fields(&mut work) {
         let Some(r) = KeyringRef::from_value(v) else {
             continue;
@@ -1008,19 +1078,16 @@ pub fn rename_secrets(
             continue;
         };
         let target = KeyringRef::for_cluster(new, field);
-        let copied = secret::resolve(&r.reference())
-            .and_then(|s| secret::keyring_store(&target, &s).map(drop));
-        if let Err(e) = copied {
-            for (_, t) in &moved {
-                let _ = secret::keyring_delete(t);
-            }
-            return Err(e.into());
-        }
+        let previous = secret::resolve(&r.reference()).and_then(|s| {
+            let previous = current(&target)?;
+            secret::keyring_store(&target, &s).map(|_| previous)
+        })?;
+        undo.0.push((target.clone(), previous));
         *v = target.reference();
         moved.push((r, target));
     }
     *c = work;
-    Ok(moved)
+    Ok((moved, undo))
 }
 
 /// What [`replace_cluster`] did besides saving.
@@ -1040,7 +1107,19 @@ pub fn replace_cluster(
     config: &mut crate::config::Config,
     at: &crate::config::ConfigPath,
     old: &str,
+    cluster: Cluster,
+) -> Result<Replaced, AddError> {
+    replace_cluster_checked(config, at, old, cluster, &|| Ok(()))
+}
+
+/// [`replace_cluster`] that asks `before_save` first; its error undoes the
+/// keychain moves like a failed save.
+pub fn replace_cluster_checked(
+    config: &mut crate::config::Config,
+    at: &crate::config::ConfigPath,
+    old: &str,
     mut cluster: Cluster,
+    before_save: add::BeforeSave<'_>,
 ) -> Result<Replaced, AddError> {
     let pos = config
         .clusters
@@ -1049,19 +1128,17 @@ pub fn replace_cluster(
         .ok_or_else(|| crate::config::ConfigError::UnknownCluster(old.to_string()))?;
     let new = cluster.name.clone();
     let mut next = config.clone();
-    let moved = if new == old {
-        Vec::new()
+    let (moved, undo) = if new == old {
+        (Vec::new(), SecretUndo::default())
     } else {
         next.rename_cluster(old, &new)?;
-        rename_secrets(&mut cluster, old, &new)?
+        // Before the keychain changes: a refusal leaves it alone.
+        before_save()?;
+        rename_secrets_undoable(&mut cluster, old, &new)?
     };
     next.clusters[pos] = cluster;
-    if let Err(e) = next.save(at) {
-        for (_, n) in &moved {
-            let _ = secret::keyring_delete(n);
-        }
-        return Err(e.into());
-    }
+    before_save().and_then(|()| next.save(at))?;
+    undo.keep();
     *config = next;
     let leftover = moved
         .iter()

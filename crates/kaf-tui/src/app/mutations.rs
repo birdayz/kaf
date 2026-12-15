@@ -22,7 +22,7 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    fn next_id(&mut self) -> u64 {
+    pub(super) fn next_id(&mut self) -> u64 {
         self.last += 1;
         self.last
     }
@@ -232,6 +232,13 @@ impl App {
                 let id = self.pending.track(&m);
                 f.req = Some(id);
                 vec![Effect::Request(Request::Mutate(id, m))]
+            }
+            Ok(Submit::Manage(op)) => {
+                f.busy = true;
+                f.error = None;
+                let id = self.pending.next_id();
+                f.req = Some(id);
+                vec![Effect::Manage(crate::manage::Job { id, op })]
             }
             Ok(Submit::Plan(spec)) => {
                 f.busy = true;

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 
 use super::table::{Column, Row, TableView, cell, highlighted, scroll_offset};
 use super::{empty_state, failure_state, key_line, loading, spinner, status_line};
-use crate::app::{App, Hit, Item, ListId};
+use crate::app::{App, ClusterItem, Hit, Item, ListId, ProviderItem};
 use crate::fmt;
 use crate::model::{GroupState, Reach};
 use crate::theme::Styles;
@@ -588,10 +588,101 @@ pub fn nodes(app: &mut App, area: Rect, buf: &mut Buffer) {
 
 // ---- Clusters ----
 
+fn type_label(type_id: &str) -> &str {
+    match type_id {
+        "k8s" => "Kubernetes",
+        "redpanda-cloud" => "Redpanda Cloud",
+        "msk" => "Amazon MSK",
+        other => other,
+    }
+}
+
+fn origin_label(origin: &str) -> &str {
+    match origin {
+        "kubeconfig" => "kubeconfig",
+        "rpk" => "rpk login",
+        "aws" => "AWS config",
+        other => other,
+    }
+}
+
+/// Short form of a discovery error for a table cell.
+fn short(message: &str) -> String {
+    match crate::manage::Problem::of(message) {
+        Some(p) => p.label().to_string(),
+        None => {
+            let first = message.split(['\n', ';']).next().unwrap_or(message).trim();
+            fmt::truncate(first, 32)
+        }
+    }
+}
+
+/// The discovery state of provider `p` for its heading: nothing while it is
+/// fast (RFC 0003: no spinner under 150 ms), then a spinner; afterwards what
+/// it found or why it failed.
+fn disc_status(app: &App, p: &str) -> Line<'static> {
+    let s = &app.styles;
+    let Some(d) = app.manage.discovery.get(p) else {
+        return Line::raw("");
+    };
+    if d.slow(app.now) {
+        return Line::from(vec![
+            Span::styled(spinner(app), s.muted()),
+            Span::styled(" discovering", s.subtle()),
+        ]);
+    }
+    match &d.result {
+        None => Line::raw(""),
+        Some(Err(f)) => Line::from(vec![
+            Span::styled("✗ ", s.danger()),
+            Span::styled(short(&f.message), s.danger()),
+        ]),
+        Some(Ok(found)) => {
+            let new = app
+                .manage
+                .items
+                .iter()
+                .filter(|it| matches!(it, ClusterItem::Found(q, _) if q == p))
+                .count();
+            let mut spans = vec![
+                Span::styled("✓ ", s.success()),
+                Span::styled(
+                    match (found.clusters.len(), new) {
+                        (0, _) => "none found".to_string(),
+                        (n, 0) => format!("{n} found, all imported"),
+                        (n, k) => format!("{n} found, {k} not imported"),
+                    },
+                    s.muted(),
+                ),
+            ];
+            if !found.warnings.is_empty() {
+                let n = found.warnings.len();
+                spans.push(Span::styled(
+                    format!(" · {n} warning{}", if n == 1 { "" } else { "s" }),
+                    s.warning(),
+                ));
+            }
+            Line::from(spans)
+        }
+    }
+}
+
+/// The problem under a provider heading, and what to do.
+fn note_text(app: &App, p: &str) -> (String, String) {
+    match app.manage.discovery.get(p).and_then(|d| d.result.as_ref()) {
+        Some(Err(f)) => (
+            f.message.clone(),
+            f.hints.first().cloned().unwrap_or_default(),
+        ),
+        Some(Ok(found)) => (found.warnings.join("; "), String::new()),
+        None => (String::new(), String::new()),
+    }
+}
+
 pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
     let s = app.styles;
     let (table_area, status) = split(area);
-    if app.clusters.is_empty() {
+    if app.manage.items.is_empty() {
         empty_state(
             buf,
             table_area,
@@ -608,7 +699,11 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
                 ),
                 Line::from(vec![
                     Span::styled("Add one with ", s.muted()),
-                    Span::styled("kaf config add-cluster NAME -b HOST:PORT", s.accent()),
+                    Span::styled("a", s.accent()),
+                    Span::styled(", set up a provider with ", s.muted()),
+                    Span::styled("P", s.accent()),
+                    Span::styled(", or run ", s.muted()),
+                    Span::styled("kaf clusters add NAME -b HOST:PORT", s.accent()),
                 ]),
             ],
         );
@@ -621,6 +716,8 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
         return;
     }
     let data = app.clusters.clone();
+    let view = app.manage.items.clone();
+    let grouped = view.iter().any(|it| !matches!(it, ClusterItem::Cluster(_)));
     let columns = vec![
         Column::left(" "),
         Column::left("NAME"),
@@ -631,93 +728,280 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
         Column::left("STATUS"),
     ];
     let spin = spinner(app);
+    let indent = |line: Line<'static>| -> Line<'static> {
+        if grouped {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(line.spans);
+            Line::from(spans)
+        } else {
+            line
+        }
+    };
+    let blank = || cell("", s.muted());
     let rows: Vec<Row> = items
         .iter()
-        .map(|Item { index, positions }| {
-            let c = &data[*index];
-            let current = c.name == app.cluster;
-            let name_style = c
-                .color
-                .as_deref()
-                .and_then(|col| s.tokens().named(col))
-                .map(|t| s.token(t))
-                .unwrap_or(if current { s.strong() } else { s.text() });
-            let name = highlighted(&c.name, positions, name_style, s.matched());
-            let brokers = match c.brokers.len() {
-                0 => "—".to_string(),
-                1 => c.brokers[0].clone(),
-                n => format!("{} +{}", c.brokers[0], n - 1),
-            };
-            let reach = match app.reach.get(&c.name) {
-                None | Some(Reach::Probing) => Line::from(vec![
-                    Span::styled(spin, s.muted()),
-                    Span::styled(" checking", s.subtle()),
-                ]),
-                Some(Reach::Reachable(d)) => Line::from(vec![
-                    Span::styled("● ", s.success()),
-                    Span::styled(fmt::latency(*d), s.muted()),
-                ]),
-                Some(Reach::Unreachable(e)) => Line::from(vec![
-                    Span::styled("● ", s.danger()),
-                    Span::styled(e.clone(), s.danger()),
-                ]),
-                Some(Reach::Tunneled) => Line::from(vec![
-                    Span::styled("◌ ", s.info()),
+        .map(|Item { index, positions }| match &view[*index] {
+            ClusterItem::Cluster(ci) => {
+                let c = &data[*ci];
+                let current = c.name == app.cluster;
+                let name_style = c
+                    .color
+                    .as_deref()
+                    .and_then(|col| s.tokens().named(col))
+                    .map(|t| s.token(t))
+                    .unwrap_or(if current { s.strong() } else { s.text() });
+                let name = indent(highlighted(&c.name, positions, name_style, s.matched()));
+                let brokers = match c.brokers.len() {
+                    0 => "—".to_string(),
+                    1 => c.brokers[0].clone(),
+                    n => format!("{} +{}", c.brokers[0], n - 1),
+                };
+                let reach = match app.reach.get(&c.name) {
+                    None | Some(Reach::Probing) => Line::from(vec![
+                        Span::styled(spin, s.muted()),
+                        Span::styled(" checking", s.subtle()),
+                    ]),
+                    Some(Reach::Reachable(d)) => Line::from(vec![
+                        Span::styled("● ", s.success()),
+                        Span::styled(fmt::latency(*d), s.muted()),
+                    ]),
+                    Some(Reach::Unreachable(e)) => Line::from(vec![
+                        Span::styled("● ", s.danger()),
+                        Span::styled(e.clone(), s.danger()),
+                    ]),
+                    Some(Reach::Tunneled) => Line::from(vec![
+                        Span::styled("◌ ", s.info()),
+                        Span::styled(
+                            format!("via {}", c.via.clone().unwrap_or_default()),
+                            s.muted(),
+                        ),
+                    ]),
+                };
+                let provider = match &c.source {
+                    Some(src) if !src.kind.is_empty() => src.kind.clone(),
+                    _ => c.provider.clone().unwrap_or_else(|| "—".into()),
+                };
+                Row::new(vec![
+                    if current {
+                        cell("●", s.accent())
+                    } else {
+                        cell(" ", s.text())
+                    },
+                    name,
+                    cell(brokers, s.muted()),
+                    cell(provider, s.text()),
+                    cell(c.auth.clone(), s.muted()),
+                    if c.read_only {
+                        cell("read-only", s.warning())
+                    } else {
+                        cell("", s.muted())
+                    },
+                    reach,
+                ])
+            }
+            ClusterItem::Suggested => Row::wide(
+                vec![blank()],
+                1,
+                Line::from(vec![
+                    Span::styled("Suggested providers", s.header()),
                     Span::styled(
-                        format!("via {}", c.via.clone().unwrap_or_default()),
-                        s.muted(),
+                        "  found on this machine; nothing logs in until you add one",
+                        s.subtle(),
                     ),
                 ]),
-            };
-            Row::new(vec![
-                if current {
-                    cell("●", s.accent())
+            ),
+            ClusterItem::Suggestion(i) => {
+                let sg = &app.manage.suggestions[*i];
+                Row::new(vec![
+                    cell("+", s.accent()),
+                    indent(highlighted(&sg.label, positions, s.text(), s.matched())),
+                    cell(
+                        format!(
+                            "{} from {}",
+                            type_label(&sg.type_id),
+                            origin_label(sg.origin)
+                        ),
+                        s.muted(),
+                    ),
+                    cell(sg.type_id.clone(), s.muted()),
+                    blank(),
+                    if sg.current {
+                        cell("current", s.muted())
+                    } else {
+                        blank()
+                    },
+                    Line::from(vec![
+                        Span::styled("enter", s.accent()),
+                        Span::styled(" add", s.muted()),
+                    ]),
+                ])
+            }
+            ClusterItem::Group(Some(p)) => {
+                let row = app.manage.rows.iter().find(|r| r.name == *p);
+                let (identity, kind) = match row {
+                    Some(r) if r.implicit => {
+                        (r.identity.clone(), format!("{} (implicit)", r.type_id))
+                    }
+                    Some(r) => (r.identity.clone(), r.type_id.clone()),
+                    None => ("not configured".to_string(), "—".to_string()),
+                };
+                Row::new(vec![
+                    blank(),
+                    highlighted(p, positions, s.header(), s.matched()),
+                    cell(identity, s.subtle()),
+                    cell(kind, s.muted()),
+                    blank(),
+                    blank(),
+                    disc_status(app, p),
+                ])
+            }
+            ClusterItem::Group(None) => Row::new(vec![
+                blank(),
+                cell("Configured", s.header()),
+                cell("added by hand", s.subtle()),
+                blank(),
+                blank(),
+                blank(),
+                blank(),
+            ]),
+            ClusterItem::Note(p) => {
+                let (message, hint) = note_text(app, p);
+                let failed = matches!(
+                    app.manage.discovery.get(p).and_then(|d| d.result.as_ref()),
+                    Some(Err(_))
+                );
+                let style = if failed { s.danger() } else { s.warning() };
+                let mut spans = vec![Span::styled(if failed { "  ✗ " } else { "  ⚠ " }, style)];
+                if hint.is_empty() {
+                    spans.push(Span::styled(message, s.muted()));
                 } else {
-                    cell(" ", s.text())
-                },
-                name,
-                cell(brokers, s.muted()),
-                cell(c.provider.clone().unwrap_or_else(|| "—".into()), s.text()),
-                cell(c.auth.clone(), s.muted()),
-                if c.read_only {
-                    cell("read-only", s.warning())
-                } else {
-                    cell("", s.muted())
-                },
-                reach,
-            ])
+                    spans.push(Span::styled(hint, s.text()));
+                    spans.push(Span::styled(format!("  {message}"), s.subtle()));
+                }
+                Row::wide(vec![blank()], 1, Line::from(spans))
+            }
+            ClusterItem::Found(p, j) => {
+                let Some(d) = app.manage.found(p).and_then(|f| f.clusters.get(*j)) else {
+                    return Row::new(vec![blank(); 7]);
+                };
+                let key = crate::app::found_key(p, d);
+                let marked = app.manage.marked.contains(&key);
+                let dim = s.subtle();
+                Row::new(vec![
+                    if marked {
+                        cell("◆", s.accent())
+                    } else {
+                        cell("+", dim)
+                    },
+                    indent(highlighted(&d.name, positions, dim, s.matched())),
+                    cell(d.bootstrap.clone(), dim),
+                    cell(d.kind.clone(), dim),
+                    cell(d.auth.clone(), dim),
+                    cell(d.state.clone(), dim),
+                    if app.manage.busy(&key) {
+                        cell("importing…", s.muted())
+                    } else {
+                        cell("not imported", dim)
+                    },
+                ])
+            }
         })
         .collect();
     draw_table(app, ListId::Clusters, &columns, &rows, table_area, buf);
     let mut link = None;
-    let detail = app
+    let selected = app
         .selected(ListId::Clusters)
-        .and_then(|i| data.get(i))
-        .map(|c| {
-            let mut spans = vec![Span::styled(c.name.clone(), s.strong())];
-            spans.push(Span::styled("  ·  ", s.subtle()));
-            spans.push(Span::styled(c.brokers.join(", "), s.muted()));
-            if c.name == app.cluster {
-                spans.push(Span::styled("  ·  connected", s.accent()));
-            }
-            // Cloud console, where the provider and address give it away (OSC 8).
-            if let Some(url) = crate::links::console_url(c.provider.as_deref(), &c.brokers) {
-                spans.push(Span::styled("  ·  console ", s.muted()));
-                let x = status.x + 2 + Line::from(spans.clone()).width() as u16;
-                let w = (url.chars().count() as u16).min(status.right().saturating_sub(x));
-                // Only when the whole detail survives fit_detail.
-                let total = Line::from(spans.clone()).width() + url.chars().count();
-                if total <= usize::from(status.width.saturating_sub(2)) {
-                    link = Some((Rect::new(x, status.y, w, 1), url.clone()));
+        .and_then(|i| view.get(i).cloned());
+    let detail = match selected {
+        Some(ClusterItem::Cluster(ci)) => data
+            .get(ci)
+            .map(|c| {
+                let mut spans = vec![Span::styled(c.name.clone(), s.strong())];
+                spans.push(Span::styled("  ·  ", s.subtle()));
+                spans.push(Span::styled(c.brokers.join(", "), s.muted()));
+                if c.name == app.cluster {
+                    spans.push(Span::styled("  ·  connected", s.accent()));
                 }
-                spans.push(Span::styled(
-                    url,
-                    s.info().add_modifier(ratatui::style::Modifier::UNDERLINED),
-                ));
+                // Cloud console, where the provider and address give it away (OSC 8).
+                if let Some(url) = crate::links::console_url(c.provider.as_deref(), &c.brokers) {
+                    spans.push(Span::styled("  ·  console ", s.muted()));
+                    let x = status.x + 2 + Line::from(spans.clone()).width() as u16;
+                    let w = (url.chars().count() as u16).min(status.right().saturating_sub(x));
+                    // Only when the whole detail survives fit_detail.
+                    let total = Line::from(spans.clone()).width() + url.chars().count();
+                    if total <= usize::from(status.width.saturating_sub(2)) {
+                        link = Some((Rect::new(x, status.y, w, 1), url.clone()));
+                    }
+                    spans.push(Span::styled(
+                        url,
+                        s.info().add_modifier(ratatui::style::Modifier::UNDERLINED),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .unwrap_or_default(),
+        Some(ClusterItem::Found(p, j)) => app
+            .manage
+            .found(&p)
+            .and_then(|f| f.clusters.get(j))
+            .map(|d| {
+                Line::from(vec![
+                    Span::styled(d.name.clone(), s.strong()),
+                    Span::styled("  ·  ", s.subtle()),
+                    Span::styled(format!("{} in {p}", d.kind), s.muted()),
+                    Span::styled("  ·  ", s.subtle()),
+                    Span::styled("enter imports it", s.accent()),
+                    Span::styled("  ·  ", s.subtle()),
+                    Span::styled(d.bootstrap.clone(), s.muted()),
+                ])
+            })
+            .unwrap_or_default(),
+        Some(ClusterItem::Suggestion(i)) => app
+            .manage
+            .suggestions
+            .get(i)
+            .map(|sg| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("Add {} provider {}", type_label(&sg.type_id), sg.name),
+                        s.strong(),
+                    ),
+                    Span::styled("  ·  ", s.subtle()),
+                    Span::styled("its clusters are discovered right away", s.muted()),
+                ])
+            })
+            .unwrap_or_default(),
+        Some(ClusterItem::Note(p)) => {
+            let (message, hint) = note_text(app, &p);
+            Line::from(vec![
+                Span::styled(message, s.danger()),
+                Span::styled("  ·  ", s.subtle()),
+                Span::styled(hint, s.text()),
+            ])
+        }
+        Some(ClusterItem::Group(Some(p))) => {
+            let n = app.imported_count(&p);
+            let mut spans = vec![
+                Span::styled(p.clone(), s.strong()),
+                Span::styled("  ·  ", s.subtle()),
+                Span::styled(
+                    fmt::plural(n, "cluster imported", "clusters imported"),
+                    s.muted(),
+                ),
+            ];
+            if let Some(Some(Err(f))) = app.manage.discovery.get(&p).map(|d| d.result.as_ref()) {
+                spans.push(Span::styled("  ·  ", s.subtle()));
+                spans.push(Span::styled(f.message.clone(), s.danger()));
+            } else {
+                spans.push(Span::styled("  ·  enter discovers again", s.muted()));
             }
             Line::from(spans)
-        })
-        .unwrap_or_default();
+        }
+        Some(ClusterItem::Group(None)) => {
+            Line::styled("Clusters added by hand or from files", s.muted())
+        }
+        Some(ClusterItem::Suggested) | None => Line::raw(""),
+    };
     status_line(app, ListId::Clusters, status, buf, detail);
     // Only when the status line shows the detail, not the filter prompt.
     let filtering = app
@@ -726,4 +1010,150 @@ pub fn clusters(app: &mut App, area: Rect, buf: &mut Buffer) {
     if let (Some(link), false) = (link, filtering) {
         app.links.push(link);
     }
+}
+
+// ---- Providers ----
+
+pub fn providers(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let s = app.styles;
+    let (table_area, status) = split(area);
+    if app.manage.provider_items.is_empty() {
+        let mut body = vec![
+            Line::from(vec![
+                Span::styled("a", s.accent()),
+                Span::styled(
+                    " adds a Kubernetes context. Kube contexts of your kubeconfig show up here as suggestions.",
+                    s.muted(),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Or run ", s.muted()),
+                Span::styled("kaf provider add k8s", s.accent()),
+            ]),
+        ];
+        for w in &app.manage.warnings {
+            body.push(Line::styled(w.clone(), s.warning()));
+        }
+        empty_state(
+            buf,
+            table_area,
+            &s,
+            Span::styled("○", s.muted()),
+            "No providers",
+            body,
+        );
+        status_line(app, ListId::Providers, status, buf, Line::raw(""));
+        return;
+    }
+    let items = app.items(ListId::Providers);
+    if items.is_empty() {
+        no_match(app, ListId::Providers, table_area, buf, "providers");
+        status_line(app, ListId::Providers, status, buf, Line::raw(""));
+        return;
+    }
+    let view = app.manage.provider_items.clone();
+    let columns = vec![
+        Column::left(" "),
+        Column::left("NAME"),
+        Column::left("TYPE"),
+        Column::left("IDENTITY").flex(14).priority(1),
+        Column::left("LOGIN").priority(3),
+        Column::right("CLUSTERS").priority(2),
+        Column::left("STATUS"),
+    ];
+    let rows: Vec<Row> = items
+        .iter()
+        .map(|Item { index, positions }| match &view[*index] {
+            ProviderItem::Suggestion(i) => {
+                let sg = &app.manage.suggestions[*i];
+                Row::new(vec![
+                    cell("+", s.accent()),
+                    highlighted(&sg.name, positions, s.text(), s.matched()),
+                    cell(sg.type_id.clone(), s.muted()),
+                    cell(
+                        format!("suggested: {} from {}", sg.label, origin_label(sg.origin)),
+                        s.subtle(),
+                    ),
+                    cell("", s.muted()),
+                    cell("", s.muted()),
+                    Line::from(vec![
+                        Span::styled("enter", s.accent()),
+                        Span::styled(" add", s.muted()),
+                    ]),
+                ])
+            }
+            ProviderItem::Provider(i) => {
+                let r = &app.manage.rows[*i];
+                let mut name = highlighted(&r.name, positions, s.strong(), s.matched());
+                if r.implicit {
+                    name.spans.push(Span::styled(" (implicit)", s.subtle()));
+                }
+                let login = crate::manage::login_label(r.login);
+                Row::new(vec![
+                    cell(" ", s.text()),
+                    name,
+                    cell(r.type_id.clone(), s.text()),
+                    cell(r.identity.clone(), s.muted()),
+                    cell(
+                        login,
+                        if r.login == Some(kaf_core::provider::Login::Expired) {
+                            s.danger()
+                        } else {
+                            s.muted()
+                        },
+                    ),
+                    cell(app.imported_count(&r.name).to_string(), s.text()),
+                    disc_status(app, &r.name),
+                ])
+            }
+        })
+        .collect();
+    draw_table(app, ListId::Providers, &columns, &rows, table_area, buf);
+    let selected = app
+        .selected(ListId::Providers)
+        .and_then(|i| view.get(i).cloned());
+    let detail = match selected {
+        Some(ProviderItem::Provider(i)) => app
+            .manage
+            .rows
+            .get(i)
+            .map(|r| {
+                let mut spans = vec![
+                    Span::styled(r.name.clone(), s.strong()),
+                    Span::styled("  ·  ", s.subtle()),
+                    Span::styled(r.identity.clone(), s.muted()),
+                ];
+                if let Some(e) = &r.expires {
+                    spans.push(Span::styled(format!("  ·  expires {e}"), s.muted()));
+                }
+                if r.implicit {
+                    spans.push(Span::styled(
+                        "  ·  the current kube context; add it to configure it",
+                        s.muted(),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .unwrap_or_default(),
+        Some(ProviderItem::Suggestion(i)) => app
+            .manage
+            .suggestions
+            .get(i)
+            .map(|sg| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("Add {} provider {}", type_label(&sg.type_id), sg.name),
+                        s.strong(),
+                    ),
+                    Span::styled("  ·  ", s.subtle()),
+                    Span::styled(
+                        format!("{} from {}", sg.label, origin_label(sg.origin)),
+                        s.muted(),
+                    ),
+                ])
+            })
+            .unwrap_or_default(),
+        None => Line::raw(""),
+    };
+    status_line(app, ListId::Providers, status, buf, detail);
 }

@@ -14,16 +14,20 @@ crossterm.workspace = true
 futures.workspace = true
 kaf-core.workspace = true
 kaf-design.workspace = true
+kaf-k8s.workspace = true
 nucleo-matcher.workspace = true
 regex.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 similar.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 unicode-width.workspace = true
 
 [dev-dependencies]
+kaf-core = { workspace = true, features = ["test-keyring"] }
 kaf-testkit.workspace = true
+tempfile.workspace = true
 insta.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 

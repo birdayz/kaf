@@ -604,6 +604,7 @@ impl Provider for K8sProvider {
                 "k8s clusters are reached through the Kubernetes API (k8s://); network {n:?} does not apply"
             )));
         }
+        let auto = choice.credentials == EntryCredentials::Auto;
         let creds = match &choice.credentials {
             EntryCredentials::Auto => Credentials::Auto,
             EntryCredentials::User(u) => Credentials::User(u.clone()),
@@ -619,6 +620,16 @@ impl Provider for K8sProvider {
             choice.name.as_deref(),
             &creds,
         )
+        .map_err(|e| {
+            let missing = auto
+                .then(|| select_listener(dc, choice.listener.as_deref()).ok())
+                .flatten()
+                .and_then(|l| crate::k8s::missing_credentials(dc, l));
+            match (e, missing) {
+                (Error::Entry(message), Some(missing)) => Error::Credentials { message, missing },
+                (e, _) => e,
+            }
+        })
     }
 
     fn refresh<'a>(&'a self, saved: &'a Cluster) -> BoxFuture<'a, Result<Refresh>> {

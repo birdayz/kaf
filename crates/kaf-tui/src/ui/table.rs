@@ -86,11 +86,23 @@ impl Column {
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub cells: Vec<Line<'static>>,
+    /// A line drawn across the columns from this one to the right edge,
+    /// truncated to fit; it never widens a column.
+    pub wide: Option<(usize, Line<'static>)>,
 }
 
 impl Row {
     pub fn new(cells: Vec<Line<'static>>) -> Self {
-        Self { cells }
+        Self { cells, wide: None }
+    }
+
+    /// `cells` up to column `from`, then `line` across the rest.
+    pub fn wide(mut cells: Vec<Line<'static>>, from: usize, line: Line<'static>) -> Self {
+        cells.truncate(from);
+        Self {
+            cells,
+            wide: Some((from, line)),
+        }
     }
 }
 
@@ -306,7 +318,15 @@ impl TableView<'_> {
                 buf.set_style(row_area, s.hover());
             }
             let mut x = area.x + GUTTER;
+            let right = area.x + GUTTER + content_width;
             for &(c, w) in &layout {
+                if let Some((from, line)) = &row.wide
+                    && c >= *from
+                {
+                    let w = right.saturating_sub(x);
+                    put(buf, x, y, &fit_line(line, usize::from(w)), w, Align::Left);
+                    break;
+                }
                 if let Some(cell) = row.cells.get(c) {
                     let line = fit_line(cell, usize::from(w));
                     put(buf, x, y, &line, w, self.columns[c].align);

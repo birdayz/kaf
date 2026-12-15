@@ -12,6 +12,8 @@ default = []
 aws = ["kaf-client/aws"]
 # keyring: secret references (OS keychain).
 keyring = ["dep:keyring"]
+# test-keyring: an opt-in in-memory keychain for the tests of other crates.
+test-keyring = []
 
 [dependencies]
 base64.workspace = true

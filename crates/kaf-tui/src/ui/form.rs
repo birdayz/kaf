@@ -235,10 +235,15 @@ pub fn form(app: &App, f: &Form, area: Rect, buf: &mut Buffer) {
                 if focused {
                     buf.set_style(Rect::new(x + label, y, w, 1), s.selected());
                 }
+                let shown = if fl.secret && !kaf_core::secret::is_reference(&e.lines[0]) {
+                    "•".repeat(e.lines[0].chars().count())
+                } else {
+                    e.lines[0].clone()
+                };
                 draw_edit_line(
                     buf,
                     Rect::new(x + label, y, w, 1),
-                    &e.lines[0],
+                    &shown,
                     focused.then_some(e.col),
                     Some(fl.hint),
                     s,

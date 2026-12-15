@@ -4,13 +4,22 @@ expression: snap
 ---
 ╭ kaf ─ ● prod-eu · confluent · read-only ─ 6 brokers ─  DEMO DATA  ─────────────────────────────────────────────────────────────────────────── ctrl-k palette ╮
 │ Topics 23    Groups 10    Schemas    Nodes 6    Clusters 5                                                                                                   │
-├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 2 of 5 ─┤
-│      NAME           BROKERS                                                     PROVIDER   AUTH                      MODE       STATUS                       │
-│   ●  prod-eu        pkc-4r087.eu-central-1.aws.confluent.cloud:9092 +1          confluent  SASL_SSL · PLAIN          read-only  ● 18 ms                      │
-│ ▌    staging        seed-2c41a8f0.cu8bbm4l1r.fmc.prd.cloud.redpanda.com:9092    redpanda   SASL_SSL · SCRAM-SHA-256             ● 42 ms                      │
-│      msk-analytics  b-1.analytics.x7k2pq.c3.kafka.eu-west-1.amazonaws.com:9098  msk        SASL_SSL · AWS_MSK_IAM               ● timed out                  │
-│      k8s-dev        my-cluster-kafka-bootstrap.kafka:9092                       strimzi    PLAINTEXT                            ◌ via k8s:kafka/my-cluster   │
-│      local          localhost:9092                                              local      PLAINTEXT                            ⠋ checking                   │
+├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 9 of 14 ─┤
+│      NAME                    BROKERS                                                     PROVIDER        MODE       STATUS                                   │
+│      Suggested providers  found on this machine; nothing logs in until you add one                                                                           │
+│   +    staging-eks           Kubernetes from kubeconfig                                  k8s                        enter add                                │
+│      prod-k8s                context prod-eu-k8s, namespaces kafka                       k8s                        ✗ forbidden                              │
+│        ✗ Your kube user may not list these resources; limit the namespaces (P, then e) or ask for read access in prod-eu-k8s.  provider "prod-k8s": kafkas.… │
+│      kind-dev                context kind-dev, all namespaces                            k8s (implicit)             ✓ 4 found, 3 not imported                │
+│        k8s-dev               my-cluster-kafka-bootstrap.kafka:9092                       strimzi                    ◌ via k8s://kind-dev/kafka               │
+│   +    k8s/redpanda/rp       rp.redpanda.svc.cluster.local:9093                          redpanda        ready      not imported                             │
+│   ◆    k8s/analytics/events  events-kafka-bootstrap.analytics.svc:9093                   strimzi         not-ready  not imported                             │
+│ ▌ +    k8s/default/kafka     kafka.default.svc:9092                                      service         unknown    not imported                             │
+│      Configured              added by hand                                                                                                                   │
+│   ●    prod-eu               pkc-4r087.eu-central-1.aws.confluent.cloud:9092 +1          confluent       read-only  ● 18 ms                                  │
+│        staging               seed-2c41a8f0.cu8bbm4l1r.fmc.prd.cloud.redpanda.com:9092    redpanda                   ● 42 ms                                  │
+│        msk-analytics         b-1.analytics.x7k2pq.c3.kafka.eu-west-1.amazonaws.com:9098  msk                        ● timed out                              │
+│        local                 localhost:9092                                              local                      ⠋ checking                               │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
@@ -39,36 +48,27 @@ expression: snap
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│                                                                                                                                                              │
-│   staging  ·  seed-2c41a8f0.cu8bbm4l1r.fmc.prd.cloud.redpanda.com:9092  ·  console https://cloud.redpanda.com/                                               │
-╰─ enter switch · / filter ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────── ? help · q quit ╯
+│   k8s/default/kafka  ·  service in kind-dev  ·  enter imports it  ·  kafka.default.svc:9092                                                                  │
+╰─ enter import · space mark · i import · I import all · a add · e edit · R rename · d remove · w read-only · S sync · P providers ─────────── ? help · q quit ╯
 --- styles (row: from-to fg bg modifiers) ---
  0: 0-1 #cfd4dc Reset; 2-4 #3556d6 Reset; 5-7 #cfd4dc Reset; 8-9 #1a7f37 Reset; 10-16 #cf222e Reset; 17-31 #57606a Reset; 32-40 #9a6700 Reset; 41-43 #cfd4dc Reset; 44-52 #57606a Reset; 53-55 #cfd4dc Reset; 56-66 #9a6700 Reset REVERSED; 67-143 #cfd4dc Reset; 144-149 #1f2328 Reset; 150-158 #57606a Reset; 159-159 #cfd4dc Reset;
  1: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-7 #57606a Reset; 8-10 #8c959f Reset; 11-14 #1f2328 Reset; 15-20 #57606a Reset; 21-23 #8c959f Reset; 24-27 #1f2328 Reset; 28-34 #57606a Reset; 35-38 #1f2328 Reset; 39-43 #57606a Reset; 44-45 #8c959f Reset; 46-49 #1f2328 Reset; 50-57 #3556d6 Reset UNDERLINED; 58-59 #57606a Reset; 60-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 2: 0-150 #cfd4dc Reset; 151-156 #57606a Reset; 157-159 #cfd4dc Reset;
- 3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #57606a Reset BOLD; 5-6 #1f2328 Reset; 7-10 #57606a Reset BOLD; 11-21 #1f2328 Reset; 22-28 #57606a Reset BOLD; 29-81 #1f2328 Reset; 82-89 #57606a Reset BOLD; 90-92 #1f2328 Reset; 93-96 #57606a Reset BOLD; 97-118 #1f2328 Reset; 119-122 #57606a Reset BOLD; 123-129 #1f2328 Reset; 130-135 #57606a Reset BOLD; 136-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 4: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #3556d6 Reset; 5-6 #1f2328 Reset; 7-13 #cf222e Reset; 14-21 #1f2328 Reset; 22-71 #57606a Reset; 72-92 #1f2328 Reset; 93-108 #57606a Reset; 109-118 #1f2328 Reset; 119-127 #9a6700 Reset; 128-129 #1f2328 Reset; 130-131 #1a7f37 Reset; 132-136 #57606a Reset; 137-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 5: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-21 #1f2328 #e2e9ff; 22-77 #57606a #e2e9ff; 78-92 #1f2328 #e2e9ff; 93-116 #57606a #e2e9ff; 117-129 #1f2328 #e2e9ff; 130-131 #1a7f37 #e2e9ff; 132-136 #57606a #e2e9ff; 137-157 #1f2328 #e2e9ff; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 6: 0-0 #cfd4dc Reset; 1-21 #1f2328 Reset; 22-79 #57606a Reset; 80-92 #1f2328 Reset; 93-114 #57606a Reset; 115-129 #1f2328 Reset; 130-140 #cf222e Reset; 141-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 7: 0-0 #cfd4dc Reset; 1-21 #1f2328 Reset; 22-58 #57606a Reset; 59-92 #1f2328 Reset; 93-101 #57606a Reset; 102-129 #1f2328 Reset; 130-131 #0969da Reset; 132-155 #57606a Reset; 156-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 8: 0-0 #cfd4dc Reset; 1-21 #1f2328 Reset; 22-35 #57606a Reset; 36-92 #1f2328 Reset; 93-101 #57606a Reset; 102-129 #1f2328 Reset; 130-130 #57606a Reset; 131-139 #8c959f Reset; 140-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
- 9: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-10: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-11: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-12: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-13: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-14: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-15: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-16: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-17: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 2: 0-149 #cfd4dc Reset; 150-156 #57606a Reset; 157-159 #cfd4dc Reset;
+ 3: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #57606a Reset BOLD; 5-6 #1f2328 Reset; 7-10 #57606a Reset BOLD; 11-30 #1f2328 Reset; 31-37 #57606a Reset BOLD; 38-90 #1f2328 Reset; 91-98 #57606a Reset BOLD; 99-106 #1f2328 Reset; 107-110 #57606a Reset BOLD; 111-117 #1f2328 Reset; 118-123 #57606a Reset BOLD; 124-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 4: 0-0 #cfd4dc Reset; 1-6 #1f2328 Reset; 7-25 #57606a Reset BOLD; 26-83 #8c959f Reset; 84-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 5: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #3556d6 Reset; 5-30 #1f2328 Reset; 31-56 #57606a Reset; 57-90 #1f2328 Reset; 91-93 #57606a Reset; 94-117 #1f2328 Reset; 118-122 #3556d6 Reset; 123-126 #57606a Reset; 127-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 6: 0-0 #cfd4dc Reset; 1-6 #1f2328 Reset; 7-14 #57606a Reset BOLD; 15-30 #1f2328 Reset; 31-67 #8c959f Reset; 68-90 #1f2328 Reset; 91-93 #57606a Reset; 94-117 #1f2328 Reset; 118-128 #cf222e Reset; 129-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 7: 0-0 #cfd4dc Reset; 1-6 #1f2328 Reset; 7-10 #cf222e Reset; 11-126 #1f2328 Reset; 127-157 #8c959f Reset; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 8: 0-0 #cfd4dc Reset; 1-6 #1f2328 Reset; 7-14 #57606a Reset BOLD; 15-30 #1f2328 Reset; 31-62 #8c959f Reset; 63-90 #1f2328 Reset; 91-104 #57606a Reset; 105-117 #1f2328 Reset; 118-119 #1a7f37 Reset; 120-142 #57606a Reset; 143-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+ 9: 0-0 #cfd4dc Reset; 1-30 #1f2328 Reset; 31-67 #57606a Reset; 68-117 #1f2328 Reset; 118-119 #0969da Reset; 120-143 #57606a Reset; 144-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+10: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #8c959f Reset; 5-8 #1f2328 Reset; 9-23 #8c959f Reset; 24-30 #1f2328 Reset; 31-64 #8c959f Reset; 65-90 #1f2328 Reset; 91-98 #8c959f Reset; 99-106 #1f2328 Reset; 107-111 #8c959f Reset; 112-117 #1f2328 Reset; 118-129 #8c959f Reset; 130-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+11: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #3556d6 Reset; 5-8 #1f2328 Reset; 9-28 #8c959f Reset; 29-30 #1f2328 Reset; 31-71 #8c959f Reset; 72-90 #1f2328 Reset; 91-97 #8c959f Reset; 98-106 #1f2328 Reset; 107-115 #8c959f Reset; 116-117 #1f2328 Reset; 118-129 #8c959f Reset; 130-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+12: 0-0 #cfd4dc Reset; 1-1 #1f2328 Reset; 2-2 #3556d6 #e2e9ff; 3-3 #1f2328 #e2e9ff; 4-4 #8c959f #e2e9ff; 5-8 #1f2328 #e2e9ff; 9-25 #8c959f #e2e9ff; 26-30 #1f2328 #e2e9ff; 31-52 #8c959f #e2e9ff; 53-90 #1f2328 #e2e9ff; 91-97 #8c959f #e2e9ff; 98-106 #1f2328 #e2e9ff; 107-113 #8c959f #e2e9ff; 114-117 #1f2328 #e2e9ff; 118-129 #8c959f #e2e9ff; 130-157 #1f2328 #e2e9ff; 158-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+13: 0-0 #cfd4dc Reset; 1-6 #1f2328 Reset; 7-16 #57606a Reset BOLD; 17-30 #1f2328 Reset; 31-43 #8c959f Reset; 44-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+14: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-4 #3556d6 Reset; 5-8 #1f2328 Reset; 9-15 #cf222e Reset; 16-30 #1f2328 Reset; 31-80 #57606a Reset; 81-106 #1f2328 Reset; 107-115 #9a6700 Reset; 116-117 #1f2328 Reset; 118-119 #1a7f37 Reset; 120-124 #57606a Reset; 125-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+15: 0-0 #cfd4dc Reset; 1-30 #1f2328 Reset; 31-86 #57606a Reset; 87-117 #1f2328 Reset; 118-119 #1a7f37 Reset; 120-124 #57606a Reset; 125-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+16: 0-0 #cfd4dc Reset; 1-30 #1f2328 Reset; 31-88 #57606a Reset; 89-117 #1f2328 Reset; 118-128 #cf222e Reset; 129-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+17: 0-0 #cfd4dc Reset; 1-30 #1f2328 Reset; 31-44 #57606a Reset; 45-117 #1f2328 Reset; 118-118 #57606a Reset; 119-127 #8c959f Reset; 128-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 18: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 19: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 20: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
@@ -97,5 +97,5 @@ expression: snap
 43: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 44: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
 45: 0-0 #cfd4dc Reset; 1-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-46: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-10 #1f2328 Reset BOLD; 11-15 #8c959f Reset; 16-84 #57606a Reset; 85-111 #0969da Reset UNDERLINED; 112-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
-47: 0-2 #cfd4dc Reset; 3-7 #1f2328 Reset BOLD; 8-14 #57606a Reset; 15-17 #8c959f Reset; 18-18 #1f2328 Reset BOLD; 19-25 #57606a Reset; 26-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;
+46: 0-0 #cfd4dc Reset; 1-3 #1f2328 Reset; 4-20 #1f2328 Reset BOLD; 21-25 #8c959f Reset; 26-44 #57606a Reset; 45-49 #8c959f Reset; 50-65 #3556d6 Reset; 66-70 #8c959f Reset; 71-92 #57606a Reset; 93-158 #1f2328 Reset; 159-159 #cfd4dc Reset;
+47: 0-2 #cfd4dc Reset; 3-7 #1f2328 Reset BOLD; 8-14 #57606a Reset; 15-17 #8c959f Reset; 18-22 #1f2328 Reset BOLD; 23-27 #57606a Reset; 28-30 #8c959f Reset; 31-31 #1f2328 Reset BOLD; 32-38 #57606a Reset; 39-41 #8c959f Reset; 42-42 #1f2328 Reset BOLD; 43-53 #57606a Reset; 54-56 #8c959f Reset; 57-57 #1f2328 Reset BOLD; 58-61 #57606a Reset; 62-64 #8c959f Reset; 65-65 #1f2328 Reset BOLD; 66-70 #57606a Reset; 71-73 #8c959f Reset; 74-74 #1f2328 Reset BOLD; 75-81 #57606a Reset; 82-84 #8c959f Reset; 85-85 #1f2328 Reset BOLD; 86-92 #57606a Reset; 93-95 #8c959f Reset; 96-96 #1f2328 Reset BOLD; 97-106 #57606a Reset; 107-109 #8c959f Reset; 110-110 #1f2328 Reset BOLD; 111-115 #57606a Reset; 116-118 #8c959f Reset; 119-119 #1f2328 Reset BOLD; 120-129 #57606a Reset; 130-142 #cfd4dc Reset; 143-143 #1f2328 Reset BOLD; 144-148 #57606a Reset; 149-151 #8c959f Reset; 152-152 #1f2328 Reset BOLD; 153-158 #57606a Reset; 159-159 #cfd4dc Reset;

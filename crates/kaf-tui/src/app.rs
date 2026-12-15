@@ -3,8 +3,11 @@
 //! which keeps the whole UI testable with a fixed clock.
 
 mod browser;
+mod clusters;
 mod mutations;
 mod schemas;
+
+pub use clusters::{ClusterItem, Disc, Manage, ProviderItem, found_key};
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -90,6 +93,8 @@ pub enum Page {
     Group(String),
     Messages(String),
     Subject(String),
+    /// Provider setup (RFC 0011), under Clusters.
+    Providers,
 }
 
 impl Page {
@@ -97,6 +102,7 @@ impl Page {
     pub fn tab(&self) -> Tab {
         match self {
             Page::Tab(t) => *t,
+            Page::Providers => Tab::Clusters,
             Page::Topic(_) | Page::Messages(_) => Tab::Topics,
             Page::Group(_) => Tab::Groups,
             Page::Subject(_) => Tab::Schemas,
@@ -118,6 +124,7 @@ pub enum ListId {
     Offsets,
     Members,
     Records,
+    Providers,
 }
 
 impl ListId {
@@ -141,6 +148,7 @@ impl ListId {
             ListId::Configs => "configs",
             ListId::Members => "members",
             ListId::Records => "records",
+            ListId::Providers => "providers",
         }
     }
 }
@@ -238,6 +246,8 @@ pub enum Action {
     ToggleOrder,
     ToggleTheme,
     ToggleInternal,
+    Providers,
+    AddCluster,
     Refresh,
     Help,
     Quit,
@@ -307,6 +317,10 @@ pub enum Effect {
         epoch: u64,
     },
     Copy(String),
+    /// Cluster and provider management, for the manager.
+    Manage(crate::manage::Job),
+    /// Check whether these configured clusters answer.
+    Probe(Vec<String>),
     /// Write records (kaf record schema, one per line) to a file in the
     /// working directory.
     Export {
@@ -445,6 +459,10 @@ pub struct App {
     pub messages: Option<Messages>,
     /// Records the message browser keeps (default 100k).
     pub record_capacity: usize,
+    /// The config as last read (live mode); the manager keeps it current.
+    pub config: Option<Arc<kaf_core::config::Config>>,
+    /// Providers, discovery and suggestions (Clusters view, Providers screen).
+    pub manage: Manage,
     pub stack: Vec<Page>,
     pub lists: HashMap<ListId, ListState>,
     pub topic_tab: usize,
@@ -486,7 +504,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 impl App {
     pub fn new(init: Init) -> Self {
         let now = init.now;
-        Self {
+        let mut app = Self {
             styles: init.styles,
             demo: init.demo,
             clusters: init.clusters,
@@ -504,6 +522,8 @@ impl App {
             registry: Default::default(),
             messages: None,
             record_capacity: DEFAULT_RECORD_CAPACITY,
+            config: None,
+            manage: Manage::default(),
             stack: vec![Page::Tab(Tab::Topics)],
             lists: HashMap::new(),
             topic_tab: 0,
@@ -529,7 +549,9 @@ impl App {
             marks_sent: Vec::new(),
             cache: HashMap::new(),
             pending: mutations::Requests::default(),
-        }
+        };
+        app.rebuild();
+        app
     }
 
     pub fn page(&self) -> &Page {
@@ -557,6 +579,7 @@ impl App {
             || self.topics.loading()
             || self.topic.as_ref().is_some_and(|(_, l)| l.loading())
             || self.group.as_ref().is_some_and(|(_, l)| l.loading())
+            || self.manage.discovering(self.now)
     }
 
     /// Records the topics the topic list shows (or is about to scroll to).
@@ -674,6 +697,7 @@ impl App {
             Update::Probe(name, reach) => {
                 self.reach.insert(name, reach);
             }
+            Update::Manage(e) => effects = self.on_manage(e),
         }
         effects
     }
@@ -851,6 +875,7 @@ impl App {
             Page::Group(_) => [ListId::Offsets, ListId::Members][self.group_tab.min(1)],
             Page::Messages(_) => ListId::Records,
             Page::Subject(_) => ListId::Versions,
+            Page::Providers => ListId::Providers,
         })
     }
 
@@ -859,7 +884,8 @@ impl App {
             ListId::Topics => self.topics.data.as_ref().map_or(0, Vec::len),
             ListId::Groups => self.groups.data.as_ref().map_or(0, Vec::len),
             ListId::Nodes => self.nodes.data.as_ref().map_or(0, |n| n.nodes.len()),
-            ListId::Clusters => self.clusters.len(),
+            ListId::Clusters => self.manage.items.len(),
+            ListId::Providers => self.manage.provider_items.len(),
             ListId::Partitions => self.topic_data().map_or(0, |t| t.partitions.len()),
             ListId::Configs => self.topic_data().map_or(0, |t| t.configs.len()),
             ListId::Consumers => self.topic_data().map_or(0, |t| t.consumers.len()),
@@ -889,7 +915,8 @@ impl App {
             ListId::Topics => self.topics.data.as_ref()?.get(i)?.name.clone(),
             ListId::Groups => self.groups.data.as_ref()?.get(i)?.name.clone(),
             ListId::Nodes => self.nodes.data.as_ref()?.nodes.get(i)?.id.to_string(),
-            ListId::Clusters => self.clusters.get(i)?.name.clone(),
+            ListId::Clusters => self.item_key(self.manage.items.get(i)?),
+            ListId::Providers => self.provider_item_key(self.manage.provider_items.get(i)?),
             ListId::Partitions => self.topic_data()?.partitions.get(i)?.id.to_string(),
             ListId::Configs => self.topic_data()?.configs.get(i)?.name.clone(),
             ListId::Consumers => self.topic_data()?.consumers.get(i)?.group.clone(),
@@ -938,6 +965,28 @@ impl App {
                         r.value.as_deref().unwrap_or("")
                     ))
                 }),
+            ListId::Clusters => Cow::Owned(
+                self.manage
+                    .items
+                    .get(i)
+                    .map(|it| self.item_hay(it))
+                    .unwrap_or_default(),
+            ),
+            ListId::Providers => Cow::Owned(match self.manage.provider_items.get(i) {
+                Some(ProviderItem::Provider(p)) => self
+                    .manage
+                    .rows
+                    .get(*p)
+                    .map(|r| format!("{} {}", r.name, r.type_id))
+                    .unwrap_or_default(),
+                Some(ProviderItem::Suggestion(s)) => self
+                    .manage
+                    .suggestions
+                    .get(*s)
+                    .map(|s| format!("{} {}", s.name, s.type_id))
+                    .unwrap_or_default(),
+                None => String::new(),
+            }),
             _ => Cow::Owned(self.key(id, i).unwrap_or_default()),
         }
     }
@@ -1124,7 +1173,7 @@ impl App {
     fn focus_effect(&self) -> Effect {
         Effect::Request(Request::Focus(match self.page() {
             Page::Tab(Tab::Schemas) => Focus::Schemas(self.registry.context.clone()),
-            Page::Tab(_) => Focus::None,
+            Page::Tab(_) | Page::Providers => Focus::None,
             Page::Topic(t) => Focus::Topic(t.clone()),
             Page::Group(g) => Focus::Group(g.clone()),
             Page::Messages(t) => Focus::Messages(t.clone()),
@@ -1160,19 +1209,23 @@ impl App {
                 }
             }
             // Prepared by open_subject, including any pinned version.
-            Page::Subject(_) => {}
+            Page::Subject(_) | Page::Providers => {}
         }
         if let Page::Tab(_) = page {
-            self.stack.push(page);
+            self.stack.push(page.clone());
         } else {
             if self.stack.is_empty() {
                 self.stack.push(Page::Tab(page.tab()));
             }
             if self.stack.last() != Some(&page) {
-                self.stack.push(page);
+                self.stack.push(page.clone());
             }
         }
-        vec![self.focus_effect()]
+        let mut effects = vec![self.focus_effect()];
+        if matches!(page, Page::Tab(Tab::Clusters) | Page::Providers) {
+            effects.extend(self.discover_if_stale());
+        }
+        effects
     }
 
     fn back(&mut self) -> Vec<Effect> {
@@ -1185,8 +1238,19 @@ impl App {
 
     /// Resets per-cluster state for a new session.
     fn switch(&mut self, cluster: String) -> Vec<Effect> {
-        self.epoch += 1;
         self.cluster = cluster.clone();
+        self.reset_session();
+        self.stack = vec![Page::Tab(Tab::Topics)];
+        self.toast(ToastKind::Success, format!("Switched to {cluster}"));
+        vec![Effect::Switch {
+            cluster,
+            epoch: self.epoch,
+        }]
+    }
+
+    /// Drops everything the old session sent; keeps the Clusters tab's state.
+    fn reset_session(&mut self) {
+        self.epoch += 1;
         self.conn = ConnState::Connecting;
         let now = self.now;
         self.topics = Loadable::new(now);
@@ -1201,13 +1265,11 @@ impl App {
         self.overlay = None;
         self.pending.clear();
         self.cache.clear();
-        self.lists.retain(|id, _| *id == ListId::Clusters);
-        self.stack = vec![Page::Tab(Tab::Topics)];
-        self.toast(ToastKind::Success, format!("Switched to {cluster}"));
-        vec![Effect::Switch {
-            cluster,
-            epoch: self.epoch,
-        }]
+        self.lists
+            .retain(|id, _| matches!(id, ListId::Clusters | ListId::Providers));
+        if self.page().tab() != Tab::Clusters {
+            self.stack = vec![Page::Tab(Tab::Topics)];
+        }
     }
 
     pub fn run(&mut self, action: Action) -> Vec<Effect> {
@@ -1266,6 +1328,16 @@ impl App {
                 self.toast(ToastKind::Info, format!("{what} internal topics"));
                 Vec::new()
             }
+            Action::Providers => {
+                let mut e = self.goto(Page::Tab(Tab::Clusters));
+                e.extend(self.goto(Page::Providers));
+                e
+            }
+            Action::AddCluster => {
+                let mut e = self.goto(Page::Tab(Tab::Clusters));
+                e.extend(self.open_add_cluster());
+                e
+            }
             Action::Refresh => {
                 self.toast(ToastKind::Info, "Refreshing");
                 vec![Effect::Request(Request::Refresh)]
@@ -1295,10 +1367,8 @@ impl App {
                 Some(g) => self.run(Action::OpenGroup(g)),
                 None => Vec::new(),
             },
-            ListId::Clusters => match self.key(id, i) {
-                Some(c) => self.run(Action::Switch(c)),
-                None => Vec::new(),
-            },
+            ListId::Clusters => self.activate_cluster_item(i),
+            ListId::Providers => self.activate_provider_item(i),
             ListId::Offsets => {
                 match self
                     .group_data()
@@ -1355,6 +1425,17 @@ impl App {
                 let p = self.topic_data()?.partitions.get(i)?;
                 Some(format!("{t}/{}", p.id))
             }
+            ListId::Clusters => match self.manage.items.get(i)? {
+                ClusterItem::Cluster(c) => Some(self.clusters.get(*c)?.name.clone()),
+                ClusterItem::Found(p, j) => {
+                    Some(self.manage.found(p)?.clusters.get(*j)?.bootstrap.clone())
+                }
+                it => Some(self.item_hay(it)),
+            },
+            ListId::Providers => match self.manage.provider_items.get(i)? {
+                ProviderItem::Provider(p) => Some(self.manage.rows.get(*p)?.name.clone()),
+                ProviderItem::Suggestion(s) => Some(self.manage.suggestions.get(*s)?.name.clone()),
+            },
             _ => self.key(id, i),
         }
     }
@@ -1436,6 +1517,9 @@ impl App {
                 KeyCode::Char('r') => self.run(Action::Refresh),
                 _ => Vec::new(),
             };
+        }
+        if let Some(effects) = self.manage_key(key) {
+            return effects;
         }
         match key.code {
             KeyCode::Char('q') => vec![Effect::Quit],
@@ -1800,6 +1884,13 @@ impl App {
             "i",
             Action::ToggleInternal,
         ));
+        commands.push(cmd("Providers".into(), "view", "P", Action::Providers));
+        commands.push(cmd(
+            "Add a cluster by hand".into(),
+            "action",
+            "a",
+            Action::AddCluster,
+        ));
         commands.push(cmd("Keyboard shortcuts".into(), "help", "?", Action::Help));
         commands.push(cmd("Quit".into(), "action", "q", Action::Quit));
         for c in &self.clusters {
@@ -2156,7 +2247,40 @@ impl App {
                 ("y", "copy"),
             ],
             Page::Tab(Tab::Nodes) => vec![("/", "filter"), ("y", "copy address")],
-            Page::Tab(Tab::Clusters) => vec![("enter", "switch"), ("/", "filter")],
+            Page::Tab(Tab::Clusters) => {
+                let mut h: Vec<(&'static str, &'static str)> = self
+                    .enter_label()
+                    .map(|e| ("enter", e))
+                    .into_iter()
+                    .collect();
+                if self
+                    .manage
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, ClusterItem::Found(..)))
+                {
+                    h.extend([("space", "mark"), ("i", "import"), ("I", "import all")]);
+                }
+                h.extend([
+                    ("a", "add"),
+                    ("e", "edit"),
+                    ("R", "rename"),
+                    ("d", "remove"),
+                    ("w", "read-only"),
+                    ("S", "sync"),
+                    ("P", "providers"),
+                    ("/", "filter"),
+                ]);
+                h
+            }
+            Page::Providers => vec![
+                ("enter", "clusters / add"),
+                ("a", "add k8s"),
+                ("e", "edit"),
+                ("d", "remove"),
+                ("L", "log in"),
+                ("r", "refresh"),
+            ],
             Page::Topic(_) => {
                 let mut h = vec![("tab", "next tab"), ("m", "messages")];
                 if self.topic_tab == 1 {

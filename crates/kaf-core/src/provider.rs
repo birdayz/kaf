@@ -7,6 +7,7 @@
 
 pub mod k8s;
 mod manage;
+pub mod suggest;
 
 use std::any::Any;
 use std::fmt;
@@ -60,6 +61,10 @@ pub enum Error {
     Backend { provider: String, message: String },
     #[error("{0}")]
     Entry(String),
+    /// The entry needs credentials the provider could not find on its own;
+    /// front ends ask for exactly `missing` and build it again.
+    #[error("{message}")]
+    Credentials { message: String, missing: Missing },
     #[error(transparent)]
     Secret(#[from] SecretError),
 }
@@ -329,6 +334,16 @@ impl fmt::Debug for Discovered {
     }
 }
 
+/// The credentials an import has to ask the user for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "need", rename_all = "kebab-case")]
+pub enum Missing {
+    /// A username and password (or secret references) for `mechanism`.
+    Password { mechanism: String },
+    /// Which of these users the provider knows ([`EntryCredentials::User`]).
+    User { users: Vec<String> },
+}
+
 /// How to build an entry for a discovered cluster (`clusters import` flags).
 #[derive(Clone, Debug, Default)]
 pub struct EntryChoice {
@@ -563,7 +578,8 @@ pub fn instances(config: &Config) -> Vec<ProviderConfig> {
     instances_with(config, &kube)
 }
 
-fn instances_with(config: &Config, kube: &kaf_k8s::KubeContexts) -> Vec<ProviderConfig> {
+/// [`instances`] for the kube contexts `kube`.
+pub fn instances_with(config: &Config, kube: &kaf_k8s::KubeContexts) -> Vec<ProviderConfig> {
     let mut all = config.providers.clone();
     let has_k8s = all.iter().any(|p| p.type_id == k8s::TYPE_ID);
     if let Some(current) = &kube.current
@@ -582,7 +598,9 @@ pub fn find(config: &Config, name: &str) -> Option<ProviderConfig> {
     find_with(config, name, || kaf_k8s::contexts().unwrap_or_default())
 }
 
-fn find_with(
+/// [`find`] with the kube contexts from `kube`, called only when no
+/// provider `name` is configured.
+pub fn find_with(
     config: &Config,
     name: &str,
     kube: impl FnOnce() -> kaf_k8s::KubeContexts,

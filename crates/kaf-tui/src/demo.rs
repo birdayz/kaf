@@ -319,7 +319,12 @@ impl Demo {
                 "SASL_SSL · AWS_MSK_IAM",
             ),
             ClusterRow {
-                via: Some("k8s:kafka/my-cluster".into()),
+                via: Some("k8s://kind-dev/kafka".into()),
+                source: Some(crate::model::SourceRow {
+                    provider: "kind-dev".into(),
+                    id: "kafka/my-cluster".into(),
+                    kind: "strimzi".into(),
+                }),
                 ..c(
                     "k8s-dev",
                     "my-cluster-kafka-bootstrap.kafka:9092",
@@ -333,6 +338,132 @@ impl Demo {
 
     pub fn current_cluster() -> &'static str {
         CURRENT
+    }
+
+    /// The answers of a manager with demo providers: a reachable implicit
+    /// kube context, a configured context that forbids listing, and one
+    /// suggestion. Changes are refused: the demo has no config file.
+    pub fn manage(job: &crate::manage::Job) -> Vec<crate::manage::Event> {
+        use crate::manage::{Event, Found, Op};
+        let Op::Discover { only } = &job.op else {
+            return vec![Event::Done(
+                job.id,
+                Err(Failure::error(
+                    "kaf ui --demo doesn't change the config",
+                    vec!["Run kaf ui without --demo to manage your clusters.".into()],
+                )),
+            )];
+        };
+        let mut out = vec![
+            Event::Providers(Self::providers()),
+            Event::Suggestions(Self::suggestions(), Vec::new()),
+        ];
+        for (name, result) in [
+            ("prod-k8s", Err(Self::forbidden())),
+            (
+                "kind-dev",
+                Ok(Found {
+                    clusters: Self::discovered(),
+                    warnings: Vec::new(),
+                }),
+            ),
+        ] {
+            if only.as_deref().is_none_or(|o| o == name) {
+                out.push(Event::Discovering(name.into()));
+                out.push(Event::Discovered(name.into(), result));
+            }
+        }
+        out
+    }
+
+    pub fn providers() -> Vec<crate::model::ProviderRow> {
+        use kaf_core::provider::{Caps, Login};
+        let row = |name: &str, implicit: bool, identity: &str, settings: &str| {
+            crate::model::ProviderRow {
+                name: name.into(),
+                type_id: "k8s".into(),
+                implicit,
+                identity: identity.into(),
+                login: Some(Login::Delegated),
+                expires: None,
+                caps: Caps::LOGIN | Caps::DISCOVER | Caps::REFRESH | Caps::ROUTE,
+                settings: serde_yaml_ng::from_str(settings).unwrap_or_default(),
+            }
+        };
+        vec![
+            row(
+                "prod-k8s",
+                false,
+                "context prod-eu-k8s, namespaces kafka",
+                "{context: prod-eu-k8s, namespaces: [kafka]}",
+            ),
+            row("kind-dev", true, "context kind-dev, all namespaces", "{}"),
+        ]
+    }
+
+    pub fn suggestions() -> Vec<kaf_core::provider::suggest::Suggestion> {
+        vec![kaf_core::provider::suggest::Suggestion {
+            type_id: "k8s".into(),
+            name: "staging-eks".into(),
+            label: "staging-eks".into(),
+            origin: "kubeconfig",
+            current: false,
+            settings: serde_yaml_ng::from_str("{context: staging-eks}").unwrap_or_default(),
+        }]
+    }
+
+    pub fn forbidden() -> Failure {
+        Failure::error(
+            "provider \"prod-k8s\": kafkas.kafka.strimzi.io is forbidden: User \"dev\" cannot list resource \"kafkas\" in namespace \"kafka\"",
+            vec!["Your kube user may not list these resources; limit the namespaces (P, then e) or ask for read access in prod-eu-k8s.".into()],
+        )
+    }
+
+    pub fn discovered() -> Vec<kaf_core::provider::Discovered> {
+        let d = |id: &str, kind: &str, state: &str, auth: &str, bootstrap: &str| {
+            kaf_core::provider::Discovered {
+                provider: "kind-dev".into(),
+                id: id.into(),
+                path: id.into(),
+                kind: kind.into(),
+                state: state.into(),
+                network: "cluster".into(),
+                auth: auth.into(),
+                bootstrap: bootstrap.into(),
+                name: format!("k8s/{id}"),
+                detail: std::sync::Arc::new(()),
+            }
+        };
+        vec![
+            d(
+                "kafka/my-cluster",
+                "strimzi",
+                "ready",
+                "scram",
+                "my-cluster-kafka-bootstrap.kafka.svc:9094",
+            ),
+            d(
+                "redpanda/rp",
+                "redpanda",
+                "ready",
+                "scram",
+                "rp.redpanda.svc.cluster.local:9093",
+            ),
+            d(
+                "analytics/events",
+                "strimzi",
+                "not-ready",
+                "mtls",
+                "events-kafka-bootstrap.analytics.svc:9093",
+            ),
+            d(
+                "default/kafka",
+                "service",
+                "unknown",
+                "-",
+                "kafka.default.svc:9092",
+            ),
+        ]
     }
 
     pub fn reach(cluster: &str) -> Reach {
