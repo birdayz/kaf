@@ -132,6 +132,22 @@ pub async fn serve_async<F: Future<Output = Response> + Send>(
     listen(usize::MAX, respond).await
 }
 
+/// A bound, non-listening socket on `addr`. Linux refuses connections to it
+/// with a reset; macOS lets them time out instead, so elsewhere the port is
+/// only released.
+#[cfg(target_os = "linux")]
+fn reservation(addr: std::net::SocketAddr) -> Option<TcpSocket> {
+    let socket = TcpSocket::new_v4().ok()?;
+    socket.set_reuseaddr(true).ok()?;
+    socket.bind(addr).ok()?;
+    Some(socket)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reservation(_: std::net::SocketAddr) -> Option<TcpSocket> {
+    None
+}
+
 async fn listen<F: Future<Output = Response> + Send>(
     limit: usize,
     respond: impl Fn(&str, &str, &str, &str) -> F + Send + Sync + 'static,
@@ -151,10 +167,7 @@ async fn listen<F: Future<Output = Response> + Send>(
             };
             if accepted == limit {
                 let addr = listener.take().unwrap().local_addr().unwrap();
-                let socket = TcpSocket::new_v4().unwrap();
-                socket.set_reuseaddr(true).unwrap();
-                socket.bind(addr).unwrap();
-                *reserve.lock().unwrap() = Some(socket);
+                *reserve.lock().unwrap() = reservation(addr);
             }
             let respond = respond.clone();
             let rec = rec.clone();
