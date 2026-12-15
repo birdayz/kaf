@@ -3,15 +3,12 @@
 
 use std::collections::HashSet;
 
-use reqwest::Method;
 use serde::de::DeserializeOwned;
 
-use crate::wire::{
-    ListClustersResponse, ListResourceGroupsResponse, ListServerlessClustersResponse,
-};
+use crate::wire::{ListResourceGroupsResponse, ListServerlessClustersResponse};
 use crate::{
-    CloudTokens, Cluster, Discovered, Discovery, Error, Organization, ResourceGroup,
-    ServerlessCluster, Token,
+    CloudTokens, Discovered, Discovery, Error, Organization, ResourceGroup, ServerlessCluster,
+    Token,
 };
 
 pub(crate) const CURRENT_ORGANIZATION: &str = "/v1/organizations/current";
@@ -103,27 +100,20 @@ pub(crate) fn encode(s: &str) -> String {
     out
 }
 
-/// One REST request. `path` is already percent-encoded; query values are encoded
-/// when the URL is built, and empty ones are left out.
+/// One `GET` request: the only kind kaf sends to Redpanda Cloud (read-only, RFC
+/// 0011). `path` is already percent-encoded; query values are encoded when the
+/// URL is built, and empty ones are left out.
 pub(crate) struct Request {
-    method: Method,
     path: String,
     query: Vec<(String, String)>,
-    body: Option<serde_json::Value>,
 }
 
 impl Request {
-    pub(crate) fn new(method: Method, path: impl Into<String>) -> Request {
+    pub(crate) fn get(path: impl Into<String>) -> Request {
         Request {
-            method,
             path: path.into(),
             query: Vec::new(),
-            body: None,
         }
-    }
-
-    pub(crate) fn get(path: impl Into<String>) -> Request {
-        Request::new(Method::GET, path)
     }
 
     pub(crate) fn query(mut self, key: &str, value: impl Into<String>) -> Request {
@@ -131,11 +121,6 @@ impl Request {
         if !value.is_empty() {
             self.query.push((key.to_string(), value));
         }
-        self
-    }
-
-    pub(crate) fn json(mut self, body: serde_json::Value) -> Request {
-        self.body = Some(body);
         self
     }
 
@@ -158,14 +143,10 @@ pub(crate) async fn call<Resp: DeserializeOwned>(
     token: &Token,
     secrets: &[&str],
 ) -> Result<Resp, CallError> {
-    let mut builder = http
-        .request(req.method.clone(), req.url(base))
+    let resp = http
+        .get(req.url(base))
         .bearer_auth(token.expose())
-        .header(reqwest::header::ACCEPT, "application/json");
-    if let Some(body) = &req.body {
-        builder = builder.json(body);
-    }
-    let resp = builder
+        .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|e| CallError::Transport(transport_detail(e)))?;
@@ -399,13 +380,6 @@ impl ControlPlane {
         .await
     }
 
-    pub async fn list_clusters(&self) -> Result<Vec<Cluster>, Error> {
-        self.paged("/v1/clusters", "ListClusters", |r: ListClustersResponse| {
-            (r.clusters, r.next_page_token)
-        })
-        .await
-    }
-
     pub async fn list_serverless_clusters(&self) -> Result<Vec<ServerlessCluster>, Error> {
         self.paged(
             "/v1/serverless/clusters",
@@ -415,13 +389,6 @@ impl ControlPlane {
         .await
     }
 
-    pub async fn get_cluster(&self, id: &str) -> Result<Cluster, Error> {
-        let what = format!("cluster {id}");
-        let req = Request::get(format!("/v1/clusters/{}", encode(id)));
-        let v: serde_json::Value = self.call(req, &what).await?;
-        unwrap_resource(v, "cluster", &what)
-    }
-
     pub async fn get_serverless_cluster(&self, id: &str) -> Result<ServerlessCluster, Error> {
         let what = format!("serverless cluster {id}");
         let req = Request::get(format!("/v1/serverless/clusters/{}", encode(id)));
@@ -429,14 +396,12 @@ impl ControlPlane {
         unwrap_resource(v, "serverless_cluster", &what)
     }
 
-    /// Every cluster and serverless cluster of the org, as `[resource group, name]`
-    /// paths, sorted by path.
+    /// Every serverless cluster of the org, as `[resource group, name]` paths,
+    /// sorted by path. Dedicated and BYOC clusters are not listed: their Kafka
+    /// listeners don't take the Cloud token.
     pub async fn discover(&self) -> Result<Discovery, Error> {
-        let (groups, clusters, serverless) = tokio::try_join!(
-            self.list_resource_groups(),
-            self.list_clusters(),
-            self.list_serverless_clusters()
-        )?;
+        let (groups, serverless) =
+            tokio::try_join!(self.list_resource_groups(), self.list_serverless_clusters())?;
         let mut warnings = Vec::new();
         let mut group_name = |id: &str, cluster: &str| -> String {
             match groups.iter().find(|g| g.id == id) {
@@ -450,10 +415,6 @@ impl ControlPlane {
             }
         };
         let mut found: Vec<Discovered> = Vec::new();
-        for c in &clusters {
-            let rg = group_name(&c.resource_group_id, &c.name);
-            found.push(Discovered::from_cluster(c, &rg));
-        }
         for c in &serverless {
             let rg = group_name(&c.resource_group_id, &c.name);
             found.push(Discovered::from_serverless(c, &rg));

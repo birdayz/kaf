@@ -472,8 +472,8 @@ They are discovered and imported like serverless clusters; only Kafka auth diffe
 - **Discovery:** `ClusterService.ListClusters` gives type (dedicated, BYOC), state, cloud
   provider and region, `kafka_api.seed_brokers`, `kafka_api.mtls` and
   `schema_registry.url`. List items omit `dataplane_api` and `redpanda_console`; `GetCluster`
-  has them, so kaf reads `dataplane_api.url` from it when it needs the Data Plane. They show
-  in `kaf clusters discover` with `AUTH scram` (or `mtls`).
+  has them. kaf never calls the Data Plane. They show in `kaf clusters discover` with
+  `AUTH scram` (or `mtls`).
 - **Entry:** SASL_SSL, SCRAM-SHA-256 (`--mechanism SCRAM-SHA-512` if the user was made
   for it), OS trust store, Schema Registry with the same user (Redpanda SR uses the Kafka
   users, RFC 0002). mTLS clusters take `--client-cert/--client-key`.

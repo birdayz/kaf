@@ -8,13 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use kaf_redpanda_cloud::{
-    AuthKind, CloudTokens, ControlPlane, Error, Kind, Login, Network, Secret, State,
+    AuthKind, CloudTokens, ControlPlane, Error, Login, Network, Secret, State,
 };
 use kaf_testkit::registry::serve_with;
 use serde_json::json;
 
 const RG_PATH: &str = "GET /v1/resource-groups";
-const LIST_PATH: &str = "GET /v1/clusters";
 const SL_PATH: &str = "GET /v1/serverless/clusters";
 
 #[tokio::test]
@@ -173,11 +172,11 @@ async fn listings_follow_page_tokens() {
         (TOKEN_PATH, minting(now.clone())),
         (ORG_PATH, org(ORG, "Acme")),
         (
-            LIST_PATH,
+            SL_PATH,
             h(|r| match r.param("page_token").as_deref().unwrap_or("") {
-                "" => ok(json!({"clusters":[{"id":"c1"},{"id":"c2"}],"next_page_token":"p2"})),
-                "p2" => ok(json!({"clusters":[{"id":"c3"},{"id":"c4"}],"nextPageToken":"p3 &x"})),
-                "p3 &x" => ok(json!({"clusters":[{"id":"c5"}]})),
+                "" => ok(json!({"serverless_clusters":[{"id":"c1"},{"id":"c2"}],"next_page_token":"p2"})),
+                "p2" => ok(json!({"serverless_clusters":[{"id":"c3"},{"id":"c4"}],"nextPageToken":"p3 &x"})),
+                "p3 &x" => ok(json!({"serverless_clusters":[{"id":"c5"}]})),
                 t => panic!("unexpected page token {t}"),
             }),
         ),
@@ -189,7 +188,7 @@ async fn listings_follow_page_tokens() {
     ))
     .with_paging(2, 10);
     let ids: Vec<String> = cp
-        .list_clusters()
+        .list_serverless_clusters()
         .await
         .unwrap()
         .into_iter()
@@ -197,25 +196,25 @@ async fn listings_follow_page_tokens() {
         .collect();
     assert_eq!(ids, ["c1", "c2", "c3", "c4", "c5"]);
     assert_eq!(
-        calls.queries(LIST_PATH),
+        calls.queries(SL_PATH),
         [
             "page_size=2",
             "page_size=2&page_token=p2",
             "page_size=2&page_token=p3%20%26x",
         ]
     );
-    assert!(calls.to(LIST_PATH).iter().all(|(_, body)| body.is_empty()));
+    assert!(calls.to(SL_PATH).iter().all(|(_, body)| body.is_empty()));
     assert_eq!(calls.to(TOKEN_PATH).len(), 1);
     assert_eq!(
-        calls.header(LIST_PATH, "connect-protocol-version"),
+        calls.header(SL_PATH, "connect-protocol-version"),
         vec![None; 3]
     );
     assert_eq!(
-        calls.header(LIST_PATH, "accept"),
+        calls.header(SL_PATH, "accept"),
         vec![Some("application/json".to_string()); 3]
     );
     assert_eq!(
-        calls.header(LIST_PATH, "content-type"),
+        calls.header(SL_PATH, "content-type"),
         vec![None; 3],
         "a GET carries no body"
     );
@@ -229,15 +228,15 @@ async fn endless_listings_stop_with_an_error() {
         (TOKEN_PATH, minting(now.clone())),
         (ORG_PATH, org(ORG, "Acme")),
         (
-            LIST_PATH,
+            SL_PATH,
             h(move |_| {
                 let i = n.fetch_add(1, Ordering::SeqCst);
-                ok(json!({"clusters":[{"id":"c"}],"nextPageToken":format!("p{i}")}))
+                ok(json!({"serverless_clusters":[{"id":"c"}],"nextPageToken":format!("p{i}")}))
             }),
         ),
         (
-            SL_PATH,
-            h(|_| ok(json!({"serverless_clusters":[],"next_page_token":"same"}))),
+            RG_PATH,
+            h(|_| ok(json!({"resource_groups":[],"next_page_token":"same"}))),
         ),
     ])
     .await;
@@ -246,15 +245,15 @@ async fn endless_listings_stop_with_an_error() {
         &now,
     ))
     .with_paging(1, 3);
-    let err = cp.list_clusters().await.unwrap_err();
+    let err = cp.list_serverless_clusters().await.unwrap_err();
     assert!(
         matches!(err, Error::TooManyPages { max_pages: 3, .. }),
         "{err:?}"
     );
-    assert_eq!(calls.to(LIST_PATH).len(), 3);
-    let err = cp.list_serverless_clusters().await.unwrap_err();
+    assert_eq!(calls.to(SL_PATH).len(), 3);
+    let err = cp.list_resource_groups().await.unwrap_err();
     assert!(matches!(err, Error::PageLoop { .. }), "{err:?}");
-    assert_eq!(calls.to(SL_PATH).len(), 2);
+    assert_eq!(calls.to(RG_PATH).len(), 2);
 }
 
 #[tokio::test]
@@ -266,7 +265,7 @@ async fn http_errors_map_to_actionable_errors() {
         (TOKEN_PATH, minting(now.clone())),
         (ORG_PATH, org(ORG, "Acme")),
         (
-            LIST_PATH,
+            SL_PATH,
             h(move |r| {
                 let st = s.load(Ordering::SeqCst) as u16;
                 let echoed = r.bearer.clone().unwrap_or_default();
@@ -277,7 +276,7 @@ async fn http_errors_map_to_actionable_errors() {
             }),
         ),
         (
-            "GET /v1/clusters/abc",
+            "GET /v1/serverless/clusters/abc",
             h(|_| {
                 (
                     404,
@@ -295,7 +294,7 @@ async fn http_errors_map_to_actionable_errors() {
     let mut tokens = vec![];
 
     status.store(401, Ordering::SeqCst);
-    let err = cp.list_clusters().await.unwrap_err();
+    let err = cp.list_serverless_clusters().await.unwrap_err();
     assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
     assert!(err.to_string().contains("kaf provider login acme"), "{err}");
     assert_eq!(
@@ -303,8 +302,8 @@ async fn http_errors_map_to_actionable_errors() {
         2,
         "a 401 retries once with a fresh token"
     );
-    assert_eq!(calls.to(LIST_PATH).len(), 2);
-    tokens.extend(calls.to(LIST_PATH).into_iter().filter_map(|(a, _)| a));
+    assert_eq!(calls.to(SL_PATH).len(), 2);
+    tokens.extend(calls.to(SL_PATH).into_iter().filter_map(|(a, _)| a));
 
     for (code, check) in [
         (
@@ -315,26 +314,26 @@ async fn http_errors_map_to_actionable_errors() {
         (500, |e| matches!(e, Error::Api { status: 500, .. })),
     ] {
         status.store(code, Ordering::SeqCst);
-        let err = cp.list_clusters().await.unwrap_err();
+        let err = cp.list_serverless_clusters().await.unwrap_err();
         assert!(check(&err), "{code}: {err:?}");
-        assert!(err.to_string().contains("ListClusters"), "{err}");
+        assert!(err.to_string().contains("ListServerlessClusters"), "{err}");
         if code == 403 {
             assert!(err.to_string().contains("read clusters"), "{err}");
         }
         assert!(err.to_string().contains("rejected ***"), "{err}");
-        tokens.extend(calls.to(LIST_PATH).into_iter().filter_map(|(a, _)| a));
+        tokens.extend(calls.to(SL_PATH).into_iter().filter_map(|(a, _)| a));
         for t in &tokens {
             assert!(!err.to_string().contains(t.as_str()), "{err}");
         }
     }
 
-    let err = cp.get_cluster("abc").await.unwrap_err();
+    let err = cp.get_serverless_cluster("abc").await.unwrap_err();
     assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
     assert_eq!(
         err.to_string(),
-        "cluster abc not found: cluster not found; check the ID, or whether it was deleted"
+        "serverless cluster abc not found: cluster not found; check the ID, or whether it was deleted"
     );
-    assert_eq!(calls.to("GET /v1/clusters/abc").len(), 1);
+    assert_eq!(calls.to("GET /v1/serverless/clusters/abc").len(), 1);
 }
 
 #[tokio::test]
@@ -494,7 +493,7 @@ async fn a_401_rereads_rpk_and_retries_once() {
     let (m, calls) = server(vec![
         (ORG_PATH, org(ORG, "Acme")),
         (
-            LIST_PATH,
+            SL_PATH,
             h(move |r| {
                 if r.bearer.as_deref() == Some(o.as_str()) {
                     std::fs::write(&p, rpk_yaml(10_000, &n)).unwrap();
@@ -503,7 +502,7 @@ async fn a_401_rereads_rpk_and_retries_once() {
                         json!({"code":"unauthenticated","message":"revoked"}).to_string(),
                     )
                 } else {
-                    ok(json!({"clusters":[{"id":"c1"}]}))
+                    ok(json!({"serverless_clusters":[{"id":"c1"}]}))
                 }
             }),
         ),
@@ -513,8 +512,8 @@ async fn a_401_rereads_rpk_and_retries_once() {
         settings(&m.url, Some(ORG), rpk_login(&path)),
         &now,
     ));
-    assert_eq!(cp.list_clusters().await.unwrap()[0].id, "c1");
-    let used: Vec<Option<String>> = calls.to(LIST_PATH).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(cp.list_serverless_clusters().await.unwrap()[0].id, "c1");
+    let used: Vec<Option<String>> = calls.to(SL_PATH).into_iter().map(|(a, _)| a).collect();
     assert_eq!(used, [Some(old), Some(new.clone())]);
     assert_eq!(cp.tokens().token().await.unwrap().expose(), new);
 }
@@ -532,7 +531,7 @@ async fn a_401_with_no_newer_rpk_token_fails_with_the_rpk_hint() {
     let (m, calls) = server(vec![
         (ORG_PATH, org(ORG, "Acme")),
         (
-            LIST_PATH,
+            SL_PATH,
             h(|_| (401, json!({"code":"unauthenticated"}).to_string())),
         ),
     ])
@@ -541,46 +540,35 @@ async fn a_401_with_no_newer_rpk_token_fails_with_the_rpk_hint() {
         settings(&m.url, Some(ORG), rpk_login(&path)),
         &now,
     ));
-    let err = cp.list_clusters().await.unwrap_err();
+    let err = cp.list_serverless_clusters().await.unwrap_err();
     assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
     assert!(err.to_string().contains("run `rpk cloud login`"), "{err}");
-    assert_eq!(calls.to(LIST_PATH).len(), 1, "the same token is not resent");
+    assert_eq!(calls.to(SL_PATH).len(), 1, "the same token is not resent");
 }
 
 #[tokio::test]
-async fn discover_maps_every_cluster_with_resource_group_paths() {
+async fn discover_lists_serverless_clusters_with_resource_group_paths() {
     let now = Arc::new(AtomicI64::new(1_000));
     let (m, calls) = server(vec![
         (TOKEN_PATH, minting(now.clone())),
         (ORG_PATH, org(ORG, "Acme")),
         (
             RG_PATH,
-            h(|_| ok(json!({"resource_groups":[{"id":"rg1","name":"default"},{"id":"rg2","name":"prod"}]}))),
-        ),
-        (
-            LIST_PATH,
-            h(|_| {
-                ok(json!({"clusters":[
-                    {"id":"c1","name":"orders","resource_group_id":"rg2","state":"STATE_READY","type":"TYPE_BYOC",
-                     "connection_type":"CONNECTION_TYPE_PUBLIC",
-                     "cloud_provider":"CLOUD_PROVIDER_AWS","region":"eu-west-1",
-                     "kafka_api":{"seed_brokers":["seed-c1.example:9092"],"all_seed_brokers":["seed-c1.example:9092"],
-                                  "mtls":{},"sasl":{"enabled":true},"connections":[]},
-                     "schema_registry":{"url":"https://sr-c1.example","all_urls":["https://sr-c1.example"],
-                                        "mtls":{},"sasl":{"enabled":true},"connections":[]}},
-                    {"id":"c2","name":"legacy","resource_group_id":"rg-gone","state":"STATE_READY","type":"TYPE_DEDICATED"}
-                ],"next_page_token":""}))
-            }),
+            h(|_| ok(json!({"resource_groups":[{"id":"rg1","name":"default"},{"id":"rg2","name":"prod"}],"next_page_token":""}))),
         ),
         (
             SL_PATH,
             h(|_| {
                 ok(json!({"serverless_clusters":[
                     {"id":"s1","name":"sandbox","resource_group_id":"rg1","state":"STATE_READY","serverless_region":"pro-eu-central-1",
-                     "kafka_api":{"seed_brokers":["s1.serverless.example:9092"]},
-                     "schema_registry":{"url":"https://sr-s1.example"},"console_url":"https://console-s1.example",
-                     "networking_config":{"public":"STATE_ENABLED","private":"STATE_DISABLED"}}
-                ]}))
+                     "kafka_api":{"seed_brokers":["s1.serverless.example:9092"],"private_seed_brokers":[]},
+                     "schema_registry":{"url":"https://sr-s1.example","private_url":""},"console_url":"https://console-s1.example",
+                     "networking_config":{"public":"STATE_ENABLED","private":"STATE_DISABLED"}},
+                    {"id":"s2","name":"vault","resource_group_id":"rg2","state":"STATE_READY",
+                     "kafka_api":{"seed_brokers":[],"private_seed_brokers":["s2.private.example:9092"]},
+                     "networking_config":{"public":"STATE_DISABLED","private":"STATE_ENABLED"}},
+                    {"id":"s3","name":"legacy","resource_group_id":"rg-gone","state":"STATE_READY"}
+                ],"next_page_token":""}))
             }),
         ),
     ])
@@ -597,35 +585,24 @@ async fn discover_maps_every_cluster_with_resource_group_paths() {
     );
     assert_eq!(calls.to(ORG_PATH).len(), 1);
     let paths: Vec<String> = d.clusters.iter().map(|c| c.path.join("/")).collect();
-    assert_eq!(paths, ["default/sandbox", "prod/orders", "rg-gone/legacy"]);
+    assert_eq!(paths, ["default/sandbox", "prod/vault", "rg-gone/legacy"]);
 
     let sandbox = &d.clusters[0];
-    assert_eq!(
-        (sandbox.kind, sandbox.state),
-        (Kind::Serverless, State::Ready)
-    );
+    assert_eq!(sandbox.state, State::Ready);
     assert_eq!(sandbox.listeners[0].network, Network::Public);
     assert_eq!(
         sandbox.listeners[0].bootstrap,
         ["s1.serverless.example:9092"]
     );
+    assert_eq!(sandbox.schema_registry[0].url, "https://sr-s1.example");
     assert_eq!(
-        serde_json::to_value(&sandbox.listeners[0].auth).unwrap(),
-        json!(["cloud-login"])
+        sandbox.console_url.as_deref(),
+        Some("https://console-s1.example")
     );
-    let orders = &d.clusters[1];
-    assert_eq!(orders.kind, Kind::Byoc);
-    assert_eq!(orders.cloud_provider.as_deref(), Some("aws"));
-    assert_eq!(
-        serde_json::to_value(&orders.listeners[0].auth).unwrap(),
-        json!(["scram"])
-    );
-    assert_eq!(orders.schema_registry[0].url, "https://sr-c1.example");
-    assert_eq!(orders.listeners[0].network, Network::Public);
-    assert!(
-        orders.console_url.is_none() && orders.dataplane_api.is_empty(),
-        "list items carry neither the console nor the Data Plane URL"
-    );
+    let vault = &d.clusters[1];
+    assert_eq!(vault.listeners.len(), 1);
+    assert_eq!(vault.listeners[0].network, Network::Private);
+    assert_eq!(vault.listeners[0].bootstrap, ["s2.private.example:9092"]);
 
     assert_eq!(d.warnings.len(), 2, "{:?}", d.warnings);
     assert!(
@@ -634,59 +611,6 @@ async fn discover_maps_every_cluster_with_resource_group_paths() {
         d.warnings
     );
     assert!(d.warnings[1].contains("rg-gone/legacy is ready but has no Kafka seed brokers"));
-}
-
-#[tokio::test]
-async fn list_items_without_dataplane_api_discover_and_get_returns_it() {
-    let now = Arc::new(AtomicI64::new(1_000));
-    let (m, _) = server(vec![
-        (TOKEN_PATH, minting(now.clone())),
-        (ORG_PATH, org(ORG, "Acme")),
-        (
-            RG_PATH,
-            h(|_| ok(json!({"resource_groups":[{"id":"rg1","name":"default"}],"next_page_token":""}))),
-        ),
-        (
-            LIST_PATH,
-            h(|_| {
-                ok(json!({"clusters":[
-                    {"id":"c1","name":"orders","resource_group_id":"rg1","state":"STATE_READY","type":"TYPE_DEDICATED",
-                     "connection_type":"CONNECTION_TYPE_PRIVATE","cloud_provider":"CLOUD_PROVIDER_GCP","region":"europe-west1",
-                     "kafka_api":{"seed_brokers":["seed-c1.example:9092"]}}
-                ]}))
-            }),
-        ),
-        (SL_PATH, h(|_| ok(json!({})))),
-        (
-            "GET /v1/clusters/c1",
-            h(|_| {
-                ok(json!({"cluster":{"id":"c1","name":"orders","resource_group_id":"rg1","state":"STATE_READY",
-                    "dataplane_api":{"url":"https://api-c1.example"},
-                    "redpanda_console":{"url":"https://console-c1.example"}}}))
-            }),
-        ),
-    ])
-    .await;
-    let cp = ControlPlane::new(cloud_tokens(
-        settings(&m.url, Some(ORG), client_credentials()),
-        &now,
-    ));
-    let d = cp.discover().await.unwrap();
-    assert_eq!(d.clusters.len(), 1);
-    let orders = &d.clusters[0];
-    assert_eq!(orders.path, ["default", "orders"]);
-    assert_eq!(orders.listeners[0].network, Network::Private);
-    assert!(orders.dataplane_api.is_empty(), "{orders:?}");
-    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
-
-    let listed = cp.list_clusters().await.unwrap();
-    assert!(listed[0].dataplane_api.is_none());
-    let c = cp.get_cluster("c1").await.unwrap();
-    assert_eq!(c.dataplane_api.unwrap().url, "https://api-c1.example");
-    assert_eq!(
-        c.redpanda_console.unwrap().url,
-        "https://console-c1.example"
-    );
 }
 
 #[test]
@@ -711,17 +635,17 @@ async fn get_by_id_decodes_and_reports_missing_clusters() {
         (TOKEN_PATH, minting(now.clone())),
         (ORG_PATH, org(ORG, "Acme")),
         (
-            "GET /v1/clusters/c1",
-            h(|_| ok(json!({"cluster":{"id":"c1","name":"orders","kafka_api":{"seed_brokers":["b:9092"]}}}))),
+            "GET /v1/serverless/clusters/c1",
+            h(|_| ok(json!({"serverless_cluster":{"id":"c1","name":"orders","kafka_api":{"seed_brokers":["b:9092"]}}}))),
         ),
         (
-            "GET /v1/clusters/c2",
+            "GET /v1/serverless/clusters/c2",
             h(|_| ok(json!({"id":"c2","name":"bare","kafkaApi":{"seedBrokers":["b2:9092"]}}))),
         ),
-        ("GET /v1/clusters/gone", h(|_| ok(json!({})))),
+        ("GET /v1/serverless/clusters/gone", h(|_| ok(json!({})))),
         (
-            "GET /v1/clusters/a%20b%2Fc%3F",
-            h(|_| ok(json!({"cluster":{"id":"a b/c?"}}))),
+            "GET /v1/serverless/clusters/a%20b%2Fc%3F",
+            h(|_| ok(json!({"serverless_cluster":{"id":"a b/c?"}}))),
         ),
         (
             "GET /v1/serverless/clusters/s1",
@@ -737,13 +661,16 @@ async fn get_by_id_decodes_and_reports_missing_clusters() {
         settings(&m.url, Some(ORG), client_credentials()),
         &now,
     ));
-    let c = cp.get_cluster("c1").await.unwrap();
+    let c = cp.get_serverless_cluster("c1").await.unwrap();
     assert_eq!((c.id.as_str(), c.name.as_str()), ("c1", "orders"));
     assert_eq!(c.kafka_api.unwrap().seed_brokers, ["b:9092"]);
-    let c = cp.get_cluster("c2").await.unwrap();
+    let c = cp.get_serverless_cluster("c2").await.unwrap();
     assert_eq!((c.id.as_str(), c.name.as_str()), ("c2", "bare"));
     assert_eq!(c.kafka_api.unwrap().seed_brokers, ["b2:9092"]);
-    assert_eq!(cp.get_cluster("a b/c?").await.unwrap().id, "a b/c?");
+    assert_eq!(
+        cp.get_serverless_cluster("a b/c?").await.unwrap().id,
+        "a b/c?"
+    );
     let s = cp.get_serverless_cluster("s1").await.unwrap();
     assert_eq!((s.id.as_str(), s.console_url.as_str()), ("s1", "https://c"));
     let s = cp.get_serverless_cluster("s2").await.unwrap();
@@ -752,10 +679,11 @@ async fn get_by_id_decodes_and_reports_missing_clusters() {
         ("s2", "https://c2")
     );
     assert_eq!(calls.to("GET /v1/serverless/clusters/s1").len(), 1);
-    let err = cp.get_cluster("gone").await.unwrap_err();
+    let err = cp.get_serverless_cluster("gone").await.unwrap_err();
     assert!(matches!(err, Error::NotFound { .. }), "{err:?}");
     assert!(
-        err.to_string().starts_with("cluster gone not found"),
+        err.to_string()
+            .starts_with("serverless cluster gone not found"),
         "{err}"
     );
 }
@@ -882,7 +810,56 @@ async fn redirects_are_not_followed_with_the_token() {
         settings(&mock.url, Some(ORG), client_credentials()),
         &now,
     ));
-    let err = cp.list_clusters().await.unwrap_err();
+    let err = cp.list_serverless_clusters().await.unwrap_err();
     assert!(matches!(err, Error::Api { status: 307, .. }), "{err:?}");
     assert!(elsewhere_calls.0.lock().unwrap().is_empty());
+}
+
+/// kaf is read-only against Redpanda Cloud (RFC 0011): every API call is a
+/// `GET` on this list.
+const ALLOWED: [&str; 3] = [
+    "GET /v1/organizations/current",
+    "GET /v1/resource-groups",
+    "GET /v1/serverless/clusters",
+];
+
+#[tokio::test]
+async fn every_cloud_call_is_a_get_on_the_allowed_list() {
+    let now = Arc::new(AtomicI64::new(1_000));
+    let (m, calls) = server(vec![
+        (TOKEN_PATH, minting(now.clone())),
+        (ORG_PATH, org(ORG, "Acme")),
+        (RG_PATH, h(|_| ok(json!({"resource_groups":[{"id":"rg1","name":"default"}]})))),
+        (
+            SL_PATH,
+            h(|_| ok(json!({"serverless_clusters":[{"id":"s1","name":"sandbox","resource_group_id":"rg1",
+                "state":"STATE_READY","kafka_api":{"seed_brokers":["s1.example:9092"]}}]}))),
+        ),
+        (
+            "GET /v1/serverless/clusters/s1",
+            h(|_| ok(json!({"serverless_cluster":{"id":"s1","name":"sandbox"}}))),
+        ),
+    ])
+    .await;
+    let cp = ControlPlane::new(cloud_tokens(
+        settings(&m.url, Some(ORG), client_credentials()),
+        &now,
+    ));
+    cp.current_organization().await.unwrap();
+    assert_eq!(cp.discover().await.unwrap().clusters.len(), 1);
+    cp.get_serverless_cluster("s1").await.unwrap();
+    for (route, ..) in calls.0.lock().unwrap().iter() {
+        if route == TOKEN_PATH {
+            continue;
+        }
+        let (method, path) = route.split_once(' ').unwrap();
+        assert_eq!(method, "GET", "{route}");
+        let by_id = path
+            .strip_prefix("/v1/serverless/clusters/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        assert!(
+            ALLOWED.contains(&route.as_str()) || by_id,
+            "{route} is not on the list"
+        );
+    }
 }

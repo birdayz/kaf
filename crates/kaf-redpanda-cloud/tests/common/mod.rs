@@ -121,6 +121,15 @@ pub async fn server(routes: Vec<(&'static str, Handler)>) -> (Mock, Calls) {
             req.body.clone(),
             head.to_string(),
         ));
+        // kaf is read-only against Redpanda Cloud: GET only, besides the OAuth
+        // token request of a client-credentials login.
+        if method != "GET" && key != TOKEN_PATH {
+            return (
+                405,
+                json!({"code":"METHOD_NOT_ALLOWED","message":key,"details":[]}).to_string(),
+                vec![],
+            );
+        }
         match routes.iter().find(|(p, _)| *p == key) {
             Some((_, h)) => {
                 let (status, body) = h(&req);

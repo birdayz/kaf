@@ -20,61 +20,6 @@ pub struct ResourceGroup {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Enabled {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct UrlField {
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ClusterKafkaApi {
-    #[serde(alias = "seed_brokers")]
-    pub seed_brokers: Vec<String>,
-    pub mtls: Option<Enabled>,
-    pub sasl: Option<Enabled>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct SchemaRegistryStatus {
-    pub url: String,
-    pub mtls: Option<Enabled>,
-    pub sasl: Option<Enabled>,
-}
-
-/// A dedicated or BYOC cluster (`controlplane.v1.Cluster`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Cluster {
-    pub id: String,
-    pub name: String,
-    #[serde(alias = "resource_group_id")]
-    pub resource_group_id: String,
-    pub state: String,
-    #[serde(rename = "type")]
-    pub cluster_type: String,
-    #[serde(alias = "connection_type")]
-    pub connection_type: String,
-    #[serde(alias = "cloud_provider")]
-    pub cloud_provider: String,
-    pub region: String,
-    #[serde(alias = "kafka_api")]
-    pub kafka_api: Option<ClusterKafkaApi>,
-    #[serde(alias = "schema_registry")]
-    pub schema_registry: Option<SchemaRegistryStatus>,
-    #[serde(alias = "dataplane_api")]
-    pub dataplane_api: Option<UrlField>,
-    #[serde(alias = "redpanda_console")]
-    pub redpanda_console: Option<UrlField>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
 pub struct ServerlessKafkaApi {
     #[serde(alias = "seed_brokers")]
     pub seed_brokers: Vec<String>,
@@ -113,8 +58,6 @@ pub struct ServerlessCluster {
     pub kafka_api: Option<ServerlessKafkaApi>,
     #[serde(alias = "schema_registry")]
     pub schema_registry: Option<ServerlessUrls>,
-    #[serde(alias = "dataplane_api")]
-    pub dataplane_api: Option<ServerlessUrls>,
     #[serde(alias = "console_url")]
     pub console_url: String,
     #[serde(alias = "networking_config")]
@@ -138,14 +81,6 @@ pub(crate) struct ListResourceGroupsResponse {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(crate) struct ListClustersResponse {
-    pub clusters: Vec<Cluster>,
-    #[serde(alias = "next_page_token")]
-    pub next_page_token: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
 pub(crate) struct ListServerlessClustersResponse {
     #[serde(alias = "serverless_clusters")]
     pub serverless_clusters: Vec<ServerlessCluster>,
@@ -159,24 +94,6 @@ mod tests {
 
     #[test]
     fn camel_and_snake_case_decode_the_same() {
-        let camel = r#"{"id":"c1","name":"orders","resourceGroupId":"rg","state":"STATE_READY",
-            "type":"TYPE_BYOC","connectionType":"CONNECTION_TYPE_PRIVATE","cloudProvider":"CLOUD_PROVIDER_AWS",
-            "region":"eu-west-1","kafkaApi":{"seedBrokers":["b:9092"],"mtls":{"enabled":true},"sasl":{}},
-            "schemaRegistry":{"url":"https://sr"},"dataplaneApi":{"url":"https://dp"},
-            "redpandaConsole":{"url":"https://console"},"zones":["a"],"createdAt":"2026-01-01T00:00:00Z"}"#;
-        let snake = r#"{"id":"c1","name":"orders","resource_group_id":"rg","state":"STATE_READY",
-            "type":"TYPE_BYOC","connection_type":"CONNECTION_TYPE_PRIVATE","cloud_provider":"CLOUD_PROVIDER_AWS",
-            "region":"eu-west-1","kafka_api":{"seed_brokers":["b:9092"],"mtls":{"enabled":true},"sasl":{}},
-            "schema_registry":{"url":"https://sr"},"dataplane_api":{"url":"https://dp"},
-            "redpanda_console":{"url":"https://console"}}"#;
-        let a: Cluster = serde_json::from_str(camel).unwrap();
-        let b: Cluster = serde_json::from_str(snake).unwrap();
-        assert_eq!(a, b);
-        let k = a.kafka_api.unwrap();
-        assert_eq!(k.seed_brokers, ["b:9092"]);
-        assert_eq!(k.mtls, Some(Enabled { enabled: true }));
-        assert_eq!(k.sasl, Some(Enabled { enabled: false }));
-
         let camel = r#"{"id":"s1","kafkaApi":{"seedBrokers":["p:9092"],"privateSeedBrokers":["q:9092"]},
             "schemaRegistry":{"url":"https://sr","privateUrl":"https://psr"},"consoleUrl":"https://c",
             "networkingConfig":{"public":"STATE_ENABLED","private":"STATE_DISABLED"},"serverlessRegion":"pro-us-east-1"}"#;
