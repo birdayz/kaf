@@ -6,6 +6,8 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
+## [1.1.0-rc.1] - 2026-12-15
+
 ### Added
 
 - **Cluster providers** (RFC 0011): `kaf provider ls|add k8s|status|edit|remove` and
