@@ -198,11 +198,10 @@ impl Editor {
     }
 
     fn draft(&self, cx: &App) -> Result<Produce, String> {
-        if self
-            .fields
-            .iter()
-            .any(|f| f.input.read(cx).text().len() > MAX_FIELD)
-        {
+        if self.fields.iter().any(|f| {
+            f.text_input()
+                .is_some_and(|input| input.read(cx).text().len() > MAX_FIELD)
+        }) {
             return Err(TOO_LARGE.into());
         }
         let [

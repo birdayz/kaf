@@ -232,7 +232,8 @@ impl App {
             Event::Providers(_)
             | Event::Suggestions(..)
             | Event::Discovering(_)
-            | Event::Discovered(..) => {}
+            | Event::Discovered(..)
+            | Event::Tested(..) => {}
             Event::Done(id, result) => effects = self.on_done(id, result),
             Event::NeedsCredentials {
                 id,

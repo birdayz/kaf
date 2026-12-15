@@ -49,6 +49,7 @@ async fn discover_import_and_check_a_k8s_cluster() {
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(60),
         words: WORDS,
+        auto_detect_local: true,
         before_check: None,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

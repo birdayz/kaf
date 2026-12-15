@@ -47,20 +47,25 @@ first on your `PATH`. The CLI looks for the app next to its own executable.
 
 Run `kaf desktop` without `--synthetic` to open the current cluster. If you have no saved
 clusters, the sidebar offers local Kafka (`localhost:9092`) and Redpanda (`localhost:19092`).
-The sidebar manages clusters like `kaf clusters` (RFC 0011):
+Click **+** beside Clusters or press `a` in the sidebar:
 
-- Clusters are grouped by provider (configured providers, kube contexts, then hand-written entries
-  under "Configured"). Kube contexts and logins found on this machine show as suggestions with
-  **Add**.
-- Every provider is discovered in the background when the app starts, and again after five
-  minutes. Clusters it found but the config lacks show as dimmed rows; a failed discovery shows
-  why and what to do in place.
+- **By hand** opens first. Enter a name and broker addresses, then choose the security protocol
+  and SASL mechanism if needed. **Test** checks broker and topic access without saving.
+  **Add cluster** saves the entry.
+- **From a provider** looks for local kube contexts and rpk logins. Choose a provider, then
+  select a context or organization in the main pane. **Test and discover** lists clusters
+  without saving. **Add provider** saves the provider, not the clusters. You can also enter
+  a Kubernetes context manually and use **Test** before adding it.
+
+The sidebar groups clusters by provider. Only saved providers refresh automatically, at
+startup and every five minutes. Clusters available to import appear as dimmed rows. If
+refresh fails, the provider row shows the error and what to try.
+
 - Click a dimmed row or press Enter on it to import it. Ctrl-click (Cmd-click on macOS),
   Shift-click or Space marks several for
   **Import**; **Import all** takes everything a provider found. If an import lacks credentials,
   the row asks for just those. The connectivity check reports as a notification.
-- **+** (or `a` in the sidebar) adds a Kubernetes provider for a context or a cluster by hand.
-  Right-click a cluster for edit, rename, read-only, sync and remove, or a provider for refresh,
+- Right-click a cluster for edit, rename, read-only, sync and remove, or a provider for refresh,
   log in, sync, edit and remove; Shift F10 opens the menu of the selected row. Removing asks
   for the name.
 - Ctrl+0 (Cmd+0 on macOS) moves the keyboard to the sidebar.
@@ -70,7 +75,7 @@ the sidebar reloads it; a change never overwrites a newer file.
 
 - `--config PATH` or `KAF_CONFIG` selects a config file instead of `~/.kaf/config`.
 - `--cluster NAME` or `KAF_CLUSTER` selects the initial cluster instead of `current-cluster`.
-  The app checks connectivity to **all** clusters in the sidebar, not just the selected one.
+  The app checks connectivity to **all** configured clusters, not just the selected one.
 - Kafka and Schema Registry connections follow each profile's `via` route. `--via` or
   `KAF_VIA` overrides the route for all clusters (`direct` disables tunnels).
 - `read-only: true` blocks Kafka and registry writes on that cluster.
@@ -91,7 +96,25 @@ the preference in `~/.config/kaf/app.json`.
 
 ## Messages and schemas
 
-Open a topic to read from the earliest available record. Press `f` to toggle live updates.
+Open a topic to read the **last 100 offsets per partition** and follow new records.
+Gaps in offsets can mean fewer than 100 records. Synthetic data and benchmarks still
+start at the beginning so the full test data set is available.
+
+Select **Query** (`q`) to choose partitions and a starting point:
+
+- **Recent offsets** reads the last N offsets of each selected partition. **New records
+  only** skips the existing records. Both follow new records.
+- **Offset** starts at the specified offset in each partition, limited to its available
+  range. **Earliest available** starts at the beginning of each partition.
+- **Time** starts at a record timestamp, inclusive. Enter a relative time (`-15m`),
+  local date or date-time, RFC 3339 timestamp or epoch milliseconds. Set **Until** to
+  read a snapshot of existing records strictly before that time.
+
+**Apply** replaces the buffer but keeps the key/value search (`/`). **Reset** restores
+recent offsets and all partitions in the form. Press `r` to rerun the query with the same
+resolved times. Press `f` to toggle following new records in an open-ended query.
+Search only checks buffered records. If the buffer fills, narrow the query or start later.
+
 In Messages, `S` opens the value schema and `K` the key schema.
 
 - Press `p` to produce, or `c` in Messages to copy a record. In the editor, `Ctrl-G` jumps
@@ -167,7 +190,10 @@ The screenshots show sample data. Select an image to see it at full size.
 | View | Dark | Light |
 |---|---|---|
 | Topics | [10,000 topics](img/gpui-topics-dark.png) | [Topic list](img/gpui-topics-light.png) |
-| Messages | [Schema chips](img/gpui-messages-chips-dark.png) | [Record details](img/gpui-messages-chips-light.png) |
+| Messages | [Recent offsets](img/gpui-recent-dark.png) · [Schema chips](img/gpui-messages-chips-dark.png) | [Record details](img/gpui-messages-chips-light.png) |
+| Query | [Starting point](img/gpui-query-start-dark.png) · [Offset and partitions](img/gpui-query-offset-dark.png) | [Time range](img/gpui-query-time-light.png) |
+| Filtered records | [From offset 850](img/gpui-query-results-dark.png) | [Five-minute snapshot](img/gpui-query-results-light.png) |
+| Cluster setup | [Security and connection test](img/gpui-security-dark.png) | [Provider selection](img/gpui-provider-light.png) · [Kubernetes discovery](img/gpui-discover-light.png) |
 | Producer | [Record editor](img/gpui-producer-dark.png) | |
 | Consumer groups | [5,200 groups](img/gpui-groups-dark.png) | [Lag trends](img/gpui-groups-light.png) |
 | Group detail | [Lag by partition](img/gpui-group-detail-dark.png) · [4,000 partitions](img/gpui-group-huge-dark.png) | [Lag chart](img/gpui-group-detail-light.png) |
@@ -180,10 +206,11 @@ The screenshots show sample data. Select an image to see it at full size.
 
 ## Tests
 
-The screenshots use synthetic data in a debug build on a virtual sway display with software
-Vulkan. The full window is 1920×1080. The HiDPI examples are 1920×1200 crops at 2× scale.
-Headless tests exercise keyboard actions and simulated clicks. The virtual display
-tests used a keyboard, not a physical pointer.
+The screenshots use a debug build on a virtual sway display with software Vulkan.
+The query and setup examples use an isolated Kafka broker with 3,000 generated orders
+across three partitions and a sample kubeconfig. Other examples use synthetic data.
+The full window is 1920×1080. Some images are cropped to the controls. The HiDPI examples
+are 1920×1200 crops at 2× scale. Tests exercise keyboard actions and simulated clicks.
 
 `--synthetic` generates 10,000 topics, a 1M-record stream at 5k records/s, about 5,200 groups
 and 5,000 subjects. `--registry-fault down|401|503|garbage|missing` simulates registry failures.
@@ -252,7 +279,7 @@ build used for the screenshots above.
   the app's own palette (it does not depend on `kaf-design`; its colors differ from those tokens), Inter +
   JetBrains Mono + Lucide bundled, tabular figures, window controls for client-side decorations.
 - **Keyboard**: ↑↓ / `j k`, PgUp/PgDn, Home/End, Enter, Esc (leaves a filter box, then clears it,
-  then goes back), `/` filter, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,
+  then goes back), `/` filter, `q` query messages, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,
   Shift+D delete offsets, `s` open schema, `n`/`p` next/previous change, Ctrl+1/2/3 views,
   Ctrl+K palette, Ctrl+Shift+L theme.
 - **Theme**: starts **dark** unless the OS *explicitly* prefers light (gpui reports "no

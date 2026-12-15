@@ -253,6 +253,8 @@ fn record_detail_caps_headers_and_updates_notices_on_selection(cx: &mut TestAppC
         app.handle(Msg::Loaded { session }, cx);
     });
     cx.run_until_parked();
+    // Recent queries open at the end. Inspect the records in offset order.
+    cx.simulate_keystrokes("home");
     for i in 0..3 {
         if i > 0 {
             cx.simulate_keystrokes("down");

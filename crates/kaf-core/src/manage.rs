@@ -170,7 +170,9 @@ pub enum SyncTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Lists the providers and suggestions, then discovers every provider
+    /// Read local identities without contacting providers.
+    Suggest,
+    /// Lists the providers, then discovers every provider
     /// (or only `only`); results arrive one provider at a time.
     Discover {
         only: Option<String>,
@@ -179,6 +181,16 @@ pub enum Op {
         provider: String,
         clusters: Vec<DiscKey>,
         creds: EntryCredentials,
+    },
+    /// Check a local identity and list its clusters without writing the config.
+    PreviewProvider {
+        type_id: String,
+        name: Option<String>,
+        settings: Mapping,
+    },
+    /// Save exactly the provider checked by this preview job.
+    SavePreview {
+        preview: u64,
     },
     AddProvider {
         type_id: String,
@@ -197,6 +209,8 @@ pub enum Op {
     Login {
         name: String,
     },
+    /// Validate and connect without saving the cluster or storing its secrets.
+    TestCluster(ClusterSpec),
     AddCluster(ClusterSpec),
     EditCluster {
         name: String,
@@ -235,6 +249,13 @@ pub struct Found {
     pub warnings: Vec<String>,
 }
 
+/// Read-only checks of the draft in an add form.
+#[derive(Debug)]
+pub enum Tested {
+    Cluster(String),
+    Provider { name: String, found: Found },
+}
+
 #[derive(Debug)]
 pub enum Event {
     /// The config as it is on disk now; `reloaded`: another process changed it.
@@ -244,11 +265,12 @@ pub enum Event {
     },
     /// The file changed but is not valid; the last good config stays.
     ConfigInvalid(String),
-    /// Configured providers plus the implicit current-context one.
+    /// Configured providers, plus the implicit current context if enabled.
     Providers(Vec<ProviderRow>),
     Suggestions(Vec<Suggestion>, Vec<String>),
     Discovering(String),
     Discovered(String, Result<Found, Failure>),
+    Tested(u64, Result<Tested, Failure>),
     Done(u64, Result<Done, Failure>),
     /// An import lacks credentials: ask for `missing`, then import again.
     NeedsCredentials {
@@ -329,6 +351,9 @@ pub struct Env {
     pub probe: Option<ProbeOptions>,
     pub secret_store: SecretStore,
     pub discover_timeout: Duration,
+    /// During discovery also read local suggestions and include the implicit
+    /// current kube context. Otherwise only `Suggest` reads local identities.
+    pub auto_detect_local: bool,
     pub words: Words,
     /// Runs right before each stale-file check (tests change the file there).
     #[doc(hidden)]
@@ -346,6 +371,7 @@ impl Env {
             probe: Some(ProbeOptions::default()),
             secret_store: SecretStore::Auto,
             discover_timeout: DISCOVER_TIMEOUT,
+            auto_detect_local: true,
             words,
             before_check: None,
         }
@@ -433,9 +459,39 @@ struct Worker {
     stamp: Option<Stamp>,
     /// The last discovery per provider, with its generation.
     found: Cache,
+    /// A preview has its own results, never visible to imports until saved.
+    preview: Option<Preview>,
     generation: u64,
     /// The file is invalid in this version; said once.
     invalid: Option<(Option<SystemTime>, u64)>,
+}
+
+struct Preview {
+    id: u64,
+    task: JoinHandle<Option<(ProviderConfig, Found)>>,
+}
+
+// A newer test replaces the old job. Dropping the manager also cancels it.
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn discover_one(
+    registry: &Registry,
+    cfg: &ProviderConfig,
+    timeout: Duration,
+) -> Result<Found, String> {
+    let provider = registry.open(cfg).map_err(|e| e.to_string())?;
+    let d = tokio::time::timeout(timeout, provider.discover())
+        .await
+        .map_err(|_| format!("no answer within {}s", timeout.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    Ok(Found {
+        clusters: d.clusters,
+        warnings: d.warnings,
+    })
 }
 
 fn failure(e: impl std::fmt::Display) -> Failure {
@@ -450,6 +506,7 @@ impl Worker {
             config,
             stamp: None,
             found: Arc::default(),
+            preview: None,
             generation: 0,
             invalid: None,
         }
@@ -625,6 +682,10 @@ impl Worker {
     async fn handle(&mut self, job: Job) {
         let Job { id, op } = job;
         let result = match op {
+            Op::Suggest => {
+                self.suggest().await;
+                return;
+            }
             Op::Discover { only } => {
                 self.discover(only).await;
                 return;
@@ -638,6 +699,15 @@ impl Worker {
                 Ok(None) => return,
                 Err(f) => Err(f),
             },
+            Op::PreviewProvider {
+                type_id,
+                name,
+                settings,
+            } => {
+                self.preview(id, type_id, name, settings);
+                return;
+            }
+            Op::SavePreview { preview } => self.save_preview(preview).await,
             Op::AddProvider {
                 type_id,
                 name,
@@ -653,6 +723,10 @@ impl Worker {
                 with_clusters,
             } => self.remove_provider(&name, with_clusters).await,
             Op::Login { name } => self.login(&name).await,
+            Op::TestCluster(spec) => {
+                self.test_cluster(id, spec);
+                return;
+            }
             Op::AddCluster(spec) => self.add_cluster(spec).await,
             Op::EditCluster { name, edit } => self.edit_cluster(&name, edit),
             Op::RemoveCluster { name } => self.remove_cluster(&name),
@@ -702,19 +776,33 @@ impl Worker {
             .expect("local files reader panicked")
     }
 
-    async fn discover(&mut self, only: Option<String>) {
-        let kube = self.local(|l, _| l.kube()).await;
-        let instances = provider::instances_with(&self.config, &kube);
+    async fn list_providers(&self) -> Vec<ProviderConfig> {
+        let instances = if self.env.auto_detect_local {
+            let kube = self.local(|l, _| l.kube()).await;
+            provider::instances_with(&self.config, &kube)
+        } else {
+            self.config.providers.clone()
+        };
         self.send(Event::Providers(self.rows(&instances)));
-        let registry = self.env.registry.clone();
+        if self.env.auto_detect_local {
+            self.suggest().await;
+        }
+        instances
+    }
+
+    async fn suggest(&self) {
         let suggestions = self.local(|l, c| l.suggestions(c)).await;
         let available: Vec<Suggestion> = suggestions
             .items
             .into_iter()
-            .filter(|s| s.available(&registry))
+            .filter(|s| s.available(&self.env.registry))
             .collect();
         self.send(Event::Suggestions(available, suggestions.warnings));
-        for cfg in instances {
+    }
+
+    async fn discover(&mut self, only: Option<String>) {
+        let registry = self.env.registry.clone();
+        for cfg in self.list_providers().await {
             if only.as_ref().is_some_and(|o| *o != cfg.name)
                 || !registry
                     .get(&cfg.type_id)
@@ -732,21 +820,9 @@ impl Worker {
             }
             self.send(Event::Discovering(name.clone()));
             tokio::spawn(async move {
-                let result = match registry.open(&cfg) {
-                    Ok(p) => match tokio::time::timeout(timeout, p.discover()).await {
-                        Ok(Ok(d)) => Ok(Found {
-                            clusters: d.clusters,
-                            warnings: d.warnings,
-                        }),
-                        Ok(Err(e)) => Err(discover_failure(&cfg, &e.to_string(), &words)),
-                        Err(_) => Err(discover_failure(
-                            &cfg,
-                            &format!("no answer within {}s", timeout.as_secs()),
-                            &words,
-                        )),
-                    },
-                    Err(e) => Err(discover_failure(&cfg, &e.to_string(), &words)),
-                };
+                let result = discover_one(&registry, &cfg, timeout)
+                    .await
+                    .map_err(|e| discover_failure(&cfg, &e, &words));
                 let current = match found.lock() {
                     Ok(mut f) => {
                         let slot = f.entry(name.clone()).or_default();
@@ -774,7 +850,11 @@ impl Worker {
         keys: &[DiscKey],
         creds: EntryCredentials,
     ) -> Result<Option<Done>, Failure> {
-        let kube = self.local(|l, _| l.kube()).await;
+        let kube = if self.env.auto_detect_local && self.config.provider(provider_name).is_none() {
+            self.local(|l, _| l.kube()).await
+        } else {
+            Default::default()
+        };
         let again = format!("{} to discover again.", sentence(self.env.words.refresh));
         let cfg = provider::find_with(&self.config, provider_name, || kube).ok_or_else(|| {
             Failure::error(
@@ -917,6 +997,91 @@ impl Worker {
         });
     }
 
+    /// A slow or unreachable suggestion must not block other jobs or the file watcher.
+    fn preview(&mut self, id: u64, type_id: String, name: Option<String>, settings: Mapping) {
+        let env = self.env.clone();
+        let out = self.out.clone();
+        let task = tokio::spawn(async move {
+            let check = async {
+                let t = env
+                    .registry
+                    .get(&type_id)
+                    .ok_or_else(|| failure(format!("Unknown provider type {type_id}")))?;
+                let mut flow = t.setup(SetupInput { name, settings }).map_err(failure)?;
+                // Suggestions use an existing local login, never a browser flow.
+                let LoginStep::Done(cfg) = flow.start().await.map_err(failure)? else {
+                    return Err(failure("Log in to this provider before discovery."));
+                };
+                Ok(cfg)
+            };
+            let result = async {
+                let cfg = tokio::time::timeout(env.discover_timeout, check)
+                    .await
+                    .map_err(|_| {
+                        failure("Provider login timed out. Check the connection and try again.")
+                    })??;
+                let found = discover_one(&env.registry, &cfg, env.discover_timeout)
+                    .await
+                    .map_err(failure)?;
+                Ok((cfg, found))
+            }
+            .await;
+            match result {
+                Ok((cfg, found)) => {
+                    let _ = out.send(Event::Tested(
+                        id,
+                        Ok(Tested::Provider {
+                            name: cfg.name.clone(),
+                            found: found.clone(),
+                        }),
+                    ));
+                    Some((cfg, found))
+                }
+                Err(e) => {
+                    let _ = out.send(Event::Tested(id, Err(e)));
+                    None
+                }
+            }
+        });
+        self.preview = Some(Preview { id, task });
+    }
+
+    async fn save_preview(&mut self, id: u64) -> Result<Done, Failure> {
+        let stale = || failure("This preview is no longer available. Discover clusters again.");
+        let mut preview = self.preview.take_if(|p| p.id == id).ok_or_else(stale)?;
+        let (cfg, found) = (&mut preview.task)
+            .await
+            .map_err(failure)?
+            .ok_or_else(stale)?;
+        self.save_provider(cfg, Some(found)).await
+    }
+
+    async fn save_provider(
+        &mut self,
+        cfg: ProviderConfig,
+        preview: Option<Found>,
+    ) -> Result<Done, Failure> {
+        let name = cfg.name.clone();
+        let mut config = self.fresh()?;
+        provider::add(&mut config, &self.env.registry, cfg).map_err(failure)?;
+        self.save(config)?;
+        if let Some(found) = preview {
+            // Publish the results the user reviewed without repeating discovery.
+            self.generation += 1;
+            if let Ok(mut cache) = self.found.lock() {
+                cache.insert(name.clone(), (self.generation, found.clusters.clone()));
+            }
+            self.list_providers().await;
+            self.send(Event::Discovered(name.clone(), Ok(found)));
+        } else {
+            self.discover(Some(name.clone())).await;
+        }
+        Ok(Done {
+            message: format!("Added provider {name}"),
+            ..Default::default()
+        })
+    }
+
     async fn add_provider(
         &mut self,
         type_id: &str,
@@ -930,15 +1095,7 @@ impl Worker {
         })?;
         let flow = t.setup(SetupInput { name, settings }).map_err(failure)?;
         let cfg = self.drive(type_id, flow).await?;
-        let name = cfg.name.clone();
-        let mut config = self.fresh()?;
-        provider::add(&mut config, &self.env.registry, cfg).map_err(failure)?;
-        self.save(config)?;
-        self.discover(Some(name.clone())).await;
-        Ok(Done {
-            message: format!("Added provider {name}"),
-            ..Default::default()
-        })
+        self.save_provider(cfg, None).await
     }
 
     /// Runs a login to its end; browser logins are shown to the user.
@@ -1072,7 +1229,7 @@ impl Worker {
         })
     }
 
-    async fn add_cluster(&mut self, spec: ClusterSpec) -> Result<Done, Failure> {
+    fn draft_cluster(spec: ClusterSpec) -> Result<Cluster, Failure> {
         let mut cluster = Cluster {
             name: spec.name.clone(),
             brokers: spec.brokers,
@@ -1094,6 +1251,30 @@ impl Worker {
         }
         .apply(&mut cluster);
         onboarding::validate(&cluster).map_err(failure)?;
+        Ok(cluster)
+    }
+
+    fn test_cluster(&mut self, id: u64, spec: ClusterSpec) {
+        let check = self.env.check.clone();
+        let config = self.config.clone();
+        let out = self.out.clone();
+        let task = tokio::spawn(async move {
+            let result = match Self::draft_cluster(spec) {
+                Ok(cluster) => check
+                    .check(config, cluster)
+                    .await
+                    .map(Tested::Cluster)
+                    .map_err(failure),
+                Err(e) => Err(e),
+            };
+            let _ = out.send(Event::Tested(id, result));
+            None
+        });
+        self.preview = Some(Preview { id, task });
+    }
+
+    async fn add_cluster(&mut self, spec: ClusterSpec) -> Result<Done, Failure> {
+        let cluster = Self::draft_cluster(spec)?;
         let mut config = self.fresh()?;
         let unchanged = self.unchanged();
         let opts = AddOptions {

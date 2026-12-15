@@ -60,6 +60,36 @@ pub struct TopicRow {
     pub spark: [u8; 12],
 }
 
+/// One read position per selected partition. An upper time bound makes
+/// this a snapshot, not a subscription to future records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageQuery {
+    pub start: StartOffset,
+    pub partitions: Option<Vec<i32>>,
+    pub until: Option<i64>,
+}
+
+impl MessageQuery {
+    pub fn from(start: StartOffset) -> Self {
+        Self {
+            start,
+            partitions: None,
+            until: None,
+        }
+    }
+
+    pub fn starts_live(&self) -> bool {
+        matches!(self.start, StartOffset::Tail(_) | StartOffset::Latest) && self.until.is_none()
+    }
+
+    fn includes_time(&self, timestamp: i64) -> bool {
+        // Kafka timestamps need not increase with offset. Seek to the first
+        // candidate, then test both bounds on every record (audit C11, G3).
+        !matches!(self.start, StartOffset::Timestamp(from) if timestamp < from)
+            && self.until.is_none_or(|end| timestamp < end)
+    }
+}
+
 pub enum Msg {
     Status {
         cluster: usize,
@@ -156,8 +186,7 @@ pub enum Cmd {
         cluster: usize,
         topic: String,
         partitions: i32,
-        /// Read only this partition from `offset - context` (jump from a group).
-        focus: Option<(i32, i64)>,
+        query: MessageQuery,
     },
     Produce(usize, u64, Box<Produce>),
     SetLive(bool),
@@ -324,7 +353,9 @@ pub fn start(
     let manage = loaded.map(|(at, config)| {
         let (events_tx, events) = mpsc::unbounded_channel();
         let check = Arc::new(DesktopCheck { via: via.clone() });
-        let env = manage::Env::system(at, check, WORDS);
+        let mut env = manage::Env::system(at, check, WORDS);
+        // Only the provider tab asks for local identities. Never discover an implicit context.
+        env.auto_detect_local = false;
         let manager = manage::Manager::spawn(rt.handle(), env, config.clone(), events_tx);
         ManageLink {
             config,
@@ -551,6 +582,7 @@ async fn run(
     let state = Arc::new(tokio::sync::Mutex::new(State::new(
         mode, clusters, profiles, tx,
     )));
+    let synthetic_epoch = kaf_core::time::now_ms();
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Probe(i) => {
@@ -566,7 +598,7 @@ async fn run(
                 cluster,
                 topic,
                 partitions,
-                focus,
+                query,
             } => {
                 let mut s = state.lock().await;
                 if let Some(h) = s.stream.take() {
@@ -577,7 +609,14 @@ async fn run(
                 let handle = match &s.mode {
                     Mode::Synthetic(opts) => {
                         let opts = *opts;
-                        tokio::spawn(synthetic_stream(session, topic, partitions, opts, live, tx))
+                        let log = SyntheticLog::new(
+                            &topic,
+                            partitions,
+                            opts.records,
+                            synthetic_epoch,
+                            query,
+                        );
+                        tokio::spawn(synthetic_stream(session, log, opts.rate, live, tx))
                     }
                     Mode::Kafka => {
                         let client = s.clients.get(cluster).cloned().flatten();
@@ -587,7 +626,7 @@ async fn run(
                             .cloned()
                             .flatten()
                             .and_then(Result::ok);
-                        tokio::spawn(kafka_stream(session, client, registry, topic, focus, tx))
+                        tokio::spawn(kafka_stream(session, client, registry, topic, query, tx))
                     }
                 };
                 s.stream = Some(handle);
@@ -1116,17 +1155,6 @@ fn synthetic_value(rng: &mut fastrand::Rng, ts: i64, out: &mut Vec<u8>) {
     );
 }
 
-#[cfg(test)]
-fn synthetic_batch(
-    rng: &mut fastrand::Rng,
-    n: usize,
-    partitions: i32,
-    offsets: &mut [i64],
-    ts: impl FnMut(usize) -> i64,
-) -> Batch {
-    synthetic_batch_chips(rng, n, partitions, offsets, ts, &[], |_| 0)
-}
-
 /// Schema chips of the synthetic "orders" topic: three versions of `orders-value`.
 fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
     if topic != "orders" && !topic.starts_with("payments.") {
@@ -1146,94 +1174,105 @@ fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
         .collect()
 }
 
-fn synthetic_batch_chips(
-    rng: &mut fastrand::Rng,
-    n: usize,
-    partitions: i32,
-    offsets: &mut [i64],
-    mut ts: impl FnMut(usize) -> i64,
-    chips: &[Arc<crate::store::Chip>],
-    chip_ix: impl Fn(usize) -> usize,
-) -> Batch {
-    let mut batch = Batch::with_capacity(n, n * 330);
-    let mut val = Vec::with_capacity(512);
-    for i in 0..n {
-        let p = rng.i32(0..partitions);
-        let t = ts(i);
-        val.clear();
-        synthetic_value(rng, t, &mut val);
-        let key = format!("customer-{}", rng.u32(..50_000));
-        let headers = (rng.u8(..8) == 0).then(|| {
-            vec![
-                Header::new("trace-id", Some(format!("{:032x}", rng.u128(..)).into())),
-                Header::new("source", Some(Bytes::from_static(b"checkout-api"))),
-            ]
-            .into_boxed_slice()
-        });
-        let o = offsets[p as usize];
-        offsets[p as usize] += 1;
-        let chip = chips.get(chip_ix(i)).cloned();
-        batch
-            .push(t, p, o, Some(key.as_bytes()), Some(&val), headers)
-            .value_chip = chip;
-    }
-    batch
+/// Round-robin partitions and a per-record seed keep offsets, timestamps
+/// and payloads stable when the same synthetic log is queried again.
+struct SyntheticLog {
+    records: usize,
+    partitions: usize,
+    start_ms: i64,
+    chips: Vec<Arc<Chip>>,
+    query: MessageQuery,
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+impl SyntheticLog {
+    fn new(topic: &str, partitions: i32, records: usize, epoch: i64, query: MessageQuery) -> Self {
+        Self {
+            records,
+            partitions: partitions.max(1) as usize,
+            start_ms: epoch - records as i64 * 11,
+            chips: synthetic_chips(topic),
+            query,
+        }
+    }
+
+    fn batch(&self, base: usize, n: usize, live_ms: Option<i64>) -> Batch {
+        let mut batch = Batch::with_capacity(n, n * 330);
+        let mut val = Vec::with_capacity(512);
+        for i in base..base + n {
+            let p = (i % self.partitions) as i32;
+            let o = (i / self.partitions) as i64;
+            let t = live_ms.unwrap_or_else(|| self.start_ms + i as i64 * 11);
+            if self
+                .query
+                .partitions
+                .as_ref()
+                .is_some_and(|ps| !ps.contains(&p))
+                || !self.query.includes_time(t)
+            {
+                continue;
+            }
+            if live_ms.is_none() {
+                let high = (self.records - p as usize).div_ceil(self.partitions) as i64;
+                match self.query.start {
+                    StartOffset::Latest => continue,
+                    StartOffset::Offset(start) if o < start => continue,
+                    StartOffset::Tail(count) if o < high - count => continue,
+                    _ => {}
+                }
+            }
+            let mut rng = fastrand::Rng::with_seed(i as u64 + 1);
+            val.clear();
+            synthetic_value(&mut rng, t, &mut val);
+            let key = format!("customer-{}", rng.u32(..50_000));
+            let headers = (rng.u8(..8) == 0).then(|| {
+                vec![
+                    Header::new("trace-id", Some(format!("{:032x}", rng.u128(..)).into())),
+                    Header::new("source", Some(Bytes::from_static(b"checkout-api"))),
+                ]
+                .into_boxed_slice()
+            });
+            let chip = self
+                .chips
+                .get((i * 3 / self.records.max(1)).min(2))
+                .cloned();
+            batch
+                .push(t, p, o, Some(key.as_bytes()), Some(&val), headers)
+                .value_chip = chip;
+        }
+        if batch.recs.len() < n {
+            batch.arena.shrink_to_fit();
+        }
+        batch
+    }
 }
 
 async fn synthetic_stream(
     session: u64,
-    topic: String,
-    partitions: i32,
-    opts: SyntheticOpts,
+    log: SyntheticLog,
+    rate: u32,
     live: Arc<AtomicBool>,
     tx: mpsc::Sender<Msg>,
 ) {
-    let partitions = partitions.max(1);
-    let mut rng = fastrand::Rng::with_seed(session);
-    let mut offsets = vec![0i64; partitions as usize];
-    let start = now_ms() - opts.records as i64 * 11;
-    let chips = synthetic_chips(&topic);
+    let log = Arc::new(log);
     let mut done = 0usize;
+    let mut buffered = 0;
     // Backfill: generate on a blocking thread in batches so the UI shows progress.
-    while done < opts.records {
-        let n = (opts.records - done).min(25_000);
-        let mut r = rng.clone();
-        let mut offs = std::mem::take(&mut offsets);
-        let base = done;
-        let total = opts.records.max(1);
-        let chips2 = chips.clone();
-        let (batch, r, offs) = tokio::task::spawn_blocking(move || {
-            let b = synthetic_batch_chips(
-                &mut r,
-                n,
-                partitions,
-                &mut offs,
-                |i| start + (base + i) as i64 * 11,
-                &chips2,
-                |i| ((base + i) * 3 / total).min(2),
-            );
-            (b, r, offs)
-        })
-        .await
-        .expect("generator");
-        rng = r;
-        offsets = offs;
+    while done < log.records {
+        let n = (log.records - done).min(25_000);
+        let source = log.clone();
+        let batch = tokio::task::spawn_blocking(move || source.batch(done, n, None))
+            .await
+            .expect("generator");
         done += n;
-        if tx.send(Msg::Records { session, batch }).await.is_err() {
+        buffered += batch.recs.len();
+        if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err() {
             return;
         }
     }
     let _ = tx.send(Msg::Loaded { session }).await;
-    // Live tail: opts.rate records/s (0 = none), paced by elapsed time so any
+    // Live tail: rate records/s (0 = none), paced by elapsed time so any
     // rate is honoured (also below 100/s and across skipped ticks).
-    if opts.rate == 0 {
+    if rate == 0 || log.query.until.is_some() {
         let _ = tx
             .send(Msg::Stopped {
                 session,
@@ -1244,11 +1283,10 @@ async fn synthetic_stream(
     }
     // Backfill plus live never buffer more than this (bounded memory).
     // Allow a full tail window after the requested backfill, even at the 1M default.
-    let limit = opts.records.saturating_add(MAX_RECORDS);
-    let mut buffered = done;
+    let limit = buffered.saturating_add(MAX_RECORDS);
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pacer = Pacer::new(opts.rate);
+    let mut pacer = Pacer::new(rate);
     loop {
         tick.tick().await;
         if !live.load(Ordering::Relaxed) {
@@ -1267,18 +1305,10 @@ async fn synthetic_stream(
         if n == 0 {
             continue;
         }
-        buffered += n;
-        let now = now_ms();
-        let batch = synthetic_batch_chips(
-            &mut rng,
-            n,
-            partitions,
-            &mut offsets,
-            |_| now,
-            &chips,
-            |_| 2,
-        );
-        if tx.send(Msg::Records { session, batch }).await.is_err() {
+        let batch = log.batch(done, n, Some(kaf_core::time::now_ms()));
+        done += n;
+        buffered += batch.recs.len();
+        if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err() {
             return;
         }
     }
@@ -1488,7 +1518,7 @@ async fn kafka_stream(
     client: Option<Arc<Client>>,
     registry: Option<Arc<kaf_core::codec::RegistryClient>>,
     topic: String,
-    focus: Option<(i32, i64)>,
+    query: MessageQuery,
     tx: mpsc::Sender<Msg>,
 ) {
     let decoder = schema_decoder(registry);
@@ -1501,16 +1531,11 @@ async fn kafka_stream(
             .await;
         return;
     };
-    let (partitions, start) = match focus {
-        // A little context before the committed offset.
-        Some((p, o)) => (Some(vec![p]), StartOffset::Offset((o - 200).max(0))),
-        None => (None, StartOffset::Earliest),
-    };
     let opts = ConsumeOptions {
         topic: topic.clone(),
-        partitions,
-        start,
-        follow: true,
+        partitions: query.partitions.clone(),
+        start: query.start,
+        follow: query.until.is_none(),
         read_committed: false,
     };
     let mut stream = match client.consume(&opts).await {
@@ -1526,15 +1551,19 @@ async fn kafka_stream(
         }
     };
     let mut budget = StreamBudget::new(MAX_RECORDS, MAX_BYTES);
-    let mut idle = 0;
+    let mut loaded = false;
     loop {
         match stream.next_batch().await {
-            Ok(Some(recs)) => {
+            Ok(Some(mut recs)) => {
                 if recs.is_empty() {
-                    idle += 1;
-                    if idle == 1 {
+                    if !loaded && opts.follow {
+                        loaded = true;
                         let _ = tx.send(Msg::Loaded { session }).await;
                     }
+                    continue;
+                }
+                recs.retain(|r| query.includes_time(r.timestamp));
+                if recs.is_empty() {
                     continue;
                 }
                 // Admit by the size of what is stored (decoded JSON or raw value,
@@ -1605,6 +1634,12 @@ async fn kafka_stream(
                 {
                     return;
                 }
+                // A busy live topic may never yield an idle poll. The first
+                // batch is enough to start displaying the live rate and detail.
+                if !loaded && query.starts_live() && budget.records > 0 {
+                    loaded = true;
+                    let _ = tx.send(Msg::Loaded { session }).await;
+                }
                 if rejected || budget.full() {
                     let reason = budget.reason();
                     let _ = tx.send(Msg::Stopped { session, reason }).await;
@@ -1612,6 +1647,9 @@ async fn kafka_stream(
                 }
             }
             Ok(None) => {
+                if !opts.follow {
+                    let _ = tx.send(Msg::Loaded { session }).await;
+                }
                 let _ = tx
                     .send(Msg::Stopped {
                         session,
@@ -1642,7 +1680,15 @@ pub(crate) async fn kafka_stream_for_test(
     topic: String,
     tx: mpsc::Sender<Msg>,
 ) {
-    kafka_stream(session, Some(client), registry, topic, None, tx).await;
+    kafka_stream(
+        session,
+        Some(client),
+        registry,
+        topic,
+        MessageQuery::from(StartOffset::Earliest),
+        tx,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -1682,15 +1728,51 @@ mod tests {
 
     #[test]
     fn synthetic_values_are_json() {
-        let mut rng = fastrand::Rng::with_seed(1);
-        let mut offsets = vec![0; 4];
-        let b = synthetic_batch(&mut rng, 100, 4, &mut offsets, |i| i as i64);
+        let log = SyntheticLog::new(
+            "orders",
+            4,
+            100,
+            2000,
+            MessageQuery::from(StartOffset::Earliest),
+        );
+        let b = log.batch(0, 100, None);
         assert_eq!(b.recs.len(), 100);
-        assert_eq!(offsets.iter().sum::<i64>(), 100);
+        assert_eq!(b.recs.last().unwrap().offset, 24);
         for r in &b.recs {
             let v = &b.arena[r.val_off as usize..(r.val_off + r.val_len) as usize];
             serde_json::from_slice::<serde_json::Value>(v).expect("valid JSON");
         }
+    }
+
+    #[test]
+    fn synthetic_queries_keep_partition_offsets_across_batches() {
+        let mut log = SyntheticLog::new(
+            "orders",
+            3,
+            10,
+            1110,
+            MessageQuery {
+                start: StartOffset::Tail(2),
+                partitions: Some(vec![0, 2]),
+                until: None,
+            },
+        );
+        let rows = |b: Batch| {
+            b.recs
+                .into_iter()
+                .map(|r| (r.partition, r.offset))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(log.batch(0, 6, None)), [(2, 1)]);
+        assert_eq!(rows(log.batch(6, 4, None)), [(0, 2), (2, 2), (0, 3)]);
+        log.query.start = StartOffset::Offset(3);
+        assert_eq!(rows(log.batch(0, 10, None)), [(0, 3)]);
+        log.query.start = StartOffset::Latest;
+        assert!(log.batch(0, 10, None).recs.is_empty());
+        assert_eq!(rows(log.batch(10, 3, Some(1120))), [(2, 3), (0, 4)]);
+        log.query.start = StartOffset::Timestamp(1033);
+        log.query.until = Some(1066);
+        assert_eq!(rows(log.batch(0, 10, None)), [(0, 1), (2, 1)]);
     }
 
     #[test]
@@ -1928,13 +2010,16 @@ mod tests {
     fn headless_timings() {
         use crate::store::{Filter, Store, fuzzy};
         let t = Instant::now();
-        let mut rng = fastrand::Rng::with_seed(3);
-        let mut offsets = vec![0; 24];
+        let log = SyntheticLog::new(
+            "t",
+            24,
+            1_000_000,
+            0,
+            MessageQuery::from(StartOffset::Earliest),
+        );
         let mut store = Store::default();
-        for _ in 0..40 {
-            store.append(synthetic_batch(&mut rng, 25_000, 24, &mut offsets, |i| {
-                i as i64
-            }));
+        for i in 0..40 {
+            store.append(log.batch(i * 25_000, 25_000, None));
         }
         eprintln!(
             "generate+append 1M: {:?}, heap {} MiB",
@@ -2005,13 +2090,23 @@ mod tests {
             .producer(&ProducerOptions::default())
             .await
             .expect("producer");
+        let epoch = kaf_core::time::now_ms() - 10_000;
         let mut pending = Vec::new();
         for i in 0..50 {
+            // Deliberately non-monotone times (audit C11): offsets 3 and 4
+            // fall outside the time range, but offset 5 is back inside it.
+            let delta = match i / 3 {
+                3 => 5,
+                4 => 0,
+                5 => 4,
+                offset => offset,
+            };
             let rec = ProduceRecord {
+                partition: Some(i % 3),
+                timestamp: Some(epoch + i64::from(delta)),
                 key: Some(Bytes::from(format!("k{i}"))),
                 value: Some(Bytes::from(format!(r#"{{"n":{i}}}"#))),
                 headers: vec![Header::new("h", Some(Bytes::from_static(b"v")))],
-                ..Default::default()
             };
             pending.push(producer.enqueue(&topic, rec).await.expect("enqueue"));
         }
@@ -2025,7 +2120,7 @@ mod tests {
             Some(client.clone()),
             None,
             topic.clone(),
-            None,
+            MessageQuery::from(StartOffset::Earliest),
             tx,
         ));
         let mut got = 0;
@@ -2048,6 +2143,61 @@ mod tests {
         task.abort();
         assert_eq!(got, 50);
         assert_eq!(headers, 50);
+
+        for (start, until, expected) in [
+            (StartOffset::Tail(2), None, vec![15, 16]),
+            (StartOffset::Offset(14), None, vec![14, 15, 16]),
+            (
+                StartOffset::Timestamp(epoch + 1),
+                Some(epoch + 5),
+                vec![1, 2, 5],
+            ),
+            (StartOffset::Timestamp(epoch + 20), Some(epoch + 30), vec![]),
+        ] {
+            let query = MessageQuery {
+                start,
+                until,
+                partitions: Some(vec![1]),
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let task = tokio::spawn(kafka_stream(
+                8,
+                Some(client.clone()),
+                None,
+                topic.clone(),
+                query,
+                tx,
+            ));
+            let mut offsets = vec![];
+            let mut loaded = false;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                    .await
+                    .expect("query in time")
+                {
+                    Some(Msg::Records { batch, .. }) => {
+                        for r in batch.recs {
+                            assert_eq!(r.partition, 1);
+                            offsets.push(r.offset);
+                        }
+                    }
+                    Some(Msg::Loaded { .. }) => loaded = true,
+                    Some(Msg::Stopped {
+                        reason: StopReason::Ended,
+                        ..
+                    }) if until.is_some() => break,
+                    Some(Msg::StreamError { error, .. }) => panic!("{error}"),
+                    Some(_) => {}
+                    None => panic!("query exited without completion"),
+                }
+                if until.is_none() && loaded && offsets.len() >= expected.len() {
+                    break;
+                }
+            }
+            assert!(loaded);
+            task.abort();
+            assert_eq!(offsets, expected, "{start:?}");
+        }
     }
 
     /// A "broker" that must never be reached directly.

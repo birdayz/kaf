@@ -1,7 +1,7 @@
 //! Registry actions. The form only holds text: policy checks, file access and
 //! registry operations run on the cluster worker through kaf-core.
 
-use kaf_core::schema_admin::{ActionKind, SchemaAction};
+use kaf_core::schema_admin::{ActionKind, COMPAT_LEVELS, MODES, SchemaAction};
 
 use super::editor::{Field, SUBMIT_KEY, row};
 use super::widgets::{BtnKind, banner, button, modal};
@@ -78,7 +78,46 @@ impl KafApp {
             .fields()
             .iter()
             .zip(action.values)
-            .map(|(&(label, hint), value)| Field::new(label, hint, &value, cx))
+            .map(|(&(label, hint), value)| match label {
+                "Format" => Field::choices(
+                    label,
+                    "From file extension",
+                    &["avro", "protobuf", "json"],
+                    &value,
+                    cx,
+                ),
+                "Normalize" | "Force" | "Deleted" => Field::dropdown(
+                    match label {
+                        "Force" => "Allow IMPORT on a nonempty target",
+                        "Deleted" => "Include deleted versions",
+                        _ => label,
+                    },
+                    vec![(String::new(), "No".into()), ("yes".into(), "Yes".into())],
+                    &value,
+                    false,
+                    cx,
+                ),
+                "Scope" => Field::dropdown(
+                    label,
+                    ["subject", "context", "global"]
+                        .map(|s| (s.into(), s.into()))
+                        .into(),
+                    &value,
+                    false,
+                    cx,
+                ),
+                "Level" | "Mode" => {
+                    let mut options = if label == "Level" {
+                        COMPAT_LEVELS
+                    } else {
+                        MODES
+                    }
+                    .to_vec();
+                    options.push("inherit");
+                    Field::choices(label, "Select…", &options, &value, cx)
+                }
+                _ => Field::new(label, hint, &value, cx),
+            })
             .collect();
         fields[0].focus(w, cx);
         self.registry_dialog = Some(Dialog {
@@ -110,9 +149,9 @@ impl KafApp {
             if d.result.take().is_some() {
                 // A repeat of a registry write requires a fresh confirmation.
                 if (d.kind.writes_registry() || d.kind == ActionKind::Export)
-                    && let Some(last) = d.fields.last()
+                    && let Some(last) = d.fields.last().and_then(Field::text_input)
                 {
-                    last.input.update(cx, |f, cx| f.set_text("", cx));
+                    last.update(cx, |f, cx| f.set_text("", cx));
                 }
                 d.fields[0].focus(w, cx);
             } else {

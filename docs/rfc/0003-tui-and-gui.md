@@ -260,12 +260,27 @@ arguments, including `--help` and `--synthetic`, to the app (RFC 0002).
 The [desktop guide](../gui-spikes/gpui.md) covers topics and messages, consumer
 lag and offset resets, schema versions and registry actions. The [producer](../gui-spikes/gpui.md#messages-and-schemas)
 can send a new record or copy a decoded record with its schemas and framing.
-Clusters are added, imported and managed in the sidebar (RFC 0011).
+The cluster sidebar's **+** opens the add form. Fixed choices such as security
+protocol and SASL mechanism use dropdowns. Test a connection before saving, or
+select **From a provider** to discover clusters in the main pane. The sidebar
+lists configured clusters and results from saved providers, not suggestions
+from local files (RFC 0011).
 
 The desktop app uses local theme tokens and a bounded arena-backed message store.
 Moving whole batches into the view avoids a per-record copy on the UI thread.
 Real streams stop with a visible notice at the record or byte limit; this is not
 a virtual view of the entire topic.
+
+Opening a real topic starts at the last 100 **offsets** per partition, then follows
+new records (gaps can reduce the count, audit C6). Starting at the beginning can
+exhaust the buffer before any recent data is visible. Group jumps keep their
+committed-offset context; synthetic and benchmark runs keep their full backfill.
+**Query** (`q`) selects partitions and a start: last N offsets, absolute offset,
+earliest, end or time. Time queries seek per partition and check each record's
+timestamp. An exclusive upper bound reads a snapshot to the end offsets at query
+time, not just to the first later timestamp: timestamps can arrive out of order.
+Reissuing a query replaces the stream and buffer but preserves the incremental
+key/value filter. No consumer group offsets are changed.
 
 The quality targets above still apply. Only Linux/Wayland has had interactive
 testing. Screen readers, IME and native behavior on other platforms still need
