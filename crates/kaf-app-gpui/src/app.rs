@@ -20,7 +20,7 @@ mod dropdown;
 mod editor;
 mod groups;
 mod produce;
-mod query;
+mod read;
 mod registry;
 mod schemas;
 mod widgets;
@@ -30,13 +30,12 @@ use crate::input::{InputEvent, TextInput};
 use crate::json::{self, Tok};
 use crate::model::*;
 use crate::source::{
-    Backend, ClusterEntry, Cmd, Env, MessageQuery, Msg, Status, StopReason, TopicRow,
+    Backend, ClusterEntry, Cmd, Env, Msg, ReadRange, ReadSpec, Start, Status, StopReason, TopicRow,
 };
-use crate::store::{ChipLabel, Filter, Store, fuzzy, human_bytes, human_count};
+use crate::store::{ChipLabel, Filter, Store, Term, fuzzy, human_bytes, human_count};
 use crate::theme::{MONO_FONT, Mode, PILL_TINT, Theme, UI_FONT, size};
 use clusters::{Manage, Notice};
 use groups::{GroupDetailState, GroupsState};
-use kaf_core::client::StartOffset;
 use schemas::{SchemasState, SubjectState};
 
 actions!(
@@ -51,7 +50,9 @@ actions!(
         Confirm,
         Back,
         FocusFilter,
-        QueryMessages,
+        EditRead,
+        PrevPill,
+        NextPill,
         ToggleLive,
         TogglePalette,
         ToggleTheme,
@@ -178,7 +179,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", PageUp, subject),
         KeyBinding::new("shift-pagedown", PageDown, subject),
         KeyBinding::new("/", FocusFilter, browse),
-        KeyBinding::new("q", QueryMessages, browse),
+        KeyBinding::new("q", EditRead, browse),
+        KeyBinding::new("alt-left", PrevPill, editor),
+        KeyBinding::new("alt-right", NextPill, editor),
         KeyBinding::new("f", ToggleLive, browse),
         KeyBinding::new("y", CopyValue, browse),
         KeyBinding::new(crate::platform_key("secondary-c"), CopyValue, browse),
@@ -191,6 +194,8 @@ impl gpui::Global for Theme {}
 /// Longest an unattended benchmark waits for its data before failing.
 const BENCH_START_TIMEOUT: Duration = Duration::from_secs(120);
 const ROW_H: f32 = 28.0;
+/// The message filter's syntax, as its placeholder.
+const FILTER_HINT: &str = "text  k:key  v:value  v~regex  h:name=value  -v:exclude";
 const TOPIC_ROW_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 248.0;
 const DETAIL_W: f32 = 440.0;
@@ -393,9 +398,10 @@ impl Detail {
 }
 
 impl Messages {
-    /// The stream is still running (neither failed nor stopped).
+    /// Live tail is possible: a following read whose stream neither failed
+    /// nor stopped.
     fn can_tail(&self) -> bool {
-        self.query.until.is_none() && self.error.is_none() && self.stopped.is_none()
+        self.read.follows() && self.error.is_none() && self.stopped.is_none()
     }
 
     /// The stream failed: keep the buffered records, show the error, never live.
@@ -412,10 +418,11 @@ impl Messages {
         self.live = false;
     }
 
-    /// Unambiguous status of a dead stream, for the header; `None` while running.
+    /// Unambiguous status of a dead stream, for the banner above the
+    /// records; `None` while running.
     fn tail_notice(&self) -> Option<String> {
         if let Some(e) = &self.error {
-            return Some(if self.query.until.is_some() {
+            return Some(if !self.read.follows() {
                 format!("Snapshot incomplete: {e}")
             } else {
                 format!("Stream failed, tail stopped: {e}")
@@ -428,17 +435,17 @@ impl Messages {
                 } else {
                     String::new()
                 };
-                let status = if self.query.until.is_some() {
+                let status = if !self.read.follows() {
                     "snapshot incomplete"
                 } else {
                     "tail stopped"
                 };
                 format!(
-                    "Buffer limit reached ({} records{size}): {status}. Press Q to narrow the query or start later.",
+                    "Buffer limit reached ({} records{size}): {status}. Read fewer partitions or start later.",
                     human_count(records as u64)
                 )
             }
-            StopReason::Ended if self.query.until.is_some() => return None,
+            StopReason::Ended if !self.read.follows() => return None,
             StopReason::Ended => "Stream ended: tail stopped".to_string(),
         })
     }
@@ -456,7 +463,11 @@ struct PendingMutation {
 struct Messages {
     session: u64,
     topic: TopicRow,
-    query: MessageQuery,
+    read: ReadSpec,
+    /// Each partition's planned range, once the read resolved it.
+    ranges: Vec<ReadRange>,
+    /// The next offset per partition after the records received.
+    next: std::collections::BTreeMap<i32, i64>,
     store: Store,
     filter: Filter,
     loaded: bool,
@@ -524,7 +535,10 @@ impl Messages {
     /// preserves an active content filter and its matches arrive later.
     fn select_visible(&mut self) {
         if let Some(ix) = self.sel {
-            if self.store_to_visible(ix).is_some() {
+            // Not scanned yet is not filtered out (it may still match).
+            if self.store_to_visible(ix).is_some()
+                || (self.filter.is_active() && ix >= self.filter.scanned)
+            {
                 return;
             }
             self.sel = None;
@@ -621,7 +635,12 @@ pub struct KafApp {
     view: View,
     msgs: Option<Messages>,
     msg_filter: Entity<TextInput>,
-    query_dialog: Option<query::Dialog>,
+    read_pop: Option<read::Pop>,
+    read_pills: read::Pills,
+    /// Committed filter terms of the message browser (its chips).
+    msg_terms: Vec<Term>,
+    /// Why Enter could not turn the typed filter into terms.
+    msg_filter_error: Option<String>,
     palette: Option<Palette>,
     producer: Option<produce::Editor>,
     registry_dialog: Option<registry::Dialog>,
@@ -692,7 +711,7 @@ impl KafApp {
         });
         let manage = Manage::new(link);
         let topic_filter = cx.new(|cx| TextInput::new("Filter topics", cx));
-        let msg_filter = cx.new(|cx| TextInput::new("Filter key or value", cx));
+        let msg_filter = cx.new(|cx| TextInput::new(FILTER_HINT, cx));
         let group_filter = cx.new(|cx| TextInput::new("Filter groups", cx));
         let group_offsets_filter = cx.new(|cx| TextInput::new("Filter partitions or members", cx));
         let schema_filter = cx.new(|cx| TextInput::new("Filter subjects", cx));
@@ -721,16 +740,8 @@ impl KafApp {
                 this.refilter_topics(cx);
                 cx.notify();
             }),
-            cx.subscribe(&msg_filter, |this, input, _: &InputEvent, cx| {
-                let q = input.read(cx).text().to_string();
-                if let Some(m) = this.msgs.as_mut() {
-                    m.filter = Filter::new(&q);
-                    if m.filter.is_active() {
-                        m.follow = false;
-                    }
-                    m.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                }
-                cx.notify();
+            cx.subscribe(&msg_filter, |this, _, _: &InputEvent, cx| {
+                this.refilter_messages(cx)
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if !this.theme_overridden {
@@ -841,7 +852,10 @@ impl KafApp {
             msgs: None,
             msg_filter,
             palette: None,
-            query_dialog: None,
+            read_pop: None,
+            read_pills: read::Pills::new(),
+            msg_terms: Vec::new(),
+            msg_filter_error: None,
             producer: None,
             registry_dialog: None,
             toast: None,
@@ -948,6 +962,10 @@ impl KafApp {
                     return;
                 };
                 let n = batch.recs.len();
+                for r in &batch.recs {
+                    let next = m.next.entry(r.partition).or_default();
+                    *next = (*next).max(r.offset + 1);
+                }
                 m.store.append(batch);
                 m.resolve_focus();
                 if m.loaded {
@@ -957,6 +975,11 @@ impl KafApp {
                     m.scroll.scroll_to_bottom();
                 } else if m.loaded {
                     m.unseen += n;
+                }
+            }
+            Msg::Ranges { session, ranges } => {
+                if let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) {
+                    m.ranges = ranges;
                 }
             }
             Msg::Loaded { session } => {
@@ -1402,39 +1425,99 @@ impl KafApp {
         focus: Option<(i32, i64, String)>,
         cx: &mut Context<Self>,
     ) {
-        let query = match &focus {
+        let read = match &focus {
             // A little context before the group's next offset.
-            Some((p, o, _)) => MessageQuery {
-                start: StartOffset::Offset((o - 200).max(0)),
+            Some((p, o, _)) => ReadSpec {
+                start: Start::Offset((o - 200).max(0)),
                 partitions: Some(vec![*p]),
-                until: None,
+                stop: crate::source::Stop::Follow,
             },
             // Scale tests explicitly request a full backfill.
-            None if self.synthetic || self.bench != Bench::None => {
-                MessageQuery::from(StartOffset::Earliest)
-            }
-            None => query::recent(),
+            None if self.synthetic || self.bench != Bench::None => ReadSpec::from(Start::Earliest),
+            None => read::recent(),
         };
+        self.msg_terms.clear();
         self.msg_filter.update(cx, |t, cx| t.set_text("", cx));
-        self.run_query(topic, query, focus, cx);
+        self.start_read(topic, read, focus, cx);
     }
 
-    fn run_query(
+    /// The filter of the message browser: the chips plus what is being typed
+    /// (ignored while it does not parse).
+    fn message_filter(&self, cx: &App) -> Filter {
+        let mut terms = self.msg_terms.clone();
+        terms.extend(Term::parse_all(self.msg_filter.read(cx).text()).unwrap_or_default());
+        Filter::new(terms)
+    }
+
+    fn refilter_messages(&mut self, cx: &mut Context<Self>) {
+        self.msg_filter_error = None;
+        let hint = if self.msg_terms.is_empty() {
+            FILTER_HINT
+        } else {
+            "add a filter"
+        };
+        self.msg_filter.update(cx, |t, cx| {
+            t.set_placeholder(hint);
+            cx.notify();
+        });
+        let filter = self.message_filter(cx);
+        if let Some(m) = self.msgs.as_mut() {
+            m.filter = filter;
+            if m.filter.is_active() {
+                m.follow = false;
+            }
+            m.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    /// Enter in the filter box: the typed terms become chips.
+    fn commit_filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.msg_filter.read(cx).text().to_string();
+        if text.trim().is_empty() {
+            w.focus(&self.browse_focus, cx);
+            cx.notify();
+            return;
+        }
+        match Term::parse_all(&text) {
+            Ok(terms) => {
+                self.msg_terms.extend(terms);
+                self.msg_filter.update(cx, |t, cx| t.set_text("", cx));
+            }
+            Err(e) => self.msg_filter_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn remove_filter_term(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        match ix {
+            Some(ix) if ix < self.msg_terms.len() => {
+                self.msg_terms.remove(ix);
+            }
+            Some(_) => return,
+            None => self.msg_terms.clear(),
+        }
+        self.refilter_messages(cx);
+    }
+
+    /// (Re)starts reading `topic`: a new session, an empty buffer and the
+    /// current filter. Batches of the previous session are ignored.
+    fn start_read(
         &mut self,
         topic: TopicRow,
-        query: MessageQuery,
+        read: ReadSpec,
         focus: Option<(i32, i64, String)>,
         cx: &mut Context<Self>,
     ) {
         self.session += 1;
-        let live = query.starts_live();
+        let live = read.starts_live();
         let _ = self.tx.send(Cmd::SetLive(live));
         let _ = self.tx.send(Cmd::Open {
             session: self.session,
             cluster: self.cluster,
             topic: topic.name.clone(),
             partitions: topic.partitions,
-            query: query.clone(),
+            read: read.clone(),
         });
         let show_detail = self
             .msgs
@@ -1443,9 +1526,11 @@ impl KafApp {
         self.msgs = Some(Messages {
             session: self.session,
             topic,
-            query,
+            read,
+            ranges: Vec::new(),
+            next: Default::default(),
             store: Store::default(),
-            filter: Filter::new(self.msg_filter.read(cx).text()),
+            filter: self.message_filter(cx),
             loaded: false,
             error: None,
             stopped: None,
@@ -1470,7 +1555,7 @@ impl KafApp {
 
     /// Stops the record stream (leaving the message browser).
     fn leave_messages(&mut self) {
-        self.query_dialog = None;
+        self.read_pop = None;
         if self.msgs.take().is_some() {
             let _ = self.tx.send(Cmd::Close);
         }
@@ -1612,6 +1697,11 @@ impl KafApp {
         } else if !input.read(cx).text().is_empty() {
             // Esc on the list clears an active filter before navigating back.
             input.update(cx, |t, cx| t.set_text("", cx));
+            if self.view == View::Messages {
+                self.remove_filter_term(None, cx);
+            }
+        } else if self.view == View::Messages && !self.msg_terms.is_empty() {
+            self.remove_filter_term(None, cx);
         } else if self.view == View::Messages {
             self.close_topic();
         } else if self.view == View::GroupDetail {
@@ -1710,7 +1800,7 @@ impl KafApp {
         match self.view {
             View::Messages => {
                 if let Some(m) = self.msgs.as_ref() {
-                    self.run_query(m.topic.clone(), m.query.clone(), m.focus.clone(), cx);
+                    self.start_read(m.topic.clone(), m.read.clone(), m.focus.clone(), cx);
                 }
             }
             View::Groups => self.request_groups(),
@@ -2153,8 +2243,6 @@ impl Render for KafApp {
         self.perf.borrow_mut().build_pending = build_started.elapsed().as_secs_f32() * 1000.0;
         let dialog = if self.manage.sheet.is_some() {
             self.render_sheet(&t, window, cx)
-        } else if self.query_dialog.is_some() {
-            self.render_query_dialog(&t, window, cx)
         } else if self.registry_dialog.is_some() {
             self.render_registry_dialog(&t, window, cx)
         } else if self.producer.is_some() {
@@ -2170,7 +2258,7 @@ impl Render for KafApp {
             .track_focus(&self.focus)
             .when(
                 self.producer.is_none()
-                    && self.query_dialog.is_none()
+                    && self.read_pop.is_none()
                     && self.registry_dialog.is_none()
                     && self.manage.sheet.is_none(),
                 |el| {
@@ -2222,9 +2310,9 @@ impl Render for KafApp {
                     .on_action(cx.listener(Self::on_confirm))
                     .on_action(cx.listener(Self::on_back))
                     .on_action(cx.listener(Self::on_focus_filter))
-                    .on_action(
-                        cx.listener(|this, _: &QueryMessages, w, cx| this.open_query(false, w, cx)),
-                    )
+                    .on_action(cx.listener(|this, _: &EditRead, w, cx| {
+                        this.open_read(read::Kind::Start, w, cx)
+                    }))
                     .on_action(cx.listener(Self::on_toggle_live))
                     .on_action(cx.listener(Self::on_toggle_palette))
                     .on_action(cx.listener(Self::on_toggle_theme))
@@ -2254,7 +2342,7 @@ impl Render for KafApp {
             })
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &FocusSidebar, w, cx| {
-                if this.query_dialog.is_some() {
+                if this.read_pop.is_some() {
                     return;
                 }
                 w.focus(&this.sidebar_focus, cx);
@@ -2701,7 +2789,7 @@ impl KafApp {
             .as_ref()
             .filter(|_| self.view == View::Messages && discovery.is_none())
             .map(|m| {
-                if m.query.until.is_some() {
+                if !m.read.follows() {
                     return widgets::chip(t, Some(Icon::Database), "Snapshot").into_any_element();
                 }
                 let on = m.live && m.can_tail();
@@ -3438,8 +3526,9 @@ impl KafApp {
             let done = m.filter.scanned >= m.store.len();
             let text = if done {
                 format!(
-                    "{} matches",
-                    format_thousands(m.filter.matches.len() as u64)
+                    "{} of {}",
+                    format_thousands(m.filter.matches.len() as u64),
+                    format_thousands(m.store.len() as u64)
                 )
             } else {
                 format!(
@@ -3455,14 +3544,17 @@ impl KafApp {
                 .child(text)
                 .into_any_element()
         });
-        let toolbar = self.render_toolbar(
-            t,
-            &self.msg_filter,
-            title.into_any_element(),
-            Some(self.produce_button(t, false, cx)),
-            window,
-            cx,
-        );
+        let toolbar = div()
+            .h(px(56.))
+            .flex_none()
+            .px_6()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(title)
+            .child(div().flex_1())
+            .child(self.produce_button(t, false, cx));
+        let filter_row = self.filter_row(t, match_info, window, cx);
 
         let header = div()
             .h(px(30.))
@@ -3513,13 +3605,13 @@ impl KafApp {
             empty_state(
                 t,
                 Icon::Radio,
-                "No records for this query",
+                "No records",
                 if m.live {
                     "Waiting for new records."
                 } else {
-                    "No records in the selected range."
+                    "Nothing in the selected range."
                 },
-                Some("Press Q to change the query."),
+                Some("Press Q to read from elsewhere."),
             )
             .into_any_element()
         } else {
@@ -3574,10 +3666,11 @@ impl KafApp {
                             cx.notify();
                         }))
                         .child(icon(Icon::ArrowDownToLine, 14., t.accent_text))
-                        .child(format!(
-                            "{} new · Jump to latest",
-                            human_count(m.unseen as u64)
-                        )),
+                        .child(if m.unseen > 0 {
+                            format!("{} new · Jump to latest", human_count(m.unseen as u64))
+                        } else {
+                            "Jump to latest".into()
+                        }),
                 )
         });
         let table = div()
@@ -3615,7 +3708,8 @@ impl KafApp {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(self.query_bar(m, t, cx).children(match_info))
+            .child(self.read_bar(m, t, window, cx))
+            .child(filter_row)
             .children(
                 m.tail_notice()
                     .filter(|_| m.error.is_none() || m.store.len() > 0)
@@ -4512,7 +4606,9 @@ mod tail_tests {
     fn messages() -> Messages {
         Messages {
             session: 1,
-            query: query::recent(),
+            read: read::recent(),
+            ranges: Vec::new(),
+            next: Default::default(),
             topic: TopicRow {
                 name: "t".into(),
                 partitions: 1,
@@ -4522,7 +4618,7 @@ mod tail_tests {
                 spark: [0; 12],
             },
             store: Store::default(),
-            filter: Filter::new(""),
+            filter: Filter::new(Vec::new()),
             loaded: false,
             error: None,
             stopped: None,
@@ -4565,6 +4661,62 @@ mod tail_tests {
         let mut m = messages();
         m.on_stopped(StopReason::Ended);
         assert!(m.tail_notice().unwrap().contains("ended"));
+    }
+
+    // Review F8: a snapshot that stops early says so, never "tail".
+    #[test]
+    fn incomplete_snapshot_says_so() {
+        let snapshot = || {
+            let mut m = messages();
+            m.read.stop = crate::source::Stop::End;
+            m
+        };
+        let mut m = snapshot();
+        assert!(!m.can_tail());
+        m.on_stopped(StopReason::Limit {
+            records: 10,
+            bytes: 0,
+        });
+        let n = m.tail_notice().unwrap();
+        assert!(
+            n.contains("snapshot incomplete") && !n.contains("tail"),
+            "{n}"
+        );
+        let mut m = snapshot();
+        m.on_stream_error("boom".into());
+        assert!(
+            m.tail_notice()
+                .unwrap()
+                .starts_with("Snapshot incomplete: boom")
+        );
+        let mut m = snapshot();
+        m.on_stopped(StopReason::Ended);
+        assert!(m.tail_notice().is_none());
+    }
+
+    // Review F2: a new filter scans incrementally. A selected record past the
+    // scan may still match and is kept until the scan reaches it.
+    #[test]
+    fn selection_past_the_scan_stays() {
+        let mut m = messages();
+        let mut b = crate::store::Batch::with_capacity(10_000, 1 << 16);
+        for o in 0..10_000 {
+            let v: &[u8] = if o % 2 == 0 { b"even" } else { b"odd" };
+            b.push(o, 0, o, None, Some(v), None);
+        }
+        m.store.append(b);
+        m.loaded = true;
+        m.sel = Some(9_001);
+        m.filter = Filter::new(Term::parse_all("odd").unwrap());
+        m.select_visible();
+        assert_eq!(m.sel, Some(9_001), "not scanned yet");
+        while !m.filter.advance(&m.store, Duration::from_millis(5)) {}
+        m.select_visible();
+        assert_eq!(m.sel, Some(9_001), "it matches");
+        m.filter = Filter::new(Term::parse_all("even").unwrap());
+        while !m.filter.advance(&m.store, Duration::from_millis(5)) {}
+        m.select_visible();
+        assert_ne!(m.sel, Some(9_001), "filtered out");
     }
 }
 

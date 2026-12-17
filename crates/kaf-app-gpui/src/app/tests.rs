@@ -11,7 +11,7 @@ use crate::store::{Batch, Chip};
 
 mod manage;
 mod partial_import;
-mod query;
+mod read;
 mod record_detail;
 mod schema_keys;
 mod startup;
@@ -30,6 +30,7 @@ fn entry(name: &str, read_only: bool) -> ClusterEntry {
         has_registry: true,
         schema_context: None,
         source: None,
+        partitioner: None,
     }
 }
 
@@ -494,7 +495,7 @@ fn partition_jump_opens_the_browser_at_the_committed_offset(cx: &mut TestAppCont
     });
     let sent = rig.drain_raw();
     let Some(Cmd::Open {
-        query,
+        read: query,
         topic,
         partitions,
         ..
@@ -505,7 +506,7 @@ fn partition_jump_opens_the_browser_at_the_committed_offset(cx: &mut TestAppCont
     assert_eq!(topic, "orders");
     assert_eq!(partitions, 4);
     assert_eq!(query.partitions, Some(vec![3]));
-    assert_eq!(query.start, StartOffset::Offset(0));
+    assert_eq!(query.start, crate::source::Start::Offset(0));
     // Records arrive; the committed record is selected and scrolled to.
     rig.view.update_in(cx, |app, _w, cx| {
         let session = app.session;
@@ -927,7 +928,11 @@ fn jump_from_a_group_without_lag_selects_the_last_record(cx: &mut TestAppContext
     assert!(sent.iter().any(|c| matches!(
         c,
         Cmd::Open {
-            query: MessageQuery { partitions: Some(ps), start: StartOffset::Offset(300), until: None },
+            read: crate::source::ReadSpec {
+                partitions: Some(ps),
+                start: crate::source::Start::Offset(300),
+                stop: crate::source::Stop::Follow,
+            },
             ..
         } if ps == &[0]
     )));

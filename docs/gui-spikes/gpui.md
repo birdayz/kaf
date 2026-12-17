@@ -100,20 +100,36 @@ Open a topic to read the **last 100 offsets per partition** and follow new recor
 Gaps in offsets can mean fewer than 100 records. Synthetic data and benchmarks still
 start at the beginning so the full test data set is available.
 
-Select **Query** (`q`) to choose partitions and a starting point:
+Two rows above the records:
 
-- **Recent offsets** reads the last N offsets of each selected partition. **New records
-  only** skips the existing records. Both follow new records.
-- **Offset** starts at the specified offset in each partition, limited to its available
-  range. **Earliest available** starts at the beginning of each partition.
-- **Time** starts at a record timestamp, inclusive. Enter a relative time (`-15m`),
-  local date or date-time, RFC 3339 timestamp or epoch milliseconds. Set **Until** to
-  read a snapshot of existing records strictly before that time.
+- **Read** decides what Kafka fetches. Each pill opens a popover; **Apply** (Enter)
+  restarts the read, Esc discards the draft. `q` opens **From**; Up/Down change the choice,
+  Alt-Left/Right move to the next pill.
+  - **Partitions**: tick partitions, or type IDs on topics with more than 128. Type a
+    key to see its partition with the cluster's partitioner.
+  - **From**: last N offsets (`-n`), timestamp (`-15m`, `17:05`, RFC 3339, epoch ms),
+    offset, a consumer group's committed offsets (read only: the group is not joined),
+    earliest, or end (new records only).
+  - **To**: follow (`-f`), the current end (a snapshot), before a time, or N offsets per
+    partition.
 
-**Apply** replaces the buffer but keeps the key/value search (`/`). **Reset** restores
-recent offsets and all partitions in the form. Press `r` to rerun the query with the same
-resolved times. Press `f` to toggle following new records in an open-ended query.
-Search only checks buffered records. If the buffer fills, narrow the query or start later.
+  Under the pills, each partition shows its start offset and how far the read got.
+- **Filter** (`/`) checks buffered records, instantly, without reading again. Enter turns
+  the typed terms into chips; all must match. Backspace in an empty box removes the last
+  chip, Esc on the list clears them. Chips stay when the read changes.
+
+  | Term | Matches |
+  |---|---|
+  | `express` | key or value contains it (smart case) |
+  | `k:order-12`, `v:Paris` | key / value contains |
+  | `k=order-122997` | key equals |
+  | `v~"total":9\d` | value matches the regex |
+  | `h:source`, `h:source=checkout` | header present / equal |
+  | `-v:pickup` | negates any term |
+  | `v:"two words"` | quotes keep spaces |
+
+Press `r` to read the same range again and `f` to toggle the live tail while following.
+If the buffer fills, read fewer partitions or start later.
 
 In Messages, `S` opens the value schema and `K` the key schema.
 
@@ -190,9 +206,9 @@ The screenshots show sample data. Select an image to see it at full size.
 | View | Dark | Light |
 |---|---|---|
 | Topics | [10,000 topics](img/gpui-topics-dark.png) | [Topic list](img/gpui-topics-light.png) |
-| Messages | [Recent offsets](img/gpui-recent-dark.png) · [Schema chips](img/gpui-messages-chips-dark.png) | [Record details](img/gpui-messages-chips-light.png) |
-| Query | [Starting point](img/gpui-query-start-dark.png) · [Offset and partitions](img/gpui-query-offset-dark.png) | [Time range](img/gpui-query-time-light.png) |
-| Filtered records | [From offset 850](img/gpui-query-results-dark.png) | [Five-minute snapshot](img/gpui-query-results-light.png) |
+| Messages | [Read and filter rows](img/gpui-read-dark.png) · [Schema chips](img/gpui-messages-chips-dark.png) | [Record details](img/gpui-messages-chips-light.png) |
+| Read | [From](img/gpui-read-from-dark.png) | [Partitions and key lookup](img/gpui-read-partitions-light.png) · [To](img/gpui-read-to-light.png) |
+| Filtered records | [Three filter chips](img/gpui-filter-dark.png) | [Group billing to the current end](img/gpui-read-group-light.png) |
 | Cluster setup | [Security and connection test](img/gpui-security-dark.png) | [Provider selection](img/gpui-provider-light.png) · [Kubernetes discovery](img/gpui-discover-light.png) |
 | Producer | [Record editor](img/gpui-producer-dark.png) | |
 | Consumer groups | [5,200 groups](img/gpui-groups-dark.png) | [Lag trends](img/gpui-groups-light.png) |
@@ -206,9 +222,10 @@ The screenshots show sample data. Select an image to see it at full size.
 
 ## Tests
 
-The screenshots use a debug build on a virtual sway display with software Vulkan.
-The query and setup examples use an isolated Kafka broker with 3,000 generated orders
-across three partitions and a sample kubeconfig. Other examples use synthetic data.
+The screenshots use a debug build on a virtual sway display with software Vulkan; the read
+and filter examples a release build. Those and the setup examples use an isolated Kafka
+broker with 3,000 generated orders across three partitions, a consumer group committed
+60 offsets behind the end, and a sample kubeconfig. Other examples use synthetic data.
 The full window is 1920×1080. Some images are cropped to the controls. The HiDPI examples
 are 1920×1200 crops at 2× scale. Tests exercise keyboard actions and simulated clicks.
 
@@ -279,7 +296,7 @@ build used for the screenshots above.
   the app's own palette (it does not depend on `kaf-design`; its colors differ from those tokens), Inter +
   JetBrains Mono + Lucide bundled, tabular figures, window controls for client-side decorations.
 - **Keyboard**: ↑↓ / `j k`, PgUp/PgDn, Home/End, Enter, Esc (leaves a filter box, then clears it,
-  then goes back), `/` filter, `q` query messages, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,
+  then goes back), `/` filter, `q` read from, `f` live tail, `r` refresh, `o` reset offsets, `d` delete group,
   Shift+D delete offsets, `s` open schema, `n`/`p` next/previous change, Ctrl+1/2/3 views,
   Ctrl+K palette, Ctrl+Shift+L theme.
 - **Theme**: starts **dark** unless the OS *explicitly* prefers light (gpui reports "no

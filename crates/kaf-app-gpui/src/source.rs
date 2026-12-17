@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use kaf_core::client::{Bytes, Client, ConsumeOptions, Header, StartOffset};
+use kaf_core::client::{Bytes, Client, ConsumeOptions, Header, PartitionRange, StartOffset};
 use kaf_core::codec::wire;
 use kaf_core::config::{Cluster, ClusterSource, Config, ConfigPath};
 use kaf_core::manage::{self, Check, Event, Job, Words};
@@ -34,6 +34,8 @@ pub struct ClusterEntry {
     pub schema_context: Option<String>,
     /// The provider it was imported from (`source:`), for grouping.
     pub source: Option<ClusterSource>,
+    /// The configured partitioner for key lookups (RFC 0006).
+    pub partitioner: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,33 +62,91 @@ pub struct TopicRow {
     pub spark: [u8; 12],
 }
 
-/// One read position per selected partition. An upper time bound makes
-/// this a snapshot, not a subscription to future records.
+/// Where each partition starts reading (RFC 0003 "Read").
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MessageQuery {
-    pub start: StartOffset,
-    pub partitions: Option<Vec<i32>>,
-    pub until: Option<i64>,
+pub enum Start {
+    /// The last N offsets (not records: compaction, audit C6).
+    Tail(i64),
+    /// The same offset in every partition, clamped to its log.
+    Offset(i64),
+    /// The first offset at or after a time (ms).
+    Timestamp(i64),
+    Earliest,
+    /// The end offsets: only new records.
+    Latest,
+    /// A consumer group's committed offsets, fetched read-only: the group is
+    /// never joined and nothing is committed.
+    Group(String),
 }
 
-impl MessageQuery {
-    pub fn from(start: StartOffset) -> Self {
+/// Where each partition stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Keep reading new records.
+    Follow,
+    /// The end offsets when the read starts (a snapshot).
+    End,
+    /// The end snapshot, keeping records timestamped before this (ms).
+    Before(i64),
+    /// At most N offsets per partition after its start.
+    Count(i64),
+}
+
+/// The Kafka side of the message browser: which partitions, from where, to
+/// where. Filters on content are separate and never change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadSpec {
+    pub partitions: Option<Vec<i32>>,
+    pub start: Start,
+    pub stop: Stop,
+}
+
+/// One partition of a read as resolved at its start, for the range display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRange {
+    pub partition: i32,
+    /// Log start offset.
+    pub low: i64,
+    /// End offset when the read started.
+    pub high: i64,
+    pub start: i64,
+    /// The snapshot end; `None` when following.
+    pub end: Option<i64>,
+}
+
+impl ReadSpec {
+    pub fn from(start: Start) -> Self {
         Self {
-            start,
             partitions: None,
-            until: None,
+            start,
+            stop: Stop::Follow,
         }
     }
 
+    pub fn follows(&self) -> bool {
+        self.stop == Stop::Follow
+    }
+
     pub fn starts_live(&self) -> bool {
-        matches!(self.start, StartOffset::Tail(_) | StartOffset::Latest) && self.until.is_none()
+        matches!(self.start, Start::Tail(_) | Start::Latest) && self.follows()
     }
 
     fn includes_time(&self, timestamp: i64) -> bool {
         // Kafka timestamps need not increase with offset. Seek to the first
         // candidate, then test both bounds on every record (audit C11, G3).
-        !matches!(self.start, StartOffset::Timestamp(from) if timestamp < from)
-            && self.until.is_none_or(|end| timestamp < end)
+        !matches!(self.start, Start::Timestamp(from) if timestamp < from)
+            && !matches!(self.stop, Stop::Before(end) if timestamp >= end)
+    }
+
+    /// The client's start position; a group resolves to offsets first.
+    fn offset_start(&self) -> StartOffset {
+        match self.start {
+            Start::Tail(n) => StartOffset::Tail(n),
+            Start::Offset(n) => StartOffset::Offset(n),
+            Start::Timestamp(ms) => StartOffset::Timestamp(ms),
+            Start::Earliest | Start::Group(_) => StartOffset::Earliest,
+            Start::Latest => StartOffset::Latest,
+        }
     }
 }
 
@@ -106,6 +166,11 @@ pub enum Msg {
     },
     Loaded {
         session: u64,
+    },
+    /// Where each partition of a read starts, before its first records.
+    Ranges {
+        session: u64,
+        ranges: Vec<ReadRange>,
     },
     StreamError {
         session: u64,
@@ -186,7 +251,7 @@ pub enum Cmd {
         cluster: usize,
         topic: String,
         partitions: i32,
-        query: MessageQuery,
+        read: ReadSpec,
     },
     Produce(usize, u64, Box<Produce>),
     SetLive(bool),
@@ -396,6 +461,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: true,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
         ClusterEntry {
             name: "staging".into(),
@@ -405,6 +471,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: true,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
         ClusterEntry {
             name: "local".into(),
@@ -414,6 +481,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: true,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
         ClusterEntry {
             name: "dr-us-east".into(),
@@ -423,6 +491,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: false,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
     ]
 }
@@ -522,6 +591,7 @@ pub fn entry_of(c: &Cluster) -> ClusterEntry {
             .map(kaf_core::codec::subject::normalize_context)
             .filter(|c| c != "."),
         source: c.source.clone(),
+        partitioner: c.partitioner.clone(),
     }
 }
 
@@ -598,7 +668,7 @@ async fn run(
                 cluster,
                 topic,
                 partitions,
-                query,
+                read,
             } => {
                 let mut s = state.lock().await;
                 if let Some(h) = s.stream.take() {
@@ -614,7 +684,7 @@ async fn run(
                             partitions,
                             opts.records,
                             synthetic_epoch,
-                            query,
+                            read,
                         );
                         tokio::spawn(synthetic_stream(session, log, opts.rate, live, tx))
                     }
@@ -626,7 +696,7 @@ async fn run(
                             .cloned()
                             .flatten()
                             .and_then(Result::ok);
-                        tokio::spawn(kafka_stream(session, client, registry, topic, query, tx))
+                        tokio::spawn(kafka_stream(session, client, registry, topic, read, tx))
                     }
                 };
                 s.stream = Some(handle);
@@ -1181,18 +1251,61 @@ struct SyntheticLog {
     partitions: usize,
     start_ms: i64,
     chips: Vec<Arc<Chip>>,
-    query: MessageQuery,
+    read: ReadSpec,
 }
 
 impl SyntheticLog {
-    fn new(topic: &str, partitions: i32, records: usize, epoch: i64, query: MessageQuery) -> Self {
+    fn new(topic: &str, partitions: i32, records: usize, epoch: i64, read: ReadSpec) -> Self {
         Self {
             records,
             partitions: partitions.max(1) as usize,
             start_ms: epoch - records as i64 * 11,
             chips: synthetic_chips(topic),
-            query,
+            read,
         }
+    }
+
+    /// The backfill's end offset of partition `p`.
+    fn high(&self, p: i32) -> i64 {
+        (self.records.saturating_sub(p as usize)).div_ceil(self.partitions) as i64
+    }
+
+    /// The first backfilled offset of partition `p` (time is filtered per record).
+    fn start(&self, p: i32) -> i64 {
+        let high = self.high(p);
+        match self.read.start {
+            Start::Latest => high,
+            Start::Offset(n) => n.clamp(0, high),
+            Start::Tail(n) => (high - n).max(0),
+            Start::Timestamp(_) | Start::Earliest | Start::Group(_) => 0,
+        }
+    }
+
+    fn selected(&self, p: i32) -> bool {
+        self.read
+            .partitions
+            .as_ref()
+            .is_none_or(|ps| ps.contains(&p))
+    }
+
+    fn ranges(&self) -> Vec<ReadRange> {
+        (0..self.partitions as i32)
+            .filter(|&p| self.selected(p))
+            .map(|p| {
+                let (high, start) = (self.high(p), self.start(p));
+                ReadRange {
+                    partition: p,
+                    low: 0,
+                    high,
+                    start,
+                    end: match self.read.stop {
+                        Stop::Follow => None,
+                        Stop::Count(n) => Some(high.min(start.saturating_add(n))),
+                        Stop::End | Stop::Before(_) => Some(high),
+                    },
+                }
+            })
+            .collect()
     }
 
     fn batch(&self, base: usize, n: usize, live_ms: Option<i64>) -> Batch {
@@ -1202,22 +1315,13 @@ impl SyntheticLog {
             let p = (i % self.partitions) as i32;
             let o = (i / self.partitions) as i64;
             let t = live_ms.unwrap_or_else(|| self.start_ms + i as i64 * 11);
-            if self
-                .query
-                .partitions
-                .as_ref()
-                .is_some_and(|ps| !ps.contains(&p))
-                || !self.query.includes_time(t)
-            {
+            if !self.selected(p) || !self.read.includes_time(t) {
                 continue;
             }
             if live_ms.is_none() {
-                let high = (self.records - p as usize).div_ceil(self.partitions) as i64;
-                match self.query.start {
-                    StartOffset::Latest => continue,
-                    StartOffset::Offset(start) if o < start => continue,
-                    StartOffset::Tail(count) if o < high - count => continue,
-                    _ => {}
+                let start = self.start(p);
+                if o < start || matches!(self.read.stop, Stop::Count(n) if o >= start + n) {
+                    continue;
                 }
             }
             let mut rng = fastrand::Rng::with_seed(i as u64 + 1);
@@ -1253,6 +1357,15 @@ async fn synthetic_stream(
     live: Arc<AtomicBool>,
     tx: mpsc::Sender<Msg>,
 ) {
+    if let Start::Group(g) = &log.read.start {
+        let error = format!("synthetic data has no committed offsets for group {g}");
+        let _ = tx.send(Msg::StreamError { session, error }).await;
+        return;
+    }
+    let ranges = log.ranges();
+    if tx.send(Msg::Ranges { session, ranges }).await.is_err() {
+        return;
+    }
     let log = Arc::new(log);
     let mut done = 0usize;
     let mut buffered = 0;
@@ -1272,7 +1385,7 @@ async fn synthetic_stream(
     let _ = tx.send(Msg::Loaded { session }).await;
     // Live tail: rate records/s (0 = none), paced by elapsed time so any
     // rate is honoured (also below 100/s and across skipped ticks).
-    if rate == 0 || log.query.until.is_some() {
+    if rate == 0 || !log.read.follows() {
         let _ = tx
             .send(Msg::Stopped {
                 session,
@@ -1513,12 +1626,73 @@ async fn decode_sides<'a>(
     })
 }
 
+/// Resolves a read into per-partition offset ranges, each with the
+/// partition's end offset at planning time.
+async fn plan_read(
+    client: &Client,
+    topic: &str,
+    read: &ReadSpec,
+) -> Result<Vec<(PartitionRange, i64)>, String> {
+    let err = |e: kaf_core::client::Error| e.to_string();
+    // Plan against the end snapshot: it carries each partition's end offset.
+    let snapshot = ConsumeOptions {
+        topic: topic.to_string(),
+        partitions: read.partitions.clone(),
+        start: read.offset_start(),
+        follow: false,
+        read_committed: false,
+    };
+    let mut ranges = client.plan_consume(&snapshot).await.map_err(err)?;
+    if let Start::Group(group) = &read.start {
+        let wanted: Vec<(String, i32)> = ranges
+            .iter()
+            .map(|r| (topic.to_string(), r.partition))
+            .collect();
+        let committed = client
+            .committed_offsets(group, Some(&wanted))
+            .await
+            .map_err(err)?;
+        if committed.iter().all(|c| c.offset.is_none()) {
+            return Err(format!(
+                "group {group} has no committed offsets on {topic}{}",
+                if read.partitions.is_some() {
+                    " in these partitions"
+                } else {
+                    ""
+                }
+            ));
+        }
+        for r in &mut ranges {
+            let high = r.end.unwrap_or(r.low).max(r.low);
+            // Uncommitted partitions have nothing the group has not read yet
+            // to show: they start at the end.
+            let at = committed
+                .iter()
+                .find(|c| c.partition == r.partition)
+                .and_then(|c| c.offset);
+            r.start = Some(at.unwrap_or(high).clamp(r.low, high));
+        }
+    }
+    Ok(ranges
+        .into_iter()
+        .map(|mut r| {
+            let high = r.end.unwrap_or(r.low);
+            r.end = match read.stop {
+                Stop::Follow => None,
+                Stop::End | Stop::Before(_) => Some(high),
+                Stop::Count(n) => Some(high.min(r.start.unwrap_or(r.low).saturating_add(n))),
+            };
+            (r, high)
+        })
+        .collect())
+}
+
 async fn kafka_stream(
     session: u64,
     client: Option<Arc<Client>>,
     registry: Option<Arc<kaf_core::codec::RegistryClient>>,
     topic: String,
-    query: MessageQuery,
+    query: ReadSpec,
     tx: mpsc::Sender<Msg>,
 ) {
     let decoder = schema_decoder(registry);
@@ -1531,22 +1705,32 @@ async fn kafka_stream(
             .await;
         return;
     };
-    let opts = ConsumeOptions {
-        topic: topic.clone(),
-        partitions: query.partitions.clone(),
-        start: query.start,
-        follow: query.until.is_none(),
-        read_committed: false,
+    let follow = query.follows();
+    let opened = async {
+        let ranges = plan_read(&client, &topic, &query).await?;
+        let shown = ranges.iter().map(|(r, high)| ReadRange {
+            partition: r.partition,
+            low: r.low,
+            high: *high,
+            start: r.start.unwrap_or(r.low),
+            end: r.end,
+        });
+        let _ = tx
+            .send(Msg::Ranges {
+                session,
+                ranges: shown.collect(),
+            })
+            .await;
+        let ranges = ranges.into_iter().map(|(r, _)| r).collect();
+        client
+            .open_stream(&topic, ranges, follow, false)
+            .await
+            .map_err(|e| e.to_string())
     };
-    let mut stream = match client.consume(&opts).await {
+    let mut stream = match opened.await {
         Ok(s) => s,
-        Err(e) => {
-            let _ = tx
-                .send(Msg::StreamError {
-                    session,
-                    error: e.to_string(),
-                })
-                .await;
+        Err(error) => {
+            let _ = tx.send(Msg::StreamError { session, error }).await;
             return;
         }
     };
@@ -1556,7 +1740,7 @@ async fn kafka_stream(
         match stream.next_batch().await {
             Ok(Some(mut recs)) => {
                 if recs.is_empty() {
-                    if !loaded && opts.follow {
+                    if !loaded && follow {
                         loaded = true;
                         let _ = tx.send(Msg::Loaded { session }).await;
                     }
@@ -1647,7 +1831,7 @@ async fn kafka_stream(
                 }
             }
             Ok(None) => {
-                if !opts.follow {
+                if !follow {
                     let _ = tx.send(Msg::Loaded { session }).await;
                 }
                 let _ = tx
@@ -1685,7 +1869,7 @@ pub(crate) async fn kafka_stream_for_test(
         Some(client),
         registry,
         topic,
-        MessageQuery::from(StartOffset::Earliest),
+        ReadSpec::from(Start::Earliest),
         tx,
     )
     .await;
@@ -1728,13 +1912,7 @@ mod tests {
 
     #[test]
     fn synthetic_values_are_json() {
-        let log = SyntheticLog::new(
-            "orders",
-            4,
-            100,
-            2000,
-            MessageQuery::from(StartOffset::Earliest),
-        );
+        let log = SyntheticLog::new("orders", 4, 100, 2000, ReadSpec::from(Start::Earliest));
         let b = log.batch(0, 100, None);
         assert_eq!(b.recs.len(), 100);
         assert_eq!(b.recs.last().unwrap().offset, 24);
@@ -1751,10 +1929,10 @@ mod tests {
             3,
             10,
             1110,
-            MessageQuery {
-                start: StartOffset::Tail(2),
+            ReadSpec {
+                start: Start::Tail(2),
                 partitions: Some(vec![0, 2]),
-                until: None,
+                stop: Stop::Follow,
             },
         );
         let rows = |b: Batch| {
@@ -1765,14 +1943,28 @@ mod tests {
         };
         assert_eq!(rows(log.batch(0, 6, None)), [(2, 1)]);
         assert_eq!(rows(log.batch(6, 4, None)), [(0, 2), (2, 2), (0, 3)]);
-        log.query.start = StartOffset::Offset(3);
+        log.read.start = Start::Offset(3);
         assert_eq!(rows(log.batch(0, 10, None)), [(0, 3)]);
-        log.query.start = StartOffset::Latest;
+        log.read.start = Start::Latest;
         assert!(log.batch(0, 10, None).recs.is_empty());
         assert_eq!(rows(log.batch(10, 3, Some(1120))), [(2, 3), (0, 4)]);
-        log.query.start = StartOffset::Timestamp(1033);
-        log.query.until = Some(1066);
+        log.read.start = Start::Timestamp(1033);
+        log.read.stop = Stop::Before(1066);
         assert_eq!(rows(log.batch(0, 10, None)), [(0, 1), (2, 1)]);
+        log.read.start = Start::Offset(1);
+        log.read.stop = Stop::Count(2);
+        assert_eq!(
+            rows(log.batch(0, 10, None)),
+            [(0, 1), (2, 1), (0, 2), (2, 2)]
+        );
+        let r = log.ranges();
+        assert_eq!(
+            r.iter()
+                .map(|r| (r.partition, r.start, r.end))
+                .collect::<Vec<_>>(),
+            [(0, 1, Some(3)), (2, 1, Some(3))]
+        );
+        assert_eq!(r[0].high, 4);
     }
 
     #[test]
@@ -2010,13 +2202,7 @@ mod tests {
     fn headless_timings() {
         use crate::store::{Filter, Store, fuzzy};
         let t = Instant::now();
-        let log = SyntheticLog::new(
-            "t",
-            24,
-            1_000_000,
-            0,
-            MessageQuery::from(StartOffset::Earliest),
-        );
+        let log = SyntheticLog::new("t", 24, 1_000_000, 0, ReadSpec::from(Start::Earliest));
         let mut store = Store::default();
         for i in 0..40 {
             store.append(log.batch(i * 25_000, 25_000, None));
@@ -2027,7 +2213,7 @@ mod tests {
             store.heap_bytes() >> 20
         );
         let t = Instant::now();
-        let mut f = Filter::new("Grace");
+        let mut f = Filter::new(crate::store::Term::parse_all("Grace").unwrap());
         assert!(f.advance(&store, Duration::from_secs(60)));
         eprintln!(
             "substring filter over 1M (smart case): {:?}, {} matches",
@@ -2120,7 +2306,7 @@ mod tests {
             Some(client.clone()),
             None,
             topic.clone(),
-            MessageQuery::from(StartOffset::Earliest),
+            ReadSpec::from(Start::Earliest),
             tx,
         ));
         let mut got = 0;
@@ -2144,19 +2330,37 @@ mod tests {
         assert_eq!(got, 50);
         assert_eq!(headers, 50);
 
-        for (start, until, expected) in [
-            (StartOffset::Tail(2), None, vec![15, 16]),
-            (StartOffset::Offset(14), None, vec![14, 15, 16]),
+        // A group committed at offset 14 of partition 1, never joined by the read.
+        let group = guard.group(kaf_testkit::unique("gpui-it-read"));
+        let plan = client
+            .plan_offset_commit(
+                &group,
+                &[(topic.clone(), 1, kaf_core::client::OffsetTarget::Exact(14))],
+            )
+            .await
+            .expect("plan commit");
+        client.apply_offset_commit(&plan).await.expect("commit");
+
+        for (start, stop, expected) in [
+            (Start::Tail(2), Stop::Follow, vec![15, 16]),
+            (Start::Offset(14), Stop::Follow, vec![14, 15, 16]),
+            (Start::Offset(3), Stop::Count(2), vec![3, 4]),
+            (Start::Group(group.clone()), Stop::End, vec![14, 15, 16]),
             (
-                StartOffset::Timestamp(epoch + 1),
-                Some(epoch + 5),
+                Start::Timestamp(epoch + 1),
+                Stop::Before(epoch + 5),
                 vec![1, 2, 5],
             ),
-            (StartOffset::Timestamp(epoch + 20), Some(epoch + 30), vec![]),
+            (
+                Start::Timestamp(epoch + 20),
+                Stop::Before(epoch + 30),
+                vec![],
+            ),
         ] {
-            let query = MessageQuery {
-                start,
-                until,
+            let until = (stop != Stop::Follow).then_some(());
+            let query = ReadSpec {
+                start: start.clone(),
+                stop,
                 partitions: Some(vec![1]),
             };
             let (tx, mut rx) = mpsc::channel(64);
@@ -2170,6 +2374,7 @@ mod tests {
             ));
             let mut offsets = vec![];
             let mut loaded = false;
+            let mut ranges = None;
             loop {
                 match tokio::time::timeout(Duration::from_secs(20), rx.recv())
                     .await
@@ -2182,6 +2387,10 @@ mod tests {
                         }
                     }
                     Some(Msg::Loaded { .. }) => loaded = true,
+                    Some(Msg::Ranges { ranges: r, .. }) => {
+                        assert!(offsets.is_empty(), "ranges come first");
+                        ranges = Some(r);
+                    }
                     Some(Msg::Stopped {
                         reason: StopReason::Ended,
                         ..
@@ -2197,6 +2406,9 @@ mod tests {
             assert!(loaded);
             task.abort();
             assert_eq!(offsets, expected, "{start:?}");
+            let [r] = ranges.expect("ranges").try_into().unwrap();
+            assert_eq!((r.partition, r.low, r.high), (1, 0, 17));
+            assert_eq!(r.end.is_none(), stop == Stop::Follow);
         }
     }
 

@@ -1469,7 +1469,7 @@ async fn gpui_confluent_codec_matrix() {
         cluster: 0,
         topic: topic.clone(),
         partitions: 1,
-        query: crate::source::MessageQuery::from(kaf_core::client::StartOffset::Earliest),
+        read: crate::source::ReadSpec::from(crate::source::Start::Earliest),
     })
     .unwrap();
     let mut store = crate::store::Store::default();

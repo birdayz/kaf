@@ -168,51 +168,191 @@ impl Store {
     }
 }
 
-/// Incremental substring filter over key and value (smart case). Runs within a
-/// time budget per frame so the UI never blocks on 1M records.
-pub struct Filter {
+/// What a filter term checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    /// Key or value (bare text).
+    Any,
+    Key,
+    Value,
+    /// A header by name; with a value, the exact value bytes.
+    Header(String, Option<Vec<u8>>),
+}
+
+/// One filter term: `[-]FIELD(:|=|~)TEXT`, a header `h:NAME[=VALUE]`, or bare
+/// text. `:` contains (smart case), `=` equals, `~` is a regex.
+#[derive(Clone, Debug)]
+pub struct Term {
+    /// The term as typed, for its chip.
+    pub text: String,
+    pub field: Field,
+    pub negated: bool,
+    /// `None` for headers and exact matches.
     re: Option<regex::bytes::Regex>,
+    exact: Option<Vec<u8>>,
+}
+
+impl Term {
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let text = input.trim();
+        let (negated, body) = match text.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            _ => (false, text),
+        };
+        let unquote = |s: &str| {
+            s.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(s)
+                .to_string()
+        };
+        let named = body.find([':', '=', '~']).and_then(|i| {
+            let field = match &body[..i] {
+                "k" | "key" => Field::Key,
+                "v" | "value" => Field::Value,
+                "h" | "header" => Field::Header(String::new(), None),
+                _ => return None,
+            };
+            Some((field, &body[i..i + 1], unquote(&body[i + 1..])))
+        });
+        let (field, op, arg) = named.unwrap_or((Field::Any, ":", unquote(body)));
+        if arg.is_empty() {
+            return Err(format!("{text}: nothing to match"));
+        }
+        let mut term = Self {
+            text: text.to_string(),
+            field,
+            negated,
+            re: None,
+            exact: None,
+        };
+        match (&term.field, op) {
+            (Field::Header(..), ":") => {
+                let (name, value) = match arg.split_once('=') {
+                    Some((n, v)) => (n.to_string(), Some(v.as_bytes().to_vec())),
+                    None => (arg, None),
+                };
+                if name.is_empty() {
+                    return Err(format!(
+                        "{text}: header name missing (h:NAME or h:NAME=VALUE)"
+                    ));
+                }
+                term.field = Field::Header(name, value);
+            }
+            (Field::Header(..), _) => return Err(format!("{text}: use h:NAME or h:NAME=VALUE")),
+            (_, "=") => term.exact = Some(arg.into_bytes()),
+            (_, "~") => {
+                term.re = Some(regex::bytes::Regex::new(&arg).map_err(|e| format!("{text}: {e}"))?);
+            }
+            _ => {
+                term.re = Some(
+                    regex::bytes::RegexBuilder::new(&regex::escape(&arg))
+                        .case_insensitive(!arg.chars().any(char::is_uppercase))
+                        .build()
+                        .expect("escaped literal"),
+                );
+            }
+        }
+        Ok(term)
+    }
+
+    /// Splits typed input into terms on spaces outside double quotes.
+    pub fn parse_all(input: &str) -> Result<Vec<Self>, String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut quoted = false;
+        for c in input.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            }
+            if c.is_whitespace() && !quoted {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words.iter().map(|w| Self::parse(w)).collect()
+    }
+
+    fn matches(&self, r: &RecRef<'_>) -> bool {
+        let hit = |b: Option<&[u8]>| {
+            b.is_some_and(|b| match (&self.re, &self.exact) {
+                (Some(re), _) => re.is_match(b),
+                (None, Some(x)) => b == x.as_slice(),
+                (None, None) => false,
+            })
+        };
+        let hit = match &self.field {
+            Field::Any => hit(r.key) || hit(r.value),
+            Field::Key => hit(r.key),
+            Field::Value => hit(r.value),
+            // audit C4: a header term matches any header with that name.
+            Field::Header(name, value) => r.meta.headers.as_deref().is_some_and(|hs| {
+                hs.iter().any(|h| {
+                    h.key == *name
+                        && value
+                            .as_deref()
+                            .is_none_or(|v| h.value.as_deref() == Some(v))
+                })
+            }),
+        };
+        hit != self.negated
+    }
+}
+
+/// Incremental filter: every term must match. Runs within a time budget per
+/// frame so the UI never blocks on 1M records.
+pub struct Filter {
+    terms: Vec<Term>,
+    /// Positive key/value text terms, for highlighting values.
+    highlight: Option<regex::bytes::Regex>,
     pub scanned: usize,
     pub matches: Vec<u32>,
 }
 
 impl Filter {
-    pub fn new(query: &str) -> Self {
-        let q = query.trim();
-        let re = (!q.is_empty()).then(|| {
-            regex::bytes::RegexBuilder::new(&regex::escape(q))
-                .case_insensitive(!q.chars().any(char::is_uppercase))
-                .build()
-                .expect("escaped literal")
-        });
+    pub fn new(terms: Vec<Term>) -> Self {
+        let patterns: Vec<String> = terms
+            .iter()
+            .filter(|t| !t.negated && matches!(t.field, Field::Any | Field::Value))
+            .filter_map(|t| t.re.as_ref().map(|re| re.as_str().to_string()))
+            .collect();
+        let highlight = (!patterns.is_empty())
+            .then(|| regex::bytes::Regex::new(&format!("(?:{})", patterns.join(")|(?:"))).ok())
+            .flatten();
         Self {
-            re,
+            terms,
+            highlight,
             scanned: 0,
             matches: Vec::new(),
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.re.is_some()
+        !self.terms.is_empty()
     }
 
+    /// What to highlight in values.
     pub fn regex(&self) -> Option<&regex::bytes::Regex> {
-        self.re.as_ref()
+        self.highlight.as_ref()
     }
 
     /// Scans more records; returns true when it caught up with the store.
     pub fn advance(&mut self, store: &Store, budget: Duration) -> bool {
-        let Some(re) = &self.re else {
+        if self.terms.is_empty() {
             self.scanned = store.len();
             return true;
-        };
+        }
         let deadline = Instant::now() + budget;
         while self.scanned < store.len() {
             let end = (self.scanned + 4096).min(store.len());
             for ix in self.scanned..end {
                 let r = store.get(ix).expect("in range");
-                if r.key.is_some_and(|k| re.is_match(k)) || r.value.is_some_and(|v| re.is_match(v))
-                {
+                if self.terms.iter().all(|t| t.matches(&r)) {
                     self.matches.push(ix as u32);
                 }
             }
@@ -286,6 +426,7 @@ pub fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaf_core::client::Bytes;
 
     #[test]
     fn store_roundtrip_and_filter() {
@@ -300,15 +441,75 @@ mod tests {
         assert_eq!(s.get(1).unwrap().value, Some(&b"World"[..]));
         assert_eq!(s.get(2).unwrap().key, Some(&b"k3"[..]));
         assert!(s.get(2).unwrap().value.is_none());
-        let mut f = Filter::new("world");
-        assert!(f.advance(&s, Duration::from_secs(1)));
-        assert_eq!(f.matches, [1]);
-        let mut f = Filter::new("World");
-        f.advance(&s, Duration::from_secs(1));
-        assert_eq!(f.matches, [1]);
-        let mut f = Filter::new("WORLD");
-        f.advance(&s, Duration::from_secs(1));
-        assert!(f.matches.is_empty());
+        let run = |q: &str| {
+            let mut f = Filter::new(Term::parse_all(q).unwrap());
+            assert!(f.advance(&s, Duration::from_secs(1)));
+            f.matches
+        };
+        assert_eq!(run("world"), [1]);
+        assert_eq!(run("World"), [1]);
+        assert!(run("WORLD").is_empty());
+        assert_eq!(run("k:k"), [0, 2]);
+        assert_eq!(run("-k:k1"), [1, 2]);
+        assert!(run("key=k").is_empty());
+        assert_eq!(run("key=k3"), [2]);
+        assert_eq!(run("v~^h.l+o$"), [0]);
+        assert_eq!(run("value:o k:k"), [0]);
+        // No terms: everything is visible, nothing is a match list.
+        assert!(run("").is_empty());
+    }
+
+    #[test]
+    fn filter_terms() {
+        let mut s = Store::default();
+        let mut b = Batch::with_capacity(3, 64);
+        let h = |k: &str, v: &str| {
+            Header::new(k.to_string(), Some(Bytes::copy_from_slice(v.as_bytes())))
+        };
+        b.push(
+            1,
+            0,
+            0,
+            None,
+            Some(b"a"),
+            Some(vec![h("source", "checkout"), h("x", "")].into()),
+        );
+        b.push(
+            2,
+            0,
+            1,
+            None,
+            Some(b"b"),
+            Some(vec![h("source", "backoffice")].into()),
+        );
+        b.push(3, 0, 2, None, Some(b"two words"), None);
+        s.append(b);
+        let run = |q: &str| {
+            let mut f = Filter::new(Term::parse_all(q).unwrap());
+            f.advance(&s, Duration::from_secs(1));
+            f.matches
+        };
+        assert_eq!(run("h:source"), [0, 1]);
+        assert_eq!(run("h:source=checkout"), [0]);
+        assert_eq!(run("-h:source"), [2]);
+        assert_eq!(run(r#"v:"two words""#), [2]);
+        assert_eq!(run("two words"), [2]);
+        for bad in ["h:", "h:=x", "v~(", "key:", "h~x"] {
+            assert!(Term::parse(bad).is_err(), "{bad}");
+        }
+        // Unknown prefixes are plain text, not fields.
+        assert_eq!(Term::parse("url:http").unwrap().field, Field::Any);
+        assert!(Term::parse("-v:x").unwrap().negated);
+        assert!(
+            Filter::new(Term::parse_all("v:a -v:b k~c").unwrap())
+                .regex()
+                .is_some()
+        );
+        assert!(
+            Filter::new(Term::parse_all("-v:b h:x").unwrap())
+                .regex()
+                .is_none()
+        );
     }
 
     #[test]

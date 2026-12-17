@@ -271,16 +271,29 @@ Moving whole batches into the view avoids a per-record copy on the UI thread.
 Real streams stop with a visible notice at the record or byte limit; this is not
 a virtual view of the entire topic.
 
-Opening a real topic starts at the last 100 **offsets** per partition, then follows
+The message browser separates what Kafka fetches from what is shown. There is
+no "query": Kafka has no query step, only positions to read from.
+
+- **Read** is Kafka-level, one pill each, the same choices as `kaf consume`:
+  **Partitions**; **From** where each partition starts (last N offsets `-n`,
+  timestamp, offset, a consumer group's committed offsets, earliest, end); **To**
+  where it stops (follow `-f`, the end offsets at read start, before a time, or
+  N offsets). Applying a pill restarts the read: a new session, an empty buffer,
+  late batches of the old one ignored. Under the pills, each partition shows its
+  range and how far the read got.
+- **Filter** checks each buffered record and never refetches: committed terms
+  are chips, all must match. `text` matches key or value, `k:`/`v:` contain
+  (smart case), `k=`/`v=` equal, `k~`/`v~` are regexes, `h:NAME[=VALUE]`
+  checks a header (audit C4), `-` negates. Filters survive a new read.
+
+Opening a real topic reads the last 100 **offsets** per partition, then follows
 new records (gaps can reduce the count, audit C6). Starting at the beginning can
 exhaust the buffer before any recent data is visible. Group jumps keep their
 committed-offset context; synthetic and benchmark runs keep their full backfill.
-**Query** (`q`) selects partitions and a start: last N offsets, absolute offset,
-earliest, end or time. Time queries seek per partition and check each record's
-timestamp. An exclusive upper bound reads a snapshot to the end offsets at query
-time, not just to the first later timestamp: timestamps can arrive out of order.
-Reissuing a query replaces the stream and buffer but preserves the incremental
-key/value filter. No consumer group offsets are changed.
+A time start seeks per partition; a time end reads to the end offsets at read
+start and keeps records before it, so out-of-order timestamps are not cut off
+(audit C11). **From a consumer group** fetches its committed offsets (OffsetFetch)
+and reads without joining the group: nothing is committed, no member rebalances.
 
 The quality targets above still apply. Only Linux/Wayland has had interactive
 testing. Screen readers, IME and native behavior on other platforms still need
