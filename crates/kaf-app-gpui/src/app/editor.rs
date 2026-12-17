@@ -1,9 +1,15 @@
-//! Input rows shared by the record and registry editors.
+//! Input rows shared by the management, record and registry editors.
 
+use super::dropdown::Dropdown;
 use super::*;
 
+enum Control {
+    Text(Entity<TextInput>),
+    Choice(Entity<Dropdown>),
+}
+
 pub(super) struct Field {
-    pub input: Entity<TextInput>,
+    control: Control,
     label: &'static str,
     _subscription: Subscription,
 }
@@ -42,42 +48,107 @@ impl Field {
             field.set_text(initial, cx);
             field
         });
-        let subscription = cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+        let subscription = cx.subscribe(&input, |this, input, _: &InputEvent, cx| {
+            this.draft_changed(input.entity_id(), cx)
+        });
         Self {
-            input,
+            control: Control::Text(input),
             label,
             _subscription: subscription,
         }
     }
 
+    pub fn choices(
+        label: &'static str,
+        empty: &str,
+        values: &[&str],
+        initial: &str,
+        cx: &mut Context<KafApp>,
+    ) -> Self {
+        let mut options = vec![(String::new(), empty.to_string())];
+        options.extend(values.iter().map(|v| (v.to_string(), v.to_string())));
+        Self::dropdown(label, options, initial, false, cx)
+    }
+
+    pub fn dropdown(
+        label: &'static str,
+        options: Vec<(String, String)>,
+        initial: &str,
+        multi: bool,
+        cx: &mut Context<KafApp>,
+    ) -> Self {
+        let input = cx.new(|cx| Dropdown::new(label, options, initial, multi, cx));
+        let subscription = cx.subscribe(&input, |this, input, _: &InputEvent, cx| {
+            this.draft_changed(input.entity_id(), cx)
+        });
+        Self {
+            control: Control::Choice(input),
+            label,
+            _subscription: subscription,
+        }
+    }
+
+    pub fn text_input(&self) -> Option<&Entity<TextInput>> {
+        match &self.control {
+            Control::Text(input) => Some(input),
+            Control::Choice(_) => None,
+        }
+    }
+
+    pub fn id(&self) -> gpui::EntityId {
+        match &self.control {
+            Control::Text(input) => input.entity_id(),
+            Control::Choice(input) => input.entity_id(),
+        }
+    }
+
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.control {
+            Control::Text(input) => input.read(cx).focus_handle(cx),
+            Control::Choice(input) => input.read(cx).focus.clone(),
+        }
+    }
+
     pub fn focus(&self, w: &mut Window, cx: &mut Context<KafApp>) {
-        w.focus(&self.input.read(cx).focus_handle(cx), cx);
+        w.focus(&self.focus_handle(cx), cx);
         cx.notify();
     }
 
-    pub fn step(fields: &[Self], back: bool, w: &mut Window, cx: &mut Context<KafApp>) {
+    /// Focus the next field and return its index for scrolling.
+    pub fn step<'a>(
+        fields: impl IntoIterator<Item = &'a Self>,
+        back: bool,
+        w: &mut Window,
+        cx: &mut Context<KafApp>,
+    ) -> usize {
+        let fields: Vec<_> = fields.into_iter().collect();
         if fields.is_empty() {
-            return;
+            return 0;
         }
         let n = fields.len();
-        let i = fields
-            .iter()
-            .position(|f| f.input.read(cx).focus_handle(cx).is_focused(w));
+        let i = fields.iter().position(|f| f.focus_handle(cx).is_focused(w));
         let next = i.map_or(0, |i| (i + if back { n - 1 } else { 1 }) % n);
         fields[next].focus(w, cx);
+        next
     }
 
     pub fn text(&self, cx: &App) -> String {
-        self.input.read(cx).text().to_string()
+        match &self.control {
+            Control::Text(input) => input.read(cx).text().to_string(),
+            Control::Choice(input) => input.read(cx).value.clone(),
+        }
     }
 
     /// The text as the input shows it (dots for a password).
     fn shown(&self, cx: &App) -> String {
-        self.input.read(cx).shown_text()
+        match &self.control {
+            Control::Text(input) => input.read(cx).shown_text(),
+            Control::Choice(input) => input.read(cx).display().to_string(),
+        }
     }
 
     pub fn render(&self, t: &Theme, w: &Window, cx: &App, busy: bool) -> Div {
-        let focus = self.input.read(cx).focus_handle(cx);
+        let focus = self.focus_handle(cx);
         div()
             .flex_1()
             .min_w_0()
@@ -90,8 +161,9 @@ impl Field {
                     .text_color(t.text_muted)
                     .child(self.label),
             )
-            .child(
-                div()
+            .child(match &self.control {
+                Control::Choice(input) if !busy => input.clone().into_any_element(),
+                _ => div()
                     .id(self.label)
                     .aria_label(self.label)
                     .h(px(32.))
@@ -112,9 +184,10 @@ impl Field {
                     .when(busy, |el| el.child(div().truncate().child(self.shown(cx))))
                     .when(!busy, |el| {
                         el.on_mouse_down(MouseButton::Left, move |_, w, cx| w.focus(&focus, cx))
-                            .child(self.input.clone())
-                    }),
-            )
+                            .children(self.text_input().cloned())
+                    })
+                    .into_any_element(),
+            })
     }
 }
 

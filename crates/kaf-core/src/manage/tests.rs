@@ -287,6 +287,7 @@ fn harness_with(text: &str, secret_store: SecretStore) -> Harness {
         secret_store,
         discover_timeout: Duration::from_secs(30),
         words: WORDS,
+        auto_detect_local: true,
         before_check: None,
     };
     let (tx, rx) = unbounded_channel();
@@ -705,6 +706,67 @@ async fn the_file_is_watched_and_invalid_versions_are_said_once() {
 }
 
 #[tokio::test]
+async fn configured_only_discovery_ignores_local_files_until_asked() {
+    struct Context;
+    impl Local for Context {
+        fn kube(&self) -> kaf_k8s::KubeContexts {
+            kaf_k8s::KubeContexts {
+                names: vec!["local-kube".into()],
+                current: Some("local-kube".into()),
+            }
+        }
+        fn suggestions(&self, _: &Config) -> Suggestions {
+            Suggestions {
+                items: vec![suggestion("account", "fake")],
+                warnings: vec![],
+            }
+        }
+    }
+    let mut h = harness("providers: [{name: saved, type: fake}]");
+    let env = Arc::get_mut(&mut h.worker.env).unwrap();
+    env.auto_detect_local = false;
+    env.local = Arc::new(Context);
+    h.run(0, Op::Discover { only: None }).await;
+    assert!(
+        matches!(h.next().await, Event::Providers(rows) if rows.len() == 1 && rows[0].name == "saved")
+    );
+    assert!(matches!(h.next().await, Event::Discovering(p) if p == "saved"));
+    assert!(matches!(h.next().await, Event::Discovered(p, Ok(_)) if p == "saved"));
+    h.run(1, Op::Suggest).await;
+    assert!(matches!(h.next().await, Event::Suggestions(items, _) if items[0].name == "account"));
+    assert!(h.pending().is_empty());
+}
+
+#[tokio::test]
+async fn only_the_last_successful_preview_can_be_saved_and_it_cannot_overwrite_a_provider() {
+    let mut h = harness(CONFIG);
+    let preview = |name: &str, settings: &str| Op::PreviewProvider {
+        type_id: "fake".into(),
+        name: Some(name.into()),
+        settings: serde_yaml_ng::from_str(settings).unwrap(),
+    };
+    h.run(1, preview("first", "{clusters: [a]}")).await;
+    assert!(matches!(h.next().await, Event::Tested(1, Ok(_))));
+    h.run(2, preview("second", "{fail: 'permission denied'}"))
+        .await;
+    assert!(
+        matches!(h.next().await, Event::Tested(2, Err(f)) if f.message.contains("permission denied"))
+    );
+    for id in [1, 2] {
+        h.run(id + 2, Op::SavePreview { preview: id }).await;
+        assert!(h.done(id + 2).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&h.at.path).unwrap(), CONFIG);
+    h.run(5, preview("new", "{clusters: [b]}")).await;
+    assert!(matches!(h.next().await, Event::Tested(5, Ok(_))));
+    let other = CONFIG.replace("name: f1", "name: new");
+    std::fs::write(&h.at.path, &other).unwrap();
+    h.run(6, Op::SavePreview { preview: 5 }).await;
+    assert!(h.done(6).await.is_err());
+    assert_eq!(std::fs::read_to_string(&h.at.path).unwrap(), other);
+}
+
+#[tokio::test]
 async fn adding_a_suggested_provider_discovers_it() {
     let mut h = harness(CONFIG);
     let s = suggestion("kind-dev", "fake");
@@ -1091,6 +1153,7 @@ async fn a_file_that_differs_from_the_ui_is_sent_at_start() {
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(30),
         words: WORDS,
+        auto_detect_local: true,
         before_check: None,
     };
     let (tx, mut rx) = unbounded_channel();
@@ -1361,6 +1424,7 @@ async fn a_first_add_creates_the_default_config_but_a_deleted_one_is_not_recreat
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(30),
         words: WORDS,
+        auto_detect_local: true,
         before_check: None,
     };
     let (tx, mut rx) = unbounded_channel();

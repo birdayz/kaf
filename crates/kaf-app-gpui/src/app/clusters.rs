@@ -1,8 +1,10 @@
 //! Cluster management in the sidebar (RFC 0011 "TUI and desktop"): clusters
-//! grouped by provider, suggested providers, discovered clusters to import,
+//! grouped by provider, discovered clusters to import,
 //! the credentials an import lacks, context menus and the sheets that change
 //! the config. The work runs in kaf_core::manage, off the UI thread; this is
 //! state, input and rendering only.
+
+mod discovery;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -10,12 +12,11 @@ use std::sync::Arc;
 use gpui::{MouseDownEvent, Pixels, Point, Stateful, anchored, deferred};
 use kaf_core::config::{Cluster, Config};
 use kaf_core::manage::input::{self, ClusterFields, NewCluster};
-use kaf_core::manage::view::{
-    Item, Providers, Source, found_key, found_key_of, origin_label, suggestion_key, type_label,
-};
+use kaf_core::manage::view::{Item, Providers, Source, found_key, found_key_of, type_label};
 use kaf_core::manage::{
-    ClusterEdit, DiscKey, Done, Event, Failure, Job, Op, Problem, ProviderRow, SyncTarget,
+    ClusterEdit, DiscKey, Done, Event, Failure, Job, Op, Problem, ProviderRow, SyncTarget, Tested,
 };
+use kaf_core::provider::suggest::{Suggestion, Suggestions};
 use kaf_core::provider::{Caps, EntryCredentials, Missing};
 use serde_yaml_ng::Mapping;
 use tokio::sync::mpsc::UnboundedSender;
@@ -42,8 +43,6 @@ pub(super) struct Manage {
     pub marked: BTreeSet<String>,
     /// Imports in flight, by job id: their item keys.
     pub importing: HashMap<u64, Vec<String>>,
-    /// Suggestions being added, by job id.
-    pub adding: HashMap<u64, String>,
     /// Renames in flight (old and new name): the current cluster follows a
     /// renamed entry to its new slot.
     pub renames: HashMap<u64, (String, String)>,
@@ -102,6 +101,11 @@ pub(super) struct Prompt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum SheetKind {
+    /// A snapshot of the chosen platform’s local identities in the main pane.
+    Discover {
+        type_id: String,
+        choices: Vec<Suggestion>,
+    },
     /// "+": a provider (k8s by context) or a cluster by hand.
     Add {
         manual: bool,
@@ -134,7 +138,16 @@ pub(super) enum SheetKind {
     },
 }
 
+struct DraftTest {
+    id: u64,
+    result: Option<Result<Tested, Failure>>,
+}
+
 pub(super) struct Sheet {
+    /// Local identities belong to the add form, never the sidebar.
+    suggestions: Suggestions,
+    scroll: gpui::ScrollHandle,
+    test: Option<DraftTest>,
     pub kind: SheetKind,
     pub fields: Vec<Field>,
     /// Read-only (add by hand) or "also remove its clusters".
@@ -319,6 +332,15 @@ impl KafApp {
 
     pub(super) fn on_manage(&mut self, e: Event, cx: &mut Context<Self>) {
         let now = Instant::now();
+        if let Event::Suggestions(items, warnings) = e {
+            if let Some(s) = &mut self.manage.sheet
+                && matches!(s.kind, SheetKind::Add { manual: false })
+            {
+                s.suggestions = Suggestions { items, warnings };
+                cx.notify();
+            }
+            return;
+        }
         let started = matches!(e, Event::Discovering(_));
         match self.manage.list.apply(e, now) {
             None => {
@@ -337,6 +359,13 @@ impl KafApp {
                 Some(format!("kaf desktop keeps the last valid one: {e}")),
                 cx,
             ),
+            Some(Event::Tested(id, result)) => {
+                if let Some(test) = self.manage.sheet.as_mut().and_then(|s| s.test.as_mut())
+                    && test.id == id
+                {
+                    test.result = Some(result);
+                }
+            }
             Some(Event::Done(id, result)) => self.on_done(id, result, cx),
             Some(Event::NeedsCredentials {
                 id,
@@ -494,7 +523,6 @@ impl KafApp {
 
     fn on_done(&mut self, id: u64, result: Result<Done, Failure>, cx: &mut Context<Self>) {
         self.manage.importing.remove(&id);
-        self.manage.adding.remove(&id);
         self.manage.renames.remove(&id);
         let in_sheet = self
             .manage
@@ -515,6 +543,14 @@ impl KafApp {
         match result {
             Ok(done) => {
                 if in_sheet {
+                    if let Some((_, name, _)) = self.manage.sheet.as_ref().and_then(Sheet::preview)
+                    {
+                        self.manage.sel = Some(self.not_imported(name).first().map_or_else(
+                            || format!("g:{name}"),
+                            |&j| self.item_key(&Item::Found(name.into(), j)),
+                        ));
+                        self.sheet_focus = true;
+                    }
                     self.manage.sheet = None;
                 }
                 if in_prompt {
@@ -528,6 +564,7 @@ impl KafApp {
             Err(f) => {
                 if in_sheet && let Some(s) = self.manage.sheet.as_mut() {
                     s.busy = None;
+                    s.test = None;
                     s.error = Some((f.message, f.hints));
                 } else if in_prompt && let Some(p) = self.manage.prompt.as_mut() {
                     p.busy = None;
@@ -594,7 +631,6 @@ impl KafApp {
                     self.import(&p.clone(), vec![*j], cx);
                 }
             }
-            Item::Suggestion(i) => self.add_suggestion(*i, cx),
             Item::Group(Some(p)) | Item::Note(p) if self.manage.provider(p).is_some() => {
                 self.discover(Some(p.clone()), cx);
             }
@@ -676,25 +712,6 @@ impl KafApp {
                 _ => None,
             })
             .collect()
-    }
-
-    fn add_suggestion(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(s) = self.manage.list.suggestions.get(i).cloned() else {
-            return;
-        };
-        let key = suggestion_key(&s);
-        if self.manage.adding.values().any(|k| *k == key) {
-            return;
-        }
-        let setup = s.setup();
-        let op = Op::AddProvider {
-            type_id: s.type_id,
-            name: setup.name,
-            settings: setup.settings,
-        };
-        if let Some(id) = self.job(op, cx) {
-            self.manage.adding.insert(id, key);
-        }
     }
 
     pub(super) fn submit_prompt(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
@@ -923,7 +940,16 @@ impl KafApp {
             );
             return;
         }
-        self.open_sheet(SheetKind::Add { manual }, Some(w), cx);
+        let kind = SheetKind::Add { manual };
+        if let Some(s) = &self.manage.sheet
+            && (s.busy.is_some() || s.kind == kind)
+        {
+            return;
+        }
+        self.open_sheet(kind, Some(w), cx);
+        if !manual {
+            self.job(Op::Suggest, cx);
+        }
     }
 
     fn open_sheet(&mut self, kind: SheetKind, w: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -941,15 +967,31 @@ impl KafApp {
                     &input::joined(s.get("namespaces")),
                     cx,
                 ),
-                Field::new(
+                Field::dropdown(
                     "Kinds",
-                    "strimzi, redpanda, confluent, service; empty = all",
+                    [
+                        ("", "All kinds"),
+                        ("strimzi", "Strimzi"),
+                        ("redpanda", "Redpanda"),
+                        ("confluent", "Confluent"),
+                        ("service", "Service"),
+                    ]
+                    .map(|(v, label)| (v.into(), label.into()))
+                    .into(),
                     &input::joined(s.get("kinds")),
+                    true,
                     cx,
                 ),
             ]
         };
         let (fields, check) = match &kind {
+            SheetKind::Discover { type_id, choices } => {
+                let mut fields = vec![discovery::picker(type_id, choices, cx)];
+                if type_id == kaf_core::provider::k8s::TYPE_ID {
+                    fields.extend(k8s(&Mapping::new(), cx).into_iter().skip(1));
+                }
+                (fields, false)
+            }
             SheetKind::Add { manual: false } => {
                 let mut f = vec![Field::new("Name", "empty = the context name", "", cx)];
                 f.extend(k8s(&Mapping::new(), cx));
@@ -959,15 +1001,17 @@ impl KafApp {
                 vec![
                     Field::new("Name", "e.g. staging", "", cx),
                     Field::new("Brokers", "host:9092, host2:9092", "", cx),
-                    Field::new(
+                    Field::choices(
                         "Security",
-                        "PLAINTEXT · SSL · SASL_PLAINTEXT · SASL_SSL; empty = from the rest",
+                        "Automatic",
+                        &["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"],
                         "",
                         cx,
                     ),
-                    Field::new(
+                    Field::choices(
                         "Mechanism",
-                        "PLAIN · SCRAM-SHA-256 · SCRAM-SHA-512; empty = none",
+                        "Automatic",
+                        &["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512", "AWS_MSK_IAM"],
                         "",
                         cx,
                     ),
@@ -992,9 +1036,13 @@ impl KafApp {
                         &orig.registry,
                         cx,
                     ),
-                    Field::new(
+                    Field::choices(
                         "Color",
-                        "red, orange, green, blue, purple; empty = none",
+                        "None",
+                        &[
+                            "red", "orange", "yellow", "green", "blue", "cyan", "purple", "gray",
+                            "accent",
+                        ],
                         &orig.color,
                         cx,
                     ),
@@ -1048,6 +1096,9 @@ impl KafApp {
         }
         self.manage.menu = None;
         self.manage.sheet = Some(Sheet {
+            suggestions: Suggestions::default(),
+            scroll: gpui::ScrollHandle::new(),
+            test: None,
             kind,
             fields,
             check,
@@ -1069,6 +1120,28 @@ impl KafApp {
     fn sheet_op(&self, s: &Sheet, cx: &App) -> Result<Option<Op>, String> {
         let text = |i: usize| s.fields.get(i).map(|f| f.text(cx)).unwrap_or_default();
         Ok(Some(match &s.kind {
+            SheetKind::Discover { type_id, choices } => {
+                let selected = text(0);
+                let s = choices
+                    .iter()
+                    .find(|s| s.name == selected)
+                    .ok_or("This identity is no longer available. Reopen discovery.")?;
+                let settings = if type_id == kaf_core::provider::k8s::TYPE_ID {
+                    input::k8s_settings(
+                        &s.settings,
+                        &input::joined(s.settings.get("context")),
+                        &text(1),
+                        &text(2),
+                    )
+                } else {
+                    s.settings.clone()
+                };
+                Op::AddProvider {
+                    type_id: type_id.clone(),
+                    name: Some(s.name.clone()),
+                    settings,
+                }
+            }
             SheetKind::Add { manual: false } => Op::AddProvider {
                 type_id: kaf_core::provider::k8s::TYPE_ID.into(),
                 name: input::opt(&text(0)),
@@ -1149,11 +1222,21 @@ impl KafApp {
         let Some(s) = self.manage.sheet.as_ref().filter(|s| s.busy.is_none()) else {
             return;
         };
+        if s.testing() {
+            return;
+        }
+        if matches!(s.kind, SheetKind::Discover { .. }) && s.preview().is_none() {
+            return self.test_sheet(cx);
+        }
         let op = match self.sheet_op(s, cx) {
-            Ok(Some(op)) => op,
+            Ok(Some(op)) => match s.preview() {
+                Some((preview, _, _)) => Op::SavePreview { preview },
+                None => op,
+            },
             Ok(None) => return self.close_sheet(w, cx),
             Err(e) => {
                 if let Some(s) = self.manage.sheet.as_mut() {
+                    s.test = None;
                     s.error = Some((e, Vec::new()));
                 }
                 cx.notify();
@@ -1184,15 +1267,20 @@ impl KafApp {
 
     fn step_sheet_field(&self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.manage.sheet.as_ref().filter(|s| s.busy.is_none()) {
-            Field::step(&s.fields, back, w, cx);
+            let next = Field::step(&s.fields, back, w, cx);
+            // In Add, the tabs and provider choices form the first scroll item.
+            let header = usize::from(matches!(s.kind, SheetKind::Add { .. }));
+            s.scroll.scroll_to_item(header + next);
         }
     }
 
     /// Focus requested where no window was at hand (an event).
     pub(super) fn apply_manage_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.sheet_focus)
-            && let Some(s) = &self.manage.sheet
-        {
+        if std::mem::take(&mut self.sheet_focus) {
+            let Some(s) = &self.manage.sheet else {
+                w.focus(&self.sidebar_focus, cx);
+                return;
+            };
             match s.fields.first() {
                 Some(f) => f.focus(w, cx),
                 None => w.focus(&s.focus, cx),
@@ -1316,7 +1404,7 @@ impl KafApp {
                         .id("add-cluster")
                         .debug_selector(|| "add-cluster".into())
                         .role(Role::Button)
-                        .aria_label("Add a provider or cluster")
+                        .aria_label("Add a cluster or provider")
                         .size(px(20.))
                         .rounded(px(4.))
                         .flex()
@@ -1325,7 +1413,7 @@ impl KafApp {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover))
                         .on_click(
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.open_add(false, w, cx)),
+                            cx.listener(|this, _: &ClickEvent, w, cx| this.open_add(true, w, cx)),
                         )
                         .child(icon(Icon::Plus, 13., t.text_muted)),
                 )
@@ -1348,8 +1436,7 @@ impl KafApp {
             let focused = keyboard && self.manage.sel.as_deref() == Some(key.as_str());
             let el = match it {
                 Item::Cluster(i) => self.cluster_row(t, *i, focused, cx),
-                Item::Suggested => sub_heading(t, "Suggested"),
-                Item::Suggestion(i) => self.suggestion_row(t, *i, &key, focused, cx),
+                Item::Suggested | Item::Suggestion(_) => continue,
                 Item::Group(p) => self.group_row(t, p.as_deref(), focused, now, cx),
                 Item::Note(p) => self.note_row(t, p, focused, cx),
                 Item::Found(p, j) => self.found_row(t, p, *j, &key, focused, cx),
@@ -1409,64 +1496,6 @@ impl KafApp {
             );
         }
         out
-    }
-
-    fn suggestion_row(
-        &self,
-        t: &Theme,
-        i: usize,
-        key: &str,
-        focused: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(s) = self.manage.list.suggestions.get(i) else {
-            return div().into_any_element();
-        };
-        let adding = self.manage.adding.values().any(|k| k == key);
-        let (kind, origin) = (type_label(&s.type_id), origin_label(s.origin));
-        let sel = format!("suggestion-{}", s.name);
-        let label = format!("{kind}: {}", s.label);
-        div()
-            .id(SharedString::from(key.to_string()))
-            .role(Role::ListItem)
-            .aria_label(format!("Suggested provider {label}, from {origin}"))
-            .mx_2()
-            .px_2()
-            .py(px(5.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(focused, |el| el.bg(t.hover))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().truncate().child(label))
-                    .child(
-                        div()
-                            .text_size(px(size::XS))
-                            .text_color(t.text_faint)
-                            .child(format!("from {origin}")),
-                    ),
-            )
-            .child(
-                button(
-                    t,
-                    SharedString::from(sel.clone()),
-                    if adding { "Adding…" } else { "Add" },
-                    None,
-                    BtnKind::Default,
-                    !adding,
-                )
-                .debug_selector(move || sel.clone())
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.add_suggestion(i, cx)),
-                ),
-            )
-            .into_any_element()
     }
 
     fn group_row(
@@ -1891,7 +1920,7 @@ impl KafApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = &self.clusters[i];
-        let selected = i == self.cluster;
+        let selected = i == self.cluster && self.manage.discovery_type().is_none();
         let (dot, meta): (AnyElement, String) = match &self.statuses[i] {
             Status::Connecting => (
                 status_dot(t.warning)
@@ -2155,15 +2184,16 @@ impl KafApp {
         let s = self.manage.sheet.as_ref()?;
         let busy = s.busy.is_some();
         let (title, note, submit, danger): (String, Option<String>, &str, bool) = match &s.kind {
+            SheetKind::Discover { .. } => return None,
             SheetKind::Add { manual: false } => (
                 "Add a provider or cluster".into(),
-                Some("A provider finds clusters for you; kaf discovers them right after adding it. The login is your kubeconfig's.".into()),
+                Some("Choose a provider to discover clusters, or enter a Kubernetes context below.".into()),
                 "Add provider",
                 false,
             ),
             SheetKind::Add { manual: true } => (
                 "Add a provider or cluster".into(),
-                Some("Like `kaf clusters add NAME -b HOST:PORT`. A typed password goes to the OS keychain if there is one. The connection is checked after saving.".into()),
+                Some("Test checks broker access without saving. Adding the cluster stores the password in the OS keychain if available.".into()),
                 "Add cluster",
                 false,
             ),
@@ -2216,112 +2246,83 @@ impl KafApp {
                 false,
             ),
         };
-        let mut body = div().flex().flex_col().gap_3().p_4();
+        let mut body = div()
+            .id("sheet-body")
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&s.scroll)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4();
         if let SheetKind::Add { manual } = s.kind {
-            body = body.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
+            let mut tabs = div().flex().gap_1();
+            for (id, label, by_hand) in [
+                ("tab-manual", "By hand", true),
+                ("tab-provider", "From a provider", false),
+            ] {
+                tabs =
+                    tabs.child(
                         button(
                             t,
-                            "tab-provider",
-                            "From a provider",
+                            id,
+                            label,
                             None,
-                            if manual {
-                                BtnKind::Ghost
-                            } else {
+                            if manual == by_hand {
                                 BtnKind::Default
+                            } else {
+                                BtnKind::Ghost
                             },
                             !busy,
                         )
-                        .debug_selector(|| "tab-provider".into())
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.open_add(false, w, cx)),
+                        .debug_selector(move || id.into())
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, w, cx| this.open_add(by_hand, w, cx),
+                        )),
+                    );
+            }
+            let mut header = div().flex_none().flex().flex_col().gap_3().child(tabs);
+            if !manual {
+                let mut seen = HashSet::new();
+                for item in &s.suggestions.items {
+                    if !seen.insert(&item.type_id) {
+                        continue;
+                    }
+                    let kind = item.type_id.clone();
+                    let sel = format!("sheet-suggestion-{kind}");
+                    header = header.child(
+                        row().child(
+                            button(
+                                t,
+                                SharedString::from(sel.clone()),
+                                &format!("Discover with {}", type_label(&kind)),
+                                Some(Icon::Search),
+                                BtnKind::Default,
+                                !busy,
+                            )
+                            .debug_selector(move || sel.clone())
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, w, cx| {
+                                    this.open_discovery(&kind, w, cx)
+                                },
+                            )),
                         ),
+                    );
+                }
+                header = header
+                    .children(
+                        s.suggestions
+                            .warnings
+                            .iter()
+                            .map(|message| banner(t, t.warning, Icon::Alert, message, None)),
                     )
                     .child(
-                        button(
-                            t,
-                            "tab-manual",
-                            "By hand",
-                            None,
-                            if manual {
-                                BtnKind::Default
-                            } else {
-                                BtnKind::Ghost
-                            },
-                            !busy,
-                        )
-                        .debug_selector(|| "tab-manual".into())
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.open_add(true, w, cx)),
-                        ),
-                    ),
-            );
-            if !manual {
-                let suggestions: Vec<AnyElement> = self
-                    .manage
-                    .list
-                    .suggestions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, sg)| {
-                        let sel = format!("sheet-suggestion-{}", sg.name);
-                        let adding = self
-                            .manage
-                            .adding
-                            .values()
-                            .any(|k| *k == suggestion_key(sg));
-                        row()
-                            .child(div().flex_1().min_w_0().truncate().child(sg.label.clone()))
-                            .child(
-                                div()
-                                    .text_size(px(size::XS))
-                                    .text_color(t.text_faint)
-                                    .child(sg.origin),
-                            )
-                            .child(
-                                button(
-                                    t,
-                                    SharedString::from(sel.clone()),
-                                    if adding { "Adding…" } else { "Add" },
-                                    None,
-                                    BtnKind::Default,
-                                    !adding,
-                                )
-                                .debug_selector(move || sel.clone())
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, w, cx| {
-                                        this.add_suggestion(i, cx);
-                                        this.close_sheet(w, cx);
-                                    },
-                                )),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(div().text_size(px(size::SM)).text_color(t.text_muted).child(
-                            if suggestions.is_empty() {
-                                "No kube context or login on this machine that kaf doesn't know yet."
-                            } else {
-                                "Found on this machine:"
-                            },
-                        ))
-                        .children(suggestions),
-                );
-                body = body.child(
-                    div()
-                        .text_size(px(size::SM))
-                        .text_color(t.text_muted)
-                        .child("Or a Kubernetes provider for a context:"),
-                );
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Add a Kubernetes provider by context"),
+                    );
             }
+            body = body.child(header);
         }
         if let SheetKind::Login { url, code, .. } = &s.kind {
             let (u, c) = (url.clone(), code.clone());
@@ -2372,6 +2373,7 @@ impl KafApp {
                     .role(Role::CheckBox)
                     .aria_label(label)
                     .aria_selected(on)
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -2379,6 +2381,8 @@ impl KafApp {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(s) = this.manage.sheet.as_mut().filter(|s| s.busy.is_none()) {
                             s.check = !s.check;
+                            s.error = None;
+                            s.test = None;
                             cx.notify();
                         }
                     }))
@@ -2397,16 +2401,6 @@ impl KafApp {
                     .child(label),
             );
         }
-        if let Some((e, hints)) = &s.error {
-            let more = hints.join(" ");
-            body = body.child(banner(
-                t,
-                t.danger,
-                Icon::Alert,
-                e,
-                (!more.is_empty()).then_some(more.as_str()),
-            ));
-        }
         let controls = row()
             .h(px(52.))
             .px_4()
@@ -2415,6 +2409,9 @@ impl KafApp {
             .child(kbd(t, "Tab"))
             .child(div().text_color(t.text_muted).child("Next field"))
             .child(div().flex_1())
+            .when(matches!(s.kind, SheetKind::Add { .. }), |el| {
+                el.child(self.test_button(t, s, "Test", cx))
+            })
             .child(
                 button(t, "sheet-cancel", "Cancel", None, BtnKind::Ghost, !busy)
                     .child(kbd(t, "Esc"))
@@ -2431,7 +2428,7 @@ impl KafApp {
                     } else {
                         BtnKind::Primary
                     },
-                    !busy,
+                    !busy && !s.testing(),
                 )
                 .debug_selector(|| "sheet-submit".into())
                 .child(SUBMIT_KEY)
@@ -2443,7 +2440,16 @@ impl KafApp {
             .key_context("Editor")
             .track_focus(&s.focus)
             .on_action(cx.listener(|this, _: &Back, w, cx| this.close_sheet(w, cx)))
-            .on_action(cx.listener(|this, _: &Confirm, w, cx| this.submit_sheet(w, cx)))
+            .on_action(cx.listener(|this, _: &Confirm, w, cx| {
+                if matches!(
+                    this.manage.sheet.as_ref().map(|s| &s.kind),
+                    Some(SheetKind::Add { .. })
+                ) {
+                    this.test_sheet(cx);
+                } else {
+                    this.submit_sheet(w, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Submit, w, cx| this.submit_sheet(w, cx)))
             .on_action(
                 cx.listener(|this, _: &EditorNext, w, cx| this.step_sheet_field(false, w, cx)),
@@ -2453,6 +2459,10 @@ impl KafApp {
             )
             .flex()
             .flex_col()
+            // Keep the result and controls visible below the scrolling fields.
+            .max_h(px(
+                (w.viewport_size().height.as_f32() - 90.).clamp(240., 778.)
+            ))
             .child(
                 row()
                     .h(px(48.))
@@ -2468,21 +2478,24 @@ impl KafApp {
             )
             .children(note.map(|n| {
                 div()
+                    .flex_none()
                     .px_4()
                     .pt_3()
                     .text_size(px(size::SM))
                     .text_color(t.text_muted)
                     .child(n)
             }))
-            .child(
+            .child(body)
+            .children(self.sheet_report(s, t, false).map(|el| {
                 div()
-                    .id("sheet-body")
+                    .flex_none()
+                    .px_4()
+                    .pb_2()
+                    .max_h(px(100.))
+                    .id("test-report-scroll")
                     .overflow_y_scroll()
-                    .max_h(px(
-                        (w.viewport_size().height.as_f32() - 300.).clamp(200., 760.)
-                    ))
-                    .child(body),
-            )
+                    .child(el)
+            }))
             .child(controls);
         Some(modal(t, 560., panel).into_any_element())
     }
@@ -2509,7 +2522,7 @@ impl KafApp {
                     this.import_marked(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &AddCluster, w, cx| this.open_add(false, w, cx)))
+            .on_action(cx.listener(|this, _: &AddCluster, w, cx| this.open_add(true, w, cx)))
             .on_action(cx.listener(|this, _: &Rediscover, _, cx| this.discover(None, cx)))
             .on_action(cx.listener(|this, _: &ImportAll, _, cx| {
                 if let Some(p) = this.selected_item().and_then(|it| this.group_of(&it)) {
@@ -2518,6 +2531,7 @@ impl KafApp {
             }))
             .on_action(cx.listener(|this, _: &Back, w, cx| {
                 this.manage.sel = None;
+                this.manage.leave_discovery();
                 w.focus(&this.browse_focus, cx);
                 cx.notify();
             }))
@@ -2533,7 +2547,7 @@ fn ring(t: &Theme, focused: bool) -> Hsla {
     }
 }
 
-/// A small heading inside the cluster list ("Suggested", "Configured").
+/// A small heading inside the cluster list.
 fn sub_heading(t: &Theme, label: &'static str) -> AnyElement {
     div()
         .mx_2()

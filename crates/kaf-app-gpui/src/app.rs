@@ -16,9 +16,11 @@ use gpui::{
 };
 
 mod clusters;
+mod dropdown;
 mod editor;
 mod groups;
 mod produce;
+mod read;
 mod registry;
 mod schemas;
 mod widgets;
@@ -27,8 +29,10 @@ use crate::assets::{Icon, icon};
 use crate::input::{InputEvent, TextInput};
 use crate::json::{self, Tok};
 use crate::model::*;
-use crate::source::{Backend, ClusterEntry, Cmd, Env, Msg, Status, StopReason, TopicRow};
-use crate::store::{ChipLabel, Filter, Store, fuzzy, human_bytes, human_count};
+use crate::source::{
+    Backend, ClusterEntry, Cmd, Env, Msg, ReadRange, ReadSpec, Start, Status, StopReason, TopicRow,
+};
+use crate::store::{ChipLabel, Filter, Store, Term, fuzzy, human_bytes, human_count};
 use crate::theme::{MONO_FONT, Mode, PILL_TINT, Theme, UI_FONT, size};
 use clusters::{Manage, Notice};
 use groups::{GroupDetailState, GroupsState};
@@ -46,6 +50,9 @@ actions!(
         Confirm,
         Back,
         FocusFilter,
+        EditRead,
+        PrevPill,
+        NextPill,
         ToggleLive,
         TogglePalette,
         ToggleTheme,
@@ -104,6 +111,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(crate::platform_key("secondary-0"), FocusSidebar, None),
         KeyBinding::new("space", SidebarMark, sidebar),
+        KeyBinding::new("space", Confirm, Some("Dropdown")),
         KeyBinding::new("shift-f10", SidebarMenu, sidebar),
         KeyBinding::new("i", ImportMarked, sidebar),
         KeyBinding::new("shift-i", ImportAll, sidebar),
@@ -171,6 +179,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", PageUp, subject),
         KeyBinding::new("shift-pagedown", PageDown, subject),
         KeyBinding::new("/", FocusFilter, browse),
+        KeyBinding::new("q", EditRead, browse),
+        KeyBinding::new("alt-left", PrevPill, editor),
+        KeyBinding::new("alt-right", NextPill, editor),
         KeyBinding::new("f", ToggleLive, browse),
         KeyBinding::new("y", CopyValue, browse),
         KeyBinding::new(crate::platform_key("secondary-c"), CopyValue, browse),
@@ -183,6 +194,8 @@ impl gpui::Global for Theme {}
 /// Longest an unattended benchmark waits for its data before failing.
 const BENCH_START_TIMEOUT: Duration = Duration::from_secs(120);
 const ROW_H: f32 = 28.0;
+/// The message filter's syntax, as its placeholder.
+const FILTER_HINT: &str = "text  k:key  v:value  v~regex  h:name=value  -v:exclude";
 const TOPIC_ROW_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 248.0;
 const DETAIL_W: f32 = 440.0;
@@ -385,9 +398,10 @@ impl Detail {
 }
 
 impl Messages {
-    /// The stream is still running (neither failed nor stopped).
+    /// Live tail is possible: a following read whose stream neither failed
+    /// nor stopped.
     fn can_tail(&self) -> bool {
-        self.error.is_none() && self.stopped.is_none()
+        self.read.follows() && self.error.is_none() && self.stopped.is_none()
     }
 
     /// The stream failed: keep the buffered records, show the error, never live.
@@ -404,10 +418,15 @@ impl Messages {
         self.live = false;
     }
 
-    /// Unambiguous status of a dead stream, for the header; `None` while running.
+    /// Unambiguous status of a dead stream, for the banner above the
+    /// records; `None` while running.
     fn tail_notice(&self) -> Option<String> {
         if let Some(e) = &self.error {
-            return Some(format!("Stream failed, tail stopped: {e}"));
+            return Some(if !self.read.follows() {
+                format!("Snapshot incomplete: {e}")
+            } else {
+                format!("Stream failed, tail stopped: {e}")
+            });
         }
         Some(match self.stopped? {
             StopReason::Limit { records, bytes } => {
@@ -416,11 +435,17 @@ impl Messages {
                 } else {
                     String::new()
                 };
+                let status = if !self.read.follows() {
+                    "snapshot incomplete"
+                } else {
+                    "tail stopped"
+                };
                 format!(
-                    "Buffer limit reached ({} records{size}): tail stopped, newer records are not loaded",
+                    "Buffer limit reached ({} records{size}): {status}. Read fewer partitions or start later.",
                     human_count(records as u64)
                 )
             }
+            StopReason::Ended if !self.read.follows() => return None,
             StopReason::Ended => "Stream ended: tail stopped".to_string(),
         })
     }
@@ -438,6 +463,11 @@ struct PendingMutation {
 struct Messages {
     session: u64,
     topic: TopicRow,
+    read: ReadSpec,
+    /// Each partition's planned range, once the read resolved it.
+    ranges: Vec<ReadRange>,
+    /// The next offset per partition after the records received.
+    next: std::collections::BTreeMap<i32, i64>,
     store: Store,
     filter: Filter,
     loaded: bool,
@@ -498,6 +528,31 @@ impl Messages {
             }
         } else if self.loaded {
             self.focus_done = true;
+        }
+    }
+
+    /// Don't show the details of a filtered-out row, including when a seek
+    /// preserves an active content filter and its matches arrive later.
+    fn select_visible(&mut self) {
+        if let Some(ix) = self.sel {
+            // Not scanned yet is not filtered out (it may still match).
+            if self.store_to_visible(ix).is_some()
+                || (self.filter.is_active() && ix >= self.filter.scanned)
+            {
+                return;
+            }
+            self.sel = None;
+            self.detail = None;
+        }
+        if self.visible_len() > 0 && (self.loaded || self.filter.is_active()) {
+            let v = if self.live && self.follow {
+                self.visible_len() - 1
+            } else {
+                0
+            };
+            let ix = self.visible_to_store(v);
+            self.sel = Some(ix);
+            self.detail = Detail::new(&self.store, ix);
         }
     }
 
@@ -580,6 +635,12 @@ pub struct KafApp {
     view: View,
     msgs: Option<Messages>,
     msg_filter: Entity<TextInput>,
+    read_pop: Option<read::Pop>,
+    read_pills: read::Pills,
+    /// Committed filter terms of the message browser (its chips).
+    msg_terms: Vec<Term>,
+    /// Why Enter could not turn the typed filter into terms.
+    msg_filter_error: Option<String>,
     palette: Option<Palette>,
     producer: Option<produce::Editor>,
     registry_dialog: Option<registry::Dialog>,
@@ -650,7 +711,7 @@ impl KafApp {
         });
         let manage = Manage::new(link);
         let topic_filter = cx.new(|cx| TextInput::new("Filter topics", cx));
-        let msg_filter = cx.new(|cx| TextInput::new("Filter key or value", cx));
+        let msg_filter = cx.new(|cx| TextInput::new(FILTER_HINT, cx));
         let group_filter = cx.new(|cx| TextInput::new("Filter groups", cx));
         let group_offsets_filter = cx.new(|cx| TextInput::new("Filter partitions or members", cx));
         let schema_filter = cx.new(|cx| TextInput::new("Filter subjects", cx));
@@ -679,13 +740,8 @@ impl KafApp {
                 this.refilter_topics(cx);
                 cx.notify();
             }),
-            cx.subscribe(&msg_filter, |this, input, _: &InputEvent, cx| {
-                let q = input.read(cx).text().to_string();
-                if let Some(m) = this.msgs.as_mut() {
-                    m.filter = Filter::new(&q);
-                    m.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                }
-                cx.notify();
+            cx.subscribe(&msg_filter, |this, _, _: &InputEvent, cx| {
+                this.refilter_messages(cx)
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if !this.theme_overridden {
@@ -796,6 +852,10 @@ impl KafApp {
             msgs: None,
             msg_filter,
             palette: None,
+            read_pop: None,
+            read_pills: read::Pills::new(),
+            msg_terms: Vec::new(),
+            msg_filter_error: None,
             producer: None,
             registry_dialog: None,
             toast: None,
@@ -902,6 +962,10 @@ impl KafApp {
                     return;
                 };
                 let n = batch.recs.len();
+                for r in &batch.recs {
+                    let next = m.next.entry(r.partition).or_default();
+                    *next = (*next).max(r.offset + 1);
+                }
                 m.store.append(batch);
                 m.resolve_focus();
                 if m.loaded {
@@ -913,6 +977,11 @@ impl KafApp {
                     m.unseen += n;
                 }
             }
+            Msg::Ranges { session, ranges } => {
+                if let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) {
+                    m.ranges = ranges;
+                }
+            }
             Msg::Loaded { session } => {
                 let Some(m) = self.msgs.as_mut().filter(|m| m.session == session) else {
                     return;
@@ -920,10 +989,7 @@ impl KafApp {
                 m.loaded = true;
                 m.load_time = Some(m.opened.elapsed());
                 m.resolve_focus();
-                if m.sel.is_none() && m.store.len() > 0 {
-                    m.sel = Some(0);
-                    m.detail = Detail::new(&m.store, 0);
-                }
+                m.select_visible();
                 self.start_bench(cx);
             }
             Msg::StreamError { session, error } => {
@@ -1268,6 +1334,11 @@ impl KafApp {
     // ---- navigation -------------------------------------------------------
 
     fn select_cluster(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manage.discovery_type().is_some() {
+            self.manage.leave_discovery();
+            window.focus(&self.browse_focus, cx);
+            cx.notify();
+        }
         if i == self.cluster && self.view == View::Topics {
             return;
         }
@@ -1354,32 +1425,123 @@ impl KafApp {
         focus: Option<(i32, i64, String)>,
         cx: &mut Context<Self>,
     ) {
+        let read = match &focus {
+            // A little context before the group's next offset.
+            Some((p, o, _)) => ReadSpec {
+                start: Start::Offset((o - 200).max(0)),
+                partitions: Some(vec![*p]),
+                stop: crate::source::Stop::Follow,
+            },
+            // Scale tests explicitly request a full backfill.
+            None if self.synthetic || self.bench != Bench::None => ReadSpec::from(Start::Earliest),
+            None => read::recent(),
+        };
+        self.msg_terms.clear();
+        self.msg_filter.update(cx, |t, cx| t.set_text("", cx));
+        self.start_read(topic, read, focus, cx);
+    }
+
+    /// The filter of the message browser: the chips plus what is being typed
+    /// (ignored while it does not parse).
+    fn message_filter(&self, cx: &App) -> Filter {
+        let mut terms = self.msg_terms.clone();
+        terms.extend(Term::parse_all(self.msg_filter.read(cx).text()).unwrap_or_default());
+        Filter::new(terms)
+    }
+
+    fn refilter_messages(&mut self, cx: &mut Context<Self>) {
+        self.msg_filter_error = None;
+        let hint = if self.msg_terms.is_empty() {
+            FILTER_HINT
+        } else {
+            "add a filter"
+        };
+        self.msg_filter.update(cx, |t, cx| {
+            t.set_placeholder(hint);
+            cx.notify();
+        });
+        let filter = self.message_filter(cx);
+        if let Some(m) = self.msgs.as_mut() {
+            m.filter = filter;
+            if m.filter.is_active() {
+                m.follow = false;
+            }
+            m.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    /// Enter in the filter box: the typed terms become chips.
+    fn commit_filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.msg_filter.read(cx).text().to_string();
+        if text.trim().is_empty() {
+            w.focus(&self.browse_focus, cx);
+            cx.notify();
+            return;
+        }
+        match Term::parse_all(&text) {
+            Ok(terms) => {
+                self.msg_terms.extend(terms);
+                self.msg_filter.update(cx, |t, cx| t.set_text("", cx));
+            }
+            Err(e) => self.msg_filter_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn remove_filter_term(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        match ix {
+            Some(ix) if ix < self.msg_terms.len() => {
+                self.msg_terms.remove(ix);
+            }
+            Some(_) => return,
+            None => self.msg_terms.clear(),
+        }
+        self.refilter_messages(cx);
+    }
+
+    /// (Re)starts reading `topic`: a new session, an empty buffer and the
+    /// current filter. Batches of the previous session are ignored.
+    fn start_read(
+        &mut self,
+        topic: TopicRow,
+        read: ReadSpec,
+        focus: Option<(i32, i64, String)>,
+        cx: &mut Context<Self>,
+    ) {
         self.session += 1;
-        let _ = self.tx.send(Cmd::SetLive(false));
+        let live = read.starts_live();
+        let _ = self.tx.send(Cmd::SetLive(live));
         let _ = self.tx.send(Cmd::Open {
             session: self.session,
             cluster: self.cluster,
             topic: topic.name.clone(),
             partitions: topic.partitions,
-            focus: focus.as_ref().map(|(p, o, _)| (*p, *o)),
+            read: read.clone(),
         });
-        self.msg_filter.update(cx, |t, cx| t.set_text("", cx));
+        let show_detail = self
+            .msgs
+            .as_ref()
+            .is_none_or(|m| m.topic.name != topic.name || m.show_detail);
         self.msgs = Some(Messages {
             session: self.session,
             topic,
+            read,
+            ranges: Vec::new(),
+            next: Default::default(),
             store: Store::default(),
-            filter: Filter::new(""),
+            filter: self.message_filter(cx),
             loaded: false,
             error: None,
             stopped: None,
             sel: None,
             scroll: UniformListScrollHandle::new(),
-            live: !self.synthetic,
+            live,
             follow: true,
             unseen: 0,
             rate: RateMeter { window: Vec::new() },
             detail: None,
-            show_detail: true,
+            show_detail,
             opened: Instant::now(),
             load_time: None,
             focus,
@@ -1393,6 +1555,7 @@ impl KafApp {
 
     /// Stops the record stream (leaving the message browser).
     fn leave_messages(&mut self) {
+        self.read_pop = None;
         if self.msgs.take().is_some() {
             let _ = self.tx.send(Cmd::Close);
         }
@@ -1534,6 +1697,11 @@ impl KafApp {
         } else if !input.read(cx).text().is_empty() {
             // Esc on the list clears an active filter before navigating back.
             input.update(cx, |t, cx| t.set_text("", cx));
+            if self.view == View::Messages {
+                self.remove_filter_term(None, cx);
+            }
+        } else if self.view == View::Messages && !self.msg_terms.is_empty() {
+            self.remove_filter_term(None, cx);
         } else if self.view == View::Messages {
             self.close_topic();
         } else if self.view == View::GroupDetail {
@@ -1571,6 +1739,7 @@ impl KafApp {
     }
 
     fn on_go_topics(&mut self, _: &GoTopics, window: &mut Window, cx: &mut Context<Self>) {
+        self.manage.leave_discovery();
         self.leave_messages();
         self.return_to = None;
         self.view = View::Topics;
@@ -1579,10 +1748,12 @@ impl KafApp {
     }
 
     fn on_go_groups(&mut self, _: &GoGroups, window: &mut Window, cx: &mut Context<Self>) {
+        self.manage.leave_discovery();
         self.show_groups(window, cx);
     }
 
     fn on_go_schemas(&mut self, _: &GoSchemas, window: &mut Window, cx: &mut Context<Self>) {
+        self.manage.leave_discovery();
         self.show_schemas(window, cx);
     }
 
@@ -1627,6 +1798,11 @@ impl KafApp {
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         match self.view {
+            View::Messages => {
+                if let Some(m) = self.msgs.as_ref() {
+                    self.start_read(m.topic.clone(), m.read.clone(), m.focus.clone(), cx);
+                }
+            }
             View::Groups => self.request_groups(),
             View::GroupDetail => self.request_group_detail(),
             View::Schemas => {
@@ -2045,22 +2221,25 @@ impl Render for KafApp {
         self.bench_tick(window, cx);
         let t = cx.global::<Theme>().clone();
         // Advance an incremental filter within a frame budget; keep frames coming until done.
-        if let Some(m) = self.msgs.as_mut()
-            && !m.filter.advance(&m.store, Duration::from_millis(6))
-        {
-            window.request_animation_frame();
+        if let Some(m) = self.msgs.as_mut() {
+            if !m.filter.advance(&m.store, Duration::from_millis(6)) {
+                window.request_animation_frame();
+            }
+            m.select_visible();
         }
         let perf = self.perf.clone();
         let start = self.process_start;
         let build_started = Instant::now();
-        let main = match self.view {
-            View::Topics => self.render_topics(&t, window, cx).into_any_element(),
-            View::Messages => self.render_messages(&t, window, cx).into_any_element(),
-            View::Groups => self.render_groups(&t, window, cx),
-            View::GroupDetail => self.render_group_detail(&t, window, cx),
-            View::Schemas => self.render_schemas(&t, window, cx),
-            View::Subject => self.render_subject(&t, window, cx),
-        };
+        let main = self
+            .render_discovery(&t, window, cx)
+            .unwrap_or_else(|| match self.view {
+                View::Topics => self.render_topics(&t, window, cx).into_any_element(),
+                View::Messages => self.render_messages(&t, window, cx).into_any_element(),
+                View::Groups => self.render_groups(&t, window, cx),
+                View::GroupDetail => self.render_group_detail(&t, window, cx),
+                View::Schemas => self.render_schemas(&t, window, cx),
+                View::Subject => self.render_subject(&t, window, cx),
+            });
         self.perf.borrow_mut().build_pending = build_started.elapsed().as_secs_f32() * 1000.0;
         let dialog = if self.manage.sheet.is_some() {
             self.render_sheet(&t, window, cx)
@@ -2079,6 +2258,7 @@ impl Render for KafApp {
             .track_focus(&self.focus)
             .when(
                 self.producer.is_none()
+                    && self.read_pop.is_none()
                     && self.registry_dialog.is_none()
                     && self.manage.sheet.is_none(),
                 |el| {
@@ -2130,6 +2310,9 @@ impl Render for KafApp {
                     .on_action(cx.listener(Self::on_confirm))
                     .on_action(cx.listener(Self::on_back))
                     .on_action(cx.listener(Self::on_focus_filter))
+                    .on_action(cx.listener(|this, _: &EditRead, w, cx| {
+                        this.open_read(read::Kind::Start, w, cx)
+                    }))
                     .on_action(cx.listener(Self::on_toggle_live))
                     .on_action(cx.listener(Self::on_toggle_palette))
                     .on_action(cx.listener(Self::on_toggle_theme))
@@ -2151,8 +2334,17 @@ impl Render for KafApp {
                     .on_action(cx.listener(Self::on_open_schema))
                 },
             )
+            .when(self.manage.discovery_type().is_some(), |el| {
+                el.on_action(cx.listener(Self::on_go_topics))
+                    .on_action(cx.listener(Self::on_go_groups))
+                    .on_action(cx.listener(Self::on_go_schemas))
+                    .on_action(cx.listener(Self::on_toggle_theme))
+            })
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &FocusSidebar, w, cx| {
+                if this.read_pop.is_some() {
+                    return;
+                }
                 w.focus(&this.sidebar_focus, cx);
                 if this.manage.sel.is_none() {
                     this.sidebar_move(1, cx);
@@ -2188,7 +2380,9 @@ impl Render for KafApp {
                     .flex_col()
                     .child(self.render_header(&t, window, cx))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(main))
-                    .child(self.render_statusbar(&t)),
+                    .when(self.manage.discovery_type().is_none(), |el| {
+                        el.child(self.render_statusbar(&t))
+                    }),
             )
             .children(dialog)
             .children(self.render_menu(&t, cx))
@@ -2297,6 +2491,7 @@ impl KafApp {
                    active: bool,
                    count: Option<String>,
                    soon: bool| {
+            let active = active && self.manage.discovery_type().is_none();
             div()
                 .id(id)
                 .mx_2()
@@ -2435,7 +2630,9 @@ impl KafApp {
                     group_count,
                     false,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.show_groups(w, cx))),
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, w, cx| this.on_go_groups(&GoGroups, w, cx)),
+                ),
             )
             .child(
                 nav(
@@ -2446,7 +2643,11 @@ impl KafApp {
                     schema_count,
                     false,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.show_schemas(w, cx))),
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, w, cx| {
+                        this.on_go_schemas(&GoSchemas, w, cx)
+                    }),
+                ),
             )
             .child(nav("nav-nodes", Icon::Server, "Nodes", false, None, true))
             .child(div().flex_1())
@@ -2463,6 +2664,8 @@ impl KafApp {
                         div()
                             .text_size(px(size::XS))
                             .text_color(t.text_faint)
+                            .min_w_0()
+                            .truncate()
                             .child(self.config_label.clone()),
                     )
                     .child(
@@ -2571,11 +2774,24 @@ impl KafApp {
         if let (View::Messages, Some(m)) = (self.view, self.msgs.as_ref()) {
             bar = bar.child(sep()).child(crumb(m.topic.name.clone(), true));
         }
+        let discovery = self.manage.discovery_type();
+        if let Some(kind) = discovery {
+            bar = div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(crumb("Clusters".into(), false))
+                .child(sep())
+                .child(crumb(kaf_core::manage::view::type_label(kind).into(), true));
+        }
         let live = self
             .msgs
             .as_ref()
-            .filter(|_| self.view == View::Messages)
+            .filter(|_| self.view == View::Messages && discovery.is_none())
             .map(|m| {
+                if !m.read.follows() {
+                    return widgets::chip(t, Some(Icon::Database), "Snapshot").into_any_element();
+                }
                 let on = m.live && m.can_tail();
                 div()
                     .id("live")
@@ -2624,6 +2840,7 @@ impl KafApp {
                         "Live tail"
                     }))
                     .child(kbd(t, "F"))
+                    .into_any_element()
             });
         let control = |id: &'static str, ic: Icon, label: &'static str| {
             div()
@@ -2682,7 +2899,7 @@ impl KafApp {
                     window.show_window_menu(e.position)
                 })
             })
-            .when(c.env == Env::Prod, |el| {
+            .when(c.env == Env::Prod && discovery.is_none(), |el| {
                 el.child(
                     div()
                         .absolute()
@@ -3266,10 +3483,6 @@ impl KafApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(m.topic.name.clone()),
             )
-            .child(chip(
-                Icon::Layers,
-                format!("{} partitions", m.topic.partitions),
-            ))
             .children(m.focus.as_ref().map(|(p, o, g)| {
                 div()
                     .h(px(22.))
@@ -3294,7 +3507,6 @@ impl KafApp {
                 Icon::Database,
                 format!("{} buffered", human_count(m.store.len() as u64)),
             ))
-            .children(m.tail_notice().map(|n| chip(Icon::Radio, n)))
             .when(!m.loaded, |el| {
                 el.child(
                     div()
@@ -3314,8 +3526,9 @@ impl KafApp {
             let done = m.filter.scanned >= m.store.len();
             let text = if done {
                 format!(
-                    "{} matches",
-                    format_thousands(m.filter.matches.len() as u64)
+                    "{} of {}",
+                    format_thousands(m.filter.matches.len() as u64),
+                    format_thousands(m.store.len() as u64)
                 )
             } else {
                 format!(
@@ -3331,22 +3544,17 @@ impl KafApp {
                 .child(text)
                 .into_any_element()
         });
-        let toolbar = self.render_toolbar(
-            t,
-            &self.msg_filter,
-            title.into_any_element(),
-            Some(
-                div()
-                    .flex()
-                    .gap_3()
-                    .items_center()
-                    .children(match_info)
-                    .child(self.produce_button(t, false, cx))
-                    .into_any_element(),
-            ),
-            window,
-            cx,
-        );
+        let toolbar = div()
+            .h(px(56.))
+            .flex_none()
+            .px_6()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(title)
+            .child(div().flex_1())
+            .child(self.produce_button(t, false, cx));
+        let filter_row = self.filter_row(t, match_info, window, cx);
 
         let header = div()
             .h(px(30.))
@@ -3380,7 +3588,7 @@ impl KafApp {
             .into_any_element()
         } else if count == 0 && !m.loaded {
             skeleton(t, 18).into_any_element()
-        } else if count == 0 && m.filter.is_active() {
+        } else if count == 0 && m.store.len() > 0 && m.filter.is_active() {
             empty_state(
                 t,
                 Icon::Filter,
@@ -3397,9 +3605,13 @@ impl KafApp {
             empty_state(
                 t,
                 Icon::Radio,
-                "No records yet",
-                "This topic is empty.",
-                Some("Turn on live tail (F) to watch new records arrive."),
+                "No records",
+                if m.live {
+                    "Waiting for new records."
+                } else {
+                    "Nothing in the selected range."
+                },
+                Some("Press Q to read from elsewhere."),
             )
             .into_any_element()
         } else {
@@ -3454,10 +3666,11 @@ impl KafApp {
                             cx.notify();
                         }))
                         .child(icon(Icon::ArrowDownToLine, 14., t.accent_text))
-                        .child(format!(
-                            "{} new · Jump to latest",
-                            human_count(m.unseen as u64)
-                        )),
+                        .child(if m.unseen > 0 {
+                            format!("{} new · Jump to latest", human_count(m.unseen as u64))
+                        } else {
+                            "Jump to latest".into()
+                        }),
                 )
         });
         let table = div()
@@ -3483,18 +3696,25 @@ impl KafApp {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .font_family(MONO_FONT)
+                    .when(count > 0, |el| el.font_family(MONO_FONT))
                     .text_size(px(size::SM))
                     .child(body),
             )
             .children(jump);
-        let detail = (m.show_detail).then(|| self.render_detail(t, cx));
+        let detail = (m.show_detail && count > 0).then(|| self.render_detail(t, cx));
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .child(toolbar)
+            .child(self.read_bar(m, t, window, cx))
+            .child(filter_row)
+            .children(
+                m.tail_notice()
+                    .filter(|_| m.error.is_none() || m.store.len() > 0)
+                    .map(|notice| widgets::banner(t, t.warning, Icon::Radio, &notice, None)),
+            )
             .child(
                 div()
                     .id("messages-view")
@@ -4386,6 +4606,9 @@ mod tail_tests {
     fn messages() -> Messages {
         Messages {
             session: 1,
+            read: read::recent(),
+            ranges: Vec::new(),
+            next: Default::default(),
             topic: TopicRow {
                 name: "t".into(),
                 partitions: 1,
@@ -4395,7 +4618,7 @@ mod tail_tests {
                 spark: [0; 12],
             },
             store: Store::default(),
-            filter: Filter::new(""),
+            filter: Filter::new(Vec::new()),
             loaded: false,
             error: None,
             stopped: None,
@@ -4438,6 +4661,62 @@ mod tail_tests {
         let mut m = messages();
         m.on_stopped(StopReason::Ended);
         assert!(m.tail_notice().unwrap().contains("ended"));
+    }
+
+    // Review F8: a snapshot that stops early says so, never "tail".
+    #[test]
+    fn incomplete_snapshot_says_so() {
+        let snapshot = || {
+            let mut m = messages();
+            m.read.stop = crate::source::Stop::End;
+            m
+        };
+        let mut m = snapshot();
+        assert!(!m.can_tail());
+        m.on_stopped(StopReason::Limit {
+            records: 10,
+            bytes: 0,
+        });
+        let n = m.tail_notice().unwrap();
+        assert!(
+            n.contains("snapshot incomplete") && !n.contains("tail"),
+            "{n}"
+        );
+        let mut m = snapshot();
+        m.on_stream_error("boom".into());
+        assert!(
+            m.tail_notice()
+                .unwrap()
+                .starts_with("Snapshot incomplete: boom")
+        );
+        let mut m = snapshot();
+        m.on_stopped(StopReason::Ended);
+        assert!(m.tail_notice().is_none());
+    }
+
+    // Review F2: a new filter scans incrementally. A selected record past the
+    // scan may still match and is kept until the scan reaches it.
+    #[test]
+    fn selection_past_the_scan_stays() {
+        let mut m = messages();
+        let mut b = crate::store::Batch::with_capacity(10_000, 1 << 16);
+        for o in 0..10_000 {
+            let v: &[u8] = if o % 2 == 0 { b"even" } else { b"odd" };
+            b.push(o, 0, o, None, Some(v), None);
+        }
+        m.store.append(b);
+        m.loaded = true;
+        m.sel = Some(9_001);
+        m.filter = Filter::new(Term::parse_all("odd").unwrap());
+        m.select_visible();
+        assert_eq!(m.sel, Some(9_001), "not scanned yet");
+        while !m.filter.advance(&m.store, Duration::from_millis(5)) {}
+        m.select_visible();
+        assert_eq!(m.sel, Some(9_001), "it matches");
+        m.filter = Filter::new(Term::parse_all("even").unwrap());
+        while !m.filter.advance(&m.store, Duration::from_millis(5)) {}
+        m.select_visible();
+        assert_ne!(m.sel, Some(9_001), "filtered out");
     }
 }
 

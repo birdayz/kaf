@@ -304,12 +304,13 @@ Before this RFC both only read the config ("Add clusters with `kaf config add` i
    `kaf clusters`, the TUI and the desktop app all call it.
 2. **Config writes** are atomic replaces that keep unknown keys. Front ends reload when the
    file changes underneath them.
-3. **Discovery is the default path, a few clicks or keys at most:**
-   - **Suggested providers.** The app detects what the machine already knows and offers each
-     as one action, with no form: rpk logins (one suggestion per org in `rpk.yaml`),
-     kubeconfig contexts, AWS profiles. For example "Redpanda Cloud: Acme (from rpk) — Add"
-     or "Kubernetes: prod-eu — Add". Detection only reads local files; nothing logs in until
-     the user picks a suggestion.
+3. **Provider discovery and import:**
+   - **Local identities.** Detection reads local files only. The TUI offers individual
+     kube contexts and rpk organizations as one-action suggestions. The desktop sidebar
+     shows no suggestions. Only **+ → From a provider** requests local identities, grouped
+     by provider type. Choosing a type opens discovery in the main pane without contacting
+     a service. **Test and discover** checks the selected identity and lists its clusters.
+     **Add provider** saves the tested settings and makes those results available for import.
    - **Discovery runs on its own.** Opening the cluster list discovers every configured
      provider in the background (cached, no UI-thread I/O, no spinner under 150 ms per
      RFC 0003). Results appear in place as dimmed rows under their provider.
@@ -356,7 +357,8 @@ Desktop actions (implemented):
 | Mark | Ctrl/Cmd-click, Shift-click or Space |
 | Import marked | `i` |
 | Import all | Shift-I or **Import all** |
-| Add provider or cluster | **+** or `a` |
+| Add provider or cluster | **+** or `a`, then **By hand** (default) or **From a provider** |
+| Test before adding | **Test** or Enter in a text field |
 | Discover again | `r` |
 | Menu | right-click or Shift-F10 |
 | Focus sidebar | Ctrl/Cmd+0 |
@@ -365,7 +367,13 @@ Implementation notes (both):
 
 - The manager (discovery, imports, provider and cluster changes) lives in `kaf_core::manage`;
   front ends supply their wording and connectivity check.
-- The desktop app discovers at startup and every five minutes while open.
+- The desktop app discovers only configured providers at startup and every five minutes.
+  A local context alone is not consent to run its authentication plugin or contact its API.
+  This does not change implicit contexts in the CLI or TUI.
+- Desktop **Test** checks broker metadata and topic access for a cluster, or runs discovery
+  for a provider. Neither writes the kaf config or stores credentials. Edits invalidate the
+  result, including a check still in flight. A provider preview is not an import source until
+  the user adds it. A manual entry can still be saved without a successful check.
 - A desktop cluster slot's entry never changes: an edited entry gets a new slot, so late
   answers can't reach it. Rows follow config order.
 - Adding a provider other than k8s works through suggestions only for now.

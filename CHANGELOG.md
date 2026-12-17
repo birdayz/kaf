@@ -6,6 +6,20 @@ section of the tagged version as the release notes (`cargo run -p xtask -- chang
 
 ## [Unreleased]
 
+### Changed
+
+- Desktop: topics open at the last 100 offsets per partition and follow new records,
+  instead of filling the buffer from the earliest record.
+- Desktop: discovery is opt-in. Startup no longer probes the kube context or rpk logins;
+  **+** opens the manual form (with **Test**), and **From a provider** discovers clusters.
+
+### Added
+
+- Desktop message browser: a **Read** row for what Kafka fetches (partitions; from last N
+  offsets, a timestamp, an offset, a consumer group's committed offsets, earliest or end;
+  to follow, the current end, before a time or N offsets) and a **Filter** row whose terms
+  become chips: `k:`, `v:`, `k=`, `v~regex`, `h:name=value` and `-` to negate.
+
 ## [1.1.0-rc.2] - 2026-12-15
 
 ### Fixed

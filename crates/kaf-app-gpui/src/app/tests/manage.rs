@@ -11,7 +11,7 @@ use kaf_core::config::{Cluster, ClusterSource, Config, ConfigPath, ProviderConfi
 use kaf_core::manage::view::Item;
 use kaf_core::manage::{
     Check, ClusterEdit, DiscKey, Done, Event, Failure, Found, Job, Local, Op, ProviderRow,
-    SyncTarget,
+    SyncTarget, Tested,
 };
 use kaf_core::onboarding::SecretStore;
 use kaf_core::provider::suggest::{Suggestion, Suggestions};
@@ -120,13 +120,12 @@ impl Managed<'_> {
         self.jobs().into_iter().map(|j| j.op).collect()
     }
 
-    /// The providers, one suggestion, and f1's discovery of a, b and c.
+    /// The providers and f1's discovery of a, b and c.
     fn discovered(&mut self) {
         self.deliver(Event::Providers(vec![
             row("f1", "fake", false),
             row("kind-dev", "fake", true),
         ]));
-        self.deliver(Event::Suggestions(vec![suggestion("staging")], Vec::new()));
         self.deliver(Event::Discovering("f1".into()));
         self.deliver(found("f1", &["a", "b", "c"]));
     }
@@ -177,7 +176,7 @@ impl Managed<'_> {
             } else {
                 &app.manage.sheet.as_ref().expect("a sheet").fields
             };
-            fields[i].input.clone()
+            fields[i].text_input().unwrap().clone()
         });
         input.update(self.cx, |f, cx| f.set_text(text, cx));
         self.cx.run_until_parked();
@@ -214,8 +213,6 @@ fn the_sidebar_discovers_on_start_and_groups_like_clusters_ls(cx: &mut TestAppCo
     assert_eq!(
         m.items(),
         vec![
-            Item::Suggested,
-            Item::Suggestion(0),
             Item::Group(Some("f1".into())),
             Item::Cluster(1),
             Item::Found("f1".into(), 1),
@@ -225,13 +222,7 @@ fn the_sidebar_discovers_on_start_and_groups_like_clusters_ls(cx: &mut TestAppCo
             Item::Cluster(0),
         ]
     );
-    for s in [
-        "found-f1-b",
-        "found-f1-c",
-        "cluster-f1/a",
-        "cluster-local",
-        "suggestion-staging",
-    ] {
+    for s in ["found-f1-b", "found-f1-c", "cluster-f1/a", "cluster-local"] {
         assert!(m.cx.debug_bounds(s).is_some(), "{s}");
     }
     assert!(
@@ -426,7 +417,10 @@ fn missing_credentials_are_asked_inline(cx: &mut TestAppContext) {
     m.type_in(true, 1, "s3cret");
     m.rig.view.read_with(m.cx, |app, cx| {
         let p = app.manage.prompt.as_ref().unwrap();
-        assert_eq!(p.fields[1].input.read(cx).shown_text(), "••••••");
+        assert_eq!(
+            p.fields[1].text_input().unwrap().read(cx).shown_text(),
+            "••••••"
+        );
     });
     m.click("prompt-import");
     let jobs = m.jobs();
@@ -538,7 +532,7 @@ fn keyboard_enter_imports_and_space_marks(cx: &mut TestAppContext) {
     m.cx.simulate_keystrokes("escape a");
     assert_eq!(
         m.sheet_kind(),
-        Some(super::clusters::SheetKind::Add { manual: false })
+        Some(super::clusters::SheetKind::Add { manual: true })
     );
 }
 
@@ -719,21 +713,172 @@ fn provider_menu_refresh_log_in_edit_and_remove(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn suggestions_are_per_platform_and_contact_only_the_selected_identity(cx: &mut TestAppContext) {
+    let mut m = managed(cx, CONFIG);
+    let context = |name: &str| Suggestion {
+        type_id: "k8s".into(),
+        current: name == "two",
+        settings: serde_yaml_ng::from_str(&format!("context: {name}")).unwrap(),
+        ..suggestion(name)
+    };
+    let org = |name: &str| Suggestion {
+        type_id: "redpanda-cloud".into(),
+        origin: "rpk",
+        label: "Example".into(),
+        settings: serde_yaml_ng::from_str(&format!("org-id: {name}")).unwrap(),
+        ..suggestion(name)
+    };
+    let identities = vec![context("one"), context("two"), org("east"), org("west")];
+    let sidebar = m.items();
+    assert_eq!(m.ops(), [Op::Discover { only: None }]);
+    m.click("add-cluster");
+    assert!(
+        m.jobs().is_empty(),
+        "opening + does not read local identities"
+    );
+    m.click("tab-provider");
+    assert_eq!(m.ops(), [Op::Suggest]);
+    m.deliver(Event::Suggestions(identities.clone(), vec![]));
+    assert_eq!(m.items(), sidebar, "no suggestions in the sidebar");
+    m.click("sheet-suggestion-k8s");
+    assert!(m.bounds("discovery").left() >= px(SIDEBAR_W - 1.));
+    assert!(m.cx.debug_bounds("sheet").is_none());
+    assert!(m.jobs().is_empty());
+    m.click("save-provider");
+    assert!(m.jobs().is_empty());
+    m.type_in(false, 1, "orders");
+    m.click("dropdown-Kinds");
+    m.click("option-Kinds-1");
+    m.click("option-Kinds-2");
+    m.cx.simulate_keystrokes("escape");
+    m.click("test");
+    let job = m.jobs().remove(0);
+    let Op::PreviewProvider { name, settings, .. } = job.op else {
+        panic!()
+    };
+    assert_eq!(name.as_deref(), Some("two"));
+    assert_eq!(settings["context"], "two");
+    assert_eq!(settings["namespaces"][0], "orders");
+    assert_eq!(settings["kinds"][0], "strimzi");
+    assert_eq!(settings["kinds"][1], "redpanda");
+    m.click("discovery-cancel");
+    m.click("add-cluster");
+    m.click("tab-provider");
+    assert_eq!(m.ops(), [Op::Suggest]);
+    m.deliver(Event::Suggestions(identities, vec![]));
+    m.click("sheet-suggestion-redpanda-cloud");
+    m.deliver(Event::Tested(
+        job.id,
+        Ok(Tested::Provider {
+            name: "two".into(),
+            found: Found::default(),
+        }),
+    ));
+    assert!(m.cx.debug_bounds("test-result").is_none());
+    m.click("dropdown-Organization");
+    m.click("option-Organization-1");
+    m.click("test");
+    let job = m.jobs().remove(0);
+    assert!(matches!(&job.op, Op::PreviewProvider{ settings, .. } if settings["org-id"] == "west"));
+    m.deliver(Event::Tested(
+        job.id,
+        Err(Failure::error("login expired", vec![])),
+    ));
+    assert!(m.cx.debug_bounds("test-result").is_some());
+    m.click("save-provider");
+    assert!(m.jobs().is_empty());
+    m.cx.simulate_keystrokes("escape");
+    assert!(m.sheet_kind().is_none());
+}
+
+#[gpui::test]
+fn dropdowns_and_test_use_the_current_manual_draft(cx: &mut TestAppContext) {
+    let mut m = managed(cx, CONFIG);
+    m.jobs();
+    m.click("add-cluster");
+    m.click("test");
+    assert!(m.sheet_error().is_some());
+    assert!(m.jobs().is_empty());
+    m.type_in(false, 0, "staging");
+    m.type_in(false, 1, "example:9093");
+    m.click("dropdown-Security");
+    m.click("option-Security-4");
+    m.cx.simulate_keystrokes("tab enter down down enter");
+    assert!(m.jobs().is_empty(), "selecting does not submit");
+    m.type_in(false, 4, "alice");
+    m.type_in(false, 5, "test-password");
+    m.click("test");
+    let job = m.jobs().remove(0);
+    let Op::TestCluster(spec) = job.op else {
+        panic!()
+    };
+    assert_eq!(spec.security_protocol.as_deref(), Some("SASL_SSL"));
+    assert_eq!(spec.mechanism.as_deref(), Some("SCRAM-SHA-256"));
+    m.click("sheet-submit");
+    assert!(m.jobs().is_empty());
+    m.type_in(false, 1, "new:9093");
+    m.deliver(Event::Tested(job.id, Ok(Tested::Cluster("old".into()))));
+    assert!(m.cx.debug_bounds("test-result").is_none());
+    m.click("test");
+    let job = m.jobs().remove(0);
+    m.deliver(Event::Tested(
+        job.id,
+        Ok(Tested::Cluster("2 brokers".into())),
+    ));
+    assert!(m.cx.debug_bounds("test-result").is_some());
+    m.click("dropdown-Mechanism");
+    m.click("option-Mechanism-3");
+    assert!(m.cx.debug_bounds("test-result").is_none());
+    m.click("sheet-submit");
+    assert!(
+        matches!(&m.ops()[..], [Op::AddCluster(s)] if s.brokers == ["new:9093"] && s.mechanism.as_deref() == Some("SCRAM-SHA-512"))
+    );
+}
+
+#[gpui::test]
 fn plus_adds_a_suggested_provider_or_a_cluster_by_hand(cx: &mut TestAppContext) {
     let mut m = managed(cx, CONFIG);
     m.discovered();
     m.jobs();
-    m.click("suggestion-staging");
-    assert!(
-        matches!(&m.ops()[..], [Op::AddProvider { type_id, name: Some(n), .. }] if type_id == "fake" && n == "staging")
-    );
     m.click("add-cluster");
+    m.click("tab-provider");
+    assert_eq!(m.ops(), [Op::Suggest]);
+    // Another identity of an existing type is accessible from + only.
+    m.deliver(Event::Suggestions(vec![suggestion("staging")], Vec::new()));
+    assert!(!m.items().contains(&Item::Suggested));
+    m.click("sheet-suggestion-fake");
+    assert!(m.cx.debug_bounds("discovery").is_some());
+    assert!(m.ops().is_empty());
+    m.click("test");
+    assert!(
+        matches!(&m.ops()[..], [Op::PreviewProvider { type_id, name: Some(n), .. }] if type_id == "fake" && n == "staging")
+    );
+    m.click("discovery-cancel");
+    m.click("add-cluster");
+    m.click("tab-provider");
+    assert_eq!(m.ops(), [Op::Suggest]);
     assert_eq!(
         m.sheet_kind(),
         Some(super::clusters::SheetKind::Add { manual: false })
     );
     m.type_in(false, 1, "prod-eu");
     m.type_in(false, 2, "kafka");
+    m.click("test");
+    let job = m.jobs().remove(0);
+    assert!(
+        matches!(job.op, Op::PreviewProvider { type_id, settings, .. }
+        if type_id == "k8s" && settings["context"] == "prod-eu" && settings["namespaces"][0] == "kafka")
+    );
+    m.deliver(Event::Tested(
+        job.id,
+        Ok(Tested::Provider {
+            name: "prod-eu".into(),
+            found: Found::default(),
+        }),
+    ));
+    assert!(m.cx.debug_bounds("test-result").is_some());
+    m.type_in(false, 2, "orders");
+    assert!(m.cx.debug_bounds("test-result").is_none());
     m.click("sheet-submit");
     let op = m.ops().remove(0);
     let Op::AddProvider {
@@ -747,7 +892,7 @@ fn plus_adds_a_suggested_provider_or_a_cluster_by_hand(cx: &mut TestAppContext) 
     assert_eq!((type_id.as_str(), name), ("k8s", None));
     assert_eq!(
         serde_yaml_ng::to_string(&settings).unwrap(),
-        "context: prod-eu\nnamespaces:\n- kafka\n"
+        "context: prod-eu\nnamespaces:\n- orders\n"
     );
     m.rig.view.update_in(m.cx, |app, _, _| {
         app.manage.sheet.as_mut().unwrap().busy = None
@@ -1199,14 +1344,17 @@ impl Provider for FakeProvider {
     }
 }
 
-struct NoFiles;
+struct LocalLogin;
 
-impl Local for NoFiles {
+impl Local for LocalLogin {
     fn kube(&self) -> kaf_k8s::KubeContexts {
-        kaf_k8s::KubeContexts::default()
+        panic!("desktop discovery must not load the implicit kube context");
     }
     fn suggestions(&self, _: &Config) -> Suggestions {
-        Suggestions::default()
+        Suggestions {
+            items: vec![suggestion("staging")],
+            warnings: vec![],
+        }
     }
 }
 
@@ -1245,12 +1393,13 @@ fn live<'a>(cx: &'a mut TestAppContext, text: &str) -> Live<'a> {
     let env = kaf_core::manage::Env {
         at: at.clone(),
         registry: Arc::new(Registry::new(vec![Box::new(Fake)])),
-        local: Arc::new(NoFiles),
+        local: Arc::new(LocalLogin),
         check: Arc::new(Reachable),
         probe: None,
         secret_store: SecretStore::Inline,
         discover_timeout: Duration::from_secs(20),
         words: crate::source::WORDS,
+        auto_detect_local: false,
         before_check: None,
     };
     let config = Arc::new(Config::parse(text).unwrap());
@@ -1308,6 +1457,42 @@ impl Live<'_> {
     fn file(&self) -> Config {
         Config::load(&self.at).unwrap()
     }
+}
+
+#[gpui::test]
+fn tests_leave_the_file_untouched_until_add_and_import(cx: &mut TestAppContext) {
+    let text = "clusters:\n  - {name: local, brokers: ['localhost:9092']}\n";
+    let mut l = live(cx, text);
+    l.until(|e| matches!(e, Event::Providers(..)));
+    assert_eq!(l.m.items(), [Item::Cluster(0)]);
+    l.m.click("add-cluster");
+    l.m.type_in(false, 0, "manual");
+    l.m.type_in(false, 1, "example:9092");
+    l.m.cx.simulate_keystrokes("enter");
+    l.until(|e| matches!(e, Event::Tested(_, Ok(Tested::Cluster(_)))));
+    assert!(l.m.cx.debug_bounds("test-result").is_some());
+    assert_eq!(std::fs::read_to_string(&l.at.path).unwrap(), text);
+
+    l.m.click("tab-provider");
+    l.until(|e| matches!(e, Event::Suggestions(..)));
+    l.m.click("sheet-suggestion-fake");
+    l.m.click("test");
+    l.until(|e| matches!(e, Event::Tested(_, Ok(Tested::Provider { .. }))));
+    assert!(l.m.cx.debug_bounds("test-result").is_some());
+    assert_eq!(l.m.items(), [Item::Cluster(0)]);
+    assert_eq!(std::fs::read_to_string(&l.at.path).unwrap(), text);
+
+    l.m.click("save-provider");
+    l.until(|e| {
+        assert!(!matches!(e, Event::Discovering(_)), "reused the preview");
+        matches!(e, Event::Done(..))
+    });
+    assert!(l.file().provider("staging").is_some());
+    assert!(l.file().cluster("staging/x").is_none());
+    assert!(l.m.sheet_kind().is_none());
+    l.m.click("found-staging-x");
+    l.until(|e| matches!(e, Event::Done(..)));
+    assert!(l.file().cluster("staging/x").is_some());
 }
 
 #[gpui::test]

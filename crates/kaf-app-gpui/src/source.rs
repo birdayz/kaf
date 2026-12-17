@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use kaf_core::client::{Bytes, Client, ConsumeOptions, Header, StartOffset};
+use kaf_core::client::{Bytes, Client, ConsumeOptions, Header, PartitionRange, StartOffset};
 use kaf_core::codec::wire;
 use kaf_core::config::{Cluster, ClusterSource, Config, ConfigPath};
 use kaf_core::manage::{self, Check, Event, Job, Words};
@@ -34,6 +34,8 @@ pub struct ClusterEntry {
     pub schema_context: Option<String>,
     /// The provider it was imported from (`source:`), for grouping.
     pub source: Option<ClusterSource>,
+    /// The configured partitioner for key lookups (RFC 0006).
+    pub partitioner: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,94 @@ pub struct TopicRow {
     pub spark: [u8; 12],
 }
 
+/// Where each partition starts reading (RFC 0003 "Read").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The last N offsets (not records: compaction, audit C6).
+    Tail(i64),
+    /// The same offset in every partition, clamped to its log.
+    Offset(i64),
+    /// The first offset at or after a time (ms).
+    Timestamp(i64),
+    Earliest,
+    /// The end offsets: only new records.
+    Latest,
+    /// A consumer group's committed offsets, fetched read-only: the group is
+    /// never joined and nothing is committed.
+    Group(String),
+}
+
+/// Where each partition stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Keep reading new records.
+    Follow,
+    /// The end offsets when the read starts (a snapshot).
+    End,
+    /// The end snapshot, keeping records timestamped before this (ms).
+    Before(i64),
+    /// At most N offsets per partition after its start.
+    Count(i64),
+}
+
+/// The Kafka side of the message browser: which partitions, from where, to
+/// where. Filters on content are separate and never change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadSpec {
+    pub partitions: Option<Vec<i32>>,
+    pub start: Start,
+    pub stop: Stop,
+}
+
+/// One partition of a read as resolved at its start, for the range display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRange {
+    pub partition: i32,
+    /// Log start offset.
+    pub low: i64,
+    /// End offset when the read started.
+    pub high: i64,
+    pub start: i64,
+    /// The snapshot end; `None` when following.
+    pub end: Option<i64>,
+}
+
+impl ReadSpec {
+    pub fn from(start: Start) -> Self {
+        Self {
+            partitions: None,
+            start,
+            stop: Stop::Follow,
+        }
+    }
+
+    pub fn follows(&self) -> bool {
+        self.stop == Stop::Follow
+    }
+
+    pub fn starts_live(&self) -> bool {
+        matches!(self.start, Start::Tail(_) | Start::Latest) && self.follows()
+    }
+
+    fn includes_time(&self, timestamp: i64) -> bool {
+        // Kafka timestamps need not increase with offset. Seek to the first
+        // candidate, then test both bounds on every record (audit C11, G3).
+        !matches!(self.start, Start::Timestamp(from) if timestamp < from)
+            && !matches!(self.stop, Stop::Before(end) if timestamp >= end)
+    }
+
+    /// The client's start position; a group resolves to offsets first.
+    fn offset_start(&self) -> StartOffset {
+        match self.start {
+            Start::Tail(n) => StartOffset::Tail(n),
+            Start::Offset(n) => StartOffset::Offset(n),
+            Start::Timestamp(ms) => StartOffset::Timestamp(ms),
+            Start::Earliest | Start::Group(_) => StartOffset::Earliest,
+            Start::Latest => StartOffset::Latest,
+        }
+    }
+}
+
 pub enum Msg {
     Status {
         cluster: usize,
@@ -76,6 +166,11 @@ pub enum Msg {
     },
     Loaded {
         session: u64,
+    },
+    /// Where each partition of a read starts, before its first records.
+    Ranges {
+        session: u64,
+        ranges: Vec<ReadRange>,
     },
     StreamError {
         session: u64,
@@ -156,8 +251,7 @@ pub enum Cmd {
         cluster: usize,
         topic: String,
         partitions: i32,
-        /// Read only this partition from `offset - context` (jump from a group).
-        focus: Option<(i32, i64)>,
+        read: ReadSpec,
     },
     Produce(usize, u64, Box<Produce>),
     SetLive(bool),
@@ -324,7 +418,9 @@ pub fn start(
     let manage = loaded.map(|(at, config)| {
         let (events_tx, events) = mpsc::unbounded_channel();
         let check = Arc::new(DesktopCheck { via: via.clone() });
-        let env = manage::Env::system(at, check, WORDS);
+        let mut env = manage::Env::system(at, check, WORDS);
+        // Only the provider tab asks for local identities. Never discover an implicit context.
+        env.auto_detect_local = false;
         let manager = manage::Manager::spawn(rt.handle(), env, config.clone(), events_tx);
         ManageLink {
             config,
@@ -365,6 +461,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: true,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
         ClusterEntry {
             name: "staging".into(),
@@ -374,6 +471,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: true,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
         ClusterEntry {
             name: "local".into(),
@@ -383,6 +481,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: true,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
         ClusterEntry {
             name: "dr-us-east".into(),
@@ -392,6 +491,7 @@ fn synthetic_clusters() -> Vec<ClusterEntry> {
             has_registry: false,
             schema_context: None,
             source: None,
+            partitioner: None,
         },
     ]
 }
@@ -491,6 +591,7 @@ pub fn entry_of(c: &Cluster) -> ClusterEntry {
             .map(kaf_core::codec::subject::normalize_context)
             .filter(|c| c != "."),
         source: c.source.clone(),
+        partitioner: c.partitioner.clone(),
     }
 }
 
@@ -551,6 +652,7 @@ async fn run(
     let state = Arc::new(tokio::sync::Mutex::new(State::new(
         mode, clusters, profiles, tx,
     )));
+    let synthetic_epoch = kaf_core::time::now_ms();
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Probe(i) => {
@@ -566,7 +668,7 @@ async fn run(
                 cluster,
                 topic,
                 partitions,
-                focus,
+                read,
             } => {
                 let mut s = state.lock().await;
                 if let Some(h) = s.stream.take() {
@@ -577,7 +679,14 @@ async fn run(
                 let handle = match &s.mode {
                     Mode::Synthetic(opts) => {
                         let opts = *opts;
-                        tokio::spawn(synthetic_stream(session, topic, partitions, opts, live, tx))
+                        let log = SyntheticLog::new(
+                            &topic,
+                            partitions,
+                            opts.records,
+                            synthetic_epoch,
+                            read,
+                        );
+                        tokio::spawn(synthetic_stream(session, log, opts.rate, live, tx))
                     }
                     Mode::Kafka => {
                         let client = s.clients.get(cluster).cloned().flatten();
@@ -587,7 +696,7 @@ async fn run(
                             .cloned()
                             .flatten()
                             .and_then(Result::ok);
-                        tokio::spawn(kafka_stream(session, client, registry, topic, focus, tx))
+                        tokio::spawn(kafka_stream(session, client, registry, topic, read, tx))
                     }
                 };
                 s.stream = Some(handle);
@@ -1116,17 +1225,6 @@ fn synthetic_value(rng: &mut fastrand::Rng, ts: i64, out: &mut Vec<u8>) {
     );
 }
 
-#[cfg(test)]
-fn synthetic_batch(
-    rng: &mut fastrand::Rng,
-    n: usize,
-    partitions: i32,
-    offsets: &mut [i64],
-    ts: impl FnMut(usize) -> i64,
-) -> Batch {
-    synthetic_batch_chips(rng, n, partitions, offsets, ts, &[], |_| 0)
-}
-
 /// Schema chips of the synthetic "orders" topic: three versions of `orders-value`.
 fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
     if topic != "orders" && !topic.starts_with("payments.") {
@@ -1146,94 +1244,148 @@ fn synthetic_chips(topic: &str) -> Vec<Arc<crate::store::Chip>> {
         .collect()
 }
 
-fn synthetic_batch_chips(
-    rng: &mut fastrand::Rng,
-    n: usize,
-    partitions: i32,
-    offsets: &mut [i64],
-    mut ts: impl FnMut(usize) -> i64,
-    chips: &[Arc<crate::store::Chip>],
-    chip_ix: impl Fn(usize) -> usize,
-) -> Batch {
-    let mut batch = Batch::with_capacity(n, n * 330);
-    let mut val = Vec::with_capacity(512);
-    for i in 0..n {
-        let p = rng.i32(0..partitions);
-        let t = ts(i);
-        val.clear();
-        synthetic_value(rng, t, &mut val);
-        let key = format!("customer-{}", rng.u32(..50_000));
-        let headers = (rng.u8(..8) == 0).then(|| {
-            vec![
-                Header::new("trace-id", Some(format!("{:032x}", rng.u128(..)).into())),
-                Header::new("source", Some(Bytes::from_static(b"checkout-api"))),
-            ]
-            .into_boxed_slice()
-        });
-        let o = offsets[p as usize];
-        offsets[p as usize] += 1;
-        let chip = chips.get(chip_ix(i)).cloned();
-        batch
-            .push(t, p, o, Some(key.as_bytes()), Some(&val), headers)
-            .value_chip = chip;
-    }
-    batch
+/// Round-robin partitions and a per-record seed keep offsets, timestamps
+/// and payloads stable when the same synthetic log is queried again.
+struct SyntheticLog {
+    records: usize,
+    partitions: usize,
+    start_ms: i64,
+    chips: Vec<Arc<Chip>>,
+    read: ReadSpec,
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+impl SyntheticLog {
+    fn new(topic: &str, partitions: i32, records: usize, epoch: i64, read: ReadSpec) -> Self {
+        Self {
+            records,
+            partitions: partitions.max(1) as usize,
+            start_ms: epoch - records as i64 * 11,
+            chips: synthetic_chips(topic),
+            read,
+        }
+    }
+
+    /// The backfill's end offset of partition `p`.
+    fn high(&self, p: i32) -> i64 {
+        (self.records.saturating_sub(p as usize)).div_ceil(self.partitions) as i64
+    }
+
+    /// The first backfilled offset of partition `p` (time is filtered per record).
+    fn start(&self, p: i32) -> i64 {
+        let high = self.high(p);
+        match self.read.start {
+            Start::Latest => high,
+            Start::Offset(n) => n.clamp(0, high),
+            Start::Tail(n) => (high - n).max(0),
+            Start::Timestamp(_) | Start::Earliest | Start::Group(_) => 0,
+        }
+    }
+
+    fn selected(&self, p: i32) -> bool {
+        self.read
+            .partitions
+            .as_ref()
+            .is_none_or(|ps| ps.contains(&p))
+    }
+
+    fn ranges(&self) -> Vec<ReadRange> {
+        (0..self.partitions as i32)
+            .filter(|&p| self.selected(p))
+            .map(|p| {
+                let (high, start) = (self.high(p), self.start(p));
+                ReadRange {
+                    partition: p,
+                    low: 0,
+                    high,
+                    start,
+                    end: match self.read.stop {
+                        Stop::Follow => None,
+                        Stop::Count(n) => Some(high.min(start.saturating_add(n))),
+                        Stop::End | Stop::Before(_) => Some(high),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    fn batch(&self, base: usize, n: usize, live_ms: Option<i64>) -> Batch {
+        let mut batch = Batch::with_capacity(n, n * 330);
+        let mut val = Vec::with_capacity(512);
+        for i in base..base + n {
+            let p = (i % self.partitions) as i32;
+            let o = (i / self.partitions) as i64;
+            let t = live_ms.unwrap_or_else(|| self.start_ms + i as i64 * 11);
+            if !self.selected(p) || !self.read.includes_time(t) {
+                continue;
+            }
+            if live_ms.is_none() {
+                let start = self.start(p);
+                if o < start || matches!(self.read.stop, Stop::Count(n) if o >= start + n) {
+                    continue;
+                }
+            }
+            let mut rng = fastrand::Rng::with_seed(i as u64 + 1);
+            val.clear();
+            synthetic_value(&mut rng, t, &mut val);
+            let key = format!("customer-{}", rng.u32(..50_000));
+            let headers = (rng.u8(..8) == 0).then(|| {
+                vec![
+                    Header::new("trace-id", Some(format!("{:032x}", rng.u128(..)).into())),
+                    Header::new("source", Some(Bytes::from_static(b"checkout-api"))),
+                ]
+                .into_boxed_slice()
+            });
+            let chip = self
+                .chips
+                .get((i * 3 / self.records.max(1)).min(2))
+                .cloned();
+            batch
+                .push(t, p, o, Some(key.as_bytes()), Some(&val), headers)
+                .value_chip = chip;
+        }
+        if batch.recs.len() < n {
+            batch.arena.shrink_to_fit();
+        }
+        batch
+    }
 }
 
 async fn synthetic_stream(
     session: u64,
-    topic: String,
-    partitions: i32,
-    opts: SyntheticOpts,
+    log: SyntheticLog,
+    rate: u32,
     live: Arc<AtomicBool>,
     tx: mpsc::Sender<Msg>,
 ) {
-    let partitions = partitions.max(1);
-    let mut rng = fastrand::Rng::with_seed(session);
-    let mut offsets = vec![0i64; partitions as usize];
-    let start = now_ms() - opts.records as i64 * 11;
-    let chips = synthetic_chips(&topic);
+    if let Start::Group(g) = &log.read.start {
+        let error = format!("synthetic data has no committed offsets for group {g}");
+        let _ = tx.send(Msg::StreamError { session, error }).await;
+        return;
+    }
+    let ranges = log.ranges();
+    if tx.send(Msg::Ranges { session, ranges }).await.is_err() {
+        return;
+    }
+    let log = Arc::new(log);
     let mut done = 0usize;
+    let mut buffered = 0;
     // Backfill: generate on a blocking thread in batches so the UI shows progress.
-    while done < opts.records {
-        let n = (opts.records - done).min(25_000);
-        let mut r = rng.clone();
-        let mut offs = std::mem::take(&mut offsets);
-        let base = done;
-        let total = opts.records.max(1);
-        let chips2 = chips.clone();
-        let (batch, r, offs) = tokio::task::spawn_blocking(move || {
-            let b = synthetic_batch_chips(
-                &mut r,
-                n,
-                partitions,
-                &mut offs,
-                |i| start + (base + i) as i64 * 11,
-                &chips2,
-                |i| ((base + i) * 3 / total).min(2),
-            );
-            (b, r, offs)
-        })
-        .await
-        .expect("generator");
-        rng = r;
-        offsets = offs;
+    while done < log.records {
+        let n = (log.records - done).min(25_000);
+        let source = log.clone();
+        let batch = tokio::task::spawn_blocking(move || source.batch(done, n, None))
+            .await
+            .expect("generator");
         done += n;
-        if tx.send(Msg::Records { session, batch }).await.is_err() {
+        buffered += batch.recs.len();
+        if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err() {
             return;
         }
     }
     let _ = tx.send(Msg::Loaded { session }).await;
-    // Live tail: opts.rate records/s (0 = none), paced by elapsed time so any
+    // Live tail: rate records/s (0 = none), paced by elapsed time so any
     // rate is honoured (also below 100/s and across skipped ticks).
-    if opts.rate == 0 {
+    if rate == 0 || !log.read.follows() {
         let _ = tx
             .send(Msg::Stopped {
                 session,
@@ -1244,11 +1396,10 @@ async fn synthetic_stream(
     }
     // Backfill plus live never buffer more than this (bounded memory).
     // Allow a full tail window after the requested backfill, even at the 1M default.
-    let limit = opts.records.saturating_add(MAX_RECORDS);
-    let mut buffered = done;
+    let limit = buffered.saturating_add(MAX_RECORDS);
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pacer = Pacer::new(opts.rate);
+    let mut pacer = Pacer::new(rate);
     loop {
         tick.tick().await;
         if !live.load(Ordering::Relaxed) {
@@ -1267,18 +1418,10 @@ async fn synthetic_stream(
         if n == 0 {
             continue;
         }
-        buffered += n;
-        let now = now_ms();
-        let batch = synthetic_batch_chips(
-            &mut rng,
-            n,
-            partitions,
-            &mut offsets,
-            |_| now,
-            &chips,
-            |_| 2,
-        );
-        if tx.send(Msg::Records { session, batch }).await.is_err() {
+        let batch = log.batch(done, n, Some(kaf_core::time::now_ms()));
+        done += n;
+        buffered += batch.recs.len();
+        if !batch.recs.is_empty() && tx.send(Msg::Records { session, batch }).await.is_err() {
             return;
         }
     }
@@ -1483,12 +1626,73 @@ async fn decode_sides<'a>(
     })
 }
 
+/// Resolves a read into per-partition offset ranges, each with the
+/// partition's end offset at planning time.
+async fn plan_read(
+    client: &Client,
+    topic: &str,
+    read: &ReadSpec,
+) -> Result<Vec<(PartitionRange, i64)>, String> {
+    let err = |e: kaf_core::client::Error| e.to_string();
+    // Plan against the end snapshot: it carries each partition's end offset.
+    let snapshot = ConsumeOptions {
+        topic: topic.to_string(),
+        partitions: read.partitions.clone(),
+        start: read.offset_start(),
+        follow: false,
+        read_committed: false,
+    };
+    let mut ranges = client.plan_consume(&snapshot).await.map_err(err)?;
+    if let Start::Group(group) = &read.start {
+        let wanted: Vec<(String, i32)> = ranges
+            .iter()
+            .map(|r| (topic.to_string(), r.partition))
+            .collect();
+        let committed = client
+            .committed_offsets(group, Some(&wanted))
+            .await
+            .map_err(err)?;
+        if committed.iter().all(|c| c.offset.is_none()) {
+            return Err(format!(
+                "group {group} has no committed offsets on {topic}{}",
+                if read.partitions.is_some() {
+                    " in these partitions"
+                } else {
+                    ""
+                }
+            ));
+        }
+        for r in &mut ranges {
+            let high = r.end.unwrap_or(r.low).max(r.low);
+            // Uncommitted partitions have nothing the group has not read yet
+            // to show: they start at the end.
+            let at = committed
+                .iter()
+                .find(|c| c.partition == r.partition)
+                .and_then(|c| c.offset);
+            r.start = Some(at.unwrap_or(high).clamp(r.low, high));
+        }
+    }
+    Ok(ranges
+        .into_iter()
+        .map(|mut r| {
+            let high = r.end.unwrap_or(r.low);
+            r.end = match read.stop {
+                Stop::Follow => None,
+                Stop::End | Stop::Before(_) => Some(high),
+                Stop::Count(n) => Some(high.min(r.start.unwrap_or(r.low).saturating_add(n))),
+            };
+            (r, high)
+        })
+        .collect())
+}
+
 async fn kafka_stream(
     session: u64,
     client: Option<Arc<Client>>,
     registry: Option<Arc<kaf_core::codec::RegistryClient>>,
     topic: String,
-    focus: Option<(i32, i64)>,
+    query: ReadSpec,
     tx: mpsc::Sender<Msg>,
 ) {
     let decoder = schema_decoder(registry);
@@ -1501,40 +1705,49 @@ async fn kafka_stream(
             .await;
         return;
     };
-    let (partitions, start) = match focus {
-        // A little context before the committed offset.
-        Some((p, o)) => (Some(vec![p]), StartOffset::Offset((o - 200).max(0))),
-        None => (None, StartOffset::Earliest),
+    let follow = query.follows();
+    let opened = async {
+        let ranges = plan_read(&client, &topic, &query).await?;
+        let shown = ranges.iter().map(|(r, high)| ReadRange {
+            partition: r.partition,
+            low: r.low,
+            high: *high,
+            start: r.start.unwrap_or(r.low),
+            end: r.end,
+        });
+        let _ = tx
+            .send(Msg::Ranges {
+                session,
+                ranges: shown.collect(),
+            })
+            .await;
+        let ranges = ranges.into_iter().map(|(r, _)| r).collect();
+        client
+            .open_stream(&topic, ranges, follow, false)
+            .await
+            .map_err(|e| e.to_string())
     };
-    let opts = ConsumeOptions {
-        topic: topic.clone(),
-        partitions,
-        start,
-        follow: true,
-        read_committed: false,
-    };
-    let mut stream = match client.consume(&opts).await {
+    let mut stream = match opened.await {
         Ok(s) => s,
-        Err(e) => {
-            let _ = tx
-                .send(Msg::StreamError {
-                    session,
-                    error: e.to_string(),
-                })
-                .await;
+        Err(error) => {
+            let _ = tx.send(Msg::StreamError { session, error }).await;
             return;
         }
     };
     let mut budget = StreamBudget::new(MAX_RECORDS, MAX_BYTES);
-    let mut idle = 0;
+    let mut loaded = false;
     loop {
         match stream.next_batch().await {
-            Ok(Some(recs)) => {
+            Ok(Some(mut recs)) => {
                 if recs.is_empty() {
-                    idle += 1;
-                    if idle == 1 {
+                    if !loaded && follow {
+                        loaded = true;
                         let _ = tx.send(Msg::Loaded { session }).await;
                     }
+                    continue;
+                }
+                recs.retain(|r| query.includes_time(r.timestamp));
+                if recs.is_empty() {
                     continue;
                 }
                 // Admit by the size of what is stored (decoded JSON or raw value,
@@ -1605,6 +1818,12 @@ async fn kafka_stream(
                 {
                     return;
                 }
+                // A busy live topic may never yield an idle poll. The first
+                // batch is enough to start displaying the live rate and detail.
+                if !loaded && query.starts_live() && budget.records > 0 {
+                    loaded = true;
+                    let _ = tx.send(Msg::Loaded { session }).await;
+                }
                 if rejected || budget.full() {
                     let reason = budget.reason();
                     let _ = tx.send(Msg::Stopped { session, reason }).await;
@@ -1612,6 +1831,9 @@ async fn kafka_stream(
                 }
             }
             Ok(None) => {
+                if !follow {
+                    let _ = tx.send(Msg::Loaded { session }).await;
+                }
                 let _ = tx
                     .send(Msg::Stopped {
                         session,
@@ -1642,7 +1864,15 @@ pub(crate) async fn kafka_stream_for_test(
     topic: String,
     tx: mpsc::Sender<Msg>,
 ) {
-    kafka_stream(session, Some(client), registry, topic, None, tx).await;
+    kafka_stream(
+        session,
+        Some(client),
+        registry,
+        topic,
+        ReadSpec::from(Start::Earliest),
+        tx,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -1682,15 +1912,59 @@ mod tests {
 
     #[test]
     fn synthetic_values_are_json() {
-        let mut rng = fastrand::Rng::with_seed(1);
-        let mut offsets = vec![0; 4];
-        let b = synthetic_batch(&mut rng, 100, 4, &mut offsets, |i| i as i64);
+        let log = SyntheticLog::new("orders", 4, 100, 2000, ReadSpec::from(Start::Earliest));
+        let b = log.batch(0, 100, None);
         assert_eq!(b.recs.len(), 100);
-        assert_eq!(offsets.iter().sum::<i64>(), 100);
+        assert_eq!(b.recs.last().unwrap().offset, 24);
         for r in &b.recs {
             let v = &b.arena[r.val_off as usize..(r.val_off + r.val_len) as usize];
             serde_json::from_slice::<serde_json::Value>(v).expect("valid JSON");
         }
+    }
+
+    #[test]
+    fn synthetic_queries_keep_partition_offsets_across_batches() {
+        let mut log = SyntheticLog::new(
+            "orders",
+            3,
+            10,
+            1110,
+            ReadSpec {
+                start: Start::Tail(2),
+                partitions: Some(vec![0, 2]),
+                stop: Stop::Follow,
+            },
+        );
+        let rows = |b: Batch| {
+            b.recs
+                .into_iter()
+                .map(|r| (r.partition, r.offset))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(log.batch(0, 6, None)), [(2, 1)]);
+        assert_eq!(rows(log.batch(6, 4, None)), [(0, 2), (2, 2), (0, 3)]);
+        log.read.start = Start::Offset(3);
+        assert_eq!(rows(log.batch(0, 10, None)), [(0, 3)]);
+        log.read.start = Start::Latest;
+        assert!(log.batch(0, 10, None).recs.is_empty());
+        assert_eq!(rows(log.batch(10, 3, Some(1120))), [(2, 3), (0, 4)]);
+        log.read.start = Start::Timestamp(1033);
+        log.read.stop = Stop::Before(1066);
+        assert_eq!(rows(log.batch(0, 10, None)), [(0, 1), (2, 1)]);
+        log.read.start = Start::Offset(1);
+        log.read.stop = Stop::Count(2);
+        assert_eq!(
+            rows(log.batch(0, 10, None)),
+            [(0, 1), (2, 1), (0, 2), (2, 2)]
+        );
+        let r = log.ranges();
+        assert_eq!(
+            r.iter()
+                .map(|r| (r.partition, r.start, r.end))
+                .collect::<Vec<_>>(),
+            [(0, 1, Some(3)), (2, 1, Some(3))]
+        );
+        assert_eq!(r[0].high, 4);
     }
 
     #[test]
@@ -1928,13 +2202,10 @@ mod tests {
     fn headless_timings() {
         use crate::store::{Filter, Store, fuzzy};
         let t = Instant::now();
-        let mut rng = fastrand::Rng::with_seed(3);
-        let mut offsets = vec![0; 24];
+        let log = SyntheticLog::new("t", 24, 1_000_000, 0, ReadSpec::from(Start::Earliest));
         let mut store = Store::default();
-        for _ in 0..40 {
-            store.append(synthetic_batch(&mut rng, 25_000, 24, &mut offsets, |i| {
-                i as i64
-            }));
+        for i in 0..40 {
+            store.append(log.batch(i * 25_000, 25_000, None));
         }
         eprintln!(
             "generate+append 1M: {:?}, heap {} MiB",
@@ -1942,7 +2213,7 @@ mod tests {
             store.heap_bytes() >> 20
         );
         let t = Instant::now();
-        let mut f = Filter::new("Grace");
+        let mut f = Filter::new(crate::store::Term::parse_all("Grace").unwrap());
         assert!(f.advance(&store, Duration::from_secs(60)));
         eprintln!(
             "substring filter over 1M (smart case): {:?}, {} matches",
@@ -2005,13 +2276,23 @@ mod tests {
             .producer(&ProducerOptions::default())
             .await
             .expect("producer");
+        let epoch = kaf_core::time::now_ms() - 10_000;
         let mut pending = Vec::new();
         for i in 0..50 {
+            // Deliberately non-monotone times (audit C11): offsets 3 and 4
+            // fall outside the time range, but offset 5 is back inside it.
+            let delta = match i / 3 {
+                3 => 5,
+                4 => 0,
+                5 => 4,
+                offset => offset,
+            };
             let rec = ProduceRecord {
+                partition: Some(i % 3),
+                timestamp: Some(epoch + i64::from(delta)),
                 key: Some(Bytes::from(format!("k{i}"))),
                 value: Some(Bytes::from(format!(r#"{{"n":{i}}}"#))),
                 headers: vec![Header::new("h", Some(Bytes::from_static(b"v")))],
-                ..Default::default()
             };
             pending.push(producer.enqueue(&topic, rec).await.expect("enqueue"));
         }
@@ -2025,7 +2306,7 @@ mod tests {
             Some(client.clone()),
             None,
             topic.clone(),
-            None,
+            ReadSpec::from(Start::Earliest),
             tx,
         ));
         let mut got = 0;
@@ -2048,6 +2329,87 @@ mod tests {
         task.abort();
         assert_eq!(got, 50);
         assert_eq!(headers, 50);
+
+        // A group committed at offset 14 of partition 1, never joined by the read.
+        let group = guard.group(kaf_testkit::unique("gpui-it-read"));
+        let plan = client
+            .plan_offset_commit(
+                &group,
+                &[(topic.clone(), 1, kaf_core::client::OffsetTarget::Exact(14))],
+            )
+            .await
+            .expect("plan commit");
+        client.apply_offset_commit(&plan).await.expect("commit");
+
+        for (start, stop, expected) in [
+            (Start::Tail(2), Stop::Follow, vec![15, 16]),
+            (Start::Offset(14), Stop::Follow, vec![14, 15, 16]),
+            (Start::Offset(3), Stop::Count(2), vec![3, 4]),
+            (Start::Group(group.clone()), Stop::End, vec![14, 15, 16]),
+            (
+                Start::Timestamp(epoch + 1),
+                Stop::Before(epoch + 5),
+                vec![1, 2, 5],
+            ),
+            (
+                Start::Timestamp(epoch + 20),
+                Stop::Before(epoch + 30),
+                vec![],
+            ),
+        ] {
+            let until = (stop != Stop::Follow).then_some(());
+            let query = ReadSpec {
+                start: start.clone(),
+                stop,
+                partitions: Some(vec![1]),
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let task = tokio::spawn(kafka_stream(
+                8,
+                Some(client.clone()),
+                None,
+                topic.clone(),
+                query,
+                tx,
+            ));
+            let mut offsets = vec![];
+            let mut loaded = false;
+            let mut ranges = None;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                    .await
+                    .expect("query in time")
+                {
+                    Some(Msg::Records { batch, .. }) => {
+                        for r in batch.recs {
+                            assert_eq!(r.partition, 1);
+                            offsets.push(r.offset);
+                        }
+                    }
+                    Some(Msg::Loaded { .. }) => loaded = true,
+                    Some(Msg::Ranges { ranges: r, .. }) => {
+                        assert!(offsets.is_empty(), "ranges come first");
+                        ranges = Some(r);
+                    }
+                    Some(Msg::Stopped {
+                        reason: StopReason::Ended,
+                        ..
+                    }) if until.is_some() => break,
+                    Some(Msg::StreamError { error, .. }) => panic!("{error}"),
+                    Some(_) => {}
+                    None => panic!("query exited without completion"),
+                }
+                if until.is_none() && loaded && offsets.len() >= expected.len() {
+                    break;
+                }
+            }
+            assert!(loaded);
+            task.abort();
+            assert_eq!(offsets, expected, "{start:?}");
+            let [r] = ranges.expect("ranges").try_into().unwrap();
+            assert_eq!((r.partition, r.low, r.high), (1, 0, 17));
+            assert_eq!(r.end.is_none(), stop == Stop::Follow);
+        }
     }
 
     /// A "broker" that must never be reached directly.

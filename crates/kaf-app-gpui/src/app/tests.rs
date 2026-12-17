@@ -11,6 +11,7 @@ use crate::store::{Batch, Chip};
 
 mod manage;
 mod partial_import;
+mod read;
 mod record_detail;
 mod schema_keys;
 mod startup;
@@ -29,6 +30,7 @@ fn entry(name: &str, read_only: bool) -> ClusterEntry {
         has_registry: true,
         schema_context: None,
         source: None,
+        partitioner: None,
     }
 }
 
@@ -493,7 +495,7 @@ fn partition_jump_opens_the_browser_at_the_committed_offset(cx: &mut TestAppCont
     });
     let sent = rig.drain_raw();
     let Some(Cmd::Open {
-        focus,
+        read: query,
         topic,
         partitions,
         ..
@@ -503,7 +505,8 @@ fn partition_jump_opens_the_browser_at_the_committed_offset(cx: &mut TestAppCont
     };
     assert_eq!(topic, "orders");
     assert_eq!(partitions, 4);
-    assert_eq!(focus, Some((3, 103)));
+    assert_eq!(query.partitions, Some(vec![3]));
+    assert_eq!(query.start, crate::source::Start::Offset(0));
     // Records arrive; the committed record is selected and scrolled to.
     rig.view.update_in(cx, |app, _w, cx| {
         let session = app.session;
@@ -925,9 +928,13 @@ fn jump_from_a_group_without_lag_selects_the_last_record(cx: &mut TestAppContext
     assert!(sent.iter().any(|c| matches!(
         c,
         Cmd::Open {
-            focus: Some((0, 500)),
+            read: crate::source::ReadSpec {
+                partitions: Some(ps),
+                start: crate::source::Start::Offset(300),
+                stop: crate::source::Stop::Follow,
+            },
             ..
-        }
+        } if ps == &[0]
     )));
     rig.view.update_in(cx, |app, _w, cx| {
         let session = app.session;
@@ -2021,7 +2028,8 @@ fn schema_actions_bind_subject_context_and_reject_stale_replies(cx: &mut TestApp
     cx.simulate_keystrokes("down down");
     cx.simulate_keystrokes("tab");
     cx.simulate_input("order.avsc");
-    cx.simulate_keystrokes("tab tab tab tab");
+    // Open dropdowns consume arrows without changing the registry action.
+    cx.simulate_keystrokes("tab space down enter tab tab enter down enter tab");
     cx.simulate_input(":.billing:orders");
     cx.dispatch_action(Submit);
     let [Cmd::SchemaAction(1, req, action)]: [Cmd; 1] = rig.drain_raw().try_into().unwrap() else {
@@ -2033,9 +2041,9 @@ fn schema_actions_bind_subject_context_and_reject_stale_replies(cx: &mut TestApp
         [
             ":.billing:orders",
             "order.avsc",
+            "avro",
             "",
-            "",
-            "",
+            "yes",
             ":.billing:orders"
         ]
     );
